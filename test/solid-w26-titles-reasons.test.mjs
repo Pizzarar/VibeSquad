@@ -410,3 +410,201 @@ test("Solid158 L3: vs spawn --feature forwards labels.feature to spawn_worker", 
   assert.equal(received?.labels?.feature, "Timeline titles");
   assert.equal(res.warning, undefined);
 });
+
+// ---------------------------------------------------------------------------
+// Security re-review fixes (items 1-4): linear bound, missed secrets, error precedence, over-masking
+// ---------------------------------------------------------------------------
+
+test("Security item 1: redactRosterText bounds 256 KB hostile input without blocking the event loop or leaking split secrets", () => {
+  // All values below are fabricated test fixtures.
+  const hostile = [
+    ["KEYKEY", " " + "KEY".repeat(85_000)],
+    ["tokentoken", " " + "token".repeat(52_000)],
+    ["PASSPASSPASS_", " " + "PASS_".repeat(52_000)],
+    ["spaced KEYKEY", (" " + "KEY".repeat(1300)).repeat(64)],
+    ["repeated colons", "a:".repeat(128_000)],
+    ["unclosed PEM begin flood", '-----BEGIN PRIVATE KEY-----"'.repeat(9_000)],
+  ];
+  for (const [label, input] of hostile) {
+    const t0 = performance.now();
+    const out = redactRosterText(input);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 500, `${label} took ${ms.toFixed(1)}ms (expected < 500ms)`);
+    assert.equal(typeof out, "string");
+  }
+
+  // Secret spanning past 240 chars is still masked before final clipping.
+  const near240 = `${"status ".repeat(33)}sk-proj-FakeSpanSecret1234567890 trailing`;
+  const redactedNear240 = redactRosterText(near240);
+  assert.ok(!redactedNear240.includes("sk-proj-Fake"), `leaked before clip: ${redactedNear240}`);
+  assert.ok(redactedNear240.includes("***"), `missing mask: ${redactedNear240}`);
+
+  // Secret cut in half by the 4 KB bound must never reach the shown text (even when earlier text shrinks).
+  const padTo4k = `${"word ".repeat(818)}sk-proj-FakeCutBoundary1234567890`;
+  const outCut = redactRosterText(padTo4k);
+  assert.ok(!outCut.includes("sk-proj-"), `cut secret prefix leaked: ${outCut.slice(-40)}`);
+  assert.ok(!outCut.includes("FakeCutBoundary"), `cut secret tail leaked: ${outCut.slice(-40)}`);
+
+  // PEM block spanning past 4 KB must still be masked before newlines are collapsed or cut.
+  const hugePemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj".repeat(140);
+  const pemInput = `key leaked:\n-----BEGIN PRIVATE KEY-----\n${hugePemBody}\n-----END PRIVATE KEY-----\nafter`;
+  const pemOut = redactRosterText(pemInput);
+  assert.ok(!pemOut.includes("MIIEvQIBADAN"), `huge PEM body leaked: ${pemOut.slice(0, 120)}`);
+  assert.ok(pemOut.includes("***"), `huge PEM missing mask: ${pemOut}`);
+  assert.ok(pemOut.includes("after"), `text after PEM should remain: ${pemOut}`);
+});
+
+test("Security item 2: redactRosterText masks prose forms, private_key, PEM blocks, short names, query values, and arrow sep", () => {
+  // All values below are fabricated test fixtures.
+  const mustMask = [
+    ["prose the password is", "login failed because the password is fakePassValue99 today", "fakePassValue99"],
+    ["prose use password ... to log in", "try: use password fakePwValue99 to log in", "fakePwValue99"],
+    ["prose the key is", "error: the key is fakeApiKey99", "fakeApiKey99"],
+    ["private_key JSON", '{"private_key": "fake-priv-key-body-123", "ok": false}', "fake-priv-key-body-123"],
+    ["private_key kv", "private_key: fakePrivKeyVal99", "fakePrivKeyVal99"],
+    [
+      "PEM block with END",
+      "dump:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEfakeBodyLineOne12345\nMIIEfakeBodyLineTwo67890\n-----END RSA PRIVATE KEY-----\ndone",
+      "MIIEfakeBodyLine",
+    ],
+    [
+      "PEM block without END",
+      "dump:\n-----BEGIN PRIVATE KEY-----\nMIIEfakeNoEndLine12345\nMIIEfakeNoEndMore67890",
+      "MIIEfakeNoEnd",
+    ],
+    [
+      "PEM block inside JSON with \\n escapes",
+      '{"private_key": "-----BEGIN EC PRIVATE KEY-----\\nMHcCAQEEIfakeEcBody12345\\n-----END EC PRIVATE KEY-----\\n", "ok": true}',
+      "MHcCAQEEIfakeEcBody12345",
+    ],
+    [
+      "PEM block inside JSON with \\n escapes and no END",
+      '{"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEfakeJsonNoEnd12345", "ok": true}',
+      "MIIEfakeJsonNoEnd12345",
+    ],
+    ["JSON pass", '{"pass": "fakePass99", "ok": false}', "fakePass99"],
+    ["JSON pwd", '{"pwd": "fakePwd99!", "ok": false}', "fakePwd99!"],
+    ["JSON auth", '{"auth": "dXNlcjpwYXNz", "ok": false}', "dXNlcjpwYXNz"],
+    ["JSON sig", '{"sig": "a1b2c3d4e5f67890", "ok": false}', "a1b2c3d4e5f67890"],
+    ["JSON code", '{"code": "4/0AfJohXnFakeCode99", "ok": false}', "4/0AfJohXnFakeCode99"],
+    ["JSON sid", '{"sid": "sess_1234567890abcdef", "ok": false}', "sess_1234567890abcdef"],
+    ["kv pass", "pass=fakePass99", "fakePass99"],
+    ["kv pwd", "pwd: fakePwd99!", "fakePwd99!"],
+    ["kv auth", "auth=dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+    ["kv sig", "sig=deadbeef12345678", "deadbeef12345678"],
+    ["kv code", "code=482910", "482910"],
+    ["kv sid", "sid=sess987654321", "sess987654321"],
+    ["query ?key=", "GET https://example.com/api?key=AIzaFakeQueryKey123456&v=1", "AIzaFakeQueryKey123456"],
+    ["query ?pass=", "GET https://example.com/login?pass=fakePass99&u=bob", "fakePass99"],
+    ["query ?pwd=", "GET https://example.com/login?user=bob&pwd=fakePwd99", "fakePwd99"],
+    ["query ?auth=", "GET https://example.com/cb?auth=dXNlcjpwYXNz&ok=1", "dXNlcjpwYXNz"],
+    ["query ?sig=", "GET https://example.com/cb?sig=deadbeef12345678&exp=1", "deadbeef12345678"],
+    ["query ?code=", "GET https://example.com/cb?code=4/0AfJohXnFake&state=s1", "4/0AfJohXnFake"],
+    ["query ?sid=", "GET https://example.com/app?sid=sess123456789&p=home", "sess123456789"],
+    ["client_secret unicode arrow", "config client_secret → fakeArrowSecret99", "fakeArrowSecret99"],
+  ];
+  for (const [label, input, leaked] of mustMask) {
+    const out = redactRosterText(input);
+    assert.ok(!out.includes(leaked), `${label} leaked "${leaked}" in: ${out}`);
+    assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
+  }
+  // Query parameter values stop at & so sibling params stay intact.
+  assert.equal(
+    redactRosterText("GET https://example.com/api?key=AIzaFakeQueryKey123456&v=1"),
+    "GET https://example.com/api?key=***&v=1",
+  );
+  // Benign prose forms and short names remain readable.
+  const mustKeep = [
+    "exit code: 1",
+    "status code 404",
+    "the key is to retry",
+    "auth: failed",
+    "pass: ok",
+    "the password is wrong",
+    "the key is missing",
+  ];
+  for (const input of mustKeep) {
+    assert.equal(redactRosterText(input), input, `over-masked: ${input}`);
+  }
+});
+
+test("Security item 3: errored agents show a newer failure instead of earlier output", (t) => {
+  const runnerHome = mkTempDir("vs-err-prec-");
+  t.after(() => fs.rmSync(runnerHome, { recursive: true, force: true }));
+  const agentsDir = path.join(runnerHome, "agents");
+
+  writeJsonl(path.join(agentsDir, "rn-e-tool.jsonl"), [
+    { type: "created", seq: 1, ts: 1000, provider: "claude", model: "m", cwd: "/w", meta: { title: "E1", labels: { role: "worker" } } },
+    { type: "input", seq: 2, ts: 2000, text: "push it" },
+    { type: "output", seq: 3, ts: 3000, text: "I'll try the push" },
+    { type: "tool", seq: 4, ts: 4000, name: "Bash" },
+    { type: "error", seq: 5, ts: 5000, message: "rate limit hit" },
+  ]);
+
+  writeJsonl(path.join(agentsDir, "rn-e-done.jsonl"), [
+    { type: "created", seq: 1, ts: 1000, provider: "claude", model: "m", cwd: "/w", meta: { title: "E2", labels: { role: "worker" } } },
+    { type: "input", seq: 2, ts: 2000, text: "finish up" },
+    { type: "output", seq: 3, ts: 3000, text: "done" },
+    { type: "turn_done", seq: 4, ts: 4000 },
+    { type: "error", seq: 5, ts: 5000, message: "runner crashed" },
+  ]);
+
+  writeJsonl(path.join(agentsDir, "rn-e-recov.jsonl"), [
+    { type: "created", seq: 1, ts: 1000, provider: "claude", model: "m", cwd: "/w", meta: { title: "E3", labels: { role: "worker" } } },
+    { type: "input", seq: 2, ts: 2000, text: "retry" },
+    { type: "error", seq: 3, ts: 3000, message: "transient error" },
+    { type: "output", seq: 4, ts: 4000, text: "recovered output" },
+  ]);
+
+  // Direct scanLastMessage behaviour: non-error keeps output; error prefers newer failure.
+  assert.equal(scanLastMessage(path.join(agentsDir, "rn-e-tool.jsonl")), "I'll try the push");
+  assert.equal(scanLastMessage(path.join(agentsDir, "rn-e-tool.jsonl"), { preferError: true }), "rate limit hit");
+  assert.equal(scanLastMessage(path.join(agentsDir, "rn-e-done.jsonl")), "done");
+  assert.equal(scanLastMessage(path.join(agentsDir, "rn-e-done.jsonl"), { preferError: true }), "runner crashed");
+  assert.equal(scanLastMessage(path.join(agentsDir, "rn-e-recov.jsonl"), { preferError: true }), "recovered output");
+
+  // RunnerBackend.overlay sets preferError for agents in error status, and keeps old behaviour otherwise.
+  const backend = new RunnerBackend({
+    client: { home: runnerHome, request: async () => { throw new Error("unused"); } },
+    hooks: false,
+  });
+  backend.live.turn.set("rn-e-tool", { status: "idle", errored: true, failedTurn: "5" });
+  backend.live.turn.set("rn-e-done", { status: "idle", errored: true, failedTurn: "5" });
+  assert.equal(
+    backend.overlay({ id: "rn-e-tool", status: "idle", updatedAt: "2026-12-26T00:00:05.000Z", labels: { role: "worker" } }).lastMessage,
+    "rate limit hit",
+  );
+  assert.equal(
+    backend.overlay({ id: "rn-e-done", status: "idle", updatedAt: "2026-12-26T00:00:05.000Z", labels: { role: "worker" } }).lastMessage,
+    "runner crashed",
+  );
+  assert.equal(
+    backend.overlay({ id: "rn-e-tool", status: "running", requiresAttention: true, updatedAt: "2026-12-26T00:00:05.000Z", labels: { role: "worker" } }).lastMessage,
+    "I'll try the push",
+  );
+});
+
+test("Security item 4: redactRosterText avoids over-masking prose and non-secret keys while keeping real auth masked", () => {
+  const mustKeep = [
+    "basic setup done",
+    "Basic idea: split",
+    "Bearer tokens are rejected",
+    "tokenizer: x",
+    "secretary: x",
+    "tokenTTL: 5m",
+  ];
+  for (const input of mustKeep) {
+    assert.equal(redactRosterText(input), input, `over-masked: ${input}`);
+  }
+  const mustMask = [
+    ["Authorization Bearer header", "Authorization: Bearer fakeBearerVal99", "fakeBearerVal99"],
+    ["Authorization Basic header", "Authorization: Basic ZmFrZTpzZWNyZXQ=", "ZmFrZTpzZWNyZXQ="],
+    ["prose Bearer token", "sent Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "eyJhbGciOiJIUzI1NiJ9"],
+    ["prose Basic base64", "sent Basic ZmFrZTpzZWNyZXQ=", "ZmFrZTpzZWNyZXQ="],
+  ];
+  for (const [label, input, leaked] of mustMask) {
+    const out = redactRosterText(input);
+    assert.ok(!out.includes(leaked), `${label} leaked in: ${out}`);
+    assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
+  }
+});
