@@ -875,7 +875,8 @@ test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own ke
     await coord.evaluateLead(lead, { usedTokens: used, thresholds: THRESHOLDS }).catch(() => {}); // a successor spawn may fail in this stub dir
     const op = ops.find((o) => stamp in o.labels);
     assert.ok(op, `${stamp} went through labels-if`);
-    assert.deepEqual(Object.keys(op.labels).sort(), ["handoff-flagged", stamp].sort(), "only the stage's own keys");
+    const expectedKeys = stamp === "handoff-hard-300" ? ["handoff-flagged", stamp, "handoff-hard-300-at"] : ["handoff-flagged", stamp];
+    assert.deepEqual(Object.keys(op.labels).sort(), expectedKeys.sort(), "only the stage's own keys");
     assert.deepEqual(op.ifLabels.role, ["lead"]);
     assert.deepEqual(op.ifLabels[stamp], [""]);
     assert.equal(op.ifArchived, false);
