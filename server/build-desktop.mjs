@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import path, { basename, dirname, join, resolve } from "node:path";
+import path, { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { packagedStamp } from "./stale-runtime.mjs";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "./secrets.mjs";
@@ -41,7 +41,11 @@ if (isMain) {
   }
 
   if (process.platform === "win32") {
-    const targetDirs = [...new Set([rootDir, realpathSync(rootDir)].map((r) => join(r, "src-tauri", "target")))];
+    const cargoTargetDir = resolveCargoTargetDir(rootDir, baseEnv);
+    const targetDirs = [...new Set([
+      ...[rootDir, realpathSync(rootDir)].map((r) => join(r, "src-tauri", "target")),
+      cargoTargetDir,
+    ])];
     killTargetVibeSquadProcesses(targetDirs, { env });
   }
 
@@ -135,8 +139,8 @@ if (isMain) {
     stdio: "inherit",
   });
   // Fail closed before the installer is copied to dist-desktop/: the built app binary must carry no host path.
-  const appExe = join(rootDir, "src-tauri", "target", "release", process.platform === "win32" ? "VibeSquad.exe" : "VibeSquad");
-  if (!existsSync(appExe)) throw new Error(`build-desktop: built app binary not found for the host-path scan (src-tauri/target/release/${basename(appExe)})`);
+  const { appExe, nsisDir } = desktopBuildPaths(rootDir, env);
+  if (!existsSync(appExe)) throw new Error(`build-desktop: built app binary not found for the host-path scan (${displayBuildPath(appExe)})`);
   const leaks = hostPathHits(readFileSync(appExe), remapPrefixes);
   if (Object.keys(leaks).length) {
     throw new Error(
@@ -147,7 +151,6 @@ if (isMain) {
   }
   console.log("[build:desktop] host-path scan of the app binary: 0 hits");
 
-  const nsisDir = join(rootDir, "src-tauri", "target", "release", "bundle", "nsis");
   if (!existsSync(nsisDir)) {
     throw new Error(`NSIS bundle directory not found: ${displayBuildPath(nsisDir)}`);
   }
@@ -179,6 +182,32 @@ if (isMain) {
   const sizeMb = (statSync(destInstaller).size / (1024 * 1024)).toFixed(2);
   if (existsSync(licenseFile)) copyFileSync(licenseFile, join(distDesktopDir, "THIRD-PARTY-LICENSES.txt"));
   console.log(formatCopiedInstallerLog(srcInstaller, destInstaller, sizeMb));
+}
+
+/**
+ * Resolves Cargo's target directory, honoring `CARGO_TARGET_DIR` (case-insensitive on win32;
+ * relative paths resolve from `src-tauri/` just as Cargo does when invoked by Tauri).
+ */
+export function resolveCargoTargetDir(rootDir, env = process.env, { platform = process.platform } = {}) {
+  const win = platform === "win32";
+  const p = win ? path.win32 : path.posix;
+  const targetKey = win
+    ? Object.keys(env).find((k) => k.toUpperCase() === "CARGO_TARGET_DIR") ?? null
+    : Object.hasOwn(env, "CARGO_TARGET_DIR") ? "CARGO_TARGET_DIR" : null;
+  const custom = targetKey ? String(env[targetKey] ?? "").trim() : "";
+  if (!custom) return p.join(rootDir, "src-tauri", "target");
+  return p.isAbsolute(custom) ? custom : p.resolve(rootDir, "src-tauri", custom);
+}
+
+/** Release output paths for `build-desktop.mjs`, honoring `CARGO_TARGET_DIR`. */
+export function desktopBuildPaths(rootDir, env = process.env, { platform = process.platform } = {}) {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const targetDir = resolveCargoTargetDir(rootDir, env, { platform });
+  return {
+    targetDir,
+    appExe: p.join(targetDir, "release", platform === "win32" ? "VibeSquad.exe" : "VibeSquad"),
+    nsisDir: p.join(targetDir, "release", "bundle", "nsis"),
+  };
 }
 
 /** True when `argv1` refers to `metaUrl` even across symlinks, junctions, or relative paths. */
