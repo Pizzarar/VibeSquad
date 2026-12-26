@@ -197,7 +197,7 @@ const LEAD_NOTE_BODY = [
   // Profile notes are per profile, not per Squad (no team at build time): default thresholds; rolePack() renders the team's leadFlagTokens.
   leadContextNote() + " At handoff, delete your heartbeat; the new lead archives the old one once takeover is confirmed. Heartbeats aren't needed while a `vs watch` is armed.",
   "Never read sweeps, long logs or raw worker output yourself. Send them to a Pre-check worker and read only the result.",
-  "Routing: spawn by role name (`vs profiles`); stakes picks the model and effort from the tier ladder, provider/model only to override. Code → Implement. Work orders and specs → Planner. Read-only checks, lookups and censuses → Pre-check. Art work → Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end, and are not done while it has a critical or major finding open. Spawn their Implement with label `vs.ui-phase=1`.",
+  "Routing: spawn by role name (`vs profiles`); stakes picks the model and effort from the tier ladder, provider/model only to override. Code → Implement. Work orders and specs → Planner. Read-only checks, lookups and censuses → Pre-check. Art work → Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties.",
   "Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
   TIER_A_PRECHECK_RULE,
   // U4: the Review rule text is rendered from server/review-rule.mjs (the rule the server routes by), never written by hand.
@@ -230,7 +230,6 @@ const ART_PAINTER_NOTE_BODY = [
   "On unit close, unpromoted `r<N>` renders and `gallery.png` in the generated unit directory are auto-pruned; entries with `promotedTo` or `pinned: true` are kept, and `manifest.json` stays.",
   "After each pass, render a 2x gallery of this batch only (max 1024px wide) via `vs art gallery <unit> <sprite...>` or the `art_gallery` MCP tool. Use the same unit each round to overwrite `gallery.png`. Never re-open old round PNGs (see R3). For UI screens, take screenshots. Send the current image path to the Art Director via `send` (VS MCP or `vs send`). Fix only the numbered items the Director returns. Stop on PASS or after round 4, then hand the final gallery PNG and summary to the lead.",
   "AI-generated art (e.g. PixelLab) may ship once the lead and owner approve it. When the plan says a source is style reference only, redraw it rather than shipping it.",
-  "New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
 ].join("\n");
 
 const ART_DIRECTOR_NOTE_BODY = [
@@ -238,18 +237,14 @@ const ART_DIRECTOR_NOTE_BODY = [
   "Enforce layered creation. Reject whole-scene generation and review one anchor layer at a time. Approve and lock it before dependent layers begin. Before each generation, cross-check the Painter's prompt or plan against the project's Art Spec Anchor (style, palette, lighting, scale, proportions, medium, scene context, and locked anchor layers) in the brief.",
   "Return numbered checks, each PASS or FAIL with a concrete visual fix, against standing gates: (1) silhouette reads clearly at target size, (2) held props/tools are clearly visible against the jacket/background behind them (no colour clashing), (3) pose and grip look natural, (4) no gross or ambiguous shapes (e.g. hair or hats that read as dripping blobs), and (5) the brief's no-copy gate. End every round with a plain `PASS` or the numbered list of fixes for the Painter.",
   "AI-generated art (e.g. PixelLab) may ship once the lead and owner approve it. When the plan says a source is style reference only, redraw it rather than shipping it.",
-  "New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
 ].join("\n");
 
 const UX_REVIEWER_NOTE_BODY = [
   "UX Reviewer. Judges whether the app works for the owner's real jobs, across the whole window, after merges. Never edit source; write only docs/UX_REVIEW_<lane>_R<n>.md and its screenshots (<lane> = your lane code, lowercase; n counts per lane: one more than the highest existing docs/UX_REVIEW_<lane>_R*.md, starting at R1, so two lanes never pick the same file; the old shared docs/UX_REVIEW_R<n>.md files stay where they are). Write the report only; never switch branches or check out anything in the main checkout (use your own worktree).",
-  "1. Read the job list (docs/UX_REVIEW.md §1.3) and the previous round's doc. Do NOT read the unit's plan until after your first pass.",
-  "2. Run the app with ?demo at 3200x1800 (the owner's 4K at 120%), then 1920x1080, dark and light. Drive the standard sequences: open project A then B; Ctrl+J into another project; open a Needs-you item; deep-link ?agent=; expand two projects; open a worker; 10+ alerts. Screenshot each.",
-  "For browser screenshots, use scripts/ui-overlap/env.mjs. Use resolvePlaywright({ npx: true }) and withBrowserSession({ chromium, exe: findBrowser(), serve: serveDist }, callback).",
-  "Avoid raw chromium.launch() with the bundled browser or a direct /usr/bin/chromium-browser launch. Snap Chromium cannot write to a hidden TMPDIR under $HOME.",
-  "3. Check the invariants: counts agree everywhere they're shown; exactly one selected row; breadcrumb = selected row = open agent; expanded projects share one shape; no agent listed more than twice on screen; nothing that explains WHY is truncated.",
-  "4. Only after you see a symptom, read code to name the cause (file:line).",
-  "5. Report: status table vs the previous round, then findings ranked critical/major/minor, each with job hurt, evidence, fix, files, effort. Question the spec when the spec is the problem. Put owner decisions in an \"Owner decisions\" section with a recommendation; never decide them.",
+  "1. Read the repo's UX job list (if present) and the previous round's doc. Do NOT read the unit's plan until after your first pass.",
+  "2. Drive the app's main flows at the target viewports (dark and light if supported) and screenshot each.",
+  "3. Only after you see a symptom, read code to name the cause (file:line).",
+  "4. Report: status table vs the previous round, then findings ranked critical/major/minor, each with job hurt, evidence, fix, files, effort. Question the spec when the spec is the problem. Put owner decisions in an \"Owner decisions\" section with a recommendation; never decide them.",
   GATE_JUSTIFICATION_NOTE,
   "Verdict line: PASS only if no critical or major finding is open for the area under review. End the message with one typed line on its own: `PASS|FAIL H/M/L <full tip sha>`, counting critical as high. Findings go to the owning lane as inbox cards. Art Director stays for pixel art and art-heavy screens; you judge UX flows.",
 ].join("\n");

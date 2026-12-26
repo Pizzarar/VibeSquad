@@ -711,7 +711,22 @@ export const BRAINSTORM_PACK = [
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
   PROMISE_FENCE_RULE,
   CONFERENCE_FENCE_RULE,
-  "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
+].join("\n");
+
+/** VibeSquad-only visual, UI/UX phase and UX Reviewer rules (never sent to other teams). */
+export const VS_ART_STYLE_RULE =
+  "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.";
+
+export const VS_UI_UX_PHASE_RULE =
+  "- Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end, and are not done while it has a critical or major finding open. Spawn their Implement with label `vs.ui-phase=1`.";
+
+export const VS_UX_REVIEW_RULES = [
+  "VibeSquad UX Review specifics:",
+  "- Job list: docs/UX_REVIEW.md §1.3.",
+  "- Run the app with ?demo at 3200x1800 (the owner's 4K at 120%), then 1920x1080, dark and light. Drive the standard sequences: open project A then B; Ctrl+J into another project; open a Needs-you item; deep-link ?agent=; expand two projects; open a worker; 10+ alerts. Screenshot each.",
+  "- For browser screenshots, use scripts/ui-overlap/env.mjs. Use resolvePlaywright({ npx: true }) and withBrowserSession({ chromium, exe: findBrowser(), serve: serveDist }, callback).",
+  "- Avoid raw chromium.launch() with the bundled browser or a direct /usr/bin/chromium-browser launch. Snap Chromium cannot write to a hidden TMPDIR under $HOME.",
+  "- Invariants: counts agree everywhere they're shown; exactly one selected row; breadcrumb = selected row = open agent; expanded projects share one shape; no agent listed more than twice on screen; nothing that explains WHY is truncated.",
 ].join("\n");
 
 /** Appended to the Buddy pack only for the Squad's hub Buddy (RiffBot; isHubLane contract). Team Buddies never get it. */
@@ -781,7 +796,6 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- Never ask the owner to start, repeat or approve a review. Fix and re-review until you judge the work usable.",
     "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
     "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files, junction gaps, flaky tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
-    "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
   ].join("\n");
 }
 
@@ -807,6 +821,7 @@ interface TeamDef {
   name?: string;
   vibeMode?: boolean;
   studioEnabled?: boolean;
+  gameProject?: boolean;
   lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
   paths?: string[];
 }
@@ -2315,10 +2330,35 @@ export function firstDispatchMetricText(
 
 const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
-export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false, workerPrefixArm = ""): string {
+export function injectedPrefix(
+  role: string,
+  cwd: string,
+  vibeMode: boolean | "lane" = false,
+  isHub = false,
+  fromLane = false,
+  studioEnabled = false,
+  workerPrefixArm = "",
+  opts?: { teamId?: string; gameProject?: boolean; roleKey?: string },
+): string {
+  let teamId = opts?.teamId ?? "";
+  if (!teamId && cwd) {
+    try {
+      teamId = resolveByCwd(cwd, loadTeams())?.team ?? "";
+    } catch {
+      teamId = "";
+    }
+  }
+  const isVibeSquad = teamId.toLowerCase() === "vibesquad";
+  const roleKey = String(opts?.roleKey ?? "").toLowerCase();
+  const vsArt = isVibeSquad && (role === "lead" || role === "brainstorm" || roleKey === "art-director" || roleKey === "art-painter");
+  const vsUiPhase = isVibeSquad && role === "lead";
+  const vsUxReview = isVibeSquad && roleKey === "ux-review";
   return [
     role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
+    vsArt && VS_ART_STYLE_RULE,
+    vsUiPhase && VS_UI_UX_PHASE_RULE,
+    vsUxReview && VS_UX_REVIEW_RULES,
     (role === "lead" || role === "brainstorm") && formatSkillIndex(listSkills({ cwd })),
     studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
@@ -5300,8 +5340,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...armLabels };
           changed = true;
         }
+        const spawnRoleKey = matchedProfile?.roleKey || lookupRole(requestedProfileName || matchedProfile?.name)?.key || "";
         const prefix = injectedPrefix(
           role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm || (trialUnit ? "core" : ""),
+          { teamId: spawnTeamId, gameProject: spawnTeam?.gameProject === true, roleKey: spawnRoleKey },
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;

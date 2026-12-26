@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "043e7492c06985465c47400415a6d08f6fcce969acd73d952630f4939cc1f66a"); // idea-3849 (leadContextNote() wording in server/lead-thresholds.mjs: healthy self-handoff refused, wedged (--reason)). Before: 093e6910 (w23-wakes-lows (1d793da83: SHARED_NOTE_PREFIX documents ASLEEP in `vs who lead`). Before: ae341977 (idea-3497 (3cf27d601: feature=<plain title> in leadFallbackPack spawn rule) + no-verdict-label (30d67942a: UX Reviewer verdict line asks for typed PASS|FAIL H/M/L <full tip sha>). Before: e476bca8 (no-verdict-label) / 3f6a0a68 (idea-3789: 5727484bc (vs task list|add|set). Before: ae88e6fd (idea-3761: 921b6d204 (drop review round-cap asks, add never-ask-owner review rule, trim two leadFallbackPack clauses for e2-lead-boot) + 476d8d8e4 (restore '; touch nothing else there.' in ## In flight rule). Before: c8cbaabc (idea-3396: lead-pack Full-suite slot line names the 2h background timeout. Before: e8205c3d (idea-3138 fu2 fix: lane-lead Routing note gets the vs.ui-phase=1 sentence; Overlord HUB line dropped. Before: d24d3604 (idea-3109: pack order only; per-profile prompts byte-identical to 94202ef7)))))))
+  assert.equal(hash.digest("hex"), "be94041f80b11cb71094f29e586bb96f95c885fd763b1a12ca15c330e2736015"); // rules-next item 3: move VS-only Hypnospace/Normal-mode UI/UX Review specifics out of global packs/profiles to team.id === "vibesquad" injection. Before: 043e7492c06985465c47400415a6d08f6fcce969acd73d952630f4939cc1f66a (idea-3849)
 });
 
 const eligible = {
