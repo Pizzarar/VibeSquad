@@ -605,3 +605,82 @@ test("React does not take any object with a title and content for a tab", (t) =>
   put("src/Icon.tsx", "export function Icon() { return <i />; }");
   assert.deepEqual(scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen").map(({ label }) => label), ["App"]);
 });
+
+test("folder-scoped scanning keeps project-relative paths, re-enables dead-end checks, and rejects unsafe folders", (t) => {
+  const { root, put } = fixture(t);
+  const outside = fixture(t);
+  outside.put("Outside.tsx", "export const Outside = () => <main />;");
+  put("alpha/AlphaScreen.tsx", "export const AlphaScreen = () => <main />;");
+  put("alpha/OtherView.tsx", "export const OtherView = () => <main />;");
+  put("beta/MenuScreen.tsx", "export const MenuScreen = () => <main />;");
+  put("beta/sub/SubMenuScreen.tsx", "export const SubMenuScreen = () => <main />;");
+  symlinkSync(outside.root, join(root, "escape"), "junction");
+
+  // Truncated whole-project scan lists top-level folders (skipping symlinks) and disables dead-end checks.
+  const whole = scanBlueprint(root, { maxFiles: 2, now: 100 });
+  assert.equal(whole.truncated, true);
+  assert.equal(whole.scopedFolder, undefined);
+  assert.deepEqual(whole.folders, ["alpha", "beta"]);
+  assert.deepEqual(whole.issues.filter(({ kind }) => kind === "dead-screen"), []);
+
+  // Scoped folder scan stays under the same cap, marks unlinked screens as folder-only, and keeps project-relative paths.
+  const alpha = scanBlueprint(root, { maxFiles: 2, folder: "alpha", now: 100 });
+  assert.equal(alpha.truncated, false);
+  assert.equal(alpha.scopedFolder, "alpha");
+  assert.equal(alpha.scopedLinks, "folder");
+  assert.equal(alpha.summary.screens, 2);
+  assert.equal(alpha.summary.deadScreens, 2);
+  assert.ok(alpha.issues.every((issue) => issue.message === "No link from inside this folder"));
+  assert.ok(alpha.nodes.every((node) => node.file.startsWith("alpha/")));
+
+  // "." resolves to the project root (no scopedFolder).
+  const rootDot = scanBlueprint(root, { folder: ".", now: 100 });
+  assert.equal(rootDot.scopedFolder, undefined);
+  assert.equal(rootDot.summary.screens, 4);
+
+  // Separate cache entries per folder and whole project (refreshing folder must not clobber whole cache).
+  assert.equal(scanBlueprint(root, { maxFiles: 2, folder: "alpha", now: 101 }).cached, true);
+  assert.equal(scanBlueprint(root, { maxFiles: 2, now: 101 }).cached, true);
+  put("alpha/ThirdScreen.tsx", "export const ThirdScreen = () => <main />;");
+  const alphaRefreshed = scanBlueprint(root, { maxFiles: 2, folder: "alpha", refresh: true, now: 102 });
+  assert.equal(alphaRefreshed.cached, false);
+  assert.equal(alphaRefreshed.truncated, true);
+  assert.equal(scanBlueprint(root, { maxFiles: 2, now: 102 }).cached, true);
+  const beta = scanBlueprint(root, { maxFiles: 2, folder: "beta", now: 102 });
+  assert.equal(beta.cached, false);
+  assert.equal(beta.scopedFolder, "beta");
+  assert.equal(beta.scopedLinks, "folder");
+  assert.deepEqual(beta.folders, ["beta/sub"]);
+
+  for (const bad of ["../outside", "/etc", "escape", "alpha/AlphaScreen.tsx", ".git", "alpha/.git", "alpha\0bad", "C:/Windows", "C:\\Windows"]) {
+    assert.throws(() => scanBlueprint(root, { folder: bad }), JSON.stringify(bad));
+  }
+});
+
+test("cross-folder links prevent false dead ends when whole-project links fit under the cap", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", 'import { TargetScreen } from "../dest/TargetScreen";\nexport default function App() { return <TargetScreen />; }');
+  put("dest/TargetScreen.tsx", "export function TargetScreen() { return <main />; }");
+  put("extra/One.tsx", "export function One() { return <main />; }");
+  put("extra/Two.tsx", "export function Two() { return <main />; }");
+
+  // Full cap: whole project fits, so TargetScreen is linked from src/App.tsx and is NOT a dead end.
+  const checked = scanBlueprint(root, { folder: "dest", now: 200 });
+  validateGraph(checked);
+  assert.equal(checked.scopedFolder, "dest");
+  assert.equal(checked.scopedLinks, "project");
+  assert.equal(checked.summary.screens, 1);
+  assert.equal(checked.summary.deadScreens, 0);
+  const target = checked.nodes.find((node) => node.label === "TargetScreen");
+  assert.equal(target.status, "ok");
+  assert.equal(target.meta?.externalIncoming, true);
+  assert.deepEqual(target.meta?.externalFrom, ["App"]);
+
+  // Tight cap: whole project is truncated, so dest/ only checks links inside dest/ and marks scopedLinks="folder".
+  const folderOnly = scanBlueprint(root, { maxFiles: 2, folder: "dest", now: 200 });
+  validateGraph(folderOnly);
+  assert.equal(folderOnly.scopedFolder, "dest");
+  assert.equal(folderOnly.scopedLinks, "folder");
+  assert.equal(folderOnly.summary.deadScreens, 1);
+  assert.equal(folderOnly.issues[0].message, "No link from inside this folder");
+});
