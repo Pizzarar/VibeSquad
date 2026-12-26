@@ -146,7 +146,7 @@ export type SchedulerLaneNextUnit = {
   inRunningVersion?: boolean | "unknown";
 };
 /** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
-export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
+export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; feature?: string; needsOwner?: boolean };
 /** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
 export type TimelineHistoryUnit = {
   unit: string;
@@ -269,8 +269,14 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawBlocked && typeof rawBlocked === "object" && !Array.isArray(rawBlocked)) {
     for (const [lane, units] of Object.entries(rawBlocked)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneBlockedUnit => !!u && typeof u.id === "string" && !!u.id
-        && typeof u.goal === "string").slice(0, 10).map(u => ({ id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",
-        ...(u.needsOwner === true ? { needsOwner: true } : {}) })) : [];
+        && typeof u.goal === "string").slice(0, 10).map(u => {
+          const feature = typeof u.feature === "string" ? u.feature.trim() : "";
+          return {
+            id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",
+            ...(feature ? { feature } : {}),
+            ...(u.needsOwner === true ? { needsOwner: true } : {}),
+          };
+        }) : [];
       if (kept.length) laneBlocked[lane] = kept;
     }
   }

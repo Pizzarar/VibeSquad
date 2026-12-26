@@ -10,11 +10,12 @@ import { execFileSync } from "node:child_process";
 import { schedulerStatus, createWork, retireWork } from "../server/studio-scheduler.mjs";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import { buildTimelineBoard, codeReason, NO_REASON_RECORDED } from "../src/timelineBoardLogic.ts";
-import { countNotes, laneUrgency, layoutBoard, sortBlocked } from "../src/timelineBoardLayout.ts";
+import { countNotes, laneUrgency, layoutBoard, sortBlocked, waitingGroups } from "../src/timelineBoardLayout.ts";
 import { buildFeatureTimeline } from "../src/featureTimelineLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { groupFeatures, groupCategory } from "../src/featureGroups.ts";
 import { buildCalmTimeline } from "../src/featureTimelineCalm.ts";
+import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
 
 const NOW = Date.parse("2026-12-26T10:00:00.000Z");
 const P = "vibesquad";
@@ -180,7 +181,7 @@ test("idea-3156 + idea-3420 end-to-end: server emits laneBlocked (real-first, ca
   assert.equal(board.totals.blocked, 2);
   const notes = countNotes(board);
   assert.equal(notes.needYou, 0, "holds and retired needs-owner work do not raise needYou");
-  assert.equal(notes.holds, 14, "9 listed holds + 5 overflow holds");
+  assert.equal(notes.waiting, 14, "9 listed holds + 5 overflow holds");
 
   const retiredCard = solidLane.blocked.find((i) => i.workId === wRet.workId);
   assert.ok(retiredCard);
@@ -192,8 +193,8 @@ test("idea-3156 + idea-3420 end-to-end: server emits laneBlocked (real-first, ca
   // Board ordering: active lane beats holds; inside solid, real failure beats holds
   const activeLane = board.lanes.find((l) => l.laneId === "active-lane");
   assert.ok(laneUrgency(activeLane) < laneUrgency(solidLane));
-  const holdOnlyLane = { ...solidLane, blocked: holdItems, blockedMore: 0, holdsMore: 5 };
-  assert.equal(laneUrgency(holdOnlyLane), 4, "holds-only lane has coming urgency, never blocks active or real errors");
+  const holdOnlyLane = { ...solidLane, active: [], coming: [], blocked: holdItems, blockedMore: 0, holdsMore: 5, waitingCount: 14, quiet: true };
+  assert.equal(laneUrgency(holdOnlyLane), 5, "holds-only lane stays quiet in the idle fold, never blocks active or real errors");
   assert.equal(layoutBoard({ ...board, lanes: [holdOnlyLane] }, "blocked").lanes.length, 0, "holds-only lane is excluded by Blocked filter");
   const sorted = sortBlocked(solidLane.blocked);
   assert.ok(sorted.indexOf(realItem) < sorted.indexOf(holdItems[0]), "real failure sorts ahead of holds");
@@ -236,4 +237,151 @@ test("idea-3156 + idea-3420 end-to-end: server emits laneBlocked (real-first, ca
   const calm = buildCalmTimeline(groups, (key) => timing.rows[key]);
   assert.equal(calm.counts.waiting, 0);
   assert.equal(calm.counts.frozen, 2, "only real-fail-01 + retired wave unit count as frozen (never 14 holds)");
+});
+
+test("holds fix pass: feature titles emitted, duplicate ids deduped, no raw goal titles, hold-only lanes stay quiet, counts match laneBlockedTotal", async (t) => {
+  const home = mkTempDir("vs-w26-holds-fix-home-");
+  const repo = mkTempDir("vs-w26-holds-fix-repo-");
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+  initGitRepo(repo);
+
+  const mkUnits = (dirName, units) => {
+    const dir = path.join(repo, "docs", "lanes", dirName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "TASKS.json"), JSON.stringify({ laneId: dirName, updatedAt: "2026-12-26T09:50:00.000Z", units }));
+  };
+  mkUnits("art-direction", [
+    { id: "dup-1", goal: "Duplicate hold entry one", status: "blocked" },
+    { id: "dup-1", goal: "Duplicate hold entry one", status: "blocked" },
+    { id: "idea-no-feat", goal: "idea-2704: raw dev note landed 8f73f095 (do not show as title)", status: "blocked" },
+  ]);
+  mkUnits("solid", [
+    { id: "s-feat-1", goal: "HELD until 0.5 publishes. Approved by Hub74; briefs/U3741.md", status: "blocked", feature: "Work through the saved ideas" },
+    { id: "s-feat-2", goal: "After batch-2 lands: raw dev note", status: "blocked", feature: "Work through the saved ideas" },
+  ]);
+
+  const teamsConfig = {
+    teams: [{
+      id: P,
+      name: "VibeSquad",
+      paths: [repo],
+      lanes: [
+        { id: "art-direction", name: "Art direction" },
+        { id: "solid", name: "Solid" },
+      ],
+    }],
+  };
+  const opts = { homeDir: home, rootDir: repo, teamsConfig, project: P };
+  const rawStatus = schedulerStatus(opts);
+
+  // Server emits feature and deduplicates duplicate blocked unit ids.
+  assert.equal(rawStatus.laneBlockedTotal?.[`${P}/art-direction`], 2, "duplicate dup-1 counted once");
+  assert.equal(rawStatus.laneBlocked?.[`${P}/art-direction`]?.length, 2);
+  assert.equal(rawStatus.laneBlocked?.[`${P}/solid`]?.[0]?.feature, "Work through the saved ideas");
+
+  const status = parseSchedulerStatus(rawStatus);
+  assert.equal(status.laneBlocked?.[`${P}/solid`]?.[0]?.feature, "Work through the saved ideas");
+
+  const views = [{
+    team: { id: P, name: "VibeSquad", lanes: [{ id: "art-direction", name: "Art direction" }, { id: "solid", name: "Solid" }] },
+    lanes: [
+      { lane: { id: "art-direction", name: "Art direction" }, members: [] },
+      {
+        lane: { id: "solid", name: "Solid" },
+        members: [{
+          kind: "worker", agentType: "implement",
+          agent: { id: "ag-s1", title: "Live work", status: "running", createdAt: "2026-12-26T09:30:00.000Z", activeTurn: { startedAt: "2026-12-26T09:55:00.000Z" }, labels: { role: "worker", profile: "Implement", lane: "solid" } },
+        }],
+      },
+    ],
+    members: [],
+  }];
+
+  const board = buildTimelineBoard({ status, projectId: P, pending: [], views });
+  const artLane = board.lanes.find(l => l.laneId === "art-direction");
+  const solidLane = board.lanes.find(l => l.laneId === "solid");
+  assert.equal(artLane.quiet, true, "hold-only lane stays in idle/quiet fold, not full board row");
+  assert.equal(artLane.waitingCount, 2);
+  assert.equal(solidLane.quiet, false);
+  assert.equal(solidLane.waitingCount, 2);
+
+  // No raw goal text in board item title; full goal preserved in fullGoal for details only.
+  for (const h of solidLane.blocked.filter(i => i.hold)) {
+    assert.equal(h.title, "Work through the saved ideas");
+    assert.ok(!/Hub74|briefs\/U3741/.test(h.title));
+    assert.ok(h.fullGoal && h.fullGoal.length > 0);
+  }
+  for (const h of artLane.blocked.filter(i => i.hold)) {
+    assert.equal(h.title, "Art direction waiting");
+    assert.ok(!/idea-2704|8f73f095|Duplicate hold/.test(h.title));
+  }
+
+  // waitingGroups adds up to lane.waitingCount and groups same feature title into one row with count.
+  const solidGroups = waitingGroups(solidLane);
+  assert.equal(solidGroups.groups.length, 1);
+  assert.equal(solidGroups.groups[0].label, "Work through the saved ideas");
+  assert.equal(solidGroups.groups[0].count, 2);
+  assert.equal(solidGroups.groups.reduce((s, g) => s + g.count, 0) + solidGroups.more, solidLane.waitingCount);
+
+  const notes = countNotes(board);
+  assert.equal(notes.waiting, 4, "header waiting count = sum of lane.waitingCount across visible + quiet lanes");
+
+  // Layout keeps hold-only lane in quiet fold.
+  const lay = layoutBoard(board, null);
+  assert.deepEqual(lay.lanes.map(l => l.laneId), ["solid"]);
+  assert.deepEqual(lay.quiet.map(l => l.laneId), ["art-direction"]);
+
+  // Feature list quiet rows: no raw goal text, no "Unnamed work".
+  const tl = buildFeatureTimeline({ status, projectId: P, pending: [], views, now: NOW });
+  for (const r of tl.quiet.filter(x => x.hold)) {
+    assert.notEqual(r.name, "Unnamed work");
+    assert.ok(!/idea-2704|8f73f095|Hub74|briefs\/U3741|raw dev note/.test(r.name), `raw goal leaked into name: ${r.name}`);
+  }
+
+  // Calm "other jobs": no raw goal text, no "Unnamed work", grouped by lane for unfeatured holds.
+  const timing = buildFeatureTimelineTiming({ status, projectId: P, pending: [], views, now: NOW });
+  const groups = groupFeatures(timing, { status, projectId: P, views });
+  const calm = buildCalmTimeline(groups, k => timing.rows[k]);
+  for (const g of calm.unmatched) {
+    assert.notEqual(g.displayTitle, "Unnamed work");
+    assert.ok(!/idea-2704|8f73f095|Duplicate hold/.test(g.displayTitle), `raw goal leaked into calm unmatched: ${g.displayTitle}`);
+  }
+});
+
+test("featureDetailLogic: retired.reason with 'CODE: text' decodes the code like the board", () => {
+  const mkDetail = (reason) => {
+    const work = {
+      workId: "w-ret-code-text",
+      project: P,
+      lane: "solid",
+      state: "parked",
+      parkedAt: "2026-12-26T09:50:00.000Z",
+      retired: {
+        outcome: "needs-owner",
+        reason,
+        ts: "2026-12-26T09:50:00.000Z",
+      },
+    };
+    return buildFeatureDetailModel({
+      featureKey: `work:${work.workId}`,
+      status: { projects: {}, work: [work] },
+      projectId: P,
+      pending: [],
+      view: { team: { id: P, name: "VibeSquad", lanes: [{ id: "solid", name: "Solid" }] }, lanes: [{ lane: { id: "solid", name: "Solid" }, members: [] }], members: [] },
+      now: NOW,
+      live: true,
+    });
+  };
+  const known = mkDetail("PROMISE_UNAUTHORIZED: authorize Promise proposal:p1 on the Desk, then reset");
+  assert.ok(known.found, "detail found");
+  const knownText = known.events.map(e => e.text).join(" | ");
+  assert.match(knownText, /Stopped: Its plan was not approved yet/);
+
+  const custom = mkDetail("CUSTOM_GATE: waiting for linux runner");
+  assert.ok(custom.found);
+  const customText = custom.events.map(e => e.text).join(" | ");
+  assert.match(customText, /Stopped: Waiting for linux runner/);
 });

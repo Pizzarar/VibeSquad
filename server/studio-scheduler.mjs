@@ -758,10 +758,12 @@ function blockedUnitReason(u) {
 }
 function blockedUnitRow(u) {
   const reason = blockedUnitReason(u);
+  const feature = linkText(u.feature);
   return {
     id: String(u.id ?? ""),
     goal: String(u.goal ?? "").slice(0, GOAL_MAX),
     reason,
+    ...(feature ? { feature } : {}),
     ...(u.needsOwner === true ? { needsOwner: true } : {}),
   };
 }
@@ -818,10 +820,19 @@ function listLaneUnits(cfg, opts) {
       const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
-      // idea-3156: status=blocked units only, real blocked units (reason or needsOwner) ordered before planned holds so clients know overflow is holds.
+      // idea-3156: status=blocked units only, deduplicated by id (real blocked kept over hold if repeated), real before holds so clients know overflow is holds.
       const blocked = all.filter(u => u && typeof u === "object" && String(u.id ?? "").trim() && String(u.status ?? "").trim().toLowerCase() === "blocked");
       if (blocked.length) {
-        const rows = blocked.map(blockedUnitRow);
+        const byId = new Map();
+        for (const u of blocked) {
+          const row = blockedUnitRow(u);
+          const idLow = row.id.trim().toLowerCase();
+          const prev = byId.get(idLow);
+          const isReal = row.reason !== null || row.needsOwner === true;
+          const prevReal = prev ? (prev.reason !== null || prev.needsOwner === true) : false;
+          if (!prev || (isReal && !prevReal)) byId.set(idLow, row);
+        }
+        const rows = [...byId.values()];
         const real = rows.filter(u => u.reason !== null || u.needsOwner === true);
         const holds = rows.filter(u => u.reason === null && u.needsOwner !== true);
         laneBlockedTotal[key] = rows.length;

@@ -802,10 +802,11 @@ Usage:
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [@<lane>] [--lane <lane>] [--json]
-  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]
     A new unit; refuses an id that exists.
-  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
+    --reason: why a blocked unit is blocked (cleared when leaving blocked or with --reason "").
     vs task @<lane> list|add|set ... and vs task list|add|set @<lane> ... are short for --lane <lane>.
   vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
@@ -3571,7 +3572,7 @@ function commandSpec(flags) {
   throw new Error(`unknown spec subcommand "${sub}". Use: vs spec show | write`);
 }
 
-const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]';
+const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]';
 
 function sameTaskLane(a, b, preferTeamId = "") {
   const hitA = findLane(a, preferTeamId);
@@ -3641,6 +3642,7 @@ function commandTask(flags) {
     if (flags.branch !== undefined) patch.branch = String(flags.branch);
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
+    if (flags.reason !== undefined) patch.reason = String(flags.reason);
 
     const identity = resolveIdentity(flags);
     const rootDir = LANE_SPEC_ROOT;

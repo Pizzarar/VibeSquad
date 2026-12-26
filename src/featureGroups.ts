@@ -135,6 +135,9 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
 
   // --- What is recorded -------------------------------------------------------------------------------------------------------------
   const view = extra.views?.find(v => low(v.team.id) === project);
+  const laneNameById = new Map<string, string>();
+  for (const def of view?.team.lanes ?? []) laneNameById.set(low(def.id), clean(def.name) || def.id);
+  const laneLabel = (id: string) => laneNameById.get(low(id)) || id;
   const workers = new Map<string, Member>();
   const visible = new Set<string>();
   const hiddenLanes = new Set<string>();
@@ -227,10 +230,37 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   }
   const works = new Map((status?.work ?? []).filter(w => low(w.project) === project).map(w => [low(w.workId), w]));
   for (const [id, w] of works) if (!promiseOfWork.has(id) && promiseKey(w.promiseRef)) promiseOfWork.set(id, promiseKey(w.promiseRef));
+  const blockedHoldIds = new Map<string, { lane: string; feature: string; goal: string }>();
+  const overflowIsHoldLanes = new Set<string>();
+  const blockedByLaneUnit = new Map<string, SchedulerLaneBlockedUnit>();
+  for (const [k, units] of Object.entries(status?.laneBlocked ?? {})) {
+    const lane = low(k).slice(project.length + 1);
+    if (!lane || !low(k).startsWith(`${project}/`)) continue;
+    const list = units ?? [];
+    for (const u of list) {
+      if (!u?.id) continue;
+      blockedByLaneUnit.set(`${lane}/${low(u.id)}`, u);
+      if (isBlockedUnitHold(u)) {
+        blockedHoldIds.set(low(u.id), { lane, feature: featTitle(u.feature), goal: clean(u.goal) });
+      }
+    }
+    // Server orders real blocked units ahead of planned holds before capping at 10; unlisted units in a capped slice with holds are holds.
+    if (list.length >= LANE_BLOCKED_CAP && list.some(u => !!u?.id && isBlockedUnitHold(u))) overflowIsHoldLanes.add(lane);
+  }
   const planned = new Map<string, string>();
   for (const src of [status?.laneBlocked, status?.laneNext, status?.laneFeatureUnits]) {
-    for (const [lane, units] of Object.entries(src ?? {})) {
-      if (low(lane).startsWith(`${project}/`)) for (const u of units ?? []) if (low(u?.id) && !planned.has(low(u.id))) planned.set(low(u.id), featureName(u.goal));
+    for (const [laneKey, units] of Object.entries(src ?? {})) {
+      if (!low(laneKey).startsWith(`${project}/`)) continue;
+      const laneId = low(laneKey).slice(project.length + 1);
+      for (const u of units ?? []) {
+        const uid = low(u?.id);
+        if (!uid || planned.has(uid)) continue;
+        if (src === status?.laneBlocked && isBlockedUnitHold(u as SchedulerLaneBlockedUnit)) {
+          planned.set(uid, featTitle((u as SchedulerLaneBlockedUnit).feature) || `${laneLabel(laneId)} waiting`);
+        } else {
+          planned.set(uid, featureName(u.goal));
+        }
+      }
     }
   }
 
@@ -590,16 +620,6 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     d.openPromise ||= !!d.promise && openPromises.has(d.promise);
     if (!d.feature) { d.feature = l.feature; d.featureTitle = l.featureTitle; }
   }
-  const blockedByLaneUnit = new Map<string, SchedulerLaneBlockedUnit>();
-  const overflowIsHoldLanes = new Set<string>();
-  for (const [k, units] of Object.entries(status?.laneBlocked ?? {})) {
-    const lane = low(k).slice(project.length + 1);
-    if (!lane || !low(k).startsWith(`${project}/`)) continue;
-    const list = units ?? [];
-    for (const u of list) if (u?.id) blockedByLaneUnit.set(`${lane}/${low(u.id)}`, u);
-    // Server orders real blocked units ahead of planned holds before capping at 10; unlisted units in a capped slice with holds are holds.
-    if (list.length >= LANE_BLOCKED_CAP && list.some(u => !!u?.id && isBlockedUnitHold(u))) overflowIsHoldLanes.add(lane);
-  }
   const isPlannedHold = (p: Planned): boolean => {
     const lane = low(p.key.split(":")[1]);
     const entry = blockedByLaneUnit.get(`${lane}/${p.id}`);
@@ -612,7 +632,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       : (landedUnit(p.id, p) || (p.branch ? landedUnit(canonical(p.branch), p) : false));
     const noCode = !isLive && p.codeState === "missing" && !unitHasRecordedCode(p.id, p.branch);
     const done: PieceState = isLive ? "live" : noCode ? "doneNoCode" : "built";
-    const blockedState: PieceState = isPlannedHold(p) ? "idle" : "frozen";
+    const hold = p.status === "blocked" && isPlannedHold(p);
+    const blockedState: PieceState = hold ? "idle" : "frozen";
     const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? blockedState : p.status === "running" ? "idle" : "notStarted";
     const l = linkOfUnit(byUnit.get(p.id) ?? []);
     const worked = p.status === "done" ? drafts.find(d => d.unit === p.id && !isPlanKey(d.key)) : undefined;
@@ -621,7 +642,9 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
       return;
     }
     const prom = (promiseOfWork.get(p.id) ?? "") || l.promise;
-    put({ key: p.key, title: p.goal || featureName(p.id) || p.id, state, rowKey: null, agentIds: [], actionableItems: [], unit: p.id, summary: false,
+    const laneId = low(p.key.split(":")[1]);
+    const pieceTitle = hold ? (p.featureTitle || `${laneLabel(laneId)} waiting`) : (p.goal || featureName(p.id) || p.id);
+    put({ key: p.key, title: pieceTitle, state, rowKey: null, agentIds: [], actionableItems: [], unit: p.id, summary: false,
       promise: prom, openPromise: !!prom && openPromises.has(prom), feature: p.feature, featureTitle: p.featureTitle });
   };
   const featured = plan.filter(p => p.feature);
@@ -899,6 +922,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
               return rawTitle;
             })()]
           : d.feature ? [`feature:${d.feature}`, "feature", d.featureTitle]
+          : d.unit && blockedHoldIds.has(d.unit) && !blockedHoldIds.get(d.unit)!.feature
+            ? [`hold-lane:${blockedHoldIds.get(d.unit)!.lane}`, "single", `${laneLabel(blockedHoldIds.get(d.unit)!.lane)} waiting`]
           : d.unit && planned.has(d.unit) ? [`plan:${d.unit}`, "plan", planned.get(d.unit)!]
           : [`single:${d.key}`, "single", ""];
     const b = buckets.get(key) ?? { by, title: title || d.title, pieces: [] };

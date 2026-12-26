@@ -157,9 +157,9 @@ function plainCheckpoint(summary: string, actor: string | undefined): string {
 }
 
 /** The scheduler closes a work item with one outcome word and sometimes a code. */
-function plainOutcome(outcome: string, code?: string | null): string {
+function plainOutcome(outcome: string, code?: string | null, detail?: string | null): string {
   if (/^(landed|done|merged)$/i.test(outcome)) return "Finished";
-  if (code) return `Stopped: ${plainOwnerReason(code, code, { askOpen: false })}`;
+  if (code) return `Stopped: ${plainOwnerReason(detail ? `${code} · ${detail}` : code, code, { askOpen: false })}`;
   if (/^needs-owner$/i.test(outcome)) return "Stopped, needs you";
   return outcome ? `Stopped (${outcome.replace(/[-_]+/g, " ")})` : "Stopped";
 }
@@ -257,7 +257,12 @@ function buildEventsForWork(
     if (w.publish?.finishedAt) push(parseMs(w.publish.finishedAt), "Published");
     if (w.retired?.ts) {
       const outcome = (w.retired.outcome ?? "").trim().toLowerCase();
-      push(parseMs(w.retired.ts), plainOutcome(outcome, w.retired.reason && /^[A-Z][A-Z0-9_]+$/.test(w.retired.reason) ? w.retired.reason : null));
+      const rawReason = (w.retired.reason ?? "").trim();
+      const rawCode = (w.retired.reasonCode ?? "").trim();
+      const m = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?::\s*(.*))?$/s.exec(rawReason);
+      const code = m?.[1] ?? (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(rawCode) ? rawCode : null);
+      const detail = m ? (m[2]?.trim() || null) : (code && rawReason && rawReason !== code ? rawReason : null);
+      push(parseMs(w.retired.ts), plainOutcome(outcome, code, detail));
     }
   }
 

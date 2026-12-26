@@ -39,6 +39,10 @@ export type BoardItem = {
   stopped?: true;
   /** Blocked lane unit only: a planned hold (no recorded error reason and not needsOwner), shown as waiting rather than errored. */
   hold?: true;
+  /** Hold unit only: the feature title recorded in TASKS.json (never raw goal text). */
+  feature?: string;
+  /** Hold unit only: full goal text, shown only inside opened details. */
+  fullGoal?: string;
   /** Blocked only: the original text when `reason` is a plain-language summary of a raw error. */
   rawReason?: string;
   reasonRecorded?: boolean;
@@ -68,7 +72,9 @@ export type BoardLane = {
   blockedMore: number;
   /** Overflow planned holds past the 10-item cap when the server sorted real blocked units ahead of holds. */
   holdsMore?: number;
-  /** All three lists empty. */
+  /** Total planned holds waiting in this lane (listed holds + holdsMore), matching laneBlockedTotal. */
+  waitingCount: number;
+  /** All active, real-blocked and coming lists empty (a hold-only lane stays quiet in the idle fold). */
   quiet: boolean;
 };
 export type BoardTotals = { active: number; blocked: number; coming: number };
@@ -106,6 +112,8 @@ const reasonOf = (raw: unknown) => {
 const GENERIC_REASON = /^(error|attention|finished|permission|failed)$/i;
 export const REASON_CLIP = 110;
 export const LANE_BLOCKED_CAP = 10;
+/** Plain fallback label for a hold unit with no recorded feature title (never raw goal text). */
+export const waitingLabel = (laneName: string) => `${clean(laneName) || "Lane"} waiting`;
 /** A lane unit with status=blocked and neither a recorded error reason nor needsOwner is a planned hold, not an error. */
 export function isBlockedUnitHold(unit: { reason?: string | null; needsOwner?: boolean }): boolean {
   return !clean(unit.reason) && unit.needsOwner !== true;
@@ -225,7 +233,7 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     const key = id.toLowerCase();
     let found = lanes.get(key);
     if (!found) {
-      found = { laneId: id, name: name || id, inRoster, hidden: false, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, quiet: true };
+      found = { laneId: id, name: name || id, inRoster, hidden: false, active: [], blocked: [], coming: [], recentlyFinished: [], blockedMore: 0, waitingCount: 0, quiet: true };
       lanes.set(key, found);
     }
     return found;
@@ -341,21 +349,29 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     }
   }
   // laneBlocked: blocked units the feed lists per lane (capped, real-first). Only this project's keys, case-insensitive, no bare-lane fallback.
-  const blockedListed = new Map<string, number>();
+  const blockedListed = new Map<string, Set<string>>();
   const blockedHasHold = new Set<string>();
+  const laneLabel = (laneId: string) => clean(registry.get(laneId.toLowerCase())?.name) || laneId;
   for (const [blockedKey, units] of Object.entries(status?.laneBlocked ?? {})) {
     if (!blockedKey.toLowerCase().startsWith(prefix) || blockedKey.length === prefix.length) continue;
     const laneId = blockedKey.slice(prefix.length);
     const laneLow = laneId.toLowerCase();
+    let seenIds = blockedListed.get(laneLow);
+    if (!seenIds) { seenIds = new Set(); blockedListed.set(laneLow, seenIds); }
     for (const unit of units ?? []) {
       if (!unit?.id) continue;
-      blockedListed.set(laneLow, (blockedListed.get(laneLow) ?? 0) + 1);
+      const idLow = unit.id.toLowerCase();
+      seenIds.add(idLow);
       const isHold = isBlockedUnitHold(unit);
       if (isHold) blockedHasHold.add(laneLow);
-      if (known.has(unit.id.toLowerCase())) continue;
+      if (known.has(idLow)) continue;
       if (isHold) {
+        const feat = clean(unit.feature);
+        const goal = clean(unit.goal).replace(/\s+/g, " ");
+        const title = feat || waitingLabel(laneLabel(laneId));
         items.push({ key: `blocked:${laneLow}:${unit.id}`, bucket: "blocked", source: "laneBlocked", lane: laneId,
-          title: clean(unit.goal) || unit.id, state: "waiting", hold: true, ...clipReason(unit.goal), reasonRecorded: true, waitsOn: "other" });
+          title, ...(feat ? { feature: feat } : {}), ...(goal ? { fullGoal: goal } : {}),
+          state: "waiting", hold: true, reason: title, reasonRecorded: true, waitsOn: "other" });
       } else {
         const parsed = reasonOf(unit.reason);
         const coded = parsed.reasonRecorded && !parsed.rawReason ? codeReason(clean(unit.reason)) : {};
@@ -383,22 +399,24 @@ export function buildTimelineBoard({ status, projectId, pending, views }: {
     if (!visible(id)) entry.recentlyFinished = [];
     if (!visible(id) && !entry.active.length && !entry.blocked.length && !entry.coming.length) { lanes.delete(id); continue; }
     if (!visible(id)) { entry.hidden = true; entry.name = registry.get(id)?.name ?? entry.name; }
-    entry.quiet = !entry.active.length && !entry.blocked.length && !entry.coming.length;
+    entry.quiet = !entry.active.length && !entry.blocked.some(i => !i.hold) && !entry.coming.length && !entry.blockedMore;
     entry.recentlyFinished.sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
   }
   // The feed's uncapped total per lane: items it counted but did not list. Each listed unit is counted once (never twice).
   for (const [totalKey, total] of Object.entries(status?.laneBlockedTotal ?? {})) {
     if (!totalKey.toLowerCase().startsWith(prefix) || totalKey.length === prefix.length) continue;
     const id = totalKey.slice(prefix.length).toLowerCase();
-    const listed = blockedListed.get(id) ?? 0;
+    const listed = blockedListed.get(id)?.size ?? 0;
     const more = Math.max(0, Math.floor(total) - listed);
     // The feed's overflow count carries no owner ask or scheduler state: it never revives or pads a hidden lane (same rule as keepsHiddenLane).
     if (!more || !visible(id)) continue;
     const target = lanes.get(id) ?? lane(totalKey.slice(prefix.length));
     // Server orders real blocked units before planned holds before capping at 10; when a capped slice contains holds, the unlisted tail is holds.
     if (listed >= LANE_BLOCKED_CAP && blockedHasHold.has(id)) target.holdsMore = (target.holdsMore ?? 0) + more;
-    else target.blockedMore = more;
-    target.quiet = false;
+    else { target.blockedMore = more; target.quiet = false; }
+  }
+  for (const entry of lanes.values()) {
+    entry.waitingCount = entry.blocked.filter(i => i.hold).length + (entry.holdsMore ?? 0);
   }
   const list = [...lanes.values()];
   // Agents: one set of distinct roster ids. A second row naming an agent, or a lead on five rows, is still one agent with its one role.

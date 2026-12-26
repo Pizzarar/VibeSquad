@@ -715,3 +715,48 @@ for (const [name, render] of [
     assert.ok(!out.includes("SECRET-RAW-TEXT"));
   });
 }
+
+test("vs task add|set --reason: stores on blocked, clears on leaving blocked or empty value, documented in help", () => {
+  const env = makeCliEnv();
+  try {
+    const help = env.run(["--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /vs task add[^\n]*--reason/);
+    assert.match(help.stdout, /vs task set[^\n]*--reason/);
+
+    // add blocked with reason
+    const added = env.run(["task", "add", "@feat-x", "u-blk", "--goal", "Check gate", "--status", "blocked", "--reason", "OPEN_FINDINGS: 2 majors", "--json"]);
+    assert.equal(added.status, 0, added.stderr);
+    const addedUnit = JSON.parse(added.stdout);
+    assert.equal(addedUnit.reason, "OPEN_FINDINGS: 2 majors");
+
+    // set non-empty reason while staying blocked
+    const updated = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "CI red on linux", "--json"]);
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.equal(JSON.parse(updated.stdout).reason, "CI red on linux");
+
+    // empty value clears reason
+    const cleared = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "", "--json"]);
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.equal(JSON.parse(cleared.stdout).reason, undefined);
+
+    // leaving blocked clears reason automatically
+    const reblk = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "Needs retry", "--json"]);
+    assert.equal(reblk.status, 0, reblk.stderr);
+    assert.equal(JSON.parse(reblk.stdout).reason, "Needs retry");
+
+    const resumed = env.run(["task", "set", "@feat-x", "u-blk", "--status", "running", "--json"]);
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.equal(JSON.parse(resumed.stdout).reason, undefined);
+    const persisted = readLaneTasks("squad", "feat-x", env.specRoot);
+    assert.equal(persisted.units.find(u => u.id === "u-blk")?.reason, undefined);
+    assert.equal(persisted.units.find(u => u.id === "u-blk")?.status, "running");
+
+    // adding a non-blocked unit with --reason does not persist a stale reason
+    const nonBlk = env.run(["task", "add", "@feat-x", "u-todo", "--goal", "Later", "--status", "todo", "--reason", "should clear", "--json"]);
+    assert.equal(nonBlk.status, 0, nonBlk.stderr);
+    assert.equal(JSON.parse(nonBlk.stdout).reason, undefined);
+  } finally {
+    env.cleanup();
+  }
+});

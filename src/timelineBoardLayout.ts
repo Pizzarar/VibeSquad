@@ -1,7 +1,7 @@
 // Timeline board layout rules (idea-3147 T2b): pure helpers between the data model (timelineBoardLogic) and the screen.
 // No React. A three-column view could reuse all of this and only swap the rendering.
 import { etClock } from "./etTime.ts";
-import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic.ts";
+import { waitingLabel, type BoardItem, type BoardLane, type BoardBucket, type TimelineBoard } from "./timelineBoardLogic.ts";
 
 export type BoardFilter = BoardBucket | null;
 export type TimelineViewMode = "features" | "board" | "waves";
@@ -46,13 +46,30 @@ export function agoText(ts: string | undefined | null, now: number): string | nu
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-/** Lower sorts first: every lane that waits on the owner (running ones first), then running lanes, then blocked-only, then coming/hold-only, then quiet. */
+/** Grouped waiting holds for a lane: same feature title shares one entry with a count; unfeatured holds use "<Lane> waiting". */
+export type WaitingGroup = { key: string; label: string; count: number; items: BoardItem[] };
+export function waitingGroups(lane: Pick<BoardLane, "name" | "blocked" | "holdsMore" | "waitingCount">): { groups: WaitingGroup[]; more: number } {
+  const byKey = new Map<string, WaitingGroup>();
+  for (const item of lane.blocked) {
+    if (!item.hold) continue;
+    const feat = (item.feature ?? "").trim();
+    const label = feat || waitingLabel(lane.name);
+    const key = feat ? `feat:${feat.toLowerCase()}` : "lane";
+    const cur = byKey.get(key);
+    if (cur) { cur.count += 1; cur.items.push(item); }
+    else byKey.set(key, { key, label, count: 1, items: [item] });
+  }
+  const groups = [...byKey.values()].sort((a, b) => (a.key === "lane" ? 1 : b.key === "lane" ? -1 : a.label.localeCompare(b.label, "en", { sensitivity: "base" })));
+  return { groups, more: lane.holdsMore ?? 0 };
+}
+
+/** Lower sorts first: every lane that waits on the owner (running ones first), then running lanes, then blocked-only, then coming, then hold-only/quiet. */
 export function laneUrgency(l: BoardLane): number {
   const needsOwner = l.blocked.some(i => i.waitsOn === "owner");
   if (needsOwner) return l.active.length ? 0 : 1;
   if (l.active.length) return 2;
   if (l.blocked.some(i => !i.hold) || l.blockedMore) return 3;
-  if (l.coming.length || l.blocked.length || l.holdsMore) return 4;
+  if (l.coming.length) return 4;
   return 5;
 }
 
@@ -159,25 +176,25 @@ export const BUCKET_LABEL: Record<BoardBucket, string> = { active: "Active", blo
 
 /** Facts under each count. Agent numbers come from the board's one distinct roster-id set, so the tile, the roles line and the folds agree. */
 export function countNotes(board: TimelineBoard) {
-  let noAgent = 0, needYou = 0, awaitingOk = 0, more = 0, holds = 0;
+  let noAgent = 0, needYou = 0, awaitingOk = 0, more = 0, waiting = 0;
   for (const l of board.lanes) {
     more += l.blockedMore;
-    holds += l.blocked.filter(i => i.hold).length + (l.holdsMore ?? 0);
+    waiting += l.waitingCount ?? (l.blocked.filter(i => i.hold).length + (l.holdsMore ?? 0));
     noAgent += l.active.filter(i => i.noConfirmedAgent).length;
     needYou += l.blocked.filter(i => i.waitsOn === "owner").length;
     awaitingOk += l.coming.filter(i => i.awaitingOwnerOk).length;
   }
   const { building, review, working, total, visibleLanes, hiddenLanes } = board.agents;
-  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more, holds };
+  return { building, review, working, agents: total, visibleLanes, hiddenAgents: hiddenLanes, noAgent, needYou, awaitingOk, moreBlocked: more, waiting };
 }
 
 /** Plain-language context for the "Ask about this" prefill. */
 export function itemContext(item: BoardItem, laneName: string, project: string, now: number, live = true): string {
   const kind = item.bucket === "active" ? (item.noConfirmedAgent && live ? "Active, no agent confirmed running" : live ? "Active" : "Active (last known)")
-    : item.bucket === "blocked" ? (item.hold ? (live ? "On hold (waiting)" : "On hold (last known)") : live ? "Blocked" : "Blocked (last known)")
+    : item.bucket === "blocked" ? (item.hold ? (live ? "Waiting" : "Waiting (last known)") : live ? "Blocked" : "Blocked (last known)")
     : live ? "Coming" : "Coming (last known)";
   const parts = [`${item.title} (lane ${laneName}, project ${project})`, kind];
-  if (item.bucket === "blocked" && item.reason) parts.push(`reason: ${item.reason}`);
+  if (item.bucket === "blocked" && (item.fullGoal || item.reason)) parts.push(`reason: ${item.fullGoal || item.reason}`);
   if (item.waitsOn === "owner") parts.push("waits on the owner");
   const ago = agoText(item.dispatchedAt, now);
   if (ago) parts.push(`dispatched ${ago}`);

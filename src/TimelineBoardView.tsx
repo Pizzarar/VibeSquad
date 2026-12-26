@@ -5,7 +5,7 @@ import { liveClaim, liveness } from "./workingSignalLogic";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { BoardItem, BoardLane, BoardBucket, TimelineBoard } from "./timelineBoardLogic";
 import { NO_LANE_ID } from "./timelineBoardLogic";
-import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
+import { agoText, BUCKET_LABEL, countNotes, feedStatus, foldLabel, foldSide, layoutBoard, needsOwner, resolveBoardSelection, sortBlocked, waitingGroups, type BoardFeedState, type BoardFilter } from "./timelineBoardLayout";
 import "./timelineBoardView.css";
 
 export type { BoardFeedState };
@@ -56,6 +56,28 @@ function FoldControl({ hidden, noAgent, expanded, noun, onToggle }: { hidden: nu
   </button>;
 }
 
+function WaitingFold({ lane, open, onToggle, compact = false }: { lane: BoardLane; open: boolean; onToggle: () => void; compact?: boolean }) {
+  const { groups, more } = waitingGroups(lane);
+  const count = lane.waitingCount;
+  if (count <= 0) return null;
+  return <div className={compact ? "tb-waiting tb-waiting-compact" : "tb-waiting"} data-open={open || undefined}>
+    <button type="button" className="tb-waiting-line" data-testid={`tb-waiting-${lane.laneId}`} aria-expanded={open} onClick={onToggle}>
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span> {count} waiting
+    </button>
+    {open && <ul className="tb-waiting-list" aria-label={`${lane.name} waiting`}>
+      {groups.map(g => <li key={g.key}>
+        <details className="tb-waiting-group">
+          <summary>{g.label}{g.count > 1 ? ` (${g.count})` : ""}</summary>
+          <ul className="tb-waiting-goals">
+            {g.items.map(it => <li key={it.key}>{it.fullGoal || "No details recorded"}</li>)}
+          </ul>
+        </details>
+      </li>)}
+      {more > 0 && <li className="tb-waiting-more">{more} more waiting</li>}
+    </ul>}
+  </div>;
+}
+
 function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }: {
   live: boolean; lane: BoardLane; filter: BoardFilter; now: number; selectedKey: string | null; onSelect: (item: BoardItem) => void;
   /** Which folded sides of this lane the owner opened. */
@@ -66,15 +88,16 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
   const shownFinished = finished.slice(0, 1);
   const pick = (item: BoardItem) => <ItemBar key={item.key} item={item} lane={lane} now={now} selected={selectedKey === item.key} onSelect={() => onSelect(item)} live={live} />;
   const needs = lane.blocked.some(i => i.waitsOn === "owner");
-  // Owner waits lead the blocked list; the sort is stable so the feed's order holds inside each group.
-  const blockedSorted = sortBlocked(lane.blocked);
+  // Real blocked items stay on top (owner waits first); planned holds collapse into one quiet "N waiting" line at the bottom.
+  const realBlocked = lane.blocked.filter(i => !i.hold);
+  const blockedSorted = sortBlocked(realBlocked);
   const act = foldSide(lane.active, open.has("active"));
   const blk = foldSide(blockedSorted, open.has("blocked"));
   const com = foldSide(lane.coming, open.has("coming"));
   const control = (side: string, hidden: number, noAgent: number, noun: string, total: number) => (hidden > 0 || (open.has(side) && total > 3)) &&
     <FoldControl hidden={hidden} noAgent={noAgent} expanded={open.has(side)} noun={noun} onToggle={() => onToggle(side)} />;
   const laneUnknown = !live;
-  return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={lane.blocked.some(i => !i.hold) || lane.blockedMore > 0 || undefined}>
+  return <div className="tb-lane" data-unknown={laneUnknown || undefined} data-lane={lane.laneId} data-urgent={needs || undefined} data-has-blocked={realBlocked.length > 0 || lane.blockedMore > 0 || undefined}>
     <div className="tb-name" title={`${lane.name}${lane.laneId === NO_LANE_ID ? "" : ` · @${lane.laneId}`}${lane.hidden ? " · hidden lane" : ""}`}>
       <b>{lane.name}</b>{lane.laneId !== NO_LANE_ID && <code>@{lane.laneId}</code>}
       {lane.hidden ? <small>hidden lane</small> : !lane.inRoster && lane.laneId !== NO_LANE_ID && <small>not in roster</small>}
@@ -91,11 +114,11 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live }
     </div>
     <div className="tb-right">
       {show("blocked") && blk.shown.map(pick)}
-      {show("blocked") && control("blocked", blk.hidden, 0, "blocked", lane.blocked.length)}
+      {show("blocked") && control("blocked", blk.hidden, 0, "blocked", realBlocked.length)}
       {show("blocked") && lane.blockedMore > 0 && <span className="tb-plain" title="The feed lists only the first blocked items for this lane">{lane.blockedMore} blocked {lane.blockedMore === 1 ? "item" : "items"} without details</span>}
-      {show("blocked") && lane.holdsMore ? <span className="tb-plain" title="Additional planned holds in this lane are not listed">{lane.holdsMore} more on hold</span> : null}
       {show("coming") && lane.coming.length > 0 && <div className="tb-coming">{com.shown.map(pick)}</div>}
       {show("coming") && control("coming", com.hidden, 0, "coming", lane.coming.length)}
+      {show("blocked") && lane.waitingCount > 0 && <WaitingFold lane={lane} open={open.has("waiting")} onToggle={() => onToggle("waiting")} />}
     </div>
   </div>;
 }
@@ -160,12 +183,13 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         : [...(activeParts.length ? activeParts : ["nothing running"]),
           ...(notes.hiddenAgents ? [`${notes.visibleLanes} in visible lanes · ${notes.hiddenAgents} in hidden lanes`] : []), ...(fs.known.active ? [] : [partialTag])] },
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
-        : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(notes.holds ? [`${notes.holds} on hold`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
+        : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(notes.waiting ? [`${notes.waiting} waiting`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
         : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
   ];
   const dash = (bucket: BoardBucket) => fs.waiting || !live || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = live && fs.known.active && fs.known.blocked && fs.known.coming;
+  const quietWaiting = layout.quiet.reduce((sum, l) => sum + (l.waitingCount ?? 0), 0);
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
       {asOf && <small className="tb-asof">{asOf}</small>}
@@ -187,12 +211,14 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>
       </ul>
       {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
-        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{quietWaiting ? ` · ${quietWaiting} waiting` : ""}{!allKnown ? " (part of the board did not load)" : ""} ·</span>
           : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"} hidden · status unknown ·`} />}
         <button type="button" aria-expanded={quietOpen} onClick={onQuietToggle}>{quietOpen ? "hide" : "show"}</button>
       </div>}
     </div>
-    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
+    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => l.waitingCount > 0
+      ? <li key={l.laneId} className="tb-quiet-wait" title={l.name}><span>{l.name}</span><WaitingFold lane={l} open={open.has(`${l.laneId}|waiting`)} onToggle={() => toggleSide(l.laneId, "waiting")} compact /></li>
+      : <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
     {fs.problems.length > 0 && <div className="tb-notice" role="alert">
       <span>{fs.problems.join(" ")}</span>
       <button type="button" onClick={onRetry}>Retry</button>
@@ -220,8 +246,8 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     </div>
     {shownSelection && <aside className="tb-detail" aria-label="Selected item">
       <div><strong title={shownSelection.item.title}>{shownSelection.item.title}</strong>
-        <span>{live ? "" : "last known, "}{shownSelection.laneName} · {shownSelection.item.hold ? "Waiting (on hold)" : BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
-        {shownSelection.item.bucket === "blocked" && <p>{live ? "" : "last known, "}{shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
+        <span>{live ? "" : "last known, "}{shownSelection.laneName} · {shownSelection.item.hold ? "Waiting" : BUCKET_LABEL[shownSelection.item.bucket]}{shownSelection.item.noConfirmedAgent && live ? " · no agent running" : ""}</span>
+        {shownSelection.item.bucket === "blocked" && <p>{live ? "" : "last known, "}{shownSelection.item.fullGoal || shownSelection.item.reason}{shownSelection.item.waitsOn === "owner" ? " · waits on you" : ""}</p>}
         {shownSelection.item.rawReason && <details><summary>Original error text</summary><p className="tb-raw">{clip(shownSelection.item.rawReason, 1200)}</p></details>}
         {agoText(shownSelection.item.dispatchedAt, now) && <p>Dispatched {agoText(shownSelection.item.dispatchedAt, now)}</p>}
         <small>{projectName}</small></div>

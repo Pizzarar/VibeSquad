@@ -583,6 +583,9 @@ html[data-vibe="boring"] .fx-state i, html[data-vibe="boring"] .fx .tl-build-pul
 .fx .fx-qcode { flex: none; color: var(--text-2); padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; font-size: 10px; }
 .fx-qlist li[data-coded] { grid-column: 1 / -1; }
 .fx-qlist li[data-coded] .fx-qi { white-space: normal; }
+.fx-qlist:has(li[data-hold]) { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.fx-qlist li[data-hold] .fx-qi { width: auto; white-space: normal; overflow: visible; text-overflow: clip; }
+.fx-qlist:has(li[data-hold]) li[data-coded] { flex: 1 0 100%; }
 .fx-qwhy { color: var(--text-3); font-size: 11.5px; }
 /* Round 2 (desk182): per-agent errors with their own Open/Dismiss, the Needs-you caption, light count contrast. */
 .fx-agent-err { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
