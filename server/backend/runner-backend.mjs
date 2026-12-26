@@ -1831,6 +1831,7 @@ export class RunnerBackend {
           err.winnerId = autoWinner.id;
           throw err;
         }
+        if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
         await this.unarchiveAgent(id, { caller: null });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;

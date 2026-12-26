@@ -8,6 +8,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadTeamsForInbox, readInboxCards, sendInboxCard, triageInboxCards, writeInboxCards } from "../server/inbox.mjs";
 import { resolveLeadWinner, whoCandidate } from "../server/identity.mjs";
+import { Runner } from "../runner/runner.mjs";
+import { createServer, writeDiscovery } from "../runner/server.mjs";
+import { RunnerClient } from "../server/backend/runner-client.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -282,4 +286,162 @@ test("idea-3682 item 6: inbox card records redirectedTo when auto-archived reviv
   const r = await sendInboxCard({ cardId: "rd1", baseHome: base, agentClient: client }, repoRoot);
   assert.equal(r.agentId, "bud-live-raced");
   assert.equal(readInboxCards(base)[0].deliveredTo, "bud-live-raced");
+});
+
+const parkableWakeAdapter = () => ({
+  canPark: true,
+  start({ emit, resume }) {
+    setImmediate(() => emit("session", { sessionId: resume ?? "sess-wake" }));
+    return {
+      send(text) {
+        emit("status", { status: "running" });
+        emit("output", { text: `got:${text.slice(0, 40)}` });
+        emit("turn_done", {});
+        emit("status", { status: "idle" });
+      },
+      cancel() {},
+      kill() {},
+    };
+  },
+});
+
+test("idea-3680: never wakes (old) titled or former-lead auto-archived agents in inbox send or backend revive", async (t) => {
+  const base = seed(t, [
+    { id: "old-lead-card", laneId: "bug-chaser" },
+    { id: "former-lead-card", laneId: "ui-bois" },
+    { id: "old-buddy-card", laneId: "empty-lane" },
+  ]);
+  const allAgents = [
+    agent("lead-old-title", "lead", "bug-chaser", {
+      title: "(old) Bug1 · retired",
+      status: "closed",
+      archivedAt: "2026-11-02T00:00:00Z",
+      labels: { role: "lead", team: "vibesquad", lane: "bug-chaser", "vs.auto-archived": "1" },
+    }),
+    agent("lead-former", "former-lead", "ui-bois", {
+      title: "UI1 · former",
+      status: "closed",
+      archivedAt: "2026-11-02T00:00:00Z",
+      labels: { role: "former-lead", team: "vibesquad", lane: "ui-bois", "vs.auto-archived": "1" },
+    }),
+    agent("bud-old-title", "brainstorm", "empty-lane", {
+      title: "(old) Buddy · retired",
+      status: "closed",
+      archivedAt: "2026-11-02T00:00:00Z",
+      labels: { role: "brainstorm", team: "vibesquad", lane: "empty-lane", "vs.auto-archived": "1" },
+    }),
+  ];
+  const sent = [];
+  const client = {
+    async fetchAgents(opts) {
+      const inc = Boolean(opts?.filter?.includeArchived);
+      const list = inc ? allAgents : allAgents.filter((a) => !a.archivedAt);
+      return { entries: list.map((a) => ({ agent: a })) };
+    },
+    async sendAgentPrompt(id, text) {
+      sent.push({ id, text });
+      return { ok: true };
+    },
+    async createAgent() { throw new Error("never create"); },
+  };
+  for (const cardId of ["old-lead-card", "former-lead-card", "old-buddy-card"]) {
+    await assert.rejects(
+      sendInboxCard({ cardId, baseHome: base, agentClient: client }, repoRoot),
+      /No live Buddy or lead/,
+      `${cardId} must not wake (old) or former-lead`,
+    );
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("idea-3680 races: concurrent cards wake one winning lead, restart mid-wake recovers, failed wake retries cleanly, (old) never revives", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "vs-inbox-wake-run-"));
+  const home = mkdtempSync(path.join(tmpdir(), "vs-inbox-wake-home-"));
+  const runner = new Runner({ dir, adapters: { claude: parkableWakeAdapter() } });
+  const server = createServer(runner, { token: "t" });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  writeDiscovery(home, { port: server.address().port, token: "t" });
+  const makeBackend = () => new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => "", hooks: false });
+  const backend = makeBackend();
+  t.after(() => {
+    runner.shutdown();
+    server.close();
+    server.closeAllConnections?.();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const mk = (lane, role, title, extraLabels = {}) =>
+    backend.createAgent({
+      config: { provider: "claude", model: "m", cwd: repoRoot, title },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane, role, ...extraLabels },
+      env: {},
+    });
+
+  // 1) Two auto-archived leads in bug-chaser (ord 1 and ord 2) + one (old) lead in empty-lane.
+  const lead1 = await mk("bug-chaser", "lead", "★ Bug1 · older", { ord: "1" });
+  const lead2 = await mk("bug-chaser", "lead", "★ Bug2 · winner", { ord: "2" });
+  const oldOnly = await mk("empty-lane", "lead", "(old) Empty1 · retired", { ord: "1" });
+  for (const a of [lead1, lead2, oldOnly]) {
+    await backend.waitForFinish(a.id, 2000);
+    await new Promise((r) => setTimeout(r, 20));
+    runner.park(a.id);
+    await backend.updateAgent(a.id, { labels: { "vs.auto-archived": "1" } }, { caller: null });
+    await backend.archiveAgent(a.id);
+  }
+
+  // Direct backend send to (old)-titled auto-archived lead with no live/valid winner must never revive it.
+  await assert.rejects(backend.sendAgentPrompt(oldOnly.id, "ping", { serverPing: true }), /not running/);
+  assert.ok((await backend.fetchAgent(oldOnly.id)).agent.archivedAt, "(old) lead must remain archived");
+
+  // 2) Two cards sent concurrently to bug-chaser: wakes ONLY lead2, delivers both, never leaves two live leads.
+  const base = seed(t, [
+    { id: "race-1", laneId: "bug-chaser" },
+    { id: "race-2", laneId: "bug-chaser" },
+    { id: "restart-1", laneId: "ui-bois" },
+    { id: "fail-1", laneId: "ui-bois" },
+  ]);
+  const [r1, r2] = await Promise.all([
+    sendInboxCard({ cardId: "race-1", baseHome: base, agentClient: backend }, repoRoot),
+    sendInboxCard({ cardId: "race-2", baseHome: base, agentClient: backend }, repoRoot),
+  ]);
+  assert.equal(r1.agentId, lead2.id);
+  assert.equal(r2.agentId, lead2.id);
+  const liveBugLeads = (await backend.listAgents()).filter((a) => !a.archivedAt && a.labels?.lane === "bug-chaser" && a.labels?.role === "lead");
+  assert.deepEqual(liveBugLeads.map((a) => a.id), [lead2.id], "only one live lead in bug-chaser");
+
+  // 3) Wake failure (unarchiveAgent throws) leaves card undelivered and retryable; next send succeeds.
+  const uiLead = await mk("ui-bois", "lead", "★ UI1 · lead", { ord: "1" });
+  await backend.waitForFinish(uiLead.id, 2000);
+  await new Promise((r) => setTimeout(r, 20));
+  runner.park(uiLead.id);
+  await backend.updateAgent(uiLead.id, { labels: { "vs.auto-archived": "1" } }, { caller: null });
+  await backend.archiveAgent(uiLead.id);
+
+  const flakyBackend = makeBackend();
+  const origUnarchive = flakyBackend.unarchiveAgent.bind(flakyBackend);
+  let failOnce = true;
+  flakyBackend.unarchiveAgent = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("simulated wake failure");
+    }
+    return origUnarchive(...args);
+  };
+  await assert.rejects(
+    sendInboxCard({ cardId: "fail-1", baseHome: base, agentClient: flakyBackend }, repoRoot),
+    /simulated wake failure/,
+  );
+  assert.equal(readInboxCards(base).find((c) => c.id === "fail-1").deliveredAt, undefined, "failed wake must not mark card delivered");
+
+  // 4) Server restart in the middle: agent unarchived on disk before card deliveredAt persisted; fresh backend recovers cleanly.
+  await backend.unarchiveAgent(uiLead.id, { caller: null });
+  const restartedBackend = makeBackend();
+  const rRestart = await sendInboxCard({ cardId: "restart-1", baseHome: base, agentClient: restartedBackend }, repoRoot);
+  assert.equal(rRestart.agentId, uiLead.id);
+  const rRetry = await sendInboxCard({ cardId: "fail-1", baseHome: base, agentClient: restartedBackend }, repoRoot);
+  assert.equal(rRetry.agentId, uiLead.id);
+  const liveUiLeads = (await restartedBackend.listAgents()).filter((a) => !a.archivedAt && a.labels?.lane === "ui-bois" && a.labels?.role === "lead");
+  assert.deepEqual(liveUiLeads.map((a) => a.id), [uiLead.id], "still one live lead in ui-bois after restart + retry");
 });
