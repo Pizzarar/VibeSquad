@@ -7,7 +7,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import {
   applyLiveUnreviewed, wordDiff, groupRows, filterRows, type ReviewGroup, searchEntities, speakerEntityKey,
   rowSubtitle, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass,
-  flattenReviewBlocks, findNextUncheckedEntry, countHiddenSearchMatches,
+  flattenReviewBlocks, findNextUncheckedEntry, countHiddenSearchMatches, formatReviewCountSummary,
   readAutoAdvance, writeAutoAdvance, readReviewMode, writeReviewMode, type ReviewMode,
   computeVirtualWindow, estimateRowOffset,
 } from "./storybookReview";
@@ -251,8 +251,8 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   // A bar/area/status filter counts text lines only (contracts have no bar), so its denominator is the line total, not all rows.
   const lineFiltered = areaFilter != null || entityFilter != null || statusFilter != null;
   const nLines = useMemo(() => liveRows.filter((r) => r.kind === "line").length, [liveRows]);
+  const nTotalContracts = useMemo(() => liveRows.filter((r) => r.kind === "contract").length, [liveRows]);
   const denom = lineFiltered ? nLines : liveRows.length;
-  const denomLabel = lineFiltered ? "lines" : "rows";
   const speakerKey = speakerFilter?.key ?? null;
   const searched = useMemo(() => filterRows(base, { query, speakerKey, classes: new Set(), tooLong: false, unreviewed: false }), [base, query, speakerKey]);
   const filter = useMemo(() => ({ query: "", classes, tooLong, unreviewed }), [classes, tooLong, unreviewed]);
@@ -376,11 +376,22 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
       setJumpTarget({ id: row.id, groupId: row.groupId, focus: true, flash: true, block: "center", n: Date.now() });
     }
   };
+  const nFilteredLines = useMemo(() => filtered.filter((r) => r.kind === "line").length, [filtered]);
+  const nFilteredContracts = useMemo(() => filtered.filter((r) => r.kind === "contract").length, [filtered]);
+  const countSummary = formatReviewCountSummary({
+    total: denom,
+    lines: nLines,
+    contracts: nTotalContracts,
+    filteredTotal: filtered.length,
+    filteredLines: nFilteredLines,
+    filteredContracts: nFilteredContracts,
+    lineFiltered,
+  });
   const isRowChecked = (r: ReviewRow): boolean => {
-    if (r.kind !== "line") return !r.unreviewed;
+    if (queueSnap.pendingByRow.has(r.id)) return true;
     return !r.unreviewed;
   };
-  const uncheckedCount = useMemo(() => flatEntries.filter((e) => !isRowChecked(e.row)).length, [flatEntries]); // eslint-disable-line react-hooks/exhaustive-deps
+  const uncheckedCount = useMemo(() => flatEntries.filter((e) => e.row.unreviewed).length, [flatEntries]);
 
   const switchMode = (next: ReviewMode) => {
     setMode(next);
@@ -485,9 +496,9 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   };
 
   const goNextUnchecked = (fromId: string | null = activeRowId) => {
-    const next = findNextUncheckedEntry(flatEntries, fromId, isRowChecked);
+    const next = findNextUncheckedEntry(flatEntries, fromId, isRowChecked, (r) => r.markable !== false);
     if (!next) {
-      setNavNote("All lines in this view are checked.");
+      setNavNote("All markable lines in this view are checked.");
       return;
     }
     if (mode === "focus") {
@@ -716,7 +727,7 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
       {header}
       <div className="sb-search">
         <input type="search" className="sb-search-input" data-testid="sb-text-search" placeholder="Search lines and entities: text, speaker, key, file" aria-label="Search text" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <span className="sb-search-n" data-testid="sb-text-n" role="status">{filtered.length === denom ? `${denom} ${denomLabel}` : `${filtered.length} of ${denom} ${denomLabel}`}</span>
+        <span className="sb-search-n" data-testid="sb-text-n" role="status">{countSummary}</span>
       </div>
       <div className="sb-filter" role="group" aria-label="Filter text" data-testid="sb-text-filter">
         {suggestions?.exists && (suggestions.openCount > 0 || flagged) && (

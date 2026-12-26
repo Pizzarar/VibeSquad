@@ -33,7 +33,58 @@ export type ReviewRow = {
   placeholder: boolean;
   tooLong: string | null; // short reason from check #18, e.g. "98 chars, default toast cap 90"
   haystack: string;
+  /** True for csv-backed lines or contract previews (the rows Review can mark). */
+  markable: boolean;
 };
+
+/**
+ * True when a snapshot path points at a planning/spec doc under docs/ (excluding the review pack docs/review/).
+ * Planning docs are not game text and stay out of the Review queue, its counts, and its search.
+ */
+export function isPlanningDocPath(filePath: string | null | undefined): boolean {
+  const norm = String(filePath ?? "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").toLowerCase();
+  if (!norm.startsWith("docs/")) return false;
+  return !norm.startsWith("docs/review/");
+}
+
+/** Plain-language explanation for why a Review row cannot be marked directly. */
+export function readOnlyReason(row: Pick<ReviewRow, "kind" | "file">): string {
+  if (isPlanningDocPath(row.file)) return `Read-only: from ${row.file}, not in the game.`;
+  if (row.kind === "line") {
+    return row.file
+      ? `Read-only: this line is not in the review sheet (${row.file}), so it can't be marked here.`
+      : "Read-only: this line is not in the review sheet, so it can't be marked here.";
+  }
+  return "Read-only: this item is not in the review sheet, so it can't be marked here.";
+}
+
+/** Clear count summary shared by the Review header so line vs contract preview totals never look mysterious. */
+export function formatReviewCountSummary(opts: {
+  total: number;
+  lines: number;
+  contracts: number;
+  filteredTotal: number;
+  filteredLines: number;
+  filteredContracts: number;
+  lineFiltered?: boolean;
+}): string {
+  const { total, lines, contracts, filteredTotal, filteredLines, filteredContracts, lineFiltered = false } = opts;
+  if (lineFiltered) {
+    return filteredTotal === lines
+      ? `${lines.toLocaleString()} lines`
+      : `${filteredTotal.toLocaleString()} of ${lines.toLocaleString()} lines`;
+  }
+  if (filteredTotal === total) {
+    const parts = [`${lines.toLocaleString()} ${lines === 1 ? "line" : "lines"}`];
+    if (contracts > 0) parts.push(`${contracts.toLocaleString()} ${contracts === 1 ? "contract" : "contracts"}`);
+    const other = total - lines - contracts;
+    if (other > 0) parts.push(`${other.toLocaleString()} other`);
+    return parts.join(" · ");
+  }
+  const fParts = [`${filteredLines.toLocaleString()} ${filteredLines === 1 ? "line" : "lines"}`];
+  if (filteredContracts > 0) fParts.push(`${filteredContracts.toLocaleString()} ${filteredContracts === 1 ? "contract" : "contracts"}`);
+  return `${filteredTotal.toLocaleString()} of ${total.toLocaleString()} (${fParts.join(", ")})`;
+}
 
 const ORIGIN_LABEL: Record<string, string> = {
   trader_relations: "Trader relations", raid_story: "Raid story", long_haul: "Long haul", squad: "Squad roster", encouragement: "Encouragement", csv: "Other text",
@@ -76,6 +127,8 @@ export function buildReviewRows(entities: SbEntity[], idx: EntityIndex, items: L
   };
   for (const e of entities) {
     const d = e.data ?? {};
+    const entFile = e.source?.path ?? String(d.file ?? "");
+    if (isPlanningDocPath(entFile)) continue;
     if (e.kind === "line") {
       const speaker = speakerName(e, idx);
       const origin = String(d.origin ?? "");
@@ -93,8 +146,9 @@ export function buildReviewRows(entities: SbEntity[], idx: EntityIndex, items: L
       const sref = idx.get(sk.slice(0, si), e.links.find((l) => l.rel === "spoken_by")?.id ?? sk.slice(si + 1)) ? { kind: sk.slice(0, si), id: e.links.find((l) => l.rel === "spoken_by")?.id ?? sk.slice(si + 1) } : null;
       push({
         id: entityKey(e.kind, e.id), kind: e.kind, entityId: e.id, cls, group, speaker, speakerRef: sref, text: cleanTodo(String(d.text ?? e.display)), title: null,
-        file: e.source?.path ?? String(d.file ?? ""), keyPath: origin === "csv" ? String(d.data_path || (e.source?.line ? `line ${e.source.line}` : "")) : e.id, line: e.source?.line ?? null,
+        file: entFile, keyPath: origin === "csv" ? String(d.data_path || (e.source?.line ? `line ${e.source.line}` : "")) : e.id, line: e.source?.line ?? null,
         status: st, unreviewed: statusBucket(st, e.production) !== "ok", placeholder: e.production === "placeholder",
+        markable: origin === "csv" && Boolean(d.file),
       });
     } else if (e.kind === "contract") {
       const r = d.rendered as { title?: string; detail?: string } | undefined;
@@ -103,12 +157,14 @@ export function buildReviewRows(entities: SbEntity[], idx: EntityIndex, items: L
         id: entityKey(e.kind, e.id), kind: e.kind, entityId: e.id, cls: "contracts", group: `Contracts · ${trader || "no trader"}`, speaker: trader, speakerRef: idx.get("trader", String(d.trader ?? "")) ? { kind: "trader", id: String(d.trader) } : null,
         text: r?.detail ?? "", title: r?.title ?? e.id, file: e.source?.path ?? "data/contracts.json", keyPath: e.id, line: e.source?.line ?? null,
         status: null, unreviewed: false, placeholder: false,
+        markable: true,
       });
     } else if (e.kind === "lore" && d.lore_kind !== "doc") {
       push({
         id: entityKey(e.kind, e.id), kind: e.kind, entityId: e.id, cls: "story", group: `Lore · ${titleCase(String(d.lore_kind ?? "entry").replace(/_/g, " "))}`, speaker: "", speakerRef: null,
-        text: plainText(String(d.text ?? e.display)), title: e.display, file: e.source?.path ?? "", keyPath: e.id, line: e.source?.line ?? null,
+        text: plainText(String(d.text ?? e.display)), title: e.display, file: entFile, keyPath: e.id, line: e.source?.line ?? null,
         status: null, unreviewed: false, placeholder: e.production === "placeholder",
+        markable: false,
       });
     }
   }
@@ -304,13 +360,14 @@ export function flattenReviewBlocks(blocks: ReviewClassBlock[]): FlatReviewEntry
 }
 
 /**
- * Find the index of the next unchecked row after `fromIndex`, wrapping around once.
- * Returns -1 when there are no unchecked rows.
+ * Find the index of the next unchecked (and optionally eligible/markable) row after `fromIndex`, wrapping around once.
+ * Returns -1 when there are no matching rows.
  */
 export function findNextUncheckedIndex(
   entries: FlatReviewEntry[],
   fromIndex: number,
   isDone?: (r: ReviewRow) => boolean,
+  isEligible?: (r: ReviewRow) => boolean,
 ): number {
   const n = entries.length;
   if (!n) return -1;
@@ -318,7 +375,9 @@ export function findNextUncheckedIndex(
   const start = fromIndex >= 0 && fromIndex < n ? fromIndex + 1 : 0;
   for (let offset = 0; offset < n; offset++) {
     const idx = (start + offset) % n;
-    if (unchecked(entries[idx].row)) return idx;
+    const row = entries[idx].row;
+    if (isEligible && !isEligible(row)) continue;
+    if (unchecked(row)) return idx;
   }
   return -1;
 }
@@ -328,9 +387,10 @@ export function findNextUncheckedEntry(
   entries: FlatReviewEntry[],
   currentId: string | null,
   isDone?: (r: ReviewRow) => boolean,
+  isEligible?: (r: ReviewRow) => boolean,
 ): FlatReviewEntry | null {
   const at = currentId ? entries.findIndex((e) => e.row.id === currentId) : -1;
-  const next = findNextUncheckedIndex(entries, at, isDone);
+  const next = findNextUncheckedIndex(entries, at, isDone, isEligible);
   return next >= 0 ? entries[next] : null;
 }
 

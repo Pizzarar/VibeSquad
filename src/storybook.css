@@ -13,8 +13,32 @@
   --sb-on-accent: var(--on-accent, #0c0d1b);
   --sb-bad: var(--st-err, #ff7f93);
   --sb-warn: var(--st-attn, #ffc15e);
+  --sb-ok-text: #6be3a8;
+  --sb-redo-text: #ffc15e;
+  --sb-edit-text: #7ec8ff;
+  --sb-ok-bg: #16653c;
+  --sb-ok-border: #2fbf7f;
+  --sb-redo-bg: #7c4a08;
+  --sb-redo-border: #ffc15e;
+  --sb-edit-bg: #253c7c;
+  --sb-edit-border: #67a5f8;
   height: 100dvh; overflow: auto; background: var(--sb-bg); color: var(--sb-text);
   font-size: 14px; line-height: 1.45; display: flex; flex-direction: column;
+}
+:root[data-theme="light"] .sb-root,
+html[data-theme="light"] .sb-root {
+  --sb-accent-text: #0f5f65;
+  --sb-bad: #9c123c;
+  --sb-warn: #7a4600;
+  --sb-ok-text: #0f5c35;
+  --sb-redo-text: #7a4600;
+  --sb-edit-text: #1c3d82;
+  --sb-ok-bg: #145a35;
+  --sb-ok-border: #0f5c35;
+  --sb-redo-bg: #7a4600;
+  --sb-redo-border: #7a4600;
+  --sb-edit-bg: #1e3a7a;
+  --sb-edit-border: #1c3d82;
 }
 .sb-root > * { flex-shrink: 0; } /* C1: a tall panel must not squeeze the head/tab bar (overflow-x:auto gave .sb-tabs min-height 0) */
 .sb-root *, .sb-root *::before, .sb-root *::after { box-sizing: border-box; }
@@ -367,13 +391,17 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-root .sb-mbtn:disabled { opacity: .5; cursor: default; }
 .sb-root .sb-mbtn.sb-mbtn-busy { opacity: .85; cursor: progress; border-color: var(--sb-accent); }
 .sb-root .sb-mbtn-clear { padding: 2px 8px; color: var(--sb-text2); }
-.sb-root .sb-mbtn-ok[aria-pressed="true"] { background: #1f6f4a; border-color: #2fbf7f; }
-.sb-root .sb-mbtn-redo[aria-pressed="true"] { background: #6f4a1f; border-color: var(--sb-warn); }
-.sb-root .sb-mbtn-edit[aria-pressed="true"] { background: #2a3f7a; border-color: var(--sb-accent); }
+.sb-root .sb-mbtn-ok[aria-pressed="true"] { background: var(--sb-ok-bg); border-color: var(--sb-ok-border); color: #ffffff; }
+.sb-root .sb-mbtn-redo[aria-pressed="true"] { background: var(--sb-redo-bg); border-color: var(--sb-redo-border); color: #ffffff; }
+.sb-root .sb-mbtn-edit[aria-pressed="true"] { background: var(--sb-edit-bg); border-color: var(--sb-edit-border); color: #ffffff; }
 .sb-root .sb-mbtn-save, .sb-root .sb-mbtn-commit { background: var(--sb-accent); color: var(--sb-on-accent); border-color: var(--sb-accent); }
 .sb-root .sb-mark-state { font-size: 12px; padding: 1px 6px; border-radius: 4px; max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-root .sb-focus-card .sb-mark-state { font-size: 14px; font-weight: 700; padding: 2px 8px; }
 .sb-root .sb-mark-state.sb-mark-note-long { max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; flex: 1 1 240px; text-align: left; padding: 2px 0; }
-.sb-root .sb-mark-ok { color: #6be3a8; } .sb-root .sb-mark-redo { color: var(--sb-warn); } .sb-root .sb-mark-edit { color: var(--sb-accent-text); }
+.sb-root .sb-mark-ok { color: var(--sb-ok-text); } .sb-root .sb-mark-redo { color: var(--sb-redo-text); } .sb-root .sb-mark-edit { color: var(--sb-edit-text); }
+.sb-root .sb-focus-card .sb-mark-ok { background: color-mix(in srgb, var(--sb-ok-text) 10%, var(--sb-panel)); border: 1px solid color-mix(in srgb, var(--sb-ok-text) 45%, transparent); }
+.sb-root .sb-focus-card .sb-mark-redo { background: color-mix(in srgb, var(--sb-redo-text) 10%, var(--sb-panel)); border: 1px solid color-mix(in srgb, var(--sb-redo-text) 45%, transparent); }
+.sb-root .sb-focus-card .sb-mark-edit { background: color-mix(in srgb, var(--sb-edit-text) 10%, var(--sb-panel)); border: 1px solid color-mix(in srgb, var(--sb-edit-text) 45%, transparent); }
 .sb-root .sb-mark-sibling-ok { color: var(--sb-text2); background: var(--sb-panel2); border: 1px dashed var(--sb-line); }
 /* a marked row reads as its mark only: the sheet status it started from (STORY-TODO / DRAFT ...) steps aside */
 .sb-root .sb-row:has(.sb-mark:not([data-mark="none"])) .sb-row-meta .sb-status { display: none; }
@@ -390,7 +418,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-root .sb-marksbar-txt { flex: 1 1 auto; color: var(--sb-text2); }
 .sb-root .sb-marksbar-starting { color: var(--sb-accent); font-weight: 600; }
 .sb-root .sb-marksbar-short { display: none; }
-.sb-root .sb-marksbar-ok { color: #6be3a8; font-size: 12px; }
+.sb-root .sb-marksbar-ok { color: var(--sb-ok-text); font-size: 12px; }
 .sb-root .sb-marksbar-seen { margin-left: 4px; }
 .sb-root .sb-marksbar-err { color: var(--sb-bad); font-size: 12px; flex-basis: 100%; }
 .sb-root .sb-marksbar-dismiss { margin-left: 8px; padding: 0 6px; font-size: 12px; }

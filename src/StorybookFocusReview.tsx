@@ -6,7 +6,7 @@
 // pressed while a save runs are never lost. A failed save never shows as saved and never affects
 // another row.
 import { useEffect, useRef, useState } from "react";
-import { ROW_CLASS_LABEL, rowSubtitle, wordDiff, type FlatReviewEntry } from "./storybookReview";
+import { ROW_CLASS_LABEL, findNextUncheckedIndex, readOnlyReason, rowSubtitle, wordDiff, type FlatReviewEntry } from "./storybookReview";
 import type { EntityIndex, SbEntity } from "./storybookLogic";
 import { draftRewrite, entityTarget, formMark, markLabel, type MarkState } from "./storybookMarksLogic";
 import type { MarksApi } from "./StorybookMarks";
@@ -141,8 +141,25 @@ export function StorybookFocusReview({
   };
 
   const advanceAfterMark = () => {
-    if (index < entries.length - 1) {
-      onIndexChange(index + 1);
+    // Advance uses the same target rule as `n`: skip unmarkable read-only rows.
+    const nextIdx = findNextUncheckedIndex(
+      entries,
+      index,
+      (row) => {
+        if (row.id === entryId) return true; // current row was just marked optimistically
+        if (queueSnap.pendingByRow.has(row.id)) return true;
+        return !row.unreviewed;
+      },
+      (row) => row.markable !== false,
+    );
+    if (nextIdx >= 0 && nextIdx !== index) {
+      onIndexChange(nextIdx);
+    } else if (index < entries.length - 1) {
+      // Fallback: step to the next markable row even if already checked
+      for (let i = index + 1; i < entries.length; i++) {
+        if (entries[i].row.markable !== false) { onIndexChange(i); return; }
+      }
+      setStatusNote("Queued. That was the last markable line in this list.");
     } else {
       setStatusNote("Queued. That was the last line in this list.");
     }
@@ -301,7 +318,7 @@ export function StorybookFocusReview({
             {(index + 1).toLocaleString()} of {entries.length.toLocaleString()}
           </span>
           <span className="sb-focus-left" data-testid="sb-focus-left">
-            {uncheckedCount === 0 ? "All checked" : `${uncheckedCount.toLocaleString()} left`}
+            {uncheckedCount === 0 ? "All lines checked" : `${uncheckedCount.toLocaleString()} ${uncheckedCount === 1 ? "line" : "lines"} left`}
           </span>
           {queueSnap.pendingCount > 0 && (
             <span className="sb-saving-pill" data-testid="sb-focus-saving" role="status">
@@ -467,8 +484,9 @@ export function StorybookFocusReview({
             )}
           </div>
         ) : (
-          <div className="sb-focus-readonly">
-            {renderActions ? renderActions(r) : <span>Read-only line (no mark controls).</span>}
+          <div className="sb-focus-readonly" data-testid="sb-focus-readonly">
+            <span>{readOnlyReason(r)}</span>
+            {renderActions ? renderActions(r) : null}
           </div>
         )}
 
