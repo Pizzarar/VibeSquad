@@ -70,8 +70,28 @@ test("Blueprint graph API supports confined folder-scoped scans and rejects unsa
   assert.equal(scoped.status, 200);
   const body = await scoped.json();
   assert.equal(body.scopedFolder, "menus");
+  assert.equal(body.scopedLinks, "project");
   assert.equal(body.summary.screens, 1);
   assert.equal(body.nodes[0].file, "menus/TitleScreen.tsx");
+
+  // "." resolves to the project root (no scopedFolder).
+  const rootDot = await get({ project: "SampleGame", cwd, folder: "." });
+  assert.equal(rootDot.status, 200);
+  const rootBody = await rootDot.json();
+  assert.equal(rootBody.scopedFolder, undefined);
+  assert.equal(rootBody.summary.screens, 2);
+
+  // Cache isolation between whole project and folder-scoped scans.
+  writeFileSync(join(cwd, "menus/ExtraScreen.tsx"), "export const ExtraScreen = () => <main />;");
+  const wholeCached = await (await get({ project: "SampleGame", cwd })).json();
+  assert.equal(wholeCached.cached, true);
+  assert.equal(wholeCached.summary.screens, 2);
+  const folderRefreshed = await (await get({ project: "SampleGame", cwd, folder: "menus", refresh: "1" })).json();
+  assert.equal(folderRefreshed.cached, false);
+  assert.equal(folderRefreshed.summary.screens, 2);
+  const wholeStillCached = await (await get({ project: "SampleGame", cwd })).json();
+  assert.equal(wholeStillCached.cached, true);
+  assert.equal(wholeStillCached.summary.screens, 2);
 
   for (const [folder, status] of [
     ["../outside", 400],
@@ -79,9 +99,14 @@ test("Blueprint graph API supports confined folder-scoped scans and rejects unsa
     ["escape", 403],
     ["menus/TitleScreen.tsx", 400],
     ["missing", 404],
+    [".git", 404],
+    ["menus/.git", 404],
+    ["menus\0extra", 400],
+    ["C:/Windows", 400],
+    ["C:\\Windows", 400],
   ]) {
     const res = await get({ project: "SampleGame", cwd, folder });
-    assert.equal(res.status, status, folder);
+    assert.equal(res.status, status, JSON.stringify(folder));
     assert.equal((await res.json()).ok, false);
   }
 });

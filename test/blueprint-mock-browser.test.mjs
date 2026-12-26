@@ -760,7 +760,9 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     const preview = page.getByTestId("bp-file-preview");
     await preview.waitFor();
     await preview.getByText(/src\/Feature\.tsx:50/).waitFor();
-    assert.match(await preview.getByTestId("files-highlighted-line").textContent(), /export function Feature/);
+    const highlightedFeat = await preview.getByTestId("files-highlighted-line").textContent();
+    assert.match(highlightedFeat, /export function Feature/);
+    assert.ok(highlightedFeat.includes("<main />"));
     await page.keyboard.press("Escape");
     await preview.waitFor({ state: "detached" });
     assert.equal(await root.count(), 1);
@@ -851,7 +853,9 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     const checkoutPreview = page.getByTestId("bp-file-preview");
     await checkoutPreview.waitFor();
     await checkoutPreview.getByText("src/Checkout.tsx:3").waitFor();
-    assert.match(await checkoutPreview.getByTestId("files-highlighted-line").textContent(), /export function Checkout/);
+    const highlightedCheckout = await checkoutPreview.getByTestId("files-highlighted-line").textContent();
+    assert.match(highlightedCheckout, /export function Checkout/);
+    assert.ok(highlightedCheckout.includes("<main />"));
     await checkoutPreview.getByRole("button", { name: "Close" }).click();
     await checkoutPreview.waitFor({ state: "detached" });
 
@@ -873,6 +877,224 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     await page.waitForTimeout(100);
     await checkContrast(panel);
+
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+test("Blueprint large folders, picker start, chip bar overflow, folder-only notices, search outside menu, expandable links, and phone list view", { skip }, async (t) => {
+  const cwd = mkdtempSync(join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "bp-ux-r2-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const sampleProject = {
+    id: "sample-app",
+    name: "Sample App",
+    color: "#69b0f0",
+    paths: ["sample-app"],
+    lanes: [{ id: "sample-app", name: "Sample App", hub: true, paths: ["sample-app"] }],
+  };
+
+  const folders = Array.from({ length: 45 }, (_, i) => `areas/zone_${String(i + 1).padStart(2, "0")}`);
+  const wholeNodes = [];
+  for (let i = 0; i < 45; i++) {
+    wholeNodes.push({
+      id: `n-${i}`,
+      kind: "screen",
+      label: i < 2 ? "SharedPanel" : `Zone${String(i + 1).padStart(2, "0")}View`,
+      adapter: "react",
+      status: "ok",
+      file: `${folders[i]}/Screen.tsx`,
+      line: 1,
+    });
+  }
+  const truncatedGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits: { maxFiles: 2000, maxVisits: 20000, maxDepth: 24, maxFileBytes: 1048576, maxTotalBytes: 33554432 },
+    truncated: true,
+    truncationReasons: ["File cap hit (limit: 2000)."],
+    folders,
+    results: [{ adapter: "react", nodes: wholeNodes, edges: [], issues: [] }],
+  });
+
+  // Scoped folder graph with folder-only links (unverified dead end).
+  const zone1Node = { id: "z1", kind: "screen", label: "ZoneOneView", adapter: "react", status: "dead", file: "areas/zone_01/ZoneOneView.tsx", line: 1 };
+  const zone1Graph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits: { maxFiles: 2000, maxVisits: 20000, maxDepth: 24, maxFileBytes: 1048576, maxTotalBytes: 33554432 },
+    truncated: false,
+    scopedFolder: "areas/zone_01",
+    scopedLinks: "folder",
+    results: [{
+      adapter: "react",
+      nodes: [zone1Node],
+      edges: [],
+      issues: [{
+        id: "dead-z1", kind: "dead-screen", severity: "warn", nodeId: "z1", label: "ZoneOneView",
+        message: "No link from inside this folder", file: zone1Node.file, line: 1, suggestedAction: "remove-dead",
+      }],
+    }],
+  });
+
+  // Second folder graph (for folder-to-folder hop without going through Whole project).
+  const zone45Node = { id: "z45", kind: "screen", label: "ZoneFortyFiveView", adapter: "react", status: "ok", file: "areas/zone_45/ZoneFortyFiveView.tsx", line: 1 };
+  const zone45Graph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits: { maxFiles: 2000, maxVisits: 20000, maxDepth: 24, maxFileBytes: 1048576, maxTotalBytes: 33554432 },
+    truncated: false,
+    scopedFolder: "areas/zone_45",
+    scopedLinks: "project",
+    results: [{ adapter: "react", nodes: [zone45Node], edges: [], issues: [] }],
+  });
+
+  // Small multi-folder graph (>40 nodes, not truncated) with real dead end + hub with 8 outgoing links.
+  const hubNodes = [
+    { id: "hub", kind: "screen", label: "HubScreen", adapter: "react", status: "ok", file: "src/hub/HubScreen.tsx", line: 1 },
+    { id: "orphan", kind: "screen", label: "OrphanScreen", adapter: "react", status: "dead", file: "src/orphan/OrphanScreen.tsx", line: 1 },
+    ...Array.from({ length: 42 }, (_, i) => ({
+      id: `leaf-${i}`, kind: "screen", label: i < 2 ? "SharedLeaf" : `Leaf${i}Screen`, adapter: "react", status: "ok",
+      file: `src/group_${i % 4}/Leaf${i}Screen.tsx`, line: 1,
+    })),
+  ];
+  const hubEdges = Array.from({ length: 8 }, (_, i) => ({
+    id: `e-hub-${i}`, from: "hub", to: `leaf-${i}`, kind: "nav", file: "src/hub/HubScreen.tsx", line: i + 1,
+  }));
+  const groupedGraph = buildGraph({
+    root: cwd,
+    scannedAt: now,
+    limits: { maxFiles: 2000, maxVisits: 20000, maxDepth: 24, maxFileBytes: 1048576, maxTotalBytes: 33554432 },
+    truncated: false,
+    results: [{
+      adapter: "react",
+      nodes: hubNodes,
+      edges: hubEdges,
+      issues: [{
+        id: "dead-orphan", kind: "dead-screen", severity: "warn", nodeId: "orphan", label: "OrphanScreen",
+        message: "No incoming screen references", file: "src/orphan/OrphanScreen.tsx", line: 1, suggestedAction: "remove-dead",
+      }],
+    }],
+  });
+
+  await withBrowserSession({ signal: AbortSignal.timeout(90_000), workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage }) => {
+    const pageErrors = [];
+    const requestedFolders = [];
+    const { page, baseUrl } = await openPage({
+      label: "bp-ux-r2",
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: () => {
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+      },
+      routes: (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/__vibesquad/teams") {
+          return route.fulfill({ json: { teams: [sampleProject, project], leadHandoffTokens: 150000 } });
+        }
+        if (url.pathname === "/__vibesquad/state") {
+          return route.fulfill({ json: { agents: [], sessions: [], teams: [sampleProject, project], inbox: {}, serverTime: now } });
+        }
+        if (url.pathname === "/__vibesquad/files") {
+          return route.fulfill({ json: { ok: true, cwd, files: [] } });
+        }
+        if (url.pathname === "/__vibesquad/blueprint/graph") {
+          const proj = url.searchParams.get("project");
+          const folder = url.searchParams.get("folder");
+          if (proj === project.id) return route.fulfill({ json: groupedGraph });
+          requestedFolders.push(folder ?? "(whole)");
+          if (folder === "areas/zone_01") return route.fulfill({ json: zone1Graph });
+          if (folder === "areas/zone_45") return route.fulfill({ json: zone45Graph });
+          return route.fulfill({ json: truncatedGraph });
+        }
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      },
+      url: null,
+      defaultTimeout: 10_000,
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+
+    // 1. Truncated big project opens on Folder Picker with filter box and all 45 folders reachable
+    await page.goto(`${baseUrl}/?team=${sampleProject.id}&bp=${sampleProject.id}`);
+    const root = page.getByTestId("blueprint-view");
+    const picker = root.getByRole("region", { name: "Pick a folder" });
+    await picker.waitFor();
+    assert.equal(await picker.getByRole("listitem").count(), 45);
+    await picker.getByLabel("Filter folders").fill("zone_45");
+    assert.equal(await picker.getByRole("listitem").count(), 1);
+    await picker.getByRole("button", { name: /areas\/zone_45/ }).click();
+    await root.locator(".bp-node", { hasText: "Zone Forty Five" }).waitFor();
+
+    // 2. Folder chip bar is one row with "N more…", supports direct folder-to-folder hop without Whole project
+    const beforeCount = requestedFolders.length;
+    await root.getByRole("button", { name: /\d+ more…/ }).click();
+    await root.getByRole("group", { name: "All folders" }).getByLabel("Filter folders").fill("zone_01");
+    await root.getByRole("group", { name: "All folders" }).getByRole("button", { name: /areas\/zone_01/ }).click();
+    await root.locator(".bp-node", { hasText: "Zone One" }).waitFor();
+    assert.deepEqual(requestedFolders.slice(beforeCount), ["areas/zone_01"]);
+
+    // 3. Scoped folder-only scan shows grey notice and NO "Remove it" or dead-end CTA
+    const inspector = root.locator(".bp-mock-inspector");
+    await inspector.getByText("No link from inside this folder", { exact: true }).waitFor();
+    assert.equal(await inspector.locator(".bp-mock-status").getAttribute("data-kind"), "muted");
+    assert.equal(await inspector.getByRole("button", { name: "Connect it to a screen…" }).count(), 0);
+    await inspector.getByRole("button", { name: "Details" }).click();
+    assert.equal(await inspector.getByRole("button", { name: /Remove it/ }).count(), 0);
+
+    // 4. Small multi-folder collapsed map: search outside Filters menu, Enter jumps to first match,
+    // duplicate names show folder underneath, Show dead ends auto-opens orphan folder, real dead end shows Connect CTA,
+    // Open screen looks like a button, and "and N more" expands inline.
+    await page.goto(`${baseUrl}/?team=${project.id}&bp=${project.id}`);
+    await root.locator(".bp-folder-card").first().waitFor();
+    const searchInput = page.getByLabel("Search Blueprint");
+    assert.equal(await searchInput.isVisible(), true);
+    await searchInput.fill("SharedLeaf");
+    const results = page.getByRole("listbox", { name: "Search results" });
+    await results.waitFor();
+    assert.equal(await results.getByRole("option").count(), 2);
+    assert.match(await results.textContent(), /src\/group_0/);
+    assert.match(await results.textContent(), /src\/group_1/);
+    await searchInput.press("Enter");
+    await inspector.getByRole("heading", { name: "Shared Leaf" }).waitFor();
+
+    // Select Hub via search to verify "and N more" expands
+    await searchInput.fill("HubScreen");
+    await searchInput.press("Enter");
+    await inspector.getByRole("heading", { name: "Hub Screen" }).waitFor();
+    const moreBtn = inspector.getByRole("button", { name: /and \d+ more/ });
+    await moreBtn.waitFor();
+    await moreBtn.click();
+    await inspector.getByRole("button", { name: "show less" }).waitFor();
+
+    // "Show dead ends" auto-opens the collapsed folder holding OrphanScreen
+    await page.getByRole("button", { name: "Show dead ends" }).click();
+    const orphanNode = root.locator(".bp-node", { hasText: "Orphan Screen" });
+    await orphanNode.waitFor();
+    await orphanNode.click();
+    await inspector.getByRole("button", { name: "Connect it to a screen…" }).waitFor();
+    const openBtnBorder = await inspector.getByRole("button", { name: "Open screen" }).evaluate((el) => getComputedStyle(el).borderTopWidth);
+    assert.notEqual(openBtnBorder, "0px");
+
+    // 5. Phone viewport (390x844): defaults to List view with >=44px tap targets; Map keeps >=12px name floor
+    await page.setViewportSize({ width: 390, height: 844 });
+    const listView = root.getByRole("region", { name: "Blueprint list view" });
+    await listView.waitFor();
+    const itemHeight = await listView.locator(".bp-list-item").first().evaluate((el) => el.getBoundingClientRect().height);
+    assert.ok(itemHeight >= 44, `phone list item height=${itemHeight}`);
+    await page.getByRole("button", { name: "Map", exact: true }).click();
+    await root.locator(".bp-node").first().waitFor();
+    const minNamePx = await root.evaluate(() => {
+      const map = document.querySelector(".bp-map");
+      const scale = Number(/scale\(([\d.]+)\)/.exec(map?.style.transform ?? "")?.[1] ?? 1);
+      const els = [...document.querySelectorAll(".bp-folder-card strong, .bp-node strong")];
+      return Math.min(...els.map((el) => parseFloat(getComputedStyle(el).fontSize) * scale));
+    });
+    assert.ok(minNamePx >= 12, `phone map name font px=${minNamePx}`);
 
     assert.deepEqual(pageErrors, []);
   });

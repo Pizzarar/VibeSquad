@@ -3,7 +3,7 @@ import { test } from "node:test";
 import {
   blueprintMap, blueprintUrl, clampViewport, filterBlueprint, fitViewport, folderDisplayName, folderEndpointId,
   groupNodesByFolder, indexBlueprint, LARGE_MAP_THRESHOLD, layoutBlueprint, layoutBlueprintFolders, nodeFolder,
-  readBlueprintProject, ROOT_FOLDER_KEY, shouldCollapseFoldersByDefault, shouldGroupByFolder, summarizeHealth, zoomViewport,
+  READABLE_MIN_SCALE, readBlueprintProject, ROOT_FOLDER_KEY, shouldCollapseFoldersByDefault, shouldGroupByFolder, summarizeHealth, zoomViewport,
 } from "../src/blueprintLogic.ts";
 import { darkroomCloseAction, darkroomUrl } from "../src/darkroomLogic.ts";
 
@@ -150,4 +150,15 @@ test("folder grouping collapses large multi-folder maps and lays out open and cl
       assert.equal(overlap, false, `${a.folder} overlaps ${b.folder}`);
     }
   }
+
+  // Root folder sorts first; items inside each folder sort deterministically by label; readable floor keeps 14px names >= 12px.
+  const withRoot = [
+    { id: "r2", kind: "screen", label: "Zeta", adapter: "react", status: "ok", file: "Zeta.tsx", line: 1 },
+    { id: "a1", kind: "screen", label: "Alpha", adapter: "react", status: "ok", file: "src/Alpha.tsx", line: 1 },
+    { id: "r1", kind: "screen", label: "Beta", adapter: "react", status: "ok", file: "Beta.tsx", line: 1 },
+  ];
+  const rootedGroups = groupNodesByFolder(withRoot);
+  assert.deepEqual(rootedGroups.map((g) => g.folder), [ROOT_FOLDER_KEY, "src"]);
+  assert.deepEqual(rootedGroups[0].nodes.map((n) => n.label), ["Beta", "Zeta"]);
+  assert.ok(READABLE_MIN_SCALE * 14 >= 12);
 });

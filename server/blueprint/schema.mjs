@@ -38,6 +38,7 @@ export function validateGraph(graph) {
   requireValid(optional(graph.truncationReasons, (reasons) =>
     graph.truncated && Array.isArray(reasons) && reasons.every(string)), "truncation reasons");
   requireValid(optional(graph.scopedFolder, safeRel), "scoped folder");
+  requireValid(optional(graph.scopedLinks, oneOf(["project", "folder"])), "scoped links");
   requireValid(optional(graph.folders, (list) =>
     Array.isArray(list) && list.every(safeRel)), "folders");
   requireValid(graph.limits && Object.values(graph.limits).every((limit) =>
@@ -71,11 +72,12 @@ export function validateGraph(graph) {
   return graph;
 }
 
-export function buildGraph({ root, scannedAt, limits, truncated, truncationReasons, scopedFolder, folders, results }) {
+export function buildGraph({ root, scannedAt, limits, truncated, truncationReasons, scopedFolder, scopedLinks, folders, results }) {
   const graph = {
     version: GRAPH_VERSION, root, scannedAt, limits, truncated, cached: false,
     ...(truncationReasons?.length ? { truncationReasons } : {}),
     ...(scopedFolder ? { scopedFolder } : {}),
+    ...(scopedLinks ? { scopedLinks } : {}),
     ...(folders?.length ? { folders } : {}),
     adapters: results.map(({ adapter }) => adapter).sort(),
     nodes: results.flatMap(({ nodes }) => nodes).sort(byId),

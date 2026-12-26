@@ -29,7 +29,8 @@ export type BlueprintNode = Source & {
   route?: string;
   /** `unsure`: the code mentions this screen in a way the scan could not follow. */
   /** `title`: the name the project's own menu or tab table gives the screen. */
-  meta?: { unsure?: boolean; title?: string };
+  /** `externalIncoming`: linked from another folder when whole-project links were checked. */
+  meta?: { unsure?: boolean; title?: string; externalIncoming?: boolean; externalFrom?: string[] };
 };
 
 export type BlueprintEdge = Source & {
@@ -57,6 +58,7 @@ export type BlueprintGraph = {
   truncated: boolean;
   truncationReasons?: string[];
   scopedFolder?: string;
+  scopedLinks?: "project" | "folder";
   folders?: string[];
 };
 
@@ -649,6 +651,8 @@ export function spreadBlueprintFlow<T extends Size & { placements: Map<string, P
 
 export const LARGE_MAP_THRESHOLD = 40;
 export const ROOT_FOLDER_KEY = "(root)";
+/** Minimum initial scale on the styled map so 14px folder and node names stay >= 12px. */
+export const READABLE_MIN_SCALE = 0.9;
 
 export function nodeFolder(file: string): string {
   const clean = file.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
@@ -705,11 +709,11 @@ export type FolderBox = {
   nodeIds: string[];
 };
 
-const FOLDER_CARD = { width: 232, height: 74 };
+const FOLDER_CARD = { width: 244, height: 78 };
 const FOLDER_GAP_X = 20;
 const FOLDER_GAP_Y = 18;
 const FOLDER_FRAME_PAD = 16;
-const FOLDER_FRAME_HEAD = 40;
+const FOLDER_FRAME_HEAD = 46;
 const FOLDER_NODE_GAP_X = 18;
 const FOLDER_NODE_GAP_Y = 16;
 const FOLDER_SECTION_GAP = 28;

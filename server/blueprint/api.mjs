@@ -21,7 +21,7 @@ export async function handleBlueprintApi(req, res, roots, sendJson) {
   if (rawFolder) {
     const resolved = resolveInCwd(confined.cwd, rawFolder);
     if (resolved.error) return fail(resolved.status ?? 400, resolved.error);
-    if (resolved.rel) {
+    if (resolved.rel && resolved.rel !== ".") {
       try {
         if (!statSync(resolved.real).isDirectory()) return fail(400, "folder is not a directory");
       } catch {
