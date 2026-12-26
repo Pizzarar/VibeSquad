@@ -667,3 +667,11 @@ test("Solid205 L1: owner-shell spawn_worker routes through VS server /spawn so i
     if (prevTok !== undefined) process.env.VS_AGENT_TOKEN = prevTok;
   }
 });
+
+test("Solid205 L2: waiver reservation comment and CLI hint reflect memory-only lifecycle", () => {
+  const waiverSrc = readFileSync(new URL("../server/review-waiver.mjs", import.meta.url), "utf8");
+  assert.equal(/charged across restarts/i.test(waiverSrc), false);
+  assert.match(waiverSrc, /charged while this process runs/i);
+  const cliSrc = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.match(cliSrc, /interrupted dispatch leaves a reserved grant while the server is running/i);
+});
