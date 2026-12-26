@@ -97,7 +97,7 @@ async function loadUseTryFrameHref(runtime) {
   `;
   const relayStub = `export const isRelaySessionActive = () => Boolean(globalThis.__vsTryFrameRelay);`;
   const bridgeStub = `export const createTryRelayBridge = () => ({ destroy: () => {}, getStats: () => ({}) });`;
-  const fetchStub = `export const createTryRelayFetch = () => async () => ({ status: 200, headers: {}, body: null });`;
+  const fetchStub = `export const DEFAULT_MAX_RELAY_REQUESTS = 6; export const createTryRelayRequestQueue = () => ({ acquire: async () => () => {}, run: (_k, _s, fn) => fn(), getStats: () => ({ active: 0, queued: 0, maxConcurrent: 6, maxObservedActive: 0 }) }); export const createTryRelayFetch = () => async () => ({ status: 200, headers: {}, body: null });`;
   const vaultStub = `
     export const createIndexedDbTrySaveStore = () => ({ delete: async () => {} });
     export const createTrySaveHandler = () => ({ handleMessage: async () => {}, resetRateLimit: () => {} });

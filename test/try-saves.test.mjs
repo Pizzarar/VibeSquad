@@ -213,6 +213,53 @@ test("rapid switch drops trailing put before load and stale saveToken on reused 
   assert.equal(store.data.get("proj-b").kv.leaked, undefined);
 });
 
+test("isSaveAllowed stops both save reads and writes on self-navigation/teardown (including mid-flight load)", async () => {
+  const baseStore = makeMemoryStore();
+  let releaseGet;
+  let blockNextGet = false;
+  const store = {
+    get: async (k) => {
+      if (blockNextGet) {
+        blockNextGet = false;
+        await new Promise((resolve) => { releaseGet = resolve; });
+      }
+      return baseStore.get(k);
+    },
+    put: (k, v) => baseStore.put(k, v),
+    delete: (k) => baseStore.delete(k),
+  };
+  const win = makeFakeWindow();
+  let allowed = true;
+  const handler = createTrySaveHandler({
+    projectId: "proj-gate",
+    store,
+    getMainWindow: () => win,
+    isSaveAllowed: () => allowed,
+    requireSaveToken: true,
+  });
+
+  // Normal load succeeds while allowed.
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "hydrated");
+  const token = win.sent.at(-1).msg.saveToken;
+
+  // Frame reloads itself -> allowed flips false -> both load and put are dropped.
+  allowed = false;
+  const sentBefore = win.sent.length;
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } }), "dropped");
+  assert.equal(await handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "put", saveToken: token, kv: { bad: "1" } } }), "dropped");
+  assert.equal(win.sent.length, sentBefore, "dropped load must not post hydrated back to frame");
+  assert.equal(baseStore.data.has("proj-gate"), false);
+
+  // Mid-flight load that was allowed when sent must still be dropped if frame reloads before store.get resolves.
+  allowed = true;
+  blockNextGet = true;
+  const pendingLoad = handler.handleMessage({ source: win, data: { vsTrySave: 1, op: "load" } });
+  allowed = false;
+  releaseGet();
+  assert.equal(await pendingLoad, "dropped");
+  assert.equal(win.sent.length, sentBefore, "mid-flight revoked load must not post hydrated");
+});
+
 test("try-place bridge checks event.source, hydrates localStorage + IDBFS, and flushes writes back to parent", async () => {
   const html = withTryPlace("<head></head><body></body>", { basePath: "/__vibesquad/try-frame/tok/" });
   const match = /<script>([\s\S]*?)<\/script>/.exec(html);

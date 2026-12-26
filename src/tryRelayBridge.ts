@@ -12,7 +12,6 @@
 import {
   DEFAULT_MAX_RELAY_REQUESTS,
   type TryRelayFetchMethod,
-  type TryRelayRequestQueue,
 } from "./tryRelayFetch.ts";
 
 export interface TryRelayFetchRange {
@@ -77,7 +76,6 @@ export interface TryRelayBridgeOptions {
   fetcher: TryRelayAssetFetcher;
   onProgress?: (progress: TryRelayBridgeProgress) => void;
   limits?: TryRelayBridgeLimits;
-  requestQueue?: TryRelayRequestQueue;
   MessageChannelImpl?: new () => MessageChannel;
 }
 

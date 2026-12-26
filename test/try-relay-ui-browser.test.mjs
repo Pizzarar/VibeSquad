@@ -618,6 +618,7 @@ test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save i
     await fReload.waitForFunction(() => window.__viteReady === true);
     await fReload.evaluate(() => { location.href = "/try-sandbox"; });
     await page.waitForSelector('.vs-try-relay-wrap[data-relay-state="reloaded"]', { timeout: 10_000 });
+    assert.equal(await page.locator(".vs-try-relay-wrap > iframe").count(), 0, "self-navigation must unmount iframe and destroy bridge");
     const reloadCardText = await page.locator(".vs-try-relay-card").innerText();
     assert.match(reloadCardText, /reloaded|Reload/i);
     await page.click('button:has-text("Reload")');

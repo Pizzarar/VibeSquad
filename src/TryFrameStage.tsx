@@ -198,7 +198,7 @@ function RelayTrySandboxedFrame({
   const bridgeRef = useRef<TryRelayBridge | null>(null);
   const bridgeWindowRef = useRef<Window | null>(null);
   const bridgeMountKeyRef = useRef<string | null>(null);
-  const ignoringTeardownLoadRef = useRef(false);
+  const teardownFrameRef = useRef<HTMLIFrameElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -247,7 +247,7 @@ function RelayTrySandboxedFrame({
       bridgeRef.current = null;
     }
     if (blankFrame && localFrameRef.current) {
-      ignoringTeardownLoadRef.current = true;
+      teardownFrameRef.current = localFrameRef.current;
       try {
         localFrameRef.current.src = "about:blank";
       } catch {
@@ -261,7 +261,7 @@ function RelayTrySandboxedFrame({
     confirmedRef.current = false;
     probedTotalRef.current = null;
     bridgeMountKeyRef.current = null;
-    ignoringTeardownLoadRef.current = false;
+    teardownFrameRef.current = null;
     setSizeBytes(null);
     setLoadedBytes(0);
     setTotalBytes(null);
@@ -338,8 +338,9 @@ function RelayTrySandboxedFrame({
 
   const handleFrameLoad: ReactEventHandler<HTMLIFrameElement> = useCallback((event) => {
     const iframe = event.currentTarget;
-    // Ignore our own about:blank teardown navigations.
-    if (ignoringTeardownLoadRef.current) return;
+    // Ignore our own about:blank teardown navigations on a retired iframe element.
+    if (teardownFrameRef.current === iframe) return;
+    if (localFrameRef.current && iframe !== localFrameRef.current) return;
     if (phase !== "loading" && phase !== "playing") return;
     if (!iframe.contentWindow) return;
 
@@ -352,7 +353,6 @@ function RelayTrySandboxedFrame({
     }
 
     teardownBridge(false);
-    ignoringTeardownLoadRef.current = false;
     bridgeMountKeyRef.current = mountKey;
     bridgeWindowRef.current = iframe.contentWindow;
     setRelaySaveWindowState(iframe.contentWindow, true);
@@ -420,7 +420,6 @@ function RelayTrySandboxedFrame({
     const bridge = createTryRelayBridge({
       targetWindow: iframe.contentWindow,
       fetcher: wrappedFetcher,
-      requestQueue,
       onProgress: (progress) => {
         if (abort.signal.aborted || runId !== runIdRef.current) return;
         const nextTotal = Math.max(progress.totalBytes ?? 0, probedTotalRef.current ?? 0) || null;
@@ -466,7 +465,6 @@ function RelayTrySandboxedFrame({
   }, [teardownBridge]);
 
   const handleConfirmDownload = useCallback(() => {
-    ignoringTeardownLoadRef.current = false;
     confirmedRef.current = true;
     setLoadedBytes(0);
     setAttempt(count => count + 1);
@@ -475,7 +473,6 @@ function RelayTrySandboxedFrame({
 
   const handleRetry = useCallback(() => {
     runIdRef.current += 1;
-    ignoringTeardownLoadRef.current = false;
     teardownBridge(true);
     setLoadedBytes(0);
     if (phase === "expired" && onRetry) {
@@ -488,7 +485,6 @@ function RelayTrySandboxedFrame({
 
   const handleReload = useCallback(() => {
     runIdRef.current += 1;
-    ignoringTeardownLoadRef.current = false;
     teardownBridge(true);
     setLoadedBytes(0);
     setAttempt(count => count + 1);

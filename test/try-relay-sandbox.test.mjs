@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { build as viteBuild } from "vite";
 import { findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
 import { createTryRelayBridge, DEFAULT_BRIDGE_LIMITS, isValidRelayAssetPath } from "../src/tryRelayBridge.ts";
+import { createTryRelayFetch, createTryRelayRequestQueue, DEFAULT_MAX_RELAY_REQUESTS } from "../src/tryRelayFetch.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const TMP_ROOT = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub682");
@@ -387,6 +388,95 @@ test("tryRelayBridge defaults maxInFlight to 6, queues 40 small files with zero 
   assert.equal(m2.id, 2);
   assert.equal(m2.status, 200);
   bridge2.destroy();
+});
+
+test("tryRelayBridge + shared requestQueue cap concurrent real requests across Range-sliced streams at 6", async () => {
+  const BASE = `/__vibesquad/try-frame/${"Q".repeat(32)}`;
+  const sliceSize = 64;
+  const fileSize = sliceSize * 4;
+  const files = new Map();
+  for (let i = 1; i <= 10; i += 1) {
+    const buf = new Uint8Array(fileSize);
+    buf.fill(i);
+    files.set(`blob-${i}.bin`, buf);
+  }
+
+  let realActive = 0;
+  let maxRealActive = 0;
+  const requestQueue = createTryRelayRequestQueue(DEFAULT_MAX_RELAY_REQUESTS);
+  const fetcher = createTryRelayFetch({
+    basePath: BASE,
+    sliceBytes: sliceSize,
+    requestQueue,
+    fetch: async (url, init) => {
+      realActive += 1;
+      if (realActive > maxRealActive) maxRealActive = realActive;
+      try {
+        await new Promise((r) => setTimeout(r, 8));
+        const name = url.slice(BASE.length + 1);
+        const data = files.get(name);
+        if (!data) return new Response("not found", { status: 404 });
+        const m = /^bytes=(\d+)-(\d+)$/.exec(init?.headers?.range ?? "");
+        const start = m ? Number(m[1]) : 0;
+        const end = m ? Math.min(Number(m[2]), data.length - 1) : data.length - 1;
+        const slice = data.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(slice.length),
+            "content-range": `bytes ${start}-${end}/${data.length}`,
+            etag: `"etag-${name}"`,
+          },
+        });
+      } finally {
+        realActive -= 1;
+      }
+    },
+  });
+
+  const target = makeFakeTargetWindow();
+  const bridge = createTryRelayBridge({ targetWindow: target, fetcher });
+  const port = target.sent[0].port;
+  const received = new Map();
+  const statuses = new Map();
+  const ended = new Set();
+  port.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.op === "res") {
+      statuses.set(m.id, m.status);
+      received.set(m.id, 0);
+      if (m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 1024 });
+    } else if (m.op === "chunk") {
+      received.set(m.id, (received.get(m.id) || 0) + m.buf.byteLength);
+      port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+      port.postMessage({ op: "pull", id: m.id, bytes: 1024 });
+    } else if (m.op === "end") {
+      ended.add(m.id);
+    } else if (m.op === "err") {
+      statuses.set(m.id, m.status);
+    }
+  };
+  port.start();
+
+  for (let i = 1; i <= 10; i += 1) {
+    port.postMessage({ op: "req", id: i, method: "GET", path: `blob-${i}.bin` });
+  }
+  const deadline = Date.now() + 8000;
+  while (ended.size < 10 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(ended.size, 10, `expected all 10 sliced streams to finish, got ${ended.size}`);
+  for (let i = 1; i <= 10; i += 1) {
+    assert.equal(statuses.get(i), 200);
+    assert.equal(received.get(i), fileSize);
+  }
+  assert.ok(maxRealActive <= 6, `maxRealActive across all streams and slices must be <= 6, got ${maxRealActive}`);
+  assert.ok(requestQueue.getStats().maxObservedActive <= 6);
+  assert.equal(requestQueue.getStats().active, 0);
+  assert.equal(requestQueue.getStats().queued, 0);
+  assert.equal(bridge.getStats().openStreams, 0);
+  bridge.destroy();
 });
 
 test("tryRelayBridge streams 24 MiB file with pull/ack backpressure and bounded queued memory", async () => {
@@ -1133,6 +1223,7 @@ test("real Chromium: /try-sandbox fails closed on non-null origin and preserves 
       body: `<!doctype html><html><head><meta charset="utf-8">
         <script type="importmap">{"imports":{"my-alias":"./assets/helper.js"}}</script>
         <script type="application/json" id="cfg-data">{"answer":42}</script>
+        <script type="x-shader/x-vertex" id="vert-src">attribute vec2 p;</script>
         <script type="x-shader/x-fragment" id="frag-src">void main(){}</script>
       </head><body>
         <script>
@@ -1141,6 +1232,8 @@ test("real Chromium: /try-sandbox fails closed on non-null origin and preserves 
             result: {
               cfgType: document.getElementById("cfg-data")?.getAttribute("type"),
               cfgParsed: JSON.parse(document.getElementById("cfg-data")?.textContent || "{}"),
+              vertType: document.getElementById("vert-src")?.getAttribute("type"),
+              vertText: document.getElementById("vert-src")?.textContent?.trim(),
               fragType: document.getElementById("frag-src")?.getAttribute("type"),
               fragText: document.getElementById("frag-src")?.textContent?.trim(),
               mapType: document.querySelector('script[type="importmap"]')?.getAttribute("type"),
@@ -1173,6 +1266,8 @@ test("real Chromium: /try-sandbox fails closed on non-null origin and preserves 
   assert.deepEqual(pageErrors, [], `non-JS inline scripts must not throw JS errors: ${pageErrors.join("; ")}`);
   assert.equal(dataCheck.cfgType, "application/json");
   assert.deepEqual(dataCheck.cfgParsed, { answer: 42 });
+  assert.equal(dataCheck.vertType, "x-shader/x-vertex");
+  assert.equal(dataCheck.vertText, "attribute vec2 p;");
   assert.equal(dataCheck.fragType, "x-shader/x-fragment");
   assert.equal(dataCheck.fragText, "void main(){}");
   assert.equal(dataCheck.mapType, "importmap");
