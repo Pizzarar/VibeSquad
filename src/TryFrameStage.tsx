@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactEventHandler, type RefObject } from "react";
-import { isRelaySessionActive } from "./relayFetchShim";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactEventHandler, type RefObject } from "react";
+import { hadRelaySession, isRelaySessionActive, isTryFrameUrl } from "./relayFetchShim";
+import { isRemote } from "./remoteSession";
 import {
   decideRelayPlayTransition,
   extractTryFrameBasePath,
@@ -31,11 +32,10 @@ const TRY_SANDBOX_URL = "/try-sandbox";
 const MAX_TIMER_MS = 0x7fffffff;
 const PLAY_SETTLE_MS = 250;
 
-// Per-window save gate for relay sandbox iframes: immediately blocks save reads/writes on teardown,
-// build switch, pagehide/unload, duplicate load request, or self-navigation/reload, and requires a
-// per-mount saveToken on relay writes so trailing messages or a reloading document can never read or
-// write saves in the gap before the parent's load handler fires.
-interface RelaySaveWindowState {
+// Per-window save gate for Try sandbox iframes (both relay and direct): immediately blocks save
+// reads/writes on teardown, build switch, pagehide/unload, duplicate load request, or
+// self-navigation/reload. Relay windows additionally require a per-mount saveToken on writes.
+interface SaveWindowState {
   allowed: boolean;
   epoch: number;
   loaded: boolean;
@@ -43,41 +43,47 @@ interface RelaySaveWindowState {
 }
 
 const relayManagedWindows = new WeakSet<object>();
-const relaySaveStates = new WeakMap<object, RelaySaveWindowState>();
+const managedSaveWindows = new WeakSet<object>();
+const saveWindowStates = new WeakMap<object, SaveWindowState>();
 
 function isRelaySaveWindow(source: unknown): boolean {
   return Boolean(source && typeof source === "object" && relayManagedWindows.has(source));
 }
 
-function isRelaySaveWindowAllowed(source: unknown): boolean {
+function isSaveWindowAllowed(source: unknown): boolean {
   if (!source || typeof source !== "object") return true;
-  if (!relayManagedWindows.has(source)) return true;
-  return relaySaveStates.get(source)?.allowed === true;
+  if (!managedSaveWindows.has(source)) return true;
+  return saveWindowStates.get(source)?.allowed === true;
 }
 
-function getRelaySaveEpoch(source: unknown): number | null {
+function getSaveWindowEpoch(source: unknown): number | null {
   if (!source || typeof source !== "object") return null;
-  if (!relayManagedWindows.has(source)) return null;
-  return relaySaveStates.get(source)?.epoch ?? null;
+  if (!managedSaveWindows.has(source)) return null;
+  return saveWindowStates.get(source)?.epoch ?? null;
 }
 
-function authorizeRelaySaveWindow(win: Window | null | undefined, onSelfReload: () => void): void {
+function authorizeSaveWindow(win: Window | null | undefined, { relay, onSelfReload }: { relay: boolean; onSelfReload?: () => void }): void {
   if (!win || typeof win !== "object") return;
-  relayManagedWindows.add(win);
-  const prev = relaySaveStates.get(win);
-  relaySaveStates.set(win, {
+  managedSaveWindows.add(win);
+  if (relay) relayManagedWindows.add(win);
+  const prev = saveWindowStates.get(win);
+  saveWindowStates.set(win, {
     allowed: true,
     epoch: (prev?.epoch ?? 0) + 1,
     loaded: false,
-    onSelfReload,
+    onSelfReload: onSelfReload ?? null,
   });
+}
+
+function authorizeRelaySaveWindow(win: Window | null | undefined, onSelfReload: () => void): void {
+  authorizeSaveWindow(win, { relay: true, onSelfReload });
 }
 
 function revokeRelaySaveWindow(win: Window | null | undefined): void {
   if (!win || typeof win !== "object") return;
-  relayManagedWindows.add(win);
-  const prev = relaySaveStates.get(win);
-  relaySaveStates.set(win, {
+  managedSaveWindows.add(win);
+  const prev = saveWindowStates.get(win);
+  saveWindowStates.set(win, {
     allowed: false,
     epoch: (prev?.epoch ?? 0) + 1,
     loaded: prev?.loaded ?? false,
@@ -87,10 +93,10 @@ function revokeRelaySaveWindow(win: Window | null | undefined): void {
 
 function revokeRelaySaveWindowAndNotify(source: unknown): void {
   if (!source || typeof source !== "object") return;
-  if (!relayManagedWindows.has(source)) return;
-  const prev = relaySaveStates.get(source);
+  if (!managedSaveWindows.has(source)) return;
+  const prev = saveWindowStates.get(source);
   const notify = prev?.onSelfReload ?? null;
-  relaySaveStates.set(source, {
+  saveWindowStates.set(source, {
     allowed: false,
     epoch: (prev?.epoch ?? 0) + 1,
     loaded: prev?.loaded ?? false,
@@ -99,18 +105,42 @@ function revokeRelaySaveWindowAndNotify(source: unknown): void {
   notify?.();
 }
 
-function claimRelaySaveLoad(source: unknown): boolean {
+function claimSaveWindowLoad(source: unknown): boolean {
   if (!source || typeof source !== "object") return true;
-  if (!relayManagedWindows.has(source)) return true;
-  const state = relaySaveStates.get(source);
+  if (!managedSaveWindows.has(source)) return true;
+  const state = saveWindowStates.get(source);
   if (!state || !state.allowed) return false;
   if (state.loaded) {
-    // A second load request on the same relay mount means the document reloaded itself (or is hostile).
+    // A second load request on the same mount means the document navigated or reloaded itself (or is hostile).
     revokeRelaySaveWindowAndNotify(source);
     return false;
   }
   state.loaded = true;
   return true;
+}
+
+/**
+ * Fail-closed check for TrySandboxedFrame: never mount a direct try-frame iframe when on a relay
+ * page origin (remote build or window that ran a relay session) or when the relay shim is active
+ * without a valid minted relay base path.
+ */
+export function shouldFailClosedTryFrame({
+  src,
+  relayActive,
+  isRemoteBuild,
+  relaySessionSeen,
+  pageHref,
+}: {
+  src: string;
+  relayActive: boolean;
+  isRemoteBuild: boolean;
+  relaySessionSeen: boolean;
+  pageHref?: string;
+}): boolean {
+  const isTryFramePath = Boolean(extractTryFrameBasePath(src)) || (pageHref ? isTryFrameUrl(src, pageHref) : false);
+  if (!isTryFramePath) return false;
+  if (relayActive) return !extractTryFrameBasePath(src);
+  return isRemoteBuild || relaySessionSeen;
 }
 
 /** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
@@ -201,10 +231,10 @@ export function useTrySaveVault({
           store: saveStore,
           getMainWindow,
           getCompareWindow,
-          isSaveAllowed: isRelaySaveWindowAllowed,
+          isSaveAllowed: isSaveWindowAllowed,
           requireSaveToken: isRelaySaveWindow,
-          claimLoadSlot: claimRelaySaveLoad,
-          getSaveEpoch: getRelaySaveEpoch,
+          claimLoadSlot: claimSaveWindowLoad,
+          getSaveEpoch: getSaveWindowEpoch,
           onWindowUnload: revokeRelaySaveWindowAndNotify,
         })
       : null
@@ -224,8 +254,15 @@ export function useTrySaveVault({
 
   const resetProjectSave = useCallback(async () => {
     if (!normalizedProject || !saveHandler) return;
-    await saveStore.delete(normalizedProject.toLowerCase());
-    saveHandler.resetRateLimit();
+    // Block save reads/writes immediately during delete and keep writes blocked until the reset frame loads.
+    const reset = saveHandler.beginReset();
+    try {
+      await saveStore.delete(normalizedProject.toLowerCase());
+      reset.commit();
+    } catch (err) {
+      reset.rollback();
+      throw err;
+    }
   }, [normalizedProject, saveHandler, saveStore]);
 
   return { resetProjectSave };
@@ -565,6 +602,7 @@ function RelayTrySandboxedFrame({
     const bridge = createTryRelayBridge({
       targetWindow: iframe.contentWindow,
       fetcher: wrappedFetcher,
+      buildSizeBytes: probedTotalRef.current,
       onError: () => {
         reportTransferFailure();
       },
@@ -799,6 +837,81 @@ function RelayTrySandboxedFrame({
   );
 }
 
+function DirectTrySandboxedFrame({
+  frameRef,
+  src,
+  title,
+  inert,
+  onLoad,
+}: {
+  frameRef?: RefObject<HTMLIFrameElement | null>;
+  src: string;
+  title: string;
+  inert?: boolean;
+  onLoad?: ReactEventHandler<HTMLIFrameElement>;
+}) {
+  const localFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const authorizedWinRef = useRef<Window | null>(null);
+  const loadedOnceRef = useRef(false);
+
+  const setFrameNode = useCallback((node: HTMLIFrameElement | null) => {
+    if (authorizedWinRef.current && authorizedWinRef.current !== node?.contentWindow) {
+      revokeRelaySaveWindow(authorizedWinRef.current);
+      authorizedWinRef.current = null;
+    }
+    localFrameRef.current = node;
+    if (frameRef) frameRef.current = node;
+    if (node?.contentWindow && node.contentWindow !== authorizedWinRef.current) {
+      loadedOnceRef.current = false;
+      authorizedWinRef.current = node.contentWindow;
+      authorizeSaveWindow(node.contentWindow, { relay: false });
+    }
+  }, [frameRef]);
+
+  // Parent-driven src changes (e.g. token refresh) re-arm the single-load gate for the new document.
+  useLayoutEffect(() => {
+    loadedOnceRef.current = false;
+    const win = localFrameRef.current?.contentWindow;
+    if (win) {
+      authorizedWinRef.current = win;
+      authorizeSaveWindow(win, { relay: false });
+    }
+  }, [src]);
+
+  useEffect(() => () => {
+    if (authorizedWinRef.current) {
+      revokeRelaySaveWindow(authorizedWinRef.current);
+      authorizedWinRef.current = null;
+    }
+    if (localFrameRef.current?.contentWindow) {
+      revokeRelaySaveWindow(localFrameRef.current.contentWindow);
+    }
+  }, []);
+
+  const handleLoad: ReactEventHandler<HTMLIFrameElement> = useCallback((event) => {
+    const iframe = event.currentTarget;
+    if (loadedOnceRef.current) {
+      // A subsequent load on the same mount means the iframe navigated off its initial try-frame URL.
+      if (iframe.contentWindow) revokeRelaySaveWindow(iframe.contentWindow);
+      return;
+    }
+    loadedOnceRef.current = true;
+    onLoad?.(event);
+  }, [onLoad]);
+
+  return (
+    <iframe
+      ref={setFrameNode}
+      src={src}
+      title={title}
+      sandbox={TRY_FRAME_SANDBOX}
+      referrerPolicy="no-referrer"
+      inert={inert}
+      onLoad={handleLoad}
+    />
+  );
+}
+
 /** Shared sandboxed iframe used by both desktop and phone Try views. */
 export function TrySandboxedFrame({
   frameRef,
@@ -817,7 +930,8 @@ export function TrySandboxedFrame({
   onLoad?: ReactEventHandler<HTMLIFrameElement>;
   onRetry?: () => void;
 }) {
-  const relayBasePath = isRelaySessionActive() ? extractTryFrameBasePath(src) : null;
+  const relayActive = isRelaySessionActive();
+  const relayBasePath = relayActive ? extractTryFrameBasePath(src) : null;
   if (relayBasePath) {
     return (
       <RelayTrySandboxedFrame
@@ -831,13 +945,29 @@ export function TrySandboxedFrame({
       />
     );
   }
+  const pageHref = typeof window !== "undefined" ? window.location?.href : undefined;
+  if (shouldFailClosedTryFrame({
+    src,
+    relayActive,
+    isRemoteBuild: isRemote(),
+    relaySessionSeen: hadRelaySession(),
+    pageHref,
+  })) {
+    return (
+      <div className="vs-try-relay-wrap" data-relay-state="unavailable">
+        <div className="vs-try-relay-overlay" role="alert">
+          <div className="vs-try-relay-card">
+            <p className="vs-try-relay-text">{TRY_RELAY_UNAVAILABLE_MESSAGE}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
   return (
-    <iframe
-      ref={frameRef}
+    <DirectTrySandboxedFrame
+      frameRef={frameRef}
       src={src}
       title={title}
-      sandbox={TRY_FRAME_SANDBOX}
-      referrerPolicy="no-referrer"
       inert={inert}
       onLoad={onLoad}
     />

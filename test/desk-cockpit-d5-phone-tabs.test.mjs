@@ -21,7 +21,7 @@ const moduleCode = code.replace('import "./shellV2Cockpit.css";', "").replace(/f
   const path = specifier === "./returnDigest" ? new URL("../src/returnDigest.ts", import.meta.url).href : import.meta.resolve(specifier);
   return `from ${JSON.stringify(path)}`;
 });
-const { ShellV2PhoneTabs, countToTry } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
+const { ShellV2PhoneTabs, countToTry, plainTryError } = await import(`data:text/javascript,${encodeURIComponent(moduleCode)}`);
 
 test("phone tabs: Home, Chat, Timeline, Try, one Needs you entry with its count; no Decide, Direction, or Projects", () => {
   const props = { active: "Needs", onPick: () => {}, needsCount: 3 };
@@ -62,4 +62,26 @@ test("phone tab navigation wraps and focuses the same tab it activates", () => {
   assert.deepEqual(actions, []);
   props.onKeyDown({ key: "ArrowLeft", currentTarget, preventDefault });
   assert.deepEqual(actions, ["handled", "Needs", 4]);
+});
+
+test("plainTryError keeps known plain messages and falls back on unknown server/runtime errors", () => {
+  const fallback = "It could not be started. Try again.";
+  assert.equal(plainTryError(new Error("Two builds are already being made. Try again when one is done."), fallback), "Two builds are already being made. Try again when one is done.");
+  assert.equal(plainTryError(new Error("That work is no longer there."), fallback), "That work is no longer there.");
+  assert.equal(plainTryError(new Error("Couldn't save that. Try again."), fallback), "Couldn't save that. Try again.");
+  assert.equal(plainTryError(new Error("No Overlord chat is available for this project."), fallback), "No Overlord chat is available for this project.");
+
+  // Unknown server errors, paths, stack traces, and non-Error causes must never leak raw text.
+  for (const cause of [
+    new Error("ENOENT: no such file or directory, open '/home/user/.vibesquad/secret.json'"),
+    new Error("HTTP 500 Internal Server Error"),
+    new Error("SyntaxError: Unexpected token '<' in JSON at position 0"),
+    new Error("Failed to fetch"),
+    new Error(""),
+    "raw string error",
+    null,
+    undefined,
+  ]) {
+    assert.equal(plainTryError(cause, fallback), fallback);
+  }
 });

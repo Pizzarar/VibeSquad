@@ -50,6 +50,7 @@ export interface TryRelayBridgeLimits {
   requestTimeoutMs?: number;
   maxSessionBytes?: number;
   maxRequestsPerMinute?: number;
+  rateWindowMs?: number;
   maxLargeAssetRepeats?: number;
   largeAssetThresholdBytes?: number;
 }
@@ -87,6 +88,7 @@ export interface TryRelayTargetWindow {
 export interface TryRelayBridgeOptions {
   targetWindow: TryRelayTargetWindow;
   fetcher: TryRelayAssetFetcher;
+  buildSizeBytes?: number | null;
   onProgress?: (progress: TryRelayBridgeProgress) => void;
   onError?: (error: TryRelayBridgeError) => void;
   limits?: TryRelayBridgeLimits;
@@ -100,6 +102,39 @@ export interface TryRelayBridge {
 
 export const TRY_RELAY_INIT_MESSAGE = "vsTryRelayInit" as const;
 
+export const MIN_SESSION_BYTES_CAP = 512 * 1024 * 1024; // 512 MiB floor
+export const MAX_SESSION_BYTES_CAP = 4 * 1024 * 1024 * 1024; // 4 GiB ceiling
+export const SESSION_BYTES_BUILD_MULTIPLIER = 4; // allow 4x the known build size
+
+/** Scale the per-mount session byte cap to build size, clamped to [512 MiB, 4 GiB]. */
+export function computeMaxSessionBytes(buildSizeBytes: number | null | undefined): number {
+  if (typeof buildSizeBytes !== "number" || !Number.isFinite(buildSizeBytes) || buildSizeBytes <= 0) {
+    return MIN_SESSION_BYTES_CAP;
+  }
+  const scaled = Math.ceil(buildSizeBytes * SESSION_BYTES_BUILD_MULTIPLIER);
+  return Math.max(MIN_SESSION_BYTES_CAP, Math.min(MAX_SESSION_BYTES_CAP, scaled));
+}
+
+/** Normalize a build asset path for per-file repeat caps, stripping query/fragment (including encoded %3f/%23). */
+export function relayAssetRepeatKey(path: string): string {
+  let normalized = path === "" ? "index.html" : path;
+  for (let i = 0; i < 8 && normalized.includes("%"); i += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(normalized);
+    } catch {
+      break;
+    }
+    if (next === normalized) break;
+    normalized = next;
+  }
+  const qIdx = normalized.indexOf("?");
+  if (qIdx >= 0) normalized = normalized.slice(0, qIdx);
+  const hIdx = normalized.indexOf("#");
+  if (hIdx >= 0) normalized = normalized.slice(0, hIdx);
+  return normalized === "" ? "index.html" : normalized;
+}
+
 export const DEFAULT_BRIDGE_LIMITS = {
   maxPathLength: 1024,
   maxInFlight: DEFAULT_MAX_RELAY_REQUESTS, // 6 — leave headroom under relay's 16/session cap for VS calls
@@ -111,8 +146,9 @@ export const DEFAULT_BRIDGE_LIMITS = {
   maxHeaderValueLength: 512,
   idleStreamTimeoutMs: 30_000,
   requestTimeoutMs: 30_000,
-  maxSessionBytes: 512 * 1024 * 1024, // 512 MiB per mount — generous for large Godot builds, stops runaway loops
-  maxRequestsPerMinute: 600, // 600 asset requests per rolling 60 s window per mount
+  maxSessionBytes: MIN_SESSION_BYTES_CAP, // 512 MiB floor per mount — scales up to build size (max 4 GiB)
+  maxRequestsPerMinute: 600, // 600 asset requests per rolling window per mount (queued past limit)
+  rateWindowMs: 60_000,
   maxLargeAssetRepeats: 4, // max cumulative download multiple for a single file >= largeAssetThresholdBytes
   largeAssetThresholdBytes: 1024 * 1024, // 1 MiB threshold for per-path repeat caps
 } as const;
@@ -270,11 +306,18 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   const {
     targetWindow,
     fetcher,
+    buildSizeBytes,
     onProgress,
     onError,
     limits: rawLimits,
     MessageChannelImpl = MessageChannel,
   } = options;
+
+  const hasExplicitSessionCap = rawLimits?.maxSessionBytes !== undefined;
+  const initialBuildSize =
+    typeof buildSizeBytes === "number" && Number.isFinite(buildSizeBytes) && buildSizeBytes > 0
+      ? buildSizeBytes
+      : 0;
 
   const limits = {
     maxPathLength: rawLimits?.maxPathLength ?? DEFAULT_BRIDGE_LIMITS.maxPathLength,
@@ -287,8 +330,9 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     maxHeaderValueLength: rawLimits?.maxHeaderValueLength ?? DEFAULT_BRIDGE_LIMITS.maxHeaderValueLength,
     idleStreamTimeoutMs: rawLimits?.idleStreamTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.idleStreamTimeoutMs,
     requestTimeoutMs: rawLimits?.requestTimeoutMs ?? DEFAULT_BRIDGE_LIMITS.requestTimeoutMs,
-    maxSessionBytes: rawLimits?.maxSessionBytes ?? DEFAULT_BRIDGE_LIMITS.maxSessionBytes,
+    maxSessionBytes: hasExplicitSessionCap ? rawLimits!.maxSessionBytes! : computeMaxSessionBytes(initialBuildSize),
     maxRequestsPerMinute: rawLimits?.maxRequestsPerMinute ?? DEFAULT_BRIDGE_LIMITS.maxRequestsPerMinute,
+    rateWindowMs: rawLimits?.rateWindowMs ?? DEFAULT_BRIDGE_LIMITS.rateWindowMs,
     maxLargeAssetRepeats: rawLimits?.maxLargeAssetRepeats ?? DEFAULT_BRIDGE_LIMITS.maxLargeAssetRepeats,
     largeAssetThresholdBytes: rawLimits?.largeAssetThresholdBytes ?? DEFAULT_BRIDGE_LIMITS.largeAssetThresholdBytes,
   };
@@ -308,11 +352,26 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   let queuedBytes = 0;
   let totalLoadedBytes = 0;
   let sessionBudgetBytes = 0;
+  let discoveredBuildSize = 0;
   let totalKnownBytes = 0;
   let hasUnknownTotal = false;
   let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let rateLimitTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastDequeuedPathKey: string | null = null;
 
-  const pathKeyFor = (path: string): string => (path === "" ? "index.html" : path);
+  const pathKeyFor = (path: string): string => relayAssetRepeatKey(path);
+
+  const effectiveMaxSessionBytes = (): number => {
+    if (hasExplicitSessionCap) return limits.maxSessionBytes;
+    return computeMaxSessionBytes(Math.max(initialBuildSize, discoveredBuildSize));
+  };
+
+  const clearRateLimitTimer = () => {
+    if (rateLimitTimer !== null) {
+      clearTimeout(rateLimitTimer);
+      rateLimitTimer = null;
+    }
+  };
 
   const getPathStat = (pathKey: string) => {
     let stat = pathStats.get(pathKey);
@@ -326,6 +385,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
   const tripSessionLimit = (triggerStream?: ActiveStream) => {
     if (destroyed || sessionLimitExceeded) return;
     sessionLimitExceeded = true;
+    clearRateLimitTimer();
     const abortedIds: number[] = [];
     for (const s of [...streams.values()]) {
       if (s.aborted) continue;
@@ -391,24 +451,35 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       sessionBudgetBytes += delta;
       getPathStat(pathKeyFor(stream.path)).bytes += delta;
     }
-    if (Number.isFinite(limits.maxSessionBytes) && sessionBudgetBytes > limits.maxSessionBytes) {
+    const maxCap = effectiveMaxSessionBytes();
+    if (Number.isFinite(maxCap) && sessionBudgetBytes > maxCap) {
       tripSessionLimit(stream);
       return false;
     }
     return checkPathRepeatLimit(stream);
   };
 
-  const allowRequestRate = (now: number): boolean => {
-    if (!Number.isFinite(limits.maxRequestsPerMinute) || limits.maxRequestsPerMinute <= 0) return true;
-    const cutoff = now - 60_000;
+  const rateLimitDelayMs = (now: number): number => {
+    if (!Number.isFinite(limits.maxRequestsPerMinute) || limits.maxRequestsPerMinute <= 0) return 0;
+    const windowMs = Number.isFinite(limits.rateWindowMs) && limits.rateWindowMs > 0 ? limits.rateWindowMs : 60_000;
+    const cutoff = now - windowMs;
     while (requestTimestamps.length > 0 && requestTimestamps[0] <= cutoff) {
       requestTimestamps.shift();
     }
-    if (requestTimestamps.length >= limits.maxRequestsPerMinute) {
-      return false;
+    if (requestTimestamps.length < limits.maxRequestsPerMinute) {
+      return 0;
     }
-    requestTimestamps.push(now);
-    return true;
+    return Math.max(1, requestTimestamps[0] + windowMs - now);
+  };
+
+  const scheduleRateLimitDrain = (delayMs: number) => {
+    if (destroyed || sessionLimitExceeded || rateLimitTimer !== null) return;
+    rateLimitTimer = setTimeout(() => {
+      rateLimitTimer = null;
+      drainPendingReqs();
+      pumpAll();
+      scheduleSweep();
+    }, Math.max(1, Math.min(delayMs, 60_000)));
   };
 
   const postSafe = (msg: unknown, transfer?: Transferable[]) => {
@@ -732,7 +803,10 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
           }
           if (knownAssetSize > 0) {
             const stat = getPathStat(pathKeyFor(path));
-            if (knownAssetSize > stat.maxKnownSize) stat.maxKnownSize = knownAssetSize;
+            if (knownAssetSize > stat.maxKnownSize) {
+              discoveredBuildSize += knownAssetSize - stat.maxKnownSize;
+              stat.maxKnownSize = knownAssetSize;
+            }
             if (!checkPathRepeatLimit(stream)) {
               void res.body?.cancel().catch(() => {});
               return;
@@ -794,14 +868,41 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       activeInFlight < limits.maxInFlight &&
       streams.size < limits.maxOpenStreams
     ) {
-      const next = pendingReqs.shift()!;
-      pendingReqIds.delete(next.id);
-      if (blockedPaths.has(pathKeyFor(next.path))) {
-        sendError(next.id, 429, "Download limit reached");
+      // Remove any queued requests whose path was blocked before checking rate budget.
+      let blockedIdx = -1;
+      for (let i = 0; i < pendingReqs.length; i += 1) {
+        if (blockedPaths.has(pathKeyFor(pendingReqs[i].path))) {
+          blockedIdx = i;
+          break;
+        }
+      }
+      if (blockedIdx >= 0) {
+        const [blocked] = pendingReqs.splice(blockedIdx, 1);
+        pendingReqIds.delete(blocked.id);
+        sendError(blocked.id, 429, "Download limit reached");
         continue;
       }
+
+      const now = Date.now();
+      const delayMs = rateLimitDelayMs(now);
+      if (delayMs > 0) {
+        scheduleRateLimitDrain(delayMs);
+        break;
+      }
+
+      // Fair dequeue: keep distinct paths FIFO, avoid back-to-back starvation from one repeated path.
+      let pickIdx = 0;
+      if (lastDequeuedPathKey !== null && pendingReqs.length > 1 && pathKeyFor(pendingReqs[0].path) === lastDequeuedPathKey) {
+        const alt = pendingReqs.findIndex((item) => pathKeyFor(item.path) !== lastDequeuedPathKey);
+        if (alt > 0) pickIdx = alt;
+      }
+      const [next] = pendingReqs.splice(pickIdx, 1);
+      pendingReqIds.delete(next.id);
+      lastDequeuedPathKey = pathKeyFor(next.path);
+      requestTimestamps.push(now);
       startReq(next);
     }
+    if (pendingReqs.length === 0) clearRateLimitTimer();
   };
 
   const handleReq = (msg: Record<string, unknown>, id: number) => {
@@ -828,23 +929,31 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
       sendError(id, 429, "Download limit reached");
       return;
     }
-    if (!allowRequestRate(Date.now())) {
-      sendError(id, 429, "Too many requests");
-      return;
-    }
 
     const req: PendingReq = { id, method, path, range: parsedRange };
-    if (activeInFlight >= limits.maxInFlight || streams.size >= limits.maxOpenStreams) {
+    const now = Date.now();
+    const rateDelay = rateLimitDelayMs(now);
+    if (
+      pendingReqs.length > 0 ||
+      activeInFlight >= limits.maxInFlight ||
+      streams.size >= limits.maxOpenStreams ||
+      rateDelay > 0
+    ) {
       if (pendingReqs.length >= limits.maxPendingRequests) {
         sendError(id, 429, "Too many requests");
         return;
       }
       pendingReqs.push(req);
       pendingReqIds.add(id);
+      if (rateDelay > 0) scheduleRateLimitDrain(rateDelay);
+      drainPendingReqs();
+      emitProgress();
       scheduleSweep();
       return;
     }
 
+    lastDequeuedPathKey = pathKeyFor(req.path);
+    requestTimestamps.push(now);
     startReq(req);
   };
 
@@ -899,6 +1008,7 @@ export function createTryRelayBridge(options: TryRelayBridgeOptions): TryRelayBr
     if (destroyed) return;
     destroyed = true;
     clearSweepTimer();
+    clearRateLimitTimer();
     port.onmessage = null;
     pendingReqs.length = 0;
     pendingReqIds.clear();

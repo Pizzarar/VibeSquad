@@ -185,12 +185,44 @@ export function createTrySaveHandler({
   let lastWriteAt = -Infinity;
   let hydrated = false;
   let activeSaveToken: string | null = null;
+  let resetting = false;
+  let resetGen = 0;
 
   return {
     resetRateLimit() {
       lastWriteAt = -Infinity;
     },
-    async handleMessage(event: { source: unknown; data: unknown }): Promise<"ignored" | "hydrated" | "saved" | "dropped"> {
+    resetForReload() {
+      hydrated = false;
+      activeSaveToken = null;
+      resetGen += 1;
+      lastWriteAt = -Infinity;
+    },
+    beginReset() {
+      const prevHydrated = hydrated;
+      const prevToken = activeSaveToken;
+      const capturedGen = resetGen + 1;
+      resetGen = capturedGen;
+      resetting = true;
+      hydrated = false;
+      activeSaveToken = null;
+      return {
+        commit() {
+          if (resetGen !== capturedGen) return;
+          resetting = false;
+          hydrated = false;
+          activeSaveToken = null;
+          lastWriteAt = -Infinity;
+        },
+        rollback() {
+          if (resetGen !== capturedGen) return;
+          resetting = false;
+          hydrated = prevHydrated;
+          activeSaveToken = prevToken;
+        },
+      };
+    },
+    async handleMessage(event: { source: unknown; origin?: string; data: unknown }): Promise<"ignored" | "hydrated" | "saved" | "dropped"> {
       const data = event?.data;
       if (!isPlainObject(data) || data.vsTrySave !== 1) return "ignored";
       const mainWin = getMainWindow();
@@ -198,7 +230,10 @@ export function createTrySaveHandler({
       const isMain = Boolean(mainWin && event.source === mainWin);
       const isCompare = Boolean(compareWin && event.source === compareWin);
       if (!isMain && !isCompare) return "ignored";
+      // Sandboxed Try iframes always have an opaque ("null") origin. Refuse any non-opaque origin.
+      if (event.origin !== undefined && event.origin !== "null") return "dropped";
       if (!isSaveAllowed(event.source)) return "dropped";
+      if (resetting) return "dropped";
 
       const msgToken = typeof data.saveToken === "string" ? data.saveToken : null;
       const mustRequireToken = typeof requireSaveToken === "function" ? requireSaveToken(event.source) : requireSaveToken;
@@ -224,8 +259,10 @@ export function createTrySaveHandler({
           return "dropped";
         }
         const loadEpoch = getSaveEpoch ? getSaveEpoch(event.source) : null;
+        const loadResetGen = resetGen;
         const snapshot = await store.get(projectKey).catch(() => null);
-        // Re-check after async store read in case the frame reloaded or switched builds mid-flight.
+        // Re-check after async store read in case the frame reloaded, reset, or switched builds mid-flight.
+        if (resetting || resetGen !== loadResetGen) return "dropped";
         if (!isSaveAllowed(event.source)) return "dropped";
         if (getSaveEpoch && getSaveEpoch(event.source) !== loadEpoch) return "dropped";
         const currentTarget = isMain ? getMainWindow() : getCompareWindow();

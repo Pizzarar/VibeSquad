@@ -132,12 +132,20 @@ function playableTryItems(items: readonly ReturnPlayable[] | null | undefined): 
   return items.filter(item => Boolean(safeTryHref(item.href)));
 }
 
-function plainTryError(cause: unknown, fallback: string): string {
+const SAFE_TRY_ERRORS = new Set([
+  "Two builds are already being made. Try again when one is done.",
+  "That work is no longer there.",
+  "It could not be started. Try again.",
+  "It could not be stopped. Try again.",
+  "Couldn't save that. Try again.",
+  "No Overlord chat is available for this project.",
+  "This project has no folder on this computer.",
+]);
+
+export function plainTryError(cause: unknown, fallback: string): string {
   const raw = cause instanceof Error ? cause.message.trim() : "";
-  if (!raw || /failed to fetch|networkerror|load failed|fetch failed/i.test(raw)) {
-    return fallback;
-  }
-  return raw;
+  if (raw && SAFE_TRY_ERRORS.has(raw)) return raw;
+  return fallback;
 }
 
 function formatFeedbackText(action: "good" | "back", item: ReturnPlayable, label: string, note?: string): string {

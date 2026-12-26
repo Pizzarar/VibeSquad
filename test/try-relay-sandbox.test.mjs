@@ -12,7 +12,15 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { build as viteBuild } from "vite";
 import { findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
-import { createTryRelayBridge, DEFAULT_BRIDGE_LIMITS, isValidRelayAssetPath } from "../src/tryRelayBridge.ts";
+import {
+  computeMaxSessionBytes,
+  createTryRelayBridge,
+  DEFAULT_BRIDGE_LIMITS,
+  isValidRelayAssetPath,
+  MAX_SESSION_BYTES_CAP,
+  MIN_SESSION_BYTES_CAP,
+  relayAssetRepeatKey,
+} from "../src/tryRelayBridge.ts";
 import { createTryRelayFetch, createTryRelayRequestQueue, DEFAULT_MAX_RELAY_REQUESTS } from "../src/tryRelayFetch.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -1553,7 +1561,8 @@ test("L4: tryRelayBridge enforces per-mount byte cap, per-path large-asset repea
     port.close();
   }
 
-  // 3. Per-mount maxRequestsPerMinute rejects flood requests with 429 without invoking fetcher.
+  // 3. M1: Per-mount maxRequestsPerMinute queues over-limit requests (no immediate 429),
+  //    drains them cleanly when the rolling window opens, and returns 429 only on queue overflow.
   {
     const target = makeFakeTargetWindow();
     let fetchCalls = 0;
@@ -1561,6 +1570,8 @@ test("L4: tryRelayBridge enforces per-mount byte cap, per-path large-asset repea
       targetWindow: target,
       limits: {
         maxRequestsPerMinute: 3,
+        rateWindowMs: 80,
+        maxPendingRequests: 2,
         maxSessionBytes: 100_000,
       },
       fetcher: async () => {
@@ -1579,18 +1590,127 @@ test("L4: tryRelayBridge enforces per-mount byte cap, per-path large-asset repea
     };
     port.start();
 
-    for (let id = 1; id <= 5; id += 1) {
+    for (let id = 1; id <= 6; id += 1) {
       port.postMessage({ op: "req", id, method: "GET", path: `f-${id}.txt` });
     }
-    const deadline = Date.now() + 2000;
-    while (outcomes.size < 5 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    // Wait for first 3 to complete and overflow #6 to fail immediately.
+    const immediateDeadline = Date.now() + 2000;
+    while ((!outcomes.has(1) || !outcomes.has(2) || !outcomes.has(3) || !outcomes.has(6)) && Date.now() < immediateDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     assert.equal(outcomes.get(1), "end");
     assert.equal(outcomes.get(2), "end");
     assert.equal(outcomes.get(3), "end");
-    assert.equal(outcomes.get(4), 429);
-    assert.equal(outcomes.get(5), 429);
+    assert.equal(outcomes.get(4), undefined, "request 4 must be queued, not 429");
+    assert.equal(outcomes.get(5), undefined, "request 5 must be queued, not 429");
+    assert.equal(outcomes.get(6), 429, "overflow past maxPendingRequests must return 429");
+    assert.equal(bridge.getStats().pendingRequests, 2);
     assert.equal(fetchCalls, 3);
+
+    // After the rolling window opens, queued requests 4 and 5 drain automatically without 429.
+    const drainDeadline = Date.now() + 2000;
+    while ((!outcomes.has(4) || !outcomes.has(5)) && Date.now() < drainDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(outcomes.get(4), "end");
+    assert.equal(outcomes.get(5), "end");
+    assert.equal(fetchCalls, 5);
+    assert.equal(bridge.getStats().pendingRequests, 0);
     bridge.destroy();
     port.close();
   }
+});
+
+test("Hub828 L1: computeMaxSessionBytes scales with build size (512 MiB floor, 4x, 4 GiB ceiling)", async () => {
+  assert.equal(computeMaxSessionBytes(null), MIN_SESSION_BYTES_CAP);
+  assert.equal(computeMaxSessionBytes(0), MIN_SESSION_BYTES_CAP);
+  assert.equal(computeMaxSessionBytes(10 * 1024 * 1024), MIN_SESSION_BYTES_CAP);
+  assert.equal(computeMaxSessionBytes(200 * 1024 * 1024), 800 * 1024 * 1024);
+  assert.equal(computeMaxSessionBytes(2 * 1024 * 1024 * 1024), MAX_SESSION_BYTES_CAP);
+
+  // Explicit small maxSessionBytes override stays enforced verbatim.
+  const target = makeFakeTargetWindow();
+  const bridge = createTryRelayBridge({
+    targetWindow: target,
+    buildSizeBytes: 200 * 1024 * 1024,
+    limits: { maxSessionBytes: 100 },
+    fetcher: async () => ({
+      status: 200,
+      headers: { "content-length": "256" },
+      body: streamFromBytes(new Uint8Array(256)),
+    }),
+  });
+  const port = target.sent[0].port;
+  const outcomes = new Map();
+  port.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.op === "res" && m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 1024 });
+    else if (m.op === "chunk") port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+    else if (m.op === "err") outcomes.set(m.id, m.status);
+  };
+  port.start();
+  port.postMessage({ op: "req", id: 1, method: "GET", path: "a.bin" });
+  const deadline = Date.now() + 2000;
+  while (!outcomes.has(1) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(outcomes.get(1), 429);
+  bridge.destroy();
+  port.close();
+});
+
+test("Hub828 L2: relayAssetRepeatKey strips query/fragment cache-busters (including encoded %3f/%23)", async () => {
+  assert.equal(relayAssetRepeatKey(""), "index.html");
+  assert.equal(relayAssetRepeatKey("big.pck?t=1"), "big.pck");
+  assert.equal(relayAssetRepeatKey("big.pck?t=2&v=3"), "big.pck");
+  assert.equal(relayAssetRepeatKey("big.pck%3ft=1"), "big.pck");
+  assert.equal(relayAssetRepeatKey("big.pck%253ft=2"), "big.pck");
+  assert.equal(relayAssetRepeatKey("big.pck#frag"), "big.pck");
+  assert.equal(relayAssetRepeatKey("big.pck%23frag"), "big.pck");
+
+  // Bridge repeat cap must treat encoded cache-buster variants as the same file.
+  const target = makeFakeTargetWindow();
+  const big = new Uint8Array(1024);
+  let calls = 0;
+  const bridge = createTryRelayBridge({
+    targetWindow: target,
+    limits: {
+      maxSessionBytes: 100_000,
+      largeAssetThresholdBytes: 1024,
+      maxLargeAssetRepeats: 2,
+      maxRequestsPerMinute: 100,
+    },
+    fetcher: async () => {
+      calls += 1;
+      return { status: 200, headers: { "content-length": String(big.byteLength) }, body: streamFromBytes(big) };
+    },
+  });
+  const port = target.sent[0].port;
+  const outcomes = new Map();
+  port.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.op === "res" && m.hasBody) port.postMessage({ op: "pull", id: m.id, bytes: 4096 });
+    else if (m.op === "chunk") port.postMessage({ op: "ack", id: m.id, bytes: m.buf.byteLength });
+    else if (m.op === "end") outcomes.set(m.id, "end");
+    else if (m.op === "err") outcomes.set(m.id, m.status);
+  };
+  port.start();
+
+  const waitOutcome = async (id) => {
+    const deadline = Date.now() + 2000;
+    while (!outcomes.has(id) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    return outcomes.get(id);
+  };
+
+  port.postMessage({ op: "req", id: 1, method: "GET", path: "big.pck%3ft=1" });
+  assert.equal(await waitOutcome(1), "end");
+  port.postMessage({ op: "req", id: 2, method: "GET", path: "big.pck%3ft=2" });
+  assert.equal(await waitOutcome(2), "end");
+  port.postMessage({ op: "req", id: 3, method: "GET", path: "big.pck%3ft=3" });
+  assert.equal(await waitOutcome(3), 429);
+  const callsAfterTrip = calls;
+  port.postMessage({ op: "req", id: 4, method: "GET", path: "big.pck" });
+  assert.equal(await waitOutcome(4), 429);
+  assert.equal(calls, callsAfterTrip, "bare path must also be blocked after cache-busted repeat trip");
+
+  bridge.destroy();
+  port.close();
 });
