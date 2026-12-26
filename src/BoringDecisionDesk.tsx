@@ -5704,7 +5704,7 @@ export function BoringDecisionDesk({
   // Held and blocked work sits below the mock's three groups, so a pinned line of counts keeps every group in view or one press away.
   const queueMark = (id: string) => locked.has(id)
     ? <span className="bdd-mock-q-staged">✓ Answered</span>
-    : staged[id] ? <span className="bdd-mock-q-staged">Draft</span> : null;
+    : staged[id] ? <span className="bdd-mock-q-staged">Not sent yet</span> : null;
   const mockJumps = [
     { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
     { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
