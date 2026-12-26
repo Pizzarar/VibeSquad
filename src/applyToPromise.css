@@ -59,8 +59,47 @@
   outline: 2px solid var(--focus, var(--cyan));
   outline-offset: 2px;
 }
-.tl-assistant .promise-action { font-size: 13px; padding: 4px 8px; }
+.tl-assistant .promise-action { font-size: 11px; line-height: 1.2; padding: 1px 6px; }
 .tl-assistant > .promise-actions { flex-wrap: wrap; max-width: calc(100% - 16px); }
+/* Keep Apply to Promise pinned in the timestamp row so it reserves no idle space, never shifts scroll on hover/focus, and never covers bubble text (idea-3542). */
+.tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+  position: absolute;
+  top: auto;
+  right: 0;
+  bottom: 2px;
+  width: fit-content;
+  max-width: calc(100% - 16px);
+  flex-wrap: nowrap;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.boring-drawer .tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+  bottom: 12px;
+}
+.shell-v2-right-chat .timeline .tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+  right: 10px;
+  bottom: 7px;
+}
+/* Selected bubbles also carry Copy / Park in Inbox, so keep that fuller bar in flow below the message. */
+.tl-assistant.tl-selected:not(:has(.decision-card)) > .promise-actions {
+  position: static;
+  width: fit-content;
+  max-width: 100%;
+  margin: 4px 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+/* Narrow rail (<= 340px): hide timestamp text while hovered/focused (keeping its height) so Apply to Promise fits with zero shift or overlap. */
+@container one-chat-rail (max-width: 340px) {
+  .tl-assistant:not(:has(.decision-card)):not(.tl-selected):is(:hover, :focus-within) > :is(.shell-v2-chat-meta, .tl-stamp) {
+    visibility: hidden;
+  }
+}
 .tl-assistant:not(:hover, .tl-selected) > .promise-actions:not(:focus-within) {
   opacity: 0;
   pointer-events: none;

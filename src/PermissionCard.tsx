@@ -384,7 +384,7 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
                 )}
                 {q.question && <span className="perm-q-text">{q.question}</span>}
               </div>
-              {Array.isArray(q.options) && q.options.length > 0 && (
+              {Array.isArray(q.options) && q.options.length > 0 ? (
                 <div
                   role="radiogroup"
                   className="perm-question-options"
@@ -423,6 +423,25 @@ export function PermissionCard({ p, agentId, agentName, permInputs, setPermInput
                     Other…
                   </button>
                 </div>
+              ) : (
+                <input
+                  type="text"
+                  className="perm-text-input"
+                  data-testid={`perm-q-${qi}-input`}
+                  aria-label={q.question || q.header || `Answer for question ${qi + 1}`}
+                  placeholder="Your answer…"
+                  value={selectedByQ[qi] ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedByQ((prev) => ({ ...prev, [qi]: val }));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !isImeComposing(e) && allAnswered) {
+                      e.preventDefault();
+                      void doRespond(p.id, buildQuestionSubmission(inputObj, questions, selectedByQ, otherByQ));
+                    }
+                  }}
+                />
               )}
               {selectedByQ[qi] === "__other__" && (
                 <input

@@ -984,6 +984,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock
   right: 0;
   margin: 0;
 }
+/* In final-mock the meta/name line sits at order:-1 (top of message), so anchor Apply to Promise there instead of the bottom. */
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline .tl-assistant:not(:has(.decision-card)):not(.tl-selected) > .promise-actions {
+  top: 0;
+  bottom: auto;
+  right: 0;
+}
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-right-chat-panel.mock-win .shell-v2-right-chat .timeline :is(.decision-card, .boring-decision-pill-preset) {
   border-radius: 0;
 }

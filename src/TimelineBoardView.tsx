@@ -33,7 +33,7 @@ function ItemBar({ item, lane, now, selected, onSelect, live }: { item: BoardIte
     // A lane unit marked "running" in a task file does not prove an agent is working: it stays Coming and says so.
     note = item.awaitingOwnerOk ? "awaiting your OK" : item.source === "laneNext" && item.state === "running" ? "marked running, no agent" : null;
     if (!live && note) note = `last known: ${note}`;
-    tag = item.source === "promise" ? "PROMISE" : item.source === "proposal" ? "PROPOSAL" : null;
+    tag = item.source === "promise" ? (item.label === "Part landed" ? "Part landed" : "PROMISE") : item.source === "proposal" ? "PROPOSAL" : null;
   }
   const full = [item.title, tag, note, item.rawReason && item.rawReason !== note ? item.rawReason : null, item.waitsOn === "owner" ? "needs you" : null].filter(Boolean).join(" · ");
   return <button type="button" className="tb-it" data-unknown={!live || undefined} data-kind={kind} data-bucket={item.bucket} data-needs={needsOwner(item) || undefined} data-item={item.key} aria-pressed={selected}
