@@ -929,6 +929,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
         onSelectSquad(rawUrl.team);
         setShellCardId(undefined);
       }
+      setOverviewTab("overview", rawUrl.team ?? view?.team.id ?? null);
       setProjectOverview(wantOverview);
       setMode("project");
       return;

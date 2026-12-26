@@ -148,7 +148,7 @@ export function applyStationStripPop({
     if (cur?.id === "__closed__") commitSelection(undefined);
     setBackedOutTab(null);
     setHiddenByDecide(false);
-  } else if (isMock && !urlAgent && !view) {
+  } else if ((isMock || p.get("tab") === "inbox" || p.get("tab") === "standup") && !urlAgent && !view) {
     // Back past the station: its tab is still the active one, so close it here or this step would do nothing.
     // Gate on isMock, not timelineInUrl, because Back can pass through a non-cockpit view (?view=decisions/home) first.
     const active = readActiveTab();
@@ -271,6 +271,19 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
   const timelineInUrl = isMock && cockpit;
   const [overviewStation, setOverviewStation] = useState(false);
   const [tryPanelFromOverview, setTryPanelFromOverview] = useState(false);
+  const tryPanelFromOverviewRef = useRef(tryPanelFromOverview);
+  tryPanelFromOverviewRef.current = tryPanelFromOverview;
+  // Clear a transient overview-launched plain Try monitor when browser Back/Forward navigates away.
+  useLayoutEffect(() => {
+    const onPop = () => {
+      if (!tryPanelFromOverviewRef.current) return;
+      tryPanelFromOverviewRef.current = false;
+      setTryPanelFromOverview(false);
+      if (!isMock && selectionRef.current?.id === "try") commitSelection(undefined);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [isMock, commitSelection]);
   const [seenOverviewRequest, setSeenOverviewRequest] = useState(overviewRequest);
   if (!overview && overviewStation) setOverviewStation(false);
   if (overviewRequest !== seenOverviewRequest) {

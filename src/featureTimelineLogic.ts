@@ -497,7 +497,6 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     const ref = clean(w.promiseRef).replace(/^proposal:/i, "");
     return ref ? rawProposalTitleById(ref) : "";
   };
-  const proposalTitleById = (proposalId: string): string => featureName(rawProposalTitleById(proposalId));
   const promiseTitle = (w: SchedulerWork): string => featureName(rawPromiseTitle(w));
   const proposalTitle = (w: SchedulerWork): string => featureName(rawProposalTitle(w));
   // Recorded units: id -> goal, from laneNext / laneBlocked (this project's keys only).
@@ -763,10 +762,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (a.ids.has(revKey)) return;
     a.ids.add(revKey);
     if (isCurrentPromiseRev(pid, pRev)) a.ids.add(`promise:${pid}`);
-    const pt = featureName(p.title);
-    if (pt && !a.cands.some(c => c.rank === "promise" && c.text === pt)) a.cands.push({ rank: "promise", text: pt });
-    const pp = proposalTitleById(p.proposalId);
-    if (pp && !a.cands.some(c => c.rank === "proposal" && c.text === pp)) a.cands.push({ rank: "proposal", text: pp });
+    pushCand(a, "promise", p.title, true);
+    pushCand(a, "proposal", rawProposalTitleById(p.proposalId), true);
   };
   /** The row an agent names by itself: a work item that lists it, vs.promise-ref matching a project promise (unless an explicit differing labels.feature claims its own row), a recorded unit, or labels.feature. */
   const ownTarget = (m: Member & { lane: string }): string | null => {

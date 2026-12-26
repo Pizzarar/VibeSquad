@@ -471,6 +471,77 @@ test("Try mock: loading with the skin off from the start opens the plain monitor
   }, { skin: false, query: "&tab=inbox" });
 });
 
+test("Try skin off: monitor opens and closes cleanly via Back/Forward, after reload, and via open-station event", { skip }, async t => {
+  await withTry(t, async ({ page, monitor }) => {
+    // Wait for initial load on ?tab=inbox -> Try monitor (opened by withTry's openTry).
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    // Reload while URL is on Build flow (tab cleared by onExitOverview): no stale monitor stuck open.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator("#station-tab-try").waitFor();
+    await page.getByRole("heading", { name: "Build flow" }).waitFor();
+    assert.equal(await monitor.count(), 0, "reload after Try from overview starts cleanly on Build flow");
+
+    // 1. After a reload directly on ?tab=inbox (skin off), Try opens the plain monitor and closes cleanly on Escape.
+    await page.goto(`${new URL(page.url()).origin}/?team=${project.id}&tab=inbox`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
+    await page.locator("#station-tab-try").click();
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    assert.equal(await page.locator(".try-mock").count(), 0);
+    await page.keyboard.press("Escape");
+    await monitor.waitFor({ state: "detached" });
+    await page.getByRole("heading", { name: "Build flow" }).waitFor();
+
+    // 2. open-station event from Project overview opens plain Try monitor; __close__ closes it cleanly to Build flow.
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "try" } })));
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "open-station exits overview");
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "__close__" } })));
+    await monitor.waitFor({ state: "detached" });
+    await page.getByRole("heading", { name: "Build flow" }).waitFor();
+
+    // open-station from Build flow (overview closed) stays on Build flow when skin is off.
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "try" } })));
+    await page.waitForTimeout(100);
+    assert.equal(await monitor.count(), 0, "open-station from Build flow stays on Build flow with skin off");
+    assert.equal(await page.getByRole("heading", { name: "Build flow" }).isVisible(), true);
+
+    // 3. Back/Forward with ?tab=inbox -> click Try -> Back hides monitor and shows Idea Inbox -> Forward shows Build flow cleanly.
+    await page.evaluate(() => {
+      history.pushState(null, "", `${location.pathname}?team=${new URLSearchParams(location.search).get("team")}&tab=inbox`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
+    await page.locator("#station-tab-try").click();
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on"));
+    assert.equal(await monitor.isVisible(), false, "Back from Try monitor returns to Idea Inbox with monitor hidden");
+    await page.goForward();
+    await page.getByRole("heading", { name: "Build flow" }).waitFor();
+    assert.equal(await monitor.count(), 0, "Forward past overview lands cleanly on Build flow without stale Try monitor");
+
+    // 4. Back from Try monitor opened from Project overview over a station URL must leave the Try monitor.
+    await page.evaluate(() => {
+      history.pushState(null, "", `${location.pathname}?team=${new URLSearchParams(location.search).get("team")}&focus=1&agent=station%3Atimeline`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await page.locator("#station-tab-timeline").waitFor();
+    await page.locator(".shell-v2-cockpit-menu > summary").click();
+    await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
+    await page.locator("#station-tab-try").click();
+    await monitor.getByRole("button", { name: "Tag a spot" }).waitFor();
+    await page.goBack();
+    await monitor.waitFor({ state: "detached", timeout: 4000 });
+    assert.equal(await page.getByTestId("shell-v2-station-panel").getAttribute("aria-labelledby"), "station-tab-timeline", "Back leaves Try monitor back to Timeline");
+  }, { skin: false, query: "&tab=inbox" });
+});
+
 test("Try mock: a project with nothing to open says so in plain words and asks for a browser version in chat", { skip }, async t => {
   await withTry(t, async ({ page, monitor, state }) => {
     await monitor.getByText("There is nothing to open here yet.").waitFor();
