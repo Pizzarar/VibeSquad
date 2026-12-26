@@ -540,8 +540,10 @@ export function compileCacheAfterBacklog({ roots = null, capBytes, minAgeMs } = 
 export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...rest } = {}) {
   const sweep = createWorktreeAutoSweep({ listAgents: () => runner.listAgents({ filter: { includeArchived: true } }), runHeavy: runHeavyInWorker, ...rest });
   let running = false;
+  let stopped = false;
   let queuedForce = false; // an alarm trigger that arrived mid-tick runs once after it, never alongside it
   const run = (opts = {}) => {
+    if (stopped) return;
     if (running) {
       if (opts.forceScratch || opts.backlog)
         queuedForce = { forceScratch: Boolean(opts.forceScratch || queuedForce?.forceScratch), backlog: Boolean(opts.backlog || queuedForce?.backlog) };
@@ -553,7 +555,7 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
       .catch((e) => console.warn(`[vibesquad] worktree-autosweep: ${e?.message ?? e}`))
       .finally(() => {
         running = false;
-        if (queuedForce) {
+        if (!stopped && queuedForce) {
           const next = queuedForce;
           queuedForce = false;
           run(next);
@@ -564,5 +566,5 @@ export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...
   const t = setInterval(() => run(), tickMs);
   t.unref?.();
   // `trigger` goes through the same `running` guard as the schedule; `tick` stays for callers that want the raw body.
-  return { stop: () => clearInterval(t), tick: sweep.tick, trigger: (opts = {}) => run({ forceScratch: Boolean(opts.forceScratch), backlog: Boolean(opts.backlog) }) };
+  return { stop: () => { stopped = true; queuedForce = false; clearInterval(t); }, tick: sweep.tick, trigger: (opts = {}) => run({ forceScratch: Boolean(opts.forceScratch), backlog: Boolean(opts.backlog) }) };
 }

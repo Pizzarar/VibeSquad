@@ -526,6 +526,30 @@ test("idea-3134: a throwing autosweep never breaks the alarm", async () => {
   assert.equal(r[0].raised, true);
 });
 
+test("idea-3137: skipped or throwing autosweep retries on the next tick instead of consuming the episode", async () => {
+  let kicks = 0, t = 1_000_000;
+  const responses = [{ skipped: "sweep-busy" }, { skipped: "agents-unreadable" }, { removed: 1 }, { removed: 1 }];
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"], platform: "win32", now: () => t,
+    stat: async () => ({ total: 100 * G, free: 5 * G }),
+    scanScratch: async () => [{ project: "Alpha", name: "u", unit: true, bytes: 30 * G, partial: false }],
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "50" },
+    log: async () => {},
+    autosweep: async () => responses[kicks++] ?? { removed: 0 },
+  });
+  await alarm.tick(); // skipped: sweep-busy -> retries
+  assert.equal(kicks, 1);
+  t += 11 * MIN;
+  await alarm.tick(); // skipped: agents-unreadable -> retries
+  assert.equal(kicks, 2);
+  t += 11 * MIN;
+  await alarm.tick(); // succeeds -> consumes episode
+  assert.equal(kicks, 3);
+  t += 11 * MIN;
+  await alarm.tick(); // already alarmed -> does not kick again
+  assert.equal(kicks, 3);
+});
+
 test("idea-2467: /tmp alarm on its own volume skips managedRoots on another device and reports /tmp's own biggest dirs", async () => {
   const logs = [];
   let wtWalks = 0;
