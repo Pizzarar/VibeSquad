@@ -66,7 +66,7 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { SEAT_PROVIDER } from "../mock-seat.mjs";
-import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
+import { availableCheapModel, availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isModelCapUsage, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, readRoutingModes, resolveProfileWithFailover, spawnFamily, normalizedCapKey } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
@@ -3360,6 +3360,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.mark("match-profile");
         slots.refresh();
         const usageList = currentUsageList();
+        const modelCaps = usageList.filter(isModelCapUsage).map((e) => e.id);
         let stakesRaw = reqLabels.stakes || env?.VS_STAKES;
         const kindRaw = reqLabels.kind || env?.VS_KIND;
         let softFailoverReason = "";
@@ -3404,7 +3405,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const leadDefaultOn = leadRequest && reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" &&
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
         if (leadDefaultOn && matchedProfile) {
-          const cur = currentLeadModel(matchedProfile);
+          const cur = currentLeadModel(matchedProfile, { caps: modelCaps });
           if (cur && isLeadUpgradeProvider(matchedProfile.provider)) {
             const m = String(matchedProfile.model ?? "");
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
@@ -4029,7 +4030,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               matchedProfile = fo.profile;
               // 12-22 owner Lead 5.6 default: a Lead request failing over onto the stock Lead - Claude row runs the Lead default
               // too (same claude pool admission already judged; 5.6 only while active and advertised).
-              const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile) : "";
+              const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile, { caps: modelCaps }) : "";
               if (foCur && !String(fo.profile.model ?? "").includes("/")) matchedProfile = { ...fo.profile, model: foCur };
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
@@ -4484,7 +4485,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes() });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;

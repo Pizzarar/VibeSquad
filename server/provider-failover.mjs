@@ -960,7 +960,7 @@ export function nextQuotaResetAt(items = [], now = Date.now()) {
  * Not manual caps: they lift on their own at `resetsAt` and `vs cap clear` does not touch them.
  * @returns {{family: string, kind: "quota", readOnly: true, window: string, usedPct: number, resetsAt: string | null, threshold: number, others: {window: string, usedPct: number}[], summary: string}[]}
  */
-export function quotaWindowCaps(usageProviders = [], now) {
+export function quotaWindowCaps(usageProviders = [], now = Date.now()) {
   const out = [];
   for (const entry of extractUsageList(usageProviders)) {
     const family = normalizeProviderFamily(entry?.id ?? entry?.provider ?? entry?.sourceId);

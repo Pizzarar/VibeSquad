@@ -49,9 +49,9 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isModelCapUsage, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { PROVIDERS, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
+import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
@@ -1745,8 +1745,14 @@ export function capUsageList(capOpts = {}) {
 export function leadProviderCapped(lead, capOpts = {}, profilesPath) {
   const pool = spawnFamily(lead?.provider, lead?.model);
   if (!pool) return { capped: false, reason: null };
-  const q = isProviderOverQuota(pool, capUsageList(capOpts), undefined, { ignoreDiskCaps: true, role: "lead", ...(profilesPath ? { profilesPath } : {}) });
-  return { capped: q.overQuota === true, reason: q.reason ?? null };
+  const usageList = capUsageList(capOpts);
+  const q = isProviderOverQuota(pool, usageList, undefined, { ignoreDiskCaps: true, role: "lead", ...(profilesPath ? { profilesPath } : {}) });
+  if (q.overQuota === true) return { capped: true, reason: q.reason ?? null };
+  const rawModel = String(lead?.model ?? "").trim();
+  const bareModel = rawModel.split("/").pop();
+  const modelCap = rawModel && usageList.filter(isModelCapUsage).find((e) => capBlocksModel(e.id, rawModel, pool) || (bareModel && capBlocksModel(e.id, bareModel, pool)));
+  if (modelCap) return { capped: true, reason: modelCap.reason || `${modelCap.id} capped` };
+  return { capped: false, reason: null };
 }
 
 /**
@@ -1810,8 +1816,13 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // (NON_CLAUDE_LEAD_CAP_RULES), labels and env match the provider it runs on.
   // usageList already holds the caps (in-memory + disk) ahead of quota rows, so disk is not re-read here.
   let failover = null;
+  const modelCaps = usageList.filter(isModelCapUsage).map((e) => e.id);
+  const leadPool = profile ? spawnFamily(profile.provider, profile.model) : "";
+  const rawLeadModel = String(profile?.model ?? "").trim();
+  const bareLeadModel = rawLeadModel.split("/").pop();
+  const leadModelCapped = Boolean(rawLeadModel && modelCaps.some((c) => capBlocksModel(c, rawLeadModel, leadPool) || (bareLeadModel && capBlocksModel(c, bareLeadModel, leadPool))));
   const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
-  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || isProfileDisabled(profile, profileOpts))) {
+  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || leadModelCapped || isProfileDisabled(profile, profileOpts))) {
     const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane });
     if (fo.refusal) throw fo.refusal;
     if (fo.failedOver && fo.profile) {
@@ -1821,7 +1832,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
   // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
-  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath }) : "";
+  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -1839,7 +1850,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
  * still on the pack model (Opus 5.5): it runs the registry's Lead-only Opus (5.6) while that is active AND advertised,
  * else keeps its own model. Callers apply it to Lead requests only, never to an owner pick / owner pin.
  * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string, thinkingOptionId?: string } | undefined} profile
- * @param {{ profilesPath?: string }} [opts] */
+ * @param {{ profilesPath?: string, caps?: string[], ignoreDiskCaps?: boolean, cappedProviders?: any, cappedProvidersPath?: string, usageList?: any[], usageProviders?: any[] }} [opts] */
 export function currentLeadModel(profile, opts = {}) {
   const shipped = currentShippedLeadModel(profile);
   if (shipped) return shipped;
@@ -1850,9 +1861,21 @@ export function currentLeadModel(profile, opts = {}) {
   const def = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === name);
   if (!def || String(profile?.model ?? "").trim().split("/").pop() !== def.model) return "";
   if (profile?.modeId && def.modeId && profile.modeId !== def.modeId) return "";
-  const target = PROVIDERS[leadDefaultProvider()]?.models?.find((m) => m.status === "active" && m.preferredFor?.includes("lead") && leadRequestOnlyModel(m.id))?.id;
+  const provider = leadDefaultProvider();
+  const target = PROVIDERS[provider]?.models?.find((m) => m.status === "active" && m.preferredFor?.includes("lead") && leadRequestOnlyModel(m.id))?.id;
   if (!target || target === def.model) return "";
-  return effectiveModelMode(leadDefaultProvider(), target, opts) === "active" && availableSpawnModel(leadDefaultProvider(), target, profile?.thinkingOptionId) !== null ? target : "";
+  const caps = Array.isArray(opts.caps) ? opts.caps : [
+    ...Object.keys(readCappedProviders({
+      useDiskCaps: true,
+      ...(opts.ignoreDiskCaps === true ? { ignoreDiskCaps: true } : {}),
+      ...(opts.cappedProviders !== undefined ? { cappedProviders: opts.cappedProviders } : {}),
+      ...(opts.cappedProvidersPath ? { cappedProvidersPath: opts.cappedProvidersPath } : {}),
+    })),
+    ...(Array.isArray(opts.usageList) ? opts.usageList.filter(isModelCapUsage).map((e) => e.id) : []),
+    ...(Array.isArray(opts.usageProviders) ? opts.usageProviders.filter(isModelCapUsage).map((e) => e.id) : []),
+  ];
+  if (caps.some((c) => capBlocksModel(c, target, provider))) return "";
+  return effectiveModelMode(provider, target, opts) === "active" && availableSpawnModel(provider, target, profile?.thinkingOptionId) !== null ? target : "";
 }
 
 /** Successor label naming the profile a failed-over lead was meant to run; the next handoff resolves that one first. */

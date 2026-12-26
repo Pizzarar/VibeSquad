@@ -65,7 +65,7 @@ test("isProviderOverQuota reason carries the binding window; manual cap reason s
 });
 
 test("quotaWindowCaps: only families with a binding window, read-only", () => {
-  const rows = quotaWindowCaps([...agy(), { id: "claude", windows: [{ window: "5h", usedPct: 40, resetsAt: FIVE }] }]);
+  const rows = quotaWindowCaps([...agy(), { id: "claude", windows: [{ window: "5h", usedPct: 40, resetsAt: FIVE }] }], Date.parse("2026-12-06T15:00:00.000Z"));
   assert.equal(rows.length, 1);
   assert.deepEqual({ f: rows[0].family, k: rows[0].kind, ro: rows[0].readOnly, w: rows[0].window, p: rows[0].usedPct, r: rows[0].resetsAt }, { f: "antigravity-cli", k: "quota", ro: true, w: "5h", p: 100, r: FIVE });
   assert.deepEqual(rows[0].others, [{ window: "weekly", usedPct: 76 }]);

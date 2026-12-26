@@ -97,8 +97,16 @@ test("idea-2750 + H1: >=90% weekly fallbacks are ordered last (lowest first), he
   assert.equal(routeLowest.capped, false);
   assert.equal(routeLowest.provider, "antigravity-cli");
 
-  // Review exemption stays: review role does not deprioritize a 91% weekly fallback.
-  const reviewSnap = quotaSnapshot(agyLowest, [], { now: NOW, stakes: "normal", role: "review" });
+  // Review exemption stays: review role still takes the first chain pool at 91% weekly (not deprioritized behind 80% weekly pools).
+  const reviewUsage = [
+    { id: "antigravity-cli", windows: [{ window: "weekly", usedPct: 91, resetsAt: resetSoon }] },
+    { id: "agy-claude", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
+    { id: "claude", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
+    { id: "opencode-go", windows: [{ window: "weekly", usedPct: 80, resetsAt: resetSoon }] },
+    { id: "codex", windows: [{ window: "weekly", usedPct: 80, resetsAt: resetSoon }] },
+    { id: "grok-sub", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
+  ];
+  const reviewSnap = quotaSnapshot(reviewUsage, [], { now: NOW, stakes: "normal", role: "review" });
   const reviewRoute = resolveRoute({
     role: "review",
     caps: reviewSnap.caps,
@@ -107,6 +115,8 @@ test("idea-2750 + H1: >=90% weekly fallbacks are ordered last (lowest first), he
     advertisedModels: {},
   });
   assert.equal(reviewRoute.capped, false);
+  assert.equal(reviewRoute.provider, reviewRoute.walk[0], "review still takes the first chain pool at 91% weekly");
+  assert.equal(reviewRoute.provider, "antigravity-cli");
 });
 
 test("idea-2281 + expiry/staleness + L2: 100% weekly skips pre-spawn, lifts after resetsAt, and stale/missing readings never cap even without explicit now", () => {
@@ -134,10 +144,11 @@ test("idea-2281 + expiry/staleness + L2: 100% weekly skips pre-spawn, lifts afte
   const stale = [{ id: "antigravity-cli", windows: [{ window: "5h", usedPct: 100, checkedAt: new Date(NOW - 6 * HOUR).toISOString() }] }];
   assert.equal(isProviderOverQuota("antigravity-cli", stale, 95, { now: NOW, ignoreDiskCaps: true }).overQuota, false);
 
-  // L2: callers of poolQuota / isProviderOverQuota that omit `now` still reject stale readings.
+  // L2: callers of poolQuota / isProviderOverQuota / quotaWindowCaps that omit `now` still reject stale readings.
   const staleLive = [{ id: "antigravity-cli", windows: [{ window: "5h", usedPct: 100, checkedAt: new Date(Date.now() - 6 * HOUR).toISOString() }] }];
   assert.equal(poolQuota("antigravity-cli", staleLive, { ignoreDiskCaps: true }).overQuota, false);
   assert.equal(isProviderOverQuota("antigravity-cli", staleLive, 95, { ignoreDiskCaps: true }).overQuota, false);
+  assert.deepEqual(quotaWindowCaps(staleLive), []);
 
   // Missing reading does not count as capped.
   assert.equal(isProviderOverQuota("antigravity-cli", [], 95, { now: NOW, ignoreDiskCaps: true }).overQuota, false);

@@ -572,7 +572,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     const pinnedOpts = {
       routingModes, writers, modality, now, lookup, stakes: rs,
       modeEffort: (model, effort) => checkEffort(provider, effort, model),
-      selectModel: (model, effort) => modelCapped(model) ? null : select(provider, model, checkEffort(provider, effort, model)),
+      selectModel: (model, effort) => modelCapped(model, provider) ? null : select(provider, model, checkEffort(provider, effort, model)),
     };
     const pinned = !pinnedModel && fallback && (
       roleRungs(provider, tier, found?.key, fallback, { ...pinnedOpts, explicit: false })[0]

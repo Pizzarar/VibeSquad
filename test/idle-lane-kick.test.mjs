@@ -468,7 +468,7 @@ test("laneOpenWork (idea-2236 gap): claude-cross skipped on a quota-only gemini 
   ]));
   const run = (caps) => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, cappedFamilies: () => readCapFamilies(caps) });
   const row = (id, used) => ({ id, status: "ok", windows: [{ window: "weekly", usedPct: used, resetsAt: "2026-12-12T22:32:00Z" }] });
-  const quotaOf = (list) => () => quotaWindowCaps(list).map((c) => c.family);
+  const quotaOf = (list) => () => quotaWindowCaps(list, Date.parse("2026-12-12T18:00:00Z")).map((c) => c.family);
   assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([row(routesOfFamily("gemini")[0], 100)]) }), []);
   assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([]) }), ["idea-3 spot"]);
   assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([row("claude", 100)]) }), ["idea-3 spot"]);

@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,7 +15,10 @@ import { resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { modelCapKey, modelOnlyCapKey, capBlocksModel } from "../server/provider-registry.mjs";
-import { capUsageList } from "../server/lead-handoff.mjs";
+import { capUsageList, currentLeadModel, leadProviderCapped, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { resolveStakesRoute } from "../server/stakes-ladder.mjs";
+import { crossLineBlocker } from "../server/review-writer.mjs";
+import { eligibleReviewersForWriter } from "../server/review-eligibility.mjs";
 
 test("idea-3161 + M1 + L1: only capScope:model rows (claude-opus-5-6) and cheap Gemini models cap a single model; other model ids cap their whole pool", () => {
   // capScope: "model" row
@@ -154,4 +157,140 @@ test("idea-3161: capping claude-opus-5-6 only blocks that model in resolveProfil
   assert.ok(handoffList.some(e => e.id === "antigravity-cli"), "gemini-4-neon normalizes to antigravity-cli in capUsageList");
   assert.ok(handoffList.some(e => e.id === "claude-opus-5-6"), "claude-opus-5-6 stays model-scoped in capUsageList");
   assert.ok(!handoffList.some(e => e.id === "claude"), "claude-opus-5-6 does not cap claude pool in capUsageList");
+});
+
+test("H1: spatial pin and UI-phase Implement skip claude-opus-5-6 when capped", () => {
+  // Spatial role (ux-review, art-director, art-painter) landing on claude must not rewrite back to capped 5.6.
+  for (const role of ["art-director", "art-painter"]) {
+    const res = roleSpawnProfile(role, {
+      caps: ["claude-opus-5-6", "agy-claude", "antigravity-cli", "codex"],
+      advertisedModels: {},
+    });
+    assert.equal(res?.profile?.provider, "claude", role);
+    assert.notEqual(res?.profile?.model, "claude-opus-5-6", `${role} must not pin capped 5.6`);
+    assert.equal(res?.route?.spatialPin, undefined, `${role} spatialPin skipped`);
+  }
+  const ux = roleSpawnProfile("ux-review", {
+    stakes: "tierA-invariant",
+    caps: ["claude-opus-5-6", "agy-claude", "antigravity-cli", "codex"],
+    advertisedModels: {},
+  });
+  assert.equal(ux?.profile?.provider, "claude");
+  assert.notEqual(ux?.profile?.model, "claude-opus-5-6", "ux-review must not pin capped 5.6");
+  assert.equal(ux?.route?.spatialPin, undefined);
+
+  // UI-phase normal Implement landing on claude must not rewrite back to capped 5.6.
+  const uiImpl = roleSpawnProfile("implement", {
+    stakes: "normal",
+    uiPhase: true,
+    prefer: "claude",
+    caps: ["claude-opus-5-6"],
+    advertisedModels: {},
+  });
+  assert.equal(uiImpl?.profile?.provider, "claude");
+  assert.notEqual(uiImpl?.profile?.model, "claude-opus-5-6", "UI-phase Implement must not pin capped 5.6");
+  assert.equal(uiImpl?.route?.spatialPin, undefined);
+});
+
+test("H2: currentLeadModel and resolveStakesRoute treat model-capped claude-opus-5-6 as unavailable", () => {
+  const leadClaude = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Claude");
+  assert.ok(leadClaude);
+  // Uncapped: currentLeadModel upgrades 5.5 -> 5.6 (when active and advertised/default).
+  assert.equal(currentLeadModel(leadClaude, { caps: [] }), "claude-opus-5-6");
+  // Model-capped: returns "" so Lead stays on 5.5.
+  assert.equal(currentLeadModel(leadClaude, { caps: ["claude-opus-5-6"] }), "");
+  assert.equal(
+    currentLeadModel(leadClaude, { ignoreDiskCaps: true, cappedProviders: { "claude-opus-5-6": { reason: "cli cap" } } }),
+    "",
+  );
+  // resolveStakesRoute with leadDefault: true respects caps.
+  const srUncapped = resolveStakesRoute("claude", leadClaude, "tierA-invariant", false, {
+    role: "lead",
+    leadDefault: true,
+    caps: [],
+  });
+  assert.equal(srUncapped.model, "claude-opus-5-6");
+  const srCapped = resolveStakesRoute("claude", leadClaude, "tierA-invariant", false, {
+    role: "lead",
+    leadDefault: true,
+    caps: ["claude-opus-5-6"],
+  });
+  assert.equal(srCapped.model, "claude-opus-5-5");
+});
+
+test("H3: leadProviderCapped and resolveLeadProfile detect model-capped lead and fail over", () => {
+  const capOpts = { ignoreDiskCaps: true, cappedProviders: { "claude-opus-5-6": { reason: "cli cap" } } };
+  const cap56 = leadProviderCapped({ provider: "claude", model: "claude-opus-5-6" }, capOpts);
+  assert.equal(cap56.capped, true);
+  assert.ok(cap56.reason);
+  const cap55 = leadProviderCapped({ provider: "claude", model: "claude-opus-5-5" }, capOpts);
+  assert.equal(cap55.capped, false);
+
+  const dir = mkdtempSync(join(tmpdir(), "w15-h3-lead-"));
+  try {
+    const profilesPath = join(dir, "profiles.json");
+    const customLead56 = {
+      id: "lead-claude-56",
+      name: "Lead - Claude",
+      role: "lead",
+      provider: "claude",
+      model: "claude-opus-5-6",
+      thinkingOptionId: "medium",
+    };
+    writeFileSync(profilesPath, JSON.stringify({ profiles: [customLead56, ...DEFAULT_PACK_PROFILES.filter((p) => p.name !== "Lead - Claude")] }));
+    const res = resolveLeadProfile(
+      { provider: "claude", model: "claude-opus-5-6", labels: { profile: "Lead - Claude", lane: "test" } },
+      profilesPath,
+      capOpts,
+    );
+    assert.ok(res.failover, "resolveLeadProfile must fail over a model-capped Lead");
+    assert.notEqual(res.profile.model, "claude-opus-5-6", "successor must not stay on capped 5.6");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("M1: cross-line caps filter out model caps and capRouteFamilies does not map claude-opus-5-6 to claude", () => {
+  // With only claude-opus-5-6 capped (and codex writing), claude family is still uncapped -> blocker names uncapped:claude.
+  const blocker = crossLineBlocker({
+    family: "codex",
+    writers: ["codex"],
+    caps: ["claude-opus-5-6", "antigravity-cli", "opencode", "opencode-go", "grok-sub", "agy-claude"],
+    stakes: "normal",
+    role: "review",
+  });
+  assert.match(blocker, /^uncapped:.*claude/);
+});
+
+test("M2: explicit override pin to capped claude-opus-5-6 hops to claude-opus-5-5", () => {
+  const res = roleSpawnProfile("lead", {
+    caps: ["claude-opus-5-6"],
+    override: { provider: "claude", model: "claude-opus-5-6" },
+    advertisedModels: {},
+  });
+  assert.equal(res?.override?.hopped, true);
+  assert.equal(res?.explicitCapped, true);
+  assert.equal(res?.profile?.provider, "claude");
+  assert.equal(res?.profile?.model, "claude-opus-5-5");
+});
+
+test("M3: eligibleReviewersForWriter skips models blocked by capBlocksModel", () => {
+  const res = eligibleReviewersForWriter("codex", {
+    stakes: "tierA-security",
+    caps: { "claude-opus-5-6": { reason: "cli cap" } },
+  });
+  assert.equal(res.reason, "");
+  assert.ok(!res.eligible.some((c) => c.pool === "claude" && c.model === "claude-opus-5-6"), "capped 5.6 excluded from claude pool");
+  assert.ok(res.eligible.some((c) => c.pool === "claude" && c.model === "claude-opus-5-5"), "uncapped 5.5 remains eligible");
+});
+
+test("L4: pinned-rung path in resolveRoute passes pool to modelCapped", () => {
+  const direct = resolveRoute({
+    role: "lead",
+    caps: ["claude-opus-5-6"],
+    explicit: { provider: "claude" },
+    advertisedModels: {},
+  });
+  assert.equal(direct.provider, "claude");
+  assert.equal(direct.model, "claude-opus-5-5");
 });
