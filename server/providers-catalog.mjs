@@ -6309,7 +6309,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
   const ledger = readUsageLedger(homeDir);
   yield;
-  const rawShas = new Set(merged.map((u) => u.sha));
+  const rawShas = new Set(mergedRawAll.map((u) => u.sha));
   const rawDays = new Set(rows.map((r) => r.day));
   // Fold only when the raw source is present but partial: units when git returned a (non-empty) bounded log whose older
   // merges fell off MAX_COMMITS, days when agent logs were pruned (respect the since/until day filter like rows do).
