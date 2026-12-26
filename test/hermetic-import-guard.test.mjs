@@ -21,6 +21,10 @@ const PRELOAD = 'import "./setup/hermetic.mjs";';
 // Files that must see the raw environment. One line of reason each; do not add a file just to silence a real leak.
 const ALLOWLIST = new Map([
   [
+    "android-native-push-endpoint-jvm.test.mjs",
+    "reads inherited VS_REQUIRE_JDK=1 opt-in for CI; hermeticizeEnv() strips non-KEEP_ENV VS_* vars so preloading hermetic.mjs would disable it",
+  ],
+  [
     "runtime-dir.test.mjs",
     "tests runtimeDir()/VIBESQUAD_RUNTIME_DIR precedence and hermeticizeEnv itself; the preload sets VIBESQUAD_RUNTIME_DIR and would mask the case under test",
   ],
