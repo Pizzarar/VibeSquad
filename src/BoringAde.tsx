@@ -57,7 +57,7 @@ import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
 import { applyFromConversation } from "./ApplyToPromiseSheet";
-import { focusOneChat } from "./prefillOverlordChat";
+import { focusOneChat, oneChatFocusPending } from "./prefillOverlordChat";
 import { BoringHome } from "./BoringHome";
 import * as DecisionDesk from "./BoringDecisionDesk";
 import { applyAllPreset } from "./decisionFilter";
@@ -1824,6 +1824,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const restoreLostFocus = (preferOverview: boolean) => {
     if (typeof requestAnimationFrame !== "function" || typeof document === "undefined") return;
     const raf = requestAnimationFrame(() => {
+      if (oneChatFocusPending()) return;
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement && active.isConnected) return;
       if (preferOverview && overviewHeadingRef.current?.isConnected) {
