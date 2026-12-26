@@ -843,7 +843,7 @@ Usage:
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
-  vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
+  vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (healthy self-handoff is refused; pass --reason if wedged; --profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
     Only if the owner asks, --window queues for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides). Window requests batch while queued and are refused during a drain or fire. An immediate request promotes queued tips.
@@ -1363,7 +1363,7 @@ async function commandHandoff(flags) {
   if (!judgment) {
     process.stderr.write("Judgment not filled: rerun with `vs handoff --judgment-file <file>` or `vs handoff --judgment -` (never hand-edit the packet).\n");
   }
-  process.stderr.write("Packet written. This does NOT start a successor: run `vs lead handoff` (or the handoff_lead MCP tool) to transfer the lane.\n");
+  process.stderr.write("Packet written. This does NOT start a successor: run `vs lead handoff` (pass `--reason \"<why>\"` if wedged) or `handoff_lead` to transfer the lane.\n");
   return 0;
 }
 
@@ -2889,6 +2889,7 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.leadAction === "retire" ? { action: "retire" } : {}),
       ...(flags.lane ? { lane: String(flags.lane) } : {}),
       ...(flags.steer ? { steer: String(flags.steer) } : {}),
+      ...(flags.reason ? { reason: String(flags.reason) } : {}),
       ...(flags.force ? { force: true } : {}),
       ...(flags.profile !== undefined ? { profile: String(flags.profile) } : {}),
     };
@@ -3049,7 +3050,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
   if (verb === "lead") {
     const sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub !== "handoff" && sub !== "retire") {
-      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
+      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
     }
     if (flags.profile === true || (flags.profile !== undefined && !String(flags.profile).trim())) throw new Error('vs lead handoff --profile needs a lead profile name (see `vs profiles --role lead`)');
     if (sub === "retire" && flags.profile !== undefined) throw new Error("vs lead retire does not take --profile (it only applies to vs lead handoff)");

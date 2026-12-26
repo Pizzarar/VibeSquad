@@ -204,10 +204,10 @@ test("tracker: pre-K2c label (vs.compacted-at only) reads as one attempt at the 
 
 // ---- lead ladder ----
 
-// idea-2880 (owner Dec 19): compact-first is back on for leads; f5aa5b03 had set the lead life cap to 0 (never compact).
-test("idea-2880: the lead tracker uses the default compact life cap (5), not 0", () => {
-  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
-  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+// idea-3849: leads have no compaction life cap (Infinity); Buddies keep COMPACT_LIFE_CAP (5).
+test("idea-3849: the lead tracker has no compact life cap (Infinity), while COMPACT_LIFE_CAP stays 5 for Buddies", () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);
+  assert.equal(COMPACT_LIFE_CAP, 5);
 });
 
 test("idea-2880: a Claude lead at the flag compacts in place first: no nudge, no successor, same id, logged outcome=ok", async () => {
@@ -318,7 +318,7 @@ test("lead: a failed compaction falls through to the unchanged nudge; not retrie
   w.stop();
 });
 
-test("lead: life cap -> hand off instead of a 6th compaction, logged reason=life-cap (not as a compact-step attempt)", async () => {
+test("lead: no life cap (idea-3849) -> 6th crossing compacts in place with no reason=life-cap and no handoff nudge", async () => {
   const { r, w, laneLog, compactLogs } = setup("ok");
   r.agents.set("rn-l", lead("rn-l"));
   for (let i = 0; i < COMPACT_LIFE_CAP; i++) {
@@ -326,14 +326,11 @@ test("lead: life cap -> hand off instead of a 6th compaction, logged reason=life
     await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL] === "");
   }
   assert.equal(compacts(r).length, COMPACT_LIFE_CAP);
-  await step(r, "rn-l", FLAG + 5, () => texts(r).at(-1) === "nudge");
-  await step(r, "rn-l", FLAG + 6);
-  assert.equal(compacts(r).length, COMPACT_LIFE_CAP);
-  assert.equal(texts(r).at(-1), "nudge");
-  const capLines = laneLog().split("\n").filter((l) => l.includes("reason=life-cap"));
-  assert.equal(capLines.length, 1); // once per crossing
-  assert.match(capLines[0], new RegExp(`compact-life-cap lead agent=rn-l count=${COMPACT_LIFE_CAP} cap=${FLAG}`));
-  assert.equal(laneLog().split("\n").filter((l) => l.includes("compact-step lead")).length, COMPACT_LIFE_CAP);
+  await step(r, "rn-l", FLAG + 5, () => compactLogs() >= COMPACT_LIFE_CAP + 1 && !compactPending.has("rn-l"));
+  assert.equal(compacts(r).length, COMPACT_LIFE_CAP + 1);
+  assert.equal(texts(r).includes("nudge"), false);
+  assert.equal(laneLog().includes("reason=life-cap"), false);
+  assert.equal(laneLog().split("\n").filter((l) => l.includes("compact-step lead")).length, COMPACT_LIFE_CAP + 1);
   w.stop();
 });
 
@@ -2312,4 +2309,133 @@ test("L2 tier-A fix: local labels are not marked confirmed when confirm CAS pin 
   assert.ok(getAgentAfterConfirmFail >= 1, "must re-read runner labels when confirm CAS pin fails");
   assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], undefined);
   resetLeadHandoffState();
+});
+
+test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-cap logged, and failed/still-over still hands off", async () => {
+  const { r, w, laneLog, compactLogs } = setup("ok");
+  r.agents.set("rn-l", lead("rn-l"));
+  const totalCompacts = COMPACT_LIFE_CAP + 2;
+  for (let i = 0; i < totalCompacts; i++) {
+    await step(r, "rn-l", FLAG + 100, () => compactLogs() >= i + 1 && !compactPending.has("rn-l"));
+    await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL] === "");
+  }
+  assert.equal(compacts(r).length, totalCompacts);
+  assert.equal(r.agents.get("rn-l").labels[COMPACT_COUNT_LABEL], String(totalCompacts));
+  assert.equal(r.created.length, 0);
+  assert.equal(laneLog().includes("reason=life-cap"), false);
+  w.stop();
+
+  for (const mode of ["fail", "over"]) {
+    const s = setup(mode);
+    s.r.agents.set("rn-l2", lead("rn-l2", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP + 1) }));
+    await step(s.r, "rn-l2", AUTO + 100, () => texts(s.r).includes("packet") && !compactPending.has("rn-l2"));
+    assert.equal(compacts(s.r).length, 1, mode);
+    assert.equal(texts(s.r).includes("packet"), true, mode);
+    // Once the handoff packet exists, the next evaluation spawns the auto-250 successor.
+    const packetPath = join(process.env.VIBESQUAD_HOME, "teams", "t", "packet-l.md");
+    mkdirSync(join(process.env.VIBESQUAD_HOME, "teams", "t"), { recursive: true });
+    writeFileSync(packetPath, "# packet\n");
+    await step(s.r, "rn-l2", AUTO + 100, () => s.r.created.length === 1);
+    assert.equal(s.r.created.length, 1, mode);
+    assert.equal(s.r.created[0].labels["vs.handoff-trigger"], "auto-250", mode);
+    s.w.stop();
+  }
+});
+
+test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; real still-over still reaches nudge, 250k auto-handoff, and 300k hard cap", async () => {
+  // 1) Reproduces rn-1b1b8b8a5d67 / rn-0a7e4ff998b1: ACP /compact succeeds (estimated 6517 -> crossing still armed at 150k),
+  //    then next turn starts (status=running) and emits stale pre-compact usage 208193 (without estimated:true), then 51494.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-agy", { ...lead("rn-agy"), provider: "antigravity-cli", status: "idle" });
+    r.agents.get("rn-agy").lastUsage = { contextWindowUsedTokens: 200_820, inputTokens: 200_820 };
+
+    const c = await w.evaluate({ ...r.agents.get("rn-agy") });
+    assert.equal(c.result.stage, "compact");
+    assert.equal(r.agents.get("rn-agy").labels["vs.compact-outcome"], "ok");
+
+    // Next turn begins after resume: stale pre-compact usage 208193 arrives mid-turn (no estimated/compactEstimate).
+    const agy = r.agents.get("rn-agy");
+    agy.status = "running";
+    agy.lastUsage = { contextWindowUsedTokens: 208_193, inputTokens: 208_193 };
+    const staleEval = await w.evaluate({ ...agy });
+    assert.equal(staleEval.result.stage, "compact-deferred");
+    assert.equal(staleEval.result.triggered, false);
+    assert.equal(texts(r).includes("nudge"), false, "stale mid-turn reading must not send SOFT_FLAG_NUDGE");
+    assert.notEqual(r.agents.get("rn-agy").labels["handoff-nudged"], "1");
+
+    // 9s later, real post-compact reading 51494 arrives mid-turn -> re-arms cleanly, still no nudge.
+    agy.lastUsage = { contextWindowUsedTokens: 51_494, inputTokens: 51_494 };
+    await w.evaluate({ ...agy });
+    assert.equal(r.agents.get("rn-agy").labels[COMPACT_STAGE_LABEL], "");
+    assert.equal(texts(r).includes("nudge"), false);
+    w.stop();
+  }
+
+  // 2) Real still-over after ok compaction: when the turn finishes (status=idle) still over 150k, SOFT_FLAG_NUDGE fires.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-over150", { ...lead("rn-over150"), status: "idle" });
+    r.agents.get("rn-over150").lastUsage = { contextWindowUsedTokens: FLAG + 20_000, inputTokens: FLAG + 20_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-over150") })).result.stage, "compact");
+
+    // Mid-turn reading still over 150k -> deferred while running
+    const a = r.agents.get("rn-over150");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: FLAG + 25_000, inputTokens: FLAG + 25_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
+    assert.equal(texts(r).includes("nudge"), false);
+
+    // Turn ends (idle) still over 150k -> SOFT_FLAG_NUDGE fires immediately
+    a.status = "idle";
+    const idleEval = await w.evaluate({ ...a });
+    assert.equal(idleEval.result.stage, "flag-150");
+    assert.equal(idleEval.result.triggered, true);
+    assert.equal(texts(r).includes("nudge"), true);
+    w.stop();
+  }
+
+  // 3) Real still-over after ok compaction at 250k: when idle, 250k auto-handoff fires.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-over250", { ...lead("rn-over250"), status: "idle" });
+    r.agents.get("rn-over250").lastUsage = { contextWindowUsedTokens: AUTO + 10_000, inputTokens: AUTO + 10_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-over250") })).result.stage, "compact");
+
+    const a = r.agents.get("rn-over250");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: AUTO + 15_000, inputTokens: AUTO + 15_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
+    assert.equal(texts(r).includes("packet"), false);
+
+    // Turn ends (idle) still over 250k -> packet prompt & auto-250 handoff fire
+    a.status = "idle";
+    const idleEval = await w.evaluate({ ...a });
+    assert.equal(idleEval.result.stage, "prompt-250");
+    assert.equal(idleEval.result.triggered, true);
+    assert.equal(texts(r).includes("packet"), true);
+    w.stop();
+  }
+
+  // 4) Raw 300k hard cap is NEVER deferred, even mid-turn right after an ok compaction.
+  {
+    const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
+    const { r, w } = setup("ok", { compactor });
+    r.agents.set("rn-hard300", { ...lead("rn-hard300"), status: "idle" });
+    r.agents.get("rn-hard300").lastUsage = { contextWindowUsedTokens: FLAG + 10_000, inputTokens: FLAG + 10_000 };
+    assert.equal((await w.evaluate({ ...r.agents.get("rn-hard300") })).result.stage, "compact");
+
+    const a = r.agents.get("rn-hard300");
+    a.status = "running";
+    a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 500, inputTokens: LEAD_HARD_CAP_DEFAULT + 500 };
+    const hardEval = await w.evaluate({ ...a });
+    assert.equal(hardEval.result.stage, "hard-300");
+    assert.equal(hardEval.result.triggered, true);
+    assert.equal(r.created.length, 1);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+    w.stop();
+  }
 });

@@ -1,5 +1,15 @@
 export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
+export const COMPACT_OUTCOME_LABEL: string;
+export function latestCompactOutcomeFromLog(opts: { leadId: string; teamId: string; laneId?: string; baseHome?: string }): string | null;
+export function selfHandoffVerdict(
+  lead: any,
+  opts?: { reason?: string; force?: boolean; latestCompactOutcome?: string | null; stateUnreadable?: boolean; stateError?: string },
+): { refuse: boolean; allowReason?: string; logReason?: string; message?: string };
+export function checkLeadSelfHandoff(
+  lead: any,
+  opts?: { reason?: string; force?: boolean; rootDir?: string; baseHome?: string; readCompactOutcome?: (lead: any) => string | null },
+): { refuse: boolean; allowReason?: string; logReason?: string; message?: string };
 export const COMPACT_NOTE_COUNT_LABEL: string;
 export const COMPACT_NOTE_PENDING_LABEL: string;
 export const COMPACT_NOTE_UNKNOWN_WAIT_MS: number;

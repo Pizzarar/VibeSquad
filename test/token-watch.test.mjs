@@ -968,7 +968,7 @@ test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps
 
 // idea-3051: 80-turn lead rotation works for both classic and one-chat pilot leads (respecting idle/packet guards and
 // never double-triggering), while workers and Buddies at >= 80 turns are untouched.
-test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low tokens, never mid-turn, and never double-trigger", async (t) => {
+test("idea-3051 / idea-3850: turn-rotation is off by default (0); when explicitly set to 80, classic leads rotate at >= 80 turns while one-chat leads never do", async (t) => {
   const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
   delete process.env.VS_LEAD_TURN_HANDOFF;
   t.after(() => {
@@ -976,14 +976,35 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
     else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
   });
 
-  // 1) Classic lead: 79 turns -> no trigger; 80 turns (no packet) -> write prompt; idle + packet -> turn-rotation successor.
+  // 0) Default (leadTurnHandoff unset -> 0): classic lead at 120 turns does NOT rotate.
+  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 0);
+  const defRoot = makeRoot();
+  const defHome = join(defRoot, "home");
+  const rDef = makeRunner();
+  const defLead = {
+    ...lead("rn-default-off-lead"),
+    status: "idle",
+    turns: 120,
+    lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 40_000 },
+  };
+  rDef.agents.set(defLead.id, defLead);
+  const wDef = startTokenWatcher({ runner: rDef, rootDir: defRoot, baseHome: defHome });
+  t.after(() => wDef.stop());
+  const cDef = await wDef.evaluate(defLead);
+  assert.equal(cDef.result?.stage, "none");
+  assert.equal(rDef.sent.length, 0);
+  assert.equal(rDef.created.length, 0);
+
+  // 1) Classic lead with explicit VS_LEAD_TURN_HANDOFF=80: 79 turns -> no trigger; 80 turns (no packet) -> write prompt; idle + packet -> turn-rotation successor.
+  const TURN_CAP = 80;
+  process.env.VS_LEAD_TURN_HANDOFF = String(TURN_CAP);
   const classicRoot = makeRoot();
   const classicHome = join(classicRoot, "home");
   const rClassic = makeRunner();
   const classicLead = {
     ...lead("rn-classic-lead"),
     status: "idle",
-    turns: LEAD_TURN_HANDOFF_DEFAULT - 1,
+    turns: TURN_CAP - 1,
     lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 40_000 },
   };
   rClassic.agents.set(classicLead.id, classicLead);
@@ -995,7 +1016,7 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
   assert.equal(rClassic.sent.length, 0);
   assert.equal(rClassic.created.length, 0);
 
-  classicLead.turns = LEAD_TURN_HANDOFF_DEFAULT;
+  classicLead.turns = TURN_CAP;
   const c80Prompt = await wClassic.evaluate(classicLead);
   assert.equal(c80Prompt.result?.stage, "turn-rotation-prompt");
   assert.equal(c80Prompt.result?.triggered, true);
@@ -1030,7 +1051,7 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
     provider: "claude",
     status: "idle",
     cwd: "/x",
-    turns: LEAD_TURN_HANDOFF_DEFAULT - 1,
+    turns: TURN_CAP - 1,
     labels: { role: "lead", team: "t", lane: "l", ord: "1" },
     lastUsage: { contextWindowUsedTokens: 35_000, inputTokens: 35_000 },
   };
@@ -1043,7 +1064,7 @@ test("idea-3051: classic and one-chat leads rotate at >= 80 turns with low token
   assert.equal(rPilot.created.length, 0);
 
   pilotLead.status = "running";
-  pilotLead.turns = LEAD_TURN_HANDOFF_DEFAULT;
+  pilotLead.turns = TURN_CAP;
   const p80Running = await wPilot.evaluate(pilotLead);
   assert.equal(p80Running.result?.stage, "none");
   assert.equal(p80Running.result?.triggered, false);

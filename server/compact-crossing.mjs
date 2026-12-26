@@ -21,6 +21,7 @@
 export const COMPACTED_AT = "vs.compacted-at"; // = compact-step COMPACTED_AT_LABEL (not imported: compact-step imports lead-handoff)
 export const COMPACT_STAGE_LABEL = "vs.compact-stage";
 export const COMPACT_COUNT_LABEL = "vs.compact-count";
+export const COMPACT_OUTCOME_LABEL = "vs.compact-outcome";
 export const COMPACT_LIFE_CAP = 5;
 export const COMPACT_REARM_RATIO = 0.9;
 export const COMPACT_REARM_MIN_DROP = 0.25; // re-arm only once the meter is 25% of the tried stage under it
