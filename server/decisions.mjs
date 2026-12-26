@@ -550,12 +550,13 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }, 
     for (const { k, v } of bestOwnerLane.values()) state.laneYou.set(k, v);
   }
   if (
-    state.needsYouBytes > maxStateBytes ||
+    state.needsYouBytes + (state.pendingLine?.length ?? 0) > maxStateBytes ||
     state.youRefs.size > maxRefEntries ||
     state.closes.size > maxRefEntries ||
     state.laneYou.size > maxRefEntries
   ) {
     state.overflowed = true;
+    if (state.pendingLine?.length) state.pendingLine = Buffer.alloc(0);
   }
 }
 
