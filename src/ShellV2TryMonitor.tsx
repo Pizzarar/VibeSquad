@@ -8,41 +8,14 @@ import { subscribeBugsHits } from "./shellV2BugsHits";
 import { openOneChat } from "./openOneChat";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
-import { isRelaySessionActive } from "./relayFetchShim";
 import {
-  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, isLoopbackHref, keepTry, landedInBuild, listTryBuilds,
-  markKeepRef, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark, resolveTryFrameUrl,
+  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
+  markKeepRef, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
   selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, stopTryOption, tagTryPoint, TRY_RELAY_UNAVAILABLE_MESSAGE, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
-import { createIndexedDbTrySaveStore, createTrySaveHandler } from "./trySaveVault";
+import { TrySandboxedFrame, useTryFrameHref, useTrySaveVault } from "./TryFrameStage";
 import "./shellV2TryMonitor.css";
-
-/** Resolves a VibeSquad-served try-frame URL for loopback previews so Try works on every device (remote PC, desktop app, phone). */
-function useTryFrameHref(projectId: string, build: TryBuild | null | undefined, enabled = true): { href: string | null; pending: boolean; relay: boolean } {
-  const versionId = build?.versionId ?? "";
-  const rawHref = build?.href ?? "";
-  const relay = Boolean(enabled && build && isLoopbackHref(rawHref) && isRelaySessionActive());
-  const needsFrame = Boolean(enabled && build && isLoopbackHref(rawHref) && !relay);
-  const [resolved, setResolved] = useState<{ key: string; href: string | null } | null>(null);
-  const key = `${projectId}:${versionId}:${rawHref}`;
-
-  useEffect(() => {
-    if (!needsFrame || !build) return;
-    const abort = new AbortController();
-    void resolveTryFrameUrl(projectId, build, window.location.hostname, abort.signal).then(result => {
-      if (abort.signal.aborted) return;
-      setResolved({ key, href: result.href });
-    });
-    return () => abort.abort();
-  }, [needsFrame, projectId, versionId, rawHref, key, build]);
-
-  if (!enabled || !build) return { href: null, pending: false, relay: false };
-  if (relay) return { href: null, pending: false, relay: true };
-  if (!needsFrame) return { href: rawHref, pending: false, relay: false };
-  if (resolved?.key === key) return { href: resolved.href, pending: false, relay: false };
-  return { href: null, pending: true, relay: false };
-}
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -272,8 +245,7 @@ function TryPreview({ projectId, build, refresh, revision, loading, error, close
       {frameTarget.relay && <p className="shell-v2-try-feedback" role="status">{TRY_RELAY_UNAVAILABLE_MESSAGE}</p>}
       <div className="shell-v2-try-stage">
         <div className="shell-v2-try-viewport" data-phone={phone || undefined}>
-          {frameHref && <iframe key={revision} src={frameHref} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock"
-            referrerPolicy="no-referrer" inert={tagging} />}
+          {frameHref && <TrySandboxedFrame key={revision} src={frameHref} title={build.label} inert={tagging} />}
           {tagging && !sending && <button ref={picker} className="shell-v2-try-picker" type="button" onClick={mark}
             aria-label="Tag a preview spot, or press Enter to tag the center"
             onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setTagging(false); } }} />}
@@ -647,13 +619,20 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const [isFullscreen, setIsFullscreen] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
   const compareFrame = useRef<HTMLIFrameElement>(null);
-  const saveStore = useMemo(() => createIndexedDbTrySaveStore(), []);
-  const saveHandler = useMemo(() => createTrySaveHandler({
+  const getMainWindow = useCallback(() => frame.current?.contentWindow, []);
+  const getCompareWindow = useCallback(() => compareFrame.current?.contentWindow, []);
+  const onTryMessage = useCallback((event: MessageEvent) => {
+    // The frame has no origin of its own, so the window it came from is the only thing to check.
+    if (!frame.current || event.source !== frame.current.contentWindow || event.data?.vsTry !== 1) return;
+    const next = readTryPlace(event.data);
+    if (next) setHere(next);
+  }, []);
+  const { resetProjectSave } = useTrySaveVault({
     projectId,
-    store: saveStore,
-    getMainWindow: () => frame.current?.contentWindow,
-    getCompareWindow: () => compareFrame.current?.contentWindow,
-  }), [projectId, saveStore]);
+    getMainWindow,
+    getCompareWindow,
+    onMessage: onTryMessage,
+  });
   const { element: screen, setElement: setScreen, size } = useElementSize();
   const page = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLButtonElement>(null);
@@ -675,20 +654,6 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const drafting = draft !== null;
   const holding = tool !== "play" || drafting;
   const tell = (message: { freeze?: boolean; scroll?: [number, number] }) => frame.current?.contentWindow?.postMessage({ vsTry: 1, ...message }, "*");
-  useEffect(() => {
-    // The frame has no origin of its own, so the window it came from is the only thing to check.
-    const listen = (event: MessageEvent) => {
-      if (event.data?.vsTrySave === 1) {
-        void saveHandler.handleMessage(event);
-        return;
-      }
-      if (!frame.current || event.source !== frame.current.contentWindow || event.data?.vsTry !== 1) return;
-      const next = readTryPlace(event.data);
-      if (next) setHere(next);
-    };
-    window.addEventListener("message", listen);
-    return () => window.removeEventListener("message", listen);
-  }, [saveHandler]);
   const talks = here !== null;
   useEffect(() => { if (talks) tell({ freeze: holding }); }, [talks, holding]);
   const wasDrafting = useRef(false);
@@ -756,8 +721,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     setResettingSave(true);
     setConfirmReset(false);
     try {
-      await saveStore.delete(projectId.toLowerCase());
-      saveHandler.resetRateLimit();
+      await resetProjectSave();
       restart(null);
       if (mounted.current) setFeedback({ text: "Save reset for this project." });
     } catch {
@@ -950,9 +914,10 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             {resettingSave ? "Resetting…" : "Confirm reset"}
           </button>
           <button type="button" className="mock-t" disabled={resettingSave} onClick={() => setConfirmReset(false)}>Cancel</button>
+          <span className="try-mock-hint">Saves stay on this device for now.</span>
         </span>
       ) : (
-        <button type="button" className="mock-t" disabled={locked || resettingSave} title="Clear saved progress for this project and reload"
+        <button type="button" className="mock-t" disabled={locked || resettingSave} title="Clear saved progress on this device and reload"
           onClick={() => setConfirmReset(true)}>Reset save</button>
       )}
       <button type="button" className="mock-t" onClick={fullScreen}>{isFullscreen ? "Exit full screen" : "Full screen"}</button>
@@ -996,7 +961,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
             onOpen={item => { const next = builds.find(other => other.versionId === item.versionId); if (next) switchTo(next); else refresh(); }} />}
           <div className="try-mock-screens" data-compare={compare || undefined}>
             <div className="try-mock-screen" ref={setScreen} data-phone={phone || undefined}>
-              {frameTarget.href && <iframe ref={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to, frameTarget.href)} title={build.label} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer"
+              {frameTarget.href && <TrySandboxedFrame frameRef={frame} key={`${session.id}:${sent.visit}`} src={placeHref(build, sent.to, frameTarget.href)} title={build.label}
                 inert={holding} onLoad={() => {
                   setSession(current => current.startedAt ? current : { ...current, startedAt: Date.now() });
                   if (sent.to) tell({ scroll: sent.to.scroll });
@@ -1039,7 +1004,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               {compare && previous && <span className="try-mock-side">This build</span>}
             </div>
             {compare && previous && <div className="try-mock-screen" data-last="" data-phone={phone || undefined}>
-              {previousTarget.href && <iframe ref={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} sandbox="allow-scripts allow-forms allow-pointer-lock" referrerPolicy="no-referrer" />}
+              {previousTarget.href && <TrySandboxedFrame frameRef={compareFrame} src={previousTarget.href} title={`Last build: ${previous.label}`} />}
               <span className="try-mock-side">Last build</span>
             </div>}
             {!compare && !capturing && <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
