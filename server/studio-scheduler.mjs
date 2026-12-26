@@ -1611,19 +1611,40 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
   });
 }
 
-function workHasRunningAgent(w, state, agents) {
-  if (!w || w.state === "done") return false;
+// Active statuses toAgent() actually returns (server/backend/runner-backend.mjs:48). An archived agent whose turn
+// is still winding down reports "running" (runner/runner.mjs:3570-3579) until the turn ends.
+const ACTIVE_AGENT_STATUSES = new Set(["running", "initializing"]);
+// "closed" comes from toAgent(); "error" from RunnerBackend's overlay (runner-backend.mjs:1648,2565); "lost" and
+// "exited" from raw runner status records. "archived"/"failed"/"stopped"/"cancelled" are never emitted as agent statuses.
+const ENDED_ATTEMPT_STATUSES = new Set(["closed", "lost", "error", "exited"]);
+const isActiveAgent = a => Boolean(a && ACTIVE_AGENT_STATUSES.has(a.status));
+const isEndedAttemptAgent = a => {
+  if (!a || isActiveAgent(a)) return false;
+  if (a.archivedAt || a.archived) return true;
+  return a.status === "closed" || a.status === "lost" ? a.resumable !== true : ENDED_ATTEMPT_STATUSES.has(a.status);
+};
+
+function workRunningReason(w, state, agents) {
+  if (!w || w.state === "done") return null;
   const { unit } = resolveWaveUnit(state, w);
-  if (unit?.spawnClaim?.workId === w.workId) return true;
+  if (unit?.spawnClaim?.workId === w.workId) {
+    return "has an active spawn claim; wait for it to settle or cancel before closing";
+  }
   const openAttempts = Array.isArray(w.dispatch?.attempts)
     ? w.dispatch.attempts.filter(a => a?.agentId && !a.outcome)
     : [];
-  if (Array.isArray(agents)) {
-    const openIds = new Set(openAttempts.map(a => a.agentId));
-    return agents.some(a => a && !a.archivedAt && (a.status === "running" || a.status === "queued") &&
-      (a.labels?.["vs.work-id"] === w.workId || openIds.has(a.id)));
+  for (const att of openAttempts) {
+    const found = Array.isArray(agents) ? agents.find(a => a?.id === att.agentId) : null;
+    if (!found || !isEndedAttemptAgent(found)) {
+      const who = att.id ? `attempt ${att.id} (agent ${att.agentId})` : `agent ${att.agentId}`;
+      const resetHint = att.id ? `, or abandon a stalled attempt with vs scheduler work reset-dispatch ${w.workId} --attempt ${att.id}` : "";
+      return `has an open ${who}; stop or wait for the agent${resetHint}`;
+    }
   }
-  return openAttempts.length > 0;
+  if (Array.isArray(agents) && agents.some(a => isActiveAgent(a) && a.labels?.["vs.work-id"] === w.workId)) {
+    return "has a running agent; stop or wait for it before closing";
+  }
+  return null;
 }
 
 function applyWorkClose(state, w, ts, { reason, actor = "owner" }) {
@@ -1651,10 +1672,12 @@ function applyWorkClose(state, w, ts, { reason, actor = "owner" }) {
 export async function closeWork(workId, { reason = "superseded", idempotencyKey } = {}, opts = {}) {
   const cleanReason = typeof reason === "string" ? reason.trim() : "";
   if (!cleanReason || cleanReason.length > 200) fail("invalid close reason");
+  const pre = readSchedulerState(opts);
+  if (Object.hasOwn(pre.work ?? {}, workId) && pre.work[workId]?.state === "done") return pre.work[workId];
   let agents = null;
   if (opts.backend && typeof opts.backend.listAgents === "function") {
     try {
-      agents = await opts.backend.listAgents();
+      agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
     } catch (e) {
       fail(`cannot verify running agents before closing work: ${e?.message ?? e}`, 503, "WORK_RUNNING_CHECK_FAILED");
     }
@@ -1662,9 +1685,8 @@ export async function closeWork(workId, { reason = "superseded", idempotencyKey 
   return mutate("close", { workId, reason: cleanReason, ...(idempotencyKey != null ? { idempotencyKey } : {}) }, opts, (state, _cfg, ts) => {
     const w = findWork(state, workId);
     if (w.state === "done") return w;
-    if (workHasRunningAgent(w, state, agents)) {
-      fail("work has a running agent; stop or wait for it before closing", 409, "WORK_RUNNING");
-    }
+    const running = workRunningReason(w, state, agents);
+    if (running) fail(`work ${running}`, 409, "WORK_RUNNING");
     applyWorkClose(state, w, ts, { reason: cleanReason, actor: "owner" });
     return w;
   });
@@ -1678,8 +1700,9 @@ export function assertWaveWorkNotRunning(state, wave, agents = null) {
     if (!w || w.state === "done") continue;
     const belongs = unitWorkIds.has(w.workId) ||
       (same(w.project, wave.project) && typeof w.waveRef === "string" && w.waveRef.startsWith(prefix));
-    if (belongs && workHasRunningAgent(w, state, agents)) {
-      fail(`wave work ${w.workId} has a running agent; stop or wait for it before removing the wave`, 409, "WORK_RUNNING");
+    const running = belongs ? workRunningReason(w, state, agents) : null;
+    if (running) {
+      fail(`wave work ${w.workId} ${running.replace(/before closing\b/, "before removing the wave")}`, 409, "WORK_RUNNING");
     }
   }
 }

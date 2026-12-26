@@ -464,18 +464,30 @@ function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId 
   const projectHolders = poolKind === "deliver" ? sameKind.filter(a => same(a.project, team)) : [];
   const capFull = !fits(active, { project: team, kind: poolKind }, config);
   const blockedOwn = blocked && blocked.state !== "queued";
+  const partition = rows => {
+    const own = [];
+    let other = 0;
+    for (const h of rows) {
+      if (same(h.project, team)) own.push(h);
+      else other += 1;
+    }
+    return { own, other };
+  };
   let holders = [];
+  let otherCount = 0;
   let hint;
   if (blockedOwn) {
     holders = [workHolder(blocked)];
     if (capFull) {
       const raw = poolKind === "deliver" && projectHolders.length >= config.maxDeliverPerProject ? projectHolders : sameKind;
-      for (const h of raw) if (h.workId !== blocked.workId) holders.push(workHolder(h));
+      const part = partition(raw.filter(h => h.workId !== blocked.workId));
+      for (const h of part.own) holders.push(workHolder(h));
+      otherCount = part.other;
     }
     if (blocked.state === "held") {
-      hint = `resume with vs scheduler unhold ${blocked.project} --work-id ${blocked.workId} or close with vs scheduler work close ${blocked.workId} --reason superseded`;
+      hint = `ask the owner to resume (vs scheduler unhold ${blocked.project} --work-id ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (blocked.state === "blocked") {
-      hint = `unblock with vs scheduler work unblock ${blocked.workId} or close with vs scheduler work close ${blocked.workId} --reason superseded`;
+      hint = `ask the owner to unblock (vs scheduler work unblock ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (isClosedWork(blocked)) {
       hint = `work ${blocked.workId} is ${blocked.state}; start a fresh work row or omit the closed workId`;
     } else {
@@ -483,24 +495,34 @@ function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId 
     }
   } else if (capFull) {
     const raw = poolKind === "deliver" && projectHolders.length >= config.maxDeliverPerProject ? projectHolders : sameKind;
-    holders = raw.map(workHolder);
+    const part = partition(raw);
+    holders = part.own.map(workHolder);
+    otherCount = part.other;
     const ids = holders.map(h => h.workId).join(", ");
-    hint = holders.length
-      ? `free slot by finishing, holding (vs scheduler hold ${holders[0].project} --work-id ${holders[0].workId}), or closing superseded work (vs scheduler work close ${holders[0].workId} --reason superseded); inspect with vs scheduler slots`
-      : `capacity ${poolKind} is 0; raise caps or inspect with vs scheduler slots`;
-    if (ids && holders.length > 1) hint = `free one of ${ids} via vs scheduler hold / vs scheduler work close --reason superseded; inspect with vs scheduler slots`;
+    if (holders.length > 1) {
+      hint = `ask the owner to free one of ${ids} via vs scheduler hold / vs scheduler work close --reason superseded; inspect with vs scheduler slots`;
+    } else if (holders.length === 1) {
+      hint = `free slot by finishing, or ask the owner to hold (vs scheduler hold ${holders[0].project} --work-id ${holders[0].workId}) or close superseded work (vs scheduler work close ${holders[0].workId} --reason superseded); inspect with vs scheduler slots`;
+    } else if (otherCount > 0) {
+      hint = `wait for a slot to free or ask the owner to adjust caps; inspect with vs scheduler slots`;
+    } else {
+      hint = `capacity ${poolKind} is 0; ask the owner to raise caps or inspect with vs scheduler slots`;
+    }
   } else if (blocked) {
     holders = [workHolder(blocked)];
-    hint = `run vs scheduler allocate to grant a slot (or inspect with vs scheduler slots)`;
+    hint = `ask the owner to run vs scheduler allocate to grant a slot (or inspect with vs scheduler slots)`;
   } else {
-    holders = (projectHolders.length ? projectHolders : sameKind).map(workHolder);
+    const part = partition(projectHolders.length ? projectHolders : sameKind);
+    holders = part.own.map(workHolder);
+    otherCount = part.other;
     hint = workId
-      ? `work ${workId} is not active; run vs scheduler allocate or inspect with vs scheduler slots`
-      : `no active allocated work row for ${team}/${lane}; run vs scheduler allocate or inspect with vs scheduler slots`;
+      ? `work ${workId} is not active; ask the owner to run vs scheduler allocate or inspect with vs scheduler slots`
+      : `no active allocated work row for ${team}/${lane}; ask the owner to run vs scheduler allocate or inspect with vs scheduler slots`;
   }
-  const detail = holders.length
-    ? `held by ${holders.map(h => `${h.workId} (${h.title}, ${h.state})`).join(", ")}; ${hint}`
-    : hint;
+  const parts = [];
+  if (holders.length) parts.push(`held by ${holders.map(h => `${h.workId} (${h.title}, ${h.state})`).join(", ")}`);
+  if (otherCount > 0) parts.push(`other Squads hold ${otherCount} slot${otherCount === 1 ? "" : "s"}`);
+  const detail = parts.length ? `${parts.join("; ")}; ${hint}` : hint;
   return { ok: false, allowed: false, code: "NO_STUDIO_SLOT", holders, hint, detail };
 }
 
@@ -691,7 +713,7 @@ export function checkStudioSpawnGate(opts = {}) {
         const work = blocked ?? { project: team, lane, kind: requestedKind, promiseRef };
         const auth = authorization(work, opts, cfg);
         if (auth.code) return refuse(auth.code);
-        if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
+        if (overBudget(state, config, team, work, auth.promise)) return refuse("SPEND_CAP");
         if (!readOnly) {
           const code = autonomyRefusal(policy, work, auth);
           if (code) return refuse(code);

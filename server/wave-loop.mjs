@@ -526,18 +526,19 @@ export async function removeWave(project, opts = {}) {
     if (!wave) waveFail("no wave for project", "NO_WAVE", 404);
     let agents = null;
     if (opts.backend && typeof opts.backend.listAgents === "function") {
-      try { agents = await opts.backend.listAgents(); }
+      try { agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } }); }
       catch (e) { waveFail(`cannot verify running agents before removing wave: ${e?.message ?? e}`, "WORK_RUNNING_CHECK_FAILED", 503); }
     }
     assertWaveWorkNotRunning(readSchedulerState(opts), wave, agents);
     const closed = await closeWaveLane(project, "wave-removed", opts);
     const latest = readWave(project, opts) ?? wave;
     const kept = wavePath(project, opts).replace(/\.json$/, `.removed-${now(opts).replace(/[:.]/g, "-")}.json`);
-    mkdirSync(dirname(kept), { recursive: true });
-    writeFileAtomic(kept, JSON.stringify(latest, null, 2) + "\n");
     let retiredWorkIds = [];
     await withWaveMutex(project, () => updateWaveState(project, "wave-remove", opts, (cur, state, ts) => {
-      retiredWorkIds = retireWaveWorkInState(state, cur ?? latest, ts, { reason: "wave-removed", agents });
+      const snapshot = cur ?? latest;
+      retiredWorkIds = retireWaveWorkInState(state, snapshot, ts, { reason: "wave-removed", agents });
+      mkdirSync(dirname(kept), { recursive: true });
+      writeFileAtomic(kept, JSON.stringify(snapshot, null, 2) + "\n");
       return null;
     }));
     return { ok: true, project, wave: wave.wave, laneClosed: closed, kept, retiredWorkIds };
