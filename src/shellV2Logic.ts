@@ -105,7 +105,7 @@ export type SchedulerWork = {
   workId: string; project: string; lane: string; state: string; kind?: string;
   waveNumber?: number; dispatch?: { attempts?: DispatchAttempt[]; status?: string; reason?: string | null };
   /** Written by retireWork (server/studio-scheduler.mjs): the wave loop's outcome and its reason code (idea-3420). */
-  retired?: { outcome?: string; reason?: string | null; ts?: string } | null;
+  retired?: { outcome?: string; reason?: string | null; reasonCode?: string | null; ts?: string } | null;
   writerProvenance?: { sha?: string; family?: string | null }[];
   promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
   /** Recorded dependency ids (work ids or proposal refs). Already sent verbatim by /scheduler/status. */
@@ -145,8 +145,9 @@ export type SchedulerLaneNextUnit = {
   /** Whether the unit's recorded merge commit is contained in the server's running version. */
   inRunningVersion?: boolean | "unknown";
 };
-/** Optional read model: blocked units per lane, keyed like laneNext, capped at 10; laneBlockedTotal holds the uncapped count per key. */
-export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; needsOwner?: boolean };
+/** Optional read model: blocked units per lane, keyed like laneNext, capped at LANE_BLOCKED_CAP; laneBlockedTotal holds the uncapped count per key. */
+export const LANE_BLOCKED_CAP = 10;
+export type SchedulerLaneBlockedUnit = { id: string; goal: string; reason: string; feature?: string; needsOwner?: boolean };
 /** Optional read model: read-only timeline unit history from agent logs and git merges (server/timeline-history.mjs). */
 export type TimelineHistoryUnit = {
   unit: string;
@@ -269,8 +270,14 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawBlocked && typeof rawBlocked === "object" && !Array.isArray(rawBlocked)) {
     for (const [lane, units] of Object.entries(rawBlocked)) {
       const kept = Array.isArray(units) ? units.filter((u): u is SchedulerLaneBlockedUnit => !!u && typeof u.id === "string" && !!u.id
-        && typeof u.goal === "string").slice(0, 10).map(u => ({ id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",
-        ...(u.needsOwner === true ? { needsOwner: true } : {}) })) : [];
+        && typeof u.goal === "string").slice(0, LANE_BLOCKED_CAP).map(u => {
+          const feature = typeof u.feature === "string" ? u.feature.trim() : "";
+          return {
+            id: u.id, goal: u.goal, reason: typeof u.reason === "string" ? u.reason : "",
+            ...(feature ? { feature } : {}),
+            ...(u.needsOwner === true ? { needsOwner: true } : {}),
+          };
+        }) : [];
       if (kept.length) laneBlocked[lane] = kept;
     }
   }

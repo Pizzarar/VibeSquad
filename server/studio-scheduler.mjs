@@ -739,14 +739,40 @@ function listPromises(cfg, work, opts) {
 // read them: a missing one would make its Timeline bar wrong.
 const LANE_NEXT_CAP = 5;
 const LANE_FEATURE_CAP = 100;
+export const LANE_BLOCKED_CAP = 10;
+const BLOCKED_GOAL_MAX = 1000;
 const LINK_MAX = 200;
 const linkText = v => (typeof v === "string" ? v.trim().slice(0, LINK_MAX) : "");
+function clipGoalAtWord(raw, max = BLOCKED_GOAL_MAX) {
+  const text = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const sp = cut.lastIndexOf(" ");
+  return `${(sp > max * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+}
 function laneUnitRow(u, withDeps) {
   const dependsOn = withDeps && Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
   const feature = linkText(u.feature), branch = linkText(u.branch);
   return {
     id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
     ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+  };
+}
+function blockedUnitReason(u) {
+  for (const field of [u?.reason, u?.blockedReason, u?.blocker]) {
+    if (typeof field === "string" && field.trim()) return field.trim().slice(0, LINK_MAX);
+  }
+  return null;
+}
+function blockedUnitRow(u) {
+  const reason = blockedUnitReason(u);
+  const feature = linkText(u.feature);
+  return {
+    id: String(u.id ?? ""),
+    goal: clipGoalAtWord(u.goal),
+    reason,
+    ...(feature ? { feature } : {}),
+    ...(u.needsOwner === true ? { needsOwner: true } : {}),
   };
 }
 function isMainCheckoutDir(dir) {
@@ -783,7 +809,7 @@ function laneFromKey(key) {
   return (slash >= 0 ? s.slice(slash + 1) : s).trim().toLowerCase();
 }
 function listLaneUnits(cfg, opts) {
-  const laneNext = {}, laneFeatureUnits = {}, rawDoneUnits = [], repoByProject = {};
+  const laneNext = {}, laneFeatureUnits = {}, laneBlocked = {}, laneBlockedTotal = {}, rawDoneUnits = [], repoByProject = {};
   for (const { team: t, lane: l, base } of resolveScoped(cfg, opts)) {
     try {
       const pk = String(t.id ?? "").trim().toLowerCase();
@@ -802,9 +828,34 @@ function listLaneUnits(cfg, opts) {
       const key = `${t.id}/${l.id}`, nextRows = next.map(u => laneUnitRow(u, true)), restRows = rest.map(u => laneUnitRow(u, false));
       if (nextRows.length) laneNext[key] = nextRows;
       if (restRows.length) laneFeatureUnits[key] = restRows;
+      // idea-3156: status=blocked units only, deduplicated by id (real blocked kept over hold if repeated), real before holds so clients know overflow is holds.
+      const blocked = all.filter(u => u && typeof u === "object" && String(u.id ?? "").trim() && String(u.status ?? "").trim().toLowerCase() === "blocked");
+      if (blocked.length) {
+        const byId = new Map();
+        for (const u of blocked) {
+          const row = blockedUnitRow(u);
+          const idLow = row.id.trim().toLowerCase();
+          const prev = byId.get(idLow);
+          const isReal = row.reason !== null || row.needsOwner === true;
+          const prevReal = prev ? (prev.reason !== null || prev.needsOwner === true) : false;
+          if (!prev || (isReal && !prevReal)) byId.set(idLow, row);
+        }
+        const rows = [...byId.values()];
+        const real = rows.filter(u => u.reason !== null || u.needsOwner === true);
+        const holds = rows.filter(u => u.reason === null && u.needsOwner !== true);
+        laneBlockedTotal[key] = rows.length;
+        laneBlocked[key] = [...real, ...holds].slice(0, LANE_BLOCKED_CAP);
+      }
     } catch { /* bad lane path: omitted */ }
   }
-  return { laneNext, ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}), _rawDoneUnits: rawDoneUnits, _repoByProject: repoByProject };
+  return {
+    laneNext,
+    ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
+    ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
+    ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    _rawDoneUnits: rawDoneUnits,
+    _repoByProject: repoByProject,
+  };
 }
 function applyCodeTruthToLaneUnits(laneUnitsMap, truth) {
   if (!laneUnitsMap || !truth?.units) return laneUnitsMap;
@@ -1019,6 +1070,8 @@ export function schedulerStatus(opts = {}) {
     promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
     laneNext,
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
+    ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),
+    ...(laneData.laneBlockedTotal ? { laneBlockedTotal: laneData.laneBlockedTotal } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,

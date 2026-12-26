@@ -15,7 +15,7 @@ import type { TimelineHistory } from "./featureTimelineTiming.ts";
 import { openToolOf, kindOfAttention, errorRoutedToLead } from "./attentionItems.ts";
 import type { PaseoAgent } from "./agentTypes";
 import { foldQuiet, routesToOwner, type WorkState } from "./quietFold.ts";
-import { buildTimelineBoard, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
+import { buildTimelineBoard, LANE_BLOCKED_CAP, workWaitsOnOwner, type BoardItem } from "./timelineBoardLogic.ts";
 import { cockpitTrack, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { WaitingRow } from "./proposalsWaiting.ts";
 import { countsAsNeedsYou, isHiddenLane, type Member, type TeamView } from "./teams.ts";
@@ -49,6 +49,11 @@ export type FeatureRow = {
   onlyErrors: boolean;
   /** The unit stopped or retired with outcome needs-owner but no open ask backs it (e.g. PROMISE_UNAUTHORIZED): state "errored", ask null, in `quiet`. */
   stopped: boolean;
+  /** A blocked lane unit with no recorded error reason and not needsOwner: a planned hold shown as waiting in `quiet`. */
+  hold?: true;
+  /** Hold rows only: how many units share this row (grouped by feature or lane) and their full goals for opened details. */
+  holdCount?: number;
+  holdGoals?: string[];
   /** Recorded scheduler work ids grouped into this row (additive). */
   workIds?: string[];
   /** Recorded promise ids (lowercase) linked to this row at a compatible revision (additive). */
@@ -85,6 +90,12 @@ export type FeatureTimeline = {
   landed?: LandedRow[];
   /** titleKey names of features with work that has not landed, whether or not a part of them has. Never a finished row. */
   partlyLanded?: string[];
+  /** Total planned holds waiting across visible lanes (from laneBlockedTotal), matching the Board. */
+  waitingTotal?: number;
+  /** Unlisted overflow holds per visible lane past the 10-item feed cap. */
+  waitingOverflow?: { laneId: string; name: string; count: number }[];
+  /** Shared per-lane cap for laneBlocked entries. */
+  laneBlockedCap?: number;
 };
 export type LandedRow = { row: FeatureRow; landedAt: number; shas: string[]; units: string[]; /** A unit landed through a join branch and has no SHA of its own, so `shas` is not the whole row. */ shasPartial?: boolean };
 export type FeatureTimelineInput = {
@@ -348,7 +359,7 @@ function pushCand(a: Acc, rank: Rank, raw: unknown, dedupe = false): void {
   a.cands.push(full && full !== text ? { rank, text, full } : { rank, text });
 }
 type Acc = {
-  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean }[];
+  key: string; cands: Cand[]; states: { state: WorkState; dismiss?: AgentError; stopped?: boolean; hold?: boolean }[];
   next: string | null; reason: string | null; reasonCode: string | null; ask: FeatureRow["ask"]; tool: FeatureRow["tool"];
   agentIds: string[]; laneIds: string[]; ids: Set<string>; rawNext: string | null;
   workIds: string[]; promiseIds: string[]; promiseGroups: string[];
@@ -658,12 +669,20 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       const id = item.key.split(":").slice(2).join(":");
       const a = acc(`unit:${low(id)}`, item.lane);
       a.ids.add(low(id));
-      pushCand(a, "unit", item.title);
-      a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
-      a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
-      if (item.waitsOn === "owner") {
-        addActionable(a, { kind: "blocked-unit", id, text: item.reason ?? NO_REASON });
-        a.ask = { id: null, text: item.reason ?? NO_REASON };
+      if (item.hold) {
+        const plainLane = clean(laneName.get(low(item.lane))) || item.lane;
+        const holdLabel = clean(item.feature) || `${plainLane} on hold`;
+        pushCand(a, "unit", holdLabel);
+        a.states.push({ state: "idle", hold: true });
+        a.reason = a.reason ?? (clean(item.fullGoal) || holdLabel); a.reasonCode = null;
+      } else {
+        pushCand(a, "unit", item.title);
+        a.states.push({ state: item.waitsOn === "owner" ? "needs-owner" : "errored" });
+        a.reason = item.reason ?? NO_REASON; a.reasonCode = item.reasonCode ?? null;
+        if (item.waitsOn === "owner") {
+          addActionable(a, { kind: "blocked-unit", id, text: item.reason ?? NO_REASON });
+          a.ask = { id: null, text: item.reason ?? NO_REASON };
+        }
       }
     }
   }
@@ -1003,6 +1022,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       reasonCode: state === "needs-owner" || state === "errored" ? a.reasonCode : null,
       ask: resolvedAsk, tool: state === "running" ? a.tool : null,
       agentIds: a.agentIds, laneIds: a.laneIds, dismissAgent: dismiss, errors, onlyErrors, stopped: state === "errored" && a.states.filter(x => x.state === "errored").every(x => x.stopped === true),
+      ...(state === "idle" && a.states.some(x => x.state === "idle" && x.hold === true) ? { hold: true as const } : {}),
       ...(a.workIds.length ? { workIds: [...a.workIds] } : {}),
       ...(a.promiseIds.length ? { promiseIds: [...a.promiseIds] } : {}),
       ...(a.promiseGroups.length ? { promiseGroups: [...a.promiseGroups] } : {}),
@@ -1486,9 +1506,21 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (sha) landedShas.add(sha);
     landedPromises++;
   }
+  const visibleBoardLanes = board.lanes.filter(l => !l.hidden);
+  const waitingTotal = visibleBoardLanes.reduce((sum, l) => sum + (l.waitingCount ?? 0), 0);
+  const waitingOverflow = visibleBoardLanes
+    .filter(l => (l.holdsMore ?? 0) > 0)
+    .map(l => ({ laneId: l.laneId, name: l.name, count: l.holdsMore! }));
   const done = landed + landedPromises > 0 ? landed + landedPromises : null;
   const counts = known
     ? { now: shown.filter(r => r.state === "running").length, needsYou: shown.filter(r => r.state === "needs-owner").length, coming: comingOut.length, done }
     : { now: null, needsYou: null, coming: null, done: null };
-  return { known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW, ...(known && landedRows.length ? { landed: landedRows } : {}), ...(partlyLanded.size ? { partlyLanded: [...partlyLanded] } : {}) };
+  return {
+    known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW,
+    ...(waitingTotal > 0 ? { waitingTotal } : {}),
+    ...(waitingOverflow.length ? { waitingOverflow } : {}),
+    laneBlockedCap: LANE_BLOCKED_CAP,
+    ...(known && landedRows.length ? { landed: landedRows } : {}),
+    ...(partlyLanded.size ? { partlyLanded: [...partlyLanded] } : {}),
+  };
 }

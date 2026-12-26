@@ -520,7 +520,9 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+        throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
+      }
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
@@ -803,10 +805,11 @@ Usage:
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [@<lane>] [--lane <lane>] [--json]
-  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task add [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]
     A new unit; refuses an id that exists.
-  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]
+  vs task set [@<lane>] <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]
     --feature: the feature this unit is a piece of. Units with the same title share one Timeline row. --feature "" clears it.
+    --reason: why a blocked unit is blocked (cleared when leaving blocked or with --reason "").
     vs task @<lane> list|add|set ... and vs task list|add|set @<lane> ... are short for --lane <lane>.
   vs promise list [--team <team>] [--repo <dir>] [--json]
   vs promise import <file.json> [--replace] [--team <team>] [--json]
@@ -3656,7 +3659,7 @@ function commandSpec(flags) {
   throw new Error(`unknown spec subcommand "${sub}". Use: vs spec show | write`);
 }
 
-const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"]';
+const TASK_UNIT_OPTS = '[--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>] [--feature "<title>"] [--reason "<text>"]';
 
 function sameTaskLane(a, b, preferTeamId = "") {
   const hitA = findLane(a, preferTeamId);
@@ -3726,11 +3729,20 @@ function commandTask(flags) {
     if (flags.branch !== undefined) patch.branch = String(flags.branch);
     if (flags.commit !== undefined) patch.commit = String(flags.commit);
     if (flags.feature !== undefined) patch.feature = String(flags.feature);
+    if (flags.reason !== undefined) {
+      if (flags.reason === true) {
+        throw new Error(`task ${sub}: --reason needs a value (use --reason "" to clear)`);
+      }
+      patch.reason = String(flags.reason);
+    }
 
     const identity = resolveIdentity(flags);
     const rootDir = LANE_SPEC_ROOT;
     const baseDir = laneArtifactBase(identity, rootDir);
     const res = upsertLaneTask(identity.team.id, identity.lane, patch, rootDir, baseDir, { create: sub === "add" });
+    if (status === "blocked" && !flags.reason && !res.unit.reason && !res.unit.blockedReason && !res.unit.blocker && res.unit.needsOwner !== true) {
+      process.stderr.write(`note: "${id}" has no --reason, so it will show as on hold; use --reason "<CODE: why>" if something is wrong.\n`);
+    }
     if (flags.json) {
       process.stdout.write(JSON.stringify(res.unit, null, 2) + "\n");
       return 0;

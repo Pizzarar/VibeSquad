@@ -80,6 +80,9 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-it[data-kind="noagent"] small { flex: 0 0 auto; max-width: none; color: var(--tl-amber); font-weight: 700; }
 .tb-it[data-bucket="blocked"] { max-width: 100%; flex-wrap: wrap; align-content: center; row-gap: 0; align-items: center; border-radius: 10px; font-size: 14px; border-color: var(--tl-coral); background: var(--tl-coral-bg); color: var(--text-1); }
 .tb-it[data-bucket="blocked"] b { color: var(--tl-coral); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] { border-style: dashed; border-color: var(--border-strong); background: var(--surface-2); color: var(--text-2); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] b { color: var(--text-1); }
+.tb-it[data-bucket="blocked"][data-kind="hold"] em { background: var(--surface-3); color: var(--text-2); }
 .tb-it[data-bucket="blocked"][data-unknown] { border-color: var(--tl-amber); background: var(--tl-amber-bg); }
 .tb-it[data-bucket="blocked"][data-unknown] b { color: var(--tl-amber); }
 .tb-it[data-bucket="blocked"] b, .tb-it[data-needs] b { flex: 0 1 auto; overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
@@ -99,11 +102,34 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-fold:hover { background: var(--surface-3); }
 .tb-more { padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-sunken); color: var(--text-2); font-size: 12.5px; }
 .tb-plain { padding: 2px 2px; color: var(--text-2); font-size: 12.5px; }
+.tb-waiting { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; max-width: 100%; }
+.tb-waiting-compact { display: inline-flex; vertical-align: middle; margin-inline-start: 4px; }
+.tb .tb-waiting-line { min-height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.tb .tb-waiting-line:hover { background: var(--surface-2); color: var(--text-1); }
+.tb .tb-waiting-line:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.tb-waiting-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 2px 0 2px 14px; list-style: none; max-width: 100%; color: var(--text-2); font-size: 12.5px; }
+.tb-waiting-group summary { display: flex; align-items: center; min-height: 24px; padding: 2px 4px; cursor: pointer; color: var(--text-2); font-weight: 600; }
+.tb-waiting-group summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.tb-waiting-goals { margin: 2px 0 4px; padding-left: 16px; list-style: disc; color: var(--text-2); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
+.tb-waiting-more { color: var(--text-3); font-size: 12px; font-style: italic; padding: 2px 4px; }
+.tb-quiet-wait { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; }
+.tb .tb-goal-more { min-height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; cursor: pointer; vertical-align: baseline; }
+.tb .tb-goal-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .tb-raw { margin: 4px 0 0; font: 12px/1.35 var(--font-mono, ui-monospace, monospace); white-space: pre-wrap; }
 .tb-empty { margin: 0; padding: 14px; color: var(--text-2); text-align: center; }
 .tb-quiet { display: inline-flex; flex: none; align-items: baseline; gap: 4px; margin-inline-start: auto; color: var(--text-2); font-size: 13px; }
 .tb-quiet > button { min-height: 24px !important; padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 13px; text-decoration: underline; }
 .tb-quiet-list { display: flex; flex: none; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 2px 8px; list-style: none; color: var(--text-2); font: 12.5px/1.3 var(--font-mono, ui-monospace, monospace); }
+.tb-quiet-list[data-narrow] { max-height: 150px; overflow-y: auto; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-1); padding: 4px 8px; }
+.tb-quiet-list > li { display: inline-flex; align-items: center; min-height: 24px; }
+@media (pointer: coarse) {
+  .tb .tb-waiting-line { min-height: 44px; padding: 0 10px; }
+  .tb-waiting-group summary { min-height: 44px; padding: 4px 8px; }
+  .tb-quiet-list > li { min-height: 44px; padding: 0 4px; }
+  .tb .tb-fold { min-height: 44px !important; padding: 0 12px; }
+  .tb .tb-quiet > button { min-height: 44px !important; padding: 0 8px; }
+  .tb .tb-goal-more { min-height: 44px; padding: 0 10px; }
+}
 .tb-body { display: flex; flex: 1 1 0; gap: 8px; min-width: 0; min-height: 0; }
 .tb-main { display: flex; flex: 1 1 0; flex-direction: column; gap: 4px; min-width: 0; min-height: 0; overflow: auto; }
 /* Inspector: docked at the right of the board, opens only on row select. */

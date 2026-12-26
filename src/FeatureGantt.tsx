@@ -231,7 +231,7 @@ function ProgressBar({
   return (
     <span className="fg-bar" data-many={pieces.length > 20 || undefined} aria-hidden="true">
       {ordered.map((p, i) => (
-        <span key={p.key} className="fg-seg" data-state={p.state} title={`${p.title}: ${p.state === "built" && liveUnknownKeys?.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}`}>
+        <span key={p.key} className="fg-seg" data-state={p.state} data-hold={p.hold || undefined} title={`${p.title}: ${p.hold ? "On hold" : p.state === "built" && liveUnknownKeys?.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}`}>
           {p.state === "building" && (
             <img className="fg-scarab" data-last={i === lastBuilding || undefined} src={mascotSrcFor(rowOf(p.rowKey)?.agentBadges.find(b => p.agentIds.includes(b.id))?.role ?? "worker")} alt="" width={26} height={26} />
           )}
@@ -740,8 +740,8 @@ export function FeatureGantt({
           {!calmSingle && <span className="fg-row-sub" title={statusLine}>{statusLine}</span>}
         </span>
         {calmSingle ? (
-          <span className="fg-row-state" data-testid="fg-row-state" data-state={soloPiece.state}>
-            {calmSingleStateWord(soloPiece.state, liveUnknownKeys.has(soloPiece.key))}
+          <span className="fg-row-state" data-testid="fg-row-state" data-state={soloPiece.state} data-hold={soloPiece.hold || undefined}>
+            {soloPiece.hold ? "On hold" : calmSingleStateWord(soloPiece.state, liveUnknownKeys.has(soloPiece.key))}
           </span>
         ) : (
           <>
@@ -757,7 +757,7 @@ export function FeatureGantt({
               aria-pressed={p.key === pickedPiece?.key} disabled={!p.rowKey} onClick={() => pressPiece(group, p)}>
               <span className="fg-mark" aria-hidden="true" />
               <span className="fg-piece-title" title={p.title}>{p.title}</span>
-              <span className="fg-piece-state">{calm && p.state === "built" && liveUnknownKeys.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}</span>
+              <span className="fg-piece-state">{p.hold ? "On hold" : calm && p.state === "built" && liveUnknownKeys.has(p.key) ? "Built, live unknown" : STATE_WORD[p.state]}</span>
             </button>
           ))}
           {calm && calmPieces ? (

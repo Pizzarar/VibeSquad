@@ -202,6 +202,26 @@ function ComingLine({ coming, onOpen }: { coming: readonly ComingRow[] | null; o
 }
 
 const QUIET_GLYPH: Record<WorkState, string> = { idle: "·", done: "✓", errored: "⚠", running: "•", "needs-owner": "!", unknown: "?" };
+const HOLD_GOAL_CLAMP = 160;
+const safeLaneDir = (laneId: string) => String(laneId || "vibesquad").trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "vibesquad";
+const clipGoalWord = (raw: string, max = HOLD_GOAL_CLAMP) => {
+  const flat = raw.trim().replace(/\s+/g, " ");
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max - 1);
+  const sp = cut.lastIndexOf(" ");
+  return `${(sp > max * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+};
+function ClampedHoldGoal({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const flat = text.trim().replace(/\s+/g, " ");
+  if (flat.length <= HOLD_GOAL_CLAMP) return <>{flat}</>;
+  return <span>
+    {expanded ? flat : clipGoalWord(flat)}{" "}
+    <button type="button" className="fx-goal-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+      {expanded ? "show less" : "show more"}
+    </button>
+  </span>;
+}
 
 /** One-tap actions on a Coming (or approved) row. approve: a pending proposal, opens the Approve Promise dialog (the action the removed
  *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
@@ -231,6 +251,24 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
   const [quietOpen, setQuietOpen] = useState(false);
+  const [failExpanded, setFailExpanded] = useState(false);
+  const [shortPane, setShortPane] = useState(false);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof window === "undefined") return;
+    const check = () => {
+      const h = el.getBoundingClientRect().height;
+      setShortPane(window.innerHeight <= 820 || (h > 0 && h < 560));
+    };
+    check();
+    window.addEventListener("resize", check);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
+    ro?.observe(el);
+    return () => {
+      window.removeEventListener("resize", check);
+      ro?.disconnect();
+    };
+  }, []);
   const finalMock = useSkin();
   const quietRef = useRef<HTMLDivElement>(null);
   // Opening Quiet brings its list on screen: it sits at the end of the list, often below the fold.
@@ -253,7 +291,52 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   }, [ticking]);
   const askIds = useMemo(() => all.map(row => row.ask?.id).filter((id): id is string => !!id), [all.map(r => r.ask?.id ?? "").join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
   const targets = useAnswerTargets(askIds, rootRef);
-  const selected = selectedKey ? all.find(row => row.key === selectedKey) ?? null : null;
+  const nonHoldQuiet = quiet.filter(row => !row.hold);
+  const failedQuiet = nonHoldQuiet.filter(row => row.state === "errored" && !row.stopped);
+  const failedQuietKeys = new Set(failedQuiet.map(r => r.key));
+  const quietOnlyNonHold = nonHoldQuiet.filter(row => !failedQuietKeys.has(row.key));
+  const failedNeedsOwner = failedQuiet.some(row => row.state === "needs-owner" || !!row.ask);
+  const holdQuiet = quiet.filter(row => row.hold);
+  const groupedQuietHolds = new Map<string, { row: FeatureRow; count: number; goals: string[]; overflow: number }>();
+  for (const row of holdQuiet) {
+    const gk = row.name.trim().toLowerCase();
+    const cur = groupedQuietHolds.get(gk);
+    const goal = row.reason && row.reason !== row.name ? row.reason : "";
+    if (cur) {
+      cur.count += 1;
+      if (goal) cur.goals.push(goal);
+    } else {
+      groupedQuietHolds.set(gk, { row, count: 1, goals: goal ? [goal] : [], overflow: 0 });
+    }
+  }
+  for (const ov of timeline.waitingOverflow ?? []) {
+    const rawName = ov.name.trim();
+    const label = `${rawName.charAt(0).toUpperCase()}${rawName.slice(1)} on hold`;
+    const gk = label.trim().toLowerCase();
+    const cur = groupedQuietHolds.get(gk);
+    if (cur) {
+      cur.count += ov.count;
+      cur.overflow += ov.count;
+    } else {
+      groupedQuietHolds.set(gk, {
+        row: {
+          key: `hold-overflow:${ov.laneId}`, name: label, nameSource: "lane", state: "idle",
+          next: null, reason: null, reasonCode: null, ask: null, tool: null,
+          agentIds: [], laneIds: [ov.laneId], dismissAgent: null, errors: [], onlyErrors: false, stopped: false, hold: true,
+        },
+        count: ov.count, goals: [], overflow: ov.count,
+      });
+    }
+  }
+  const holdGroups = [...groupedQuietHolds.values()];
+  const holdGroupByKey = new Map(holdGroups.map(g => [g.row.key, g]));
+  const holdN = timeline.waitingTotal ?? holdGroups.reduce((s, g) => s + g.count, 0);
+  const quietTotal = quietOnlyNonHold.length + holdN;
+  const displayQuiet: { row: FeatureRow; count: number }[] = [
+    ...quietOnlyNonHold.map(row => ({ row, count: 1 })),
+    ...holdGroups.map(g => ({ row: g.row, count: g.count })),
+  ];
+  const selected = selectedKey ? (all.find(row => row.key === selectedKey) ?? holdGroupByKey.get(selectedKey)?.row ?? null) : null;
   useEffect(() => { if (selectedKey && !selected) onSelect(null); }, [selectedKey, selected, onSelect]);
 
   // Errored rows on screen at this project's first live render in this page: the baseline a group with no stored one starts from, so an
@@ -315,11 +398,15 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     canJump: !!row.ask?.id && targets.has(row.ask.id), onJump: () => { if (row.ask?.id) jumpToAnswer(row.ask.id, rootRef.current); },
   });
 
-  const stoppedN = quiet.filter(row => row.stopped).length;
+  const stoppedN = nonHoldQuiet.filter(row => row.stopped).length;
+  const failedN = failedQuiet.length;
+  const hasNeeds = shown.some(row => row.state === "needs-owner") || quiet.some(row => row.state === "needs-owner");
   const quietWhy = !known ? "last known · status unknown" : [
     stoppedN ? `${stoppedN} stopped` : "",
-    "idle, done or errored with nothing to tap",
-    !stoppedN && quiet.every(row => row.state !== "needs-owner") ? "nothing needs you" : "",
+    failedN ? `${failedN} failed above` : "",
+    holdN ? `${holdN} on hold` : "",
+    "idle, done or failed",
+    !stoppedN && !failedN && !hasNeeds && !failedNeedsOwner ? "nothing needs you" : "",
   ].filter(Boolean).join(" · ");
   const rowActions = (c: ComingRow) => {
     const act = comingActions?.(c);
@@ -368,7 +455,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     if (!timeline.known && !shown.length) return <p className="fx-empty"><UnknownNote text="Status unknown: cannot tell what is running, waiting on you or coming." testId="fx-unknown" /></p>;
     return <>
       <div className="fx-sec" data-testid="fx-shown-head">{shownHead(shown, known)}</div>
-      {!shown.length && <p className="fx-empty" role="status">{known ? "Nothing is running and nothing needs you right now." : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
+      {!shown.length && <p className="fx-empty" role="status">{known ? (failedN || stoppedN ? "Nothing is running right now." : "Nothing is running and nothing needs you right now.") : <UnknownNote text="Status unknown: nothing confirmed running." />}</p>}
       {groupErrors(shown).map(part => "rows" in part
         ? <ErrorGroup key={`${projectId}\u0000${part.key}`} projectId={projectId} baseline={errBaseline} group={part} live={known} render={row => <FeatureRowView key={row.key} {...rowProps(row)} />} />
         : <FeatureRowView key={part.key} {...rowProps(part)} />)}
@@ -377,18 +464,41 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         // The button unmounts with the Now view: focus the opened list, never <body> (Desk197 major 2), as Dismiss and the detail close do.
         window.requestAnimationFrame(() => rootRef.current?.querySelector<HTMLElement>("#fx-list")?.focus());
       }} />
-      {quiet.length > 0 && <>
+      {failedQuiet.length > 0 && (() => {
+        const collapseFails = shortPane && !failExpanded && failedQuiet.length > 1;
+        const shownFails = collapseFails ? failedQuiet.slice(0, 1) : failedQuiet;
+        const hiddenFailCount = failedQuiet.length - shownFails.length;
+        return <div className="fx-qfail" data-testid="fx-quiet-failures">
+          <div className="fx-sec fx-qfail-head">{failedQuiet.length} failed · {failedNeedsOwner ? "needs your review" : "no action needed from you yet"}</div>
+          <div className="fx-qfail-sub">
+            <span>Tap one to see why.</span>
+            {shortPane && failedQuiet.length > 1 && <button type="button" className="fx-qfail-more" data-testid="fx-quiet-failures-more" aria-expanded={failExpanded} onClick={() => setFailExpanded(v => !v)}>
+              {failExpanded ? "Show fewer" : `+${hiddenFailCount} more`}
+            </button>}
+          </div>
+          <ul className="fx-qlist fx-qlist-fail">{shownFails.map(row => <li key={row.key} data-coded={row.reasonCode ? true : undefined}>
+            <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key}
+              title={[row.name, STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
+              onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{QUIET_GLYPH[row.state]}</i>{row.name}
+              {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}
+              {!row.reasonCode && row.reason && <span className="fx-qwhy">{row.reason}</span>}</button>
+          </li>)}</ul>
+        </div>;
+      })()}
+      {displayQuiet.length > 0 && <>
         <div className="fx-quiet" data-testid="fx-quiet" data-open={quietOpen || undefined} ref={quietRef}>
           <button type="button" aria-expanded={quietOpen} aria-controls="fx-quiet-list" onClick={() => setQuietOpen(v => !v)}>
             <span className="moon" aria-hidden="true">☾</span>
-            <span><b>Quiet ({quiet.length})</b> <span className="why" data-testid="fx-quiet-why">{quietWhy}</span></span>
+            <span><b>Quiet ({quietTotal})</b> <span className="why" data-testid="fx-quiet-why">{quietWhy}</span></span>
             <span className="chev" aria-hidden="true">{quietOpen ? "▾ Hide" : "▸ Show"}</span>
           </button>
           {quietOpen && <>
-            <ul className="fx-qlist" id="fx-quiet-list">{quiet.map(row => <li key={row.key} data-coded={row.reasonCode || row.stopped ? true : undefined} data-stopped={row.stopped || undefined}>
-              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key} title={[row.name, row.stopped ? "Stopped" : STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
+            <ul className="fx-qlist" id="fx-quiet-list">{displayQuiet.map(({ row, count }) => <li key={row.key} data-coded={row.reasonCode || row.stopped ? true : undefined} data-stopped={row.stopped || undefined} data-hold={row.hold || undefined}>
+              <button type="button" className="fx-qi" aria-pressed={selectedKey === row.key}
+                title={row.hold ? `${row.name} · ${count} on hold` : [row.name, row.stopped ? "Stopped" : STATE_LABEL[row.state], row.reasonCode ? `${row.reasonCode} · ${explainCode(row.reasonCode)}` : row.reason].filter(Boolean).join(" · ")}
                 onClick={() => onSelect(selectedKey === row.key ? null : row.key)}><i aria-hidden="true">{row.stopped ? "■" : QUIET_GLYPH[row.state]}</i>{row.name}
                 {row.stopped && <span className="fx-qstop" data-testid="fx-stopped">Stopped</span>}
+                {row.hold && <span className="fx-qhold" data-testid="fx-hold">{count > 1 ? `${count} on hold` : "On hold"}</span>}
                 {row.reasonCode && <><code className="fx-qcode">{row.reasonCode}</code><span className="fx-qwhy">{explainCode(row.reasonCode)}</span></>}
                 {!row.reasonCode && row.stopped && row.reason && <span className="fx-qwhy">{row.reason}</span>}</button>
             </li>)}</ul>
@@ -422,11 +532,18 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
         {list !== "now" && <div className="fx-sec">{LIST_LABEL[list]}{list === "coming" ? " · in order" : ""}</div>}
         {listBody}
       </div>
-      {selected && <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
+      {selected && (() => {
+        const selHold = holdGroupByKey.get(selected.key);
+        return <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
         <div><strong title={selected.fullName ?? selected.name}>{selected.fullName ?? selected.name}</strong>
-          <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
+          <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : selected.hold ? (selHold && selHold.count > 1 ? `${selHold.count} on hold` : "On hold") : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
           {selected.next && <p><b>Next:</b> {selected.next}</p>}
-          {(selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
+          {selHold ? (
+            <>
+              {selHold.goals.length > 0 && <ul className="tb-waiting-goals">{selHold.goals.map((g, idx) => <li key={idx}><ClampedHoldGoal text={g} /></li>)}</ul>}
+              {selHold.overflow > 0 && <p title={`First ${timeline.laneBlockedCap ?? 10} per lane shown${selected.laneIds[0] ? ` (full list in docs/lanes/${safeLaneDir(selected.laneIds[0])}/TASKS.json)` : ""}`}>{selHold.overflow} more on hold, not shown here. Ask the Lead for the full list.</p>}
+            </>
+          ) : (selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}
           {selected.tool && <p>{known ? "Running" : "Last known tool"}: {selected.tool.name}</p>}
           {selected.laneIds.length > 1 && <small data-testid="fx-detail-lanes">Lanes: {selected.laneIds.map(laneName).join(", ")}</small>}
@@ -438,7 +555,8 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           {onOpenTry && <button type="button" onClick={onOpenTry}>Open in Try</button>}
         </div>
         <button type="button" className="tb-detail-x" onClick={closeDetail} aria-label="Close details" title="Close">×</button>
-      </aside>}
+      </aside>;
+      })()}
     </div>
     <IdeasFooter />
   </section>;

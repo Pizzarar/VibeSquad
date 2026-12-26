@@ -715,3 +715,136 @@ for (const [name, render] of [
     assert.ok(!out.includes("SECRET-RAW-TEXT"));
   });
 }
+
+test("vs task add|set --reason: stores on blocked, clears on leaving blocked or empty value, documented in help", () => {
+  const env = makeCliEnv();
+  try {
+    const help = env.run(["--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /vs task add[^\n]*--reason/);
+    assert.match(help.stdout, /vs task set[^\n]*--reason/);
+
+    // add blocked with reason
+    const added = env.run(["task", "add", "@feat-x", "u-blk", "--goal", "Check gate", "--status", "blocked", "--reason", "OPEN_FINDINGS: 2 majors", "--json"]);
+    assert.equal(added.status, 0, added.stderr);
+    const addedUnit = JSON.parse(added.stdout);
+    assert.equal(addedUnit.reason, "OPEN_FINDINGS: 2 majors");
+
+    // set non-empty reason while staying blocked
+    const updated = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "CI red on linux", "--json"]);
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.equal(JSON.parse(updated.stdout).reason, "CI red on linux");
+
+    // empty value clears reason
+    const cleared = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "", "--json"]);
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.equal(JSON.parse(cleared.stdout).reason, undefined);
+
+    // leaving blocked clears reason automatically
+    const reblk = env.run(["task", "set", "@feat-x", "u-blk", "--reason", "Needs retry", "--json"]);
+    assert.equal(reblk.status, 0, reblk.stderr);
+    assert.equal(JSON.parse(reblk.stdout).reason, "Needs retry");
+
+    const resumed = env.run(["task", "set", "@feat-x", "u-blk", "--status", "running", "--json"]);
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.equal(JSON.parse(resumed.stdout).reason, undefined);
+    const persisted = readLaneTasks("squad", "feat-x", env.specRoot);
+    assert.equal(persisted.units.find(u => u.id === "u-blk")?.reason, undefined);
+    assert.equal(persisted.units.find(u => u.id === "u-blk")?.status, "running");
+
+    // adding a non-blocked unit with --reason does not persist a stale reason
+    const nonBlk = env.run(["task", "add", "@feat-x", "u-todo", "--goal", "Later", "--status", "todo", "--reason", "should clear", "--json"]);
+    assert.equal(nonBlk.status, 0, nonBlk.stderr);
+    assert.equal(JSON.parse(nonBlk.stdout).reason, undefined);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("M1: upsertLaneTask preserves needsOwner, blockedReason, blocker while blocked and clears them on leaving blocked", () => {
+  const { root } = setupLib();
+  const file = join(root, "docs", "lanes", "feat-x", "TASKS.json");
+  mkdirSync(join(root, "docs", "lanes", "feat-x"), { recursive: true });
+  writeFileSync(file, JSON.stringify({
+    laneId: "feat-x",
+    units: [{
+      id: "u-real",
+      goal: "Fix release gate",
+      files: [],
+      doneCheck: "",
+      status: "blocked",
+      blockedReason: "BUILD_FAILED: exit 2",
+      blocker: "upstream-sdk",
+      needsOwner: true,
+    }],
+  }), "utf8");
+
+  // Unrelated field edit while staying blocked preserves all three fields.
+  const kept = upsertLaneTask("squad", "feat-x", { id: "u-real", goal: "Fix release gate (v2)" }, root);
+  assert.equal(kept.unit.blockedReason, "BUILD_FAILED: exit 2");
+  assert.equal(kept.unit.blocker, "upstream-sdk");
+  assert.equal(kept.unit.needsOwner, true);
+  assert.equal(kept.unit.goal, "Fix release gate (v2)");
+
+  // Leaving blocked clears all three fields (and reason).
+  const cleared = upsertLaneTask("squad", "feat-x", { id: "u-real", status: "running" }, root);
+  assert.equal(cleared.unit.status, "running");
+  assert.equal(cleared.unit.blockedReason, undefined);
+  assert.equal(cleared.unit.blocker, undefined);
+  assert.equal(cleared.unit.needsOwner, undefined);
+});
+
+test("M2: vs task add|set --status blocked without --reason prints one short on-hold note and never refuses", () => {
+  const env = makeCliEnv();
+  try {
+    const added = env.run(["task", "add", "@feat-x", "u-hold-1", "--goal", "Wait for 0.5", "--status", "blocked"]);
+    assert.equal(added.status, 0, added.stderr);
+    assert.match(added.stderr, /on hold/i);
+    assert.match(added.stderr, /--reason "<CODE: why>"/);
+
+    const setJson = env.run(["task", "set", "@feat-x", "u-hold-1", "--status", "blocked", "--json"]);
+    assert.equal(setJson.status, 0, setJson.stderr);
+    assert.equal(JSON.parse(setJson.stdout).status, "blocked");
+    assert.match(setJson.stderr, /on hold/i);
+    assert.match(setJson.stderr, /--reason "<CODE: why>"/);
+
+    // With --reason, no hold note is printed.
+    const withReason = env.run(["task", "add", "@feat-x", "u-real-2", "--goal", "Fix CI", "--status", "blocked", "--reason", "CI_RED: lint"]);
+    assert.equal(withReason.status, 0, withReason.stderr);
+    assert.doesNotMatch(withReason.stderr, /will show as on hold/i);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("L1: vs task --reason without a value is a usage error and changes nothing; --reason '' still clears", () => {
+  const env = makeCliEnv();
+  try {
+    const added = env.run(["task", "add", "@feat-x", "u-l1", "--goal", "Wait on release", "--status", "blocked", "--reason", "BUILD_FAILED: exit 1", "--json"]);
+    assert.equal(added.status, 0, added.stderr);
+    const before = readLaneTasks("squad", "feat-x", env.specRoot).units.find(u => u.id === "u-l1");
+    assert.equal(before.reason, "BUILD_FAILED: exit 1");
+
+    for (const args of [
+      ["task", "set", "@feat-x", "u-l1", "--reason"],
+      ["task", "set", "@feat-x", "u-l1", "--reason", "--json"],
+      ["task", "set", "@feat-x", "u-l1", "--reason", "--status", "blocked"],
+      ["task", "add", "@feat-x", "u-l1-new", "--goal", "Hold", "--status", "blocked", "--reason"],
+    ]) {
+      const bad = env.run(args);
+      assert.notEqual(bad.status, 0, `expected error for ${args.join(" ")}`);
+      assert.match(bad.stderr, /--reason needs a value/i);
+    }
+
+    const afterBad = readLaneTasks("squad", "feat-x", env.specRoot).units;
+    assert.equal(afterBad.find(u => u.id === "u-l1")?.reason, "BUILD_FAILED: exit 1", "existing reason unchanged");
+    assert.equal(afterBad.some(u => u.id === "u-l1-new"), false, "no new unit written");
+
+    const cleared = env.run(["task", "set", "@feat-x", "u-l1", "--reason", "", "--json"]);
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.equal(JSON.parse(cleared.stdout).reason, undefined);
+    assert.equal(readLaneTasks("squad", "feat-x", env.specRoot).units.find(u => u.id === "u-l1")?.reason, undefined);
+  } finally {
+    env.cleanup();
+  }
+});

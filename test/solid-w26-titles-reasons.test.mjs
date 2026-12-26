@@ -245,7 +245,7 @@ test("idea-3420: retireWork preserves reasonCode for CODE: <hint> and bare CODE 
 
   // Confirm disk state has it too.
   assert.equal(readSchedulerState(opts).work[w1.workId].retired.reasonCode, "PROMISE_UNAUTHORIZED");
-  // Solid158 H1: laneBlocked / laneBlockedTotal are deferred to idea-3156 with the client hold change.
+  // No TASKS.json in this temp repo, so laneBlocked / laneBlockedTotal stay omitted.
   assert.equal(status.laneBlocked, undefined);
   assert.equal(status.laneBlockedTotal, undefined);
 });
