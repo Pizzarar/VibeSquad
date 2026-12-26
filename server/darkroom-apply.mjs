@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { closeSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import {
@@ -355,14 +355,64 @@ function assertSupportedGitVersion(safeGit, repoRoot) {
   }
 }
 
-function assertNoGitRedirections(gitDirReal, commonDirReal) {
+function assertNotSymlinkFile(filePath, message) {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new ApplyError(403, message);
+  }
+}
+
+function assertNoSymlinkPath(baseDir, relParts, label) {
+  for (let i = 0; i < relParts.length; i++) {
+    const cur = join(baseDir, ...relParts.slice(0, i + 1));
+    const isLast = i === relParts.length - 1;
+    // Check lock files at each component (including when the ref itself does not exist yet).
+    assertNotSymlinkFile(`${cur}.lock`, `Repository ${label} lock file is a symlink or invalid`);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new ApplyError(403, `Repository ${label} path contains a symlink and cannot be written safely`);
+    }
+    if (st.isDirectory()) {
+      if (realpathSync(cur) !== cur) {
+        throw new ApplyError(403, `Repository ${label} directory escapes the repository`);
+      }
+      continue;
+    }
+    if (!st.isFile()) {
+      throw new ApplyError(403, `Repository ${label} path contains an invalid entry`);
+    }
+    // A regular file at an intermediate segment (e.g. refs/heads/art) cannot redirect writes;
+    // let the ref-clash check return 409 for it.
+    if (!isLast) break;
+  }
+}
+
+function assertNoGitRedirections(gitDirReal, commonDirReal, refName = null) {
   const dirs = gitDirReal === commonDirReal ? [commonDirReal] : [commonDirReal, gitDirReal];
   for (const dir of dirs) {
+    const dirSt = lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory() || realpathSync(dir) !== dir) {
+      throw new ApplyError(403, "Repository git directory escapes the repository");
+    }
     const objectsPath = join(dir, "objects");
     const objSt = lstatSync(objectsPath, { throwIfNoEntry: false });
     if (objSt) {
       if (objSt.isSymbolicLink() || !objSt.isDirectory() || realpathSync(objectsPath) !== objectsPath) {
         throw new ApplyError(403, "Repository objects directory escapes the repository");
+      }
+      // Reject symlinks on every direct entry under objects/ (fan-out folders, pack, info).
+      for (const name of readdirSync(objectsPath)) {
+        const entryPath = join(objectsPath, name);
+        const entrySt = lstatSync(entryPath, { throwIfNoEntry: false });
+        if (!entrySt) continue;
+        if (entrySt.isSymbolicLink()) {
+          throw new ApplyError(403, "Repository objects directory contains a symlink and cannot be written safely");
+        }
+        if (entrySt.isDirectory() && realpathSync(entryPath) !== entryPath) {
+          throw new ApplyError(403, "Repository objects subdirectory escapes the repository");
+        }
       }
       const objInfoPath = join(objectsPath, "info");
       const objInfoSt = lstatSync(objInfoPath, { throwIfNoEntry: false });
@@ -378,22 +428,34 @@ function assertNoGitRedirections(gitDirReal, commonDirReal) {
         }
       }
     }
-    const infoSt = lstatSync(join(dir, "info"), { throwIfNoEntry: false });
-    if (infoSt?.isSymbolicLink()) {
+    const infoPath = join(dir, "info");
+    const infoSt = lstatSync(infoPath, { throwIfNoEntry: false });
+    if (infoSt && (infoSt.isSymbolicLink() || !infoSt.isDirectory() || realpathSync(infoPath) !== infoPath)) {
       throw new ApplyError(403, "Repository info directory is not allowed");
     }
-    if (lstatSync(join(dir, "info", "grafts"), { throwIfNoEntry: false })) {
+    if (lstatSync(join(infoPath, "grafts"), { throwIfNoEntry: false })) {
       throw new ApplyError(403, "Repository grafts file is not allowed");
     }
     const shallowSt = lstatSync(join(dir, "shallow"), { throwIfNoEntry: false });
     if (shallowSt?.isSymbolicLink()) {
       throw new ApplyError(403, "Repository shallow file symlink is not allowed");
     }
-    const refsSt = lstatSync(join(dir, "refs"), { throwIfNoEntry: false });
-    if (refsSt?.isSymbolicLink()) {
+    assertNotSymlinkFile(join(dir, "packed-refs"), "Repository packed-refs file is a symlink or invalid");
+    assertNotSymlinkFile(join(dir, "packed-refs.lock"), "Repository packed-refs lock file is a symlink or invalid");
+    const refsPath = join(dir, "refs");
+    const refsSt = lstatSync(refsPath, { throwIfNoEntry: false });
+    if (refsSt && (refsSt.isSymbolicLink() || !refsSt.isDirectory() || realpathSync(refsPath) !== refsPath)) {
       throw new ApplyError(403, "Repository refs directory is not allowed");
     }
+    const logsPath = join(dir, "logs");
+    const logsSt = lstatSync(logsPath, { throwIfNoEntry: false });
+    if (logsSt && (logsSt.isSymbolicLink() || !logsSt.isDirectory() || realpathSync(logsPath) !== logsPath)) {
+      throw new ApplyError(403, "Repository logs directory is not allowed");
+    }
   }
+  const refParts = refName ? refName.split("/").filter(Boolean) : ["refs", "heads"];
+  assertNoSymlinkPath(commonDirReal, refParts, "refs");
+  assertNoSymlinkPath(commonDirReal, ["logs", ...refParts], "logs");
 }
 
 async function resolveAndVerifyRepo(safeGit, cwd, roots) {
