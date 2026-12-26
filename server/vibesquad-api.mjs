@@ -180,7 +180,7 @@ import {
   writePushSubscriptions,
 } from "./push.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
-import { getOrCreateNativePushDeviceConfig } from "./push-native.mjs";
+import { clearNativePushEndpoint, getNativePushConfig, setNativePushEndpoint } from "./push-native.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isLiveOverlordWinner, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import {
@@ -728,7 +728,8 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === RETURN_PATH || path === "/__vibesquad/leave" || isSchedulerPath(path)) return true;
   if (path === TIMELINE_PROMISES_PATH) return true; // timeline promises: same owner-only access rule as existing Timeline read routes
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
-  if (path === "/__vibesquad/push/native/config") return true; // U2: mints/returns per-device native push topic & read token
+  if (path === "/__vibesquad/push/native/config") return true; // U2 Addendum A: returns configured ntfyBase for paired owner devices
+  if (path === "/__vibesquad/push/native/endpoint") return true; // U2 Addendum A: stores/clears per-device UnifiedPush endpoint (POST/DELETE)
   if (path === "/__vibesquad/push/pending") return true; // native push (unit-and-push-act-api): owner-only open cards + nonces
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -3427,17 +3428,55 @@ function handlePushNativeConfig(req, res) {
     return sendJson(res, 403, { error: "paired owner device required" });
   }
   try {
-    const config = getOrCreateNativePushDeviceConfig(dev.id);
+    const config = getNativePushConfig();
     if (!config.configured) {
       return sendJson(res, 503, { error: config.error || "NATIVE_PUSH_UNCONFIGURED" });
     }
     return sendJson(res, 200, {
       enabled: true,
-      topicUrl: config.topicUrl,
-      readToken: config.readToken,
+      ntfyBase: config.ntfyBase,
     });
   } catch (e) {
     return sendServerError(res, e, "push native config");
+  }
+}
+
+async function handlePushNativeEndpoint(req, res) {
+  if (req.method !== "POST" && req.method !== "DELETE") {
+    res.statusCode = 405;
+    return res.end();
+  }
+  if (!nativePushEnabled()) {
+    return sendJson(res, 404, { error: "NATIVE_PUSH_OFF" });
+  }
+  const dev = authenticate(req);
+  if (!dev?.id || !isOwnerDevice(dev)) {
+    return sendJson(res, 403, { error: "paired owner device required" });
+  }
+  try {
+    if (req.method === "DELETE") {
+      const result = clearNativePushEndpoint(dev.id);
+      if (!result.ok) return sendJson(res, result.status || 400, { error: result.error });
+      return sendJson(res, 200, { ok: true, cleared: result.cleared });
+    }
+    let body;
+    try {
+      body = sanitizeBody(await readBody(req, 4096));
+    } catch {
+      return sendJson(res, 400, { error: "invalid JSON body" });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body) || !Object.prototype.hasOwnProperty.call(body, "endpoint")) {
+      return sendJson(res, 400, { error: "INVALID_ENDPOINT" });
+    }
+    const result = setNativePushEndpoint(dev.id, body.endpoint);
+    if (!result.ok) return sendJson(res, result.status || 400, { error: result.error });
+    if (body.endpoint === null) return sendJson(res, 200, { ok: true, cleared: result.cleared });
+    return sendJson(res, 200, { ok: true });
+  } catch (e) {
+    if (e?.code === "PUSH_NATIVE_STATE_UNREADABLE") {
+      return sendJson(res, 503, { error: "NATIVE_PUSH_STATE_UNREADABLE" });
+    }
+    return sendServerError(res, e, "push native endpoint");
   }
 }
 
@@ -5050,6 +5089,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handlePushTest(req, res);
       case "/__vibesquad/push/native/config":
         return handlePushNativeConfig(req, res);
+      case "/__vibesquad/push/native/endpoint":
+        return handlePushNativeEndpoint(req, res);
       case "/__vibesquad/push/pending":
       case "/__vibesquad/push/act": {
         const pctx = { owner, req, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 16 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, homeDir: opts.homeDir, appendLog: appendVsLogEntry, pickLiveAgent };
