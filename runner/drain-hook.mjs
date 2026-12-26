@@ -9,7 +9,8 @@
 // idea-767: with --git-guard (installed for role=worker agents only) the same hook also refuses destructive git in a repo's
 // main checkout (runner/git-guard.mjs). Workers always read stdin; everyone else keeps the no-drain fast path.
 // B4: it also refuses a dir created outside the managed roots (R19) and a long sleep / poll loop (R6): runner/rule-gates.mjs.
-//   node runner/drain-hook.mjs <drain.json | -> [--git-guard | --source-guard]
+// idea-3396: with --suite-guard (installed for non-textOnly Claude agents) it refuses background full-suite runs under 2 h.
+//   node runner/drain-hook.mjs [--git-guard] [--source-guard] [--suite-guard] <drain.json | ->
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,14 +70,15 @@ export function drainDetachRefusalText(drain) {
     '(and the runner stops any that slips through). Run it in the foreground without & / nohup only if it is short; otherwise end your turn (leads/Buddies: arm `vs watch add --restart` first; workers: just finish) and rerun it after the restart.';
 }
 
-// idea-3396: a background Bash/PowerShell suite run the harness kills at its default 30 min timeout loses the suite slot (Bug59).
+// idea-3396 / idea-3522: a background Bash/PowerShell suite run the harness kills at its default 30 min timeout loses the suite slot (Bug59).
 // Fails toward refusal (Bug128): no command parsing. Raw text naming a suite runner or --queue is refused unless timeout >= 2 h,
-// or it names an explicit test file (targeted runs). Over-refusal costs one retry with `timeout: 7200000`.
+// or it names an explicit .test.(m?js|ts) file (targeted runs; --queue is never exempted). Over-refusal costs one retry with `timeout: 7200000`.
 export const SUITE_BG_MIN_TIMEOUT_MS = 7200000;
-const SUITE_WORDS = /\b(?:npm\s+(?:run\s+)?test|npm\s+t|pnpm\s+test|yarn\s+test)\b|run-tests\.mjs|--queue/;
-const TEST_FILE = /\.test\.(?:m?js|ts)\b|(?:^|[\s"'=/])test\/\S/;
+const SUITE_WORDS = /\b(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?test|npm\s+t)\b|run-tests\.mjs|--queue/;
+const TEST_FILE = /\.test\.(?:m?js|ts)\b/;
 export function isFullSuiteCommand(command) {
   const t = String(command ?? '');
+  if (/--queue(?=$|[\s"'=])/.test(t)) return true;
   return SUITE_WORDS.test(t) && !TEST_FILE.test(t);
 }
 export function suiteBgRefusal(input) {

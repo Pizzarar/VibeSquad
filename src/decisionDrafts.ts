@@ -1,13 +1,85 @@
 // Shared answer state for owner decisions (R9, idea-3424). No UI imports: any surface that answers an ask
 // (the Needs-you column, the Decisions queue, the rail, a shared InlineAnswer) reads and writes the same store.
 //
-// - drafts: one per ask, whatever surface shows it, so a draft survives a row turning into a jump row or a surface
-//   unmounting. In memory only.
+// - drafts: one per ask, whatever surface shows it, so a draft survives a row turning into a jump row, a surface
+//   unmounting, or a page reload (persisted via ./drafts; auto-staged leans stay in memory only).
 // - locked: asks in a send or its undo window. No surface may stage or send them again until that ends.
 // - undoable: the locked asks still in a mounted Send bar's undo window (so other copies say where Undo is, or that it's gone).
 // - surfaces: which mounted surface owns the one answerable copy of an ask (column, then queue, then rail).
 // - notices: "Not sent, already answered: …" (and kept-draft failures) that must outlive the row that sent them.
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { clearDraft, getDraft, setDraft } from "./drafts.ts";
+
+const DRAFT_INDEX_KEY = "decide.draft-keys";
+const CHAT_INDEX_KEY = "decide.chat-keys";
+const NOTE_KEY = "decide.note";
+const MAX_PERSISTED_DRAFTS = 100;
+const draftKey = (id: string) => `decide.draft:${id}`;
+const chatKey = (id: string) => `decide.chat:${id}`;
+
+function trimIndex(ids: Set<string>, keyOf: (id: string) => string, isLocked?: (id: string) => boolean): boolean {
+  let trimmed = false;
+  if (ids.size <= MAX_PERSISTED_DRAFTS) return false;
+  for (const id of [...ids]) {
+    if (ids.size <= MAX_PERSISTED_DRAFTS) break;
+    if (isLocked?.(id)) continue;
+    ids.delete(id);
+    clearDraft(keyOf(id));
+    trimmed = true;
+  }
+  return trimmed;
+}
+
+function parseStagedChoice(raw: string): StagedChoice | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const obj = v as Record<string, unknown>;
+    const choice = obj.choice;
+    if (choice === "dismiss") return { choice: "dismiss" };
+    if (choice === "reply") return typeof obj.text === "string" ? { choice: "reply", text: obj.text } : null;
+    if (choice === "lean" || choice === "not" || (typeof choice === "string" && /^alt:\d+$/.test(choice))) {
+      if (obj.text !== undefined && typeof obj.text !== "string") return null;
+      const base = { choice: choice as "lean" | "not" | `alt:${number}` };
+      return typeof obj.text === "string" ? { ...base, text: obj.text } : base;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const persistedDraftIds = new Set<string>();
+let draftsHydrated = false;
+function syncDraftIndex(): void {
+  if (persistedDraftIds.size === 0) clearDraft(DRAFT_INDEX_KEY);
+  else setDraft(DRAFT_INDEX_KEY, JSON.stringify([...persistedDraftIds]));
+}
+function ensureDraftsLoaded(): void {
+  if (draftsHydrated) return;
+  draftsHydrated = true;
+  const rawIndex = getDraft(DRAFT_INDEX_KEY);
+  if (!rawIndex) return;
+  let ids: unknown;
+  try { ids = JSON.parse(rawIndex); } catch { clearDraft(DRAFT_INDEX_KEY); return; }
+  if (!Array.isArray(ids)) { clearDraft(DRAFT_INDEX_KEY); return; }
+  const loaded: Record<string, StagedChoice> = {};
+  let any = false;
+  let indexDirty = false;
+  for (const id of ids) {
+    if (typeof id !== "string" || !id) { indexDirty = true; continue; }
+    if (id in draftState.drafts) continue;
+    const parsed = parseStagedChoice(getDraft(draftKey(id)));
+    if (!parsed) { clearDraft(draftKey(id)); indexDirty = true; continue; }
+    loaded[id] = parsed;
+    persistedDraftIds.delete(id);
+    persistedDraftIds.add(id);
+    any = true;
+  }
+  if (trimIndex(persistedDraftIds, draftKey, (id) => draftState.locked.has(id)) || indexDirty) syncDraftIndex();
+  if (any) draftState = { ...draftState, drafts: { ...loaded, ...draftState.drafts } };
+}
 
 export type StagedChoice =
   | { choice: "lean"; text?: string }
@@ -25,7 +97,7 @@ function setDraftState(next: Partial<DraftState>) {
   for (const f of draftSubs) f();
 }
 const subscribeDrafts = (f: () => void) => { draftSubs.add(f); return () => void draftSubs.delete(f); };
-export const getDecisionDrafts = (): DraftState => draftState;
+export const getDecisionDrafts = (): DraftState => { ensureDraftsLoaded(); return draftState; };
 export function useDecisionDrafts(): DraftState {
   return useSyncExternalStore(subscribeDrafts, getDecisionDrafts, getDecisionDrafts);
 }
@@ -37,6 +109,7 @@ export function updateDecisionDrafts(
   fn: (cur: Readonly<Record<string, StagedChoice>>) => Record<string, StagedChoice>,
   opts: { auto?: boolean } = {},
 ): void {
+  ensureDraftsLoaded();
   const prev = draftState.drafts;
   const next = { ...fn(prev) };
   for (const id of draftState.locked) {
@@ -44,11 +117,34 @@ export function updateDecisionDrafts(
     else delete next[id];
   }
   // Which drafts the app staged itself (auto leans) vs the owner: a changed value takes the origin of this update.
+  let indexChanged = false;
+  const justWritten = new Set<string>();
   for (const id of new Set([...Object.keys(prev), ...Object.keys(next)])) {
     if (next[id] === prev[id]) continue;
-    if (opts.auto && next[id]) autoDrafts.add(id);
-    else autoDrafts.delete(id);
+    if (opts.auto && next[id]) {
+      autoDrafts.add(id);
+      if (persistedDraftIds.delete(id)) {
+        clearDraft(draftKey(id));
+        indexChanged = true;
+      }
+    } else {
+      autoDrafts.delete(id);
+      if (next[id]) {
+        persistedDraftIds.delete(id);
+        persistedDraftIds.add(id);
+        justWritten.add(id);
+        indexChanged = true;
+        setDraft(draftKey(id), JSON.stringify(next[id]));
+      } else if (persistedDraftIds.delete(id)) {
+        clearDraft(draftKey(id));
+        indexChanged = true;
+      } else {
+        clearDraft(draftKey(id));
+      }
+    }
   }
+  if (trimIndex(persistedDraftIds, draftKey, (id) => draftState.locked.has(id) || justWritten.has(id))) indexChanged = true;
+  if (indexChanged) syncDraftIndex();
   setDraftState({ drafts: next });
 }
 /** Drafts the app staged by itself (the auto lean) and the owner has not touched since. */
@@ -56,9 +152,18 @@ const autoDrafts = new Set<string>();
 export const isAutoDraft = (id: string) => autoDrafts.has(id);
 /** Drop drafts once their answers landed (or the ask closed). */
 export function clearDecisionDrafts(ids: Iterable<string>): void {
+  ensureDraftsLoaded();
   const next = { ...draftState.drafts };
   let changed = false;
-  for (const id of ids) { orphaned.delete(id); autoDrafts.delete(id); if (id in next) { delete next[id]; changed = true; } }
+  let indexChanged = false;
+  for (const id of ids) {
+    orphaned.delete(id);
+    autoDrafts.delete(id);
+    if (persistedDraftIds.delete(id)) indexChanged = true;
+    clearDraft(draftKey(id));
+    if (id in next) { delete next[id]; changed = true; }
+  }
+  if (indexChanged) syncDraftIndex();
   if (changed) setDraftState({ drafts: next });
 }
 /** Who holds each lock (a token per Send bar, or per call): a bar can tell its own lock from one another surface took. */
@@ -289,40 +394,91 @@ export function useAnswerNotices(): readonly AnswerNotice[] {
   return useSyncExternalStore((f) => { noticeSubs.add(f); return () => void noticeSubs.delete(f); }, getAnswerNotices, getAnswerNotices);
 }
 
-// ---- Batch "Note to all" (in memory only, shared across Decide mounts) ------------------------------------------------
+// ---- Batch "Note to all" (persisted via ./drafts, shared across Decide mounts) ------------------------------------------
 let noteDraft = "";
+let noteHydrated = false;
 const noteSubs = new Set<() => void>();
-export const getDecisionNote = (): string => noteDraft;
+export const getDecisionNote = (): string => {
+  if (!noteHydrated) { noteHydrated = true; noteDraft = getDraft(NOTE_KEY); }
+  return noteDraft;
+};
 export function setDecisionNote(next: string): void {
+  noteHydrated = true;
   if (next === noteDraft) return;
   noteDraft = next;
+  if (next) setDraft(NOTE_KEY, next);
+  else clearDraft(NOTE_KEY);
   for (const f of noteSubs) f();
 }
 export function useDecisionNote(): string {
   return useSyncExternalStore((f) => { noteSubs.add(f); return () => void noteSubs.delete(f); }, getDecisionNote, getDecisionNote);
 }
 
-// ---- Chat ask reply drafts (canonical ask id, shared across mounts; never pruned by logged-decision refresh) ----------
+// ---- Chat ask reply drafts (canonical ask id, persisted via ./drafts; never pruned by logged-decision refresh) --------
 let chatDrafts: Record<string, string> = {};
+const hydratedChatIds = new Set<string>();
+const persistedChatIds = new Set<string>();
+let chatIndexHydrated = false;
 const chatDraftSubs = new Set<() => void>();
 const emitChatDrafts = () => chatDraftSubs.forEach((f) => f());
 const subscribeChatDrafts = (f: () => void) => { chatDraftSubs.add(f); return () => void chatDraftSubs.delete(f); };
+function syncChatIndex(): void {
+  if (persistedChatIds.size === 0) clearDraft(CHAT_INDEX_KEY);
+  else setDraft(CHAT_INDEX_KEY, JSON.stringify([...persistedChatIds]));
+}
+function ensureChatIndexLoaded(): void {
+  if (chatIndexHydrated) return;
+  chatIndexHydrated = true;
+  const rawIndex = getDraft(CHAT_INDEX_KEY);
+  if (!rawIndex) return;
+  let ids: unknown;
+  try { ids = JSON.parse(rawIndex); } catch { clearDraft(CHAT_INDEX_KEY); return; }
+  if (!Array.isArray(ids)) { clearDraft(CHAT_INDEX_KEY); return; }
+  let dirty = false;
+  for (const id of ids) {
+    if (typeof id !== "string" || !id || !getDraft(chatKey(id))) { dirty = true; continue; }
+    persistedChatIds.delete(id);
+    persistedChatIds.add(id);
+  }
+  if (trimIndex(persistedChatIds, chatKey) || dirty) syncChatIndex();
+}
+function ensureChatDraftLoaded(id: string): void {
+  ensureChatIndexLoaded();
+  if (!id || hydratedChatIds.has(id)) return;
+  hydratedChatIds.add(id);
+  const v = getDraft(chatKey(id));
+  if (v && !(id in chatDrafts)) chatDrafts = { ...chatDrafts, [id]: v };
+}
 
-export const getChatAskDraft = (id: string): string => chatDrafts[id] ?? "";
+export const getChatAskDraft = (id: string): string => { ensureChatDraftLoaded(id); return chatDrafts[id] ?? ""; };
 export function useChatAskDraft(id: string): string {
-  return useSyncExternalStore(subscribeChatDrafts, () => chatDrafts[id] ?? "", () => "");
+  return useSyncExternalStore(subscribeChatDrafts, () => getChatAskDraft(id), () => "");
 }
 export function setChatAskDraft(id: string, text: string): void {
   if (!id) return;
+  ensureChatDraftLoaded(id);
   const prev = chatDrafts[id] ?? "";
   if (prev === text) return;
   const next = { ...chatDrafts };
-  if (text) next[id] = text;
-  else delete next[id];
+  if (text) {
+    next[id] = text;
+    persistedChatIds.delete(id);
+    persistedChatIds.add(id);
+    setDraft(chatKey(id), text);
+    trimIndex(persistedChatIds, chatKey);
+    syncChatIndex();
+  } else {
+    delete next[id];
+    if (persistedChatIds.delete(id)) syncChatIndex();
+    clearDraft(chatKey(id));
+  }
   chatDrafts = next;
   emitChatDrafts();
 }
 export function clearChatAskDraft(id: string): void {
+  ensureChatDraftLoaded(id);
+  if (persistedChatIds.delete(id)) syncChatIndex();
+  clearDraft(chatKey(id));
   if (!(id in chatDrafts)) return;
   const next = { ...chatDrafts };
   delete next[id];
@@ -338,18 +494,31 @@ export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; lega
   const byLegacy = new Map<string, Set<string>>();
   for (const ask of openAsks) {
     if (!ask.legacyId || ask.legacyId === ask.id) continue;
+    ensureChatDraftLoaded(ask.legacyId);
+    ensureChatDraftLoaded(ask.id);
     const set = byLegacy.get(ask.legacyId) ?? new Set<string>();
     set.add(ask.id);
     byLegacy.set(ask.legacyId, set);
   }
   let next: Record<string, string> | null = null;
+  let indexChanged = false;
   for (const [legacyId, matches] of byLegacy) {
     if (!(legacyId in chatDrafts) || matches.size !== 1) continue;
     const [canonicalId] = matches;
     if (canonicalId in chatDrafts) continue;
     next ??= { ...chatDrafts };
     next[canonicalId] = next[legacyId];
+    persistedChatIds.delete(legacyId);
+    persistedChatIds.delete(canonicalId);
+    persistedChatIds.add(canonicalId);
+    indexChanged = true;
+    setDraft(chatKey(canonicalId), next[canonicalId]);
     delete next[legacyId];
+    clearDraft(chatKey(legacyId));
+  }
+  if (indexChanged) {
+    trimIndex(persistedChatIds, chatKey);
+    syncChatIndex();
   }
   if (next) {
     chatDrafts = next;
@@ -358,6 +527,17 @@ export function migrateLegacyChatAskDrafts(openAsks: readonly { id: string; lega
 }
 
 export function resetDecisionDraftsForTest(): void {
+  for (const id of new Set([...persistedDraftIds, ...Object.keys(draftState.drafts)])) clearDraft(draftKey(id));
+  for (const id of new Set([...persistedChatIds, ...hydratedChatIds, ...Object.keys(chatDrafts)])) clearDraft(chatKey(id));
+  clearDraft(DRAFT_INDEX_KEY);
+  clearDraft(CHAT_INDEX_KEY);
+  clearDraft(NOTE_KEY);
+  persistedDraftIds.clear();
+  persistedChatIds.clear();
+  hydratedChatIds.clear();
+  draftsHydrated = false;
+  chatIndexHydrated = false;
+  noteHydrated = false;
   draftState = { drafts: {}, locked: new Set(), undoable: new Set() };
   lockHolders.clear();
   surfaces.clear();

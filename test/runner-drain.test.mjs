@@ -314,7 +314,7 @@ function fakeSpawn() {
 }
 const settingsOf = (args) => JSON.parse(args[args.indexOf('--settings') + 1]);
 
-test('adapter: with a drain path the hook is ALWAYS installed (even with no drain.json at spawn); without one, none', () => {
+test('adapter: with a drain path the hook is ALWAYS installed (even with no drain.json at spawn); without one, only --suite-guard', () => {
   const root = tmp();
   const drainFile = path.join(root, 'drain.json');
   assert.ok(!existsSync(drainFile), 'no drain at spawn time');

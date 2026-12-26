@@ -11,7 +11,7 @@ import { normalizeProviderUsage, runnerUsageToQuota, type ProviderQuotaView } fr
 import { loadRunnerUsage } from "./paseoProviders";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_UNTIL, LEGACY_NEEDS_REASON } from "./userName";
 import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
-import { DEMO } from "./demoFlag";
+import { DEMO, isDemoFailSend } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
 import { addPending, dismissPending, failPending, getPending, markDelivered, retryPending } from "./pendingSend";
@@ -273,17 +273,23 @@ export function prepareMessage(
   let id: string | undefined;
   let attempt: Promise<void> | undefined;
   const send = async () => {
-    if (DEMO) return;
+    const demoFail = DEMO && isDemoFailSend();
+    if (DEMO && !demoFail) return;
     if (!attempt) {
+      const isRetry = Boolean(id);
       if (id) retryPending(id);
       else {
         id = addPending(agentId, text);
         retryableSends.set(id, send);
       }
       const sendId = id;
-      attempt = deliver(agentId, text, { images, opts }, sendId).then(() => {
+      const run = demoFail
+        ? (isRetry ? Promise.resolve() : Promise.reject(new Error("demo: connection dropped")))
+        : deliver(agentId, text, { images, opts }, sendId);
+      attempt = run.then(() => {
         retryableSends.delete(sendId);
-        markDelivered(sendId);
+        if (demoFail) dismissPending(sendId);
+        else markDelivered(sendId);
       }, (error) => {
         attempt = undefined;
         failPending(sendId, error instanceof Error ? error.message : String(error));

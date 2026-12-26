@@ -15,7 +15,7 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   const root = mkdtempSync(join(tmpdir(), "scheduler-api-"));
   const api = createVibesquadMiddleware(root, {
     homeDir: root, backend: { listAgents: async () => [] },
-    verifyAgent: async ({ id }) => ({ id, team: "site", lane: "art", role: "lead" }),
+    verifyAgent: async ({ id }) => ({ id, team: "site", lane: "art", role: id === "rn-worker" ? "worker" : "lead" }),
   });
   const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
@@ -27,15 +27,24 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   const base = "http://127.0.0.1:" + port + path;
   const owner = { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" };
   const agent = { ...owner, "x-vs-agent-id": "rn-test", "x-vs-agent-token": "verified" };
+  const worker = { "x-vs-agent-id": "rn-worker", "x-vs-agent-token": "verified" };
   for (const route of ["", "/status", "/work", "/work/w/checkpoint", "/hold", "/resume", "/posture", "/unhold",
     "/slots", "/allocate", "/caps", "/work/w/block", "/work/w/unblock", "/work/w/evidence-ready",
     "/work/w/spend", "/work/w/reaction"]) {
     assert.equal(isGatedRead(path + route), true);
     assert.equal(agentWriteAllowed(path + route), false);
-    for (const headers of [{}, agent]) for (const method of ["GET", "POST"]) {
-      const r = await fetch(base + route, { headers, method });
-      assert.equal(r.status, 403, method + route);
+    for (const headers of [{}, agent]) {
+      const r = await fetch(base + route, { headers, method: "POST" });
+      assert.equal(r.status, 403, "POST" + route);
       await r.text();
+    }
+    const rAnon = await fetch(base + route, { headers: {}, method: "GET" });
+    assert.equal(rAnon.status, 403, "GET anon" + route);
+    await rAnon.text();
+    if (!["/status", "/slots", "/work"].includes(route)) {
+      const rAgent = await fetch(base + route, { headers: agent, method: "GET" });
+      assert.equal(rAgent.status, 403, "GET agent" + route);
+      await rAgent.text();
     }
   }
   const post = (route, input) => fetch(base + route, { headers: owner, method: "POST", body: JSON.stringify(input) });
@@ -50,7 +59,24 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).code, "IDEMPOTENCY_CONFLICT");
   assert.ok(KNOWN_VERBS.includes("scheduler"));
-  await assert.rejects(commandScheduler({ _: ["status"] }, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }), /owner verb/);
+  // Read-only scheduler actions work for verified workers over HTTP and CLI (idea-2978, idea-3170).
+  const workerCli = async (...args) => {
+    const flags = parseArgs(["scheduler", ...args, "--json"]);
+    flags._.shift();
+    let text = "";
+    const env = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: port, VS_AGENT_ID: "rn-worker", VS_AGENT_TOKEN: "verified" };
+    assert.equal(await commandScheduler(flags, { env, fetch: guardedFetch }, s => { text += s; }), 0);
+    return JSON.parse(text);
+  };
+  assert.equal((await workerCli("status")).projects.site.posture, "maintain");
+  assert.equal((await workerCli("slots")).slots.length, 1);
+  assert.equal((await workerCli("work", "list", "--project", "site")).work.length, 1);
+  assert.equal((await workerCli("work", "show", workId)).work.workId, workId);
+  assert.equal((await fetch(base + "/work/" + workId, { headers: worker, method: "POST" })).status, 403);
+  await assert.rejects(
+    commandScheduler({ _: ["status"] }, { env: { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: port, VS_AGENT_ID: "rn-worker" }, fetch: guardedFetch }),
+    /403|VS_AGENT_TOKEN/,
+  );
   const cli = async (...args) => {
     const flags = parseArgs(["scheduler", ...args, "--json"]);
     flags._.shift();
@@ -69,8 +95,12 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   assert.equal((await cli("posture", "site", "park")).project.posture, "park");
   assert.equal((await cli("resume", "site", "push")).project.posture, "push");
   assert.equal((await cli("work", "show", workId)).work.nextAction, "build");
-  for (const args of [["slots"], ["allocate"], ["caps"], ["work", "block", workId], ["work", "unblock", workId],
-    ["work", "evidence-ready", workId]]) {
+  for (const args of [["allocate"], ["caps"], ["hold", "site"], ["unhold", "site"], ["posture", "site", "park"],
+    ["resume", "site", "push"], ["wave", "status", "site"], ["unknown-action"],
+    ["status", "site", "extra"], ["slots", "extra"], ["work", "list", "extra"], ["work", "show", "bad-id"],
+    ["work", "dispatch", workId], ["work", "reset-dispatch", workId],
+    ["work", "block", workId], ["work", "unblock", workId], ["work", "checkpoint", workId],
+    ["work", "evidence-ready", workId], ["work", "reaction", workId], ["work", "spend", workId]]) {
     await assert.rejects(commandScheduler({ _: args }, { env: { VS_AGENT_ID: "rn-test" }, fetch: blockAllFetch }), /owner verb/);
   }
   assert.equal((await cli("caps", "--spend-cap-usd", "5", "--idempotency-key", "budget")).config.spendCapUsd, 5);

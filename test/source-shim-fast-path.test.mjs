@@ -124,7 +124,9 @@ const GIT_WRITES = [['commit', '--allow-empty', '-m', 'x'], ['commit-tree', 'HEA
   ['reset', '--hard', 'HEAD'], ['checkout', '--', 'server/x.mjs'], ['checkout', '-f', 'side'], ['restore', 'server/x.mjs'],
   ['rm', 'server/x.mjs'], ['mv', 'server/x.mjs', 'server/y.mjs'], ['clean', '-f'], ['stash'], ['switch', '-f', 'side'],
   ['cherry-pick', 'side'], ['rebase', 'side'], ['revert', 'HEAD'], ['am', 'x.patch'], ['-C', 'server', 'rm', 'x.mjs'],
-  ['-c', 'core.pager=cat', 'reset', '--hard'], ['--no-pager', 'checkout', '--', 'server/x.mjs'], ['-c', 'alias.st=reset --hard', 'st']];
+  ['-c', 'core.pager=cat', 'reset', '--hard'], ['--no-pager', 'checkout', '--', 'server/x.mjs'], ['-c', 'alias.st=reset --hard', 'st'],
+  ['diff', '--output=server/x.mjs'], ['diff', '--output', 'server/x.mjs'], ['log', '--output=server/x.mjs'],
+  ['format-patch', '-o', 'server', '-1'], ['format-patch', '--output-directory=server', '-1']];
 const FILE_WRITES = [['rm', ['server/x.mjs']], ['rm', ['-f', 'server/x.mjs']], ['cp', ['a.txt', 'server/x.mjs']], ['cp', ['a.txt', 'server']],
   ['mv', ['server/x.mjs', 'server/y.mjs']], ['mv', ['a.txt', 'server/']], ['mkdir', ['server/new']], ['touch', ['server/x.mjs']],
   ['tee', ['server/x.mjs']], ['sed', ['-i', 's/1/2/', 'server/x.mjs']], ['sed', ['--in-place', 's/1/2/', 'server/x.mjs']],

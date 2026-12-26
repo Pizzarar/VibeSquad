@@ -137,12 +137,31 @@ function applySnapSafeTmpdir(exe = findBrowser()) {
   } catch {}
 }
 
+const RAW_BROWSER = Symbol("vsRawBrowser");
+const MARK_BROWSER_CLOSED = Symbol("vsMarkBrowserClosed");
+export const MAX_CRASH_RELAUNCHES = 2;
+
+/**
+ * idea-3395: append --disable-gpu for headless launches unless the caller already picked a GPU flag,
+ * opted into headed mode, or disabled default args. Avoids Chromium GPU process crashes under parallel load.
+ */
+export function withHeadlessGpuFlag(options) {
+  const opts = options ?? {};
+  if (opts.headless === false || opts.ignoreDefaultArgs === true) return options;
+  const args = Array.isArray(opts.args) ? opts.args : [];
+  if (args.some((a) => /^--(?:disable|enable)-gpu(?:=|$)/.test(String(a)))) return options;
+  return { ...opts, args: [...args, "--disable-gpu"] };
+}
+
 /**
  * Wrap a loaded Playwright module so plain `chromium.launch()` / `launchPersistentContext()` / `launchServer()` and
  * `chromium.executablePath()` default to the resolved host/snap-safe `exe` instead of Playwright's cached binary under
  * `~/.cache/ms-playwright` (idea-3031). Explicit `executablePath` or `channel` options are always respected.
+ * idea-3395 / idea-2924: headless launches also get `--disable-gpu`, and a shared `Browser` that disconnects unexpectedly
+ * (not via `browser.close()`) relaunches once for the next `newContext()` call (capped at MAX_CRASH_RELAUNCHES), so one
+ * crash or wedged page does not cascade into every remaining test in the file while the failing test still surfaces.
  */
-export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir } = {}) {
+export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES } = {}) {
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
   // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
   // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
@@ -163,13 +182,53 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     const opts = options ?? {};
     const resolvedExe = opts.executablePath ?? (opts.channel ? undefined : exe);
     if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe);
-    if (resolvedExe && opts.executablePath === undefined) return { ...opts, executablePath: resolvedExe };
-    return options;
+    const withExe = resolvedExe && opts.executablePath === undefined ? { ...opts, executablePath: resolvedExe } : options;
+    return withHeadlessGpuFlag(withExe);
+  };
+  const wrapBrowser = (initial, target, options) => {
+    if (!initial || typeof initial.newContext !== "function" || typeof initial.isConnected !== "function" || typeof initial.close !== "function") {
+      return initial;
+    }
+    let current = initial;
+    let callerClosed = false;
+    let relaunches = 0;
+    let relaunching = null;
+    const ensureConnected = async () => {
+      if (callerClosed || current.isConnected()) return current;
+      if (relaunches >= maxCrashRelaunches) return current;
+      if (!relaunching) {
+        relaunches++;
+        relaunching = withSlot(() => target.launch(injectExe(options)))
+          .then((next) => {
+            if (callerClosed) {
+              void next.close?.().catch(() => {});
+              return current;
+            }
+            current = next;
+            return next;
+          })
+          .finally(() => { relaunching = null; });
+      }
+      return relaunching;
+    };
+    return new Proxy(initial, {
+      get(_t, p) {
+        if (p === RAW_BROWSER) return current;
+        if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
+        if (p === "close") return (...a) => { callerClosed = true; return current.close(...a); };
+        if (p === "newContext") return async (...a) => {
+          const active = await ensureConnected();
+          return active.newContext(...a);
+        };
+        const v = Reflect.get(current, p, current);
+        return typeof v === "function" ? v.bind(current) : v;
+      },
+    });
   };
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {
       if (prop === "executablePath") return () => exe;
-      if (prop === "launch") return (options) => withSlot(() => target.launch(injectExe(options)));
+      if (prop === "launch") return async (options) => wrapBrowser(await withSlot(() => target.launch(injectExe(options))), target, options);
       if (prop === "launchPersistentContext") return (userDataDir, options) => withSlot(() => target.launchPersistentContext(userDataDir, injectExe(options)), "close");
       if (prop === "launchServer") return (options) => withSlot(() => target.launchServer(injectExe(options)), "close");
       const v = Reflect.get(target, prop, target);
@@ -496,18 +555,20 @@ function forceKillProc(proc) {
  * and any new ChildProcess handles captured across `chromium.launch`.
  */
 export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS, force = false, extraProcs = [] } = {}) {
-  if (!browser && !extraProcs.length) return;
+  browser?.[MARK_BROWSER_CLOSED]?.();
+  const target = browser?.[RAW_BROWSER] ?? browser;
+  if (!target && !extraProcs.length) return;
   // A disposed Playwright channel can throw while resolving its internal process handle.
   // Keep the captured child handles available even when either lookup fails.
   let bp;
   let proc;
-  try { bp = browser?._connection?.toImpl?.(browser)?.options?.browserProcess; } catch {}
-  try { proc = browser?.process?.(); } catch {}
+  try { bp = target?._connection?.toImpl?.(target)?.options?.browserProcess; } catch {}
+  try { proc = target?.process?.(); } catch {}
   const direct = [proc, bp?.process].filter(Boolean);
   const procs = [...new Set(direct.length ? direct : extraProcs.filter(Boolean))];
-  if ((!force || (!bp && !procs.length)) && browser?.close) {
+  if ((!force || (!bp && !procs.length)) && target?.close) {
     try {
-      await withStepTimeout("browser.close", () => browser.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
+      await withStepTimeout("browser.close", () => target.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
       for (const p of procs) { try { p.unref?.(); } catch {} }
       return;
     } catch {}
@@ -618,7 +679,7 @@ export async function withBrowserSession({
     }
     preLaunchKids = activeChildHandles();
     const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
-      chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),
+      chromium.launch(withHeadlessGpuFlag({ executablePath: exe, headless, args, timeout: launchTimeoutMs })),
     ));
     launchPromise.then(
       (b) => {
@@ -642,18 +703,24 @@ export async function withBrowserSession({
       defaultTimeout = stepTimeoutMs,
     } = {}) => {
       const context = await step(`${label}: browser.newContext`, () => browser.newContext(contextOptions));
-      context.setDefaultTimeout?.(defaultTimeout);
-      context.setDefaultNavigationTimeout?.(defaultTimeout);
-      if (initScript) await step(`${label}: context.addInitScript`, () => context.addInitScript(initScript));
-      if (routes) await step(`${label}: installRoutes`, () => routes(context));
-      for (const [pattern, handler] of routeHandlers) {
-        await step(`${label}: context.route(${pattern})`, () => context.route(pattern, handler));
+      try {
+        context.setDefaultTimeout?.(defaultTimeout);
+        context.setDefaultNavigationTimeout?.(defaultTimeout);
+        if (initScript) await step(`${label}: context.addInitScript`, () => context.addInitScript(initScript));
+        if (routes) await step(`${label}: installRoutes`, () => routes(context));
+        for (const [pattern, handler] of routeHandlers) {
+          await step(`${label}: context.route(${pattern})`, () => context.route(pattern, handler));
+        }
+        const page = await step(`${label}: context.newPage`, () => context.newPage());
+        page.setDefaultTimeout?.(defaultTimeout);
+        page.setDefaultNavigationTimeout?.(defaultTimeout);
+        if (url) await step(`${label}: page.goto`, () => page.goto(url, { waitUntil, timeout: defaultTimeout }));
+        return { context, page };
+      } catch (err) {
+        // idea-2924: never leak a half-opened context when addInitScript / routes / newPage / goto fails or times out.
+        await withStepTimeout(`${label}: context.close`, () => context.close?.(), closeTimeoutMs).catch(() => {});
+        throw err;
       }
-      const page = await step(`${label}: context.newPage`, () => context.newPage());
-      page.setDefaultTimeout?.(defaultTimeout);
-      page.setDefaultNavigationTimeout?.(defaultTimeout);
-      if (url) await step(`${label}: page.goto`, () => page.goto(url, { waitUntil, timeout: defaultTimeout }));
-      return { context, page };
     };
 
     if (!workController) {

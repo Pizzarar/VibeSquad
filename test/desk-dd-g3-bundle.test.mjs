@@ -82,7 +82,8 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", readFileSync(path.join(RE
   .replace(/from "\.\.\/server\/token-flag-text\.mjs"/, `from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, "server", "token-flag-text.mjs")).href)}`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 // Shared answer state (R9) lives in its own module; the desk imports it.
-writeFileSync(path.join(COMP_DIR, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
+writeFileSync(path.join(COMP_DIR, "drafts.mjs"), transformSync("drafts.ts", readFileSync(path.join(REPO_ROOT, "src", "drafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
+writeFileSync(path.join(COMP_DIR, "decisionDrafts.mjs"), transformSync("decisionDrafts.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionDrafts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`).replace(/from "\.\/drafts(?:\.ts)?"/, 'from "./drafts.mjs"'));
 writeFileSync(path.join(COMP_DIR, "closedMirrors.mjs"), transformSync("closedMirrors.ts", readFileSync(path.join(REPO_ROOT, "src", "closedMirrors.ts"), "utf8"), { lang: "ts" }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
 writeFileSync(path.join(COMP_DIR, "BoringDecisionDesk.mjs"), ddCode);
 const {

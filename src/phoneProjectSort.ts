@@ -120,6 +120,13 @@ export function sortPhoneViews<T extends Pick<TeamView, "team" | "needsYou" | "m
     .map((entry) => entry.v);
 }
 
+/** Folder name used when sleeping a project from the phone menu: prefers the permanent Sleep folder, else the first asleep folder. */
+export function phoneSleepTargetFolder(folders: readonly FolderDef[]): string | null {
+  const sleep = folders.find((f) => f.asleep && f.name === SLEEP_FOLDER_NAME);
+  if (sleep) return sleep.name;
+  return folders.find((f) => f.asleep)?.name ?? null;
+}
+
 /**
  * Group phone project menu views using the exact same PC rule as BoringHome:
  * - Main lifted out first, then unfoldered/unknown-folder projects via `partitionViews`

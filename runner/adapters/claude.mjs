@@ -136,7 +136,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       const gitGuard = isWorkerAgent(meta, env);
       const sourceGuard = usesSourceGuard(meta, env);
       if (sourceGuard && !env?.VS_ROLE && (meta.role || meta.labels?.role)) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
-      args.push('--settings', pluginsOffSettings(os.homedir(), { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard, sourceGuard, suiteGuard: !textOnly }) }));
+      args.push('--settings', pluginsOffSettings(os.homedir(), textOnly ? {} : { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard, sourceGuard, suiteGuard: true }) }));
       if (mcp && !textOnly) {
         const spec = mcpServerSpec({ env, path: mcpPath });
         // Via a file too: server args/env grow without bound toward the same 32,767-char cap.

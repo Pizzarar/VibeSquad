@@ -11,6 +11,7 @@ export const isTerminalsPath = (path) =>
 
 const ID_RE = /^tm-[a-f0-9]{12}$/;
 export const POLL_MAX_CHARS = 32_768; // keep in step with REMOTE_TERMINAL_POLL_CHARS
+const parseSince = (raw) => (raw !== null && raw.trim() !== "" ? Number(raw) : undefined);
 
 /** Server-sent events over a plain response: `data:` lines carry JSON; an `exit` event ends the stream. */
 function openStream(req, res) {
@@ -69,13 +70,13 @@ export async function handleTerminalsApi(req, res, { readBody, sendJson, resolve
       if (!ID_RE.test(id ?? "")) return sendJson(res, 404, { error: "not found" });
       if (method === "GET" && action === "stream") {
         // ?since=<n> (PLAN_INBOX_1212B T2): resume after a dropped stream with only the output past cursor n.
-        const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : undefined;
+        const since = parseSince(url.searchParams.get("since"));
         return stream((h) => terminals.subscribe(id, h, { since }));
       }
       if (method === "GET" && action === "output") return sendJson(res, 200, { text: terminals.output(id, Number(url.searchParams.get("max"))) });
       if (method === "GET" && action === "poll") {
         // Long-poll for clients without a stream (remote proxy): GET ?since=<cursor>&wait=<ms, <= 1500>.
-        const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : NaN;
+        const since = parseSince(url.searchParams.get("since"));
         const wait = Math.min(1500, Math.max(0, Number(url.searchParams.get("wait")) || 0));
         let r = terminals.poll(id, since, { maxChars: POLL_MAX_CHARS });
         if (!r.text && !r.exited && wait) {

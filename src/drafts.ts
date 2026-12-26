@@ -45,7 +45,9 @@ export function onBeforeUnload(e: { preventDefault: () => void; returnValue?: un
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", onBeforeUnload);
   window.addEventListener("pagehide", flush);
-  document.addEventListener("visibilitychange", () => document.hidden && flush());
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => document.hidden && flush());
+  }
 }
 
 export function getDraft(key: string): string {

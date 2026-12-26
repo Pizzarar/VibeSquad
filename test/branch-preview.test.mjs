@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
 import { checkRef, freePort, isOurPreview, listPreviews, startPreview, stopPreview } from "../server/branch-preview.mjs";
-import { getVersion, listVersions } from "../server/playable-versions.mjs";
+import { getJudgingSession, getVersion, listVersions, pinJudgingSession, registerVersion } from "../server/playable-versions.mjs";
 
 const tmp = process.env.VS_TEST_TMPDIR || join(process.env.HOME, ".cache", "vs-test-tmp", "ts2");
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
@@ -263,4 +263,69 @@ test("idea-2991: fixture teardown stops preview server before deleting state dir
   assert.ok(leaked);
   assert.equal(await waitUntil(() => !pidAlive(leaked.pid), 3000), true, "preview server must be stopped when subtest finishes");
   assert.equal(await waitUntil(async () => !(await listening(leaked.port)), 3000), true, "port must be released when subtest finishes");
+});
+
+test("idea-3176: same-SHA dead-server restart keeps pinned version and judging undo target", async (t) => {
+  const f = fixture(t);
+  const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+  const p = await startPreview(o);
+  f.cleanup(() => stopPreview(o));
+  // Register a second version and pin it so p.versionId becomes previousPinnedVersionId (undo target).
+  await pinJudgingSession("demo", p.versionId, f.opts);
+  const other = await registerVersion({ project: "demo", kind: "worktree", branch: "master", commit: git(f.repo, "rev-parse", "master"), title: "other" }, f.opts);
+  await pinJudgingSession("demo", other.versionId, f.opts);
+  assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId);
+
+  // Kill the preview server abruptly (simulating a dead server with scratch still on disk).
+  process.kill(p.pid, "SIGKILL");
+  assert.equal(await waitUntil(() => !pidAlive(p.pid), 3000), true);
+
+  // A failed same-SHA restart must NOT prune the existing pinned version or clear previousPinnedVersionId.
+  await assert.rejects(
+    startPreview({ ...o, build: async () => { throw new Error("transient build failure"); } }),
+    /transient build failure/,
+  );
+  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready", "failed same-SHA restart must not prune pinned version");
+  assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId, "judging undo target must survive failed same-SHA restart");
+
+  // A succeeding same-SHA restart reuses the version and keeps it ready + keeps undo target.
+  const p2 = await startPreview(o);
+  assert.equal(p2.versionId, p.versionId);
+  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready");
+  assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId);
+
+  // Refreshing to a NEW SHA DOES prune the outgoing version.
+  git(f.repo, "checkout", "-q", "feat/x");
+  const newSha = commit(f.repo, "advance for refresh");
+  const p3 = await startPreview({ ...o, refresh: true });
+  assert.equal(p3.pinnedSha, newSha);
+  assert.notEqual(p3.versionId, p.versionId);
+  assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
+  assert.equal(getVersion("demo", p3.versionId, f.opts).status, "ready");
+});
+
+test("idea-3150: stopPreview and checkRepro do not run repo-wide git worktree prune against unrelated moved worktrees", async (t) => {
+  const f = fixture(t);
+  const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
+  const p = await startPreview(o);
+  f.cleanup(() => stopPreview(o));
+
+  // Create another lane's worktree, stage work, and move its folder (as before `git worktree repair`).
+  const otherWt = join(f.base, "other-wt");
+  const movedWt = join(f.base, "other-wt-moved");
+  git(f.repo, "worktree", "add", "-b", "other-lane", otherWt);
+  writeFileSync(join(otherWt, "wip.txt"), "staged work");
+  git(otherWt, "add", "wip.txt");
+  const { renameSync } = await import("node:fs");
+  renameSync(otherWt, movedWt);
+  const otherAdmin = join(f.repo, ".git", "worktrees", "other-wt");
+  assert.ok(existsSync(otherAdmin), "sanity: other worktree admin dir exists before stopPreview");
+
+  // Stopping our preview must clean up only our scratch worktree, never wiping other-wt's admin dir.
+  await stopPreview(o);
+  assert.ok(existsSync(otherAdmin), "stopPreview must not prune unrelated moved worktree metadata");
+
+  // Repairing the moved worktree must still succeed and preserve staged work.
+  git(f.repo, "worktree", "repair", movedWt);
+  assert.match(git(movedWt, "status", "--short"), /A\s+wip\.txt/);
 });

@@ -2,7 +2,8 @@
 // token-watch.mjs evaluateBuddy; a worker (incl. digest workers and reviewers) had nothing, so one could run to 219k with no handoff.
 // Uses the leadUsedTokens meter and is driven by the same token-watch
 // event loop. Soft: the worker is told to wrap up with a handoff note and its lead is pinged once. Hard, still running: the lead is
-// pinged once more with the worker's last message. VS never cancels or respawns the worker; the lead decides (no duplicate work).
+// pinged once more with the worker's last message. VS never cancels a running worker; for soft/hard-marked workers that end their
+// turn with a trailing `CONTINUE:` line, VS starts one successor automatically (server/hooks/agent-duties.ts) unless disabled.
 // Fired marks live in <VIBESQUAD_HOME>/worker-context-guard.json (temp+rename) so a server restart or event replay never repeats one.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -14,6 +15,7 @@ import { workerBranchState } from "./worker-branch.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, hasRecentWorkerTurn, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
+import { isReviewerAgent } from "./verdict.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
@@ -28,9 +30,26 @@ export const WORKER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Commit WIP now (subject WIP, even if tests fail) and keep a short progress note; " +
   "at the hard limit write a handoff final message (root cause file:line, done, left, test status).";
 
-export const WORKER_WRAP_NUDGE =
+export const WORKER_WRAP_NUDGE_NO_RESUME =
   "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
-  "Your final message is the handoff note for a fresh worker: Done / Left / Branch + commit hash / Next step.";
+  "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step).";
+
+export const WORKER_WRAP_NUDGE =
+  `${WORKER_WRAP_NUDGE_NO_RESUME} ` +
+  "If work is left, end your final message with one line of its own: CONTINUE: <next step> (otherwise end with your normal PASS/FAIL result).";
+
+/** Exact line-start `CONTINUE: <next step>` on the last non-empty line of the final assistant message, or null. */
+export function parseContinueSignal(text) {
+  const lines = String(text ?? "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (!line.startsWith("CONTINUE:")) return null;
+    const nextStep = line.slice("CONTINUE:".length).trim();
+    return nextStep ? nextStep : null;
+  }
+  return null;
+}
 
 /** The worker roles this guard owns. Leads, Buddies and retired agents keep their own paths (token-watch evaluate dispatches by role). */
 export function isGuardedWorker(agent) {
@@ -49,8 +68,37 @@ export function loadWorkerThresholds(agent, rootDir = REPO_ROOT) {
   };
 }
 
+function parseAutoResumeFlag(v) {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    if (s === "false") return false;
+    if (s === "true") return true;
+  }
+  return undefined;
+}
+
+/** Team overrides top level overrides default (true). Set teams.json workerAutoResume: false to turn off. */
+export function isWorkerAutoResumeEnabled(agent, rootDir = REPO_ROOT) {
+  const cfg = loadTeamsConfig(rootDir);
+  const team = resolveTeamAndLane(agent, rootDir).teamDef;
+  const teamFlag = parseAutoResumeFlag(team?.workerAutoResume);
+  if (teamFlag !== undefined) return teamFlag;
+  const cfgFlag = parseAutoResumeFlag(cfg.workerAutoResume);
+  if (cfgFlag !== undefined) return cfgFlag;
+  return true;
+}
+
 export function workerGuardMarksPath(baseHome) {
   return join(resolve(baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad")), WORKER_GUARD_FILE);
+}
+
+/** True when the guard recorded a soft or hard context mark for `agentId` in worker-context-guard.json. */
+export function hasWorkerContextMark(agentId, baseHome) {
+  const id = String(agentId ?? "").trim();
+  if (!id) return false;
+  const mark = readMarks(workerGuardMarksPath(baseHome))[id];
+  return Boolean(mark?.soft || mark?.hard);
 }
 
 function readMarks(file) {
@@ -260,10 +308,11 @@ export function createWorkerContextGuard(deps = {}) {
         if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "soft", new Date().toISOString());
+      const canAutoResume = effectiveAgentRole(worker) === "worker" && !isReviewerAgent(worker) && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
       let sent;
       try {
         // steerOnly (idea-169): the runner joins the worker's open turn or drops the nudge; it can never start or resume one.
-        sent = await sendMessage(worker.id, WORKER_WRAP_NUDGE, { steerOnly: true });
+        sent = await sendMessage(worker.id, canAutoResume ? WORKER_WRAP_NUDGE : WORKER_WRAP_NUDGE_NO_RESUME, { steerOnly: true });
       } catch (e) {
         setMark(worker.id, "soft", null); // not delivered: the next fresh usage event retries
         throw e;
@@ -273,11 +322,14 @@ export function createWorkerContextGuard(deps = {}) {
       const dropped = sent?.delivered === false ? String(sent.reason ?? "dropped") : null;
       episode.softFired = true;
       lead = await findLead(worker);
+      const autoResume = !dropped && canAutoResume;
       const pinged = await notifyLead(
         lead,
         dropped
           ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrap-up nudge not delivered (${dropped}); spawn a fresh worker from its final note.`
-          : `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; spawn a fresh worker from its final note.`,
+          : autoResume
+            ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; VS will continue the work itself if it ends with CONTINUE:.`
+            : `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; spawn a fresh worker from its final note.`,
       );
       metric(worker, `worker-context soft ${worker.id} ${kTokens(used)} (soft ${kTokens(softTokens)}) lead=${lead?.id ?? "none"}${dropped ? ` (nudge dropped: ${dropped})` : ""}${lead && !pinged ? " (ping failed)" : ""}${ctxMetricSuffix(worker, thresholds.ctx, "handoff")}`);
       fired.push("soft");

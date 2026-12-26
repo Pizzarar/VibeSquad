@@ -20,7 +20,7 @@ import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "..
 import { suiteStartBlocker } from "../server/restart-request.mjs";
 import { checkTestTmp, childEnv, sweepTestScratch, testTmpdirEnv, testTmpdirOverride } from "./test-child-env.mjs";
 import { startWatchdog, DEFAULT_FILE_IDLE_MS } from "./test-watchdog.mjs";
-import { cancelSlot, finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
+import { cancelSlot, classifyTestRun, finishSlot, slotHolder, SMALL_CONCURRENCY, SMALL_SLOT_MAX, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "./suite-lock.mjs";
 import { DEFAULT_SUITE_GLOBS } from "./suite-globs.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
@@ -57,8 +57,11 @@ const queue = args.includes("--queue");
 const ignoreDrain = drainOverrideRequested(args);
 const files = args.filter((a) => a !== "--queue" && a !== DRAIN_OVERRIDE_FLAG);
 // Recorded in the lock and the last-run record: only a full run (no file args) can satisfy a watch set's suite item.
-const run = { full: files.length === 0, files };
+// idea-3534: small targeted runs (1..SMALL_MAX_FILES explicit test files, no globs/dirs/flags) use their own bounded lane
+// so workers do not wait behind full suites on the single suite FIFO slot.
+const run = { ...classifyTestRun(files, { root }), files };
 const who = (h) => `pid ${h?.pid}${h?.agentId ? `, agent ${h.agentId}` : ""}`;
+const formatHolders = (hs) => hs.map(who).join("; ");
 
 // idea-197: a full suite started while a restart waits on a coordinated drain is the background work the asked leads were
 // told to hold. Refuse it rather than wait: a queued waiter is itself held work the restart would wait on.
@@ -110,15 +113,33 @@ if (queue) {
     const r = drainRefusal("npm test -- --queue (left the queue)");
     if (r) { console.error(r); process.exit(1); }
   }, DRAIN_POLL_MS);
-  slot = await waitForSlot(paths, {
-    ...run,
-    onJoin: (t) => { leave = t.leave; },
-    onWait: ({ position, waiting, holder }) =>
-      console.error(`npm test queued: #${position} of ${waiting} waiting for the suite slot${holder ? ` (held by ${who(holder)})` : ""}.`),
-  });
+  slot = run.small
+    ? await waitForSmallSlot(paths, {
+      files: run.files,
+      onJoin: (t) => { leave = t.leave; },
+      onWait: ({ position, waiting, holders, max }) =>
+        console.error(`npm test queued (small lane): #${position} of ${waiting} waiting for a small-run slot (${holders.length}/${max} busy${holders.length ? `: ${formatHolders(holders)}` : ""}).`),
+      onSteal: (old, reason, idx) => console.error(`npm test: reclaimed small-run slot ${idx} from ${reason} holder (${who(old)}).`),
+    })
+    : await waitForSlot(paths, {
+      ...run,
+      onJoin: (t) => { leave = t.leave; },
+      onWait: ({ position, waiting, holder }) =>
+        console.error(`npm test queued: #${position} of ${waiting} waiting for the suite slot${holder ? ` (held by ${who(holder)})` : ""}.`),
+    });
   clearInterval(drainTimer);
   process.off("SIGINT", quit);
   process.off("SIGTERM", quit);
+} else if (run.small) {
+  slot = tryAcquireSmallSlot(paths, {
+    files: run.files,
+    onSteal: (old, reason, idx) => console.error(`npm test: reclaimed small-run slot ${idx} from ${reason} holder (${who(old)}).`),
+  });
+  if (!slot) {
+    const holders = smallSlotHolders(paths).filter((h) => h.fresh);
+    console.error(`npm test refused: all ${SMALL_SLOT_MAX} small-run slots are busy${holders.length ? ` (${formatHolders(holders)})` : ""}. Wait for one with npm test -- --queue ${run.files.join(" ")}.`);
+    process.exit(1);
+  }
 } else {
   slot = tryAcquireSlot(paths, run);
   if (!slot) {
@@ -153,7 +174,8 @@ const fileIdleMs = Number(process.env.VS_TEST_FILE_TIMEOUT_MS) || DEFAULT_FILE_I
 // Cap at 8 (VS_TEST_CONCURRENCY overrides).
 function testConcurrency(env = process.env, cpus = os.availableParallelism?.() ?? os.cpus().length) {
   const n = Math.floor(Number(env.VS_TEST_CONCURRENCY));
-  return n >= 1 ? n : Math.max(1, Math.min(8, cpus - 1));
+  if (n >= 1) return n;
+  return run.small ? Math.max(1, Math.min(SMALL_CONCURRENCY, cpus - 1)) : Math.max(1, Math.min(8, cpus - 1));
 }
 const childSpawnedAt = Date.now(); // lower bound for the child's start time (orphan killTree fallback)
 child = spawn(
