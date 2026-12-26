@@ -352,4 +352,23 @@ describe("ensureAndroidBuildTaskCli", () => {
 
     assert.equal(ensureAndroidBuildTaskCli(join(work, "missing", "BuildTask.kt"), "/repo/tauri.js"), false);
   });
+
+  test("fails fast with an actionable error when Tauri changes BuildTask.kt format (idea-3744)", () => {
+    const pArgs = join(work, "bt-drift-args", "BuildTask.kt");
+    put(pArgs, [
+      `        val executable = """/usr/bin/node""";`,
+      `        val args = listOf("tauri", "android", "new-script-name");`,
+    ].join("\n"));
+    assert.throws(
+      () => ensureAndroidBuildTaskCli(pArgs, "/repo/node_modules/@tauri-apps/cli/tauri.js"),
+      /cannot patch .*BuildTask\.kt.*ensureAndroidBuildTaskCli/i,
+    );
+
+    const pExe = join(work, "bt-drift-exe", "BuildTask.kt");
+    put(pExe, `        val exe = "/usr/bin/node"\n        val args = listOf("tauri", "android", "android-studio-script")\n`);
+    assert.throws(
+      () => ensureAndroidBuildTaskCli(pExe, "/repo/node_modules/@tauri-apps/cli/tauri.js"),
+      /cannot patch .*BuildTask\.kt.*ensureAndroidBuildTaskCli/i,
+    );
+  });
 });

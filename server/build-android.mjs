@@ -148,16 +148,30 @@ export function ensureAndroidTrustKotlin(mainActivityDir, src = TRUST_KOTLIN_SRC
  * `args = listOf("tauri", "android", "android-studio-script")` into the generated `BuildTask.kt`, which fails under Gradle
  * with MODULE_NOT_FOUND (`src-tauri/tauri`). Replaces the bare `"tauri"` arg with the resolved `tauri.js` path when
  * `executable` is a node binary. Idempotent: returns false when missing, not node, or already patched.
+ * Throws an actionable error if `BuildTask.kt` exists but no longer matches the expected Tauri CLI template.
  */
 export function ensureAndroidBuildTaskCli(buildTaskPath, tauriCliJs) {
   if (!existsSync(buildTaskPath) || !tauriCliJs) return false;
   const src = readFileSync(buildTaskPath, "utf8");
   const exeMatch = /val executable = """([^"]+)"""/.exec(src);
-  if (!exeMatch || !/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
-  const needle = 'val args = listOf("tauri", "android", "android-studio-script")';
-  if (!src.includes(needle)) return false;
+  if (!exeMatch) {
+    throw new Error(
+      `build-android: cannot patch ${buildTaskPath}: expected 'val executable = """..."""' in Tauri's generated BuildTask.kt. ` +
+        "Update ensureAndroidBuildTaskCli in server/build-android.mjs for this Tauri CLI version.",
+    );
+  }
+  if (!/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
   const cliArg = JSON.stringify(tauriCliJs).replace(/\$/g, "\\$");
-  writeFileSync(buildTaskPath, src.replace(needle, `val args = listOf(${cliArg}, "android", "android-studio-script")`), "utf8");
+  const patched = `val args = listOf(${cliArg}, "android", "android-studio-script")`;
+  if (src.includes(patched)) return false;
+  const needle = 'val args = listOf("tauri", "android", "android-studio-script")';
+  if (!src.includes(needle)) {
+    throw new Error(
+      `build-android: cannot patch ${buildTaskPath}: Tauri's generated BuildTask.kt uses executable=${exeMatch[1]} ` +
+        `but no longer matches expected ${needle}. Update ensureAndroidBuildTaskCli in server/build-android.mjs for this Tauri CLI version.`,
+    );
+  }
+  writeFileSync(buildTaskPath, src.replace(needle, patched), "utf8");
   return true;
 }
 
