@@ -14,6 +14,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyTestRun } from '../scripts/suite-lock.mjs';
 
 export const DRAIN_TOOLS = new Set(['Bash', 'PowerShell']);
 
@@ -71,25 +72,126 @@ export function drainDetachRefusalText(drain) {
 }
 
 // idea-3396 / idea-3522: a background Bash/PowerShell suite run the harness kills at its default 30 min timeout loses the suite slot (Bug59).
-// Fails toward refusal (Bug128): no command parsing. Raw text naming a suite runner or --queue is refused unless timeout >= 2 h,
-// or it names an explicit .test.(m?js|ts) file (targeted runs; --queue is never exempted). Over-refusal costs one retry with `timeout: 7200000`.
+// Fails toward refusal (Bug128): only runs that `classifyTestRun` (scripts/suite-lock.mjs) places in the small lane (1..4 explicit
+// test files, no globs/dirs/flags, and no --queue) are exempted. Over-refusal costs one retry with `timeout: 7200000`.
 export const SUITE_BG_MIN_TIMEOUT_MS = 7200000;
 const SUITE_WORDS = /\b(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?test|npm\s+t)\b|run-tests\.mjs|--queue/;
-const TEST_FILE = /\.test\.(?:m?js|ts)\b/;
-export function isFullSuiteCommand(command) {
+
+function splitShellWords(seg) {
+  const words = [];
+  let cur = '';
+  let inWord = false;
+  let hasDynamic = false;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === "'") {
+      inWord = true;
+      const end = seg.indexOf("'", i + 1);
+      if (end < 0) return null;
+      cur += seg.slice(i + 1, end);
+      i = end;
+      continue;
+    }
+    if (c === '"') {
+      inWord = true;
+      i++;
+      while (i < seg.length && seg[i] !== '"') {
+        if (seg[i] === '\\' && i + 1 < seg.length) { cur += seg[i + 1]; i += 2; continue; }
+        if (seg[i] === '$' || seg[i] === '`') hasDynamic = true;
+        cur += seg[i++];
+      }
+      if (i >= seg.length) return null;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (inWord) { words.push({ text: cur, dynamic: hasDynamic }); cur = ''; inWord = false; hasDynamic = false; }
+      continue;
+    }
+    if (c === '>' || c === '<') {
+      if (inWord && /^\d+$/.test(cur)) { cur = ''; inWord = false; hasDynamic = false; }
+      else if (inWord) { words.push({ text: cur, dynamic: hasDynamic }); cur = ''; inWord = false; hasDynamic = false; }
+      // Stop collecting command args once a redirection starts.
+      break;
+    }
+    if (c === '\\' && i + 1 < seg.length) { inWord = true; cur += seg[++i]; continue; }
+    if (c === '$' || c === '`') hasDynamic = true;
+    inWord = true;
+    cur += c;
+  }
+  if (inWord) words.push({ text: cur, dynamic: hasDynamic });
+  return words;
+}
+
+function extractSuiteFiles(words) {
+  let i = 0;
+  while (i < words.length && (/^[A-Za-z_]\w*=/.test(words[i].text) || /^\$env:/i.test(words[i].text) || ['env', 'command', 'exec', 'time', 'nice'].includes(path.basename(words[i].text).toLowerCase()))) {
+    i++;
+  }
+  const cmd = path.basename(words[i]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
+  let argStart = -1;
+  if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') {
+    if (words[i + 1]?.text === 'test' || (cmd === 'npm' && words[i + 1]?.text === 't')) argStart = i + 2;
+    else if (words[i + 1]?.text === 'run' && words[i + 2]?.text === 'test') argStart = i + 3;
+  } else if (cmd === 'node' || cmd === 'node.exe') {
+    const idx = words.findIndex((w, j) => j > i && /(?:^|[\\/])run-tests\.mjs$/.test(w.text));
+    if (idx >= 0) argStart = idx + 1;
+  } else if (/(?:^|[\\/])run-tests\.mjs$/.test(words[i]?.text ?? '')) {
+    argStart = i + 1;
+  }
+  if (argStart < 0) return null;
+  let rest = words.slice(argStart);
+  if (rest[0]?.text === '--') rest = rest.slice(1);
+  if (rest.some((w) => w.dynamic)) return null;
+  return rest.map((w) => w.text).filter((a) => a !== '--ignore-drain');
+}
+
+export function isFullSuiteCommand(command, { root = process.cwd() } = {}) {
   const t = String(command ?? '');
   if (/--queue(?=$|[\s"'=])/.test(t)) return true;
-  return SUITE_WORDS.test(t) && !TEST_FILE.test(t);
+  if (!SUITE_WORDS.test(t)) return false;
+  // Split on shell command separators (outside quotes) and verify every suite invocation qualifies for the small lane.
+  const segs = [];
+  let cur = '';
+  let q = '';
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) {
+      cur += c;
+      if (c === '\\' && q === '"' && i + 1 < t.length) cur += t[++i];
+      else if (c === q) q = '';
+      continue;
+    }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === ';' || c === '\n' || c === '|' || c === '&') {
+      segs.push(cur);
+      cur = '';
+      if ((c === '|' || c === '&') && t[i + 1] === c) i++;
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) segs.push(cur);
+  let sawSuite = false;
+  for (const seg of segs) {
+    if (!SUITE_WORDS.test(seg)) continue;
+    const words = splitShellWords(seg);
+    if (!words) return true;
+    const files = extractSuiteFiles(words);
+    if (!files) return true;
+    sawSuite = true;
+    if (!classifyTestRun(files, { root }).small) return true;
+  }
+  return !sawSuite;
 }
 export function suiteBgRefusal(input) {
   try {
     if (input?.tool_name !== 'Bash' && input?.tool_name !== 'PowerShell') return null;
     const ti = input?.tool_input;
-    if (ti?.run_in_background !== true || !isFullSuiteCommand(ti?.command)) return null;
+    if (ti?.run_in_background !== true || !isFullSuiteCommand(ti?.command, { root: input?.cwd || process.cwd() })) return null;
     const to = Number(ti?.timeout);
     if (Number.isFinite(to) && to >= SUITE_BG_MIN_TIMEOUT_MS) return null;
     return `background full-suite run (npm test / run-tests.mjs / --queue) needs \`timeout: ${SUITE_BG_MIN_TIMEOUT_MS}\` (2 h): the harness kills a background command at its default 30 min, ` +
-      'which loses your FIFO suite slot while queued or running. This check refuses any such command text without a test file named, so if yours is a targeted run, just add the timeout. Rerun with timeout 7200000 (and run_in_background true).';
+      'which loses your FIFO suite slot while queued or running. Only small-lane runs (1-4 explicit test files, no globs/dirs/flags, no --queue) are exempt. Rerun with timeout 7200000 (and run_in_background true).';
   } catch {
     return null; // fail open, like the other guards
   }

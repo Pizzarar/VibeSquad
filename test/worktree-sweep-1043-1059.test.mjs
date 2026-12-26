@@ -7,7 +7,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -25,8 +25,8 @@ import {
 import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
 const CLI = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
-const git = (args, cwd) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
+const git = (args, cwd, env) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000, ...(env ? { env } : {}) }).trim();
 
 function initRepo(dir, branch = "main") {
   mkdirSync(dir, { recursive: true });
@@ -409,7 +409,7 @@ test("Review-Gemini 1043 r1 #1: sweep git reads take no optional lock (status ne
     const dirt = worktreeDirt(wt);
     assert.equal(dirt.clean, true, JSON.stringify(dirt));
     assert.ok(readFileSync(index).equals(before), "worktreeDirt left the index untouched (no lock, no rewrite)");
-    git(["status", "--porcelain"], wt); // control: without the flag git does rewrite it, so the check above means something
+    git(["status", "--porcelain"], wt, { ...process.env, GIT_OPTIONAL_LOCKS: "1" }); // control: without the flag git does rewrite it, so the check above means something
     assert.ok(!readFileSync(index).equals(before), "control: plain status refreshes the index");
 
     // Every judgement call of the sweep (bounded or not) carries GIT_OPTIONAL_LOCKS=0; status also passes --no-optional-locks.
@@ -543,4 +543,26 @@ test("Review-Gemini 1043 r1 #3: a timed-out tree / patch-id scan is not cached; 
     assert.equal(r2["unit-a-open"].reason, "step-timeout");
     assert.equal(r2["unit-c-squash"].action, "would-remove", JSON.stringify(r2["unit-c-squash"]));
     assert.equal(r2["unit-c-squash"].mergedBy, "squash-patch", "the patch-id index was rebuilt, not read null from the cache");
+  }));
+
+test("U9 L1: removeSweptWorktree checks inUseProbe before unlinking node_modules or deleting build output", () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    initRepo(repo);
+    const sharedNm = join(repo, "node_modules");
+    mkdirSync(sharedNm, { recursive: true });
+    writeFileSync(join(sharedNm, "pkg.txt"), "ok\n");
+    const wt = addWorktree(repo, sanct, "unit-inuse");
+    symlinkSync(sharedNm, join(wt, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    mkdirSync(join(wt, "dist"), { recursive: true });
+    writeFileSync(join(wt, "dist", "bundle.js"), "console.log(1);\n");
+    const res = removeSweptWorktree(repo, wt, {
+      buildOutput: ["dist/"],
+      inUseProbe: () => "live-cwd",
+    });
+    assert.equal(res.removed, false);
+    assert.equal(res.reason, "live-cwd");
+    assert.ok(lstatSync(join(wt, "node_modules")).isSymbolicLink(), "node_modules link must stay intact when in-use");
+    assert.ok(existsSync(join(wt, "dist", "bundle.js")), "build output must stay intact when in-use");
   }));

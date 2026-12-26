@@ -2261,6 +2261,6 @@ test("idea-3666: override records canonicalize lane at issue and never rebind on
     matchReviewOverrideAuth(issued, { caller: "rn-3666", lane: "bug-chaser", issuedAt: now - 1000, now, canonicalizeLane: canonAfterChange }),
     "caller",
   );
-  // Issuing with raw @code without canonicalizeLane is refused.
-  assert.throws(() => formatReviewOverrideAuth({ caller: "rn-3666", lane: "@bug" }), /invalid lane id/);
+  // Issuing with raw @code without canonicalizeLane is refused with clear guidance.
+  assert.throws(() => formatReviewOverrideAuth({ caller: "rn-3666", lane: "@bug" }), /invalid lane id.*raw @code.*canonical lane id/);
 });

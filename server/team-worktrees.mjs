@@ -1779,7 +1779,18 @@ export function removeSweptWorktree(
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
+  const probeInUse = () => {
+    if (typeof inUseProbe !== "function") return null;
+    try {
+      return inUseProbe(wtPath) || null;
+    } catch {
+      return "in-use-unknown";
+    }
+  };
   try {
+    // U9 L1: check in-use before unlinking node_modules / build output so an active worktree never loses its deps.
+    const busyBefore = probeInUse();
+    if (busyBefore) return { removed: false, reason: busyBefore };
     try {
       if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
       const wtRoot = normPath(wtPath);
@@ -1795,17 +1806,10 @@ export function removeSweptWorktree(
     } catch (e) {
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
     }
-    if (typeof inUseProbe === "function") {
-      // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
-      // deleting build output above. A throw fails closed ("in-use-unknown").
-      let busy = null;
-      try {
-        busy = inUseProbe(wtPath) || null;
-      } catch {
-        busy = "in-use-unknown";
-      }
-      if (busy) return { removed: false, reason: busy };
-    }
+    // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
+    // deleting build output above. A throw fails closed ("in-use-unknown").
+    const busyAfter = probeInUse();
+    if (busyAfter) return { removed: false, reason: busyAfter };
     try {
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
       // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
