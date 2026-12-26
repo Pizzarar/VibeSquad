@@ -846,3 +846,129 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
     } finally { t.cleanup(); }
   }
 });
+
+test("idea-3852: agent caller is refused for every server-only trigger and for supplying usedTokens (and refusal is logged)", async () => {
+  const t = overlord();
+  try {
+    t.agents.set("rn-worker-a", {
+      id: "rn-worker-a", title: "rn-worker-a", provider: "claude", model: "claude-sonnet-5-5",
+      cwd: t.dir, status: "idle", labels: { team: "site", lane: "other", role: "worker" },
+    });
+    const agentsForTest = [...t.agents.values()];
+    const warned = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => { warned.push(args.join(" ")); };
+    try {
+      const serverTriggers = ["auto", "auto-250", "hard-300", "capped", "turn-rotation", "failover", "owner", "unknown", "", "   ", "SELF"];
+      for (const trigger of serverTriggers) {
+        // Worker trying to force another lead's handoff via server-only trigger + forged usedTokens
+        warned.length = 0;
+        await assert.rejects(
+          performLeadHandoffHttp({ trigger, agentId: "rn-lead-b", callerId: "rn-worker-a", usedTokens: 300_001, ...t.deps }, t.dir, { agentsForTest }),
+          (e) => e.status === 403,
+          `worker with trigger="${trigger}" + usedTokens must be 403`,
+        );
+        assert.ok(warned.some((w) => /lead-handoff: refused/.test(w)), `refusal for trigger="${trigger}" must be logged`);
+
+        // Healthy lead trying to bypass self-handoff gate via server-only trigger (without usedTokens)
+        warned.length = 0;
+        await assert.rejects(
+          performLeadHandoffHttp({ trigger, agentId: "rn-lead-b", callerId: "rn-lead-b", ...t.deps }, t.dir, { agentsForTest }),
+          (e) => e.status === 403,
+          `lead with trigger="${trigger}" must be 403`,
+        );
+        assert.ok(warned.some((w) => /lead-handoff: refused/.test(w)), `refusal for trigger="${trigger}" must be logged`);
+      }
+
+      // Non-string trigger is 400
+      await assert.rejects(
+        performLeadHandoffHttp({ trigger: ["self"], agentId: "rn-lead-b", callerId: "rn-lead-b", ...t.deps }, t.dir, { agentsForTest }),
+        (e) => e.status === 400 && /trigger must be a string/.test(e.message),
+      );
+
+      // Supplying usedTokens with any allowlisted trigger or action is refused (403) and logged
+      for (const body of [
+        { trigger: "self", reason: "wedged", agentId: "rn-lead-b", callerId: "rn-lead-b", usedTokens: 300_001 },
+        { agentId: "rn-lead-b", callerId: "rn-lead-b", usedTokens: 300_001 },
+        { trigger: "overlord", agentId: "rn-lead-b", callerId: "rn-hub-lead", usedTokens: 250_000 },
+        { action: "retire", lane: "other", callerId: "rn-hub-lead", usedTokens: 100 },
+        { action: "confirm", confirmSuccessorId: "rn-lead-b", callerId: "rn-lead-b", usedTokens: 0 },
+      ]) {
+        warned.length = 0;
+        await assert.rejects(
+          performLeadHandoffHttp({ ...body, ...t.deps }, t.dir, { agentsForTest }),
+          (e) => e.status === 403 && /usedTokens/.test(e.message),
+          `agent supplying usedTokens (${JSON.stringify(body)}) must be 403`,
+        );
+        assert.ok(warned.some((w) => /usedTokens/.test(w)), "usedTokens refusal must be logged");
+      }
+
+      // In-process confirm caller mismatch is also refused (403) and logged
+      warned.length = 0;
+      await assert.rejects(
+        performLeadHandoffHttp({ action: "confirm", confirmSuccessorId: "rn-lead-b", callerId: "rn-worker-a", ...t.deps }, t.dir, { agentsForTest }),
+        (e) => e.status === 403 && /only the successor/.test(e.message),
+      );
+      assert.ok(warned.some((w) => /refused confirm/.test(w)), "confirm mismatch must be logged");
+
+      // Nothing was spawned by any of the refused calls
+      assert.equal(t.calls.createAgent.length, 0, "no successor may be created by refused agent calls");
+    } finally {
+      console.warn = origWarn;
+    }
+  } finally { t.cleanup(); }
+});
+
+test("idea-3852: legitimate callers still work (owner without callerId, Buddy, Overlord, lead self with reason, retire)", async () => {
+  // 1. Owner call without callerId: auto trigger + usedTokens still reaches evaluateLead (hard-300)
+  {
+    const t = setup({});
+    try {
+      const res = await performLeadHandoffHttp({ trigger: "auto", agentId: "rn-lead", usedTokens: 300_001, ...t.deps }, t.dir);
+      assert.equal(res.stage, "hard-300");
+      assert.equal(res.triggered, true);
+      assert.equal(t.calls.createAgent.length, 1);
+    } finally { t.cleanup(); }
+  }
+  // 2. Owner call without callerId: trigger=self still works
+  {
+    const t = setup({});
+    try {
+      const res = await performLeadHandoffHttp({ trigger: "self", agentId: "rn-lead", retireImmediately: true, ...t.deps }, t.dir);
+      assert.equal(res.successorId, "rn-succ-1");
+      assert.equal(t.calls.createAgent.length, 1);
+    } finally { t.cleanup(); }
+  }
+  // 3. Buddy caller with trigger=buddy
+  {
+    const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
+    try {
+      const res = await performLeadHandoffHttp({ trigger: "buddy", agentId: "rn-lead", callerId: "rn-buddy", retireImmediately: true, ...t.deps }, t.dir, { agentsForTest: [...t.agents.values()] });
+      assert.equal(res.successorId, "rn-succ-1");
+    } finally { t.cleanup(); }
+  }
+  // 4. Overlord caller on another lane with trigger=overlord
+  {
+    const t = overlord();
+    try {
+      const res = await performLeadHandoffHttp({ trigger: "overlord", agentId: "rn-lead-b", callerId: "rn-hub-lead", retireImmediately: true, ...t.deps }, t.dir, { agentsForTest: [...t.agents.values()] });
+      assert.equal(res.successorId, "rn-succ-1");
+    } finally { t.cleanup(); }
+  }
+  // 5. Lead self-handoff with non-empty reason
+  {
+    const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+    try {
+      const res = await performLeadHandoffHttp({ trigger: "self", agentId: "rn-lead", callerId: "rn-lead", reason: "wedged on tool call", retireImmediately: true, ...t.deps }, t.dir, { agentsForTest: [...t.agents.values()] });
+      assert.equal(res.successorId, "rn-succ-1");
+    } finally { t.cleanup(); }
+  }
+  // 6. Retire path from Buddy
+  {
+    const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
+    try {
+      const res = await performLeadHandoffHttp({ action: "retire", lane: "site-polish", callerId: "rn-buddy", ...t.deps }, t.dir, { agentsForTest: [...t.agents.values()] });
+      assert.equal(res.ok, true);
+    } finally { t.cleanup(); }
+  }
+});

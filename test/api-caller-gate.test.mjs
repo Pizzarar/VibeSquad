@@ -390,6 +390,42 @@ test("X1c: /lead-handoff and /brainstorm-restart: an agent's callerId must be th
   assert.equal((await call(ids.lead, "POST", "/__vibesquad/brainstorm-restart", { agentId: ids.buddy, callerId: ids.overlord })).status, 403);
 });
 
+test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and usedTokens from authenticated agent callers, and sanitizeBody strips internal DI keys", async () => {
+  const { sanitizeBody } = await import("../server/vibesquad-api.mjs");
+  const cleaned = sanitizeBody({
+    trigger: "self",
+    baseHome: "/tmp/evil",
+    profilesPath: "/tmp/evil.json",
+    sharedSlots: false,
+    readCompactOutcome: "fake",
+    oldLead: { id: "x" },
+    agents: [],
+    agentClient: {},
+    skipBackend: true,
+  });
+  for (const key of ["baseHome", "profilesPath", "sharedSlots", "readCompactOutcome", "oldLead", "agents", "agentClient", "skipBackend"]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(cleaned, key), false, `sanitizeBody must strip ${key}`);
+  }
+
+  for (const trigger of ["auto", "auto-250", "hard-300", "capped", "turn-rotation", "failover", "owner", "bogus", ""]) {
+    const rWorker = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { trigger, agentId: ids.lead, usedTokens: 300_001 });
+    assert.equal(rWorker.status, 403, `worker trigger="${trigger}": ${JSON.stringify(rWorker.body)}`);
+    const rLead = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger, agentId: ids.lead });
+    assert.equal(rLead.status, 403, `lead trigger="${trigger}": ${JSON.stringify(rLead.body)}`);
+  }
+  const rTokSelf = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", reason: "wedged", agentId: ids.lead, usedTokens: 300_001 });
+  assert.equal(rTokSelf.status, 403, JSON.stringify(rTokSelf.body));
+  assert.match(String(rTokSelf.body.error), /usedTokens/);
+  const rTokBuddy = await call(ids.buddy, "POST", "/__vibesquad/lead-handoff", { trigger: "buddy", agentId: ids.lead, usedTokens: 250_000 });
+  assert.equal(rTokBuddy.status, 403, JSON.stringify(rTokBuddy.body));
+  assert.match(String(rTokBuddy.body.error), /usedTokens/);
+  const rTokOverlord = await call(ids.overlord, "POST", "/__vibesquad/lead-handoff", { trigger: "overlord", agentId: ids.lead, usedTokens: 250_000 });
+  assert.equal(rTokOverlord.status, 403, JSON.stringify(rTokOverlord.body));
+  assert.match(String(rTokOverlord.body.error), /usedTokens/);
+  const rBadAction = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { action: "bogus", agentId: ids.lead });
+  assert.equal(rBadAction.status, 400, JSON.stringify(rBadAction.body));
+});
+
 test("X1c: authorizeBuddyRestartRequest / performLeadHandoffHttp: a roster in the body never identifies the caller (DI-only agentsForTest)", async () => {
   const fakeLead = { id: "rn-fake-lead", status: "idle", labels: { role: "lead", team: "sq", lane: "art" } };
   const fakeBuddy = { id: ids.buddy, status: "idle", labels: { role: "brainstorm", team: "sq", lane: "art" } };

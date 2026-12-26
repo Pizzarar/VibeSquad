@@ -329,6 +329,7 @@ const AGENT_ID_STRICT = /^[A-Za-z0-9_-]{1,64}$/;
 export const INTERNAL_BODY_KEYS = [
   "baseHome", "profilesPath", "agentClient", "clientFactory", "oldAgent", "oldLead", "execSpawn", "teamsFilePath",
   "skipBackend", "agents", "cwd", "labels", "title", "forceNew", "cooldownMs", "emptyRetryMs", "backstopDelayMs",
+  "sharedSlots", "readCompactOutcome",
 ];
 
 export function sanitizeBody(body) {
@@ -2133,7 +2134,10 @@ async function handleLeadHandoff(req, res, rootDir, actionOverride) {
     const body = bindCallerId(caller, await readCleanBody(req), "lead-handoff");
     if (caller && (actionOverride === "confirm" || body.action === "confirm" || body.confirmSuccessorId)) {
       const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-      if (succ !== caller.id) throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
+      if (succ !== caller.id) {
+        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${caller.id} target=${succ || "?"}`);
+        throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
+      }
     }
     const result = await performLeadHandoffHttp(
       actionOverride ? { ...body, action: actionOverride } : { httpWaitMs: 2000, ...body },

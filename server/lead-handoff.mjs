@@ -4211,9 +4211,45 @@ export function createLeadHandoffCoordinator(deps = {}) {
   };
 }
 
+/** Triggers an authenticated agent caller may send to /__vibesquad/lead-handoff (allowlist, idea-3852). */
+export const AGENT_ALLOWED_HANDOFF_TRIGGERS = Object.freeze(["self", "buddy", "overlord"]);
+const AGENT_ALLOWED_HANDOFF_TRIGGER_SET = new Set(AGENT_ALLOWED_HANDOFF_TRIGGERS);
+
 /** opts.agentsForTest: DI-only roster for the callerId re-check (never read from an HTTP body; X1c). */
 export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest } = {}) {
-  const trigger = String(body.trigger || "self").trim();
+  const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+  if (body.trigger !== undefined && body.trigger !== null && typeof body.trigger !== "string") {
+    throw Object.assign(new Error("lead-handoff: trigger must be a string"), { status: 400 });
+  }
+  const trigger = body.trigger === undefined || body.trigger === null ? "self" : body.trigger.trim();
+  const hasCallerId = body.callerId !== undefined && body.callerId !== null && body.callerId !== "";
+  const rawAction = body.action === undefined || body.action === null ? "" : String(body.action).trim();
+  if (rawAction && rawAction !== "handoff" && rawAction !== "retire" && rawAction !== "confirm") {
+    throw Object.assign(new Error(`lead-handoff: unknown action "${rawAction.slice(0, 64)}"`), { status: 400 });
+  }
+  const isConfirm = rawAction === "confirm" || Boolean(body.confirmSuccessorId);
+  const isRetire = rawAction === "retire";
+  // idea-3852: agent callers may never supply usedTokens and may only use allowlisted agent triggers.
+  if (hasCallerId && body.usedTokens !== undefined) {
+    console.warn(`[vibesquad] lead-handoff: refused agent caller=${String(body.callerId).slice(0, 64)} supplying usedTokens`);
+    throw forbid("agent callers may not supply usedTokens");
+  }
+  if (isConfirm && hasCallerId) {
+    const callerId = String(body.callerId);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(callerId)) {
+      console.warn("[vibesquad] lead-handoff: refused confirm (bad callerId)");
+      throw forbid("bad callerId");
+    }
+    const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
+    if (succ !== callerId) {
+      console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${succ || "?"}`);
+      throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${callerId}`);
+    }
+  }
+  if (!isConfirm && !isRetire && hasCallerId && !AGENT_ALLOWED_HANDOFF_TRIGGER_SET.has(trigger)) {
+    console.warn(`[vibesquad] lead-handoff: refused agent caller=${String(body.callerId).slice(0, 64)} trigger="${trigger.slice(0, 64)}"`);
+    throw forbid(`trigger "${trigger}" is not allowed for agent callers (allowed: ${AGENT_ALLOWED_HANDOFF_TRIGGERS.join(", ")})`);
+  }
   const injectedClient = body.agentClient || null;
   const client = injectedClient || (body.skipBackend ? null : createAgentClient(rootDir));
   const backend = getBackend(client);
@@ -4303,12 +4339,11 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     };
     const coordinator = createLeadHandoffCoordinator(deps);
 
-    if (body.action === "confirm" || body.confirmSuccessorId) {
+    if (isConfirm) {
       return await coordinator.confirmTakeover(body.confirmSuccessorId || body.successorId || body.agentId);
     }
 
-    if (body.action === "retire") {
-      const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
+    if (isRetire) {
       const teams = loadTeamsRegistry(rootDir);
       let targetTeamId = String(body.teamId || body.team || "").trim();
       let targetLaneId = String(body.laneId || body.lane || "").trim();
@@ -4403,7 +4438,6 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     }
     // Defence in depth: the handoff_lead tool sends callerId, so re-check it from the caller's own record. Local-token holders
     // are the owner by design and stay trusted; legacy calls without callerId (auto/soft triggers) are unchanged.
-    const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
     if (body.reason !== undefined && body.reason !== null && typeof body.reason !== "string") {
       throw Object.assign(new Error("lead-handoff: reason must be a string"), { status: 400 });
     }
