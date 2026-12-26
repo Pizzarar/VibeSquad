@@ -8,6 +8,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   findBrowser,
+  findRealBrowser,
+  isBrowserShim,
   isSnapBrowser,
   isSnapHiddenPath,
   isStageDirOwnerAlive,
@@ -166,12 +168,87 @@ function ensureIsolationExitHook() {
 function isPathInside(child, parent) {
   if (!child || !parent) return false;
   const rel = path.relative(path.resolve(parent), path.resolve(child));
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
-function getProcessSnapRunDir(commonDir) {
-  if (cachedSnapRunDir && isPathInside(cachedSnapRunDir, commonDir) && fs.existsSync(cachedSnapRunDir)) {
-    return cachedSnapRunDir;
+function resolveRealPath(p) {
+  if (!p) return null;
+  try { return fs.realpathSync(p); } catch { return null; }
+}
+
+function resolveRealDir(p) {
+  if (!p) return null;
+  try {
+    if (!fs.statSync(p).isDirectory()) return null;
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify `child` is an existing real directory strictly inside `parent` after resolving symlinks,
+ * and neither its lexical nor real path is hidden under `home` for snap AppArmor. Returns real path or null.
+ */
+function isRealDirInside(child, parent, { home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
+  if (!child || !parent) return null;
+  const absChild = path.resolve(child);
+  const absParent = path.resolve(parent);
+  if (!isPathInside(absChild, absParent)) return null;
+  if (!exists(absChild)) return null;
+  const realChild = resolveRealDir(absChild);
+  const realParent = resolveRealDir(absParent);
+  if (!realChild || !realParent) return null;
+  if (!isPathInside(realChild, realParent)) return null;
+  const realHome = resolveRealDir(home) ?? home;
+  if (isSnapHiddenPath(absChild, { home, platform }) || isSnapHiddenPath(realChild, { home: realHome, platform })) {
+    return null;
+  }
+  return realChild;
+}
+
+function isHiddenForSnap(targetPath, { home = os.homedir(), platform = process.platform } = {}) {
+  if (!targetPath) return false;
+  if (isSnapHiddenPath(targetPath, { home, platform })) return true;
+  const realTarget = resolveRealPath(targetPath);
+  if (!realTarget) return false;
+  const realHome = resolveRealDir(home) ?? home;
+  return isSnapHiddenPath(realTarget, { home: realHome, platform });
+}
+
+function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(), platform = process.platform } = {}) {
+  if (!Array.isArray(args)) return args;
+  const out = [];
+  let endOfOpts = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (endOfOpts) { out.push(a); continue; }
+    if (a === "--") { endOfOpts = true; out.push(a); continue; }
+    if (a.startsWith("--user-data-dir=")) {
+      const dir = a.slice("--user-data-dir=".length);
+      if (isHiddenForSnap(dir, { home, platform })) {
+        out.push(`--user-data-dir=${ensureProfileDir()}`);
+      } else {
+        out.push(a);
+      }
+    } else if (a === "--user-data-dir" && i + 1 < args.length) {
+      const dir = String(args[++i]);
+      if (isHiddenForSnap(dir, { home, platform })) {
+        out.push("--user-data-dir", ensureProfileDir());
+      } else {
+        out.push(a, dir);
+      }
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = process.platform } = {}) {
+  if (cachedSnapRunDir) {
+    const reusable = isRealDirInside(cachedSnapRunDir, commonDir, { home, platform });
+    if (reusable) return reusable;
   }
   cachedSnapRunDir = snapRunDir(commonDir);
   return cachedSnapRunDir;
@@ -193,10 +270,18 @@ function readFileHeadSafe(p, n = 4096) {
 }
 
 /** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`. */
-export function resolveSnapName(exe, { readHead = readFileHeadSafe } = {}) {
-  const fromPath = String(exe ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\/|$)/);
+export function resolveSnapName(
+  exe,
+  { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
+) {
+  let target = exe;
+  if (isBrowserShim(target, { readHead })) {
+    const realExe = findRealBrowser({ platform, env, preferName: path.basename(String(target)), exists, readHead });
+    if (realExe) target = realExe;
+  }
+  const fromPath = String(target ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\/|$)/);
   if (fromPath && fromPath[1] !== "bin") return fromPath[1];
-  const head = readHead(exe);
+  const head = readHead(target);
   const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)/);
   if (fromHead) return fromHead[1];
   return "chromium";
@@ -204,17 +289,26 @@ export function resolveSnapName(exe, { readHead = readFileHeadSafe } = {}) {
 
 /**
  * True when `exe` points to an installed Linux snap Chromium that can run via `snap run --shell <name>`.
- * Guards against non-existent fake paths (e.g. unit test stubs like `/snap/safe/chromium-browser`).
+ * Guards against non-existent fake paths (e.g. unit test stubs like `/snap/safe/chromium-browser`) and
+ * resolves worker browser shims (`browser-shim/chromium`, `browser-shim/chromium-browser`) to the real binary.
  */
 export function isRealSnapChromium(
   exe,
-  { platform = process.platform, snapBin = "/usr/bin/snap", exists = fs.existsSync, readHead = readFileHeadSafe } = {},
+  { platform = process.platform, env = process.env, snapBin = "/usr/bin/snap", exists, readHead = readFileHeadSafe } = {},
 ) {
   if (platform !== "linux" || !exe) return false;
-  if (!isSnapBrowser(exe, { readHead })) return false;
-  if (!exists(exe) || !exists(snapBin)) return false;
-  const snapName = resolveSnapName(exe, { readHead });
-  return exists(`/snap/${snapName}/current/bin/chromium.launcher`);
+  const has = exists ?? fs.existsSync;
+  let target = exe;
+  if (isBrowserShim(target, { readHead })) {
+    if (!has(target)) return false;
+    const realExe = findRealBrowser({ platform, env, preferName: path.basename(String(target)), exists, readHead });
+    if (!realExe) return false;
+    target = realExe;
+  }
+  if (!isSnapBrowser(target, { readHead })) return false;
+  if (!has(target) || !has(snapBin)) return false;
+  const snapName = resolveSnapName(target, { platform, env, exists, readHead });
+  return has(`/snap/${snapName}/current/bin/chromium.launcher`);
 }
 
 /**
@@ -261,10 +355,12 @@ export function withBrowserLogArgs(args, logFile, { ignoreDefaultArgs = false } 
 
 /**
  * Create an isolated per-browser profile/NSS dir (`home`, `data`, `config`, `cache`, `browser.log`) and return
- * `{ isoDir, logFile, isSnap, applyOptions, cleanup }`.
+ * `{ isoDir, logFile, isSnap, resolveUserDataDir, applyOptions, cleanup }`, or `null` when snap Chromium has no
+ * snap-accessible real-home/common parent directory (never falling back to host `/tmp`).
  * - For real snap Chromium on Linux, places `isoDir` under the snap common run dir (`~/snap/chromium/common/vs-pw-*`)
- *   so snap AppArmor allows writes (reusing `TMPDIR` when it is already a non-hidden existing dir under `snapCommonDir`,
- *   and never picking a hidden `VS_TEST_TMPDIR`), and wraps launch via `snap run --shell` so `HOME`/`XDG_*` survive snap-confine.
+ *   so snap AppArmor allows writes (reusing `TMPDIR` only when it is a real non-hidden directory inside `snapCommonDir`,
+ *   and never picking a hidden `VS_TEST_TMPDIR` or host `/tmp`), wraps launch via `snap run --shell` so `HOME`/`XDG_*`
+ *   survive snap-confine, and rewrites hidden `--user-data-dir` / `userDataDir` paths into `<isoDir>/profile`.
  * - For non-snap Linux Chromium, places `isoDir` under `VS_TEST_TMPDIR || TMPDIR || os.tmpdir()` and injects
  *   `HOME`/`XDG_*` in `options.env` (preserving any keys the caller explicitly passed in `options.env`).
  */
@@ -275,23 +371,26 @@ export function createBrowserIsolation({
   home = os.homedir(),
   platform = process.platform,
   snapBin = "/usr/bin/snap",
-  exists = fs.existsSync,
+  exists,
   readHead = readFileHeadSafe,
   isSnap,
   snapCommon,
 } = {}) {
-  const snap = isSnap ?? isRealSnapChromium(exe, { platform, snapBin, exists, readHead });
+  const has = exists ?? fs.existsSync;
+  const snap = isSnap ?? isRealSnapChromium(exe, { platform, env, snapBin, exists, readHead });
   let parent = baseDir;
   if (!parent) {
     if (snap) {
-      const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
-      if (common) {
-        parent = isPathInside(env.TMPDIR, common) && !isSnapHiddenPath(env.TMPDIR, { home, platform }) && exists(env.TMPDIR)
-          ? env.TMPDIR
-          : getProcessSnapRunDir(common);
+      const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists: has }) : snapCommon;
+      const validCommon = common ? isRealDirInside(common, home, { home, platform, exists: has }) : null;
+      if (validCommon) {
+        parent = isRealDirInside(env.TMPDIR, validCommon, { home, platform, exists: has })
+          || getProcessSnapRunDir(validCommon, { home, platform });
       } else {
-        const safe = snapSafeTmpdir({ exe, tmpdir: env.TMPDIR || os.tmpdir(), home, platform, exists, readHead, snap: true });
-        parent = safe || [env.TMPDIR, env.VS_TEST_TMPDIR, os.tmpdir()].find((p) => p && !isSnapHiddenPath(p, { home, platform })) || "/tmp";
+        parent = [env.TMPDIR, env.VS_TEST_TMPDIR, os.tmpdir()]
+          .map((p) => isRealDirInside(p, home, { home, platform, exists: has }))
+          .find(Boolean) ?? null;
+        if (!parent) return null;
       }
     } else {
       parent = testTempRoot(env);
@@ -306,10 +405,15 @@ export function createBrowserIsolation({
     cache: path.join(isoDir, "cache"),
   };
   for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  const profileDir = path.join(isoDir, "profile");
+  const ensureProfileDir = () => {
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    return profileDir;
+  };
   const logFile = path.join(isoDir, "browser.log");
   let wrapperPath = null;
   if (snap) {
-    const snapName = resolveSnapName(exe, { readHead });
+    const snapName = resolveSnapName(exe, { platform, env, exists, readHead });
     wrapperPath = path.join(isoDir, "launch.sh");
     fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
   }
@@ -322,10 +426,15 @@ export function createBrowserIsolation({
     activeIsolationDirs.delete(isoDir);
     try { fs.rmSync(isoDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
   };
+  const resolveUserDataDir = (userDataDir) => {
+    if (!snap || !userDataDir) return userDataDir;
+    return isHiddenForSnap(userDataDir, { home, platform }) ? ensureProfileDir() : userDataDir;
+  };
   const applyOptions = (options = {}) => {
     const opts = { ...options };
     if (wrapperPath) {
       opts.executablePath = wrapperPath;
+      opts.args = rewriteSnapUserDataDirArgs(opts.args, ensureProfileDir, { home, platform });
     } else {
       const baseEnv = options.env ?? process.env;
       opts.env = {
@@ -339,7 +448,7 @@ export function createBrowserIsolation({
     opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
     return opts;
   };
-  return { isoDir, logFile, wrapperPath, isSnap: snap, subdirs, applyOptions, cleanup };
+  return { isoDir, logFile, wrapperPath, isSnap: snap, subdirs, resolveUserDataDir, applyOptions, cleanup };
 }
 
 function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES) {
@@ -424,7 +533,7 @@ export function withHeadlessGpuFlag(options) {
  * Chromium, via `snap run --shell` under `~/snap/chromium/common`), cleaned up on close, with crash log tails surfaced
  * and saved on unexpected disconnect or launch failure.
  */
-export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES, isolateBrowser } = {}) {
+export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES, isolateBrowser, createIsolation = createBrowserIsolation } = {}) {
   if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
   const defaultIsolate = isolateBrowser ?? (process.platform === "linux" && typeof mod.chromium.name === "function");
   // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
@@ -451,7 +560,8 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     if (!defaultIsolate || !resolvedExe || opts.channel) {
       return { launchOpts: withGpu, iso: null };
     }
-    const iso = createBrowserIsolation({ exe: resolvedExe });
+    const iso = createIsolation({ exe: resolvedExe });
+    if (!iso) return { launchOpts: withGpu, iso: null };
     return { launchOpts: iso.applyOptions(withGpu), iso };
   };
   const surfaceCrash = (iso, browser) => {
@@ -477,7 +587,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   const launchWithIso = async (fn, options, closeEvent = "disconnected") => {
     const { launchOpts, iso } = prepareLaunch(options);
     try {
-      const b = await withSlot(() => fn(launchOpts), closeEvent);
+      const b = await withSlot(() => fn(launchOpts, iso), closeEvent);
       return { browser: b, iso };
     } catch (err) {
       attachLaunchFailureLog(err, iso);
@@ -602,7 +712,11 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         return wrapBrowser(browser, iso, target, options);
       };
       if (prop === "launchPersistentContext") return async (userDataDir, options) => {
-        const { browser, iso } = await launchWithIso((o) => target.launchPersistentContext(userDataDir, o), options, "close");
+        const { browser, iso } = await launchWithIso(
+          (o, curIso) => target.launchPersistentContext(curIso ? curIso.resolveUserDataDir(userDataDir) : userDataDir, o),
+          options,
+          "close",
+        );
         return bindIsolatedClose(browser, iso);
       };
       if (prop === "launchServer") return async (options) => {

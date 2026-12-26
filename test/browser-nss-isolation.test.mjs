@@ -356,3 +356,350 @@ test("withDefaultBrowserExecutable isolates launches, cleans up on close, and su
     else process.env.VS_TEST_TMPDIR = prevTmp;
   }
 });
+
+test("M1: snap isoDir reuse rejects regular files, broken symlinks, and symlinks escaping common or into hidden dirs", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-m1-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const hiddenInCommon = path.join(fakeCommon, ".hidden");
+  const outsideDir = mkTmp("vs-m1-outside-");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(hiddenInCommon, { recursive: true });
+
+  const regFile = path.join(fakeCommon, "vs-pw-file");
+  fs.writeFileSync(regFile, "not a dir");
+  const linkOutside = path.join(fakeCommon, "vs-pw-link-out");
+  fs.symlinkSync(outsideDir, linkOutside);
+  const linkHidden = path.join(fakeCommon, "vs-pw-link-hidden");
+  fs.symlinkSync(hiddenCache, linkHidden);
+  const linkHiddenInCommon = path.join(fakeCommon, "vs-pw-link-dot");
+  fs.symlinkSync(hiddenInCommon, linkHiddenInCommon);
+  const linkBroken = path.join(fakeCommon, "vs-pw-broken");
+  fs.symlinkSync(path.join(fakeCommon, "does-not-exist"), linkBroken);
+  const realTargetInCommon = path.join(fakeCommon, "vs-pw-real-target");
+  fs.mkdirSync(realTargetInCommon, { recursive: true });
+  const outerLinkIntoCommon = path.join(outsideDir, "vs-pw-outer-link");
+  fs.symlinkSync(realTargetInCommon, outerLinkIntoCommon);
+
+  const rejected = [regFile, linkOutside, linkHidden, linkHiddenInCommon, linkBroken, outerLinkIntoCommon];
+  for (const badTmp of rejected) {
+    const iso = createBrowserIsolation({
+      exe: "/snap/bin/chromium",
+      isSnap: true,
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: fakeCommon,
+      env: { TMPDIR: badTmp, VS_TEST_TMPDIR: hiddenCache },
+      readHead: () => "",
+    });
+    assert.ok(iso, `expected snap isoDir under ${fakeCommon} when TMPDIR=${badTmp}`);
+    try {
+      const rel = path.relative(fakeCommon, iso.isoDir);
+      assert.ok(rel.startsWith("vs-pw-"), `expected fresh vs-pw-* under ${fakeCommon} for ${badTmp}, got ${iso.isoDir}`);
+      assert.ok(!iso.isoDir.startsWith(outsideDir + path.sep), `must not follow symlink outside common: ${iso.isoDir}`);
+      assert.ok(!iso.isoDir.startsWith(hiddenCache + path.sep), `must not follow symlink into hidden cache: ${iso.isoDir}`);
+      assert.ok(!iso.isoDir.startsWith(hiddenInCommon + path.sep), `must not follow symlink into hidden subdir: ${iso.isoDir}`);
+      assert.ok(!iso.isoDir.startsWith(realTargetInCommon + path.sep), `must not reuse outer symlink pointing into common: ${iso.isoDir}`);
+    } finally {
+      iso.cleanup();
+    }
+  }
+
+  // Symlinked snapCommon pointing outside home must be rejected (no non-hidden home fallback -> null).
+  const linkCommonTarget = mkTmp("vs-m1-linkcommon-target-");
+  const linkHome = mkTmp("vs-m1-linkhome-");
+  const linkCommonParent = path.join(linkHome, "snap", "chromium");
+  fs.mkdirSync(linkCommonParent, { recursive: true });
+  const linkCommon = path.join(linkCommonParent, "common");
+  fs.symlinkSync(linkCommonTarget, linkCommon);
+  assert.equal(
+    createBrowserIsolation({
+      exe: "/snap/bin/chromium",
+      isSnap: true,
+      platform: "linux",
+      home: linkHome,
+      snapCommon: linkCommon,
+      env: { TMPDIR: "/tmp", VS_TEST_TMPDIR: hiddenCache },
+      readHead: () => "",
+    }),
+    null,
+  );
+  assert.deepEqual(fs.readdirSync(linkCommonTarget), []);
+});
+
+test("M1: cachedSnapRunDir is discarded if replaced by a regular file or symlink outside snap common", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-m1-cache-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const outsideDir = mkTmp("vs-m1-cache-out-");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+
+  const first = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: hiddenCache },
+    readHead: () => "",
+  });
+  assert.ok(first);
+  const firstRunDir = path.dirname(first.isoDir);
+  first.cleanup();
+
+  // Replace cachedSnapRunDir with a symlink escaping snap common.
+  fs.rmSync(firstRunDir, { recursive: true, force: true });
+  fs.symlinkSync(outsideDir, firstRunDir);
+  const second = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: hiddenCache },
+    readHead: () => "",
+  });
+  assert.ok(second);
+  const secondRunDir = path.dirname(second.isoDir);
+  assert.notEqual(secondRunDir, firstRunDir);
+  assert.ok(fs.realpathSync(secondRunDir).startsWith(fs.realpathSync(fakeCommon) + path.sep));
+  second.cleanup();
+
+  // Replace cachedSnapRunDir with a regular file.
+  fs.rmSync(secondRunDir, { recursive: true, force: true });
+  fs.writeFileSync(secondRunDir, "regular file");
+  const third = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: hiddenCache },
+    readHead: () => "",
+  });
+  assert.ok(third);
+  assert.notEqual(path.dirname(third.isoDir), secondRunDir);
+  assert.ok(fs.realpathSync(path.dirname(third.isoDir)).startsWith(fs.realpathSync(fakeCommon) + path.sep));
+  third.cleanup();
+});
+
+test("M2: snap Chromium never falls back to host /tmp when snapCommon is unavailable", { skip: process.platform !== "linux" }, async () => {
+  const fakeHome = mkTmp("vs-m2-home-");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const outsideDir = mkTmp("vs-m2-outside-");
+  const linkToTmp = path.join(fakeHome, "tmp-link");
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.symlinkSync("/tmp", linkToTmp);
+
+  // /tmp, hidden cache, outside dir, and symlink inside home -> /tmp all return null (no wrapper created).
+  for (const env of [
+    { TMPDIR: "/tmp", VS_TEST_TMPDIR: hiddenCache },
+    { TMPDIR: hiddenCache, VS_TEST_TMPDIR: hiddenCache },
+    { TMPDIR: outsideDir, VS_TEST_TMPDIR: outsideDir },
+    { TMPDIR: linkToTmp, VS_TEST_TMPDIR: hiddenCache },
+    {},
+  ]) {
+    const iso = createBrowserIsolation({
+      exe: "/snap/bin/chromium",
+      isSnap: true,
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: null,
+      env,
+      readHead: () => "",
+    });
+    assert.equal(iso, null, `expected null isolation when snapCommon=null and env=${JSON.stringify(env)}`);
+  }
+
+  // withDefaultBrowserExecutable gracefully launches unisolated when createIsolation returns null.
+  let seenOpts = null;
+  const mod = {
+    chromium: {
+      launch: async (opts) => {
+        seenOpts = opts;
+        const b = new EventEmitter();
+        b.isConnected = () => true;
+        b.close = async () => {};
+        b.newContext = async () => ({ browser: () => b });
+        return b;
+      },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: () => {},
+    isolateBrowser: true,
+    createIsolation: () => null,
+  });
+  const browser = await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+  assert.equal(seenOpts.executablePath, "/snap/bin/chromium");
+  assert.ok(!seenOpts.args.some((a) => String(a).startsWith("--log-file=")));
+  await browser.close();
+});
+
+test("M3: detects browser-shim/chromium and browser-shim/chromium-browser by their real target binary", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-m3-shim-");
+  const realBin = path.join(root, "real-bin");
+  const elfBin = path.join(root, "elf-bin");
+  fs.mkdirSync(realBin, { recursive: true });
+  fs.mkdirSync(elfBin, { recursive: true });
+
+  const snapWrapper = path.join(realBin, "chromium-browser");
+  fs.writeFileSync(snapWrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
+  const fakeChrome = path.join(elfBin, "google-chrome");
+  fs.writeFileSync(fakeChrome, "\x7fELF", { mode: 0o755 });
+
+  const shimDir = path.resolve(import.meta.dirname, "..", "runner", "browser-shim");
+  const shimChromium = path.join(shimDir, "chromium");
+  const shimChromiumBrowser = path.join(shimDir, "chromium-browser");
+  const existsSnap = (p) =>
+    p === shimChromium ||
+    p === shimChromiumBrowser ||
+    p === snapWrapper ||
+    p === "/usr/bin/snap" ||
+    p === "/snap/chromium/current/bin/chromium.launcher";
+
+  // Both shims resolve to real snap chromium when snap chromium is on PATH.
+  assert.equal(
+    isRealSnapChromium(shimChromium, { platform: "linux", env: { PATH: realBin }, exists: existsSnap }),
+    true,
+  );
+  assert.equal(
+    isRealSnapChromium(shimChromiumBrowser, { platform: "linux", env: { PATH: realBin }, exists: existsSnap }),
+    true,
+  );
+  assert.equal(resolveSnapName(shimChromium, { platform: "linux", env: { PATH: realBin } }), "chromium");
+
+  // When only non-snap google-chrome is present, neither shim is misclassified as snap
+  // (even though browser-shim/chromium-browser contains the literal grep string '/snap/bin/').
+  assert.equal(
+    isRealSnapChromium(shimChromium, {
+      platform: "linux",
+      env: { PATH: elfBin },
+      exists: (p) => p === shimChromium || p === fakeChrome || p === "/usr/bin/snap" || p === "/snap/chromium/current/bin/chromium.launcher",
+    }),
+    false,
+  );
+  assert.equal(
+    isRealSnapChromium(shimChromiumBrowser, {
+      platform: "linux",
+      env: { PATH: elfBin },
+      exists: (p) => p === shimChromiumBrowser || p === fakeChrome || p === "/usr/bin/snap" || p === "/snap/chromium/current/bin/chromium.launcher",
+    }),
+    false,
+  );
+});
+
+test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args into isoDir/profile", { skip: process.platform !== "linux" }, async () => {
+  const fakeHome = mkTmp("vs-m3-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenProf = path.join(fakeHome, ".cache", "pw-prof");
+  const hiddenProf2 = path.join(fakeHome, ".vibesquad", "pw-prof-2");
+  const visibleProf = path.join(fakeHome, "visible-prof");
+  const linkToHidden = path.join(fakeHome, "link-prof");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenProf, { recursive: true });
+  fs.mkdirSync(visibleProf, { recursive: true });
+  fs.symlinkSync(hiddenProf, linkToHidden);
+
+  const iso = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: "/tmp" },
+    readHead: () => "",
+  });
+  assert.ok(iso);
+  try {
+    const expectedProfile = path.join(iso.isoDir, "profile");
+    assert.equal(iso.resolveUserDataDir(hiddenProf), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(linkToHidden), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(visibleProf), visibleProf);
+    assert.ok(fs.statSync(expectedProfile).isDirectory());
+
+    const opts = iso.applyOptions({
+      ignoreDefaultArgs: true,
+      args: [
+        `--user-data-dir=${hiddenProf}`,
+        "--user-data-dir", hiddenProf2,
+        `--user-data-dir=${linkToHidden}`,
+        `--user-data-dir=${visibleProf}`,
+        "--",
+        `--user-data-dir=${hiddenProf}`,
+      ],
+    });
+    assert.deepEqual(opts.args, [
+      `--user-data-dir=${expectedProfile}`,
+      "--user-data-dir", expectedProfile,
+      `--user-data-dir=${expectedProfile}`,
+      `--user-data-dir=${visibleProf}`,
+      "--",
+      `--user-data-dir=${hiddenProf}`,
+    ]);
+  } finally {
+    iso.cleanup();
+  }
+
+  // Non-snap leaves hidden userDataDir and --user-data-dir untouched.
+  const nonSnap = createBrowserIsolation({
+    exe: "/usr/bin/google-chrome",
+    baseDir: mkTmp("vs-m3-nonsnap-"),
+    isSnap: false,
+    platform: "linux",
+    home: fakeHome,
+  });
+  try {
+    assert.equal(nonSnap.resolveUserDataDir(hiddenProf), hiddenProf);
+    const opts = nonSnap.applyOptions({ args: [`--user-data-dir=${hiddenProf}`] });
+    assert.ok(opts.args.includes(`--user-data-dir=${hiddenProf}`));
+  } finally {
+    nonSnap.cleanup();
+  }
+
+  // withDefaultBrowserExecutable rewrites launchPersistentContext's userDataDir and args, and cleans up on close.
+  let seenDir = null;
+  let seenArgs = null;
+  let createdIsoDir = null;
+  const mod = {
+    chromium: {
+      launch: async () => { throw new Error("unused"); },
+      launchPersistentContext: async (userDataDir, opts) => {
+        seenDir = userDataDir;
+        seenArgs = opts.args;
+        const ctx = new EventEmitter();
+        return ctx;
+      },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: () => {},
+    isolateBrowser: true,
+    createIsolation: (args) => {
+      const created = createBrowserIsolation({
+        ...args,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        env: { TMPDIR: "/tmp" },
+        readHead: () => "",
+      });
+      createdIsoDir = created.isoDir;
+      return created;
+    },
+  });
+  const ctx = await wrapped.chromium.launchPersistentContext(hiddenProf, {
+    args: [`--user-data-dir=${hiddenProf2}`],
+  });
+  const expectedProfile = path.join(createdIsoDir, "profile");
+  assert.equal(seenDir, expectedProfile);
+  assert.ok(seenArgs.includes(`--user-data-dir=${expectedProfile}`));
+  assert.ok(fs.existsSync(createdIsoDir));
+  ctx.emit("close");
+  assert.equal(fs.existsSync(createdIsoDir), false);
+});
