@@ -112,7 +112,7 @@ One-shot commands on mediapp (Windows) run from the forge via `vs remote` instea
 vs remote mediapp [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>
 ```
 
-- **Host map:** `mediapp` maps to SSH alias `devpc` by default (configurable via `~/.vibesquad/remote-hosts.json` or `VS_REMOTE_HOSTS`, e.g. `{"mediapp":{"sshHost":"devpc","max":1}}`). Resolved configs are never printed.
+- **Host map:** there are no built-in hosts; configure every host in `~/.vibesquad/remote-hosts.json` or `VS_REMOTE_HOSTS` (e.g. `{"mediapp":{"sshHost":"devpc","max":1,"diskAlarm":true}}`). Set `"diskAlarm": true` on a host entry to opt it into the server disk alarm's remote probe (`server/disk-alarm.mjs`); hosts without it are never probed. Resolved configs are never printed.
 - **Modes:**
   - `--ps` (default): encodes `<cmd>` as UTF-16LE base64 and runs `powershell -NoProfile -NonInteractive -EncodedCommand <b64>`. Avoids shell-quoting issues and strips PowerShell CLIXML noise and OpenSSH post-quantum warning banners from stderr.
   - `--sh`: passes `<cmd>` raw to `ssh -o BatchMode=yes -o ConnectTimeout=8 devpc <cmd>`. On mediapp, OpenSSH's default shell is `cmd.exe`, so `--sh` runs under `cmd.exe` quoting/builtin rules (e.g. `echo hi`, `dir`, `%USERPROFILE%`).

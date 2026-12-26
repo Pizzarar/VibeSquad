@@ -96,7 +96,7 @@ export function cleanSshEnv(env = process.env) {
  * Never prints resolved configs.
  */
 export function loadHostMap({ env = process.env, configPath } = {}) {
-  const map = {};
+  const map = Object.create(null);
   for (const [k, v] of Object.entries(DEFAULT_HOSTS)) {
     map[k.toLowerCase()] = { sshHost: v.sshHost, max: v.max, maxConfigured: false };
   }
@@ -191,7 +191,7 @@ export function resolveHost(host, opts = {}) {
     throw new Error(`invalid remote host "${host}"`);
   }
   const map = loadHostMap(opts);
-  const entry = map[key];
+  const entry = Object.hasOwn(map, key) ? map[key] : undefined;
   if (!entry) {
     const known = Object.keys(map).sort().join(", ") || "(none)";
     throw new Error(`unknown remote host "${host}" (configured: ${known})`);
