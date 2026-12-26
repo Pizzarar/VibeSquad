@@ -515,8 +515,14 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
             }
           }
         }
-        runner.archive(id);
-        return json(res, 202, { ok: true });
+        const b = await readBody(req);
+        if (isAgent && b?.autoArchived !== undefined) return forbid(res, 'autoArchived is admin only');
+        const opts = {};
+        if (b?.ifTurns !== undefined) opts.ifTurns = b.ifTurns;
+        if (b?.ifLastSeq !== undefined) opts.ifLastSeq = b.ifLastSeq;
+        if (b?.autoArchived !== undefined) opts.autoArchived = b.autoArchived;
+        const r = runner.archive(id, opts);
+        return json(res, 202, { ok: true, ...(r?.applied !== undefined ? { applied: r.applied } : {}) });
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {
         if (!scoped(res, caller, 'unarchive', id)) return;
