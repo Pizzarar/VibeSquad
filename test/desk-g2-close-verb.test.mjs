@@ -512,3 +512,139 @@ test("idea-1674: Overlord from another Squad cannot withdraw; openDecisions matc
   const open = await idx.collectOpenDecisions({ teams: teams2, agents: all, now: T0 + 3600_000, homeDir: idxHome, ownerNames: ["you"] });
   assert.deepEqual(open, []);
 });
+
+test("w24-rest-lows L1: owner close with unusual body agent name actually closes the card", async () => {
+  const id = await ask(ids.lead, "L1 unusual owner agent ask");
+  const r = await post(localTokenHeaders(), "/__vibesquad/vs-log", {
+    teamId: "sq",
+    laneId: "art",
+    type: "decision",
+    text: "withdrawing as unusual name",
+    closes: id,
+    agent: "Owner",
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.body.close, { id, closed: true, as: "owner" });
+  assert.equal(r.body.entry.agent, "you", "owner close writes the owner's name, never body.agent");
+  assert.equal((await openIds()).has(id), false, "card actually leaves the open list");
+});
+
+test("w24-rest-lows L3: --dup-of target must exist, be open, be in the same Squad, and not form a loop", async () => {
+  const missingId = "ny-deadbeefdeadbeefdead";
+  const aId = await ask(ids.lead, "L3 card A");
+  const bId = await ask(ids.lead, "L3 card B");
+
+  // 1. Non-existent target
+  const miss = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "decision", closes: aId, dupOf: missingId,
+  });
+  assert.equal(miss.status, 400, miss.text);
+  assert.match(miss.body.error, /open|exist/i);
+  assert.equal((await openIds()).has(aId), true, "refused dup-of leaves card open");
+
+  // 2. --closes last resolving to the same card as --dup-of
+  const selfLast = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "decision", closes: "last", dupOf: bId,
+  });
+  assert.equal(selfLast.status, 400, selfLast.text);
+  assert.match(selfLast.body.error, /different card/i);
+  assert.equal((await openIds()).has(bId), true);
+
+  // 3. Target in another Squad
+  const teamsPath = path.join(HOME, "teams.json");
+  const prevTeams = readFileSync(teamsPath, "utf8");
+  try {
+    writeFileSync(teamsPath, JSON.stringify({
+      teams: [...TEAMS, { id: "other", name: "Other", paths: [], lanes: [{ id: "other", name: "Hub", hub: true }] }],
+    }), "utf8");
+    const otherLead = mk({ team: "other", lane: "other", role: "lead", labels: {} });
+    const otherRes = await post(agentHeaders(otherLead), "/__vibesquad/vs-log", {
+      teamId: "other", laneId: "other", type: "needs-you", text: "L3 other squad card",
+    });
+    assert.equal(otherRes.status, 200, otherRes.text);
+    const otherId = otherRes.body.decisionId;
+    const cross = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "decision", closes: aId, dupOf: otherId,
+    });
+    assert.equal(cross.status, 400, cross.text);
+    assert.match(cross.body.error, /another Squad/i);
+    assert.equal((await openIds()).has(aId), true);
+  } finally {
+    writeFileSync(teamsPath, prevTeams, "utf8");
+  }
+
+  // 4. Valid withdrawal of A as duplicate of B succeeds; then withdrawing B as duplicate of closed A is refused.
+  const ok = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "decision", closes: aId, dupOf: bId,
+  });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(ok.body.close, { id: aId, closed: true, as: "asker" });
+  const closedTarget = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "decision", closes: bId, dupOf: aId,
+  });
+  assert.equal(closedTarget.status, 400, closedTarget.text);
+  assert.match(closedTarget.body.error, /open|closed/i);
+  assert.equal((await openIds()).has(bId), true, "B stays open");
+
+  // 5. Indirect loop check via resolveLogClose when a log already has a C -> D edge and D is being closed --dup-of C.
+  const { mkdirSync } = await import("node:fs");
+  const loopHome = tmp("vs-l3-loop-");
+  mkdirSync(path.join(loopHome, "teams", "sq"), { recursive: true });
+  const cAsk = { ts: at(0), agent: AG.asker.id, lane: "art", type: "needs-you", text: "loop C" };
+  const dAsk = { ts: at(1), agent: AG.asker.id, lane: "art", type: "needs-you", text: "loop D" };
+  const cId = logItemId("sq", cAsk);
+  const dId = logItemId("sq", dAsk);
+  const priorEdge = { ts: at(2), agent: AG.artLead.id, lane: "art", type: "decision", text: `duplicate of ${dId}`, closes: [cId], withdrawn: true, duplicateOf: dId };
+  writeFileSync(path.join(loopHome, "teams", "sq", "log.jsonl"), [cAsk, dAsk, priorEdge].map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  const fakeOpenItems = [
+    { id: cId, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0 },
+    { id: dId, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0 + 60_000 },
+  ];
+  await assert.rejects(
+    resolveLogClose({
+      caller: { id: AG.artLead.id, team: "sq" },
+      type: "decision",
+      closes: dId,
+      dupOf: cId,
+      teamId: "sq",
+      homeDir: loopHome,
+      now: T0 + 3600_000,
+      backend: { listAgents: async () => Object.values(AG) },
+      teams: TEAMS,
+      collect: async () => fakeOpenItems,
+    }),
+    /loop/i,
+  );
+});
+
+test("w24-rest-lows L5: compactOpenAskState drops authorized withdrawals and keeps unauthorized or button-only agent closes", async () => {
+  const { createOpenAskIndex } = await import("../server/decisions.mjs");
+  const { mkdirSync } = await import("node:fs");
+  const idxHome = tmp("vs-l5-idx-");
+  const idxDir = path.join(idxHome, "teams", "sq");
+  mkdirSync(idxDir, { recursive: true });
+  const ovHere = rec("rn-ovl50000001", "sq", "lead");
+  const all = [...Object.values(AG), ovHere];
+  const askOv = { ts: at(0), agent: AG.asker.id, lane: "art", type: "needs-you", text: "L5 ov withdrawn" };
+  const askOw = { ts: at(1), agent: AG.asker.id, lane: "art", type: "needs-you", text: "L5 owner withdrawn" };
+  const askBad = { ts: at(2), agent: AG.asker.id, lane: "art", type: "needs-you", text: "L5 bad closer keeps open" };
+  const askBtn = { ts: at(3), agent: AG.asker.id, lane: "art", type: "needs-you", text: "L5 button-only", refs: ["review-waiver:w1"] };
+  const entries = [
+    askOv,
+    askOw,
+    askBad,
+    askBtn,
+    { ts: at(5), agent: ovHere.id, lane: "sq", type: "decision", text: "withdrawn", closes: [logItemId("sq", askOv)], withdrawn: true },
+    { ts: at(6), agent: "you", lane: "art", type: "decision", text: "withdrawn", closes: [logItemId("sq", askOw)], withdrawn: true },
+    { ts: at(7), agent: AG.uiLead.id, lane: "ui", type: "decision", text: "bad close", closes: [logItemId("sq", askBad)], withdrawn: true },
+    { ts: at(8), agent: AG.asker.id, lane: "art", type: "decision", text: "self close btn", closes: [logItemId("sq", askBtn)], withdrawn: true },
+  ];
+  writeFileSync(path.join(idxDir, "log.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  const idx = createOpenAskIndex();
+  const open = await idx.collectOpenDecisions({ teams: TEAMS, agents: all, now: T0 + 3600_000, homeDir: idxHome, ownerNames: ["you"] });
+  assert.deepEqual(
+    open.map((i) => i.id).sort(),
+    [logItemId("sq", askBad), logItemId("sq", askBtn)].sort(),
+  );
+  assert.equal(idx.stats(idxHome, "sq").needsYouCount, 2, "compaction drops Overlord/owner-withdrawn cards from state.needsYou and keeps the 2 open cards");
+});

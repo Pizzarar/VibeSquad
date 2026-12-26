@@ -1887,13 +1887,17 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         || (type === "decision" && hasCloses ? (dupOf ? `duplicate of ${dupOf}` : "withdrawn") : "");
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
       const isVerifiedOwner = caller === null && callerOf(req)?.kind === "owner";
+      const ownerCloseAgent = () => {
+        const name = String(loadUserSettings().userName ?? "").trim();
+        return name && !isRunnerId(name) ? name : "you";
+      };
       const who = caller
         ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes })
-        : { agent: (hasCloses && isVerifiedOwner && (!body.agent || isRunnerId(body.agent))) ? loadUserSettings().userName : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
+        : { agent: (hasCloses && isVerifiedOwner) ? ownerCloseAgent() : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
       const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId, backend: opts.backend, rootDir });
       // G2 / idea-1674: `closes` (decision only; verified agent or verified owner) is checked against the open items before anything is written.
       const close = hasCloses
-        ? await resolveLogClose({ caller, owner: isVerifiedOwner, type: who.type, closes: body.closes, teamId, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })
+        ? await resolveLogClose({ caller, owner: isVerifiedOwner, type: who.type, closes: body.closes, dupOf, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })
         : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
