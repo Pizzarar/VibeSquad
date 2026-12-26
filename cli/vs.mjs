@@ -4958,7 +4958,7 @@ function commandWorktree(flags) {
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
         liveIds = sweepLiveAgentIds(agents);
-        // idea-3484: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch keeps liveCwds.
+        // idea-3484 + idea-3793: worktrees honour the sweep rule (a worker idle past VS_SWEEP_IDLE_WORKER_HOURS does not hold); scratch cwd holds keep the full liveCwds set, while scratch holder IDs use sweepLiveAgentIds.
         wtLiveCwds = sweepLiveAgentCwds(agents);
         creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own

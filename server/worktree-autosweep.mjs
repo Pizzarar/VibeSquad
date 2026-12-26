@@ -165,7 +165,7 @@ export const AUTOSWEEP_HEAVY = {
       // (worker: listRunnerAgentsSync) or the sync runner roster, read complete (worktree log dirs too, as lockUnusedWorktree
       // does). An unreadable (throw) or empty roster keeps the worktree (live-cwd-unknown / hold-cwd-unknown).
       const reader = typeof readRoster === "function" ? () => readRoster({ requireComplete: true }) : () => listRunnerAgentsSync({ requireComplete: true });
-      // idea-3484: worktrees use the sweep rule (sweepLiveAgentCwds); scratch keeps the full live set (liveCwds).
+      // idea-3484 + idea-3793: worktrees use the sweep rule (sweepLiveAgentCwds); scratch cwd holds keep the full live set (liveCwds), while scratch holder IDs use sweepLiveAgentIds.
       const refreshLiveCwds = apply ? throttledSweepLiveCwds(reader, { intervalMs: 0, idleMs }) : null;
       const refreshHoldCwds = apply ? throttledHoldCwds(reader, { intervalMs: 0 }) : null;
       const scratchFilters = [];

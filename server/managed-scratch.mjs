@@ -1108,8 +1108,9 @@ export function recheckScratchRecordForRemoval(
  *   apply           false (default): report only.
  *   creatorCwds     optional Map of agent id to cwd to resolve legacy review sources.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
- *   liveAgentIds    live/revivable agent IDs (liveAgentIds(agents)); omitted falls back to reading the complete runner
- *                   roster lazily when a record names a creator/user; null/unreadable fails closed ("live-creator-unknown").
+ *   liveAgentIds    live agent IDs for scratch holder checks (sweepLiveAgentIds(agents); cwd holds still use the full
+ *                   liveAgentCwds set); omitted falls back to reading the complete runner roster lazily when a record names
+ *                   a creator/user; null/unreadable fails closed ("live-creator-unknown").
  *   refreshLiveAgentIds optional () => ids | null, re-read right before each removal when a record names a creator/user.
  *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.

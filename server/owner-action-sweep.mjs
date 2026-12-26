@@ -13,7 +13,7 @@ function rosterSnapshot(readRoster) {
     const live = liveAgentCwds(agents);
     const liveIds = sweepLiveAgentIds(agents);
     const hold = holdAgentCwds(agents);
-    // idea-3484: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch keeps `live`.
+    // idea-3484 + idea-3793: the worktree pass honours the sweep rule (idle finished workers do not hold); scratch cwd holds keep `live`, while scratch holder IDs use sweepLiveAgentIds.
     const sweepLive = sweepLiveAgentCwds(agents);
     if (agents.length && live.every(isAbsolute) && hold.every(isAbsolute)) return { agents, live, liveIds, hold, sweepLive };
   } catch {}
