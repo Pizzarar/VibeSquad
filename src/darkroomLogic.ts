@@ -42,6 +42,7 @@ export type GeneratedAssetIndex = {
   limit?: number;
   hasMore?: boolean;
   nextOffset?: number | null;
+  listVersion?: string;
   truncated: boolean;
   skippedFolders?: SkippedFolder[];
 };

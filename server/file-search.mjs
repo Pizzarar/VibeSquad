@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, read as readFd, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
@@ -29,6 +29,7 @@ export const FILES_MAX = 20_000;
 const MEDIA_FILES_MAX = 200_000;
 export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
+const FINGERPRINT_REFRESH_COOLDOWN_MS = 5_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
 
 const normPath = (x) => (process.platform === "win32" ? x.toLowerCase() : x);
@@ -283,13 +284,23 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 const MEDIA_HASH_MAX_BYTES = 32 * 1024 * 1024;
 const MEDIA_HASH_BUDGET = 256 * 1024 * 1024;
 
-async function hashRegularFileAsync(path, expectedSize) {
-  if (expectedSize <= 0 || expectedSize > MEDIA_HASH_MAX_BYTES) return;
+export async function hashRegularFileAsync(cwd, rel, expectedReal, expectedStat) {
+  const expectedSize = expectedStat?.size;
+  if (!expectedSize || expectedSize <= 0 || expectedSize > MEDIA_HASH_MAX_BYTES) return;
   let fd;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const before = resolveInCwd(cwd, rel);
+    if (before.error || before.real !== expectedReal) return;
+    if (realpathSync(expectedReal) !== expectedReal) return;
+    if (!insideDir(expectedReal, cwd) || isSensitivePath(expectedReal, cwd)) return;
+    fd = openSync(expectedReal, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = fstatSync(fd);
     if (!opened.isFile() || opened.size !== expectedSize) return;
+    if (opened.dev !== expectedStat.dev || opened.ino !== expectedStat.ino) return;
+    const after = resolveInCwd(cwd, rel);
+    if (after.error || after.real !== expectedReal) return;
+    if (realpathSync(expectedReal) !== expectedReal) return;
+    if (!insideDir(expectedReal, cwd) || isSensitivePath(expectedReal, cwd)) return;
     const limit = Math.min(opened.size, MEDIA_HASH_MAX_BYTES);
     const hash = createHash("sha256");
     const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, limit)));
@@ -317,15 +328,16 @@ async function readMediaTimes(cwd, files, fingerprints = false) {
       const target = resolveInCwd(cwd, path);
       if (target.error) return;
       try {
-        const info = await stat(target.real);
+        const info = await lstat(target.real);
         if (!info.isFile()) return;
         modifiedAt[path] = info.mtime.toISOString();
         if (sizes && bySize) {
           sizes[path] = info.size;
           if (info.size > 0 && info.size <= MEDIA_HASH_MAX_BYTES) {
+            const entry = { path, rel: target.rel, real: target.real, stat: { size: info.size, dev: info.dev, ino: info.ino } };
             const list = bySize.get(info.size);
-            if (list) list.push({ path, real: target.real });
-            else bySize.set(info.size, [{ path, real: target.real }]);
+            if (list) list.push(entry);
+            else bySize.set(info.size, [entry]);
           }
         }
       } catch { /* The index can contain recently removed files. */ }
@@ -336,9 +348,9 @@ async function readMediaTimes(cwd, files, fingerprints = false) {
   let remaining = MEDIA_HASH_BUDGET;
   for (const [size, group] of bySize) {
     if (group.length < 2) continue;
-    for (const { path, real } of group) {
+    for (const { path, rel, real, stat: expectedStat } of group) {
       if (remaining < size) return { modifiedAt, sizes, hashes };
-      const digest = await hashRegularFileAsync(real, size);
+      const digest = await hashRegularFileAsync(cwd, rel, real, expectedStat);
       if (digest) {
         hashes[path] = digest;
         remaining -= size;
@@ -354,6 +366,7 @@ export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), medi
   const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slashFile(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
+  if (hit && refresh && fingerprints && now - hit.at < FINGERPRINT_REFRESH_COOLDOWN_MS) return Promise.resolve(hit.value);
   const inflight = fileInflight.get(key);
   if (inflight) return inflight;
   const p = new Promise((ok) => {

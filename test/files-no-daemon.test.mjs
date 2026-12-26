@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync, lstatSync, readdirSync, unlinkSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join, parse } from "node:path";
-import { fsList, fsRead, resolveInCwd, resolveBareName, handleFsRead, handleFsList, handleFsResolve, isUnsafeRoot, confineReq, _resetRescan, listFiles } from "../server/file-search.mjs";
+import { fsList, fsRead, resolveInCwd, resolveBareName, handleFsRead, handleFsList, handleFsResolve, isUnsafeRoot, confineReq, _resetRescan, listFiles, listFilesAsync, hashRegularFileAsync } from "../server/file-search.mjs";
 import { lookupBareName, isBareNameCandidate, _resetBareNames, invalidateBareNameMisses, sameWorkspace } from "../src/fileLinks.ts";
 import { vsReadFile, vsListDirectory, VsFilesError } from "../src/vsFiles.ts";
 
@@ -431,4 +431,52 @@ test("r10: guarded reads refuse backslash paths on POSIX (no wrong-file mapping)
   assert.equal(guardedBackslashRefused("a\\b", "linux"), true);
   assert.equal(guardedBackslashRefused("a\\b", "win32"), false);
   assert.equal(guardedBackslashRefused("a/b", "linux"), false);
+});
+
+test("L4: fingerprints refresh=1 is coalesced during cooldown and allowed again afterward", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "vs-fp-cool-"))); tmpDirs.push(dir);
+  const payload = Buffer.from("DUPE-CONTENT-123456");
+  writeFileSync(join(dir, "a.png"), payload);
+  writeFileSync(join(dir, "b.png"), payload);
+
+  const t0 = 1_000_000;
+  const first = await listFilesAsync(dir, { media: true, fingerprints: true, now: t0 });
+  assert.match(first.hashes["a.png"], /^[0-9a-f]{64}$/);
+  assert.equal(first.hashes["a.png"], first.hashes["b.png"]);
+
+  // Add a third file and hammer refresh=1 within the 5s cooldown -> returns cached snapshot
+  writeFileSync(join(dir, "c.png"), payload);
+  const coalesced = await listFilesAsync(dir, { media: true, fingerprints: true, refresh: true, now: t0 + 1_000 });
+  assert.strictEqual(coalesced, first);
+
+  // After cooldown expires -> refresh=1 runs a fresh scan and sees c.png
+  const refreshed = await listFilesAsync(dir, { media: true, fingerprints: true, refresh: true, now: t0 + 5_001 });
+  assert.notStrictEqual(refreshed, first);
+  assert.equal(refreshed.hashes["c.png"], refreshed.hashes["a.png"]);
+});
+
+test("L4: hashRegularFileAsync fails closed on symlinked intermediate dir or mismatched inode", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "vs-fp-sym-"))); tmpDirs.push(dir);
+  const extDir = realpathSync(mkdtempSync(join(tmpdir(), "vs-fp-ext-"))); tmpDirs.push(extDir);
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  const inside = join(dir, "sub/a.png");
+  const data = Buffer.from("SAME-SIZE-BYTES!!");
+  writeFileSync(inside, data);
+  const st = lstatSync(inside);
+
+  // Valid regular file hashes cleanly
+  const okHash = await hashRegularFileAsync(dir, "sub/a.png", inside, { size: st.size, dev: st.dev, ino: st.ino });
+  assert.match(okHash, /^[0-9a-f]{64}$/);
+
+  // Wrong inode fails closed even when size matches
+  const badIno = await hashRegularFileAsync(dir, "sub/a.png", inside, { size: st.size, dev: st.dev, ino: st.ino + 1 });
+  assert.equal(badIno, undefined);
+
+  // Swapping the intermediate directory for a symlink pointing outside cwd fails closed
+  const extFile = join(extDir, "a.png");
+  writeFileSync(extFile, data);
+  rmSync(join(dir, "sub"), { recursive: true });
+  try { symlinkSync(extDir, join(dir, "sub"), "dir"); } catch { return; }
+  const escaped = await hashRegularFileAsync(dir, "sub/a.png", inside, { size: st.size, dev: st.dev, ino: st.ino });
+  assert.equal(escaped, undefined);
 });

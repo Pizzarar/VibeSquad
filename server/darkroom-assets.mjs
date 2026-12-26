@@ -310,7 +310,7 @@ async function buildIndex(sources, includeNoise) {
   items.push(...pruned);
   counts.generated += pruned.length;
   items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
-  return { items, counts, verdicts, truncated: visitLimitHit || budget.truncated, skippedFolders };
+  return { items, counts, verdicts, truncated: visitLimitHit || budget.truncated, skippedFolders, listVersion: randomUUID() };
 }
 
 function pageCountsOf(page) {
@@ -378,6 +378,7 @@ export async function handleDarkroomAssets(req, res, roots, sendJson, {
         counts: pageCountsOf(page),
         totalCounts: full.counts,
         verdicts: full.verdicts,
+        listVersion: full.listVersion,
         truncated: true,
         skippedFolders: full.skippedFolders,
       });
@@ -391,6 +392,7 @@ export async function handleDarkroomAssets(req, res, roots, sendJson, {
       nextOffset,
       counts: full.counts,
       verdicts: full.verdicts,
+      listVersion: full.listVersion,
       truncated: full.truncated,
       skippedFolders: full.skippedFolders,
     });
@@ -572,7 +574,9 @@ export async function recordGeneratedPromotion(home, project, sourcePath, { targ
 }
 
 const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED", "REMOVED", "REDO"]);
-const isValidVerdict = (verdict) => verdict === null || verdictValues.has(verdict);
+// Accept legacy manifest statuses on write so undo restores them losslessly while still rejecting invalid values.
+const legacyVerdictValues = new Set(["WIP", "APPROVED", "FAIL"]);
+const isValidVerdict = (verdict) => verdict === null || verdictValues.has(verdict) || legacyVerdictValues.has(verdict);
 
 function safeFailurePath(raw) {
   if (typeof raw !== "string") return "";
@@ -599,8 +603,7 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
   requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_MUTATION_ITEMS);
   const unitQueues = new Map();
   const budget = { remaining: MANIFEST_BUDGET };
-  let stateRoot;
-  let state;
+  const stateCache = { ready: false, root: null, data: null, error: null };
   let stateChanged = false;
   const stateItems = [];
   const generatedRootCache = { ready: false, root: null, error: null };
@@ -608,8 +611,24 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
   const failed = [];
   let succeededCount = 0;
 
-  const failItem = (item, error) => {
+  const ensureState = () => {
+    if (!stateCache.ready) {
+      stateCache.ready = true;
+      try {
+        const root = mutationRoot(home, "generated", project, true);
+        const data = readVerdicts(root);
+        stateCache.root = root;
+        stateCache.data = data;
+      } catch (err) {
+        stateCache.error = classifyItemError(err);
+      }
+    }
+    return stateCache;
+  };
+
+  const failItem = (item, error, index) => {
     failed.push({
+      ...(typeof index === "number" ? { index } : {}),
       source: safeFailureSource(item?.source),
       path: safeFailurePath(item?.path),
       error,
@@ -618,19 +637,20 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
 
   // Validate each item independently with the same confinement checks so a bad
   // or missing item never prevents the rest of the batch from applying.
-  for (const item of items) {
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
     if (!item || typeof item !== "object") {
-      failItem(item, "invalid item");
+      failItem(item, "invalid item", index);
       continue;
     }
     const { source, path } = item;
     const verdict = item.verdict === undefined ? defaultVerdict : item.verdict;
     if (!isValidVerdict(verdict)) {
-      failItem(item, "invalid status");
+      failItem(item, "invalid status", index);
       continue;
     }
     if (!["project", "scratch", "generated"].includes(source)) {
-      failItem(item, "invalid source");
+      failItem(item, "invalid source", index);
       continue;
     }
     let root;
@@ -642,7 +662,7 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
           try { generatedRootCache.root = mutationRoot(home, "generated", project); }
           catch (err) { generatedRootCache.error = classifyItemError(err); }
         }
-        if (generatedRootCache.error) { failItem(item, generatedRootCache.error); continue; }
+        if (generatedRootCache.error) { failItem(item, generatedRootCache.error, index); continue; }
         root = generatedRootCache.root;
       } else {
         if (!scratchRootCache.ready) {
@@ -650,7 +670,7 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
           try { scratchRootCache.root = mutationRoot(home, "scratch", project); }
           catch (err) { scratchRootCache.error = classifyItemError(err); }
         }
-        if (scratchRootCache.error) { failItem(item, scratchRootCache.error); continue; }
+        if (scratchRootCache.error) { failItem(item, scratchRootCache.error, index); continue; }
         root = scratchRootCache.root;
       }
       if (source === "generated") {
@@ -660,24 +680,23 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
         const canUseManifest = Boolean(fileParts.length && relFile !== "gallery.png" && safeMedia(relFile));
         if (!canUseManifest) {
           const stat = mediaStat(root, path);
-          if (!stat) { failItem(item, "file not found"); continue; }
-          if (!stateRoot) {
-            stateRoot = mutationRoot(home, "generated", project, true);
-            state = readVerdicts(stateRoot);
-          }
+          if (!stat) { failItem(item, "file not found", index); continue; }
+          const sc = ensureState();
+          if (sc.error) { failItem(item, sc.error, index); continue; }
+          const state = sc.data;
           const key = "generated:" + path;
           if (verdict === null) {
             if (key in state) {
               delete state[key];
               stateChanged = true;
-              stateItems.push(item);
+              stateItems.push({ item, index });
             } else {
               succeededCount++;
             }
           } else if (state[key] !== verdict) {
             state[key] = verdict;
             stateChanged = true;
-            stateItems.push(item);
+            stateItems.push({ item, index });
           } else {
             succeededCount++;
           }
@@ -685,33 +704,32 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
         }
         const dir = lane + "/" + unit;
         if (!unitQueues.has(dir)) unitQueues.set(dir, { root, lane, unit, dir, entries: [] });
-        unitQueues.get(dir).entries.push({ item, path, relFile, verdict });
+        unitQueues.get(dir).entries.push({ item, index, path, relFile, verdict });
       } else {
         const stat = mediaStat(root, path);
-        if (!stat) { failItem(item, "file not found"); continue; }
-        if (!stateRoot) {
-          stateRoot = mutationRoot(home, "generated", project, true);
-          state = readVerdicts(stateRoot);
-        }
+        if (!stat) { failItem(item, "file not found", index); continue; }
+        const sc = ensureState();
+        if (sc.error) { failItem(item, sc.error, index); continue; }
+        const state = sc.data;
         const key = source + ":" + path;
         if (verdict === null) {
           if (key in state) {
             delete state[key];
             stateChanged = true;
-            stateItems.push(item);
+            stateItems.push({ item, index });
           } else {
             succeededCount++;
           }
         } else if (state[key] !== verdict) {
           state[key] = verdict;
           stateChanged = true;
-          stateItems.push(item);
+          stateItems.push({ item, index });
         } else {
           succeededCount++;
         }
       }
     } catch (err) {
-      failItem(item, classifyItemError(err));
+      failItem(item, classifyItemError(err), index);
     }
   }
 
@@ -721,7 +739,7 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
     try {
       await withUnitManifestLock(queue.root, dir, (locked) => {
         if (!locked) {
-          for (const { item } of queue.entries) failItem(item, "file not found");
+          for (const { item, index } of queue.entries) failItem(item, "file not found", index);
           return;
         }
         let manifest;
@@ -730,23 +748,23 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
           manifest = loaded ?? { data: { lane: queue.lane, unit: queue.unit, entries: [] }, entries: new Map(), unit: queue.unit, lane: queue.lane };
         } catch (err) {
           const reason = classifyItemError(err);
-          for (const { item } of queue.entries) failItem(item, reason);
+          for (const { item, index } of queue.entries) failItem(item, reason, index);
           return;
         }
         let changed = false;
         let unchangedCount = 0;
         const appliedItems = [];
-        for (const { item, path, relFile, verdict } of queue.entries) {
+        for (const { item, index, path, relFile, verdict } of queue.entries) {
           let stat;
           try {
             stat = mediaStat(queue.root, path);
           } catch (err) {
-            failItem(item, classifyItemError(err));
+            failItem(item, classifyItemError(err), index);
             continue;
           }
           let entry = manifest.entries.get(relFile);
           if (!entry) {
-            if (!stat) { failItem(item, "file not found"); continue; }
+            if (!stat) { failItem(item, "file not found", index); continue; }
             if (verdict === null) {
               unchangedCount++;
               continue;
@@ -755,21 +773,21 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
             manifest.data.entries.push(entry);
             manifest.entries.set(relFile, entry);
           } else if (!stat && entry.pruned !== true) {
-            failItem(item, "file not found");
+            failItem(item, "file not found", index);
             continue;
           }
           if (verdict === null) {
             if ("verdict" in entry) {
               delete entry.verdict;
               changed = true;
-              appliedItems.push(item);
+              appliedItems.push({ item, index });
             } else {
               unchangedCount++;
             }
           } else if (entry.verdict !== verdict) {
             entry.verdict = verdict;
             changed = true;
-            appliedItems.push(item);
+            appliedItems.push({ item, index });
           } else {
             unchangedCount++;
           }
@@ -785,26 +803,26 @@ async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVer
         } catch (err) {
           if (staged) discardTemp(staged.tmp);
           const reason = classifyItemError(err);
-          for (const item of appliedItems) failItem(item, reason);
+          for (const { item, index } of appliedItems) failItem(item, reason, index);
         }
       }, { optional: true });
     } catch (err) {
       const reason = classifyItemError(err);
-      for (const { item } of queue.entries) failItem(item, reason);
+      for (const { item, index } of queue.entries) failItem(item, reason, index);
     }
   }
 
-  if (stateChanged && stateRoot) {
+  if (stateChanged && stateCache.root && stateCache.data) {
     let staged;
     try {
-      staged = stageJson(stateRoot, STATE, state);
+      staged = stageJson(stateCache.root, STATE, stateCache.data);
       commitJson(staged);
       staged = undefined;
       succeededCount += stateItems.length;
     } catch (err) {
       if (staged) discardTemp(staged.tmp);
       const reason = classifyItemError(err);
-      for (const item of stateItems) failItem(item, reason);
+      for (const { item, index } of stateItems) failItem(item, reason, index);
     }
   }
 
