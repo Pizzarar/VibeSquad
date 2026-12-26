@@ -540,7 +540,7 @@ describe("four openssl fixture scenarios: payload + rendered pairing window", ()
     const lanOnlyBanner = lanOnlyHtml.match(/id="pair-lan-unavailable-text"[^>]*>([^<]+)</)[1];
     assert.doesNotMatch(lanOnlyBanner, /192\.0\.2\.(10|20)/, "no raw IP in banner");
     assert.match(lanOnlyBanner, /Restart VibeSquad on this PC, then reopen this window/);
-    assert.match(lanOnlyBanner, /Phones you paired over home Wi-Fi will need to pair again/);
+    assert.match(lanOnlyBanner, /Phones already paired will need to pair again after the restart\./);
 
     // Case C with relay running -> short relay line mentioning restart.
     auth.setRelayStatusProvider(() => ({
@@ -1273,8 +1273,9 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       hasRelay: false,
       surface: "modal",
     });
-    assert.match(modalLanNoRelay, /^This PC's phone security key is damaged, so new phones can't pair over home Wi-Fi\./);
-    assert.match(modalLanNoRelay, /Run vs tls renew on this PC, restart VibeSquad, then pair your phones again\./);
+    assert.match(modalLanNoRelay, /^Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(modalLanNoRelay, /This PC's phone security key is damaged, so new phones can't pair over home Wi-Fi\./);
+    assert.match(modalLanNoRelay, /Phones already paired will need to pair again after the restart\./);
     assert.match(modalLanNoRelay, /\(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
     assert.doesNotMatch(modalLanNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(modalLanNoRelay, /and your phones stay paired\./);
@@ -1287,7 +1288,8 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       surface: "modal",
       directRefused: true,
     });
-    assert.match(modalDirectRelay, /^This PC's phone security key is damaged, so new phones can't pair directly\./);
+    assert.match(modalDirectRelay, /^Run this command in a terminal on this PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(modalDirectRelay, /This PC's phone security key is damaged, so new phones can't pair directly\./);
     assert.match(modalDirectRelay, /Use the relay link below for now\. \(If you have a backup of ca\.key, restore it instead and restart VibeSquad; your phones may stay paired\.\)$/);
 
     const phoneDirectNoRelay = formatLanCertNotice({
@@ -1297,8 +1299,8 @@ describe("merge with bug-3775-keep-main-ca: honest restart advice, host-only/amb
       surface: "phone",
       directRefused: true,
     });
-    assert.match(phoneDirectNoRelay, /^Your PC's phone security key is damaged, so new phones can't pair directly\./);
-    assert.match(phoneDirectNoRelay, /On your PC, run vs tls renew, restart VibeSquad, then pair your phones again\./);
+    assert.match(phoneDirectNoRelay, /^Run this command in a terminal on your PC, then restart VibeSquad: vs tls renew\./);
+    assert.match(phoneDirectNoRelay, /Your PC's phone security key is damaged, so new phones can't pair directly\./);
     assert.doesNotMatch(phoneDirectNoRelay, /`/, "no raw backticks on screen");
     assert.doesNotMatch(phoneDirectNoRelay, /\bthis PC\b/i);
 
