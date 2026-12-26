@@ -12,6 +12,9 @@ export type ResolvedFixState = {
   stillBrokenDesc: string | null;
   branch: string;
   refreshPending?: boolean;
+  projectId?: string;
+  questId?: string;
+  savedOnQuestId?: string;
 };
 
 // Module-level draft store keyed by fixKey so picked values survive ref switches (onBeforeAuthor),
@@ -34,18 +37,39 @@ export function BreakFixResultBanner({
   resolved,
   onDismiss,
   onUndoDone,
+  onUndoStart,
+  onUndoFail,
 }: {
   m: MarksApi;
   resolved: ResolvedFixState;
   onDismiss: () => void;
-  onUndoDone?: () => void;
+  onUndoDone?: (res?: { refreshFailed?: boolean }) => void;
+  onUndoStart?: () => void;
+  onUndoFail?: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const [undoFailed, setUndoFailed] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
   const isCurrentHead = Boolean(m.lastAuthor && m.lastAuthor.committed === resolved.committed && m.lastAuthor.action !== "undo");
   const isUndone = Boolean(m.lastAuthor && m.lastAuthor.action === "undo" && m.lastAuthor.reverted === resolved.committed);
   const canUndo = isCurrentHead && !m.authorBusy && !m.authorStale && !m.authorUndoBlockedReason;
   const stillBroken = Boolean(resolved.stillBrokenDesc);
   const refreshPending = Boolean(resolved.refreshPending && !isUndone);
+  const slot = `fix:${resolved.fixKey}`;
+  const slotMatches = m.authorSlot === slot || m.authorSlot === null || undoFailed;
+  const undoError = isCurrentHead && !isUndone && slotMatches && m.authorError
+    ? m.authorError
+    : (undoFailed && !m.authorBusy && !isUndone ? "Could not undo this fix. Press Refresh, then try again." : null);
+  const showRefreshBtn = Boolean(m.refreshSnapshot && (m.authorStale || (undoError && /refresh/i.test(undoError))));
+
+  useEffect(() => {
+    setUndoFailed(false);
+    setRechecking(false);
+  }, [resolved.committed]);
+
+  useEffect(() => {
+    if (isUndone) setUndoFailed(false);
+  }, [isUndone]);
 
   useEffect(() => {
     if (!isUndone && rootRef.current && typeof rootRef.current.scrollIntoView === "function") {
@@ -62,16 +86,19 @@ export function BreakFixResultBanner({
   return (
     <div
       ref={rootRef}
-      className={`sb-author-result sb-break-result${(stillBroken || refreshPending) && !isUndone ? " sb-break-result-warn" : ""}`}
+      className={`sb-author-result sb-break-result${(stillBroken || refreshPending || undoError) && !isUndone ? " sb-break-result-warn" : ""}`}
       data-testid="sb-break-fix-result"
-      data-state={isUndone ? "undone" : refreshPending ? "refresh-pending" : stillBroken ? "still-broken" : "resolved"}
+      data-state={isUndone ? "undone" : undoError ? "undo-error" : rechecking ? "rechecking" : refreshPending ? "refresh-pending" : stillBroken ? "still-broken" : "resolved"}
       role="status"
     >
       <div className="sb-break-result-copy">
         <span>
           {summary}{" "}
-          {!isUndone && !stillBroken && !refreshPending && (
+          {!isUndone && !stillBroken && !refreshPending && !rechecking && !undoError && (
             <strong className="sb-break-resolved-tag">Problem is gone.</strong>
+          )}
+          {rechecking && !isUndone && !undoError && (
+            <strong className="sb-break-resolved-tag" data-testid="sb-break-rechecking">Re-checking…</strong>
           )}
           {refreshPending && (
             <strong className="sb-break-resolved-tag">Press Refresh to re-check.</strong>
@@ -80,6 +107,11 @@ export function BreakFixResultBanner({
         {!isUndone && stillBroken && (
           <span className="sb-break-still-why" data-testid="sb-break-still-why">
             Still broken: {resolved.stillBrokenDesc}
+          </span>
+        )}
+        {undoError && (
+          <span className="sb-marksbar-err" role="alert" data-testid="sb-break-fix-error">
+            {undoError}
           </span>
         )}
         {isCurrentHead && m.authorUndoBlockedReason && (
@@ -100,15 +132,33 @@ export function BreakFixResultBanner({
             className="sb-mbtn sb-author-btn sb-author-undo"
             data-testid="sb-break-fix-undo"
             disabled={!canUndo}
-            onClick={() => void m.undoAuthor!().then((r) => { if (r) onUndoDone?.(); })}
+            onClick={() => {
+              setUndoFailed(false);
+              setRechecking(true);
+              onUndoStart?.();
+              void m.undoAuthor!().then((r) => {
+                if (r) {
+                  onUndoDone?.(r);
+                } else {
+                  setUndoFailed(true);
+                  setRechecking(false);
+                  onUndoFail?.();
+                }
+              }).catch(() => {
+                setUndoFailed(true);
+                setRechecking(false);
+                onUndoFail?.();
+              });
+            }}
           >
-            Undo
+            {m.authorBusy && isCurrentHead ? "Undoing…" : "Undo"}
           </button>
         )}
-        {m.authorStale && m.refreshSnapshot && (
+        {showRefreshBtn && m.refreshSnapshot && (
           <button
             type="button"
             className="sb-mbtn sb-author-btn"
+            data-testid="sb-break-fix-refresh"
             disabled={m.authorRefreshBusy}
             onClick={() => m.refreshSnapshot!()}
           >
@@ -284,6 +334,17 @@ export function BreakFixPanel({
         >
           {marks.authorBusy && marks.authorSlot === slot ? "Saving…" : "Save"}
         </button>
+        {saveError && /refresh/i.test(saveError) && marks.refreshSnapshot && (
+          <button
+            type="button"
+            className="sb-mbtn sb-author-btn"
+            data-testid="sb-break-fix-refresh"
+            disabled={marks.authorRefreshBusy}
+            onClick={() => marks.refreshSnapshot!()}
+          >
+            {marks.authorRefreshBusy ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
         <button
           type="button"
           className="sb-mbtn sb-author-btn"

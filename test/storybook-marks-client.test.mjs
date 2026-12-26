@@ -255,10 +255,10 @@ test("sb-apply-to-game client: button gating, plain summaries, modal markup, and
   assert.equal(ready.disabled, false);
   assert.equal(ready.count, 2);
 
-  // Preview heading and post-apply summary plainly state files, side branch, and not in main game yet
+  // Preview heading omits redundant branch wording; post-apply summary plainly states files, side branch, and not in main game yet
   assert.equal(
     M.applyPreviewHeading({ branch: "storybook/review-2026-12-26", counts: { files: 1, changes: 2, skipped: 0 } }),
-    "2 edits in 1 game file on side branch storybook/review-2026-12-26",
+    "2 edits in 1 game file",
   );
   const summary = M.applyResultSummary({
     branch: "storybook/review-2026-12-26",

@@ -650,7 +650,7 @@ export const SB_CATEGORY_HELP: Record<SbCategory, string> = {
 };
 
 export const CHECK_NAME: Record<string, string> = {
-  "#1": "dangling reference", "#2": "dangling reference", "#5": "dangling reference",
+  "#1": "dangling reference", "#2": "wrong place", "#5": "dangling reference",
   "#3": "mismatch", "#4": "mismatch", "#6": "mismatch", "#7": "mismatch", "#9": "mismatch", "#10": "mismatch", "#11": "mismatch",
   "#8": "missing piece", "#12": "lore contradiction", "#18": "too long",
   "#13": "unobtainable item", "#14": "orphan item", "#15": "item has no story",

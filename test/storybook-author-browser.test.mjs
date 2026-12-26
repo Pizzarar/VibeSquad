@@ -387,23 +387,32 @@ async function brokerStepOrder(page) {
   );
 }
 
-async function assertInViewport(locator, label, { minTop = 0 } = {}) {
-  const info = await locator.evaluate((el, mTop) => {
-    const r = el.getBoundingClientRect();
-    return {
-      top: r.top,
-      bottom: r.bottom,
-      left: r.left,
-      right: r.right,
-      vh: window.innerHeight,
-      vw: window.innerWidth,
-      mTop,
-    };
-  }, minTop);
-  assert.ok(
-    info.top >= info.mTop - 1 && info.bottom <= info.vh + 1 && info.bottom > info.top,
-    `${label} should be inside viewport (top=${info.top.toFixed(1)}, bottom=${info.bottom.toFixed(1)}, minTop=${info.mTop.toFixed(1)}, vh=${info.vh})`,
-  );
+async function assertInViewport(locator, label, { minTop = 0, timeoutMs = 3000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let info;
+  while (true) {
+    info = await locator.evaluate((el, mTop) => {
+      const r = el.getBoundingClientRect();
+      return {
+        top: r.top,
+        bottom: r.bottom,
+        left: r.left,
+        right: r.right,
+        vh: window.innerHeight,
+        vw: window.innerWidth,
+        mTop,
+      };
+    }, minTop);
+    const ok = info.top >= info.mTop - 1 && info.bottom <= info.vh + 1 && info.bottom > info.top;
+    if (ok || Date.now() >= deadline) {
+      assert.ok(
+        ok,
+        `${label} should be inside viewport (top=${info.top.toFixed(1)}, bottom=${info.bottom.toFixed(1)}, minTop=${info.mTop.toFixed(1)}, vh=${info.vh})`,
+      );
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
 }
 
 async function shotPair(page, prefix) {

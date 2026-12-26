@@ -126,6 +126,39 @@ export function classifyBreakFix(
 ): BreakFixPlan {
   const msg = String(f.msg ?? "");
 
+  // Only offer the quantity fixer on real invalid/missing/out-of-range quantity findings (not prose mentioning qty/quantity).
+  const isRealQtyFinding = ent?.kind === "quest_step"
+    && (f.check === "#1" || f.check === "#4" || f.check === "#5")
+    && (
+      /\b(?:invalid|missing|non-positive|negative|zero|out[- ]of[- ]range|bad)\s+(?:task\.)?(?:qty|quantity)\b/i.test(msg)
+      || /\b(?:task\.)?(?:qty|quantity)\s+(?:is\s+|must\s+be\s+)?(?:invalid|missing|zero|negative|<=?\s*0|out[- ]of[- ]range|not\s+a\s+positive)\b/i.test(msg)
+    );
+  if (isRealQtyFinding) {
+    const trader = String(ent.data?.trader ?? ent.links.find((l) => l.rel === "trader")?.id ?? "");
+    const task = ent.data?.task ?? {};
+    if (trader && typeof task.type === "string" && task.type) {
+      const curQty = task.qty;
+      return {
+        kind: "fixable",
+        fixKey: `quest_step:${ent.id}:task.qty`,
+        summary: `This quest step has an invalid quantity (${curQty ?? "missing"}).`,
+        target: "quest_step",
+        trader,
+        stepId: ent.id,
+        field: "task.qty",
+        fieldLabel: "Quantity",
+        currentValue: curQty === undefined || curQty === null ? "none" : String(curQty),
+        expectedValue: typeof curQty === "number" ? curQty : null,
+        inputKind: "int",
+        options: [],
+        suggestedValue: "1",
+        min: 1,
+        max: MAX_QTY,
+        capNote: `1 to ${MAX_QTY.toLocaleString()}`,
+      };
+    }
+  }
+
   // #1 Dangling reference on a quest_step task field
   if (f.check === "#1") {
     const m = /^quest_step ([a-z0-9_-]+): (\w+) -> (\w+) "([^"]+)" does not exist$/.exec(msg);
@@ -314,33 +347,6 @@ export function classifyBreakFix(
       }
     }
     return { kind: "code", reason: CODE_REASON_BY_CHECK["#19"] };
-  }
-
-  // Fallback: invalid/out-of-range quest quantity mentioned on a quest_step finding
-  if (ent?.kind === "quest_step" && /\b(?:qty|quantity)\b/i.test(msg)) {
-    const trader = String(ent.data?.trader ?? ent.links.find((l) => l.rel === "trader")?.id ?? "");
-    const task = ent.data?.task ?? {};
-    if (trader && typeof task.type === "string" && task.type) {
-      const curQty = task.qty;
-      return {
-        kind: "fixable",
-        fixKey: `quest_step:${ent.id}:task.qty`,
-        summary: `This quest step has an invalid quantity (${curQty ?? "missing"}).`,
-        target: "quest_step",
-        trader,
-        stepId: ent.id,
-        field: "task.qty",
-        fieldLabel: "Quantity",
-        currentValue: curQty === undefined || curQty === null ? "none" : String(curQty),
-        expectedValue: typeof curQty === "number" ? curQty : null,
-        inputKind: "int",
-        options: [],
-        suggestedValue: "1",
-        min: 1,
-        max: MAX_QTY,
-        capNote: `1 to ${MAX_QTY.toLocaleString()}`,
-      };
-    }
   }
 
   return { kind: "code", reason: codeBreakReason(f.check, ent) };

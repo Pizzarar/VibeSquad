@@ -480,6 +480,49 @@ test("sb-walk-and-fix desktop 1280: all breaks visible, fix inline, switch prese
       assert.equal(fs.readFileSync(path.join(repoPath, "data/questlines.json"), "utf8"), mainQlBefore);
       await shot(page, "desktop-dark-fixed-result.png");
 
+      // B8: at 1280px wide, version picker and break count must both be fully visible and unclipped.
+      const barCheck = await page.evaluate(() => {
+        const bar = document.querySelector(".sb-mock-subbar");
+        const ref = document.querySelector(".sb-mock-ref-select");
+        const sum = document.querySelector(".sb-mock-summary");
+        if (!bar || !ref || !sum) return { ok: false, reason: "missing subbar elements" };
+        const br = bar.getBoundingClientRect();
+        const rr = ref.getBoundingClientRect();
+        const sr = sum.getBoundingClientRect();
+        return {
+          ok: rr.right <= br.right + 2 && sr.right <= br.right + 2 && sum.scrollWidth <= sum.clientWidth + 1,
+          brRight: br.right,
+          refRight: rr.right,
+          sumRight: sr.right,
+          sumScrollW: sum.scrollWidth,
+          sumClientW: sum.clientWidth,
+        };
+      });
+      assert.equal(barCheck.ok, true, `1280px subbar clipped version picker or break count: ${JSON.stringify(barCheck)}`);
+
+      // B1 + B6: blocked Undo shows role="alert" error with Refresh button and re-enables Undo.
+      let blockOnce = true;
+      await page.route("**/api/storybook/efi/author", async (route) => {
+        const req = route.request();
+        if (blockOnce && req.method() === "POST" && req.postData()?.includes('"undo"')) {
+          blockOnce = false;
+          await route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "Something else changed this file. Press Refresh, then try again." }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await page.getByTestId("sb-break-fix-undo").click();
+      const undoAlert = resBanner.getByRole("alert");
+      await undoAlert.waitFor({ timeout: 5_000 });
+      assert.match(await undoAlert.textContent() || "", /Something else changed this file\. Press Refresh, then try again\./);
+      assert.equal(await resBanner.getByTestId("sb-break-fix-refresh").isVisible(), true, "Refresh button shown on blocked Undo");
+      assert.equal(await page.getByTestId("sb-break-fix-undo").isDisabled(), false, "Undo button re-enabled after error");
+      await page.unroute("**/api/storybook/efi/author");
+
       // Undo reverts the fix and break returns!
       await page.getByTestId("sb-break-fix-undo").click();
       await page.waitForFunction(() => document.querySelectorAll('[data-testid="sb-mock-break-row"]').length === 6, { timeout: 10_000 });

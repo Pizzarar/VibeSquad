@@ -540,7 +540,7 @@ test("S3: dirty target data file is refused with 409 and untouched", async () =>
 
     await assert.rejects(
       api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_3", title: "Blocked" }),
-      (e) => e.status === 409 && /already has unsaved changes/i.test(e.message),
+      (e) => e.status === 409 && /Something else changed this file\. Press Refresh, then try again\./i.test(e.message),
     );
     assert.equal(git(wt, "rev-parse", "HEAD"), headBefore, "no commit created");
     assert.equal(fs.readFileSync(qlPath, "utf8"), dirtyContent, "existing dirty edit preserved");

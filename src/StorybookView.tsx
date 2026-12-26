@@ -1418,6 +1418,7 @@ function FinalMockStorybookMap({
   renderChip,
   marks,
   snapSha,
+  projectId,
 }: {
   map: StoryMapData;
   idx: EntityIndex;
@@ -1439,6 +1440,7 @@ function FinalMockStorybookMap({
   renderChip: ChipRenderer;
   marks: MarksApi;
   snapSha: string;
+  projectId: string;
 }) {
   const [mapEl, setMapEl] = useState<HTMLDivElement | null>(null);
   const [room, setRoom] = useState(0);
@@ -1458,8 +1460,9 @@ function FinalMockStorybookMap({
   const portrait = (key: string) => `/ui/shell-v2/mascot-${portraits.get(key) ?? CAST_MASCOT_ROLES[0]}-${lightTheme ? "light" : "dark"}.png`;
   const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
   const [openBreakKey, setOpenBreakKey] = useState<string | null>(null);
-  const [pendingFix, setPendingFix] = useState<{ fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
+  const [pendingFix, setPendingFix] = useState<{ projectId: string; questId: string; savedOnQuestId: string; fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
   const [resolvedFix, setResolvedFix] = useState<ResolvedFixState | null>(null);
+  const [recheckingUndo, setRecheckingUndo] = useState<{ projectId: string; preSha: string } | null>(null);
   const breakCountByNode = useMemo(() => {
     const m = new Map<string, number>();
     for (const b of map.breaks) {
@@ -1470,9 +1473,23 @@ function FinalMockStorybookMap({
   }, [map.breaks]);
   const breakGroups = useMemo(() => groupStoryBreaks(map.breaks), [map.breaks]);
   useEffect(() => {
-    if (!pendingFix || !snapSha || snapSha === pendingFix.preSha) return;
+    setPendingFix((cur) => (cur && cur.projectId === projectId ? cur : null));
+    setResolvedFix((cur) => (cur && cur.projectId === projectId ? cur : null));
+    setRecheckingUndo((cur) => (cur && cur.projectId === projectId ? cur : null));
+  }, [projectId]);
+  useEffect(() => {
+    if (!recheckingUndo) return;
+    if (recheckingUndo.projectId !== projectId || (snapSha && snapSha !== recheckingUndo.preSha)) {
+      setRecheckingUndo(null);
+    }
+  }, [recheckingUndo, projectId, snapSha]);
+  useEffect(() => {
+    if (!pendingFix || pendingFix.projectId !== projectId || !snapSha || snapSha === pendingFix.preSha) return;
     const still = map.breaks.find(b => breakMatchKey(b) === pendingFix.matchKey);
     setResolvedFix({
+      projectId: pendingFix.projectId,
+      questId: pendingFix.questId,
+      savedOnQuestId: pendingFix.savedOnQuestId,
       fixKey: pendingFix.fixKey,
       title: pendingFix.title,
       committed: pendingFix.committed,
@@ -1480,7 +1497,7 @@ function FinalMockStorybookMap({
       branch: pendingFix.branch,
     });
     setPendingFix(null);
-  }, [pendingFix, snapSha, map.breaks]);
+  }, [pendingFix, projectId, snapSha, map.breaks]);
   const selectedId = path[path.length - 1] ?? map.startId;
   const selected = selectedId ? (nodeById.get(selectedId) ?? map.nodes[0] ?? null) : null;
   const pathSet = useMemo(() => new Set(path), [path]);
@@ -1596,7 +1613,12 @@ function FinalMockStorybookMap({
             m={marks}
             resolved={resolvedFix}
             onDismiss={() => setResolvedFix(null)}
-            onUndoDone={() => setResolvedFix(null)}
+            onUndoStart={() => setRecheckingUndo({ projectId, preSha: snapSha })}
+            onUndoFail={() => setRecheckingUndo(null)}
+            onUndoDone={(r) => {
+              setResolvedFix(null);
+              if (r?.refreshFailed) setRecheckingUndo(null);
+            }}
           />
         )}
         {isOpen && (
@@ -1607,9 +1629,14 @@ function FinalMockStorybookMap({
             onSendToLane={(br) => onFixBreak(br as StoryMapBreak)}
             onCancel={() => setOpenBreakKey(null)}
             onSaved={(meta) => {
-              setPendingFix(meta);
+              const questId = b.nodeId ?? "";
+              const savedOnQuestId = selected.id;
+              setPendingFix({ ...meta, projectId, questId, savedOnQuestId });
               if (meta.refreshFailed) {
                 setResolvedFix({
+                  projectId,
+                  questId,
+                  savedOnQuestId,
                   fixKey: meta.fixKey,
                   title: meta.title,
                   committed: meta.committed,
@@ -1894,12 +1921,25 @@ function FinalMockStorybookMap({
               <h3 className="mock-px sb-mock-aside-h">Breaks to fix {map.breaks.length}</h3>
               <div className="mock-rule" aria-hidden="true" />
             </div>
-            {resolvedFix && !resolvedFix.stillBrokenDesc && (
+            {recheckingUndo && recheckingUndo.projectId === projectId && !marks.authorError && (
+              <div className="sb-author-result sb-break-result" data-testid="sb-break-rechecking-banner" role="status">
+                <span>Re-checking…</span>
+              </div>
+            )}
+            {resolvedFix
+              && resolvedFix.projectId === projectId
+              && (resolvedFix.savedOnQuestId === selected.id || (resolvedFix.questId && resolvedFix.questId === selected.id))
+              && !resolvedFix.stillBrokenDesc && (
               <BreakFixResultBanner
                 m={marks}
                 resolved={resolvedFix}
                 onDismiss={() => setResolvedFix(null)}
-                onUndoDone={() => setResolvedFix(null)}
+                onUndoStart={() => setRecheckingUndo({ projectId, preSha: snapSha })}
+                onUndoFail={() => setRecheckingUndo(null)}
+                onUndoDone={(r) => {
+                  setResolvedFix(null);
+                  if (r?.refreshFailed) setRecheckingUndo(null);
+                }}
               />
             )}
             {map.breaks.length === 0 ? (
@@ -2503,6 +2543,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           if (targetRef) setSelectedRefWithoutLoad(targetRef);
           setState({ kind: "ok", snap: out.snap });
           marks.clearAuthorStale?.();
+          void marks.retrySession?.();
         } else {
           const g = await call(snapshotUrl(myProject, targetRef, defaultRef));
           if (seq.current !== my || curProjectRef.current !== myProject) return;
@@ -2511,6 +2552,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           if (next.kind === "ok") {
             if (targetRef) setSelectedRefWithoutLoad(targetRef);
             marks.clearAuthorStale?.();
+            void marks.retrySession?.();
           }
         }
         setNotice(out.notice);
@@ -2973,6 +3015,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             renderChip={renderChip}
             marks={marks}
             snapSha={snap.sha}
+            projectId={projectId}
           />
         )}
 

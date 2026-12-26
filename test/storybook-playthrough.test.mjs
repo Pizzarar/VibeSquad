@@ -99,6 +99,14 @@ test("classifyBreakFix: data-backed quest and lore breaks are fixable; code brea
   const p3 = classifyBreakFix({ check: "#3", msg: "Harbor: PLAN_MAP_VIBES lists `scav` but the data does not spawn it" }, null, idx);
   assert.equal(p3.kind, "code");
   assert.ok(p3.reason.length > 10);
+
+  // B5: unrelated message mentioning qty/quantity must NOT become a quantity fixer; real invalid qty must.
+  const proseQty = classifyBreakFix({ check: "#18", msg: "Story text mentions a huge quantity of rations (qty 5)" }, idx.get("quest_step", "q_deliver"), idx);
+  assert.equal(proseQty.kind, "code");
+  const badQtyStep = { kind: "quest_step", id: "q_qty", display: "Bad Qty", data: { trader: "popper", task: { type: "deliver", qty: 0 } }, links: [], text: [], refs: [] };
+  const realQty = classifyBreakFix({ check: "#5", msg: "q_qty: invalid qty 0" }, badQtyStep, idx);
+  assert.equal(realQty.kind, "fixable");
+  assert.equal(realQty.field, "task.qty");
 });
 
 test("buildBreakFixPayload: validates drafts, integer bounds, and sha", () => {

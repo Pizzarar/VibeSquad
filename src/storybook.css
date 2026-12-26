@@ -809,18 +809,34 @@ html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right
   overflow: hidden;
 }
 @media (max-width: 1450px) {
+  html[data-skin="final-mock"] .sb-mock-subbar,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar {
     flex-wrap: wrap;
     overflow: visible;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    row-gap: 4px;
   }
+  html[data-skin="final-mock"] .sb-mock-subbar-left,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-left {
     flex: 1 1 auto;
     flex-wrap: wrap;
   }
+  html[data-skin="final-mock"] .sb-mock-subbar-right,
   html[data-skin="final-mock"] .shell-v2-station-subbar-slot .sb-mock-subbar-right {
     flex: 1 1 100%;
     justify-content: flex-start;
     margin-left: 0;
+    flex-wrap: wrap;
+    overflow: visible;
+    gap: 4px 6px;
+  }
+  html[data-skin="final-mock"] .sb-mock-readonly-tag {
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
@@ -896,14 +912,12 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-station-subbar .sb-mo
 }
 
 html[data-skin="final-mock"] .sb-mock-summary {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   padding-right: 6px;
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 html[data-skin="final-mock"] .sb-mock-ref-select {

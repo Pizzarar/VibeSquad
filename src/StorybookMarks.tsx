@@ -358,7 +358,7 @@ export function MarkButtons({ e, m }: { e: SbEntity | null | undefined; m: Marks
         {hit.contract
           ? <button type="button" className={`sb-mbtn sb-mbtn-edit${busyAction === "note" ? " sb-mbtn-busy" : ""}`} data-mark-key="3" aria-pressed={false} aria-expanded={open === "note"} aria-busy={busyAction === "note" || undefined} disabled={disabled} title={errBlocked ? errTip : "Note for this contract only: how it should read (the shared template is not changed) (key 3)"} onClick={() => start("note")}>Note</button>
           : <button type="button" className={`sb-mbtn sb-mbtn-edit${busyAction === "edit" ? " sb-mbtn-busy" : ""}`} data-mark-key="3" aria-pressed={st.kind === "edit"} aria-expanded={open === "edit"} aria-busy={busyAction === "edit" || undefined} disabled={disabled} title={errBlocked ? errTip : "Edit the text (key 3)"} onClick={() => start("edit")}>Edit</button>}
-        {st.kind !== "none" && !hit.contract && <button type="button" className={`sb-mbtn sb-mbtn-clear${busyAction === "clear" ? " sb-mbtn-busy" : ""}`} aria-busy={busyAction === "clear" || undefined} disabled={disabled} title={errBlocked ? errTip : "Undo your mark"} aria-label="Undo mark" onClick={() => void send({ action: "clear" })}>↺</button>}
+        {st.kind !== "none" && !hit.contract && <button type="button" className={`sb-mbtn sb-mbtn-clear${busyAction === "clear" ? " sb-mbtn-busy" : ""}`} aria-busy={busyAction === "clear" || undefined} disabled={disabled} title={errBlocked ? errTip : "Undo your mark"} aria-label="Undo mark" onClick={() => void send({ action: "clear" })}>↺ Undo mark</button>}
       </span>
       {!open && (kept("edit") || kept("redo") || kept("note")) && <span className="sb-mark-hint" data-testid="sb-mark-unsaved">You have unsaved text here. Open {kept("edit") ? "Edit" : kept("redo") ? "Redo" : "Note"} to finish it.</span>}
       {open && (
@@ -437,6 +437,17 @@ export function AuthorResultBanner({ m, match }: { m: MarksApi | undefined; matc
     return (
       <div className="sb-author-result-err" role="alert" data-testid="sb-author-error" data-author-slot={slot ?? ""}>
         <span className="sb-apply-result-txt">{m.authorError}</span>
+        {m.refreshSnapshot && /refresh/i.test(m.authorError) && (
+          <button
+            type="button"
+            className="sb-mbtn sb-author-btn sb-author-refresh"
+            data-testid="sb-author-error-refresh"
+            disabled={Boolean(m.authorRefreshBusy)}
+            onClick={() => m.refreshSnapshot!()}
+          >
+            {m.authorRefreshBusy ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
         {m.dismissAuthorStatus && (
           <button type="button" className="sb-mbtn sb-author-btn sb-marksbar-dismiss" aria-label="Dismiss authoring error" onClick={m.dismissAuthorStatus}>×</button>
         )}
@@ -740,7 +751,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
                       : "No game data edits are ready to apply."}
                   </p>
                   <p className="sb-apply-note">
-                    Changes are committed only on side branch <code>{m.applyPreview.branch}</code> — the main game is not touched.
+                    These changes go to your review copy only — the main game is untouched.
                   </p>
                   {m.applyPreview.changes.length > 0 && (
                     <ul className="sb-apply-list" data-testid="sb-apply-changes">
@@ -805,7 +816,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen, focusFolded = f
                 disabled={m.applyBusy || !m.applyPreview?.hasTool || !m.applyPreview?.digest || m.applyPreview.counts.changes === 0}
                 onClick={() => void runApply()}
               >
-                {m.applyBusy && m.applyPreview ? "Writing to branch…" : "Confirm and write to branch"}
+                {m.applyBusy && m.applyPreview ? "Saving to review copy…" : "Confirm and save to review copy"}
               </button>
             </div>
           </div>

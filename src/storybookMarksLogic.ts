@@ -237,7 +237,7 @@ export function applyButtonState(
 export function applyPreviewHeading(p: Pick<ApplyPreview, "branch" | "counts">): string {
   const nc = p.counts.changes;
   const nf = p.counts.files;
-  return `${nc} edit${nc === 1 ? "" : "s"} in ${nf} game file${nf === 1 ? "" : "s"} on side branch ${p.branch}`;
+  return `${nc} edit${nc === 1 ? "" : "s"} in ${nf} game file${nf === 1 ? "" : "s"}`;
 }
 
 /** Plain post-apply summary naming changed files, the side branch, and that the main game is untouched. */

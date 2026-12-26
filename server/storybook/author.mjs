@@ -1173,7 +1173,7 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   // S3: refuse if the target data file already has uncommitted changes instead of committing them under the author subject.
   const initialStatus = await statusEntries(wt);
   if (initialStatus.some((e) => e.file === relFile)) {
-    throw new MarkError(`${relFile} already has unsaved changes in the review worktree. Save or discard them before making this change.`, 409);
+    throw new MarkError("Something else changed this file. Press Refresh, then try again.", 409);
   }
 
   // Refuse stale break fixes when the target file changed since the caller read the snapshot.
@@ -1393,7 +1393,7 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   const dirtyFiles = new Set(preStatus.map((e) => e.file));
   for (const f of touched) {
     if (dirtyFiles.has(f)) {
-      throw new MarkError(`${f} already has unsaved changes in the review worktree. Save or discard them before undoing.`, 409);
+      throw new MarkError("Something else changed this file. Press Refresh, then try again.", 409);
     }
   }
 
