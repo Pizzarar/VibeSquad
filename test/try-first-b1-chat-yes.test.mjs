@@ -153,7 +153,7 @@ test("happy path: server posts binding line, owner yes mints single-use grant, d
   assert.ok(backend.sent[0].text.startsWith(wording));
   assert.match(
     backend.sent[0].text,
-    /^Grants: one Review round-cap override · @lane-x · Lead X \(rn-lead-x\) · branch feat\/try-x · expires \d{1,2}:\d{2} [AP]M E[SD]T$/m,
+    /^Grants: one Review round-cap override · @lane-x · Lead X \(rn-lead-x\) · ask expires \d{1,2}:\d{2} [AP]M E[SD]T \(grant valid 15m after approval\)$/m,
   );
   assert.equal(backend.sent[0].opts.serverPing, true);
 
@@ -728,4 +728,58 @@ test("idea-3586: failed postChat (throw or ok:false) leaves no eligible ask", as
   const afterOkFalse = await callChatInput(backend, ownerCaller, "rn-ov", { text: "yes", clientMsgId: "msg-fail-okfalse-after" });
   assert.equal(afterOkFalse.status, 200);
   assert.equal(grants._liveGrantsForTest().length, 0);
+});
+
+test("idea-3587: Grants line drops unverified branch, keeps target-verified branch, and labels ask vs grant expiry", async () => {
+  const start = 1_700_000_000_000;
+  // 1. Target has no labels.branch -> Overlord-supplied branch must be dropped from Grants: line.
+  const backend = makeBackend();
+  const r1 = await callAsk(
+    backend,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "spoofed/branch", wording: "Approve @lane-x?", ttlMs: 60_000 },
+    { now: () => start },
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.bindingLine.includes("spoofed/branch"), false, `unverified branch leaked into bindingLine: ${r1.body.bindingLine}`);
+  assert.match(r1.body.bindingLine, /ask expires \d{1,2}:\d{2} [AP]M E[SD]T/);
+  assert.match(r1.body.bindingLine, /grant valid 15m after approval/);
+
+  // 2. Target has labels.branch that differs from Overlord-supplied branch -> still dropped.
+  chatGrant._resetChatGrantsForTest();
+  const agentsWithBranch = makeAgents().map((a) =>
+    a.id === "rn-lead-x" ? { ...a, labels: { ...a.labels, branch: "real/branch" } } : a,
+  );
+  const b2 = makeBackend(agentsWithBranch);
+  const r2 = await callAsk(
+    b2,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "wrong/branch", wording: "Approve @lane-x?" },
+    { now: () => start },
+  );
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.bindingLine.includes("wrong/branch"), false);
+  assert.equal(r2.body.bindingLine.includes("branch "), false);
+
+  // 3. Target has matching labels.branch -> verified branch is shown.
+  chatGrant._resetChatGrantsForTest();
+  const r3 = await callAsk(
+    b2,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", branch: "real/branch", wording: "Approve @lane-x?" },
+    { now: () => start },
+  );
+  assert.equal(r3.status, 200);
+  assert.match(r3.body.bindingLine, /· branch real\/branch ·/);
+
+  // 4. Branch may be omitted altogether.
+  chatGrant._resetChatGrantsForTest();
+  const r4 = await callAsk(
+    b2,
+    overlordCaller,
+    { caller: "rn-lead-x", lane: "lane-x", wording: "Approve @lane-x?" },
+    { now: () => start },
+  );
+  assert.equal(r4.status, 200);
+  assert.equal(r4.body.bindingLine.includes("branch "), false);
 });

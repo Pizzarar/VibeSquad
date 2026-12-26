@@ -136,11 +136,11 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   }
   const targetCaller = String(body?.caller ?? "").trim();
   const lane = String(body?.lane ?? "").trim();
-  const branch = String(body?.branch ?? "").trim();
+  const rawBranch = body?.branch === undefined || body?.branch === null ? "" : String(body.branch).trim();
   const wording = typeof body?.wording === "string" ? body.wording.trim() : "";
   if (!RN_ID_RE.test(targetCaller)) throw bad(400, "caller must be a valid agent id (rn-...)");
   if (!ID_RE.test(lane)) throw bad(400, "lane must be a valid lane id");
-  if (!branch || branch.length > MAX_BRANCH_CHARS || /[\u0000-\u001f\u007f]/.test(branch)) throw bad(400, "branch must be a single-line string");
+  if (rawBranch && (rawBranch.length > MAX_BRANCH_CHARS || /[\u0000-\u001f\u007f]/.test(rawBranch))) throw bad(400, "branch must be a single-line string");
   if (!wording || wording.length > MAX_WORDING_CHARS) throw bad(400, "wording is required (max 2000 chars)");
   const target = Array.isArray(agents) ? agents.find((a) => a?.id === targetCaller) : null;
   if (!target || !isLiveAgent(target) || isRetiredAgent(target)) throw bad(400, `target caller ${targetCaller} is not live`);
@@ -148,6 +148,8 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   if (String(tLabels.team ?? "") !== team || String(tLabels.lane ?? "") !== lane) {
     throw bad(400, `target caller ${targetCaller} does not belong to ${team}/${lane}`);
   }
+  const targetBranch = typeof tLabels.branch === "string" ? tLabels.branch.trim() : "";
+  const branch = rawBranch && targetBranch && rawBranch === targetBranch ? rawBranch : "";
   let expiresAtMs;
   if (body?.expiresAt !== undefined && body?.expiresAt !== null) {
     expiresAtMs = typeof body.expiresAt === "number" ? body.expiresAt : Date.parse(String(body.expiresAt));
@@ -168,7 +170,9 @@ export async function registerChatGrantAsk({ caller, body, agents, teams, postCh
   if (openAsks.size >= MAX_OPEN_ASKS) throw bad(429, "too many open chat grant asks");
   const askId = `cg-${randomBytes(8).toString("hex")}`;
   const targetName = agentShortName(target, targetCaller);
-  const bindingLine = `Grants: one Review round-cap override · @${lane} · ${targetName} (${targetCaller}) · branch ${branch} · expires ${etClock(expiresAtMs)}`;
+  const grantTtlMin = Math.round(GRANT_TTL_MS / 60_000);
+  const branchPart = branch ? ` · branch ${branch}` : "";
+  const bindingLine = `Grants: one Review round-cap override · @${lane} · ${targetName} (${targetCaller})${branchPart} · ask expires ${etClock(expiresAtMs)} (grant valid ${grantTtlMin}m after approval)`;
   const postedText = `${wording}\n${bindingLine}`;
   const askBase = {
     askId, team, overlordId, caller: targetCaller, targetName, lane, branch, wording, bindingLine,
