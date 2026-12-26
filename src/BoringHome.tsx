@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type PointerEvent, type ReactNode } from "react";
-import { AskText, type DecisionItem } from "./BoringDecisionDesk";
+import { AskText, useDecisionKnown, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt, useRememberedChatAsks } from "./decideLink";
 import { computeDecideCounts, formatDecideCount } from "./decideCounts";
-import { buildLocalChatOffersByProject, useOpenChatAsks } from "./chatAskStore";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { DEMO } from "./demoFlag";
+import { demoLog } from "./demo";
 import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
 import {
@@ -106,11 +109,29 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
   const proposalCounts = useProposalCounts();
+  const decisionsKnown = useDecisionKnown();
   const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
   const rememberedChatAsks = useRememberedChatAsks();
-  useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
-  const fallbackChatOffers = buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views);
-  const fallbackCounts = computeDecideCounts({ decisions, views, folders, chatOffersByProject: fallbackChatOffers, proposalCounts, decisionsKnown: true });
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const needsFallback = decideCount === undefined || decideCountsByProject === undefined;
+  const fallbackTeamIdsKey = views.map((v) => v.team.id).join("|");
+  const fallbackTeamIds = useMemo(() => (fallbackTeamIdsKey ? fallbackTeamIdsKey.split("|") : []), [fallbackTeamIdsKey]);
+  const fallbackLogsByTeam = useTeamLogs(fallbackTeamIds, { enabled: needsFallback && fallbackTeamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
+  const fallbackClosedMirrors = useClosedMirrorRefs(decisionsKnown, decisions, fallbackLogsByTeam);
+  const fallbackChatOffers = useMemo(
+    () => buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views, fallbackClosedMirrors),
+    [serverChatAsks, rememberedChatAsks, views, fallbackClosedMirrors, dismissedRev],
+  );
+  const fallbackCounts = computeDecideCounts({
+    decisions,
+    views,
+    folders,
+    chatOffersByProject: fallbackChatOffers,
+    proposalCounts,
+    decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
+  });
   const badgeCount = decideCount !== undefined ? decideCount : fallbackCounts.total;
   const countsByProject = decideCountsByProject ?? fallbackCounts.byProject;
   const moreTry = active.length - HOME_TRY_VISIBLE;

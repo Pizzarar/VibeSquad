@@ -601,3 +601,92 @@ test("M3: open asks older than 14 days are excluded from Decide while fresh and 
   const { readFileSync } = await import("node:fs");
   assert.ok(readFileSync(logFile, "utf8").includes("Too old open ask?"));
 });
+
+test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged mirrors and honor chatAsksOk", async (t) => {
+  const { readFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "vs-m4-counts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const closedRef = "message:rn-w1/2026-12-26T08:00:00.000Z";
+  const serverAsks = [{
+    projectId: "alpha",
+    projectName: "Alpha",
+    agentId: "rn-w1",
+    agentTitle: "Worker",
+    offer: { id: "decision-p:alpha:*:feat:mirror1", summary: "Closed mirror ask?", action: "Done", alternatives: [], riffLane: "feat", sourceRef: closedRef, answered: false },
+  }];
+  const closedMirrors = new Map([["alpha", new Set([closedRef])]]);
+
+  const stub = (name, code) => writeFileSync(join(dir, name), code, "utf8");
+  stub("react.mjs", `
+    export const useEffect = (fn) => { fn(); };
+    export const useMemo = (fn) => fn();
+    export const useRef = (v) => ({ current: v });
+    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useSyncExternalStore = (_s, snap) => snap();
+    export default { createElement: () => null };
+  `);
+  stub("agentTypes.mjs", "");
+  stub("paseo.mjs", "export const updateAgent = async () => {};");
+  stub("panes.mjs", "export const getPanes = () => ({}); export const pruneRestoredTabs = () => {};");
+  stub("pinFocus.mjs", "export const exitSquadsHome = () => {}; export const getPinFocus = () => null;");
+  stub("renameAgent.mjs", "export const planAgentRename = () => null; export const renameDraftFor = () => '';");
+  stub("teams.mjs", "export const UNASSIGNED = { id: '_unassigned' }; export const getFolders = () => []; export const saveTeams = async () => {};");
+  stub("decideCounts.mjs", `
+    export const computeDecideCounts = (input) => {
+      if (!input.decisionsKnown) return { total: null, byProject: new Map() };
+      let n = input.decisions.length;
+      for (const list of input.chatOffersByProject.values()) {
+        for (const o of list) if (!o.answered) n++;
+      }
+      return { total: n, byProject: new Map() };
+    };
+  `);
+  stub("BoringDecisionDesk.mjs", "export const useDecisionKnown = () => globalThis.__m4Known ?? true; export const useOpenDecisions = () => [];");
+  stub("decideLink.mjs", "export const useRememberedChatAsks = () => new Map();");
+  stub("pinActions.mjs", "export const dismissedVersion = () => 0; export const subscribeDismissed = () => () => {}; export const isDecisionDismissed = () => false;");
+  stub("proposalCounts.mjs", "export const useProposalCounts = () => ({});");
+  stub("shellV2AttentionCounts.mjs", "export const usePublishedAttention = () => null;");
+  stub("quickwins.mjs", "export const BASE_TITLE = 'VibeSquad'; export const BUSY_DELAY_MS = 200; export const fullTime = () => ''; export const renameKeyAction = () => null; export const renameOutcome = () => null; export const tabTitle = (c) => c === null ? '(?) VibeSquad' : c > 0 ? '(' + c + ') VibeSquad' : 'VibeSquad';");
+  stub("prefs.mjs", "export const formatTimestamp = () => ''; export const usePref = () => ['rel'];");
+  stub("ui.mjs", "export const useClock = (f) => f(0);");
+  stub("chromeFont.mjs", "export const chromeGlyphStyle = () => ({});");
+  stub("closedMirrors.mjs", `
+    export const useTeamLogs = () => globalThis.__m4Logs ?? {};
+    export const useClosedMirrorRefs = () => globalThis.__m4Closed ?? new Map();
+    export const isClosedMirrorRef = (m, p, r) => Boolean(m?.get(p)?.has(r));
+    export const offerSourceRefAmbiguity = () => ({ shared: new Set(), duplicateSummary: new Set() });
+  `);
+  stub("demoFlag.mjs", "export const DEMO = false;");
+  stub("demo.mjs", "export const demoLog = () => [];");
+  stub("decisionLogic.mjs", `export { ambiguousChatAskBases, parseScopedChatAskId, scopedChatAskId } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/decisionLogic.ts")).href)};`);
+  const storeSrc = readFileSync(join(process.cwd(), "src/chatAskStore.ts"), "utf8")
+    .replace('"react"', '"./react.mjs"')
+    .replace("./closedMirrors", "./closedMirrors.mjs")
+    .replace("./decisionLogic.ts", "./decisionLogic.mjs")
+    .replace("./pinActions", "./pinActions.mjs");
+  writeFileSync(join(dir, "chatAskStore.mjs"), transformSync("chatAskStore.ts", storeSrc).code, "utf8");
+
+  const qwSrc = readFileSync(join(process.cwd(), "src/QuickWinsUi.tsx"), "utf8")
+    .replace(/from "react"/g, 'from "./react.mjs"')
+    .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
+  writeFileSync(join(dir, "QuickWinsUi.mjs"), transformSync("QuickWinsUi.tsx", qwSrc, { lang: "tsx", jsx: { runtime: "classic" } }).code, "utf8");
+
+  const { setServerChatAsks } = await import(pathToFileURL(join(dir, "chatAskStore.mjs")).href);
+  const { useAttentionTitle } = await import(pathToFileURL(join(dir, "QuickWinsUi.mjs")).href);
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { title: "", querySelector: () => null };
+  globalThis.__m4Closed = closedMirrors;
+  globalThis.__m4Known = true;
+  t.after(() => { globalThis.document = prevDoc; delete globalThis.__m4Closed; delete globalThis.__m4Known; });
+
+  setServerChatAsks(serverAsks, true, true);
+  useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
+  assert.equal(globalThis.document.title, "VibeSquad", "QuickWinsUi tab title must suppress closed logged mirror ask");
+
+  // Also check BoringHome source wires closedMirrorRefsByProject + chatAsksOk into its fallback count.
+  const homeSrc = readFileSync(join(process.cwd(), "src/BoringHome.tsx"), "utf8");
+  assert.match(homeSrc, /buildLocalChatOffersByProject\([^)]*closedMirror|fallbackClosedMirrors/, "BoringHome fallback must pass closedMirrorRefsByProject");
+  assert.match(homeSrc, /!chatAsksAuthoritative \|\| chatAsksOk/, "BoringHome fallback must honor chatAsksOk");
+});

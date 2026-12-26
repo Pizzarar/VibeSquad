@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { updateAgent } from "./paseo";
 import { getPanes, pruneRestoredTabs } from "./panes";
@@ -8,6 +8,9 @@ import { UNASSIGNED, getFolders, saveTeams, type TeamDef, type TeamView } from "
 import { computeDecideCounts } from "./decideCounts";
 import { useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
 import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useOpenChatAsks } from "./chatAskStore";
+import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { DEMO } from "./demoFlag";
+import { demoLog } from "./demo";
 import { useRememberedChatAsks } from "./decideLink";
 import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
@@ -84,14 +87,22 @@ export function useAttentionTitle(views: readonly TeamView[]) {
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
   const rememberedChatAsks = useRememberedChatAsks();
-  useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const proposalCounts = useProposalCounts();
   const published = usePublishedAttention();
+  const teamIdsKey = views.map((v) => v.team.id).join("|");
+  const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const logsByTeam = useTeamLogs(teamIds, { enabled: !published && teamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
+  const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, openDecisions, logsByTeam);
+  const chatOffersByProject = useMemo(
+    () => buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views, closedMirrorRefsByProject),
+    [serverChatAsks, rememberedChatAsks, views, closedMirrorRefsByProject, dismissedRev],
+  );
   const local = computeDecideCounts({
     decisions: openDecisions,
     views,
     folders: getFolders(),
-    chatOffersByProject: buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views),
+    chatOffersByProject,
     proposalCounts,
     decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
   });
