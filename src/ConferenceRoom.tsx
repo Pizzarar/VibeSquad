@@ -292,7 +292,7 @@ const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
 const noAnswer = (reply: Reply) => {
   const why = reply.status === "timeout" ? "it took too long"
     : reply.quotaExhausted ? "usage limit reached"
-    : plainReplyError(reply.error);
+    : plainReplyError(reply.error, reply.quotaExhausted);
   return `No answer${why ? `: ${why}` : ""}`;
 };
 const trayDrag = "application/x-vs-conference-seat";

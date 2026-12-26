@@ -19,9 +19,11 @@ export function plainSeatReason(reason?: string): string {
 }
 
 /** Why a model gave no answer, in one plain clause. The full message stays in the opened reply. */
-export function plainReplyError(error?: string): string {
+export function plainReplyError(error?: string, quotaExhausted?: boolean): string {
+  if (quotaExhausted === true) return "usage limit reached";
   const text = error?.trim() ?? "";
-  if (/quota|usage limit|rate.?limit|\b429\b|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (quotaExhausted !== false && /quota|usage limit|\bcapped\b/i.test(text)) return "usage limit reached";
+  if (/rate[ _-]?limit|\b429\b|too many requests/i.test(text)) return "busy, try again";
   if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(text)) return "it needs to be signed in again";
   if (/guest runner unavailable|ENOENT|spawn /i.test(text)) return "it could not be started";
   return text.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();

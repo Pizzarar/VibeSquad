@@ -31,7 +31,7 @@ import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, gues
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { CONFERENCE_LAST_QUOTA_FAMILIES, isModelHardDisabled, isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDER_ERROR_MAX_CHARS, capProviderOnUpstreamExit, providerFaultOf } from "./backend/runner-backend.mjs";
+import { PROVIDER_ERROR_MAX_CHARS, capProviderOnUpstreamExit, faultMatchesFamily, providerFaultOf } from "./backend/runner-backend.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
 export const MAX_OUTPUT_CHARS = 200_000;
@@ -308,40 +308,72 @@ export const GUEST_QUOTA_EXHAUSTED_CODE = "quota-exhausted";
 export const GUEST_QUOTA_EXHAUSTED_ERROR = "usage limit reached";
 const GUEST_STDERR_CLASSIFY_BYTES = 4096;
 const MAX_QUOTA_TTL_MS = 7 * 86_400_000;
+const JSON_PROPERTY_LINE_RE = /^"(?:[^"\\]|\\.)*"\s*:/;
+const NON_QUOTA_TERMINAL_FAILURE_RE = /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|socket hang up|connection (?:reset|refused|closed|aborted))\b/i;
+
+function classifySingleGuestQuotaLine(family, line, { subtype } = {}) {
+  if (!line || line.length > PROVIDER_ERROR_MAX_CHARS) return { stop: false, hit: null };
+  const fault = providerFaultOf(
+    { type: "error", message: line, ...(subtype ? { subtype: String(subtype) } : {}) },
+    { family },
+  );
+  if (!fault) {
+    if (NON_QUOTA_TERMINAL_FAILURE_RE.test(line)) return { stop: true, hit: null };
+    return { stop: false, hit: null };
+  }
+  if (fault.classification === "transient-rate-limit" || fault.kind === "region" || fault.kind === "binary-missing" || fault.kind === "upstream") {
+    return { stop: true, hit: null };
+  }
+  if (fault.classification !== "confirmed-quota-exhausted") return { stop: false, hit: null };
+  if (!faultMatchesFamily(fault, family)) return { stop: false, hit: null };
+  const ttlMs = fault.kind === "quota" && fault.resetParsed && Number.isFinite(fault.ttlMs) && fault.ttlMs > 0
+    ? Math.min(fault.ttlMs, MAX_QUOTA_TTL_MS)
+    : null;
+  return {
+    stop: true,
+    hit: {
+      code: GUEST_QUOTA_EXHAUSTED_CODE,
+      error: GUEST_QUOTA_EXHAUSTED_ERROR,
+      ttlMs,
+      faultKind: fault.kind,
+      ...(Array.isArray(fault.families) ? { families: [...fault.families] } : {}),
+    },
+  };
+}
+
+function classifyQuotaLines(family, lines, opts) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line || line.length > PROVIDER_ERROR_MAX_CHARS) continue;
+    if (JSON_PROPERTY_LINE_RE.test(line)) continue;
+    const { stop, hit } = classifySingleGuestQuotaLine(family, line, opts);
+    if (hit) return hit;
+    if (stop) return null;
+  }
+  return null;
+}
 
 /**
  * Classify a failed run's error-channel message using the runner's providerFaultOf classifier.
- * Returns { code: "quota-exhausted", error: "usage limit reached", ttlMs } only for confirmed
- * quota/plan/balance exhaustion (never transient 429 / rate limits, task error_* subtypes, or prose).
- * Raw message text never leaves this function.
+ * Classifies each line on its own, newest first, never as a joined multi-line block.
+ * Returns { code: "quota-exhausted", error: "usage limit reached", ttlMs, faultKind, families? } only for confirmed
+ * quota/plan/balance exhaustion matching this seat's family (never transient 429 / rate limits, task error_* subtypes,
+ * retry fragments behind another failure, or prose). Raw message text never leaves this function.
  */
 export function classifyGuestQuotaError(family, message, { subtype } = {}) {
   if (typeof message !== "string") return null;
   const trimmed = message.trim();
-  if (!trimmed) return null;
-  const fault = providerFaultOf(
-    { type: "error", message: trimmed, ...(subtype ? { subtype: String(subtype) } : {}) },
-    { family },
-  );
-  if (fault?.classification !== "confirmed-quota-exhausted") return null;
-  const ttlMs = fault.resetParsed && Number.isFinite(fault.ttlMs) && fault.ttlMs > 0
-    ? Math.min(fault.ttlMs, MAX_QUOTA_TTL_MS)
-    : null;
-  return { code: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR, ttlMs };
+  if (!trimmed || trimmed.length > PROVIDER_ERROR_MAX_CHARS) return null;
+  const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  return classifyQuotaLines(family, lines, { subtype });
 }
 
 function classifyGuestQuotaStderr(family, raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed.length <= PROVIDER_ERROR_MAX_CHARS) return classifyGuestQuotaError(family, trimmed);
   const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(-20);
-  for (const line of lines) {
-    if (line.length > PROVIDER_ERROR_MAX_CHARS) continue;
-    const hit = classifyGuestQuotaError(family, line);
-    if (hit) return hit;
-  }
-  return null;
+  return classifyQuotaLines(family, lines);
 }
 
 /** True when a guest run error string indicates confirmed quota / plan exhaustion (never transient 429 / rate limit). */
@@ -349,32 +381,39 @@ export const isGuestQuotaError = (error, family) => Boolean(classifyGuestQuotaEr
 
 /**
  * Record a provider quota refusal observed during a conference/council guest run. Reuses capProviderOnUpstreamExit
- * (keepLonger, seat: true so raw error text never leaks into caps/metrics). Skips disk writes when the caller disabled
- * disk caps without specifying a cappedProvidersPath. Returns true only for confirmed quota exhaustion.
+ * (keepLonger, seat: true so raw error text never leaks into caps/metrics), preserving the fault's own family scope
+ * and unconfirmed-balance policy. Skips disk writes when the caller disabled disk caps without specifying
+ * cappedProvidersPath. Returns true only for confirmed quota/balance exhaustion for this seat's family.
  */
-export function recordGuestQuotaRefusal(seat, error, { capOpts = {}, baseHome, errorCode, quotaTtlMs } = {}) {
+export function recordGuestQuotaRefusal(seat, error, { capOpts = {}, baseHome, errorCode, quotaTtlMs, quotaKind, quotaFamilies } = {}) {
   if (!seat?.provider) return false;
   const family = spawnFamily(seat.provider, seat.model);
   let ttlMs = null;
+  let faultKind = quotaKind ?? null;
   if (errorCode === GUEST_QUOTA_EXHAUSTED_CODE) {
+    if (Array.isArray(quotaFamilies) && !quotaFamilies.includes(family)) return false;
     ttlMs = Number.isFinite(quotaTtlMs) && quotaTtlMs > 0 ? Math.min(quotaTtlMs, MAX_QUOTA_TTL_MS) : null;
   } else {
     const hit = classifyGuestQuotaError(family, error);
     if (!hit) return false;
     ttlMs = hit.ttlMs;
+    faultKind = hit.faultKind;
   }
   if (capOpts.ignoreDiskCaps === true && !capOpts.cappedProvidersPath) return true;
   const capReadOpts = {
     ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
     ...(baseHome && !capOpts.baseHome ? { baseHome } : capOpts.baseHome ? { baseHome: capOpts.baseHome } : {}),
   };
-  // Pass only fixed synthetic text (never raw provider output) so capProviderOnUpstreamExit writes a lapsing cap
-  // with the parsed reset duration when known.
-  const syntheticMsg = ttlMs
-    ? `${GUEST_QUOTA_EXHAUSTED_ERROR}. Resets in ${Math.ceil(ttlMs / 1000)}s`
-    : GUEST_QUOTA_EXHAUSTED_ERROR;
+  // Pass only fixed synthetic text (never raw provider output) so capProviderOnUpstreamExit keeps the fault's own
+  // kind (e.g. unconfirmed balance vs quota) and parsed reset duration when known.
+  const syntheticMsg = faultKind === "balance"
+    ? "insufficient balance"
+    : ttlMs
+      ? `${GUEST_QUOTA_EXHAUSTED_ERROR}. Resets in ${Math.ceil(ttlMs / 1000)}s`
+      : GUEST_QUOTA_EXHAUSTED_ERROR;
   capProviderOnUpstreamExit(family, { type: "error", message: syntheticMsg }, {
     seat: true,
+    ...(Number.isFinite(capOpts.now) ? { now: capOpts.now } : {}),
     cap: (p, on, o) => setProviderCapped(p, on, { ...o, ...capReadOpts }),
     readCaps: () => readCappedProviders({ ...capReadOpts, useDiskCaps: true }),
     log: () => {},
@@ -574,7 +613,13 @@ const withQuotaCode = (out, family, errorMessage, subtype) => {
   if (!out.isError || !errorMessage) return out;
   const hit = classifyGuestQuotaError(family, errorMessage, { subtype });
   if (!hit) return out;
-  return { ...out, errorCode: hit.code, ...(hit.ttlMs ? { quotaTtlMs: hit.ttlMs } : {}) };
+  return {
+    ...out,
+    errorCode: hit.code,
+    ...(hit.ttlMs ? { quotaTtlMs: hit.ttlMs } : {}),
+    ...(hit.faultKind ? { quotaKind: hit.faultKind } : {}),
+    ...(hit.families ? { quotaFamilies: hit.families } : {}),
+  };
 };
 
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
@@ -875,31 +920,53 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     return await new Promise((resolve, reject) => {
       const out = guestOutputBuffer();
       let stderrBytes = 0;
+      let stderrTailLen = 0;
       let stderrChunks = [];
-      abort = () => { stderrChunks = []; reject(signal.reason); killTree(child); };
+      const dropStderr = () => { stderrChunks = []; stderrTailLen = 0; };
+      abort = () => { dropStderr(); reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) return abort(); // never wait on a run whose stop already fired
       child.stdout?.on("data", chunk => {
         if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
       // idea-2923 M2: stderr is never returned, stored or logged (it can hold local paths or credential metadata).
-      // Keep only a tiny bounded buffer in memory to classify a failed exit into a fixed code (e.g. quota-exhausted),
+      // Keep only the last 4 KB in memory to classify a failed exit into a fixed code (e.g. quota-exhausted),
       // then drop it immediately.
       child.stderr?.on("data", d => {
-        const size = Buffer.byteLength(d);
-        if (stderrBytes < GUEST_STDERR_CLASSIFY_BYTES) {
-          const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
-          stderrChunks.push(buf.subarray(0, GUEST_STDERR_CLASSIFY_BYTES - stderrBytes));
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        stderrBytes += buf.length;
+        if (buf.length === 0) return;
+        if (buf.length >= GUEST_STDERR_CLASSIFY_BYTES) {
+          stderrChunks = [Buffer.from(buf.subarray(buf.length - GUEST_STDERR_CLASSIFY_BYTES))];
+          stderrTailLen = GUEST_STDERR_CLASSIFY_BYTES;
+          return;
         }
-        stderrBytes += size;
+        stderrChunks.push(buf);
+        stderrTailLen += buf.length;
+        while (stderrTailLen > GUEST_STDERR_CLASSIFY_BYTES && stderrChunks.length) {
+          const overflow = stderrTailLen - GUEST_STDERR_CLASSIFY_BYTES;
+          const head = stderrChunks[0];
+          if (head.length <= overflow) {
+            stderrChunks.shift();
+            stderrTailLen -= head.length;
+          } else {
+            stderrChunks[0] = head.subarray(overflow);
+            stderrTailLen -= overflow;
+          }
+        }
       });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
         const chunks = stderrChunks;
-        stderrChunks = [];
+        const truncated = stderrBytes > GUEST_STDERR_CLASSIFY_BYTES;
+        dropStderr();
         if (code === 0) return resolve(out.text());
-        const stderrText = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+        let stderrText = chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+        if (truncated) {
+          const nl = stderrText.indexOf("\n");
+          stderrText = nl >= 0 ? stderrText.slice(nl + 1) : "";
+        }
         let quota = classifyGuestQuotaStderr(family, stderrText);
         if (!quota) {
           const ev = extractGuestErrorEvent(out.text(), imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind);
@@ -910,6 +977,8 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
           const err = new Error(quota.error);
           err.errorCode = quota.code;
           if (quota.ttlMs) err.quotaTtlMs = quota.ttlMs;
+          if (quota.faultKind) err.quotaKind = quota.faultKind;
+          if (quota.families) err.quotaFamilies = quota.families;
           return reject(err);
         }
         reject(new Error(guestExitError(code)));
@@ -1023,7 +1092,7 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     // images/imageSpec are only ever set for a cli seat (getGuestImageSpec requires kind "cli"); acp and http never get them.
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
       ...(kind === "cli" && { images, imageSpec, capOpts, family }),
-      ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
+      ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, classifyError: raw => classifyGuestQuotaStderr(family, raw), log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
     const parserKind = imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind;
     const parsed = parseGuestOutput(text, parserKind, { family });
@@ -1037,6 +1106,8 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
       return {
         ok: false, dispatched, errorCode: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR,
         ...(parsed.quotaTtlMs ? { quotaTtlMs: parsed.quotaTtlMs } : {}),
+        ...(parsed.quotaKind ? { quotaKind: parsed.quotaKind } : {}),
+        ...(parsed.quotaFamilies ? { quotaFamilies: parsed.quotaFamilies } : {}),
         ms: Date.now() - started, ...(meter && { usageRecorded: true }),
       };
     }
@@ -1050,15 +1121,19 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
       return {
         ok: false, dispatched, timedOut: false, errorCode: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR,
         ...(e.quotaTtlMs ? { quotaTtlMs: e.quotaTtlMs } : {}),
+        ...(e.quotaKind ? { quotaKind: e.quotaKind } : {}),
+        ...(Array.isArray(e.quotaFamilies) ? { quotaFamilies: e.quotaFamilies } : {}),
         ms: Date.now() - started,
       };
     }
     if (!timedOut && kind === "acp" && typeof e?.message === "string") {
-      const hit = classifyGuestQuotaError(family, e.message);
+      const hit = classifyGuestQuotaStderr(family, e.message);
       if (hit) {
         return {
           ok: false, dispatched, timedOut: false, errorCode: hit.code, error: hit.error,
           ...(hit.ttlMs ? { quotaTtlMs: hit.ttlMs } : {}),
+          ...(hit.faultKind ? { quotaKind: hit.faultKind } : {}),
+          ...(hit.families ? { quotaFamilies: hit.families } : {}),
           ms: Date.now() - started,
         };
       }
@@ -1208,9 +1283,11 @@ export function createCouncilAsk(opts = {}) {
           : parsed.errorCode === GUEST_QUOTA_EXHAUSTED_CODE ? GUEST_QUOTA_EXHAUSTED_CODE : undefined)
         : undefined;
       const quotaTtlMs = status === "error" ? (res?.quotaTtlMs ?? parsed.quotaTtlMs) : undefined;
+      const quotaKind = status === "error" ? (res?.quotaKind ?? parsed.quotaKind) : undefined;
+      const quotaFamilies = status === "error" ? (res?.quotaFamilies ?? parsed.quotaFamilies) : undefined;
       let quotaExhausted = false;
       if (status === "error" && (error || errorCode)) {
-        quotaExhausted = recordGuestQuotaRefusal(seat, error, { capOpts, baseHome: opts.baseHome, errorCode, quotaTtlMs });
+        quotaExhausted = recordGuestQuotaRefusal(seat, error, { capOpts, baseHome: opts.baseHome, errorCode, quotaTtlMs, quotaKind, quotaFamilies });
         if (quotaExhausted) error = GUEST_QUOTA_EXHAUSTED_ERROR;
       }
       const record = {

@@ -16,12 +16,15 @@ import {
 import {
   GUEST_QUOTA_EXHAUSTED_CODE,
   GUEST_QUOTA_EXHAUSTED_ERROR,
+  classifyGuestQuotaError,
   clearGuestCliVersionCache,
   createCouncilAsk,
   guestSeats,
+  recordGuestQuotaRefusal,
   runGuestSeat,
   withLastQuota,
 } from "../server/council-ask.mjs";
+import { BALANCE_FIRST_TTL_MS } from "../server/backend/runner-backend.mjs";
 import { createConferenceRoom } from "../server/conference-room.mjs";
 import { shadowSeat } from "../server/shadow-review.mjs";
 import { plainSeatReason } from "../src/conferenceRoomLogic.ts";
@@ -584,5 +587,175 @@ test("Part A: missing CLI binary is distinct from unreadable so transient auto-r
   } finally {
     clearGuestCliVersionCache();
     rmSync(emptyBin, { recursive: true, force: true });
+  }
+});
+
+test("M1: stderr is classified line-by-line newest-first, never as a joined block or stale retry fragment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-m1-lines-"));
+  const cappedPath = join(dir, "capped-providers.json");
+  const capOpts = {
+    disabledProviders: [],
+    cappedProvidersPath: cappedPath,
+    useDiskCaps: true,
+    guestCliVersion: () => "codex-cli 0.177.3",
+    usageProviders: [usageAt("codex", 98), usageAt("claude", 98), usageAt("antigravity-cli", 98)],
+  };
+  const notExhaustedCases = [
+    ["codex", "gpt-6.2-sol", "note: upgrade to 0.180\nerror: 429 Too Many Requests"],
+    ["claude", "claude-sonnet-5-5", "stream error: 429; retrying\nThe daily summary job failed"],
+    [
+      "antigravity-cli",
+      "gemini-4-neon",
+      [
+        "{",
+        '  "error": {',
+        '    "code": 429,',
+        '    "message": "Resource has been exhausted (e.g. check quota).",',
+        '    "status": "RESOURCE_EXHAUSTED"',
+        "  }",
+        "}",
+        "Error: read ECONNRESET",
+      ].join("\n"),
+    ],
+    // Long stderr: older quota line followed by newer transient 429 must not cap.
+    [
+      "codex",
+      "gpt-6.2-sol",
+      `${CODEX_PLACEHOLDER}\n${"debug line padding\n".repeat(30)}error: 429 Too Many Requests`,
+    ],
+  ];
+  try {
+    await withFakeHome(dir, async () => {
+      for (const [provider, model, stderr] of notExhaustedCases) {
+        if (stderr.length <= 400) {
+          assert.equal(classifyGuestQuotaError(provider, stderr), null, `direct classify not exhausted: ${provider}`);
+        }
+        const res = await runGuestSeat(
+          { provider, model },
+          {
+            prompt: "hello",
+            capOpts: withLastQuota(capOpts),
+            baseHome: dir,
+            spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr })),
+          },
+        );
+        assert.equal(res.ok, false, provider);
+        assert.equal(res.errorCode, undefined, `${provider} must not classify as quota-exhausted`);
+        assert.equal(res.error, "guest CLI exited with code 1", `${provider} must withhold raw stderr`);
+      }
+
+      // Long stderr: older transient 429 followed by newer Gemini TerminalQuotaError MUST classify as exhausted.
+      const gemLong = await runGuestSeat(
+        { provider: "antigravity-cli", model: "gemini-4-neon" },
+        {
+          prompt: "hello",
+          capOpts: withLastQuota(capOpts),
+          baseHome: dir,
+          spawnImpl: fakeCliSpawn(() => ({
+            code: 1,
+            stderr: `error: 429 Too Many Requests\n${"debug line padding\n".repeat(30)}TerminalQuotaError: quota exhausted`,
+          })),
+        },
+      );
+      assert.equal(gemLong.ok, false);
+      assert.equal(gemLong.errorCode, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(gemLong.error, GUEST_QUOTA_EXHAUSTED_ERROR);
+
+      // Direct checks keep real wordings passing for Claude, Codex, Gemini TerminalQuotaError, Grok.
+      assert.equal(classifyGuestQuotaError("claude", CLAUDE_SAMPLE)?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(classifyGuestQuotaError("codex", CODEX_PLACEHOLDER)?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(classifyGuestQuotaError("antigravity-cli", "TerminalQuotaError: exhausted")?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(classifyGuestQuotaError("grok-sub", "You've hit the weekly limit")?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L1: CLI stderr keeps the last 4 KB (not the first) for classification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-l1-tail-"));
+  const cappedPath = join(dir, "capped-providers.json");
+  const capOpts = {
+    disabledProviders: [],
+    cappedProvidersPath: cappedPath,
+    useDiskCaps: true,
+    guestCliVersion: () => "codex-cli 0.177.3",
+    usageProviders: [usageAt("claude", 98)],
+  };
+  try {
+    await withFakeHome(dir, async () => {
+      const preamble = `${"warning: verbose startup line\n".repeat(200)}`; // > 5 KB
+      assert.ok(Buffer.byteLength(preamble) > 4096);
+      const lateHit = await runGuestSeat(
+        { provider: "claude", model: "claude-sonnet-5-5" },
+        {
+          prompt: "hello",
+          capOpts: withLastQuota(capOpts),
+          baseHome: dir,
+          spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr: `${preamble}${CLAUDE_SAMPLE} ${SECRET_SENTINEL}` })),
+        },
+      );
+      assert.equal(lateHit.ok, false);
+      assert.equal(lateHit.errorCode, GUEST_QUOTA_EXHAUSTED_CODE);
+      assert.equal(lateHit.error, GUEST_QUOTA_EXHAUSTED_ERROR);
+      assert.doesNotMatch(JSON.stringify(lateHit), new RegExp(SECRET_SENTINEL));
+
+      const oldHitEvicted = await runGuestSeat(
+        { provider: "claude", model: "claude-sonnet-5-5" },
+        {
+          prompt: "hello",
+          capOpts: withLastQuota(capOpts),
+          baseHome: dir,
+          spawnImpl: fakeCliSpawn(() => ({ code: 1, stderr: `${CLAUDE_SAMPLE}\n${preamble}unrelated failure` })),
+        },
+      );
+      assert.equal(oldHitEvicted.ok, false);
+      assert.equal(oldHitEvicted.errorCode, undefined);
+      assert.equal(oldHitEvicted.error, "guest CLI exited with code 1");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L3: recordGuestQuotaRefusal keeps fault family scope and unconfirmed-balance policy", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-l3-policy-"));
+  const cappedPath = join(dir, "capped-providers.json");
+  const capOpts = { cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW };
+  try {
+    // 1) Notice belonging to another family must NOT classify or cap this seat's family.
+    const claudeSeat = { provider: "claude", model: "claude-sonnet-5-5" };
+    const codexSeat = { provider: "codex", model: "gpt-6.2-sol" };
+    assert.equal(classifyGuestQuotaError("claude", "⚠ Third-party quota reached. Please switch to Gemini models. Resets in 3h."), null);
+    assert.equal(recordGuestQuotaRefusal(claudeSeat, "⚠ Third-party quota reached. Please switch to Gemini models. Resets in 3h.", { capOpts }), false);
+    assert.equal(recordGuestQuotaRefusal(codexSeat, CLAUDE_SAMPLE, { capOpts }), false);
+    assert.equal(recordGuestQuotaRefusal(claudeSeat, "You've hit the weekly limit", { capOpts }), false);
+    assert.equal(
+      recordGuestQuotaRefusal(claudeSeat, GUEST_QUOTA_EXHAUSTED_ERROR, {
+        capOpts,
+        errorCode: GUEST_QUOTA_EXHAUSTED_CODE,
+        quotaFamilies: ["antigravity-cli", "agy-claude"],
+      }),
+      false,
+    );
+    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+
+    // 2) Balance fault keeps unconfirmed-balance policy (10 min cap, unconfirmed reason), not 30-min quota cap.
+    const hit = classifyGuestQuotaError("codex", `credit balance is too low ${SECRET_SENTINEL}`);
+    assert.equal(hit?.code, GUEST_QUOTA_EXHAUSTED_CODE);
+    assert.equal(hit?.faultKind, "balance");
+    assert.equal(hit?.ttlMs, null);
+    assert.equal(
+      recordGuestQuotaRefusal(codexSeat, `credit balance is too low ${SECRET_SENTINEL}`, { capOpts }),
+      true,
+    );
+    const caps = readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW });
+    assert.ok(caps.codex, "codex capped");
+    assert.equal(caps.codex.resetsAt, NOW + BALANCE_FIRST_TTL_MS, "unconfirmed balance cap is 10 min, not 30 min");
+    assert.match(caps.codex.reason, /^insufficient balance \(unconfirmed\):/);
+    assert.doesNotMatch(caps.codex.reason, new RegExp(SECRET_SENTINEL));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

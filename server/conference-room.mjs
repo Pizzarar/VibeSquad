@@ -360,7 +360,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
   }
 
   const parsed = council.parseGuestOutput(result?.ok ? result.text : "", result?.parserKind, { family: spawnFamily(seat.provider, seat.model) });
-  const { text, isError, errorCode: parsedErrorCode, quotaTtlMs: parsedQuotaTtlMs, ...usage } = parsed;
+  const { text, isError, errorCode: parsedErrorCode, quotaTtlMs: parsedQuotaTtlMs, quotaKind: parsedQuotaKind, quotaFamilies: parsedQuotaFamilies, ...usage } = parsed;
   const status = result?.timedOut || timer.signal.aborted ? "timeout"
     : result?.ok && !isError && text.trim() ? "ok" : "error";
   const visible = status === "ok" ? text : "";
@@ -376,12 +376,16 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
         ? council.GUEST_QUOTA_EXHAUSTED_CODE
         : undefined;
     const quotaTtlMs = result?.quotaTtlMs ?? parsedQuotaTtlMs;
-    reply.error = errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
+    const quotaKind = result?.quotaKind ?? parsedQuotaKind;
+    const quotaFamilies = result?.quotaFamilies ?? parsedQuotaFamilies;
+    const rawError = errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE
       ? council.GUEST_QUOTA_EXHAUSTED_ERROR
       : String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
-    if (council.recordGuestQuotaRefusal(seat, reply.error, { capOpts: council.withLastQuota(opts.capOpts), baseHome: opts.baseHome, errorCode, quotaTtlMs })) {
+    if (council.recordGuestQuotaRefusal(seat, rawError, { capOpts: council.withLastQuota(opts.capOpts), baseHome: opts.baseHome, errorCode, quotaTtlMs, quotaKind, quotaFamilies })) {
       reply.quotaExhausted = true;
       reply.error = council.GUEST_QUOTA_EXHAUSTED_ERROR;
+    } else {
+      reply.error = errorCode === council.GUEST_QUOTA_EXHAUSTED_CODE ? "guest run failed" : rawError;
     }
   }
   if (images) reply.images = replyImages(result, images.length);

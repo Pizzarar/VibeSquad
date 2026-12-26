@@ -66,6 +66,13 @@ test("models that can't join fold into one line, grouped by reason", () => {
 test("a failed reply and a refused start say why in plain words", () => {
   assert.equal(plainReplyError("error: Individual quota reached. Please upgrade your subscription.\nAGY_ERROR"), "usage limit reached");
   assert.equal(plainReplyError("error: socket closed\nstack"), "socket closed");
+  assert.equal(plainReplyError("429 Too Many Requests", false), "busy, try again");
+  assert.equal(plainReplyError("rate limit exceeded", false), "busy, try again");
+  assert.equal(plainReplyError("429 RESOURCE_EXHAUSTED: Quota exceeded", false), "busy, try again");
+  assert.equal(plainReplyError("429 Too Many Requests"), "busy, try again");
+  assert.equal(plainReplyError("rate limit exceeded"), "busy, try again");
+  assert.equal(plainReplyError("provider stopped", true), "usage limit reached");
+  assert.equal(plainReplyError("guest CLI exited with code 1", false), "guest CLI exited with code 1");
   assert.equal(plainReplyError(undefined), "");
   assert.equal(plainRoomError("seat unavailable (capped)"), "one of the models can’t answer right now (usage limit reached).");
   assert.equal(plainRoomError("anything else"), "anything else");
