@@ -6322,7 +6322,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (entry.droppedInputs?.length) {
             const fwdText = `[Forwarded late message(s) sent to ${deadId} during archive]\n${entry.droppedInputs.join("\n\n").slice(0, 4000)}`;
             try {
-              await paseo.agents.ref(priorNow.id).send(fwdText, { serverPing: true });
+              // Bug707 L5: forward late messages without serverPing: true so they are delivered as normal messages.
+              await paseo.agents.ref(priorNow.id).send(fwdText);
             } catch {
               await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) was already continued on ${priorNow.id}, but late message(s) arrived during archive and could not be forwarded:\n${defangPromptFences(entry.droppedInputs.join("\n\n").slice(0, 2000))}`);
             }
@@ -6578,7 +6579,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       if (anyRetryNeeded) {
         schedulePendingContextRecoveryRetry(paseo);
-      } else {
+      } else if (Object.keys(readPendingContextResumes()).length === 0) {
+        // Bug707 L1: only clear the retry timer when the pending file is empty after re-reading.
         pendingContextRecoveryAttempts = 0;
         clearPendingContextRecoveryTimer();
       }
@@ -6593,6 +6595,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return run;
     }
 
+    function isCarryableUserMessage(item: any): boolean {
+      if (item?.type !== "user_message") return false;
+      // Bug707 L2: skip server pings and background wakes.
+      if (item.serverPing === true) return false;
+      const origin = String(item.origin ?? "").trim().toLowerCase();
+      if (origin === "bg-wake" || origin === "background-wake" || origin === "server" || origin === "server-ping") return false;
+      return typeof item.text === "string" && item.text.trim().length > 0;
+    }
+
     function extractMessagesAfterWrapUp(
       tlEntries: any[],
       afterSeq: number | null,
@@ -6603,9 +6614,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (afterSeq !== null) {
         for (const e of tlEntries) {
           const seq = e?.seqStart ?? e?.seqEnd;
-          if (typeof seq === "number" && Number.isFinite(seq) && seq > afterSeq && e?.item?.type === "user_message") {
-            const t = typeof e.item.text === "string" ? e.item.text.trim() : "";
-            if (t) msgs.push(t);
+          if (typeof seq === "number" && Number.isFinite(seq) && seq > afterSeq && isCarryableUserMessage(e?.item)) {
+            msgs.push(e.item.text.trim());
           }
         }
         return msgs;
@@ -6621,7 +6631,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (cut < 0) return [];
       for (let i = cut + 1; i < tlEntries.length; i++) {
         const it = tlEntries[i]?.item;
-        if (it?.type === "user_message" && typeof it.text === "string" && it.text.trim()) {
+        if (isCarryableUserMessage(it)) {
           msgs.push(it.text.trim());
         }
       }
@@ -6723,6 +6733,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (fresh?.archivedAt) return { handled: true };
         if (fresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: false };
         if (isWorkerBusy(fresh) || fresh?.status === "cancelled" || fresh?.status === "closed") return { handled: false };
+        // Bug707 L3: re-read timeline tail at fresh check and confirm the last assistant message is still the wrap-up line.
+        const freshTl = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: 20 }).catch(() => null))?.entries;
+        if (Array.isArray(freshTl)) {
+          let freshLast = "";
+          for (let i = freshTl.length - 1; i >= 0; i--) {
+            const it = freshTl[i]?.item;
+            if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
+              freshLast = it.text.trim();
+              break;
+            }
+          }
+          if (freshLast !== rawLast) return { handled: false };
+          if (extractMessagesAfterWrapUp(freshTl, wrapUpSeq, rawLast).length > 0) return { handled: false };
+        }
         const fromProvider = String(fresh?.provider ?? me?.provider ?? agent?.provider ?? "").trim();
         const fromModel = String(fresh?.model ?? me?.model ?? agent?.model ?? "").trim();
         if (!fromProvider) return await fallbackToLead("no-provider");

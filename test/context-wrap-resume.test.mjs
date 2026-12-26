@@ -2140,3 +2140,182 @@ test("2067-33: Bug707 M3 — missing agent or 404 label stops retrying; fallback
     hostD.dispose();
   }
 });
+
+test("2067-34: Bug707 L1/L2/L3/L5/L6 — no timer cancel, skip server pings/bg wakes, fresh tail check blocks, forward late msg to existing successor without serverPing (and lead fallback)", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+
+  // (a) L2: serverPing and bg-wake user_messages after wrap-up are ignored (neither block resume nor leak into brief).
+  const wL2 = makeWorker("rn-b707-l2");
+  setGuardMarks({ "rn-b707-l2": { soft: new Date().toISOString() } });
+  const tlL2 = [
+    ...mkTimeline(ORIG_PROMPT, HANDOFF_NOTE),
+    { seqStart: 4, seqEnd: 4, item: { type: "user_message", text: "SERVER_PING_IGNORE_ME", serverPing: true } },
+    { seqStart: 5, seqEnd: 5, item: { type: "user_message", text: "BG_WAKE_IGNORE_ME", origin: "bg-wake" } },
+  ];
+  const backendL2 = makeFakeBackend({ agents: [lead, wL2], timelines: { "rn-b707-l2": tlL2 } });
+  const hostL2 = await createRunnerHookHost(backendL2, { startWatcher: false });
+  try {
+    await hostL2.emit("agent.turn_ended", { agent: wL2, turnId: "t-l2", outcome: { kind: "completed" } });
+    assert.equal(backendL2.created.length, 1, "server pings and bg wakes must not block auto-resume");
+    assert.ok(!backendL2.created[0].prompt.includes("SERVER_PING_IGNORE_ME"), "server ping must not be carried as late message");
+    assert.ok(!backendL2.created[0].prompt.includes("BG_WAKE_IGNORE_ME"), "bg wake must not be carried as late message");
+  } finally {
+    hostL2.dispose();
+  }
+
+  // (b) L6: real user_message already after wrap-up blocks resume.
+  const wBlock = makeWorker("rn-b707-l6-block");
+  setGuardMarks({ "rn-b707-l6-block": { soft: new Date().toISOString() } });
+  const tlBlock = [
+    ...mkTimeline(ORIG_PROMPT, HANDOFF_NOTE),
+    { seqStart: 4, seqEnd: 4, item: { type: "user_message", text: "Wait, do one more thing", senderId: lead.id } },
+  ];
+  const backendBlock = makeFakeBackend({ agents: [lead, wBlock], timelines: { "rn-b707-l6-block": tlBlock } });
+  const hostBlock = await createRunnerHookHost(backendBlock, { startWatcher: false });
+  try {
+    await hostBlock.emit("agent.turn_ended", { agent: wBlock, turnId: "t-l6-b", outcome: { kind: "completed" } });
+    assert.equal(backendBlock.created.length, 0, "user_message after wrap-up must block resume");
+    assert.equal(backendBlock.archived.length, 0, "must not archive when user_message after wrap-up exists");
+  } finally {
+    hostBlock.dispose();
+  }
+
+  // (c) L3: a newer assistant_message appears before the fresh check -> fresh tail re-read aborts resume.
+  const wL3 = makeWorker("rn-b707-l3");
+  setGuardMarks({ "rn-b707-l3": { soft: new Date().toISOString() } });
+  const tlL3 = mkTimeline(ORIG_PROMPT, HANDOFF_NOTE);
+  let getCallsL3 = 0;
+  const backendL3 = makeFakeBackend({ agents: [lead, wL3], timelines: { "rn-b707-l3": tlL3 } });
+  const origGetL3 = backendL3.getAgent.bind(backendL3);
+  backendL3.getAgent = async (id) => {
+    if (id === "rn-b707-l3") {
+      getCallsL3++;
+      // Second getAgent is the fresh check after gatherWorktreeResumeState: simulate a newer turn having completed.
+      if (getCallsL3 === 2) {
+        tlL3.push({ seqStart: 4, seqEnd: 4, item: { type: "assistant_message", text: "PASS: actually finished everything!" }, turnEnd: true });
+      }
+    }
+    return origGetL3(id);
+  };
+  const hostL3 = await createRunnerHookHost(backendL3, { startWatcher: false });
+  try {
+    await hostL3.emit("agent.turn_ended", { agent: wL3, turnId: "t-l3", outcome: { kind: "completed" } });
+    assert.equal(backendL3.created.length, 0, "newer assistant_message at fresh check must block resume");
+    assert.equal(backendL3.archived.length, 0, "must not archive when last assistant message changed");
+  } finally {
+    hostL3.dispose();
+  }
+
+  // (d) L5 + L6: late message in real window between fresh check and archive + existing successor -> forwarded WITHOUT serverPing: true.
+  const lateMsg = "Late follow-up for successor";
+  const wFwd = makeWorker("rn-b707-l5-fwd");
+  setGuardMarks({ "rn-b707-l5-fwd": { soft: new Date().toISOString() } });
+  const tlFwd = mkTimeline(ORIG_PROMPT, HANDOFF_NOTE);
+  const backendFwd = makeFakeBackend({
+    agents: [lead, wFwd],
+    timelines: { "rn-b707-l5-fwd": tlFwd },
+    onArchive: (b) => {
+      tlFwd.push({ seqStart: 4, seqEnd: 4, item: { type: "user_message", text: lateMsg, senderId: lead.id } });
+      b.agents.set("rn-existing-l5", makeWorker("rn-existing-l5", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-b707-l5-fwd" } }));
+    },
+  });
+  const hostFwd = await createRunnerHookHost(backendFwd, { startWatcher: false });
+  try {
+    await hostFwd.emit("agent.turn_ended", { agent: wFwd, turnId: "t-l5-1", outcome: { kind: "completed" } });
+    assert.equal(backendFwd.created.length, 0, "must not spawn duplicate when successor exists");
+    const fwdCall = backendFwd.sent.find((m) => m.id === "rn-existing-l5");
+    assert.ok(fwdCall && fwdCall.text.includes(lateMsg), "late message must be forwarded to existing successor");
+    assert.notEqual(fwdCall.opts?.serverPing, true, "forwarded late message must NOT be marked as serverPing");
+  } finally {
+    hostFwd.dispose();
+  }
+
+  // (e) L6: forwarding to existing successor fails -> lead receives fallback ping with the late message.
+  const wFwdFail = makeWorker("rn-b707-l5-fail");
+  setGuardMarks({ "rn-b707-l5-fail": { soft: new Date().toISOString() } });
+  const tlFwdFail = mkTimeline(ORIG_PROMPT, HANDOFF_NOTE);
+  const backendFwdFail = makeFakeBackend({
+    agents: [lead, wFwdFail],
+    timelines: { "rn-b707-l5-fail": tlFwdFail },
+    onArchive: (b) => {
+      tlFwdFail.push({ seqStart: 4, seqEnd: 4, item: { type: "user_message", text: lateMsg, senderId: lead.id } });
+      b.agents.set("rn-existing-fail", makeWorker("rn-existing-fail", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-b707-l5-fail" } }));
+    },
+  });
+  const origSendFail = backendFwdFail.sendAgentPrompt.bind(backendFwdFail);
+  backendFwdFail.sendAgentPrompt = async (id, text, opts) => {
+    if (id === "rn-existing-fail") throw new Error("successor unreachable");
+    return origSendFail(id, text, opts);
+  };
+  const hostFwdFail = await createRunnerHookHost(backendFwdFail, { startWatcher: false });
+  try {
+    await hostFwdFail.emit("agent.turn_ended", { agent: wFwdFail, turnId: "t-l5-2", outcome: { kind: "completed" } });
+    const leadPing = backendFwdFail.sent.find((m) => m.id === lead.id);
+    assert.ok(leadPing && leadPing.text.includes(lateMsg), "lead must receive late message when forwarding to existing successor fails");
+  } finally {
+    hostFwdFail.dispose();
+  }
+
+  // (f) L1: recovery run that succeeds on entry A must NOT cancel retry timer scheduled by another path for entry B.
+  const wL1A = makeWorker("rn-b707-l1-a", { archivedAt: new Date().toISOString() });
+  const wL1B = makeWorker("rn-b707-l1-b");
+  setGuardMarks({ "rn-b707-l1-b": { soft: new Date().toISOString() } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-b707-l1-a": {
+      deadId: "rn-b707-l1-a",
+      turnId: "t-l1-a",
+      where: { team: "vibesquad", lane: "bug-chaser" },
+      title: "Worker-rn-b707-l1-a",
+      cwd: LINKED_WT,
+      worktreePath: LINKED_WT,
+      profileName: "Implement",
+      fromProvider: "claude",
+      fromModel: "claude-opus-5-5",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Implement", "vs.parent": "rn-lead" },
+      depth: 0,
+      nextStep: "finish",
+      rawLast: HANDOFF_NOTE,
+      originalPrompt: ORIG_PROMPT,
+      createdAt: Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 60_000,
+    },
+  }));
+  let failLeadB = true;
+  let triggeredB = false;
+  let hostL1 = null;
+  const backendL1 = makeFakeBackend({
+    agents: [lead, wL1A, wL1B],
+    timelines: { "rn-b707-l1-b": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failCreate: true,
+  });
+  const origSendL1 = backendL1.sendAgentPrompt.bind(backendL1);
+  backendL1.sendAgentPrompt = async (id, text, opts) => {
+    if (id === lead.id && text.includes("rn-b707-l1-a") && !triggeredB) {
+      triggeredB = true;
+      // While recovery of A is finishing, path B fails create + fails lead ping, writing B to pending file and scheduling retry timer.
+      await hostL1.emit("agent.turn_ended", { agent: wL1B, turnId: "t-l1-b", outcome: { kind: "completed" } });
+      failLeadB = false; // next retry should succeed!
+    }
+    if (id === lead.id && text.includes("rn-b707-l1-b") && failLeadB) {
+      throw new Error("transient lead outage for B");
+    }
+    return origSendL1(id, text, opts);
+  };
+  hostL1 = await createRunnerHookHost(backendL1, {
+    startWatcher: false,
+    deps: { contextResumeRecoveryRetryMs: 20, contextResumeRecoveryMaxRetryMs: 40 },
+  });
+  try {
+    const deadline = Date.now() + 2000;
+    while (!backendL1.sent.some((m) => m.id === lead.id && m.text.includes("rn-b707-l1-b")) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(
+      backendL1.sent.some((m) => m.id === lead.id && m.text.includes("rn-b707-l1-b")),
+      "recovery of A must NOT cancel retry timer scheduled by concurrent fallback for B",
+    );
+  } finally {
+    hostL1.dispose();
+  }
+});
