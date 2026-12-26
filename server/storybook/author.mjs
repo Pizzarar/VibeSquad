@@ -27,6 +27,7 @@ import {
   tail,
 } from "./marks.mjs";
 import { runGit } from "./git-read.mjs";
+import { JsonSpanError, applyJsonEdits, parseJsonSpans } from "./json-span.mjs";
 
 export const DATA_FILES = Object.freeze({
   questlines: "data/questlines.json",
@@ -409,17 +410,185 @@ function readLookupJson(wt, rel, { allowArray = false } = {}) {
 
 function readJsonChecked(wt, rel, { allowArray = false } = {}) {
   const full = assertSafeDataFile(wt, rel);
+  const rawText = fs.readFileSync(full, "utf8");
+  const mode = fs.lstatSync(full).mode & 0o777;
   let doc;
   try {
-    doc = JSON.parse(fs.readFileSync(full, "utf8"));
-  } catch {
+    doc = parseJsonSpans(rawText).root.value;
+  } catch (err) {
+    if (err instanceof JsonSpanError) throw new MarkError(err.message, err.status);
     throw new MarkError(`${rel} is not valid JSON`, 409);
   }
   if (!doc || typeof doc !== "object" || (!allowArray && Array.isArray(doc))) {
     throw new MarkError(`${rel} has an unexpected top-level shape`, 409);
   }
   assertNoForbiddenKeys(doc, rel);
-  return { full, doc };
+  return { full, doc, rawText, mode };
+}
+
+function readOptionalJsonSafe(wt, rel) {
+  const full = resolveInsideWorktree(wt, rel);
+  if (!full) return null;
+  const lst = fs.lstatSync(full, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) return null;
+  try {
+    const doc = JSON.parse(fs.readFileSync(full, "utf8"));
+    return doc && typeof doc === "object" ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+const STRUCTURED_QUEST_REF_KEYS = new Set([
+  "requires_quest",
+  "requires-quest",
+  "requires_step",
+  "requires_steps",
+  "unlocks",
+  "depends_on",
+  "after",
+  "prev_step",
+  "next_step",
+  "prereq",
+  "prereqs",
+  "step_id",
+  "quest_id",
+]);
+
+const STRUCTURED_LINE_REF_KEYS = new Set([
+  "requires_line",
+  "requires-line",
+  "unlocks_line",
+  "line_key",
+  "depends_on",
+  "after",
+  "prereq",
+  "prereqs",
+]);
+
+function refsIncludeId(value, targetId) {
+  if (typeof value === "string") return value === targetId;
+  if (Array.isArray(value)) return value.some((v) => typeof v === "string" && v === targetId);
+  return false;
+}
+
+function collectRefsInObject(obj, targetId, keys) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  for (const k of Object.keys(obj)) {
+    const v = obj[k];
+    if (keys.has(k) && refsIncludeId(v, targetId)) return true;
+    if (k === "requires" && v && typeof v === "object") {
+      if (Array.isArray(v)) {
+        if (v.some((entry) => entry && typeof entry === "object" && collectRefsInObject(entry, targetId, keys))) return true;
+      } else {
+        if (Array.isArray(v.quests) && v.quests.includes(targetId)) return true;
+        if (Array.isArray(v.lines) && v.lines.includes(targetId)) return true;
+        if (collectRefsInObject(v, targetId, keys)) return true;
+      }
+    }
+    if (k === "outcomes" && Array.isArray(v)) {
+      if (v.some((o) => o && typeof o === "object" && (
+        refsIncludeId(o.unlocks, targetId) ||
+        (o.requires && typeof o.requires === "object" && Array.isArray(o.requires.quests) && o.requires.quests.includes(targetId))
+      ))) return true;
+    }
+  }
+  return false;
+}
+
+function stepLabel(step, id) {
+  const title = typeof step?.title === "string" && step.title.trim() ? step.title.trim() : "";
+  return title ? `"${title}" (${id})` : `"${id}"`;
+}
+
+function findQuestStepReferences(wt, questDoc, targetId, { skipStepId = null } = {}) {
+  const hits = [];
+  const questlines = questDoc?.questlines && typeof questDoc.questlines === "object" ? questDoc.questlines : {};
+  for (const [tid, chain] of Object.entries(questlines)) {
+    const steps = Array.isArray(chain?.steps) ? chain.steps : [];
+    for (const s of steps) {
+      if (!s || typeof s !== "object" || s.id === skipStepId) continue;
+      if (collectRefsInObject(s, targetId, STRUCTURED_QUEST_REF_KEYS)) {
+        hits.push(`quest step ${stepLabel(s, s.id)} (${tid})`);
+      }
+    }
+  }
+  const contractsDoc = readOptionalJsonSafe(wt, "data/contracts.json");
+  const contracts = Array.isArray(contractsDoc?.contracts) ? contractsDoc.contracts : [];
+  for (const c of contracts) {
+    if (!c || typeof c !== "object") continue;
+    if (collectRefsInObject(c, targetId, STRUCTURED_QUEST_REF_KEYS)) {
+      const label = typeof c.title === "string" && c.title.trim() ? `"${c.title.trim()}" (${c.id ?? "contract"})` : `"${c.id ?? "contract"}"`;
+      hits.push(`contract ${label}`);
+    }
+  }
+  return hits;
+}
+
+function findRelationLineReferences(wt, relDoc, speaker, key) {
+  const fullId = `${speaker}.${key}`;
+  const hits = [];
+  const traders = relDoc?.traders && typeof relDoc.traders === "object" ? relDoc.traders : {};
+  for (const [tid, entry] of Object.entries(traders)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (collectRefsInObject(entry, fullId, STRUCTURED_LINE_REF_KEYS)) {
+      hits.push(`relation entry for "${tid}"`);
+    }
+    const lines = entry.lines && typeof entry.lines === "object" ? entry.lines : null;
+    if (lines) {
+      for (const [lk, lv] of Object.entries(lines)) {
+        if (tid === speaker && lk === key) continue;
+        if (lv && typeof lv === "object" && collectRefsInObject(lv, fullId, STRUCTURED_LINE_REF_KEYS)) {
+          hits.push(`line "${tid}.${lk}"`);
+        }
+      }
+    }
+  }
+  const questDoc = readOptionalJsonSafe(wt, DATA_FILES.questlines);
+  const questlines = questDoc?.questlines && typeof questDoc.questlines === "object" ? questDoc.questlines : {};
+  for (const [tid, chain] of Object.entries(questlines)) {
+    const steps = Array.isArray(chain?.steps) ? chain.steps : [];
+    for (const s of steps) {
+      if (!s || typeof s !== "object") continue;
+      if (collectRefsInObject(s, fullId, STRUCTURED_LINE_REF_KEYS)) {
+        hits.push(`quest step ${stepLabel(s, s.id)} (${tid})`);
+      }
+    }
+  }
+  return hits;
+}
+
+function describeReorderDependencies(steps, oldIdx, newIdx) {
+  const moved = steps[newIdx];
+  const displaced = steps[oldIdx];
+  const movedLabel = stepLabel(moved, moved?.id);
+  const displacedLabel = stepLabel(displaced, displaced?.id);
+  const changes = [];
+  const lowIdx = Math.min(oldIdx, newIdx);
+  const highIdx = Math.max(oldIdx, newIdx);
+  const prevBeforeLow = lowIdx > 0 ? steps[lowIdx - 1] : null;
+  if (newIdx < oldIdx) {
+    changes.push(`${movedLabel} now comes before ${displacedLabel}.`);
+    changes.push(prevBeforeLow
+      ? `${movedLabel} now comes after ${stepLabel(prevBeforeLow, prevBeforeLow.id)} instead of ${displacedLabel}.`
+      : `${movedLabel} is now first and no longer comes after ${displacedLabel}.`);
+  } else {
+    changes.push(`${movedLabel} now comes after ${displacedLabel}.`);
+    changes.push(prevBeforeLow
+      ? `${displacedLabel} now comes after ${stepLabel(prevBeforeLow, prevBeforeLow.id)} instead of ${movedLabel}.`
+      : `${displacedLabel} is now first and no longer comes after ${movedLabel}.`);
+  }
+  if (collectRefsInObject(moved, displaced?.id, STRUCTURED_QUEST_REF_KEYS)) {
+    changes.push(`${movedLabel} explicitly references ${displacedLabel}.`);
+  }
+  if (collectRefsInObject(displaced, moved?.id, STRUCTURED_QUEST_REF_KEYS)) {
+    changes.push(`${displacedLabel} explicitly references ${movedLabel}.`);
+  }
+  if (highIdx + 1 < steps.length) {
+    const afterStep = steps[highIdx + 1];
+    changes.push(`${stepLabel(afterStep, afterStep.id)} now comes after ${stepLabel(steps[highIdx], steps[highIdx]?.id)}.`);
+  }
+  return changes;
 }
 
 function readValidIds(wt, kind) {
@@ -485,18 +654,38 @@ async function assertFileMatchesExpectedSha(wt, rel, expectedSha) {
   }
 }
 
-export function writeJsonAtomic(full, doc) {
+export function writeTextAtomic(full, data, mode) {
   const dir = path.dirname(full);
   const base = path.basename(full);
   const tmp = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
-  const data = JSON.stringify(doc, null, 2) + "\n";
+  let targetMode = mode;
+  if (targetMode === undefined) {
+    const existing = fs.lstatSync(full, { throwIfNoEntry: false });
+    targetMode = existing && existing.isFile() ? (existing.mode & 0o777) : 0o644;
+  }
   try {
-    fs.writeFileSync(tmp, data, { encoding: "utf8", mode: 0o644, flag: "wx" });
+    fs.writeFileSync(tmp, data, { encoding: "utf8", mode: targetMode, flag: "wx" });
+    fs.chmodSync(tmp, targetMode);
     fs.renameSync(tmp, full);
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore cleanup errors */ }
     throw err;
   }
+}
+
+export function writeJsonAtomic(full, doc) {
+  writeTextAtomic(full, JSON.stringify(doc, null, 2) + "\n");
+}
+
+function commitJsonEdit(full, rawText, mode, ops, expectedDoc) {
+  let nextText;
+  try {
+    nextText = applyJsonEdits(rawText, ops, expectedDoc);
+  } catch (err) {
+    if (err instanceof JsonSpanError) throw new MarkError(err.message, err.status);
+    throw err;
+  }
+  writeTextAtomic(full, nextText, mode);
 }
 
 /** Verify HEAD is still the expected storybook/review-* branch (never detached, never another branch). */
@@ -583,7 +772,8 @@ function targetFileFor(cmd) {
 
 function applyMutation(wt, cmd) {
   const rel = targetFileFor(cmd);
-  const { full, doc } = readJsonChecked(wt, rel, { allowArray: rel === DATA_FILES.locations });
+  const { full, doc, rawText, mode } = readJsonChecked(wt, rel, { allowArray: rel === DATA_FILES.locations });
+  const ops = [];
 
   if (cmd.action === "quest-step-add") {
     if (!doc.questlines || typeof doc.questlines !== "object" || Array.isArray(doc.questlines)) {
@@ -596,6 +786,7 @@ function applyMutation(wt, cmd) {
         throw new MarkError(`Unknown trader "${cmd.trader}"`, 404);
       }
       doc.questlines[cmd.trader] = { steps: [] };
+      ops.push({ op: "set", path: ["questlines", cmd.trader], value: { steps: [] } });
     }
     for (const [tid, chain] of Object.entries(doc.questlines)) {
       const steps = Array.isArray(chain?.steps) ? chain.steps : [];
@@ -607,7 +798,10 @@ function applyMutation(wt, cmd) {
     if (!chain || typeof chain !== "object" || Array.isArray(chain)) {
       throw new MarkError(`Questline for "${cmd.trader}" is invalid`, 409);
     }
-    if (!Array.isArray(chain.steps)) chain.steps = [];
+    if (!Array.isArray(chain.steps)) {
+      chain.steps = [];
+      ops.push({ op: "set", path: ["questlines", cmd.trader, "steps"], value: [] });
+    }
     if (chain.steps.length >= MAX_STEPS) {
       throw new MarkError(`Questline "${cmd.trader}" already has the maximum of ${MAX_STEPS} steps`, 400);
     }
@@ -620,7 +814,8 @@ function applyMutation(wt, cmd) {
     };
     const at = cmd.index === undefined ? chain.steps.length : Math.min(cmd.index, chain.steps.length);
     chain.steps.splice(at, 0, step);
-    writeJsonAtomic(full, doc);
+    ops.push({ op: "insert", path: ["questlines", cmd.trader, "steps"], index: at, value: step });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `add quest step ${cmd.id} to ${cmd.trader}`,
@@ -636,8 +831,16 @@ function applyMutation(wt, cmd) {
     if (!Array.isArray(steps)) throw new MarkError(`Questline "${cmd.trader}" has no steps array`, 409);
     const idx = steps.findIndex((s) => s?.id === cmd.id);
     if (idx < 0) throw new MarkError(`Quest step "${cmd.id}" not found under "${cmd.trader}"`, 404);
+    const refs = findQuestStepReferences(wt, doc, cmd.id, { skipStepId: cmd.id });
+    if (refs.length > 0) {
+      throw new MarkError(
+        `Can't remove ${stepLabel(steps[idx], cmd.id)} because other parts of the story still point to it: ${refs.join(", ")}.`,
+        409,
+      );
+    }
     steps.splice(idx, 1);
-    writeJsonAtomic(full, doc);
+    ops.push({ op: "delete", path: ["questlines", cmd.trader, "steps", idx] });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `remove quest step ${cmd.id} from ${cmd.trader}`,
@@ -660,11 +863,20 @@ function applyMutation(wt, cmd) {
     const tmp = steps[idx];
     steps[idx] = steps[nextIdx];
     steps[nextIdx] = tmp;
-    writeJsonAtomic(full, doc);
+    const dependencyChanges = describeReorderDependencies(steps, idx, nextIdx);
+    ops.push({ op: "swap", path: ["questlines", cmd.trader, "steps"], indexA: idx, indexB: nextIdx });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `move quest step ${cmd.id} ${cmd.direction} in ${cmd.trader}`,
-      result: { trader: cmd.trader, id: cmd.id, from: idx + 1, to: nextIdx + 1 },
+      result: {
+        trader: cmd.trader,
+        id: cmd.id,
+        from: idx + 1,
+        to: nextIdx + 1,
+        dependencyChanges,
+        dependencyNote: dependencyChanges.join(" "),
+      },
     };
   }
 
@@ -674,7 +886,8 @@ function applyMutation(wt, cmd) {
     }
     const steps = doc.questlines[cmd.trader]?.steps;
     if (!Array.isArray(steps)) throw new MarkError(`Questline "${cmd.trader}" has no steps array`, 409);
-    const step = steps.find((s) => s?.id === cmd.id);
+    const stepIdx = steps.findIndex((s) => s?.id === cmd.id);
+    const step = stepIdx >= 0 ? steps[stepIdx] : null;
     if (!step) throw new MarkError(`Quest step "${cmd.id}" not found under "${cmd.trader}"`, 404);
     if (!step.task || typeof step.task !== "object" || Array.isArray(step.task) || !ALLOWED_TASK_TYPES.has(step.task.type)) {
       throw new MarkError(`Quest step "${cmd.id}" has no editable task`, 409);
@@ -712,7 +925,8 @@ function applyMutation(wt, cmd) {
       throw new MarkError("That value is already saved.", 409);
     }
     step.task[subField] = cmd.value;
-    writeJsonAtomic(full, doc);
+    ops.push({ op: "set", path: ["questlines", cmd.trader, "steps", stepIdx, "task", subField], value: cmd.value });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `fix ${cmd.id} ${cmd.field} to ${cmd.value}`,
@@ -721,24 +935,33 @@ function applyMutation(wt, cmd) {
   }
 
   if (cmd.action === "location-roster-fix") {
-    const list = Array.isArray(doc) ? doc : (Array.isArray(doc.locations) ? doc.locations : null);
+    const isTopArray = Array.isArray(doc);
+    const list = isTopArray ? doc : (Array.isArray(doc.locations) ? doc.locations : null);
     if (!list) throw new MarkError(`${rel} has no locations array`, 409);
-    const loc = list.find((l) => l && typeof l === "object" && l.id === cmd.location);
+    const locIdx = list.findIndex((l) => l && typeof l === "object" && l.id === cmd.location);
+    const loc = locIdx >= 0 ? list[locIdx] : null;
     if (!loc) throw new MarkError(`Unknown location "${cmd.location}"`, 404);
+    const locPath = isTopArray ? [locIdx] : ["locations", locIdx];
     const validEnemies = readValidIds(wt, "enemy");
     if (!validEnemies.has(cmd.value)) {
       throw new MarkError(`Unknown enemy id "${cmd.value}"`, 400);
     }
     if (cmd.field === "enemy_pool.add") {
-      if (!Array.isArray(loc.enemy_pool)) loc.enemy_pool = [];
+      if (!Array.isArray(loc.enemy_pool)) {
+        loc.enemy_pool = [];
+        ops.push({ op: "set", path: [...locPath, "enemy_pool"], value: [] });
+      }
       if (loc.enemy_pool.some((p) => p?.id === cmd.value)) {
         throw new MarkError(`Enemy "${cmd.value}" is already in ${cmd.location}'s roster`, 409);
       }
       const maxTime = Number.isFinite(loc.default_raid_seconds) && loc.default_raid_seconds > 0
         ? loc.default_raid_seconds
         : 600;
-      loc.enemy_pool.push({ id: cmd.value, tier: 1, min_time_seconds: 0, max_time_seconds: maxTime, weight: 1 });
-      writeJsonAtomic(full, doc);
+      const entry = { id: cmd.value, tier: 1, min_time_seconds: 0, max_time_seconds: maxTime, weight: 1 };
+      const insertAt = loc.enemy_pool.length;
+      loc.enemy_pool.push(entry);
+      ops.push({ op: "insert", path: [...locPath, "enemy_pool"], index: insertAt, value: entry });
+      commitJsonEdit(full, rawText, mode, ops, doc);
       return {
         file: rel,
         summary: `add ${cmd.value} to ${cmd.location} roster`,
@@ -753,9 +976,14 @@ function applyMutation(wt, cmd) {
       if (before === cmd.value) {
         throw new MarkError("That value is already saved.", 409);
       }
-      const baseBoss = loc.boss && typeof loc.boss === "object" && !Array.isArray(loc.boss) ? loc.boss : {};
-      loc.boss = { ...baseBoss, enemy_id: cmd.value };
-      writeJsonAtomic(full, doc);
+      if (loc.boss && typeof loc.boss === "object" && !Array.isArray(loc.boss)) {
+        loc.boss.enemy_id = cmd.value;
+        ops.push({ op: "set", path: [...locPath, "boss", "enemy_id"], value: cmd.value });
+      } else {
+        loc.boss = { enemy_id: cmd.value };
+        ops.push({ op: "set", path: [...locPath, "boss"], value: { enemy_id: cmd.value } });
+      }
+      commitJsonEdit(full, rawText, mode, ops, doc);
       return {
         file: rel,
         summary: `set ${cmd.location} boss to ${cmd.value}`,
@@ -776,7 +1004,7 @@ function applyMutation(wt, cmd) {
       if (Object.keys(doc.traders).length >= MAX_MEMBERS) {
         throw new MarkError(`Maximum of ${MAX_MEMBERS} traders reached`, 400);
       }
-      doc.traders[cmd.id] = {
+      const traderObj = {
         display_name: cmd.displayName,
         description: cmd.description,
         level_0: false,
@@ -784,7 +1012,9 @@ function applyMutation(wt, cmd) {
         static_stock: [],
         rotating_pool: [],
       };
-      writeJsonAtomic(full, doc);
+      doc.traders[cmd.id] = traderObj;
+      ops.push({ op: "set", path: ["traders", cmd.id], value: traderObj });
+      commitJsonEdit(full, rawText, mode, ops, doc);
       return {
         file: rel,
         summary: `add trader ${cmd.id}`,
@@ -800,7 +1030,7 @@ function applyMutation(wt, cmd) {
     if (doc.members.length >= MAX_MEMBERS) {
       throw new MarkError(`Maximum of ${MAX_MEMBERS} squad members reached`, 400);
     }
-    doc.members.push({
+    const memberObj = {
       id: cmd.id,
       callsign: cmd.displayName,
       name: cmd.displayName,
@@ -809,8 +1039,11 @@ function applyMutation(wt, cmd) {
       key: "",
       size: 0,
       unlock: "",
-    });
-    writeJsonAtomic(full, doc);
+    };
+    const insertAt = doc.members.length;
+    doc.members.push(memberObj);
+    ops.push({ op: "insert", path: ["members"], index: insertAt, value: memberObj });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `add squad member ${cmd.id}`,
@@ -828,6 +1061,7 @@ function applyMutation(wt, cmd) {
         throw new MarkError(`Unknown speaker "${cmd.speaker}"`, 404);
       }
       doc.traders[cmd.speaker] = { rivals: [], lines: {} };
+      ops.push({ op: "set", path: ["traders", cmd.speaker], value: { rivals: [], lines: {} } });
     }
     const entry = doc.traders[cmd.speaker];
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -835,6 +1069,7 @@ function applyMutation(wt, cmd) {
     }
     if (!entry.lines || typeof entry.lines !== "object" || Array.isArray(entry.lines)) {
       entry.lines = {};
+      ops.push({ op: "set", path: ["traders", cmd.speaker, "lines"], value: {} });
     }
     if (Object.hasOwn(entry.lines, cmd.key)) {
       throw new MarkError(`Line "${cmd.key}" already exists for "${cmd.speaker}"`, 409);
@@ -843,7 +1078,8 @@ function applyMutation(wt, cmd) {
       throw new MarkError(`Speaker "${cmd.speaker}" already has the maximum of ${MAX_LINES} lines`, 400);
     }
     entry.lines[cmd.key] = cmd.text;
-    writeJsonAtomic(full, doc);
+    ops.push({ op: "set", path: ["traders", cmd.speaker, "lines", cmd.key], value: cmd.text });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `add line ${cmd.speaker}.${cmd.key}`,
@@ -858,13 +1094,15 @@ function applyMutation(wt, cmd) {
       }
       const steps = doc.questlines[cmd.trader]?.steps;
       if (!Array.isArray(steps)) throw new MarkError(`Questline "${cmd.trader}" has no steps array`, 409);
-      const step = steps.find((s) => s?.id === cmd.id);
+      const stepIdx = steps.findIndex((s) => s?.id === cmd.id);
+      const step = stepIdx >= 0 ? steps[stepIdx] : null;
       if (!step) throw new MarkError(`Quest step "${cmd.id}" not found under "${cmd.trader}"`, 404);
       if (!String(step.story ?? "").trim()) {
         throw new MarkError(`Quest step "${cmd.id}" has no story line to remove`, 400);
       }
       step.story = "";
-      writeJsonAtomic(full, doc);
+      ops.push({ op: "set", path: ["questlines", cmd.trader, "steps", stepIdx, "story"], value: "" });
+      commitJsonEdit(full, rawText, mode, ops, doc);
       return {
         file: rel,
         summary: `remove story line from ${cmd.id}`,
@@ -878,8 +1116,16 @@ function applyMutation(wt, cmd) {
     if (!lines || typeof lines !== "object" || !Object.hasOwn(lines, cmd.key)) {
       throw new MarkError(`Line "${cmd.key}" not found for "${cmd.speaker}"`, 404);
     }
+    const refs = findRelationLineReferences(wt, doc, cmd.speaker, cmd.key);
+    if (refs.length > 0) {
+      throw new MarkError(
+        `Can't remove line "${cmd.key}" for "${cmd.speaker}" because other parts of the story still point to it: ${refs.join(", ")}.`,
+        409,
+      );
+    }
     delete lines[cmd.key];
-    writeJsonAtomic(full, doc);
+    ops.push({ op: "delete", path: ["traders", cmd.speaker, "lines", cmd.key] });
+    commitJsonEdit(full, rawText, mode, ops, doc);
     return {
       file: rel,
       summary: `remove line ${cmd.speaker}.${cmd.key}`,
@@ -1006,7 +1252,8 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
           if (!preReviewDirty.has(f)) return true;
           const before = preReviewDirty.get(f);
           const full = resolveInsideWorktree(wt, f);
-          const after = full && fs.existsSync(full) && fs.statSync(full).isFile() ? fs.readFileSync(full) : null;
+          const afterLst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+          const after = afterLst && !afterLst.isSymbolicLink() && afterLst.isFile() ? fs.readFileSync(full) : null;
           if (before === null && after === null) return false;
           if (before && after && before.equals(after)) return false;
           return true;
@@ -1156,12 +1403,20 @@ async function undoAuthorIn(wt, branch, targetCommit, expectedCommonDir = null) 
   for (const { xy, file } of preStatus) {
     if (xy === "??") continue;
     const full = resolveInsideWorktree(wt, file);
-    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+    if (lst?.isSymbolicLink()) {
+      throw new MarkError(`${file} is a symlink and cannot be undone safely.`, 403);
+    }
+    if (lst && lst.isFile()) savedBuffers.set(file, fs.readFileSync(full));
   }
   for (const f of touched) {
     if (savedBuffers.has(f)) continue;
     const full = resolveInsideWorktree(wt, f);
-    if (full && fs.existsSync(full) && fs.statSync(full).isFile()) {
+    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+    if (lst?.isSymbolicLink()) {
+      throw new MarkError(`${f} is a symlink and cannot be undone safely.`, 403);
+    }
+    if (lst && lst.isFile()) {
       savedBuffers.set(f, fs.readFileSync(full));
     }
   }

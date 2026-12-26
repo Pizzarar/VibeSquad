@@ -956,7 +956,8 @@ async function applyIn(wt, branch, expectedDigest, toolOpts = {}, expectedCommon
   for (const { xy, file } of preStatus) {
     if (xy === "??") continue;
     const full = resolveInsideWorktree(wt, file);
-    if (full && fs.statSync(full).isFile()) savedBuffers.set(file, fs.readFileSync(full));
+    const lst = full ? fs.lstatSync(full, { throwIfNoEntry: false }) : null;
+    if (lst && !lst.isSymbolicLink() && lst.isFile()) savedBuffers.set(file, fs.readFileSync(full));
   }
   const sheetFull = resolveInsideWorktree(wt, SHEET);
   if (sheetFull && !savedBuffers.has(SHEET)) savedBuffers.set(SHEET, fs.readFileSync(sheetFull));

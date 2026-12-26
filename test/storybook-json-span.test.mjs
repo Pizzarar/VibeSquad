@@ -1,0 +1,411 @@
+// Tests for span-aware JSON editing (A1), reference-checked remove/reorder (A2), and lstat-safe undo (A3).
+// All fixture names and text are fictional (no real game content).
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { applyJsonEdits, JsonSpanError, parseJsonSpans } from "../server/storybook/json-span.mjs";
+import { authorFor } from "../server/storybook/author.mjs";
+import { makeFakeRepo } from "./storybook-fake-repo.mjs";
+
+const NOW = () => new Date("2026-12-26T12:00:00Z");
+const wtPathFor = (wtRoot) => (_repo, branch) => path.join(wtRoot, branch.replace(/[^a-z0-9._-]+/gi, "-"));
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+function tmpRoot(prefix = "vs-json-span-") {
+  const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || os.tmpdir();
+  fs.mkdirSync(base, { recursive: true });
+  return fs.mkdtempSync(path.join(base, prefix));
+}
+
+function changedLineNumbers(before, after) {
+  const a = before.split(/\r?\n/);
+  const b = after.split(/\r?\n/);
+  const maxLen = Math.max(a.length, b.length);
+  const changed = [];
+  for (let i = 0; i < maxLen; i++) {
+    if (a[i] !== b[i]) changed.push(i + 1);
+  }
+  return changed;
+}
+
+function lineDiffCount(before, after) {
+  // Count lines only in before or only in after (multiset diff) so an insert/delete doesn't shift-penalize untouched lines.
+  const counts = new Map();
+  for (const line of before.split(/\r?\n/)) counts.set(line, (counts.get(line) ?? 0) + 1);
+  let added = 0;
+  for (const line of after.split(/\r?\n/)) {
+    const c = counts.get(line) ?? 0;
+    if (c > 0) counts.set(line, c - 1);
+    else added++;
+  }
+  let removed = 0;
+  for (const c of counts.values()) removed += c;
+  return { added, removed };
+}
+
+test("A1: json-span preserves 1.0 floats, \\u escapes, tabs, CRLF, brace spacing, and missing final newline", () => {
+  const raw = [
+    "{",
+    '\t"keep_float": 1.0,',
+    '\t"keep_esc": "caf\\u00e9",',
+    '\t"tight": {"a": 1, "b": 2.0},',
+    '\t"loose": { "x": 1.0, "y": 2 },',
+    '\t"target": { "name": "old", "ratio": 1.0 }',
+    "}",
+  ].join("\r\n"); // intentionally NO trailing newline
+
+  const expected = JSON.parse(raw);
+  expected.target.name = "new";
+
+  const out = applyJsonEdits(raw, [{ op: "set", path: ["target", "name"], value: "new" }], expected);
+  assert.ok(out.includes('\t"keep_float": 1.0,\r\n'));
+  assert.ok(out.includes('\t"keep_esc": "caf\\u00e9",\r\n'));
+  assert.ok(out.includes('\t"tight": {"a": 1, "b": 2.0},\r\n'));
+  assert.ok(out.includes('\t"loose": { "x": 1.0, "y": 2 },\r\n'));
+  assert.ok(out.includes('\t"target": { "name": "new", "ratio": 1.0 }'));
+  assert.equal(out.endsWith("\n"), false, "missing final newline preserved");
+  assert.deepEqual(changedLineNumbers(raw, out), [6]);
+});
+
+test("A1: json-span refuses duplicate keys, invalid JSON, and mismatched verification", () => {
+  assert.throws(
+    () => parseJsonSpans('{"a": 1, "nested": {"x": 1, "x": 2}}'),
+    (e) => e instanceof JsonSpanError && /duplicate key "x"/i.test(e.message),
+  );
+  assert.throws(
+    () => applyJsonEdits('{"a": 1, "b": }', []),
+    (e) => e instanceof JsonSpanError && /cannot be edited safely/i.test(e.message),
+  );
+  assert.throws(
+    () => applyJsonEdits('{"a": 1}', [{ op: "set", path: ["a"], value: 2 }], { a: 999 }),
+    (e) => e instanceof JsonSpanError && /did not match/i.test(e.message),
+  );
+});
+
+test("A1: author actions preserve mixed style, 1.0, escapes, CRLF, file mode, and undo restores exact bytes", async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = tmpRoot("vs-span-wt-");
+  try {
+    const questText = [
+      "{",
+      '  "meta": {"version": 1.0, "note": "caf\\u00e9"},',
+      '  "questlines": {',
+      '    "popper": {',
+      '      "steps": [',
+      '        {"id": "popper_1", "title": "First", "story": "Line one.", "task": {"type": "deliver", "item_id": "broken_item", "qty": 1}, "rep": 1.0},',
+      '        { "id": "popper_2", "title": "Second", "story": "Line two.", "task": { "type": "kill", "enemy_id": "raider", "location": "pier", "qty": 2 }, "rep": 0.5 }',
+      "      ]",
+      "    }",
+      "  }",
+      "}",
+    ].join("\r\n") + "\r\n";
+
+    const locText = [
+      "[",
+      '  {"id": "pier", "display_name": "Old Pier", "default_raid_seconds": 600.0, "enemy_pool": [{"id": "rat", "tier": 1, "min_time_seconds": 0, "max_time_seconds": 600.0, "weight": 1.0}]},',
+      '  { "id": "quay", "display_name": "Fog Quay", "default_raid_seconds": 600.0, "boss": {"enemy_id": "rat", "hp": 100.0}, "enemy_pool": [] }',
+      "]",
+    ].join("\r\n");
+
+    const relText = [
+      "{",
+      '  "traders": {',
+      '    "popper": {',
+      '      "rivals": [],',
+      '      "lines": {',
+      '        "wary": "Watch the pier.",',
+      '        "warm": "Good haul.\\u0021"',
+      "      }",
+      "    }",
+      "  }",
+      "}",
+    ].join("\n") + "\n";
+
+    const tradersText = [
+      "{",
+      '  "traders": {',
+      '    "popper": {"display_name": "Popper", "description": "Ammo dealer.", "level_0": true, "sell_ratio": 0.50, "static_stock": [], "rotating_pool": []}',
+      "  }",
+      "}",
+    ].join("\n") + "\n";
+
+    const squadText = [
+      "{",
+      '  "members": [',
+      '    {"id": "scout", "callsign": "Scout", "name": "Scout", "bio": "Lookout.", "trait_text": "", "key": "", "size": 0.0, "unlock": ""}',
+      "  ]",
+      "}",
+    ].join("\n") + "\n";
+
+    const qlPath = path.join(fake.origin, "data/questlines.json");
+    const locPath = path.join(fake.origin, "data/locations.json");
+    const relPath = path.join(fake.origin, "data/trader_relations.json");
+    const trPath = path.join(fake.origin, "data/traders.json");
+    const sqPath = path.join(fake.origin, "data/squad.json");
+    fs.writeFileSync(qlPath, questText, "utf8");
+    fs.chmodSync(qlPath, 0o755);
+    fs.writeFileSync(locPath, locText, "utf8");
+    fs.writeFileSync(relPath, relText, "utf8");
+    fs.writeFileSync(trPath, tradersText, "utf8");
+    fs.writeFileSync(sqPath, squadText, "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/items.json"), JSON.stringify({ items: [{ id: "scrap_metal" }, { id: "lantern" }] }), "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/enemies.json"), JSON.stringify({ enemies: { rat: {}, raider: {} } }), "utf8");
+    git(fake.origin, "add", "data");
+    git(fake.origin, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mixed style fixtures");
+    git(fake.clone, "fetch", "-q", "origin");
+    git(fake.clone, "merge", "--ff-only", "-q", "origin/main");
+
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const readRaw = (wt, rel) => fs.readFileSync(path.join(wt, rel), "utf8");
+    const modeOf = (wt, rel) => fs.lstatSync(path.join(wt, rel)).mode & 0o777;
+
+    // 1. quest-step-add
+    const initBranch = "storybook/review-2026-12-26";
+    const rAdd = await api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_3", title: "Third", story: "Carry lanterns.", task: { type: "deliver", item_id: "lantern", qty: 2 }, rep: 0.25 });
+    const wt = wtPathFor(wtRoot)(fake.clone, rAdd.branch);
+    const afterAdd = readRaw(wt, "data/questlines.json");
+    assert.ok(afterAdd.includes('"version": 1.0, "note": "caf\\u00e9"'));
+    assert.ok(afterAdd.includes('"rep": 1.0},'));
+    assert.ok(afterAdd.includes('\r\n'));
+    const editMode = modeOf(wt, "data/questlines.json");
+    assert.equal(Boolean(editMode & 0o100), true, "executable bit preserved on edit");
+    assert.equal(rAdd.branch, initBranch);
+    assert.deepEqual(lineDiffCount(questText, afterAdd), { added: 2, removed: 1 });
+    await api.mutate({ action: "undo", commit: rAdd.committed });
+    assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact original bytes for step-add");
+    assert.equal(Boolean(modeOf(wt, "data/questlines.json") & 0o100), true, "undo preserves executable bit");
+    // Also verify exact non-default mode (e.g. 0o755) is preserved identically by span editor.
+    fs.chmodSync(path.join(wt, "data/questlines.json"), 0o755);
+    git(wt, "update-index", "--chmod=+x", "data/questlines.json");
+    const rModeCheck = await api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "lantern", expectedSha: git(wt, "rev-parse", "HEAD"), expectedValue: "broken_item" });
+    assert.equal(modeOf(wt, "data/questlines.json"), 0o755, "exact 0o755 file mode preserved across span edit");
+    await api.mutate({ action: "undo", commit: rModeCheck.committed });
+    assert.equal(readRaw(wt, "data/questlines.json"), questText);
+
+    // 2. quest-step-update
+    const baseSha = git(wt, "rev-parse", "HEAD");
+    const rUpd = await api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "scrap_metal", expectedSha: baseSha, expectedValue: "broken_item" });
+    const afterUpd = readRaw(wt, "data/questlines.json");
+    assert.deepEqual(changedLineNumbers(questText, afterUpd), [6]);
+    assert.ok(afterUpd.includes('"rep": 1.0},'));
+    await api.mutate({ action: "undo", commit: rUpd.committed });
+    assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact bytes for step-update");
+
+    // 3. quest-step-reorder (checks byte preservation AND dependencyNote in result)
+    const rMove = await api.mutate({ action: "quest-step-reorder", trader: "popper", id: "popper_2", direction: "up" });
+    const afterMove = readRaw(wt, "data/questlines.json");
+    assert.deepEqual(changedLineNumbers(questText, afterMove), [6, 7]);
+    assert.ok(Array.isArray(rMove.result.dependencyChanges) && rMove.result.dependencyChanges.length >= 2);
+    assert.match(rMove.result.dependencyNote, /"Second" \(popper_2\) now comes before "First" \(popper_1\)/);
+    await api.mutate({ action: "undo", commit: rMove.committed });
+    assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact bytes for step-reorder");
+
+    // 4. quest-step-remove
+    const rRem = await api.mutate({ action: "quest-step-remove", trader: "popper", id: "popper_2" });
+    const afterRem = readRaw(wt, "data/questlines.json");
+    assert.deepEqual(lineDiffCount(questText, afterRem), { added: 1, removed: 2 });
+    assert.ok(afterRem.includes('"rep": 1.0}'));
+    await api.mutate({ action: "undo", commit: rRem.committed });
+    assert.equal(readRaw(wt, "data/questlines.json"), questText, "undo restores exact bytes for step-remove");
+
+    // 5. line-add and line-remove (relation)
+    const rLineAdd = await api.mutate({ action: "line-add", speaker: "popper", key: "greet", text: "Need shells?" });
+    const afterLineAdd = readRaw(wt, "data/trader_relations.json");
+    assert.ok(afterLineAdd.includes('"warm": "Good haul.\\u0021",'));
+    assert.deepEqual(lineDiffCount(relText, afterLineAdd), { added: 2, removed: 1 });
+    await api.mutate({ action: "undo", commit: rLineAdd.committed });
+    assert.equal(readRaw(wt, "data/trader_relations.json"), relText, "undo restores exact bytes for line-add");
+
+    const rLineRem = await api.mutate({ action: "line-remove", speaker: "popper", key: "wary" });
+    const afterLineRem = readRaw(wt, "data/trader_relations.json");
+    assert.ok(afterLineRem.includes('"warm": "Good haul.\\u0021"'));
+    assert.deepEqual(lineDiffCount(relText, afterLineRem), { added: 0, removed: 1 });
+    await api.mutate({ action: "undo", commit: rLineRem.committed });
+    assert.equal(readRaw(wt, "data/trader_relations.json"), relText, "undo restores exact bytes for line-remove");
+
+    // 6. character-add (trader + squad)
+    const rTrAdd = await api.mutate({ action: "character-add", kind: "trader", id: "warden", displayName: "Warden", description: "Keeps keys." });
+    const afterTr = readRaw(wt, "data/traders.json");
+    assert.ok(afterTr.includes('"sell_ratio": 0.50'));
+    assert.deepEqual(lineDiffCount(tradersText, afterTr), { added: 2, removed: 1 });
+    await api.mutate({ action: "undo", commit: rTrAdd.committed });
+    assert.equal(readRaw(wt, "data/traders.json"), tradersText);
+
+    const rSqAdd = await api.mutate({ action: "character-add", kind: "squad", id: "rook", displayName: "Rook", description: "Quiet." });
+    const afterSq = readRaw(wt, "data/squad.json");
+    assert.ok(afterSq.includes('"size": 0.0'));
+    assert.deepEqual(lineDiffCount(squadText, afterSq), { added: 2, removed: 1 });
+    await api.mutate({ action: "undo", commit: rSqAdd.committed });
+    assert.equal(readRaw(wt, "data/squad.json"), squadText);
+
+    // 7. location-roster-fix (enemy_pool.add + boss.enemy_id)
+    const locSha = git(wt, "rev-parse", "HEAD");
+    const rPool = await api.mutate({ action: "location-roster-fix", location: "pier", field: "enemy_pool.add", value: "raider", expectedSha: locSha });
+    const afterPool = readRaw(wt, "data/locations.json");
+    assert.deepEqual(changedLineNumbers(locText, afterPool), [2]);
+    assert.ok(afterPool.includes('"default_raid_seconds": 600.0'));
+    assert.ok(afterPool.includes('"weight": 1.0}'));
+    assert.equal(afterPool.endsWith("\n"), false, "missing final newline preserved on locations");
+    await api.mutate({ action: "undo", commit: rPool.committed });
+    assert.equal(readRaw(wt, "data/locations.json"), locText);
+
+    const locSha2 = git(wt, "rev-parse", "HEAD");
+    const rBoss = await api.mutate({ action: "location-roster-fix", location: "quay", field: "boss.enemy_id", value: "raider", expectedSha: locSha2, expectedValue: "rat" });
+    const afterBoss = readRaw(wt, "data/locations.json");
+    assert.deepEqual(changedLineNumbers(locText, afterBoss), [3]);
+    assert.ok(afterBoss.includes('"hp": 100.0'));
+    await api.mutate({ action: "undo", commit: rBoss.committed });
+    assert.equal(readRaw(wt, "data/locations.json"), locText);
+  } finally {
+    fake.cleanup();
+    fs.rmSync(wtRoot, { recursive: true, force: true });
+  }
+});
+
+test("A2: remove refuses steps/lines still referenced by requires-quest or unlocks; A3: undo handles deleted file and symlink safely", async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = tmpRoot("vs-refs-wt-");
+  try {
+    fs.writeFileSync(path.join(fake.origin, "data/questlines.json"), JSON.stringify({
+      questlines: {
+        popper: {
+          steps: [
+            { id: "step_a", title: "Step A", story: "Start.", rep: 0.1 },
+            { id: "step_b", title: "Step B", story: "Next.", requires: { quests: ["step_a"] }, rep: 0.1 },
+            { id: "step_c", title: "Step C", story: "End.", outcomes: [{ id: "win", unlocks: ["step_b"] }], rep: 0.1 },
+          ],
+        },
+      },
+    }, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(fake.origin, "data/trader_relations.json"), JSON.stringify({
+      traders: {
+        popper: {
+          rivals: [],
+          lines: {
+            intro: "Hello.",
+            followup: { text: "Again.", requires_line: "popper.intro" },
+          },
+        },
+      },
+    }, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "notes\n", "utf8");
+    git(fake.origin, "add", "data", "README.md");
+    git(fake.origin, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "refs fixture");
+    git(fake.clone, "fetch", "-q", "origin");
+    git(fake.clone, "merge", "--ff-only", "-q", "origin/main");
+
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+
+    await assert.rejects(
+      api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_a" }),
+      (e) => e.status === 409 && /"Step B" \(step_b\)/.test(e.message) && /still point to it/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "quest-step-remove", trader: "popper", id: "step_b" }),
+      (e) => e.status === 409 && /"Step C" \(step_c\)/.test(e.message) && /still point to it/i.test(e.message),
+    );
+    await assert.rejects(
+      api.mutate({ action: "line-remove", speaker: "popper", key: "intro" }),
+      (e) => e.status === 409 && /popper\.followup/.test(e.message) && /still point to it/i.test(e.message),
+    );
+
+    // Reorder step_b above step_a warns about explicit reference.
+    const rMove = await api.mutate({ action: "quest-step-reorder", trader: "popper", id: "step_b", direction: "up" });
+    assert.match(rMove.result.dependencyNote, /explicitly references "Step A" \(step_a\)/);
+    const wt = wtPathFor(wtRoot)(fake.clone, rMove.branch);
+
+    // A3: unrelated deleted tracked file must NOT cause a 500 ENOENT in undoAuthorIn.
+    fs.rmSync(path.join(wt, "README.md"));
+    const rUndo = await api.mutate({ action: "undo", commit: rMove.committed });
+    assert.equal(rUndo.action, "undo");
+
+    // A3: touched deleted file gives a plain 404/409 refusal (not 500).
+    const rAdd = await api.mutate({ action: "quest-step-add", trader: "popper", id: "step_d", title: "Step D", story: "Later." });
+    fs.rmSync(path.join(wt, "data/questlines.json"));
+    await assert.rejects(
+      api.mutate({ action: "undo", commit: rAdd.committed }),
+      (e) => (e.status === 404 || e.status === 409) && /missing data file/i.test(e.message),
+    );
+  } finally {
+    fake.cleanup();
+    fs.rmSync(wtRoot, { recursive: true, force: true });
+  }
+});
+
+test("A1: randomized span edits match plain object edits across styles", () => {
+  let seed = 0x5eed1234;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+  for (let trial = 0; trial < 40; trial++) {
+    const eol = pick(["\n", "\r\n"]);
+    const indent = pick(["  ", "    ", "\t"]);
+    const tight = rand() < 0.5;
+    const finalNl = rand() < 0.5 ? eol : "";
+    const openObj = tight ? "{" : "{ ";
+    const closeObj = tight ? "}" : " }";
+    const colon = rand() < 0.7 ? ": " : ":";
+    const comma = rand() < 0.7 ? ", " : ",";
+
+    const items = [0, 1, 2].map((i) => ({ id: `s_${i}`, val: i + 1, label: `Item ${i}` }));
+    const itemLines = items.map((it) => `${indent}${indent}${openObj}"id"${colon}"${it.id}"${comma}"val"${colon}${it.val}.0${comma}"label"${colon}"${it.label}"${closeObj}`);
+    let text = [
+      "{",
+      `${indent}"items"${colon}[`,
+      itemLines.join(`,${eol}`),
+      `${indent}]${comma.trimEnd() ? "," : ","}`,
+      `${indent}"map"${colon}${openObj}"k0"${colon}"caf\\u00e9"${comma}"k1"${colon}2.0${closeObj}`,
+      "}",
+    ].join(eol) + finalNl;
+    let doc = JSON.parse(text);
+
+    for (let step = 0; step < 8; step++) {
+      const opType = pick(["set-map", "del-map", "insert-item", "del-item", "swap-item", "update-item"]);
+      if (opType === "set-map") {
+        const k = `k${Math.floor(rand() * 5)}`;
+        const v = rand() < 0.5 ? `v_${step}` : step * 10 + 1;
+        doc.map[k] = v;
+        text = applyJsonEdits(text, [{ op: "set", path: ["map", k], value: v }], doc);
+      } else if (opType === "del-map") {
+        const keys = Object.keys(doc.map);
+        if (!keys.length) continue;
+        const k = pick(keys);
+        delete doc.map[k];
+        text = applyJsonEdits(text, [{ op: "delete", path: ["map", k] }], doc);
+      } else if (opType === "insert-item") {
+        const idx = Math.floor(rand() * (doc.items.length + 1));
+        const it = { id: `n_${step}`, val: step + 5, label: `New ${step}` };
+        doc.items.splice(idx, 0, it);
+        text = applyJsonEdits(text, [{ op: "insert", path: ["items"], index: idx, value: it }], doc);
+      } else if (opType === "del-item") {
+        if (!doc.items.length) continue;
+        const idx = Math.floor(rand() * doc.items.length);
+        doc.items.splice(idx, 1);
+        text = applyJsonEdits(text, [{ op: "delete", path: ["items", idx] }], doc);
+      } else if (opType === "swap-item") {
+        if (doc.items.length < 2) continue;
+        const i = Math.floor(rand() * doc.items.length);
+        const j = Math.floor(rand() * doc.items.length);
+        if (i === j) continue;
+        const tmp = doc.items[i];
+        doc.items[i] = doc.items[j];
+        doc.items[j] = tmp;
+        text = applyJsonEdits(text, [{ op: "swap", path: ["items"], indexA: i, indexB: j }], doc);
+      } else if (opType === "update-item") {
+        if (!doc.items.length) continue;
+        const idx = Math.floor(rand() * doc.items.length);
+        const nv = `Updated ${step}`;
+        doc.items[idx].label = nv;
+        text = applyJsonEdits(text, [{ op: "set", path: ["items", idx, "label"], value: nv }], doc);
+      }
+      assert.deepEqual(JSON.parse(text), doc);
+      assert.equal(text.endsWith(eol), finalNl !== "", "final newline preserved across random edits");
+    }
+  }
+});
