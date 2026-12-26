@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
-import { coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
+import { coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator, successorCoordinatorChoice } from "../src/coordinatorChoices.ts";
 import { COORDINATOR_PROFILES, coordinatorProviders, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
 import { PROVIDERS } from "../server/provider-registry.mjs";
 import { matchesFilter } from "../src/timelineFilter.ts";
@@ -147,8 +147,28 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
   const fallback = overlordProfile(emptyHub, defaultDisabled);
   assert.ok(fallback);
   assert.notEqual(fallback.provider, defaultProfile.provider);
-  assert.equal(overlordProfile(emptyHub, stateWithDisabled(id => id !== "acme"))?.name, "Lead - Acme");
+  // idea-3130: with all default families disabled, automatic Start/Resume picks nothing; explicit choice still wins.
+  assert.equal(overlordProfile(emptyHub, stateWithDisabled(id => id !== "acme")), undefined);
+  assert.equal(overlordProfile(emptyHub, stateWithDisabled(id => id !== "acme"), "Lead - Acme")?.name, "Lead - Acme");
   assert.equal(overlordProfile(dormantHub, stateWithDisabled(() => true), "Lead - Acme"), undefined);
+});
+
+test("idea-3130: when all three default families are off, selectCoordinator and Start/Resume pick no destination instead of OpenCode", () => {
+  const defaultFamilies = new Set(["claude", "codex", "antigravity-cli"]);
+  const state = {
+    providers: fixtureProviders.map(p => ({ ...p, disabled: defaultFamilies.has(p.id) })),
+    profiles: fixtureProfiles,
+  };
+  const choices = coordinatorSwitchChoices(state, "lead", "vibesquad");
+  assert.ok(choices.some(choice => choice.profile.provider === "opencode"), "OpenCode stays listed as an active non-automatic option");
+  assert.ok(choices.every(choice => !choice.automatic), "no automatic default family remains enabled");
+  assert.equal(selectCoordinator(choices), undefined);
+  assert.equal(successorCoordinatorChoice(state, "vibesquad").picked, undefined);
+  const emptyHub = { team: { id: "sq1", lanes: [] }, lanes: [], members: [] };
+  assert.equal(overlordProfile(emptyHub, state), undefined);
+  // Explicit owner choice still resolves to OpenCode.
+  const openCodeName = choices.find(choice => choice.profile.provider === "opencode").name;
+  assert.equal(selectCoordinator(choices, openCodeName)?.name, openCodeName);
 });
 
 test("a disabled provider disappears from drawer, handoff and phone switchers even with a saved profile", async () => {
@@ -305,7 +325,7 @@ test("sendWithBehavior switches and sends on the staged provider", () => {
   assert.match(agentSrc, /User message to answer now:\\n/);
   assert.match(agentSrc, /stripBootPreamble\(it\.text\)/);
   assert.match(agentSrc, /await doRestart\("provider-switch", recentTurnsAndMessage, switchTarget\.profile, switchTarget\.model, switchTarget\.modeId, switchTarget\.thinkingOptionId\)/);
-  assert.match(agentSrc, /labels: providerSwitchLabels\(nextLabels, agent\.id\),/);
+  assert.match(agentSrc, /labels: providerSwitchLabels\(nextLabels, agent\.id, \{ modelDerived: Boolean\(switchTarget\.model && !switchTarget\.modelPicked\) \}\),/);
   const handoffSrc = readFileSync(new URL("../src/oneChatHandoff.ts", import.meta.url), "utf8");
   assert.match(handoffSrc, /out\["vs\.restart-reason"\] = "provider-switch";/);
   assert.match(agentSrc, /openAgentInTab\(newId, paneOfAgent\(agent\.id\), agent\.id\)/);

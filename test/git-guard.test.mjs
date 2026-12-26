@@ -10,8 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { findViolation, gitArgvViolation, gitGuardDecision, msysToWin, scratchRootsOf, repoKind, tokenize } from '../runner/git-guard.mjs';
+import { findViolation, gitArgvViolation, gitGuardDecision, isReviewProfile, msysToWin, scratchRootsOf, repoKind, tokenize } from '../runner/git-guard.mjs';
 import { createClaudeAdapter, drainHookSettings, DRAIN_HOOK_SCRIPT, isWorkerAgent } from '../runner/adapters/claude.mjs';
+import { LEGACY_PROFILE_ROLES } from '../server/legacy-profile-roles.mjs';
+import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
+import { LEGACY_ROUTES, REVIEW_ROLES, ROLE_TABLE } from '../server/role-route.mjs';
 import { fixtureNode } from './helpers/git-shim-home.mjs';
 
 const posix = process.platform !== 'win32';
@@ -562,4 +565,33 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
   const sh = (input) => spawnSync(runCmd, { shell: true, input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000 });
   assert.equal(sh(call(MAIN, `git -C ${MAIN} reset --hard`)).status, 2);
   assert.equal(sh(call(WT, 'git reset --hard')).status, 0);
+});
+
+test('idea-3053: isReviewProfile matches every review/ux-review entry in LEGACY_PROFILE_ROLES, LEGACY_PROFILE_ALIASES, and role-route', () => {
+  const cases = [
+    ...Object.entries(LEGACY_PROFILE_ROLES).map(([name, role]) => ({
+      source: 'LEGACY_PROFILE_ROLES',
+      name,
+      expected: REVIEW_ROLES.has(role),
+    })),
+    ...Object.entries(LEGACY_PROFILE_ALIASES).map(([alias, target]) => ({
+      source: 'LEGACY_PROFILE_ALIASES',
+      name: alias,
+      expected: REVIEW_ROLES.has(LEGACY_PROFILE_ROLES[target]),
+    })),
+    ...Object.entries(ROLE_TABLE).flatMap(([key, def]) => [
+      { source: 'ROLE_TABLE key', name: key, expected: REVIEW_ROLES.has(key) },
+      { source: 'ROLE_TABLE name', name: def.name, expected: REVIEW_ROLES.has(key) },
+    ]),
+    ...Object.entries(LEGACY_ROUTES).map(([name, entry]) => ({
+      source: 'LEGACY_ROUTES',
+      name,
+      expected: REVIEW_ROLES.has(entry.role),
+    })),
+  ];
+  assert.ok(cases.some((c) => c.expected), 'table must include review entries');
+  assert.ok(cases.some((c) => !c.expected), 'table must include non-review entries');
+  for (const { source, name, expected } of cases) {
+    assert.equal(isReviewProfile(name), expected, `${source}: isReviewProfile(${JSON.stringify(name)}) should be ${expected}`);
+  }
 });

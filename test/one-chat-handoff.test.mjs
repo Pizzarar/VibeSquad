@@ -344,8 +344,15 @@ test("providerSwitchLabels drops stale vs.handoff-from and stamps vs.restarted-f
   assert.equal(next.profile, "Lead - Codex");
   assert.equal(next.team, "vibesquad");
   assert.equal(next.lane, "vibesquad");
+  assert.equal(next["vs.profile-derived"], undefined);
   // The freshly spawned provider-switch lead resolves cleanly to rn-lead-1.
   assert.deepEqual(leadPredecessorLinkOf({ id: "rn-lead-2", labels: next }), { id: "rn-lead-1", kind: "provider_switch" });
+
+  // idea-3122: stale vs.profile-derived is cleared unless modelDerived is true.
+  const derived = providerSwitchLabels({ profile: "Lead - Codex" }, "rn-lead-1", { modelDerived: true });
+  assert.equal(derived["vs.profile-derived"], "model");
+  const picked = providerSwitchLabels({ profile: "Lead - Codex", "vs.profile-derived": "model" }, "rn-lead-1", { modelDerived: false });
+  assert.equal("vs.profile-derived" in picked, false);
 });
 
 test("joinHandoffSegments preserves order and dividers across mixed handoff -> provider switch -> handoff chain", () => {

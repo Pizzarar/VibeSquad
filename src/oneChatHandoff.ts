@@ -112,15 +112,17 @@ export function leadPredecessorLinkOf(agent: HandoffAgentLike | null | undefined
 export function providerSwitchLabels(
   nextLabels: Record<string, string | undefined>,
   replacedAgentId: string,
+  opts?: { modelDerived?: boolean },
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(nextLabels)) {
-    if (k === "vs.handoff-from" || typeof v !== "string") continue;
+    if (k === "vs.handoff-from" || k === "vs.profile-derived" || typeof v !== "string") continue;
     out[k] = v;
   }
   out["vs.restarted-from"] = replacedAgentId;
   out["vs.restart-reason"] = "provider-switch";
   out["profile-override"] = "1";
+  if (opts?.modelDerived) out["vs.profile-derived"] = "model";
   return out;
 }
 
