@@ -121,13 +121,25 @@ let deviceName: string | null = null;
 /**
  * Fed from /api/health & /api/auth/status. `access` is the `localAccess` string; `extra` carries the E6a scoped-device
  * fields ({ role, allowedTeams, deviceName }). A "bug-tester" is never "owner" and never counts as local read-only.
+ * Any explicit role/access other than "owner" or "bug-tester" (e.g. "owner-playtest", "read-only", unknown) fails closed
+ * to "read-only". Missing/null access and role keep the legacy "owner" default when neither specifies a non-owner role.
  */
 export function setLocalAccess(access: unknown, extra?: { role?: unknown; allowedTeams?: unknown; deviceName?: unknown } | null): void {
-  const role: DeviceRole = access === "bug-tester" || extra?.role === "bug-tester" ? "bug-tester" : access === "read-only" ? "read-only" : "owner";
+  const extraRole = extra?.role;
+  const hasAccess = access !== undefined && access !== null;
+  const hasExtraRole = extraRole !== undefined && extraRole !== null;
+  const role: DeviceRole =
+    hasAccess && access !== "owner" && access !== "bug-tester"
+      ? "read-only"
+      : hasExtraRole && extraRole !== "owner" && extraRole !== "bug-tester"
+        ? "read-only"
+        : access === "bug-tester" || extraRole === "bug-tester"
+          ? "bug-tester"
+          : "owner";
   const teams = role === "bug-tester" && Array.isArray(extra?.allowedTeams) ? (extra!.allowedTeams as unknown[]).map(String).filter(Boolean) : role === "bug-tester" ? allowedTeams : [];
   const name = role === "bug-tester" && typeof extra?.deviceName === "string" && extra.deviceName.trim() ? extra.deviceName.trim() : role === "bug-tester" ? deviceName : null;
   const next = !isRemote() && access === "read-only";
-  const nextReadOnly = next && role === "read-only";
+  const nextReadOnly = next || (!isRemote() && role === "read-only");
   const changed = nextReadOnly !== localReadOnly || role !== deviceRole || teams.join(",") !== allowedTeams.join(",") || name !== deviceName;
   localReadOnly = nextReadOnly;
   deviceRole = role;
