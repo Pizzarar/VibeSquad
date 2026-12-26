@@ -41,8 +41,7 @@
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
 }
-html[data-theme="light"] .shell-v2-timeline,
-.light .shell-v2-timeline {
+html[data-theme="light"] .shell-v2-timeline {
   --tl-mint: #0a7a63;
   --tl-mint-bg: #d3f3ea;
   --tl-teal: #0a6458;
@@ -57,6 +56,11 @@ html[data-theme="light"] .shell-v2-timeline,
   --tl-amber: #8a5a00;
   --tl-amber-bg: #fbeec2;
   --tl-on-accent: #ffffff;
+}
+.light .shell-v2-timeline {
+  --tl-teal: #0a6458;
+  --tl-teal-bg: #d9f3ee;
+  --tl-teal-line: #0a7a6c;
 }
 .shell-v2-timeline *,
 .shell-v2-timeline *::before,
