@@ -1434,3 +1434,165 @@ test("Hub795: batch trash drops duplicate paths and moves each unique file once"
   assert.equal(existsSync(fileB), false);
   assert.equal((await (await get("trash")).json()).count, 2);
 });
+
+test("Hub825 M1: listTrashEntries sets liveExists: true only when a regular file exists at originalRelPath", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  const original = Buffer.from("OLD-TRASHED-IMG");
+  const liveReplacement = Buffer.from("NEW-LIVE-IMG");
+  const outside = put(join(temp, "outside-live-exists.png"), Buffer.from("OUTSIDE"));
+
+  const p1 = put(join(cwd, "art/recreated.png"), original);
+  const p2 = put(join(cwd, "art/still-gone.png"), original);
+  const p3 = put(join(cwd, "art/symlinked.png"), original);
+
+  const m1 = (await (await post("trash", { source: "project", path: "art/recreated.png" })).json()).item;
+  const m2 = (await (await post("trash", { source: "project", path: "art/still-gone.png" })).json()).item;
+  const m3 = (await (await post("trash", { source: "project", path: "art/symlinked.png" })).json()).item;
+
+  // Recreate a live regular file at art/recreated.png and place a symlink at art/symlinked.png.
+  put(p1, liveReplacement);
+  symlinkSync(outside, p3);
+  assert.equal(existsSync(p2), false);
+
+  const listed = await (await get("trash")).json();
+  assert.equal(listed.count, 3);
+  const byId = new Map(listed.items.map((item) => [item.id, item]));
+  assert.equal(byId.get(m1.id)?.liveExists, true);
+  assert.equal(byId.get(m2.id)?.liveExists, undefined);
+  assert.equal(byId.get(m3.id)?.liveExists, undefined);
+});
+
+test("Hub825 L4: cross-disk copy fallback fs-injection covers EEXIST, ENOTSUP, fchmod failure, and post-unlink fsyncDir failure", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  t.after(() => setTrashFsOpsForTest(null));
+
+  // 1. Dest linkSync returns EEXIST during EXDEV fallback -> 409, destination untouched, source kept intact.
+  const bytes = Buffer.from("CROSS-DISK-EDGE-DATA");
+  const f1 = put(join(cwd, "art/edge-eexist.png"), bytes);
+  const preExisting = Buffer.from("DEST-KEEP");
+  let preExistingDest = "";
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === f1) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      preExistingDest = to;
+      writeFileSync(to, preExisting);
+      throw makeFsErr("EEXIST");
+    },
+  });
+  const r1 = await post("trash", { source: "project", path: "art/edge-eexist.png" });
+  assert.equal(r1.status, 409);
+  assert.deepEqual(readFileSync(f1), bytes);
+  assert.deepEqual(readFileSync(preExistingDest), preExisting);
+  // Remove synthetic colliding entry created inside .trash so subtest 2 starts clean.
+  rmSync(dirname(preExistingDest), { recursive: true, force: true });
+  setTrashFsOpsForTest(null);
+
+  // 2. Dest linkSync returns ENOTSUP during EXDEV fallback -> 501, source kept intact.
+  const f2 = put(join(cwd, "art/edge-enotsup.png"), bytes);
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === f2) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync() {
+      throw makeFsErr("ENOTSUP");
+    },
+  });
+  const r2 = await post("trash", { source: "project", path: "art/edge-enotsup.png" });
+  assert.equal(r2.status, 501);
+  assert.match((await r2.json()).error, /does not support hard links/i);
+  assert.deepEqual(readFileSync(f2), bytes);
+  assert.equal((await (await get("trash")).json()).count, 0);
+  setTrashFsOpsForTest(null);
+
+  // 3. fchmodSync fails mid-copy -> cleans up temp and keeps source intact.
+  const f3 = put(join(cwd, "art/edge-fchmod.png"), bytes);
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === f3) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      return linkSync(from, to);
+    },
+    fchmodSync() {
+      throw makeFsErr("EPERM");
+    },
+  });
+  const r3 = await post("trash", { source: "project", path: "art/edge-fchmod.png" });
+  assert.equal(r3.status, 500);
+  assert.equal((await r3.json()).stateUnknown, true);
+  assert.deepEqual(readFileSync(f3), bytes);
+  assert.equal((await (await get("trash")).json()).count, 0);
+  setTrashFsOpsForTest(null);
+
+  // 4. fsyncDirAsync fails AFTER unlinkSync(src) -> 500 with stateUnknown: true.
+  const f4 = put(join(cwd, "art/edge-post-fsync.png"), bytes);
+  let unlinked4 = false;
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === f4) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      return linkSync(from, to);
+    },
+    unlinkSync(target) {
+      if (target === f4) unlinked4 = true;
+      return unlinkSync(target);
+    },
+    async fsyncDirAsync() {
+      if (unlinked4) throw makeFsErr("EIO");
+    },
+  });
+  const r4 = await post("trash", { source: "project", path: "art/edge-post-fsync.png" });
+  assert.equal(r4.status, 500);
+  assert.equal((await r4.json()).stateUnknown, true);
+  assert.equal(existsSync(f4), false);
+});
+
+test("Hub825 L4: writeAsync failure in meta.json and partial emptyTrash unlink failure", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  t.after(() => setTrashFsOpsForTest(null));
+
+  // 1. writeAsync returns error during writeMetaDurable -> no stray entry dir, source intact.
+  const f1 = put(join(cwd, "art/meta-write-fail.png"), Buffer.from("META-FAIL"));
+  setTrashFsOpsForTest({
+    async writeAsync() {
+      throw makeFsErr("ENOSPC");
+    },
+  });
+  const r1 = await post("trash", { source: "project", path: "art/meta-write-fail.png" });
+  assert.equal(r1.status, 500);
+  assert.deepEqual(readFileSync(f1), Buffer.from("META-FAIL"));
+  assert.deepEqual(readdirSync(join(cwd, ".trash")).filter((n) => n !== ".gitignore" && n !== ".op.lock"), []);
+  setTrashFsOpsForTest(null);
+
+  // 2. emptyTrash unlinkSync fails after deleting first entry -> 500 with stateUnknown: true.
+  const pA = put(join(cwd, "art/empty-a.png"), Buffer.from("EMPTY-AAA"));
+  const pB = put(join(cwd, "art/empty-b.png"), Buffer.from("EMPTY-BBB"));
+  const mA = (await (await post("trash", { source: "project", path: "art/empty-a.png" })).json()).item;
+  const mB = (await (await post("trash", { source: "project", path: "art/empty-b.png" })).json()).item;
+  assert.equal(existsSync(pA), false);
+  assert.equal(existsSync(pB), false);
+
+  let unlinks = 0;
+  setTrashFsOpsForTest({
+    unlinkSync(target) {
+      unlinks += 1;
+      if (unlinks === 3) throw makeFsErr("EIO");
+      return unlinkSync(target);
+    },
+  });
+  const emptyRes = await post("empty-trash", { ids: [mA.id, mB.id] });
+  assert.equal(emptyRes.status, 500);
+  const emptyBody = await emptyRes.json();
+  assert.equal(emptyBody.stateUnknown, true);
+  assert.ok((await (await get("trash")).json()).count <= 1);
+});

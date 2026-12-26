@@ -1952,12 +1952,16 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [applyJobs, setApplyJobs] = useState<ReadonlyMap<string, ApplyJobState>>(() => new Map());
   const applyInFlightRef = useRef(new Set<string>());
   const currentCwdRef = useRef<string | undefined>(undefined);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const projectIndexSeqRef = useRef(0);
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
+    const reqSeq = projectIndexSeqRef.current;
     vsListProjectMedia(projectId, abort.signal).then((result) => {
-      if (!abort.signal.aborted) setIndex(result);
-    }).catch((e: Error) => { if (!abort.signal.aborted) setError(e.message); });
+      if (!abort.signal.aborted && projectIndexSeqRef.current === reqSeq) setIndex(result);
+    }).catch((e: Error) => { if (!abort.signal.aborted && projectIndexSeqRef.current === reqSeq) setError(e.message); });
     return () => abort.abort();
   }, [projectId, loadAttempt]);
   const cwd = index?.cwd;
@@ -1971,16 +1975,37 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     });
     return () => abort.abort();
   }, [cwd, generatedLoadAttempt]);
-  const refreshing = useRef<Promise<GeneratedAssetIndex>>(null);
-  const refreshArt = () => refreshing.current ??= (async () => {
-    if (!cwd) throw new Error("Project media is still loading.");
+  const refreshing = useRef<{ promise: Promise<GeneratedAssetIndex>; seq: number; cwd: string } | null>(null);
+  const refreshArt = () => {
+    if (!cwd) return Promise.reject(new Error("Project media is still loading."));
+    const seq = projectIndexSeqRef.current;
+    const reqCwd = cwd;
+    if (refreshing.current && refreshing.current.seq === seq && refreshing.current.cwd === reqCwd) {
+      return refreshing.current.promise;
+    }
     const signal = AbortSignal.timeout(30_000);
-    const [project, generated] = await Promise.all([vsListProjectMedia(projectId, signal), fetchAllBoardAssets(cwd, signal)]);
-    // Same answer, same object: an unchanged look must not redraw the page.
-    setIndex((current) => JSON.stringify(current) === JSON.stringify(project) ? current : project);
-    setGeneratedIndex((current) => JSON.stringify(current) === JSON.stringify(generated) ? current : generated);
-    return generated;
-  })().finally(() => { refreshing.current = null; });
+    const entry = {
+      seq,
+      cwd: reqCwd,
+      promise: (async () => {
+        const [project, generated] = await Promise.all([vsListProjectMedia(projectId, signal), fetchAllBoardAssets(reqCwd, signal)]);
+        if (currentCwdRef.current === reqCwd) {
+          // Same answer, same object: an unchanged look must not redraw the page.
+          if (projectIndexSeqRef.current === seq) {
+            setIndex((current) => JSON.stringify(current) === JSON.stringify(project) ? current : project);
+          }
+          setGeneratedIndex((current) => JSON.stringify(current) === JSON.stringify(generated) ? current : generated);
+        }
+        return generated;
+      })(),
+    };
+    refreshing.current = entry;
+    const clear = () => {
+      if (refreshing.current === entry) refreshing.current = null;
+    };
+    entry.promise.then(clear, clear);
+    return entry.promise;
+  };
   const stageAgent = artAgent ?? (mockSkin ? batchAgent : undefined);
   const cleanupOpen = tab === "Old / Cleanup";
   useEffect(() => {
@@ -2018,13 +2043,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   }, [generatedIndex, noise, changes]);
   const projectAssets = useMemo(() => {
     const paths = new Set([...(index?.files ?? []), ...(noise?.project.files ?? [])]);
-    return indexMedia([...paths]).map((asset) => ({
-      ...asset,
-      modifiedAt: noise?.project.modifiedAt?.[asset.path] ?? index?.modifiedAt?.[asset.path],
-      size: noise?.project.sizes?.[asset.path] ?? index?.sizes?.[asset.path],
-      contentHash: noise?.project.hashes?.[asset.path] ?? index?.hashes?.[asset.path],
-    }));
-  }, [index, noise]);
+    return indexMedia([...paths])
+      .filter((asset) => !trashedEntries.has(assetKey(asset)))
+      .map((asset) => ({
+        ...asset,
+        modifiedAt: noise?.project.modifiedAt?.[asset.path] ?? index?.modifiedAt?.[asset.path],
+        size: noise?.project.sizes?.[asset.path] ?? index?.sizes?.[asset.path],
+        contentHash: noise?.project.hashes?.[asset.path] ?? index?.hashes?.[asset.path],
+      }));
+  }, [index, noise, trashedEntries]);
   const assets = useMemo(() => {
     // The main index is refreshed while art is on its way, so it wins over the older cleanup listing.
     const items = new Map([...indexGeneratedMedia(noise?.generated.items ?? []), ...indexGeneratedMedia(generatedIndex?.items ?? [])]
@@ -2079,28 +2106,48 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return changed ? next : current;
     });
   }, []);
-  const applyServerTrashList = useCallback((res: TrashListResult) => {
+  const beginServerTrashFetch = useCallback(() => {
+    serverTrashSeqRef.current += 1;
+    return serverTrashSeqRef.current;
+  }, []);
+  const applyServerTrashList = useCallback((res: TrashListResult, reqCwd?: string, reqId?: number) => {
+    if (reqCwd !== undefined && currentCwdRef.current !== reqCwd) return;
+    if (reqId !== undefined && serverTrashSeqRef.current !== reqId) return;
+    if (reqId === undefined) serverTrashSeqRef.current += 1;
     const next = new Map<string, TrashEntry>();
+    const liveKeys: string[] = [];
     for (const item of res.items) {
-      next.set(`${item.source}:${item.originalRelPath}`, item);
+      const key = `${item.source}:${item.originalRelPath}`;
+      next.set(key, item);
+      if (item.liveExists) liveKeys.push(key);
     }
     setServerTrashByKey(next);
+    if (liveKeys.length) {
+      setTrashedEntries((current) => {
+        let changed = false;
+        const updated = new Map(current);
+        for (const key of liveKeys) {
+          if (updated.delete(key)) changed = true;
+        }
+        return changed ? updated : current;
+      });
+    }
     setTrashCount(res.count);
     setServerTrashStatus("loaded");
   }, []);
   const syncServerTrash = useCallback((reqCwd: string, signal?: AbortSignal) => {
-    const reqId = ++serverTrashSeqRef.current;
+    const reqId = beginServerTrashFetch();
     setServerTrashStatus("loading");
     fetchDarkroomTrash(reqCwd, signal)
       .then((res) => {
         if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
-        applyServerTrashList(res);
+        applyServerTrashList(res, reqCwd, reqId);
       })
       .catch(() => {
         if (signal?.aborted || serverTrashSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
         setServerTrashStatus("error");
       });
-  }, [applyServerTrashList]);
+  }, [applyServerTrashList, beginServerTrashFetch]);
   currentCwdRef.current = cwd;
   useEffect(() => {
     serverTrashSeqRef.current += 1;
@@ -2109,7 +2156,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setServerTrashByKey(new Map());
     setApplyJobs(new Map());
     if (!cwd || !canSend || DEMO) {
-      setServerTrashStatus("idle");
+      setServerTrashStatus(!canSend || DEMO ? "unavailable" : "idle");
       return;
     }
     const ac = new AbortController();
@@ -2198,9 +2245,19 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   }, [chosenTab, index, generatedIndex, visual, verdicts]);
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
   const trashedStageRecord = selected ? trashedEntries.get(selected) : undefined;
-  const asset = assetsByKey.get(selected) ?? trashedStageRecord?.asset;
+  const liveAsset = selected ? assetsByKey.get(selected) : undefined;
+  const asset = liveAsset ?? trashedStageRecord?.asset;
+  const activeAssetKey = asset ? assetKey(asset) : "";
+  const serverTrashEntry = activeAssetKey ? serverTrashByKey.get(activeAssetKey) : undefined;
+  const isServerTrashShadowedByLive = Boolean(
+    liveAsset && !liveAsset.manifest?.pruned && serverTrashEntry?.liveExists === true,
+  );
   const isStageAssetTrashed = Boolean(
-    asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset)) || serverTrashByKey.has(assetKey(asset))),
+    asset && (
+      asset.manifest?.pruned
+      || trashedEntries.has(activeAssetKey)
+      || (serverTrashEntry && !isServerTrashShadowedByLive)
+    ),
   );
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
     const item = assetsByKey.get(key) ?? trashedEntries.get(key)?.asset;
@@ -2892,7 +2949,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 trashCount={trashCount}
                 trashListStatus={serverTrashStatus}
                 isTrashed={isStageAssetTrashed}
-                trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? serverTrashByKey.get(assetKey(asset)) ?? null}
+                trashedEntry={isStageAssetTrashed ? (trashedEntries.get(activeAssetKey)?.entry ?? serverTrashEntry ?? null) : null}
                 applyJob={applyJobs.get(`${cwd}\0${asset.manifest?.source ?? "project"}\0${asset.path}`) ?? null}
                 onStartApply={startApplyJob}
                 onClearApplyResult={(key) => setApplyJobs((cur) => {
@@ -2903,6 +2960,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   return next;
                 })}
                 onOpenTrash={() => setTrashOpen(true)}
+                onTrashFetchStart={beginServerTrashFetch}
                 onTrashListLoaded={applyServerTrashList}
                 onDetailsOpenChange={setUseDetailsOpen}
                 onTrashUnknown={() => {
@@ -2913,6 +2971,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 }}
                 onTrashMoved={(entry, trashedAsset, _msg, opts) => {
                   const key = assetKey(trashedAsset);
+                  const isProjectFile = (trashedAsset.manifest?.source ?? "project") === "project";
                   setTrashedEntries((current) => {
                     const next = new Map(current);
                     next.set(key, { entry, asset: trashedAsset });
@@ -2923,11 +2982,32 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                     next.set(key, entry);
                     return next;
                   });
+                  if (isProjectFile) {
+                    projectIndexSeqRef.current += 1;
+                    const dropPath = <T extends NonNullable<typeof index>>(cur: T): T => {
+                      if (!cur.files.includes(trashedAsset.path)) return cur;
+                      const modifiedAt = cur.modifiedAt ? { ...cur.modifiedAt } : undefined;
+                      const sizes = cur.sizes ? { ...cur.sizes } : undefined;
+                      const hashes = cur.hashes ? { ...cur.hashes } : undefined;
+                      if (modifiedAt) delete modifiedAt[trashedAsset.path];
+                      if (sizes) delete sizes[trashedAsset.path];
+                      if (hashes) delete hashes[trashedAsset.path];
+                      return {
+                        ...cur,
+                        files: cur.files.filter((p) => p !== trashedAsset.path),
+                        ...(modifiedAt ? { modifiedAt } : {}),
+                        ...(sizes ? { sizes } : {}),
+                        ...(hashes ? { hashes } : {}),
+                      };
+                    };
+                    setIndex((current) => current ? dropPath(current) : current);
+                    setNoise((current) => current ? { ...current, project: dropPath(current.project) } : current);
+                  }
                   if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
                   if (!opts?.fromRefresh) {
                     setTrashCount((current) => current === null ? 1 : current + 1);
                   }
-                  setFeedback(undefined);
+                  if (selectedRef.current === key) setFeedback(undefined);
                   void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
                 }}
                 onTrashRestored={(source, path, message, opts) => {
@@ -2953,7 +3033,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   if (!opts?.fromRefresh) {
                     setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
                   }
-                  setFeedback({ message });
+                  if (selectedRef.current === key) setFeedback({ message });
                   void refreshArt().catch(() => { /* Keep restored state visible. */ });
                   setLoadAttempt((n) => n + 1);
                 }}
@@ -2997,6 +3077,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           canSend={canSend && !DEMO}
           onClose={() => setTrashOpen(false)}
           onCountChange={setTrashCount}
+          onFetchStart={beginServerTrashFetch}
           onListLoaded={applyServerTrashList}
           onUnknownRefresh={() => {
             void refreshArt().catch(() => { /* Keep honest error visible. */ });

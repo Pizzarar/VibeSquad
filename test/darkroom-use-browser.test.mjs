@@ -1904,3 +1904,279 @@ test("Darkroom items 1 & 5: Checking Trash, failed-load Restore lookup, reload a
     },
   );
 });
+
+test("Darkroom Hub800/Hub825 lows: M1 liveExists, L1 read-only, L2 scoped banners, L3 stale panel fetch, runtime note on incomplete, and trashed project stays gone on refresh fail", { skip }, async (t) => {
+  const now = new Date().toISOString();
+  const projectA = {
+    id: project.id,
+    name: project.name,
+    color: project.color,
+    paths: [project.paths[0]],
+    lanes: [{ id: project.id, name: project.name, hub: true, paths: [project.paths[0]] }],
+  };
+  let filesShouldFail = false;
+  let ownerMode = true;
+  let trashPostMode = "ok"; // "ok" | "500"
+  let restoreGate;
+  let staleTrashGate;
+  let staleTrashStarted;
+
+  const generatedItems = [
+    {
+      source: "generated",
+      path: "laneA/unit/old_pruned.png",
+      name: "old_pruned.png",
+      ext: "png",
+      size: usedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "old_pruned.png",
+      pruned: true,
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "laneA/unit/delayed_restore.png",
+      name: "delayed_restore.png",
+      ext: "png",
+      size: unusedPng.length,
+      modifiedAt: now,
+      lane: "laneA",
+      unit: "unit",
+      file: "delayed_restore.png",
+      pruned: true,
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+  let trashItems = [
+    {
+      id: "trash-live-shadow",
+      originalRelPath: "assets/recreated.png",
+      source: "project",
+      sha256: "a".repeat(64),
+      bytes: 512,
+      deletedAt: now,
+      liveExists: true,
+    },
+    {
+      id: "trash-delayed-1",
+      originalRelPath: "laneA/unit/delayed_restore.png",
+      source: "generated",
+      sha256: "b".repeat(64),
+      bytes: 512,
+      deletedAt: now,
+    },
+  ];
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: "darkroom-hub825-lows",
+        url: null,
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [projectA], revision: "r1" } });
+          if (url.pathname === "/__vibesquad/health") {
+            return route.fulfill({ json: { ok: true, role: ownerMode ? "owner" : "viewer" } });
+          }
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: [] })}\n\n` });
+          }
+          if (url.pathname === "/__vibesquad/files") {
+            if (filesShouldFail) {
+              return route.fulfill({ status: 500, json: { error: "files refresh failed" } });
+            }
+            return route.fulfill({
+              json: {
+                cwd: FIXTURE_CWD,
+                files: ["assets/recreated.png", "assets/drop_me.png", "assets/incomplete_pic.png"],
+                modifiedAt: {
+                  "assets/recreated.png": now,
+                  "assets/drop_me.png": now,
+                  "assets/incomplete_pic.png": now,
+                },
+                sizes: {
+                  "assets/recreated.png": usedPng.length,
+                  "assets/drop_me.png": unusedPng.length,
+                  "assets/incomplete_pic.png": unusedPng.length,
+                },
+                truncated: false,
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/generated") {
+            return route.fulfill({
+              json: {
+                items: generatedItems,
+                total: generatedItems.length,
+                offset: 0,
+                limit: 1000,
+                hasMore: false,
+                nextOffset: null,
+                counts: { generated: generatedItems.length, scratch: 0, repoScratch: 0 },
+                verdicts: {},
+                truncated: false,
+                skippedFolders: [],
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/asset") {
+            return route.fulfill({ contentType: "image/png", body: usedPng });
+          }
+          if (url.pathname === "/__vibesquad/fs/read" || url.pathname === "/__vibesquad/file") {
+            const p = url.searchParams.get("path") ?? "";
+            if (p.endsWith(".png")) return route.fulfill({ contentType: "image/png", body: usedPng });
+            return route.fulfill({ status: 404, json: { error: "not found" } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/usage") {
+            const p = url.searchParams.get("path") ?? "";
+            if (p === "assets/incomplete_pic.png") {
+              return route.fulfill({
+                json: {
+                  ok: true, path: p, uid: null, state: "incomplete", inGame: "unknown",
+                  usedBy: [], possibleUses: [], unused: false,
+                  truncated: true, incomplete: true, incompleteReasons: ["timeout"], skipped: [], note: "",
+                },
+              });
+            }
+            return route.fulfill({
+              json: { ok: true, path: p, uid: null, state: "none-found", inGame: "no", usedBy: [], possibleUses: [], unused: true, truncated: false, incomplete: false, incompleteReasons: [], skipped: [], note: "" },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "GET") {
+            if (staleTrashGate) {
+              const gate = staleTrashGate;
+              staleTrashGate = null;
+              staleTrashStarted?.();
+              await gate.promise;
+              return route.fulfill({
+                json: {
+                  ok: true,
+                  items: [{ id: "stale-from-old-fetch", originalRelPath: "assets/old_stale.png", source: "project", sha256: "f".repeat(64), bytes: 128, deletedAt: now }],
+                  totalBytes: 128,
+                  count: 1,
+                },
+              });
+            }
+            const totalBytes = trashItems.reduce((sum, item) => sum + item.bytes, 0);
+            return route.fulfill({ json: { ok: true, items: trashItems, totalBytes, count: trashItems.length } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "POST") {
+            if (trashPostMode === "500") {
+              return route.fulfill({ status: 500, json: { ok: false, error: "disk busy", stateUnknown: true } });
+            }
+            const body = req.postDataJSON();
+            const entry = {
+              id: `trash-${body.path.split("/").pop()}`,
+              originalRelPath: body.path,
+              source: body.source,
+              sha256: "c".repeat(64),
+              bytes: 256,
+              deletedAt: now,
+            };
+            trashItems = [entry, ...trashItems];
+            return route.fulfill({ json: { ok: true, item: entry } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/restore" && req.method() === "POST") {
+            const body = req.postDataJSON();
+            if (body.id === "trash-delayed-1" && restoreGate) {
+              await restoreGate.promise;
+            }
+            const entry = trashItems.find((i) => i.id === body.id);
+            trashItems = trashItems.filter((i) => i.id !== body.id);
+            const g = generatedItems.find((it) => it.path === entry?.originalRelPath);
+            if (g) g.pruned = false;
+            return route.fulfill({ json: { ok: true, ...(entry ?? {}) } });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+          if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+          return route.continue();
+        }),
+      });
+
+      // --- Part 1: Owner mode (M1, Hub800 #1 incomplete runtime note, Hub800 #2 refresh fail, L2 scoped restore banner) ---
+      await openProjectDarkroom(page, baseUrl);
+      const panel = page.getByTestId("dr-use-panel");
+
+      // M1: assets/recreated.png has a liveExists: true entry in Trash -> must NOT show "In trash"!
+      await ensureStageOpenFor(page, "recreated.png");
+      await panel.getByTestId("dr-usage-badge").filter({ hasText: "Unused" }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-put-in-game-btn").isVisible(), true, "live file shadowed by trash entry must still offer Put in game");
+      assert.equal(await panel.getByTestId("dr-move-to-trash-btn").isVisible(), true);
+      await panel.getByTestId("dr-open-trash-btn").click();
+      const drawer = page.getByTestId("dr-trash-drawer");
+      await drawer.getByTestId("dr-trash-item-live-exists").filter({ hasText: "A newer file is at this path." }).waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+
+      // Hub800 #1: incomplete usage check still displays runtime-name note
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "incomplete_pic.png");
+      await panel.getByTestId("dr-usage-incomplete").waitFor({ state: "visible" });
+      assert.match(await panel.getByTestId("dr-usage-runtime-note").innerText(), /names built while the game runs/i);
+
+      // Hub800 #2: trashing a project file when subsequent refresh fails must NOT leave it on the live board
+      filesShouldFail = true;
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "drop_me.png");
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-moved-banner").filter({ hasText: "Moved drop_me.png to trash." }).waitFor({ state: "visible" });
+      await closeStageIfOpen(page);
+      await waitForUi(page);
+      assert.equal(await page.locator('.dr-mock-tile[title*="drop_me.png"]').count(), 0, "trashed project file must not remain visible as live after refresh failure");
+      filesShouldFail = false;
+
+      // L2: restore delayed_restore.png, switch to incomplete_pic.png before it resolves -> banner must NOT bleed onto incomplete_pic.png
+      let releaseRestore;
+      restoreGate = { promise: new Promise((resolve) => { releaseRestore = resolve; }) };
+      await ensureStageOpenFor(page, "delayed_restore.png");
+      await panel.getByTestId("dr-trash-restore-btn").click();
+      await closeStageIfOpen(page);
+      await ensureStageOpenFor(page, "incomplete_pic.png");
+      releaseRestore();
+      await waitForUi(page);
+      assert.equal(await panel.getByTestId("dr-trash-restored-banner").count(), 0, "restored banner from picture A must not bleed onto picture B");
+
+      // L3: unconfirmed trash triggers syncServerTrash (slow/stale) AND panel fetchGuardedTrash (fast/fresh).
+      // The shared serverTrashSeqRef guard must drop the late syncServerTrash response so fresh state stays.
+      let releaseStaleTrash;
+      let markStaleStarted;
+      const staleStartedPromise = new Promise((resolve) => { markStaleStarted = resolve; });
+      staleTrashStarted = markStaleStarted;
+      staleTrashGate = { promise: new Promise((resolve) => { releaseStaleTrash = resolve; }) };
+      trashPostMode = "500";
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      const warn = page.getByTestId("dr-trash-warn-dialog");
+      await warn.waitFor({ state: "visible" });
+      await warn.getByTestId("dr-trash-warn-confirm").click();
+      await staleStartedPromise;
+      // Wait for the panel's faster fetchGuardedTrash to finish and replace the red error with "Still in the folder."
+      await warn.getByTestId("dr-trash-warn-checked").filter({ hasText: "Still in the folder." }).waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await warn.waitFor({ state: "hidden" });
+      // Release the stale syncServerTrash response and confirm it did NOT overwrite the fresh trash count / list
+      releaseStaleTrash();
+      await waitForUi(page);
+      assert.equal(await panel.getByTestId("dr-open-trash-btn").innerText(), `Trash (${trashItems.length})`);
+      trashPostMode = "ok";
+
+      // --- Part 2: L1 read-only mode never gets stuck on "Checking Trash…" ---
+      ownerMode = false;
+      await page.goto(`${baseUrl}/?team=${encodeURIComponent(project.id)}&dr=${encodeURIComponent(project.id)}`, { waitUntil: "domcontentloaded" });
+      await page.locator(".dr-root").waitFor({ state: "visible", timeout: 15_000 });
+      await ensureStageOpenFor(page, "old_pruned.png");
+      await panel.getByTestId("dr-trash-unavailable-note").filter({ hasText: "Trash can't be checked in read-only mode." }).waitFor({ state: "visible" });
+      assert.equal(await panel.getByTestId("dr-trash-checking-note").count(), 0, "read-only mode must never stick on Checking Trash…");
+      assert.equal(await panel.getByTestId("dr-ghost-pruned-note").count(), 0, "read-only mode must not claim No copy is in Trash");
+    },
+  );
+});

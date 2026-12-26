@@ -1183,6 +1183,15 @@ function inspectTrashTopLevel(trashDir, src, name) {
   };
 }
 
+function hasLiveFileAtPath(root, relPath, source) {
+  try {
+    const check = assertConfinedMediaPath(root, relPath, { source });
+    return Boolean(check.exists && check.stat?.isFile());
+  } catch {
+    return false;
+  }
+}
+
 export function listTrashEntries({ home = darkroomHome(), cwd, project, source } = {}) {
   if (!safeProject(project)) failTrash(400, "Invalid project.");
   const sources = source ? [validateSource(source)] : [...ALLOWED_SOURCES];
@@ -1222,7 +1231,8 @@ export function listTrashEntries({ home = darkroomHome(), cwd, project, source }
         unreadable.push(inspected.entry);
         continue;
       }
-      items.push(inspected.entry);
+      const liveExists = hasLiveFileAtPath(root, inspected.entry.originalRelPath, src);
+      items.push(liveExists ? { ...inspected.entry, liveExists: true } : inspected.entry);
       totalBytes += inspected.entry.bytes;
     }
   }
