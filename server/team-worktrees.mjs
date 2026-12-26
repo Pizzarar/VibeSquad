@@ -240,6 +240,232 @@ export function defaultGit(
   return buffer ? out : out.trim();
 }
 
+/**
+ * Async variant of `defaultGit` using `spawn` so server paths (e.g. `createManagedWorktreeAsync`, `linkNodeModulesAsync`)
+ * never block the event loop on git subprocesses. Preserves `defaultGit`'s timeout, process-group/tree-kill, win32
+ * `win-git-runner` backstop, `buffer`, `input`, `env`, and `replaceEnv` semantics.
+ */
+export function defaultGitAsync(
+  args,
+  cwd,
+  {
+    env,
+    replaceEnv = false,
+    input,
+    buffer = false,
+    timeoutMs,
+    platform = process.platform,
+    spawnImpl = spawn,
+    kill = killTrees,
+    readProcTable = readWin32ProcessTable,
+    now = Date.now,
+    warn = console.warn,
+    readFile = readFileSync,
+    unlink = unlinkSync,
+    backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
+  } = {},
+) {
+  const base = buffer || input !== undefined ? 300_000 : 30_000;
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
+  const maxBuffer = buffer ? 2 ** 31 : 64 << 20;
+  const spawnOpts = {
+    cwd,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    ...(env ? { env: replaceEnv ? { ...env } : { ...process.env, ...env } } : {}),
+    windowsHide: true,
+  };
+  const isWin = platform === "win32";
+  const marker = isWin ? join(tmpdir(), `vs-git-to-${process.pid}-${randomUUID()}.flag`) : "";
+  const cmd = isWin ? process.execPath : "git";
+  const cmdArgs = isWin ? [WIN_GIT_RUNNER, String(timeout), marker, ...args] : args;
+  const timerMs = isWin ? Math.max(1, timeout + backstopExtraMs) : timeout;
+  const spawnAtMs = now();
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timedOut = false;
+    let maxBufferErr = null;
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    let timer = null;
+
+    const cleanupMarker = () => {
+      if (marker) { try { unlink(marker); } catch {} }
+    };
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      cleanupMarker();
+      if (err) rejectPromise(err);
+      else resolvePromise(val);
+    };
+
+    let child;
+    try {
+      child = spawnImpl(cmd, cmdArgs, isWin ? spawnOpts : { ...spawnOpts, detached: true });
+    } catch (err) {
+      finish(err);
+      return;
+    }
+
+    const collect = (chunks, isOut) => (chunk) => {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (isOut) outLen += b.length;
+      else errLen += b.length;
+      if ((isOut ? outLen : errLen) > maxBuffer) {
+        if (!maxBufferErr) {
+          maxBufferErr = Object.assign(new Error(`${isOut ? "stdout" : "stderr"} maxBuffer length exceeded`), {
+            code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            pid: child.pid,
+          });
+          if (Number.isInteger(child.pid)) kill([child.pid], { sync: false, platform });
+          finish(maxBufferErr);
+        }
+        return;
+      }
+      chunks.push(b);
+    };
+
+    child.stdout?.on("data", collect(outChunks, true));
+    child.stderr?.on("data", collect(errChunks, false));
+
+    if (input !== undefined && child.stdin) {
+      child.stdin.on("error", () => {}); // child may exit before consuming all stdin
+      child.stdin.end(input);
+    }
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (isWin) {
+        // Same verified CIM backstop as defaultGit (idea-1393), without blocking the event loop on taskkill.
+        let markerText = "";
+        try { markerText = String(readFile(marker, "utf8")).trim(); } catch {}
+        const m = /^pid:(\d+)$/.exec(markerText);
+        const gitPid = m ? Number(m[1]) : null;
+        const table = readProcTable();
+        if (!table) {
+          const skipped = [gitPid, child.pid].filter((p) => Number.isInteger(p) && p >= 2);
+          warn(
+            `[vibesquad] win32 git backstop timed out; process table unavailable (CIM read failed), skipping unverified tree-kill for pid(s) ${skipped.length ? skipped.join(",") : "none"}`,
+          );
+        } else {
+          const pids = selectWin32BackstopTargets({
+            wrapperPid: child.pid,
+            gitPid,
+            spawnAtMs,
+            backstopAtMs: now(),
+            table,
+          });
+          if (pids.length) kill(pids, { sync: false, platform });
+        }
+      } else if (Number.isInteger(child.pid)) {
+        kill([child.pid], { sync: false, platform });
+      }
+      const stdoutBuf = Buffer.concat(outChunks);
+      const stderrBuf = Buffer.concat(errChunks);
+      const err = new Error(`git ${args.join(" ")} timed out after ${timeout}ms`);
+      err.code = "ETIMEDOUT";
+      err.killed = true;
+      err.status = null;
+      err.signal = null;
+      err.stdout = buffer ? stdoutBuf : stdoutBuf.toString("utf8");
+      err.stderr = buffer ? stderrBuf : stderrBuf.toString("utf8");
+      err.pid = child.pid;
+      finish(err);
+    }, timerMs);
+
+    child.on("error", (err) => {
+      if (err && child.pid !== undefined && err.pid === undefined) err.pid = child.pid;
+      finish(err);
+    });
+
+    child.on("close", (code, signal) => {
+      if (maxBufferErr) {
+        finish(maxBufferErr);
+        return;
+      }
+      const stdoutBuf = Buffer.concat(outChunks);
+      const stderrBuf = Buffer.concat(errChunks);
+      const stdout = buffer ? stdoutBuf : stdoutBuf.toString("utf8");
+      const stderr = buffer ? stderrBuf : stderrBuf.toString("utf8");
+      if (code === 0 && !signal && !timedOut) {
+        finish(null, buffer ? stdout : stdout.trim());
+        return;
+      }
+      let markerText = "";
+      if (isWin && marker) {
+        try { markerText = String(readFile(marker, "utf8")).trim(); } catch {}
+      }
+      const stderrText = buffer ? stderrBuf.toString("utf8") : stderr;
+      const wrapperTimedOut = isWin && (
+        markerText === "ETIMEDOUT" ||
+        code === WIN_GIT_TIMEOUT_EXIT ||
+        (code === null && stderrText.includes(WIN_GIT_TIMEOUT_SENTINEL))
+      );
+      const err = new Error(
+        `Command failed: git ${args.join(" ")}${stderrText.trim() ? `\n${stderrText.trim()}` : ""}`,
+      );
+      err.status = code;
+      err.signal = signal;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      err.pid = child.pid;
+      if (timedOut || wrapperTimedOut) {
+        err.code = "ETIMEDOUT";
+        err.killed = true;
+      }
+      finish(err);
+    });
+  });
+}
+
+const toAsyncGit = (git) => (git === defaultGit ? defaultGitAsync : async (args, cwd, opts) => git(args, cwd, opts));
+
+function runGitStepsSync(gen, git) {
+  let step = gen.next();
+  while (!step.done) {
+    const { args, cwd, opts, safe } = step.value;
+    let ok = false;
+    let val;
+    try {
+      val = git(args, cwd, opts);
+      ok = true;
+    } catch (err) {
+      if (!safe) {
+        step = gen.throw(err);
+        continue;
+      }
+      val = null;
+    }
+    step = gen.next(safe && ok ? String(val ?? "") : val);
+  }
+  return step.value;
+}
+
+async function runGitStepsAsync(gen, gitAsync) {
+  let step = gen.next();
+  while (!step.done) {
+    const { args, cwd, opts, safe } = step.value;
+    let ok = false;
+    let val;
+    try {
+      val = await gitAsync(args, cwd, opts);
+      ok = true;
+    } catch (err) {
+      if (!safe) {
+        step = gen.throw(err);
+        continue;
+      }
+      val = null;
+    }
+    step = gen.next(safe && ok ? String(val ?? "") : val);
+  }
+  return step.value;
+}
+
 // idea-249 L1: git's stderr quotes host paths ('C:\\...\\wt' contains modified files) and execFileSync's message is the
 // whole command line: the full text goes to the server log, the reason keeps git's first stderr line with paths masked.
 export const QUOTED_HOST_PATH = /'(?:[A-Za-z]:[\\/]|\/|\\\\)[^']*'/g;
@@ -379,21 +605,24 @@ const shortCommit = (sha) => (sha ? String(sha).trim().slice(0, 8) : "none");
  * - When no `origin` remote exists, uses the local default branch (`origin/HEAD` target -> checked-out branch -> `master`
  *   -> `main` -> `HEAD`, preserving idea-332) with no warning.
  */
-export function resolveWorktreeBase(
+function* resolveWorktreeBaseSteps(
   repoRoot,
-  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, fetch = true } = {},
+  { warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, fetch = true } = {},
 ) {
-  const commitOf = (ref) => tryGit(git, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], repoRoot)?.trim() || null;
-  const hasOrigin = tryGit(git, ["remote", "get-url", "origin"], repoRoot) !== null;
+  function* commitOf(ref) {
+    return (yield { args: ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
+  }
+  const hasOrigin = (yield { args: ["remote", "get-url", "origin"], cwd: repoRoot, safe: true }) !== null;
 
   let fetchErr = null;
   let fetched = false;
   if (hasOrigin && fetch) {
     try {
-      git(["fetch", "--quiet", "--no-tags", "origin"], repoRoot, {
-        timeoutMs: fetchTimeoutMs,
-        env: { GIT_TERMINAL_PROMPT: "0" },
-      });
+      yield {
+        args: ["fetch", "--quiet", "--no-tags", "origin"],
+        cwd: repoRoot,
+        opts: { timeoutMs: fetchTimeoutMs, env: { GIT_TERMINAL_PROMPT: "0" } },
+      };
       fetched = true;
     } catch (e) {
       fetchErr = e;
@@ -405,18 +634,18 @@ export function resolveWorktreeBase(
   // 2. when origin exists: main checkout's current branch if it exists on origin, else master/main on origin,
   // 3. main checkout's current local branch (idea-332: e.g. `dev` beats a stray `master`),
   // 4. local `master` / `main`, else null (`HEAD`).
-  const symOrigin = tryGit(git, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repoRoot)?.trim() ?? "";
+  const symOrigin = (yield { args: ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd: repoRoot, safe: true })?.trim() ?? "";
   const originHeadName = symOrigin.startsWith("origin/") ? symOrigin.slice("origin/".length) : "";
-  const curBranch = tryGit(git, ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot)?.trim() ?? "";
+  const curBranch = (yield { args: ["symbolic-ref", "--quiet", "--short", "HEAD"], cwd: repoRoot, safe: true })?.trim() ?? "";
 
   // idea-2001/2037/2321: a stale origin/HEAD (Back-Room-Games: origin/HEAD -> origin/tui-b7f, diverged from the real `main`,
   // which lives on a second remote `local` and has no origin counterpart) must not beat the main checkout's own
   // branch. Skip origin/HEAD only when the checked-out branch is not on origin AND is plausibly the real default:
   // it is named main/master, or it is another remote's HEAD target. A feature branch checked out over an
   // origin default of `dev` (even if also pushed to a fork remote) therefore never hijacks the default.
-  const headTargetSha = originHeadName ? commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`) : null;
-  const onOtherRemoteDefault = (name) =>
-    (tryGit(git, ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/*/HEAD"], repoRoot) ?? "")
+  const headTargetSha = originHeadName ? (yield* commitOf(`refs/remotes/origin/${originHeadName}`)) || (yield* commitOf(`refs/heads/${originHeadName}`)) : null;
+  function* onOtherRemoteDefault(name) {
+    return ((yield { args: ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/*/HEAD"], cwd: repoRoot, safe: true }) ?? "")
       .split(/\r?\n/)
       .some((line) => {
         const [ref, sym] = line.trim().split("\t");
@@ -424,33 +653,34 @@ export function resolveWorktreeBase(
         const remote = ref.slice("refs/remotes/".length, -"/HEAD".length);
         return !!remote && sym === `refs/remotes/${remote}/${name}`;
       });
+  }
   const originHeadStale =
     !!headTargetSha &&
     !!curBranch &&
     curBranch !== originHeadName &&
-    !!commitOf(`refs/heads/${curBranch}`) &&
-    !commitOf(`refs/remotes/origin/${curBranch}`) &&
-    (curBranch === "main" || curBranch === "master" || onOtherRemoteDefault(curBranch));
+    !!(yield* commitOf(`refs/heads/${curBranch}`)) &&
+    !(yield* commitOf(`refs/remotes/origin/${curBranch}`)) &&
+    (curBranch === "main" || curBranch === "master" || (yield* onOtherRemoteDefault(curBranch)));
 
   let defaultBranch = null;
   if (headTargetSha && !originHeadStale) {
     defaultBranch = originHeadName;
-  } else if (hasOrigin && curBranch && commitOf(`refs/remotes/origin/${curBranch}`)) {
+  } else if (hasOrigin && curBranch && (yield* commitOf(`refs/remotes/origin/${curBranch}`))) {
     defaultBranch = curBranch;
   } else if (hasOrigin) {
     for (const b of ["master", "main"]) {
-      if (commitOf(`refs/remotes/origin/${b}`)) {
+      if (yield* commitOf(`refs/remotes/origin/${b}`)) {
         defaultBranch = b;
         break;
       }
     }
   }
   if (!defaultBranch) {
-    if (curBranch && commitOf(`refs/heads/${curBranch}`)) {
+    if (curBranch && (yield* commitOf(`refs/heads/${curBranch}`))) {
       defaultBranch = curBranch;
     } else {
       for (const b of ["master", "main"]) {
-        if (commitOf(`refs/heads/${b}`)) {
+        if (yield* commitOf(`refs/heads/${b}`)) {
           defaultBranch = b;
           break;
         }
@@ -458,8 +688,8 @@ export function resolveWorktreeBase(
     }
   }
 
-  const localSha = defaultBranch ? commitOf(`refs/heads/${defaultBranch}`) : commitOf("HEAD");
-  const originSha = defaultBranch ? commitOf(`refs/remotes/origin/${defaultBranch}`) : null;
+  const localSha = defaultBranch ? (yield* commitOf(`refs/heads/${defaultBranch}`)) : (yield* commitOf("HEAD"));
+  const originSha = defaultBranch ? (yield* commitOf(`refs/remotes/origin/${defaultBranch}`)) : null;
 
 const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
 
@@ -490,6 +720,20 @@ const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
   return { baseRef: "HEAD", defaultBranch, fetched, localSha, originSha };
 }
 
+export function resolveWorktreeBase(
+  repoRoot,
+  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, fetch = true } = {},
+) {
+  return runGitStepsSync(resolveWorktreeBaseSteps(repoRoot, { warn, fetchTimeoutMs, fetch }), git);
+}
+
+function resolveWorktreeBaseAsync(
+  repoRoot,
+  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, fetch = true } = {},
+) {
+  return runGitStepsAsync(resolveWorktreeBaseSteps(repoRoot, { warn, fetchTimeoutMs, fetch }), toAsyncGit(git));
+}
+
 // idea-3483, idea-3526: root-scoped non-cone sparse excludes for heavy committed review/media directories.
 // Leading `/` anchors every rule to the repo root so public/, src-tauri/icons/, docs/guide/, docs/art/,
 // docs/lanes/, test/ fixtures, and nested paths like assets/docs/shots/ always stay on disk.
@@ -505,8 +749,8 @@ export const SPARSE_WIDEN_HINT =
 const SPARSE_EXCLUDE_DIR_RE = /^(?:artifacts|scratch|docs\/shots|docs\/ux-.+)$/;
 
 /** True when `ref` has at least one tracked directory matched by SPARSE_EXCLUDE_PATTERNS. */
-function hasSparseExcludeDirs(git, repoRoot, ref) {
-  const out = tryGit(git, ["ls-tree", "-d", "--name-only", ref, "--", "artifacts", "scratch", "docs/"], repoRoot);
+function* hasSparseExcludeDirsSteps(repoRoot, ref) {
+  const out = yield { args: ["ls-tree", "-d", "--name-only", ref, "--", "artifacts", "scratch", "docs/"], cwd: repoRoot, safe: true };
   if (!out) return false;
   return out
     .split(/\r?\n/)
@@ -514,17 +758,17 @@ function hasSparseExcludeDirs(git, repoRoot, ref) {
     .some((line) => SPARSE_EXCLUDE_DIR_RE.test(line));
 }
 
-function applySparse(git, dest, repoRoot) {
+function* applySparseSteps(dest, repoRoot) {
   // Ensure per-worktree config is enabled before writing sparse settings so core.sparseCheckout never leaks to main.
-  if (tryGit(git, ["config", "--local", "--get", "extensions.worktreeConfig"], repoRoot)?.trim() !== "true") {
-    git(["config", "--local", "extensions.worktreeConfig", "true"], repoRoot);
+  if ((yield { args: ["config", "--local", "--get", "extensions.worktreeConfig"], cwd: repoRoot, safe: true })?.trim() !== "true") {
+    yield { args: ["config", "--local", "extensions.worktreeConfig", "true"], cwd: repoRoot };
   }
   const patterns = ["/*", ...SPARSE_EXCLUDE_PATTERNS.map((p) => `!${p}`)].join("\n") + "\n";
-  git(["sparse-checkout", "set", "--no-cone", "--stdin"], dest, { input: patterns });
-  if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() !== "true") {
+  yield { args: ["sparse-checkout", "set", "--no-cone", "--stdin"], cwd: dest, opts: { input: patterns } };
+  if ((yield { args: ["config", "--worktree", "--get", "core.sparseCheckout"], cwd: dest, safe: true })?.trim() !== "true") {
     throw new Error("core.sparseCheckout was not enabled in worktree config");
   }
-  git(["checkout", "--force", "HEAD"], dest);
+  yield { args: ["checkout", "--force", "HEAD"], cwd: dest };
 }
 
 function needsNodeModulesRetry(repoRoot, dest) {
@@ -544,19 +788,19 @@ function needsNodeModulesRetry(repoRoot, dest) {
   }
 }
 
-function isSameManagedWorktree(git, repoRoot, dest, cleanBranch) {
+function* isSameManagedWorktreeSteps(repoRoot, dest, cleanBranch) {
   if (!existsSync(dest)) return false;
   try {
-    const top = tryGit(git, ["rev-parse", "--show-toplevel"], dest)?.trim();
+    const top = (yield { args: ["rev-parse", "--show-toplevel"], cwd: dest, safe: true })?.trim();
     const normTop = top && normPath(resolve(dest, top));
     const normDest = normPath(dest);
     if (!normTop || !normDest || normTop !== normDest) return false;
-    const wtCommon = tryGit(git, ["rev-parse", "--git-common-dir"], dest)?.trim();
-    const repoCommon = tryGit(git, ["rev-parse", "--git-common-dir"], repoRoot)?.trim();
+    const wtCommon = (yield { args: ["rev-parse", "--git-common-dir"], cwd: dest, safe: true })?.trim();
+    const repoCommon = (yield { args: ["rev-parse", "--git-common-dir"], cwd: repoRoot, safe: true })?.trim();
     const normWtCommon = wtCommon && normPath(resolve(dest, wtCommon));
     const normRepoCommon = repoCommon && normPath(resolve(repoRoot, repoCommon));
     if (!normWtCommon || !normRepoCommon || normWtCommon !== normRepoCommon) return false;
-    return tryGit(git, ["branch", "--show-current"], dest)?.trim() === cleanBranch;
+    return (yield { args: ["branch", "--show-current"], cwd: dest, safe: true })?.trim() === cleanBranch;
   } catch {
     return false;
   }
@@ -572,10 +816,10 @@ function nodeModulesRetryNote(cleanBranch, status) {
   return undefined;
 }
 
-function prepareManagedWorktreeCheckout(
+function* prepareManagedWorktreeCheckoutSteps(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { baseRef, full = false, orphan = false, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -591,15 +835,15 @@ function prepareManagedWorktreeCheckout(
   }
   let explicitBaseCommit = null;
   if (explicitBase) {
-    explicitBaseCommit = tryGit(git, ["rev-parse", "--verify", "--quiet", `${explicitBase}^{commit}`], repoRoot)?.trim() || null;
+    explicitBaseCommit = (yield { args: ["rev-parse", "--verify", "--quiet", `${explicitBase}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
     if (!explicitBaseCommit) {
-      const unborn = !tryGit(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repoRoot)?.trim();
+      const unborn = !(yield { args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd: repoRoot, safe: true })?.trim();
       const hint = unborn ? " (repository has no commits yet; omit baseRef or pass --orphan to create an orphan worktree)" : "";
       throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}${hint}`);
     }
   }
   const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
-  const existingTip = tryGit(git, ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], repoRoot)?.trim() || null;
+  const existingTip = (yield { args: ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
   let useSparse = false;
   let reused = false;
   let sparse = false;
@@ -617,19 +861,19 @@ function prepareManagedWorktreeCheckout(
     }
     // Solid245 L5: if this exact managed worktree is already checked out on cleanBranch AND is missing
     // node_modules while main has one (e.g. after an incomplete or lock-timeout clone), reuse it to retry the clone.
-    if (isSameManagedWorktree(git, repoRoot, dest, cleanBranch) && needsNodeModulesRetry(repoRoot, dest)) {
+    if ((yield* isSameManagedWorktreeSteps(repoRoot, dest, cleanBranch)) && needsNodeModulesRetry(repoRoot, dest)) {
       reused = true;
-      sparse = tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true";
+      sparse = (yield { args: ["config", "--worktree", "--get", "core.sparseCheckout"], cwd: dest, safe: true })?.trim() === "true";
     } else {
-      useSparse = !full && hasSparseExcludeDirs(git, repoRoot, existingTip);
+      useSparse = !full && (yield* hasSparseExcludeDirsSteps(repoRoot, existingTip));
       mkdirSync(dirname(dest), { recursive: true });
-      git(["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], repoRoot);
+      yield { args: ["worktree", "add", ...(useSparse ? ["--no-checkout"] : []), dest, cleanBranch], cwd: repoRoot };
     }
   } else if (orphan) {
     useOrphan = true;
     mkdirSync(dirname(dest), { recursive: true });
     try {
-      git(["worktree", "add", "--orphan", "-b", cleanBranch, dest], repoRoot);
+      yield { args: ["worktree", "add", "--orphan", "-b", cleanBranch, dest], cwd: repoRoot };
     } catch (e) {
       const msg = String(e?.stderr ?? e?.message ?? e);
       if (/unknown option.*orphan/i.test(msg)) {
@@ -638,10 +882,10 @@ function prepareManagedWorktreeCheckout(
       throw e;
     }
   } else {
-    const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
-    const baseCommit = explicitBaseCommit || tryGit(git, ["rev-parse", "--verify", "--quiet", `${resolvedBase}^{commit}`], repoRoot)?.trim() || null;
+    const resolvedBase = explicitBase || (yield* resolveWorktreeBaseSteps(repoRoot, { warn, fetchTimeoutMs })).baseRef;
+    const baseCommit = explicitBaseCommit || (yield { args: ["rev-parse", "--verify", "--quiet", `${resolvedBase}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
     if (!baseCommit) {
-      const unborn = !tryGit(git, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repoRoot)?.trim();
+      const unborn = !(yield { args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd: repoRoot, safe: true })?.trim();
       if (!unborn) {
         throw new Error(`worktree baseRef not found: ${JSON.stringify(resolvedBase)}`);
       }
@@ -650,7 +894,7 @@ function prepareManagedWorktreeCheckout(
       warn?.(`worktree ${cleanBranch}: repository has no commits yet (unborn ${resolvedBase}); creating orphan worktree`);
       mkdirSync(dirname(dest), { recursive: true });
       try {
-        git(["worktree", "add", "--orphan", "-b", cleanBranch, dest], repoRoot);
+        yield { args: ["worktree", "add", "--orphan", "-b", cleanBranch, dest], cwd: repoRoot };
       } catch (e) {
         const msg = String(e?.stderr ?? e?.message ?? e);
         if (/unknown option.*orphan/i.test(msg)) {
@@ -659,40 +903,56 @@ function prepareManagedWorktreeCheckout(
         throw e;
       }
     } else {
-      useSparse = !full && hasSparseExcludeDirs(git, repoRoot, resolvedBase);
+      useSparse = !full && (yield* hasSparseExcludeDirsSteps(repoRoot, resolvedBase));
       mkdirSync(dirname(dest), { recursive: true });
-      git(["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], repoRoot);
+      yield { args: ["worktree", "add", "--no-track", ...(useSparse ? ["--no-checkout"] : []), "-b", cleanBranch, dest, resolvedBase], cwd: repoRoot };
     }
   }
   if (useSparse) {
     try {
-      applySparse(git, dest, repoRoot);
+      yield* applySparseSteps(dest, repoRoot);
       sparse = true;
     } catch (e) {
       // Fall back to a full checkout rather than leaving an empty tree; never unset core.sparseCheckout without --worktree.
       warn?.(`worktree ${cleanBranch}: sparse checkout failed (${String(e?.message ?? e).split(/\r?\n/)[0]}); using full checkout`);
       try {
-        try { git(["sparse-checkout", "disable"], dest); } catch {}
-        if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true") {
-          try { git(["config", "--worktree", "--unset", "core.sparseCheckout"], dest); } catch {}
-          if (tryGit(git, ["config", "--worktree", "--get", "core.sparseCheckout"], dest)?.trim() === "true") {
+        try { yield { args: ["sparse-checkout", "disable"], cwd: dest }; } catch {}
+        if ((yield { args: ["config", "--worktree", "--get", "core.sparseCheckout"], cwd: dest, safe: true })?.trim() === "true") {
+          try { yield { args: ["config", "--worktree", "--unset", "core.sparseCheckout"], cwd: dest }; } catch {}
+          if ((yield { args: ["config", "--worktree", "--get", "core.sparseCheckout"], cwd: dest, safe: true })?.trim() === "true") {
             throw new Error("core.sparseCheckout still true in worktree config after disable");
           }
         }
-        git(["checkout", "--force", "HEAD"], dest);
+        yield { args: ["checkout", "--force", "HEAD"], cwd: dest };
       } catch (e2) {
         // Never leave a registered worktree with an empty or still-sparse index.
         let removed = true;
-        try { git(["worktree", "remove", "--force", dest], repoRoot); } catch { removed = false; }
+        try { yield { args: ["worktree", "remove", "--force", dest], cwd: repoRoot }; } catch { removed = false; }
         let branchNote = "";
         if (!existingTip) {
-          try { git(["branch", "-D", cleanBranch], repoRoot); } catch { branchNote = `; new branch ${cleanBranch} could not be deleted`; }
+          try { yield { args: ["branch", "-D", cleanBranch], cwd: repoRoot }; } catch { branchNote = `; new branch ${cleanBranch} could not be deleted`; }
         }
         throw new Error(`worktree ${cleanBranch}: checkout failed after sparse fallback (${String(e2?.message ?? e2).split(/\r?\n/)[0]}); ${removed ? "worktree registration removed" : `worktree remove FAILED, ${dest} is still registered (git worktree remove --force)`}${branchNote}, retry with --full`);
       }
     }
   }
   return { cleanBranch, dest, sparse, reused, orphan: useOrphan };
+}
+
+function prepareManagedWorktreeCheckout(
+  repoRoot,
+  branch,
+  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+) {
+  return runGitStepsSync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), git);
+}
+
+function prepareManagedWorktreeCheckoutAsync(
+  repoRoot,
+  branch,
+  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+) {
+  return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
 }
 
 function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
@@ -763,15 +1023,15 @@ export function createManagedWorktree(
 
 /**
  * Async variant of `createManagedWorktree` for server paths (e.g. `wave-loop.mjs`, Solid245 L4):
- * waits on the shared dependency lock asynchronously (`withMainDepsLockAsync`) so a busy `npm ci`
- * never freezes the server event loop.
+ * runs git setup asynchronously (`defaultGitAsync`) and waits on the shared dependency lock asynchronously
+ * (`withMainDepsLockAsync`) so neither git checkout nor a busy `npm ci` freezes the server event loop.
  */
 export async function createManagedWorktreeAsync(
   repoRoot,
   branch,
   { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
+  const prep = await prepareManagedWorktreeCheckoutAsync(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -820,11 +1080,21 @@ function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn, lo
 
 async function syncAndLinkNodeModulesAsync(repoRoot, dest, { git, env, ensureDeps, warn, lockDir, lockTimeoutMs = MAIN_DEPS_CLONE_LOCK_TIMEOUT_MS }) {
   const file = join(dest, "package-lock.json");
+  const gitAsync = toAsyncGit(git);
   try {
     if (existsSync(file)) {
       const lockfileText = readFileSync(file, "utf8");
       if (!installedLockMatches({ repoRoot, lockfileText })) {
-        const allowSync = (text) => {
+        const allowSyncAsync = async (text) => {
+          const { originSha, defaultBranch } = await resolveWorktreeBaseAsync(repoRoot, { git, fetch: false });
+          const ref = originSha ? `origin/${defaultBranch}` : "HEAD";
+          let baseLock = null;
+          try { baseLock = await gitAsync(["show", `${ref}:package-lock.json`], repoRoot, { buffer: true }); } catch {}
+          if (baseLock?.toString().replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n")) return true;
+          warn?.(`worktree ${basename(dest)}: package-lock.json differs from the default branch (${ref}) and shared node_modules; linking the shared dependencies without syncing`);
+          return false;
+        };
+        const allowSyncSync = (text) => {
           const { originSha, defaultBranch } = resolveWorktreeBase(repoRoot, { git, fetch: false });
           const ref = originSha ? `origin/${defaultBranch}` : "HEAD";
           const baseLock = tryGit(git, ["show", `${ref}:package-lock.json`], repoRoot, { buffer: true });
@@ -832,12 +1102,12 @@ async function syncAndLinkNodeModulesAsync(repoRoot, dest, { git, env, ensureDep
           warn?.(`worktree ${basename(dest)}: package-lock.json differs from the default branch (${ref}) and shared node_modules; linking the shared dependencies without syncing`);
           return false;
         };
-        if (allowSync(lockfileText)) {
+        if (await allowSyncAsync(lockfileText)) {
           try {
             // Acquire the lock asynchronously first so waiting on a concurrent npm ci never stalls the event loop.
             await withMainDepsLockAsync(repoRoot, () => {
               if (installedLockMatches({ repoRoot, lockfileText })) return;
-              const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync, ...(lockDir ? { lockDir } : {}) });
+              const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync: allowSyncSync, ...(lockDir ? { lockDir } : {}) });
               if (result?.error) throw new Error(result.error);
             }, { env, lockDir, timeoutMs: lockTimeoutMs });
           } catch (err) {
@@ -1003,9 +1273,9 @@ export function cloneNodeModulesTree(src, dst, { repoRoot = null, dest = null, c
   }
 }
 
-function addGitExclude(repoRoot, pattern, git) {
+function* addGitExcludeSteps(repoRoot, pattern) {
   try {
-    const common = resolve(repoRoot, git(["rev-parse", "--git-common-dir"], repoRoot));
+    const common = resolve(repoRoot, yield { args: ["rev-parse", "--git-common-dir"], cwd: repoRoot });
     const exclude = resolve(common, "info", "exclude");
     mkdirSync(dirname(exclude), { recursive: true });
     const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
@@ -1013,6 +1283,14 @@ function addGitExclude(repoRoot, pattern, git) {
       appendFileSync(exclude, (cur && !cur.endsWith("\n") ? "\n" : "") + `${pattern}\n`);
     }
   } catch {}
+}
+
+function addGitExclude(repoRoot, pattern, git) {
+  return runGitStepsSync(addGitExcludeSteps(repoRoot, pattern), git);
+}
+
+function addGitExcludeAsync(repoRoot, pattern, git) {
+  return runGitStepsAsync(addGitExcludeSteps(repoRoot, pattern), toAsyncGit(git));
 }
 
 /**
@@ -1026,7 +1304,7 @@ function addGitExclude(repoRoot, pattern, git) {
  * Idempotent; never replaces an existing `node_modules`. Adds `/node_modules` and `.vs-nm-clone-*` to info/exclude.
  * Returns `"pnpm-manual" | "hardlinked" | "copied" | "exists" | "no-source" | "incomplete" | "lock-timeout"`.
  */
-function cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }) {
+function cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile, excludeNodeModules = true }) {
   if (!existsSync(src) || !statSync(src).isDirectory()) return "no-source";
   cleanStaleNodeModulesClones(dest);
   if (lstatSync(dst, { throwIfNoEntry: false })) return "exists";
@@ -1047,7 +1325,7 @@ function cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile,
   if (mode === "copied") {
     warn?.(`worktree ${basename(dest)}: main node_modules is on a different volume; fell back to a full copy`);
   }
-  addGitExclude(repoRoot, "/node_modules", git);
+  if (excludeNodeModules) addGitExclude(repoRoot, "/node_modules", git);
   return mode;
 }
 
@@ -1111,13 +1389,17 @@ export async function linkNodeModulesAsync(
     cleanStaleNodeModulesClones(dest);
     return "exists";
   }
-  addGitExclude(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
+  await addGitExcludeAsync(repoRoot, `${NM_CLONE_TMP_PREFIX}*`, git);
   try {
-    return await withMainDepsLockAsync(
+    const mode = await withMainDepsLockAsync(
       repoRoot,
-      () => cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile }),
+      () => cloneUnderMainDepsLock(repoRoot, dest, src, dst, git, { warn, copyFile, linkFile, excludeNodeModules: false }),
       { env, lockDir, timeoutMs: lockTimeoutMs },
     );
+    if (mode === "hardlinked" || mode === "copied") {
+      await addGitExcludeAsync(repoRoot, "/node_modules", git);
+    }
+    return mode;
   } catch (err) {
     if (err?.code === LOCK_TIMEOUT) {
       warn?.(`worktree ${basename(dest)}: timed out after ${lockTimeoutMs}ms waiting for shared dependency lock on main node_modules; skipping clone (rerun \`vs worktree create ${basename(dest)}\` or run \`npm ci\` in the worktree)`);
