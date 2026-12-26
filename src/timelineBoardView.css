@@ -120,6 +120,7 @@ button.tb-it[aria-pressed="true"] { outline: 2px solid var(--focus); outline-off
 .tb-quiet { display: inline-flex; flex: none; align-items: baseline; gap: 4px; margin-inline-start: auto; color: var(--text-2); font-size: 13px; }
 .tb-quiet > button { min-height: 24px !important; padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 13px; text-decoration: underline; }
 .tb-quiet-list { display: flex; flex: none; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 2px 8px; list-style: none; color: var(--text-2); font: 12.5px/1.3 var(--font-mono, ui-monospace, monospace); }
+.tb-quiet-list[data-narrow] { max-height: 150px; overflow-y: auto; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-1); padding: 4px 8px; }
 .tb-quiet-list > li { display: inline-flex; align-items: center; min-height: 24px; }
 @media (pointer: coarse) {
   .tb .tb-waiting-line { min-height: 44px; padding: 0 10px; }

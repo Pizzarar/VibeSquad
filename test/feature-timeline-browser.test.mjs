@@ -241,7 +241,9 @@ test("stopped unit: in Quiet with a Stopped pill, reason code and explanation, n
 });
 
 test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens and closes on Enter, × returns focus to the row, Dismiss keeps focus in the list", { skip, timeout: 90_000 }, async t => {
-  await visit(t, {}, async page => {
+  const quietStop = { workId: "w-stop-kbd", project: "vibesquad", lane: "art", state: "parked", parkedAt: new Date(NOW).toISOString(), nextAction: "Sprite sheet export",
+    retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } };
+  await visit(t, { work: [quietStop] }, async page => {
     const fx = page.getByTestId("feature-timeline");
     const active = () => page.evaluate(() => { const a = document.activeElement; return a ? `${a.getAttribute("data-list") ?? ""}|${a.className}|${a.closest(".fx-row")?.getAttribute("data-feature") ?? ""}` : ""; });
     await fx.getByTestId("fx-tile-now").focus();
@@ -253,10 +255,13 @@ test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens
     assert.match(await active(), /^done\|/);
     await page.keyboard.press("Home");
     assert.match(await active(), /^now\|/);
-    // Quiet toggles with Space.
+    // Quiet toggles with Space, and does not repeat failed rows already shown in fx-quiet-failures (L7).
     const quiet = fx.getByTestId("fx-quiet").locator("> button");
     await quiet.focus(); await page.keyboard.press("Space");
     assert.equal(await quiet.getAttribute("aria-expanded"), "true");
+    const failNames = await fx.getByTestId("fx-quiet-failures").locator(".fx-qi").allInnerTexts();
+    const quietListText = await fx.locator("#fx-quiet-list").innerText();
+    for (const fn of failNames) assert.ok(!quietListText.includes(fn.split("\n")[0].trim()), `failed row "${fn}" is not duplicated in Quiet`);
     await page.keyboard.press("Space");
     assert.equal(await quiet.getAttribute("aria-expanded"), "false");
     // Detail: Enter on a row name opens it; Enter again or × closes it, and focus is back on that row's name.

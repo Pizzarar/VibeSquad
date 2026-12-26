@@ -96,7 +96,7 @@ function WaitingFold({ lane, open, onToggle, compact = false }: { lane: BoardLan
           </ul>
         </details>
       </li>)}
-      {more > 0 && <li className="tb-waiting-more">{more} more on hold — first {LANE_BLOCKED_CAP} items in this lane shown (all {count} on hold in docs/lanes/{safeLaneDir(lane.laneId)}/TASKS.json)</li>}
+      {more > 0 && <li className="tb-waiting-more" title={`First ${LANE_BLOCKED_CAP} items in this lane shown (all ${count} on hold in docs/lanes/${safeLaneDir(lane.laneId)}/TASKS.json)`}>{more} more on hold, not shown here. Ask the Lead for the full list.</li>}
     </ul>}
   </div>;
 }
@@ -175,6 +175,22 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const toggleSide = (laneId: string, side: string) => setOpen(prev => { const next = new Set(prev); const k = `${laneId}|${side}`; if (!next.delete(k)) next.add(k); return next; });
   const rootRef = useRef<HTMLElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  const [narrowQuietOpen, setNarrowQuietOpen] = useState(false);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = (w: number) => { if (w > 0) setNarrow(w <= 780); };
+    measure(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (typeof w === "number") measure(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const effectiveQuietOpen = narrow ? narrowQuietOpen : quietOpen;
+  const toggleQuiet = () => (narrow ? setNarrowQuietOpen(v => !v) : onQuietToggle());
   const fs = feedStatus(feed, now);
   const notes = countNotes(board);
   const runnerLink = useRunnerLink();
@@ -208,7 +224,7 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
     { bucket: "blocked", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.blocked && !board.totals.blocked ? ["unknown"]
         : ["blocked agents", ...(notes.moreBlocked ? [`${notes.moreBlocked} without details`] : []), ...(notes.hiddenBlocked ? [`${notes.hiddenBlocked} in hidden lanes`] : []), ...(fs.known.blocked ? [] : [partialTag])] },
     { bucket: "coming", note: fs.waiting ? ["loading"] : !live ? ["status unknown"] : !fs.known.coming && !board.totals.coming ? ["unknown"]
-        : board.totals.coming === 0 ? ["none queued yet"] : [`${notes.awaitingOk} need your OK`, ...(fs.known.coming ? [] : [partialTag])] },
+        : board.totals.coming === 0 ? ["none queued yet"] : [...(notes.awaitingOk > 0 ? [`${notes.awaitingOk} need your OK`] : []), ...(fs.known.coming ? [] : [partialTag])] },
   ];
   const dash = (bucket: BoardBucket) => fs.waiting || !live || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = live && fs.known.active && fs.known.blocked && fs.known.coming;
@@ -233,13 +249,13 @@ export function TimelineBoardView({ board, projectName, now, filter, onFilter, s
       <ul className="tb-legend" aria-label="Legend">
         <li data-k="fin">Finished</li><li data-k="run">Building</li><li data-k="rev">Review</li><li data-k="blk">Blocked</li><li data-k="com">Coming</li>
       </ul>
-      {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={quietOpen || undefined}>
-        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"} hidden{quietWaiting ? ` · ${quietWaiting} on hold` : ""}{!allKnown ? " (part of the board did not load)" : ""} ·</span>
-          : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"} hidden · status unknown ·`} />}
-        <button type="button" aria-expanded={quietOpen} aria-controls="tb-quiet-list" onClick={onQuietToggle}>{quietOpen ? "hide" : "show"}</button>
+      {!fs.waiting && layout.quiet.length > 0 && <div className="tb-quiet" data-open={effectiveQuietOpen || undefined}>
+        {live ? <span>{layout.quiet.length} idle {layout.quiet.length === 1 ? "lane" : "lanes"}{narrow ? "" : " hidden"}{quietWaiting ? ` · ${quietWaiting} on hold` : ""}{!allKnown ? " (part of the board did not load)" : ""} ·</span>
+          : <UnknownNote text={`${layout.quiet.length} ${layout.quiet.length === 1 ? "lane" : "lanes"}${narrow ? "" : " hidden"} · status unknown ·`} />}
+        <button type="button" aria-expanded={effectiveQuietOpen} aria-controls="tb-quiet-list" onClick={toggleQuiet}>{effectiveQuietOpen ? "hide" : "show"}</button>
       </div>}
     </div>
-    {!fs.waiting && quietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" id="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => l.waitingCount > 0
+    {!fs.waiting && effectiveQuietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" data-narrow={narrow || undefined} id="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => l.waitingCount > 0
       ? <li key={l.laneId} className="tb-quiet-wait" title={l.name}><span>{l.name}</span><WaitingFold lane={l} open={open.has(`${l.laneId}|waiting`)} onToggle={() => toggleSide(l.laneId, "waiting")} compact /></li>
       : <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
     {fs.problems.length > 0 && <div className="tb-notice" role="alert">

@@ -119,18 +119,34 @@ test("w26 holds UX major: plain Features view surfaces real failures above the f
     waitingTotal: 1,
   });
   const html = render(withFailAndNeeds);
-  // Real failures appear above the fold without expanding Quiet.
+  // Real failures appear above the fold without expanding Quiet, with plain wording and sub-line.
   assert.match(html, /data-testid="fx-quiet-failures"/, "failures box renders above the fold");
+  assert.match(text(html), /2 failed · no action needed from you yet/);
+  assert.match(text(html), /Tap one to see why\./);
+  assert.doesNotMatch(text(html), /nothing to tap/i);
   assert.match(text(html), /Phone app build fails/);
   assert.match(text(html), /Fix pass for review gate/);
-  // Quiet header counts failures and uses 'on hold', never 'waiting' and never 'nothing needs you'.
+  // Quiet header counts failures above, uses 'on hold' and 'idle, done or failed', never 'waiting' or 'nothing needs you'.
   const whyMatch = html.match(/data-testid="fx-quiet-why"[^>]*>([\s\S]*?)<\/span>/);
   assert.ok(whyMatch, "quiet why rendered");
   const whyText = text(whyMatch[1]);
-  assert.match(whyText, /2 failed/);
+  assert.match(whyText, /2 failed above/);
   assert.match(whyText, /1 on hold/);
+  assert.match(whyText, /idle, done or failed/);
+  assert.doesNotMatch(whyText, /nothing to tap/i);
   assert.doesNotMatch(whyText, /\bwaiting\b/i);
   assert.doesNotMatch(whyText, /nothing needs you/i);
+  // Quiet count matches what expands inside Quiet (excludes the 2 failed rows already shown above).
+  assert.match(text(html), /Quiet \(1\)/);
+  // If a failed item needs the owner, never claim "no action needed from you yet".
+  const failNeeds = tl({
+    shown: [],
+    quiet: [row("f1", "errored", { name: "Build broke", reasonCode: "BUILD_FAILED", ask: { id: "ask-1", text: "Fix build?" } })],
+    counts: { now: 0, needsYou: 0, coming: 0, done: null },
+  });
+  const failNeedsText = text(render(failNeeds));
+  assert.doesNotMatch(failNeedsText, /no action needed from you yet/i);
+  assert.match(failNeedsText, /1 failed · needs your review/);
   // Also when nothing is shown except quiet failures, never claim "nothing needs you".
   const onlyFail = tl({
     shown: [],
