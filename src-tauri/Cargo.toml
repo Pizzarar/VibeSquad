@@ -37,7 +37,6 @@ axum = { version = "0.7", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-webpki-roots", "stream", "json"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
 webpki-roots = "0.26"
 futures-util = "0.3"
 # Loopback proof (unit-and-prove-local-rust): one hand-dialed TcpStream carries the HMAC challenge and then the
