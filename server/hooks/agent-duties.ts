@@ -1270,8 +1270,15 @@ const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
-const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired|previously|earlier|formerly|was|had|before(?:\s+the)?\s+(?:fix|rebase|merge|patch|change|edit|refactor|update))\s+(?:the\s+|a\s+|showing\s+|seeing\s+|with\s+)?[:—\-]?\s*$/i;
-const INLINE_HISTORICAL_SUFFIX_RE = /^\s+(?:tests?\s+)?(?:before(?:\s+(?:the\s+)?(?:fix|rebase|merge|patch|change|edit|refactor|update|my\s+change))?|previously|earlier|prior\s+to)\b/i;
+const INLINE_HISTORICAL_EVENT_SRC = "(?:(?:the[ \\t]+)?(?:fix|rebase|patch|change|edit|refactor|update)|my[ \\t]+change)";
+const INLINE_FIXED_PREFIX_RE = new RegExp(
+  `\\b(?:fixed|resolved|repaired|previously|earlier|formerly|before[ \\t]+${INLINE_HISTORICAL_EVENT_SRC})(?:[ \\t]+(?:the|a))?(?:[ \\t]+[:—\\-]?|[:—\\-])[ \\t]*$`,
+  "i",
+);
+const INLINE_HISTORICAL_SUFFIX_RE = new RegExp(
+  `^[ \\t]+(?:tests?[ \\t]+)?(?:(?:before|prior[ \\t]+to)[ \\t]+${INLINE_HISTORICAL_EVENT_SRC}|previously|earlier)\\b`,
+  "i",
+);
 const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w./-])/gi;
 
 /**
@@ -1304,16 +1311,17 @@ function reviewerStampOf(worker?: InlineDigestWorker | null): string | null {
   return profile && actualModel ? `${profile} · ${actualModel}` : profile;
 }
 
-function stripProseQuotes(text: string): string {
-  // Ignore quoted UI copy such as `The bottom bar says "Not sent: 1 failed (kept open below)"` (b66.txt).
-  return text
-    .replace(/"[^"\n]*"/g, " ")
-    .replace(/\u201c[^\u201d\n]*\u201d/g, " ")
-    .replace(/(?<![\w])'[^'\n]+'(?![\w])/g, " ");
+const INLINE_PROSE_QUOTE_RE = /"[^"\n]*"|\u201c[^\u201d\n]*\u201d|(?<!\w)'[^'\n]+'(?!\w)/g;
+const INLINE_UI_NOT_SENT_COUNT_RE = /\bnot[ \t]+sent:[ \t]*[1-9]\d*[ \t]+failed\b/gi;
+
+function stripQuotedUiCopy(text: string): string {
+  // Only ignore quoted "Not sent: <N> failed" UI-status copy (e.g. b66.txt), never arbitrary quoted text
+  // such as `npm test output "3 failed"`.
+  return text.replace(INLINE_PROSE_QUOTE_RE, (quote) => quote.replace(INLINE_UI_NOT_SENT_COUNT_RE, " "));
 }
 
 function hasExplicitFailureCount(text: string): boolean {
-  const cleaned = stripProseQuotes(text);
+  const cleaned = stripQuotedUiCopy(text);
   for (const re of [INLINE_FAIL_BEFORE_COUNT_RE, INLINE_COUNT_BEFORE_FAIL_RE]) {
     for (const m of cleaned.matchAll(re)) {
       const idx = m.index ?? 0;
