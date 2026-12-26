@@ -1960,11 +1960,9 @@ function clipHeadTailWithPointer(text: string, max: number, pointer: string): st
   const worst = `\n[... ${text.length} more chars not shown; read ${pointer}]\n`;
   if (max <= worst.length + 2) return text.slice(0, max);
   const budget = max - worst.length;
-  const headLen = Math.floor(budget / 2);
-  const tailLen = budget - headLen;
-  const omitted = text.length - headLen - tailLen;
+  const omitted = text.length - budget;
   const marker = `\n[... ${omitted} more chars not shown; read ${pointer}]\n`;
-  return `${text.slice(0, headLen)}${marker}${text.slice(-tailLen)}`;
+  return clampHeadTail(text, max, marker);
 }
 
 /**
@@ -2023,9 +2021,7 @@ export const MAX_LESSONS_DIGEST_LESSONS = 5;
 export const MAX_LESSONS_DIGEST_CHARS = 1_500;
 
 function clipForPrompt(text: string, max: number, pointer: string): string {
-  if (text.length <= max) return text;
-  const cut = text.lastIndexOf("\n", max);
-  return `${text.slice(0, cut > max / 2 ? cut : max)}\n[... ${text.length - max} more chars not shown; read ${pointer}]`;
+  return clipHeadTailWithPointer(text, max, pointer);
 }
 
 export function briefPathFor(root: string, lane: string): string {

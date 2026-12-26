@@ -14,7 +14,7 @@ import {
   upsertLaneTask,
   writeLaneSpec,
 } from "../server/lane-spec.mjs";
-import { laneArtifactBlock } from "../server/hooks/agent-duties.ts";
+import { MAX_INJECT_BRIEF_CHARS, laneArtifactBlock, laneBriefBlock } from "../server/hooks/agent-duties.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const CLI_PATH = resolve(REPO_ROOT, "cli", "vs.mjs");
@@ -846,5 +846,31 @@ test("L1: vs task --reason without a value is a usage error and changes nothing;
     assert.equal(readLaneTasks("squad", "feat-x", env.specRoot).units.find(u => u.id === "u-l1")?.reason, undefined);
   } finally {
     env.cleanup();
+  }
+});
+
+test("laneArtifactBlock and laneBriefBlock keep head and tail (newest decisions) with a cut marker", () => {
+  const { base, root } = setupLib();
+  try {
+    const lane = "feat-x";
+    const head = "OLD_HEADER_SENTINEL\n";
+    const tail = "\n## Decided\nNEWEST_DECISION_SENTINEL";
+    const body = `${head}${"x".repeat(MAX_INJECT_BRIEF_CHARS + 3000)}${tail}`;
+
+    mkdirSync(join(root, "docs", "lanes", lane), { recursive: true });
+    writeFileSync(join(root, "docs", "lanes", lane, "SPEC.md"), body, "utf8");
+    const art = laneArtifactBlock(root, lane);
+    assert.ok(art.includes("OLD_HEADER_SENTINEL"), "SPEC head must stay");
+    assert.ok(art.includes("NEWEST_DECISION_SENTINEL"), "SPEC tail must stay");
+    assert.ok(art.includes(`more chars not shown; read docs/lanes/${lane}/SPEC.md]`), "SPEC cut marker + pointer");
+
+    mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+    writeFileSync(join(root, "docs", "brainstorm", `${lane}.md`), body, "utf8");
+    const brief = laneBriefBlock(root, lane);
+    assert.ok(brief.includes("OLD_HEADER_SENTINEL"), "brief head must stay");
+    assert.ok(brief.includes("NEWEST_DECISION_SENTINEL"), "brief tail must stay");
+    assert.ok(brief.includes(`more chars not shown; read docs/brainstorm/${lane}.md]`), "brief cut marker + pointer");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });
