@@ -6,7 +6,7 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, MAX_TAKES, batchTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingBatchBrief, assembleMissingSlotBrief, assembleNewTakeBrief, MAX_TAKES, batchTarget, deleteRequestTarget, onlyPainters, resolveDarkroomTargets, type DarkroomLook } from "./darkroomDispatch";
 import { DEMO, prepareMessage, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { selectAgent, useSelectedId } from "./ui";
@@ -14,7 +14,7 @@ import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import {
   assetKey, centerImage, formatAudioTime, generatedMediaUrl, indexGeneratedMedia, indexMedia, partitionDarkroomAudio,
   panStage, resolvePromotedAsset, roundToken, zoomStage,
-  type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type StageTransform,
+  type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type SkippedFolder, type StageTransform,
 } from "./darkroomLogic";
 import {
   addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
@@ -22,11 +22,31 @@ import {
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
+import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
+import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
+import { DarkroomSortMode } from "./DarkroomSortMode";
+import {
+  LARGE_PROJECT_THRESHOLD,
+  SORT_FILTER_OPTIONS,
+  buildUndoEntry,
+  clampSortCursor,
+  countByFilter,
+  dedupeAssets,
+  filterSortEntries,
+  formatSkippedWarning,
+  isExplicitlyRemoved,
+  popUndo,
+  pushUndo,
+  type DedupedAsset,
+  type SortFilter,
+  type UndoEntry,
+} from "./darkroomSortLogic";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
 import { useSkin } from "./useSkin";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
 import "./darkroom.css";
+import "./darkroomSort.css";
 
 const HEX_COLOR_RE = /#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi;
 const WIDE_KIND_RE = /^(?:building|buildings|environment|environments|scene|scenes|room|rooms|office|hall|map|maps|bg|background|backgrounds|banner|banners|stage|ui)$/i;
@@ -99,7 +119,7 @@ function subjectMatchesUnit(card: SubjectCard, unit: string): boolean {
   return !unit || card.takes.some((a) => assetMatchesUnit(a, unit));
 }
 
-type MockBoardMode = "compare" | "overview" | "match" | "together" | "status";
+type MockBoardMode = "browse" | "compare" | "overview" | "match" | "together" | "status";
 type MockSelection = { kind: "subject"; id: string } | { kind: "slot"; id: string };
 
 function MockTakeThumb({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
@@ -446,20 +466,11 @@ function useCanSend(): boolean {
 }
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
-export async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
-  const response = await fetch(generatedMediaUrl(cwd) + (includeNoise ? "&includeNoise=1" : ""), { signal });
-  if (!response.ok) throw new Error("Could not load generated media.");
-  const result = await response.json();
-  if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
-  return result;
-}
+export { fetchAllBoardAssets as fetchBoardAssets };
 
-type BoardChange = { verdict?: string; pinned?: boolean; pruned?: boolean };
-type BoardAction = "status" | "pin" | "prune";
-
-export async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[], verdict = "PASS") {
+export async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[], verdict: VerdictValue = "PASS") {
   const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
-  const change = action === "status" ? { verdict }
+  const change: BoardChange = action === "status" ? { verdict }
     : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
   const project = new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project");
   const body = action === "prune" ? { project, cwd, items: items.map(target) }
@@ -517,8 +528,11 @@ function readTileSize(): TileSize {
   }
 }
 
-function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent, batchAgent,
-  painters = [], loading, truncated, error, retry, onChange, onRefresh, mockSkin }: {
+function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent, batchAgent, deleteAgent,
+  painters = [], loading, truncated, skippedFolders, filesTruncated, error, retry, onChange, onRefresh, mockSkin,
+  browseFilter, onBrowseFilter, browseSearch, onBrowseSearch, browseFolder, onBrowseFolder,
+  sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
+  activeBrowseKey, browseScrollRef, initialModePicked }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -532,15 +546,37 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   artAgent?: Agent;
   /** Who gets "Make the N missing": the Art Agent, else the lead. */
   batchAgent?: Agent;
+  deleteAgent?: Agent;
   painters?: readonly Agent[];
   loading: boolean;
   truncated?: boolean;
+  skippedFolders?: readonly SkippedFolder[];
+  filesTruncated?: boolean;
   error: string;
   retry?: () => void;
   onChange: (assets: BoardAsset[], change: BoardChange) => void;
   /** Looks for new art without clearing the page. Rejects when it could not look. */
   onRefresh: () => Promise<GeneratedAssetIndex>;
   mockSkin: boolean;
+  browseFilter: SortFilter;
+  onBrowseFilter: (next: SortFilter) => void;
+  browseSearch: string;
+  onBrowseSearch: (next: string) => void;
+  browseFolder: string;
+  onBrowseFolder: (next: string) => void;
+  sortBusy: boolean;
+  sortNotice: string;
+  sortError: string;
+  lastUndo?: UndoEntry;
+  onBatchKeep: (entries: readonly DedupedAsset[]) => void;
+  onBatchRemove: (entries: readonly DedupedAsset[]) => void;
+  onBatchRestore: (entries: readonly DedupedAsset[]) => void;
+  onBatchRedo: (entries: readonly DedupedAsset[], note: string) => Promise<void>;
+  onUndo: () => void;
+  onStartSort: (entries: readonly DedupedAsset[], startIndex: number) => void;
+  activeBrowseKey?: string;
+  browseScrollRef: React.RefObject<HTMLDivElement | null>;
+  initialModePicked: React.MutableRefObject<boolean>;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -553,6 +589,21 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   const [sending, setSending] = useState<string>();
   const [sendingNewTake, setSendingNewTake] = useState(false);
   const [mockMode, setMockMode] = useState<MockBoardMode>("overview");
+  const [legacyBrowse, setLegacyBrowse] = useState(false);
+  const dedupedAll = useMemo(() => dedupeAssets(assets, verdicts), [assets, verdicts]);
+  const allSortCounts = useMemo(() => countByFilter(dedupedAll, verdicts), [dedupedAll, verdicts]);
+  const skippedNotice = useMemo(() => formatSkippedWarning(skippedFolders, filesTruncated), [skippedFolders, filesTruncated]);
+  const currentSortEntries = useMemo(
+    () => filterSortEntries(dedupedAll, verdicts, { filter: browseFilter, search: browseSearch, folder: browseFolder }),
+    [dedupedAll, verdicts, browseFilter, browseSearch, browseFolder],
+  );
+  useEffect(() => {
+    if (loading || initialModePicked.current) return;
+    initialModePicked.current = true;
+    if (mockSkin && dedupedAll.length >= LARGE_PROJECT_THRESHOLD) {
+      setMockMode("browse");
+    }
+  }, [loading, mockSkin, dedupedAll.length, initialModePicked]);
   const [activeUnit, setActiveUnit] = useState("");
   const [mockSelection, setMockSelection] = useState<MockSelection>();
   const [pickedTakeKey, setPickedTakeKey] = useState("");
@@ -685,20 +736,25 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     return groups.sort((a, b) => kindOrder(a.rawKind) - kindOrder(b.rawKind) || a.title.localeCompare(b.title));
   }, [overviewSubjects, visibleSlots]);
   const summaryCounts = useMemo(() => {
-    let good = 0;
-    let review = 0;
-    for (const card of artSubjects) {
-      if (card.buckets.Good?.some((item) => !item.manifest?.pruned)) good++;
-      else if (card.buckets["Needs Review"]?.some((item) => !item.manifest?.pruned)) review++;
-    }
     let painting = 0;
     let waiting = 0;
     for (const slot of scopedMissing) {
       if (isBeingPainted(slot, painters)) painting++;
       else if (asked[slot.id]) waiting++;
     }
-    return { good, review, painting, waiting, missing: scopedMissing.length - painting - waiting };
-  }, [artSubjects, scopedMissing, painters, asked]);
+    const scopedEntries = currentUnit
+      ? dedupedAll.filter((entry) => assetMatchesUnit(entry.asset, currentUnit))
+      : dedupedAll;
+    const scopedCounts = currentUnit ? countByFilter(scopedEntries, verdicts) : allSortCounts;
+    return {
+      good: scopedCounts.kept,
+      review: scopedCounts.review,
+      redo: scopedCounts.redo,
+      painting,
+      waiting,
+      missing: scopedMissing.length - painting - waiting,
+    };
+  }, [dedupedAll, allSortCounts, currentUnit, verdicts, scopedMissing, painters, asked]);
   const paletteSwatches = useMemo(() => extractPaletteSwatches(scopedAssets), [scopedAssets]);
   const styleAnchor = useMemo(() => findStyleAnchor(scopedAssets), [scopedAssets]);
   // A look belongs to one place, so the mixed "All" view sends none.
@@ -735,9 +791,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     ? scopedMissing.find((slot) => slot.id === resolvedSelection.id)
     : undefined;
   const selectedTakes = useMemo(() => {
-    const live = selectedCard?.takes.filter((take) => !take.manifest?.pruned) ?? [];
-    return live.length ? live : selectedCard?.takes ?? [];
-  }, [selectedCard]);
+    const live = selectedCard?.takes.filter((take) => !take.manifest?.pruned && !isExplicitlyRemoved(take, verdicts)) ?? [];
+    return live.length ? live : selectedCard?.takes.filter((take) => !isExplicitlyRemoved(take, verdicts)) ?? [];
+  }, [selectedCard, verdicts]);
   const kept = selectedCard && keptTake(selectedCard, verdicts);
   const selectedTakeLabels = useMemo(() => takeLabels(selectedTakes), [selectedTakes]);
   const activeTake = selectedTakes.find((item) => assetKey(item) === pickedTakeKey)
@@ -1085,8 +1141,9 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
 
   if (mockSkin) {
     const summaryParts = [
-      `${summaryCounts.good + summaryCounts.review} made`,
+      `${summaryCounts.good + summaryCounts.review + summaryCounts.redo} made`,
       ...(summaryCounts.review > 0 ? [`${summaryCounts.review} to review`] : []),
+      ...(summaryCounts.redo > 0 ? [`${summaryCounts.redo} redo`] : []),
       ...(summaryCounts.painting > 0 ? [`${summaryCounts.painting} being painted`] : []),
       ...(summaryCounts.waiting > 0 ? [`${summaryCounts.waiting} asked for`] : []),
       `${summaryCounts.missing} missing`,
@@ -1141,29 +1198,36 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     return <section className="dr-board" aria-label="Art Board" hidden={hidden} data-owns-escape={ownsEscape}>
       {inMockFrame && !hidden ? <StationSubbar>{placeToolbar}</StationSubbar> : placeToolbar}
       {addSlotPopover}
-      <div className="dr-mock-viewbar">
-        <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
-          <button type="button" className="mock-t" aria-pressed={mockMode === "overview"}
-            onClick={() => setMockMode("overview")}>What it needs</button>
-          <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
-            onClick={() => setMockMode("match")}>Do they match?</button>
-          <button type="button" className="mock-t" aria-pressed={mockMode === "together"}
-            onClick={() => setMockMode("together")}>All together</button>
+      {mockMode !== "browse" && (
+        <div className="dr-mock-viewbar">
+          <div className="dr-mock-modes" role="group" aria-label="Darkroom views">
+            <button type="button" className="mock-t" aria-pressed={mockMode === "overview"}
+              onClick={() => setMockMode("overview")}>What it needs</button>
+            <button type="button" className="mock-t" aria-pressed={false}
+              onClick={() => setMockMode("browse")}>Review pile</button>
+            <button type="button" className="mock-t" aria-pressed={mockMode === "match"}
+              onClick={() => setMockMode("match")}>Do they match?</button>
+            <button type="button" className="mock-t" aria-pressed={mockMode === "together"}
+              onClick={() => setMockMode("together")}>All together</button>
+          </div>
+          <div className="dr-mock-viewbar-right">
+            <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
+            {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
+              aria-pressed={showMockFilters || mockMode === "status"}
+              onClick={() => {
+                setShowMockFilters(mockMode === "overview" && !showMockFilters);
+                setMockMode("overview");
+              }}>Filter</button>}
+            {currentSortEntries.length > 0 && <button type="button" className="mock-b1 dr-sort-go-btn"
+              data-testid="dr-go-through-btn"
+              onClick={() => onStartSort(currentSortEntries, 0)}>Go through them</button>}
+            {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
+              disabled={!canSend || !batchAgent || batchSending || DEMO}
+              title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
+              aria-expanded={!!confirming} onClick={() => setConfirming(confirming ? undefined : new Set())}>{`Make the ${toMake.length} missing`}</button>}
+          </div>
         </div>
-        <div className="dr-mock-viewbar-right">
-          <span className="dr-mock-summary" data-testid="dr-mock-summary">{error && !assets.length ? "" : summaryParts.join(", ")}</span>
-          {(mockMode === "overview" || mockMode === "status") && <button type="button" className="mock-t"
-            aria-pressed={showMockFilters || mockMode === "status"}
-            onClick={() => {
-              setShowMockFilters(mockMode === "overview" && !showMockFilters);
-              setMockMode("overview");
-            }}>Filter</button>}
-          {!loading && !error && !truncated && toMake.length > 0 && <button type="button" className="mock-b1"
-            disabled={!canSend || !batchAgent || batchSending || DEMO}
-            title={!canSend ? SEND_BLOCKED : batchAgent ? `Sends one brief to ${batchAgent.title || batchAgent.id}` : "Nobody is working in this project to ask"}
-            aria-expanded={!!confirming} onClick={() => setConfirming(confirming ? undefined : new Set())}>{`Make the ${toMake.length} missing`}</button>}
-        </div>
-      </div>
+      )}
       {confirming && canSend && batchAgent && toMake.length > 0 && <form className="dr-mock-confirm" aria-label="Ask for the missing art"
         onSubmit={(e) => { e.preventDefault(); void makeMissing(); }}>
         <p>This starts real painting work. {batchAgent.title || batchAgent.id} gets one message with everything ticked here.</p>
@@ -1212,18 +1276,52 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           <button type="button" className="mock-t" onClick={() => setArrived([])}>Clear</button>
         </span>}
       </div>}
-      {(mockMode === "status" || showMockFilters) && <div className="dr-board-controls dr-mock-controls">
+      {mockMode !== "browse" && (mockMode === "status" || showMockFilters) && <div className="dr-board-controls dr-mock-controls">
         {statusButtons}
         {filterBar}
         {error && <div className="dr-toolbar"><span role="alert">{plainError(error)}</span>{retry && !/^read-only:/i.test(error) && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
-        {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
+        {skippedNotice && <div role="status" data-testid="dr-skipped-warning">{skippedNotice}</div>}
       </div>}
-      {!(mockMode === "status" || showMockFilters) && (error || actionError || truncated) && <div className="dr-mock-alerts">
+      {mockMode !== "browse" && !(mockMode === "status" || showMockFilters) && (error || actionError || skippedNotice) && <div className="dr-mock-alerts">
         {error && <div className="dr-toolbar"><span role="alert">{plainError(error)}</span>{retry && !/^read-only:/i.test(error) && <button type="button" className="mock-b2" onClick={retry}>Retry</button>}</div>}
         {actionError && <div role="alert">{actionError}</div>}
-        {truncated && <div role="status">There are too many pictures to list them all, so some are left out here.</div>}
+        {skippedNotice && <div role="status" data-testid="dr-skipped-warning">{skippedNotice}</div>}
       </div>}
+      {mockMode === "browse" && !loading && !error && cwd ? (
+        <DarkroomBrowseView
+          projectId={projectId}
+          projectName={projectName}
+          cwd={cwd}
+          entries={dedupedAll}
+          verdicts={verdicts}
+          filter={browseFilter}
+          onFilterChange={onBrowseFilter}
+          search={browseSearch}
+          onSearchChange={onBrowseSearch}
+          folderFilter={browseFolder}
+          onFolderFilterChange={onBrowseFolder}
+          canSend={canSend}
+          busy={sortBusy}
+          lastUndo={lastUndo}
+          notice={sortNotice}
+          error={sortError}
+          skippedFolders={skippedFolders}
+          filesTruncated={filesTruncated}
+          deleteTarget={deleteAgent}
+          redoTarget={askAgent}
+          activeKey={activeBrowseKey}
+          onStartSort={onStartSort}
+          onBackToViews={() => setMockMode("overview")}
+          onOpenAsset={(item) => onOpen({ id: item.path, title: item.name, takes: [item], buckets: {} }, item)}
+          onBatchKeep={onBatchKeep}
+          onBatchRemove={onBatchRemove}
+          onBatchRestore={onBatchRestore}
+          onBatchRedo={onBatchRedo}
+          onUndo={onUndo}
+          scrollRef={browseScrollRef}
+        />
+      ) : (
       <div className="dr-mock-body">
         <div className="dr-board-scroll dr-mock-main" ref={scroll} tabIndex={-1}>
           {loading && !error && <p className="dr-mock-empty" role="status">Looking for this project’s pictures…</p>}
@@ -1528,24 +1626,69 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           </section>
         </aside>
       </div>
+      )}
     </section>;
   }
 
   return <section className="dr-board" aria-label="Art Board" hidden={hidden}>
     <div className="dr-board-controls">
-      {statusButtons}
-      {filterBar}
+      <div className="dr-toolbar">
+        <button type="button" aria-pressed={legacyBrowse} onClick={() => setLegacyBrowse(!legacyBrowse)}>
+          {legacyBrowse ? "Classic board" : "Review pile"}
+        </button>
+        {currentSortEntries.length > 0 && (
+          <button type="button" className="dr-sort-go-btn" data-testid="dr-go-through-btn" onClick={() => onStartSort(currentSortEntries, 0)}>
+            Go through them
+          </button>
+        )}
+      </div>
+      {!legacyBrowse && statusButtons}
+      {!legacyBrowse && filterBar}
       {addSlotPopover}
       {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button onClick={retry}>Retry</button>}</div>}
       {actionError && <div role="alert">{actionError}</div>}
-      {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
+      {skippedNotice && <div role="status" data-testid="dr-skipped-warning">{skippedNotice}</div>}
     </div>
-    <div className="dr-board-scroll" ref={scroll}>
-      {loading && !error && <p role="status">Indexing media…</p>}
-      {!loading && !error && !visible.length && (tab !== "Missing" || !visibleSlots.length) &&
-        <p>{search || activeKind ? "No matching art." : tab === "Missing" ? "No missing slots." : "No art in this status."}</p>}
-      {renderStatusGrid()}
-    </div>
+    {legacyBrowse && !loading && !error && cwd ? (
+      <DarkroomBrowseView
+        projectId={projectId}
+        projectName={projectName}
+        cwd={cwd}
+        entries={dedupedAll}
+        verdicts={verdicts}
+        filter={browseFilter}
+        onFilterChange={onBrowseFilter}
+        search={browseSearch}
+        onSearchChange={onBrowseSearch}
+        folderFilter={browseFolder}
+        onFolderFilterChange={onBrowseFolder}
+        canSend={canSend}
+        busy={sortBusy}
+        lastUndo={lastUndo}
+        notice={sortNotice}
+        error={sortError}
+        skippedFolders={skippedFolders}
+        filesTruncated={filesTruncated}
+        deleteTarget={deleteAgent}
+        redoTarget={askAgent}
+        activeKey={activeBrowseKey}
+        onStartSort={onStartSort}
+        onOpenAsset={(item) => onOpen({ id: item.path, title: item.name, takes: [item], buckets: {} }, item)}
+        onBatchKeep={onBatchKeep}
+        onBatchRemove={onBatchRemove}
+        onBatchRestore={onBatchRestore}
+        onBatchRedo={onBatchRedo}
+        onUndo={onUndo}
+        scrollRef={browseScrollRef}
+      />
+    ) : (
+      <div className="dr-board-scroll" ref={scroll}>
+        {loading && !error && <p role="status">Indexing media…</p>}
+        {!loading && !error && !visible.length && (tab !== "Missing" || !visibleSlots.length) &&
+          <p>{search || activeKind ? "No matching art." : tab === "Missing" ? "No missing slots." : "No art in this status."}</p>}
+        {renderStatusGrid()}
+      </div>
+    )}
   </section>;
 }
 
@@ -1658,10 +1801,11 @@ function AudioDock({ cwd, tracks }: { cwd: string; tracks: readonly MediaAsset[]
   </section>;
 }
 
-export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent, batchAgent, painters }: {
+export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent, batchAgent, deleteAgent, painters }: {
   projectId: string;
   artAgent?: Agent;
   batchAgent?: Agent;
+  deleteAgent?: Agent;
   painters?: readonly Agent[];
   name: string;
   onClose: () => void;
@@ -1700,6 +1844,24 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [sendingTake, setSendingTake] = useState(false);
   const [tweak, setTweak] = useState("");
   const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
+  const [browseFilter, setBrowseFilter] = useState<SortFilter>("review");
+  const [browseSearch, setBrowseSearch] = useState("");
+  const [browseFolder, setBrowseFolder] = useState("");
+  const [sortOpen, setSortOpen] = useState(false);
+  const [sortCursor, setSortCursor] = useState(0);
+  const [sortKeyAnchor, setSortKeyAnchor] = useState<string>();
+  const [sortBusy, setSortBusy] = useState(false);
+  const sortBusyRef = useRef(false);
+  const [sortNotice, setSortNotice] = useState("");
+  const [sortError, setSortError] = useState("");
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const undoStackRef = useRef<UndoEntry[]>([]);
+  useEffect(() => { undoStackRef.current = undoStack; }, [undoStack]);
+  const browseScrollRef = useRef<HTMLDivElement>(null);
+  const browseScrollPos = useRef(0);
+  const initialModePicked = useRef(false);
+  const initialFilterPicked = useRef(false);
+  const returnToSortAfterRedo = useRef<{ advance: boolean; fromKey: string; entry: DedupedAsset } | null>(null);
   const [image, setImage] = useState<HTMLImageElement>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
@@ -1713,7 +1875,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   useEffect(() => {
     if (!cwd) return;
     const abort = new AbortController();
-    fetchBoardAssets(cwd, abort.signal).then((result) => {
+    fetchAllBoardAssets(cwd, abort.signal).then((result) => {
       if (!abort.signal.aborted) setGeneratedIndex(result);
     }).catch(() => {
       if (!abort.signal.aborted) setGeneratedError("Could not load generated media.");
@@ -1724,7 +1886,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const refreshArt = () => refreshing.current ??= (async () => {
     if (!cwd) throw new Error("Project media is still loading.");
     const signal = AbortSignal.timeout(30_000);
-    const [project, generated] = await Promise.all([vsListProjectMedia(projectId, signal), fetchBoardAssets(cwd, signal)]);
+    const [project, generated] = await Promise.all([vsListProjectMedia(projectId, signal), fetchAllBoardAssets(cwd, signal)]);
     // Same answer, same object: an unchanged look must not redraw the page.
     setIndex((current) => JSON.stringify(current) === JSON.stringify(project) ? current : project);
     setGeneratedIndex((current) => JSON.stringify(current) === JSON.stringify(generated) ? current : generated);
@@ -1735,7 +1897,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   useEffect(() => {
     if (!cwd || !index || !generatedIndex || !cleanupOpen || noise) return;
     const abort = new AbortController();
-    Promise.all([vsListProjectMedia(projectId, abort.signal, true), fetchBoardAssets(cwd, abort.signal, true)])
+    Promise.all([vsListProjectMedia(projectId, abort.signal, true), fetchAllBoardAssets(cwd, abort.signal, true)])
       .then(([project, generated]) => {
         if (!abort.signal.aborted) setNoise({ project, generated });
       }).catch(() => {
@@ -1758,14 +1920,20 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   }, [cwd]);
 
   const verdicts = useMemo(() => {
-    const values = { ...noise?.generated.verdicts, ...generatedIndex?.verdicts };
-    for (const [key, change] of changes) if (change.verdict) values[key] = change.verdict;
+    const values: Record<string, string> = { ...noise?.generated.verdicts, ...generatedIndex?.verdicts };
+    for (const [key, change] of changes) {
+      if (change.verdict === null) delete values[key];
+      else if (change.verdict) values[key] = change.verdict;
+    }
     return values;
   }, [generatedIndex, noise, changes]);
   const projectAssets = useMemo(() => {
     const paths = new Set([...(index?.files ?? []), ...(noise?.project.files ?? [])]);
     return indexMedia([...paths]).map((asset) => ({
-      ...asset, modifiedAt: noise?.project.modifiedAt?.[asset.path] ?? index?.modifiedAt?.[asset.path],
+      ...asset,
+      modifiedAt: noise?.project.modifiedAt?.[asset.path] ?? index?.modifiedAt?.[asset.path],
+      size: noise?.project.sizes?.[asset.path] ?? index?.sizes?.[asset.path],
+      contentHash: noise?.project.hashes?.[asset.path] ?? index?.hashes?.[asset.path],
     }));
   }, [index, noise]);
   const assets = useMemo(() => {
@@ -1774,7 +1942,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       .map((asset) => [assetKey(asset), asset]));
     return [...projectAssets, ...[...items.values()].map((asset) => {
       const change = changes.get(assetKey(asset));
-      return change ? { ...asset, manifest: { ...asset.manifest!, ...change } } : asset;
+      if (!change) return asset;
+      return {
+        ...asset,
+        manifest: {
+          ...asset.manifest!,
+          ...change,
+          verdict: change.verdict === null ? undefined : (change.verdict ?? asset.manifest!.verdict),
+        },
+      };
     })];
   }, [projectAssets, generatedIndex, noise, changes]);
   const { visual, audio } = useMemo(() => partitionDarkroomAudio(assets), [assets]);
@@ -1795,7 +1971,23 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const pruneOthers = otherPrunableTakes(takes, selected);
   const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
   const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); };
-  const returnToBoard = () => { setSelection(undefined); setSubject(undefined); clearTakeControls(); };
+  const returnToBoard = () => {
+    const pendingRedo = returnToSortAfterRedo.current;
+    returnToSortAfterRedo.current = null;
+    setSelection(undefined);
+    setSubject(undefined);
+    clearTakeControls();
+    if (pendingRedo) {
+      setSortOpen(true);
+      if (pendingRedo.advance) {
+        setSortCursor((c) => c + 1);
+      }
+    } else if (browseScrollRef.current) {
+      requestAnimationFrame(() => {
+        if (browseScrollRef.current) browseScrollRef.current.scrollTop = browseScrollPos.current;
+      });
+    }
+  };
   const selectTake = (index: number) => {
     if (pending?.action === "prune") return;
     const next = switchTake(takes, index, liveViewport.current);
@@ -1809,6 +2001,224 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     clearTakeControls();
     setSubject({ title: card.title, keys: card.takes.map(assetKey) });
     setSelection({ key: assetKey(item) });
+  };
+  const sortDeduped = useMemo(() => dedupeAssets(boardAssets, verdicts), [boardAssets, verdicts]);
+  const sortEntries = useMemo(
+    () => filterSortEntries(sortDeduped, verdicts, { filter: browseFilter, search: browseSearch, folder: browseFolder }),
+    [sortDeduped, verdicts, browseFilter, browseSearch, browseFolder],
+  );
+  useEffect(() => {
+    if (initialFilterPicked.current || !index || !generatedIndex) return;
+    initialFilterPicked.current = true;
+    setBrowseFilter(pickDefaultSortFilter(countByFilter(sortDeduped, verdicts), sortDeduped.length));
+  }, [index, generatedIndex, sortDeduped, verdicts]);
+  const lastUndo = undoStack[undoStack.length - 1];
+  const pendingUndoKey = useRef<string | null>(null);
+  useEffect(() => {
+    const key = pendingUndoKey.current;
+    if (!key || !sortOpen) return;
+    const idx = sortEntries.findIndex((entry) => entry.key === key);
+    if (idx >= 0) {
+      pendingUndoKey.current = null;
+      setSortCursor(idx);
+    }
+  }, [sortEntries, sortOpen]);
+  const applyVerdictBatch = async (
+    entries: readonly DedupedAsset[],
+    verdict: VerdictValue,
+    label: string,
+    stayCursor = false,
+  ): Promise<{ ok: boolean; succeededCount: number; failedCount: number }> => {
+    if (!canSend || !cwd || sortBusyRef.current || !entries.length || DEMO) {
+      return { ok: false, succeededCount: 0, failedCount: 0 };
+    }
+    const skippedFailures: BatchFailure[] = [];
+    const seenSkipped = new Set<string>();
+    for (const entry of entries) {
+      for (const copy of entry.copies) {
+        const reason = unsortableReason(copy);
+        if (!reason) continue;
+        const key = assetKey(copy);
+        if (seenSkipped.has(key)) continue;
+        seenSkipped.add(key);
+        skippedFailures.push({
+          source: copy.manifest?.source ?? "project",
+          path: copy.path,
+          error: reason,
+        });
+      }
+    }
+    const undo = buildUndoEntry(label, entries, verdicts, verdict);
+    if (!undo.items.length) {
+      if (skippedFailures.length) {
+        setSortNotice("");
+        setSortError(formatBatchFailures(skippedFailures, 0));
+      }
+      return { ok: false, succeededCount: 0, failedCount: skippedFailures.length };
+    }
+    sortBusyRef.current = true;
+    setSortBusy(true);
+    setSortError("");
+    setSortNotice("");
+    // Optimistically update only writable copies so read-only/pruned items never appear changed.
+    setChanges((current) => {
+      const next = new Map(current);
+      for (const item of undo.items) {
+        const key = assetKey(item.asset);
+        next.set(key, { ...next.get(key), verdict });
+      }
+      return next;
+    });
+    try {
+      const result = await mutateBoardStatusBatch(cwd, undo.items.map((item) => ({ asset: item.asset, verdict })));
+      const allFailed = [...skippedFailures, ...result.failed];
+      const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
+      const succeededItems = failedKeys.size
+        ? undo.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
+        : undo.items;
+      if (failedKeys.size) {
+        // Revert only the failed writable items; already-saved items stay applied.
+        setChanges((current) => {
+          const next = new Map(current);
+          for (const item of undo.items) {
+            const key = assetKey(item.asset);
+            if (failedKeys.has(key)) next.set(key, { ...next.get(key), verdict: item.before });
+          }
+          return next;
+        });
+      }
+      if (allFailed.length) {
+        setSortError(formatBatchFailures(allFailed, succeededItems.length));
+      }
+      if (succeededItems.length) {
+        setUndoStack((stack) => {
+          const next = pushUndo(stack, { ...undo, items: succeededItems });
+          undoStackRef.current = next;
+          return next;
+        });
+        if (!allFailed.length) setSortNotice(label.startsWith("Redo:") ? `Marked ${label}.` : `${label}: ${entries.length}.`);
+        if (sortOpen && stayCursor) {
+          if (browseFilter === "all") {
+            setSortCursor((c) => clampSortCursor(c + 1, sortEntries.length));
+          } else {
+            setSortCursor((c) => clampSortCursor(c, Math.max(1, sortEntries.length - 1)));
+          }
+        }
+      }
+      return {
+        ok: allFailed.length === 0 && succeededItems.length > 0,
+        succeededCount: succeededItems.length,
+        failedCount: allFailed.length,
+      };
+    } catch (err) {
+      // Revert optimistic changes if an unexpected error occurred.
+      setChanges((current) => {
+        const next = new Map(current);
+        for (const item of undo.items) {
+          const key = assetKey(item.asset);
+          next.set(key, { ...next.get(key), verdict: item.before });
+        }
+        return next;
+      });
+      setSortError(err instanceof Error ? err.message : "Could not save that change.");
+      return { ok: false, succeededCount: 0, failedCount: undo.items.length + skippedFailures.length };
+    } finally {
+      sortBusyRef.current = false;
+      setSortBusy(false);
+    }
+  };
+  const undoLastSortAction = async (): Promise<{ ok: boolean; succeededCount: number; failedCount: number }> => {
+    if (!canSend || !cwd || sortBusyRef.current || DEMO) {
+      return { ok: false, succeededCount: 0, failedCount: 0 };
+    }
+    const { entry, rest } = popUndo(undoStackRef.current);
+    if (!entry) return { ok: false, succeededCount: 0, failedCount: 0 };
+    sortBusyRef.current = true;
+    setSortBusy(true);
+    setSortError("");
+    setSortNotice("");
+    setChanges((current) => {
+      const next = new Map(current);
+      for (const item of entry.items) {
+        const key = assetKey(item.asset);
+        next.set(key, { ...next.get(key), verdict: item.before });
+      }
+      return next;
+    });
+    try {
+      const result = await mutateBoardStatusBatch(cwd, entry.items.map((item) => ({ asset: item.asset, verdict: item.before as VerdictValue })));
+      const failedKeys = new Set(result.failed.map((f) => `${f.source}:${f.path}`));
+      const failedItems = failedKeys.size
+        ? entry.items.filter((item) => failedKeys.has(assetKey(item.asset)))
+        : [];
+      const succeededItems = failedKeys.size
+        ? entry.items.filter((item) => !failedKeys.has(assetKey(item.asset)))
+        : entry.items;
+      if (failedItems.length) {
+        setChanges((current) => {
+          const next = new Map(current);
+          for (const item of failedItems) {
+            const key = assetKey(item.asset);
+            next.set(key, { ...next.get(key), verdict: item.after });
+          }
+          return next;
+        });
+        // Keep failed items on the undo stack so the owner can retry undoing them.
+        const nextStack = [...rest, { ...entry, items: failedItems }];
+        undoStackRef.current = nextStack;
+        setUndoStack(nextStack);
+        setSortError(formatBatchFailures(result.failed, succeededItems.length));
+      } else {
+        undoStackRef.current = rest;
+        setUndoStack(rest);
+        setSortNotice(`Undid ${entry.label.toLowerCase()}.`);
+      }
+      if (sortOpen && succeededItems[0]) {
+        const key = assetKey(succeededItems[0].asset);
+        setSortKeyAnchor(key);
+        pendingUndoKey.current = key;
+      }
+      return {
+        ok: failedItems.length === 0 && succeededItems.length > 0,
+        succeededCount: succeededItems.length,
+        failedCount: failedItems.length,
+      };
+    } catch (err) {
+      setChanges((current) => {
+        const next = new Map(current);
+        for (const item of entry.items) {
+          const key = assetKey(item.asset);
+          next.set(key, { ...next.get(key), verdict: item.after });
+        }
+        return next;
+      });
+      setSortError(err instanceof Error ? err.message : "Could not undo that change.");
+      return { ok: false, succeededCount: 0, failedCount: entry.items.length };
+    } finally {
+      sortBusyRef.current = false;
+      setSortBusy(false);
+    }
+  };
+  const startSort = (list: readonly DedupedAsset[], startIndex: number) => {
+    browseScrollPos.current = browseScrollRef.current?.scrollTop ?? 0;
+    const chosen = list[startIndex];
+    setSortKeyAnchor(chosen?.key);
+    const idx = chosen ? sortEntries.findIndex((e) => e.key === chosen.key) : startIndex;
+    setSortCursor(idx >= 0 ? idx : clampSortCursor(startIndex, sortEntries.length));
+    setSortOpen(true);
+  };
+  const closeSort = () => {
+    const currentEntry = sortEntries[clampSortCursor(sortCursor, sortEntries.length)];
+    if (currentEntry) setSortKeyAnchor(currentEntry.key);
+    setSortOpen(false);
+    requestAnimationFrame(() => {
+      if (browseScrollRef.current) browseScrollRef.current.scrollTop = browseScrollPos.current;
+    });
+  };
+  const openRedoFromSort = (entry: DedupedAsset) => {
+    returnToSortAfterRedo.current = { advance: true, fromKey: entry.key, entry };
+    setSortOpen(false);
+    openSubject({ title: entry.asset.name, takes: entry.copies }, entry.asset);
   };
   const stageOpen = Boolean(asset);
   useLayoutEffect(() => {
@@ -1873,6 +2283,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       await sendMessage(stageAgent.id, assembleNewTakeBrief(subject.title, asset, tweak));
       setTweak("");
       setFeedback({ message: "New take requested from " + (stageAgent.title || stageAgent.id) + "." });
+      const pendingRedo = returnToSortAfterRedo.current;
+      if (pendingRedo && pendingRedo.entry.asset.manifest?.source !== "repo-scratch" && !pendingRedo.entry.asset.manifest?.pruned) {
+        void applyVerdictBatch([pendingRedo.entry], "REDO", "Redo");
+      }
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : "Could not send the brief.", error: true });
     } finally {
@@ -1905,7 +2319,13 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       setFeedback({ message: "Drag a box on the image to mark a fix." });
       return;
     }
-    if (dispatchControls.current?.sendFixes()) setFeedback(undefined);
+    if (dispatchControls.current?.sendFixes()) {
+      setFeedback(undefined);
+      const pendingRedo = returnToSortAfterRedo.current;
+      if (pendingRedo && pendingRedo.entry.asset.manifest?.source !== "repo-scratch" && !pendingRedo.entry.asset.manifest?.pruned) {
+        void applyVerdictBatch([pendingRedo.entry], "REDO", "Redo");
+      }
+    }
     else setFeedback({ message: artAgent ? "Choose an Art Agent under Send to." : "No painter is here. Check who gets it under Send to, then press the Send button below it." });
   };
   const needsButton = needsYou > 0 && onNeedsYou && (
@@ -1917,8 +2337,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
-    <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"} data-owns-escape={stageOpen && inMockFrame ? "" : undefined}>
-      {!stageOpen && !inMockFrame && (mockSkin
+    <main className={mockSkin ? "dr-root dr-mock-root" : "dr-root"} data-owns-escape={(stageOpen || sortOpen) && inMockFrame ? "" : undefined}>
+      {!stageOpen && !sortOpen && !inMockFrame && (mockSkin
         ? <header className="dr-header mock-ramp dr-mock-ramp">
             <h1 className="mock-px">Darkroom: {name}</h1>
             <button type="button" className="mock-t dr-mock-back" aria-label="Back" onClick={() => onClose()}>← Back</button>
@@ -1937,14 +2357,59 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {needsButton}
           </header>)}
       <ArtBoard projectId={projectId} projectName={name} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
-        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} batchAgent={batchAgent} painters={painters} onRefresh={refreshArt} mockSkin={mockSkin}
+        hidden={stageOpen || sortOpen} onOpen={openSubject} planned={planned} artAgent={artAgent} batchAgent={batchAgent} deleteAgent={deleteAgent ?? batchAgent} painters={painters} onRefresh={refreshArt} mockSkin={mockSkin}
         loading={!index || !generatedIndex || (cleanupOpen && !noise)}
         truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
+        skippedFolders={generatedIndex?.skippedFolders}
+        filesTruncated={index?.truncated}
         error={error || generatedError || (cleanupOpen && noiseError) || ((tab === "Missing" || mockSkin) && slotError) || ""}
         retry={error ? () => { setError(""); setLoadAttempt(loadAttempt + 1); }
           : generatedError ? () => { setGeneratedError(""); setGeneratedLoadAttempt(generatedLoadAttempt + 1); }
           : cleanupOpen && noiseError ? () => { setNoiseError(""); setNoiseAttempt(noiseAttempt + 1); } : undefined}
-        onChange={applyChange} />
+        onChange={applyChange}
+        browseFilter={browseFilter}
+        onBrowseFilter={setBrowseFilter}
+        browseSearch={browseSearch}
+        onBrowseSearch={setBrowseSearch}
+        browseFolder={browseFolder}
+        onBrowseFolder={setBrowseFolder}
+        sortBusy={sortBusy}
+        sortNotice={sortNotice}
+        sortError={sortError}
+        lastUndo={lastUndo}
+        onBatchKeep={(entries) => void applyVerdictBatch(entries, "PASS", "Kept")}
+        onBatchRemove={(entries) => void applyVerdictBatch(entries, "REMOVED", "Removed")}
+        onBatchRestore={(entries) => void applyVerdictBatch(entries, "NEEDS_REVIEW", "Restored")}
+        onBatchRedo={async (entries, note) => {
+          await applyVerdictBatch(entries, "REDO", note ? `Redo (${note})` : "Redo");
+        }}
+        onUndo={() => void undoLastSortAction()}
+        onStartSort={startSort}
+        activeBrowseKey={sortKeyAnchor}
+        browseScrollRef={browseScrollRef}
+        initialModePicked={initialModePicked} />
+      {sortOpen && !stageOpen && cwd && (
+        <DarkroomSortMode
+          cwd={cwd}
+          entries={sortEntries}
+          cursor={sortCursor}
+          onCursor={setSortCursor}
+          verdicts={verdicts}
+          filterLabel={SORT_FILTER_OPTIONS.find((opt) => opt.id === browseFilter)?.label ?? "To review"}
+          busy={sortBusy}
+          canSend={canSend}
+          error={sortError}
+          notice={sortNotice}
+          lastUndo={lastUndo}
+          onKeep={(entry) => applyVerdictBatch([entry], "PASS", "Kept", true)}
+          onRemove={(entry) => applyVerdictBatch([entry], "REMOVED", "Removed", true)}
+          onRestore={(entry) => applyVerdictBatch([entry], "NEEDS_REVIEW", "Restored", true)}
+          onRedoNote={(entry, note) => applyVerdictBatch([entry], "REDO", note ? `Redo: ${note}` : "Redo", true)}
+          onAnnotate={openRedoFromSort}
+          onUndo={() => undoLastSortAction()}
+          onClose={closeSort}
+        />
+      )}
       {asset && index && subject && <>
         <header className="dr-stage-header">
           <div className="dr-stage-navigation">
@@ -2126,7 +2591,7 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
     { projectId: target.projectId, selectedAgentId },
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
-    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={onlyPainters(targets.artAgents)}
+    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} deleteAgent={deleteRequestTarget(targets)} painters={onlyPainters(targets.artAgents)}
     inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }
@@ -2141,7 +2606,7 @@ export function DarkroomStationView({ projectId, view }: { projectId: string; vi
     view?.members.map(({ agent, team }) => ({ ...agent, teamId: team.id })) ?? [],
     { projectId: view?.team.id ?? projectId, selectedAgentId },
   );
-  return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} painters={onlyPainters(targets.artAgents)}
+  return <DarkroomView projectId={projectId} name={name} onClose={() => {}} artAgent={targets.artAgents[0]} batchAgent={batchTarget(targets)} deleteAgent={deleteRequestTarget(targets)} painters={onlyPainters(targets.artAgents)}
     inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={selectAgent} />} />;
 }

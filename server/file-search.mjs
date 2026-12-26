@@ -1,9 +1,13 @@
+import { createHash } from "node:crypto";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, read as readFd, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
+import { promisify } from "node:util";
 import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+
+const readAsync = promisify(readFd);
 
 export { isMediaNoise };
 
@@ -22,6 +26,7 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
+const MEDIA_FILES_MAX = 200_000;
 export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
@@ -275,24 +280,77 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 
 /** listFiles() for the request handlers (idea-518): same cache and result, but `git ls-files` runs async (it was a
  * spawnSync on the server loop, up to SEARCH_TIMEOUT_MS per cold call). Concurrent cold calls for one dir share a spawn. */
-async function readMediaTimes(cwd, files) {
+const MEDIA_HASH_MAX_BYTES = 32 * 1024 * 1024;
+const MEDIA_HASH_BUDGET = 256 * 1024 * 1024;
+
+async function hashRegularFileAsync(path, expectedSize) {
+  if (expectedSize <= 0 || expectedSize > MEDIA_HASH_MAX_BYTES) return;
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size !== expectedSize) return;
+    const limit = Math.min(opened.size, MEDIA_HASH_MAX_BYTES);
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, limit)));
+    let pos = 0;
+    while (pos < limit) {
+      const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, limit - pos), pos);
+      if (!bytesRead) break;
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+    return hash.digest("hex");
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+async function readMediaTimes(cwd, files, fingerprints = false) {
   const modifiedAt = Object.create(null);
+  const sizes = fingerprints ? Object.create(null) : null;
+  const bySize = fingerprints ? new Map() : null;
   for (let i = 0; i < files.length; i += 32) {
     await Promise.all(files.slice(i, i + 32).map(async (path) => {
       const target = resolveInCwd(cwd, path);
       if (target.error) return;
       try {
         const info = await stat(target.real);
-        if (info.isFile()) modifiedAt[path] = info.mtime.toISOString();
+        if (!info.isFile()) return;
+        modifiedAt[path] = info.mtime.toISOString();
+        if (sizes && bySize) {
+          sizes[path] = info.size;
+          if (info.size > 0 && info.size <= MEDIA_HASH_MAX_BYTES) {
+            const list = bySize.get(info.size);
+            if (list) list.push({ path, real: target.real });
+            else bySize.set(info.size, [{ path, real: target.real }]);
+          }
+        }
       } catch { /* The index can contain recently removed files. */ }
     }));
   }
-  return modifiedAt;
+  if (!fingerprints || !sizes || !bySize) return { modifiedAt };
+  const hashes = Object.create(null);
+  let remaining = MEDIA_HASH_BUDGET;
+  for (const [size, group] of bySize) {
+    if (group.length < 2) continue;
+    for (const { path, real } of group) {
+      if (remaining < size) return { modifiedAt, sizes, hashes };
+      const digest = await hashRegularFileAsync(real, size);
+      if (digest) {
+        hashes[path] = digest;
+        remaining -= size;
+      }
+    }
+  }
+  return { modifiedAt, sizes, hashes };
 }
 
-export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false, timestamps = false } = {}) {
+export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false, timestamps = false, fingerprints = false } = {}) {
   const cwd = realOr(rawCwd);
-  const key = media ? `media:${includeNoise}:${timestamps}:${cwd}` : cwd;
+  const key = media ? `media:${includeNoise}:${timestamps}:${fingerprints}:${cwd}` : cwd;
   const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slashFile(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
@@ -303,8 +361,9 @@ export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), medi
       execFile("git", LS_FILES_ARGS, { cwd, windowsHide: true, timeout: SEARCH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (err, stdout) => ok(err ? null : stdout));
     } catch { ok(null); }
   }).then(async (out) => {
-    const value = out ? { ...parseLsFiles(out.toString("utf8"), FILES_MAX, accepts), source: "git" } : { ...walkFiles(cwd, FILES_MAX, accepts), source: "walk" };
-    if (media && timestamps) value.modifiedAt = await readMediaTimes(cwd, value.files);
+    const limit = media ? MEDIA_FILES_MAX : FILES_MAX;
+    const value = out ? { ...parseLsFiles(out.toString("utf8"), limit, accepts), source: "git" } : { ...walkFiles(cwd, limit, accepts), source: "walk" };
+    if (media && (timestamps || fingerprints)) Object.assign(value, await readMediaTimes(cwd, value.files, fingerprints));
     fileCache.set(key, { at: now, value });
     if (fileCache.size > 32) fileCache.delete(fileCache.keys().next().value);
     return value;
@@ -347,6 +406,7 @@ export function handleFileList(req, res, roots, sendJson, projectCwd) {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
     return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media, includeNoise: params.get("includeNoise") === "1",
       timestamps: params.get("timestamps") === "1",
+      fingerprints: params.get("fingerprints") === "1",
     }).then(
       (v) => sendJson(res, 200, { ok: true, ...v, ...(media ? { cwd: c.cwd } : {}) }),
       (e) => sendJson(res, 500, { ok: false, error: String(e?.message ?? e) }),

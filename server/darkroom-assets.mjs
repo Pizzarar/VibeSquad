@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync,
+  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, read as fsRead, readFileSync, realpathSync,
   renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { opendir } from "node:fs/promises";
@@ -8,13 +8,21 @@ import { homedir } from "node:os";
 import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { withFileLock } from "./file-lock.mjs";
+import { promisify } from "node:util";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
 
-const MAX_ITEMS = 2000;
-const MAX_VISITS = 20_000;
+const readAsync = promisify(fsRead);
+
+const DEFAULT_PAGE_SIZE = 2000;
+const MAX_PAGE_SIZE = 2000;
+const MAX_MUTATION_ITEMS = 2000;
+const MAX_VISITS = 250_000;
 const MAX_DEPTH = 32;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MANIFEST_BUDGET = 16 * 1024 * 1024;
+const MAX_HASH_BYTES = 32 * 1024 * 1024;
+const MAX_HASH_BUDGET = 256 * 1024 * 1024;
+const MAX_SKIPPED_FOLDERS = 50;
 const TTL = 30_000;
 const cache = new Map();
 export const resetDarkroomCache = () => cache.clear();
@@ -102,13 +110,14 @@ function readVerdicts(root) {
   return state;
 }
 
-function metadata(path, manifest) {
+function metadata(path, manifest, verdicts) {
   const [lane, unit, ...rest] = path.split("/");
-  if (!rest.length) return { lane: unit ? lane : undefined };
+  const fallbackVerdict = string(verdicts?.["generated:" + path]);
+  if (!rest.length) return { lane: unit ? lane : undefined, ...(fallbackVerdict ? { verdict: fallbackVerdict } : {}) };
   const file = rest.join("/");
   const entry = manifest?.entries.get(file);
   const base = { lane: manifest?.lane ?? lane, unit: manifest?.unit ?? unit, file };
-  if (!entry) return base;
+  if (!entry) return fallbackVerdict ? { ...base, verdict: fallbackVerdict } : base;
   return {
     ...base,
     pinned: typeof entry.pinned === "boolean" ? entry.pinned : undefined,
@@ -118,9 +127,57 @@ function metadata(path, manifest) {
     kind: string(entry.kind) ?? manifest.kind, mediaKind: string(entry.mediaKind),
     tags: Array.isArray(entry.tags) ? entry.tags.filter((tag) => typeof tag === "string") : undefined,
     prompt: string(entry.prompt), agent: string(entry.agent), provider: string(entry.provider),
-    model: string(entry.model), verdict: string(entry.verdict), palette: string(entry.palette),
+    model: string(entry.model), verdict: string(entry.verdict) ?? fallbackVerdict, palette: string(entry.palette),
     promotedTo: string(entry.promotedTo) ?? string(entry.canonPath), ts: string(entry.ts),
   };
+}
+
+async function hashOpenedFileAsync(fd, maxBytes) {
+  if (maxBytes <= 0) return;
+  const hash = createHash("sha256");
+  const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes)));
+  let pos = 0;
+  while (pos < maxBytes) {
+    const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, maxBytes - pos), pos);
+    if (!bytesRead) break;
+    hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    pos += bytesRead;
+  }
+  return hash.digest("hex");
+}
+
+async function attachContentHashes(items, rootBySource) {
+  const bySize = new Map();
+  for (const item of items) {
+    if (item.pruned || item.size <= 0 || item.size > MAX_HASH_BYTES) continue;
+    const list = bySize.get(item.size);
+    if (list) list.push(item);
+    else bySize.set(item.size, [item]);
+  }
+  let remaining = MAX_HASH_BUDGET;
+  for (const group of bySize.values()) {
+    if (group.length < 2) continue;
+    for (const item of group) {
+      if (remaining < item.size) return;
+      const root = rootBySource.get(item.source);
+      if (!root) continue;
+      let opened;
+      try {
+        opened = openFile(root, item.path);
+        if (!opened || opened.stat.size !== item.size) continue;
+        const limit = Math.min(opened.stat.size, MAX_HASH_BYTES, remaining);
+        const digest = await hashOpenedFileAsync(opened.fd, limit);
+        if (digest) {
+          item.contentHash = digest;
+          remaining -= limit;
+        }
+      } catch {
+        // Ignore transient reads during hashing.
+      } finally {
+        if (opened) closeSync(opened.fd);
+      }
+    }
+  }
 }
 
 async function buildIndex(sources, includeNoise) {
@@ -129,26 +186,41 @@ async function buildIndex(sources, includeNoise) {
   const items = [];
   const counts = { generated: 0, scratch: 0, repoScratch: 0 };
   const budget = { remaining: MANIFEST_BUDGET, truncated: false };
+  const rootBySource = new Map();
+  const skippedSeen = new Set();
+  const skippedFolders = [];
   let visits = 0;
-  const full = () => items.length >= MAX_ITEMS || visits > MAX_VISITS;
+  let visitLimitHit = false;
+  const full = () => visits > MAX_VISITS;
+
+  const noteSkipped = (source, dir, reason) => {
+    const folder = dir || "/";
+    const key = `${source}\0${folder}\0${reason}`;
+    if (skippedSeen.has(key) || skippedFolders.length >= MAX_SKIPPED_FOLDERS) return;
+    skippedSeen.add(key);
+    skippedFolders.push({ source, folder, reason });
+  };
 
   async function walk(source, root, dir = "", depth = 0, manifest) {
     if (depth > MAX_DEPTH) {
       budget.truncated = true;
+      noteSkipped(source, dir, "too deep");
       return;
     }
     if (source === "generated" && depth === 2) {
+      const beforeTruncated = budget.truncated;
       try {
         manifest = manifestFor(root, dir, budget);
-      } catch {
+      } catch (error) {
+        if (budget.truncated && !beforeTruncated) noteSkipped(source, dir, "manifest too large");
+        else if (error?.message === "Metadata too large") {
+          budget.truncated = true;
+          noteSkipped(source, dir, "manifest too large");
+        }
         // A malformed or partially written manifest never hides live media.
       }
       for (const [file, entry] of manifest?.entries ?? []) {
         if (entry.pruned !== true) continue;
-        if (pruned.length >= MAX_ITEMS) {
-          budget.truncated = true;
-          break;
-        }
         const path = dir + "/" + file;
         const fields = metadata(path, manifest);
         pruned.push({
@@ -157,11 +229,29 @@ async function buildIndex(sources, includeNoise) {
         });
       }
     }
-    const entries = await opendir(join(root, dir));
+    let entries;
+    try {
+      entries = await opendir(join(root, dir));
+    } catch (error) {
+      if (error?.code !== "ENOENT") noteSkipped(source, dir, "unreadable");
+      return;
+    }
     for await (const entry of entries) {
-      if (++visits > MAX_VISITS) return;
+      if (++visits > MAX_VISITS) {
+        visitLimitHit = true;
+        noteSkipped(source, dir, "too many files to scan at once");
+        return;
+      }
       const name = entry.name;
-      if (!safeSegment(name) || entry.isSymbolicLink()) continue;
+      if (!safeSegment(name)) continue;
+      if (entry.isSymbolicLink()) {
+        if (name && !name.startsWith(".")) {
+          // Record symlinked directories so owners know a link was not followed.
+          const path = dir ? dir + "/" + name : name;
+          noteSkipped(source, path, "symlink skipped");
+        }
+        continue;
+      }
       const path = dir ? dir + "/" + name : name;
       try {
         if (entry.isDirectory()) {
@@ -170,7 +260,7 @@ async function buildIndex(sources, includeNoise) {
         } else if (entry.isFile() && isMediaPath(name)) {
           const stat = confinedStat(root, path);
           if (!stat?.isFile()) continue;
-          const fields = source === "generated" ? metadata(path, manifest) : { unit: dir.split("/")[0] || undefined };
+          const fields = source === "generated" ? metadata(path, manifest, verdicts) : { unit: dir.split("/")[0] || undefined };
           if (fields.pruned) continue; // already indexed from the manifest
           if (source === "scratch") fields.verdict = string(verdicts["scratch:" + path]);
           items.push({
@@ -187,9 +277,14 @@ async function buildIndex(sources, includeNoise) {
   }
 
   for (const [source, parts] of sources) {
-    if (full()) break;
+    if (full()) {
+      visitLimitHit = true;
+      noteSkipped(source, "/", "too many files to scan at once");
+      break;
+    }
     try {
       const root = sourceRoot(parts);
+      if (root) rootBySource.set(source, root);
       if (root && source === "generated") {
         try { verdicts = readVerdicts(root); } catch { /* optional sidecar */ }
       }
@@ -198,12 +293,27 @@ async function buildIndex(sources, includeNoise) {
       // All three roots are optional.
     }
   }
-  // Live media takes priority over history at the shared cap.
-  const history = pruned.slice(0, MAX_ITEMS - items.length);
-  items.push(...history);
-  counts.generated += history.length;
+  await attachContentHashes(items, rootBySource);
+  items.push(...pruned);
+  counts.generated += pruned.length;
   items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
-  return { items, counts, verdicts, truncated: full() || budget.truncated };
+  return { items, counts, verdicts, truncated: visitLimitHit || budget.truncated, skippedFolders };
+}
+
+function pageCountsOf(page) {
+  const counts = { generated: 0, scratch: 0, repoScratch: 0 };
+  for (const item of page) {
+    counts[item.source === "repo-scratch" ? "repoScratch" : item.source]++;
+  }
+  return counts;
+}
+
+function parsePageParam(raw, fallback, min, max) {
+  if (raw === null) return fallback;
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+  return n;
 }
 
 function indexFor(sources, includeNoise) {
@@ -234,7 +344,44 @@ export async function handleDarkroomAssets(req, res, roots, sendJson, {
     ["scratch", [vibesquadHome, "scratch", project]],
     ["repo-scratch", [c.cwd, "scratch"]],
   ]);
-  if (url.pathname === "/__vibesquad/darkroom/generated") return sendJson(res, 200, await indexFor(sources, params.get("includeNoise") === "1"));
+  if (url.pathname === "/__vibesquad/darkroom/generated") {
+    const explicitPaging = params.has("offset") || params.has("limit");
+    const offset = parsePageParam(params.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+    const limit = parsePageParam(params.get("limit"), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+    if (offset === null || limit === null) return fail(400, "invalid paging");
+    const full = await indexFor(sources, params.get("includeNoise") === "1");
+    const page = full.items.slice(offset, offset + limit);
+    const total = full.items.length;
+    const hasMore = offset + page.length < total;
+    const nextOffset = hasMore ? offset + page.length : null;
+    if (!explicitPaging && hasMore) {
+      return sendJson(res, 200, {
+        items: page,
+        total,
+        offset,
+        limit,
+        hasMore,
+        nextOffset,
+        counts: pageCountsOf(page),
+        totalCounts: full.counts,
+        verdicts: full.verdicts,
+        truncated: true,
+        skippedFolders: full.skippedFolders,
+      });
+    }
+    return sendJson(res, 200, {
+      items: page,
+      total,
+      offset,
+      limit,
+      hasMore,
+      nextOffset,
+      counts: full.counts,
+      verdicts: full.verdicts,
+      truncated: full.truncated,
+      skippedFolders: full.skippedFolders,
+    });
+  }
 
   const parts = sources.get(params.get("source"));
   if (!parts) return fail(400, "invalid source");
@@ -405,23 +552,288 @@ export async function recordGeneratedPromotion(home, project, sourcePath, { targ
   });
 }
 
-const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED"]);
+const verdictValues = new Set(["PASS", "NEEDS_REVIEW", "REJECTED", "REMOVED", "REDO"]);
+const isValidVerdict = (verdict) => verdict === null || verdictValues.has(verdict);
 
-async function updateAsset(home, cwd, action, { project, source, path, pinned, verdict }) {
+function safeFailurePath(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.slice(0, 300);
+}
+
+function safeFailureSource(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.slice(0, 40);
+}
+
+function classifyItemError(error) {
+  const code = error?.code;
+  if (code === "ENOENT") return "file not found";
+  if (code === "EACCES" || code === "EPERM") return "not readable";
+  if (error?.message === "Metadata too large") return "metadata too large";
+  if (error instanceof SyntaxError || error?.message === "Invalid manifest" || error?.message === "Invalid verdicts" || error?.message === "Invalid metadata path") {
+    return "metadata unreadable";
+  }
+  return "invalid or missing asset";
+}
+
+async function updateAssetBatch(home, cwd, { project, items, verdict: defaultVerdict }) {
+  requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_MUTATION_ITEMS);
+  const unitQueues = new Map();
+  const budget = { remaining: MANIFEST_BUDGET };
+  let stateRoot;
+  let state;
+  let stateChanged = false;
+  const stateItems = [];
+  const generatedRootCache = { ready: false, root: null, error: null };
+  const scratchRootCache = { ready: false, root: null, error: null };
+  const failed = [];
+  let succeededCount = 0;
+
+  const failItem = (item, error) => {
+    failed.push({
+      source: safeFailureSource(item?.source),
+      path: safeFailurePath(item?.path),
+      error,
+    });
+  };
+
+  // Validate each item independently with the same confinement checks so a bad
+  // or missing item never prevents the rest of the batch from applying.
+  for (const item of items) {
+    if (!item || typeof item !== "object") {
+      failItem(item, "invalid item");
+      continue;
+    }
+    const { source, path } = item;
+    const verdict = item.verdict === undefined ? defaultVerdict : item.verdict;
+    if (!isValidVerdict(verdict)) {
+      failItem(item, "invalid status");
+      continue;
+    }
+    if (!["project", "scratch", "generated"].includes(source)) {
+      failItem(item, "invalid source");
+      continue;
+    }
+    let root;
+    try {
+      if (source === "project") root = cwd;
+      else if (source === "generated") {
+        if (!generatedRootCache.ready) {
+          generatedRootCache.ready = true;
+          try { generatedRootCache.root = mutationRoot(home, "generated", project); }
+          catch (err) { generatedRootCache.error = classifyItemError(err); }
+        }
+        if (generatedRootCache.error) { failItem(item, generatedRootCache.error); continue; }
+        root = generatedRootCache.root;
+      } else {
+        if (!scratchRootCache.ready) {
+          scratchRootCache.ready = true;
+          try { scratchRootCache.root = mutationRoot(home, "scratch", project); }
+          catch (err) { scratchRootCache.error = classifyItemError(err); }
+        }
+        if (scratchRootCache.error) { failItem(item, scratchRootCache.error); continue; }
+        root = scratchRootCache.root;
+      }
+      if (source === "generated") {
+        requireValid(safeMedia(path));
+        const [lane, unit, ...fileParts] = path.split("/");
+        const relFile = fileParts.length ? posix.normalize(fileParts.join("/").replaceAll("\\", "/")) : "";
+        const canUseManifest = Boolean(fileParts.length && relFile !== "gallery.png" && safeMedia(relFile));
+        if (!canUseManifest) {
+          const stat = mediaStat(root, path);
+          if (!stat) { failItem(item, "file not found"); continue; }
+          if (!stateRoot) {
+            stateRoot = mutationRoot(home, "generated", project, true);
+            state = readVerdicts(stateRoot);
+          }
+          const key = "generated:" + path;
+          if (verdict === null) {
+            if (key in state) {
+              delete state[key];
+              stateChanged = true;
+              stateItems.push(item);
+            } else {
+              succeededCount++;
+            }
+          } else if (state[key] !== verdict) {
+            state[key] = verdict;
+            stateChanged = true;
+            stateItems.push(item);
+          } else {
+            succeededCount++;
+          }
+          continue;
+        }
+        const dir = lane + "/" + unit;
+        if (!unitQueues.has(dir)) unitQueues.set(dir, { root, lane, unit, dir, entries: [] });
+        unitQueues.get(dir).entries.push({ item, path, relFile, verdict });
+      } else {
+        const stat = mediaStat(root, path);
+        if (!stat) { failItem(item, "file not found"); continue; }
+        if (!stateRoot) {
+          stateRoot = mutationRoot(home, "generated", project, true);
+          state = readVerdicts(stateRoot);
+        }
+        const key = source + ":" + path;
+        if (verdict === null) {
+          if (key in state) {
+            delete state[key];
+            stateChanged = true;
+            stateItems.push(item);
+          } else {
+            succeededCount++;
+          }
+        } else if (state[key] !== verdict) {
+          state[key] = verdict;
+          stateChanged = true;
+          stateItems.push(item);
+        } else {
+          succeededCount++;
+        }
+      }
+    } catch (err) {
+      failItem(item, classifyItemError(err));
+    }
+  }
+
+  // Serialize each generated unit's manifest read-modify-write under .manifest.lock in sorted order.
+  for (const dir of [...unitQueues.keys()].sort()) {
+    const queue = unitQueues.get(dir);
+    try {
+      await withUnitManifestLock(queue.root, dir, (locked) => {
+        if (!locked) {
+          for (const { item } of queue.entries) failItem(item, "file not found");
+          return;
+        }
+        let manifest;
+        try {
+          const loaded = manifestFor(queue.root, dir, budget);
+          manifest = loaded ?? { data: { lane: queue.lane, unit: queue.unit, entries: [] }, entries: new Map(), unit: queue.unit, lane: queue.lane };
+        } catch (err) {
+          const reason = classifyItemError(err);
+          for (const { item } of queue.entries) failItem(item, reason);
+          return;
+        }
+        let changed = false;
+        let unchangedCount = 0;
+        const appliedItems = [];
+        for (const { item, path, relFile, verdict } of queue.entries) {
+          let stat;
+          try {
+            stat = mediaStat(queue.root, path);
+          } catch (err) {
+            failItem(item, classifyItemError(err));
+            continue;
+          }
+          let entry = manifest.entries.get(relFile);
+          if (!entry) {
+            if (!stat) { failItem(item, "file not found"); continue; }
+            if (verdict === null) {
+              unchangedCount++;
+              continue;
+            }
+            entry = { file: relFile };
+            manifest.data.entries.push(entry);
+            manifest.entries.set(relFile, entry);
+          } else if (!stat && entry.pruned !== true) {
+            failItem(item, "file not found");
+            continue;
+          }
+          if (verdict === null) {
+            if ("verdict" in entry) {
+              delete entry.verdict;
+              changed = true;
+              appliedItems.push(item);
+            } else {
+              unchangedCount++;
+            }
+          } else if (entry.verdict !== verdict) {
+            entry.verdict = verdict;
+            changed = true;
+            appliedItems.push(item);
+          } else {
+            unchangedCount++;
+          }
+        }
+        succeededCount += unchangedCount;
+        if (!changed) return;
+        let staged;
+        try {
+          staged = stageJson(queue.root, dir + "/manifest.json", manifest.data);
+          commitJson(staged);
+          staged = undefined;
+          succeededCount += appliedItems.length;
+        } catch (err) {
+          if (staged) discardTemp(staged.tmp);
+          const reason = classifyItemError(err);
+          for (const item of appliedItems) failItem(item, reason);
+        }
+      }, { optional: true });
+    } catch (err) {
+      const reason = classifyItemError(err);
+      for (const { item } of queue.entries) failItem(item, reason);
+    }
+  }
+
+  if (stateChanged && stateRoot) {
+    let staged;
+    try {
+      staged = stageJson(stateRoot, STATE, state);
+      commitJson(staged);
+      staged = undefined;
+      succeededCount += stateItems.length;
+    } catch (err) {
+      if (staged) discardTemp(staged.tmp);
+      const reason = classifyItemError(err);
+      for (const item of stateItems) failItem(item, reason);
+    }
+  }
+
+  if (succeededCount === 0 && failed.length > 0) {
+    return { ok: false, error: "Could not update these pictures.", failed };
+  }
+  return { ok: true, updatedCount: succeededCount, ...(failed.length ? { failed } : {}) };
+}
+
+async function updateAsset(home, cwd, action, body) {
+  const { project, source, path, pinned, verdict } = body;
+  if (action === "status" && Array.isArray(body?.items)) return updateAssetBatch(home, cwd, body);
   if (action === "pin") requireValid(source === "generated" && typeof pinned === "boolean");
-  else requireValid(action === "status" && verdictValues.has(verdict));
+  else requireValid(action === "status" && isValidVerdict(verdict));
   requireValid(["project", "scratch", "generated"].includes(source));
   const root = source === "project" ? cwd : mutationRoot(home, source, project);
   if (source === "generated") {
-    const [lane, unit, ...file] = path.split("/");
-    requireValid(file.length);
+    const [lane, unit, ...fileParts] = path.split("/");
+    const relFile = fileParts.length ? posix.normalize(fileParts.join("/").replaceAll("\\", "/")) : "";
+    const canUseManifest = Boolean(fileParts.length && relFile !== "gallery.png" && safeMedia(relFile));
+    if (!canUseManifest) {
+      const stat = mediaStat(root, path);
+      requireValid(action === "status" && stat);
+      const stateRoot = mutationRoot(home, "generated", project, true);
+      const state = readVerdicts(stateRoot);
+      const key = "generated:" + path;
+      if (verdict === null) delete state[key];
+      else state[key] = verdict;
+      commitJson(stageJson(stateRoot, STATE, state));
+      return { ok: true };
+    }
     const dir = lane + "/" + unit;
     await withUnitManifestLock(root, dir, () => {
       const stat = mediaStat(root, path);
-      const manifest = manifestFor(root, dir);
-      const entry = manifest?.entries.get(file.join("/"));
-      requireValid(entry && (stat || entry.pruned === true));
+      const loaded = manifestFor(root, dir);
+      const manifest = loaded ?? { data: { lane, unit, entries: [] }, entries: new Map(), unit, lane };
+      let entry = manifest.entries.get(relFile);
+      if (!entry) {
+        requireValid(stat);
+        if (action === "status" && verdict === null) return;
+        entry = { file: relFile };
+        manifest.data.entries.push(entry);
+        manifest.entries.set(relFile, entry);
+      } else {
+        requireValid(stat || entry.pruned === true);
+      }
       if (action === "pin") entry.pinned = pinned;
+      else if (verdict === null) delete entry.verdict;
       else entry.verdict = verdict;
       commitJson(stageJson(root, dir + "/manifest.json", manifest.data));
     });
@@ -430,14 +842,16 @@ async function updateAsset(home, cwd, action, { project, source, path, pinned, v
     requireValid(stat);
     const stateRoot = mutationRoot(home, "generated", project, true);
     const state = readVerdicts(stateRoot);
-    state[source + ":" + path] = verdict;
+    const key = source + ":" + path;
+    if (verdict === null) delete state[key];
+    else state[key] = verdict;
     commitJson(stageJson(stateRoot, STATE, state));
   }
   return { ok: true };
 }
 
 async function pruneAssets(home, { project, items }) {
-  requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_ITEMS);
+  requireValid(Array.isArray(items) && items.length > 0 && items.length <= MAX_MUTATION_ITEMS);
   const prepared = [];
   const lockMap = new Map();
   for (const { source, path } of items) {
@@ -517,7 +931,7 @@ export async function handleDarkroomMutation(req, res, roots, sendJson, readBody
     const home = darkroomHome();
     // Generated manifest edits are serialized via per-unit .manifest.lock.
     const result = action === "prune" ? await pruneAssets(home, body) : await updateAsset(home, c.cwd, action, body);
-    return sendJson(res, 200, result);
+    return sendJson(res, result?.ok === false ? 400 : 200, result);
   } catch (error) {
     return fail(error.status === 413 ? 413 : 400, "Invalid Darkroom request or inaccessible asset");
   } finally {
