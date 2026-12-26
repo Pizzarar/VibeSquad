@@ -202,6 +202,17 @@ test("a Godot project counts as openable and shows plain Godot errors without ho
     root,
     ref: "master",
     build: async () => {
+      throw Object.assign(new Error("raw proc failure"), { code: "GODOT_DISK_CHECK_FAILED" });
+    },
+  })).done;
+  const checkFailedBuild = (await listTryOptions(scope)).find(item => item.ref === "master");
+  assert.deepEqual([checkFailedBuild.state, checkFailedBuild.error], ["failed", "The build was stopped because its disk-space check could not verify running processes."]);
+
+  await (await startTryBuild({
+    ...scope,
+    root,
+    ref: "master",
+    build: async () => {
       throw Object.assign(new Error("LEAKED_HOST_SECRET_999 Parse Error"), {
         code: "GODOT_EXPORT_FAILED",
         scriptLocation: "res://scripts/main.gd:12",
@@ -445,12 +456,40 @@ setInterval(() => {}, 1000);
   const started = await startTryBuild({ ...scope, root, ref: "slow-export", build: godotBuild });
   assert.equal(started.state, "building");
 
-  // Wait until the stub engine inside bwrap creates bwrap-started in the scratch worktree.
+  // Wait until the stub Godot engine process is actually running inside bwrap for this scratch root.
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline && !bwrapSpawned) {
     try {
-      const entries = readdirSync(root, { recursive: true });
-      if (entries.some(e => String(e).endsWith("bwrap-started"))) bwrapSpawned = true;
+      const bwrapPids = new Set();
+      const childrenByParent = new Map();
+      for (const name of readdirSync("/proc")) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        try {
+          const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+          const close = stat.lastIndexOf(")");
+          const ppid = Number(stat.slice(close + 2).trim().split(/\s+/)[1]);
+          let list = childrenByParent.get(ppid);
+          if (!list) { list = []; childrenByParent.set(ppid, list); }
+          list.push(pid);
+          const cmd = readFileSync(`/proc/${name}/cmdline`, "utf8");
+          if (cmd.includes("bwrap") && cmd.includes(root)) bwrapPids.add(pid);
+        } catch {}
+      }
+      const queue = [...bwrapPids];
+      const visited = new Set();
+      while (queue.length > 0 && !bwrapSpawned) {
+        const pid = queue.shift();
+        if (visited.has(pid)) continue;
+        visited.add(pid);
+        if (!bwrapPids.has(pid)) {
+          try {
+            const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+            if (cmd.includes("/opt/godot/engine")) bwrapSpawned = true;
+          } catch {}
+        }
+        for (const kid of childrenByParent.get(pid) ?? []) queue.push(kid);
+      }
     } catch {}
     if (!bwrapSpawned) await new Promise(r => setTimeout(r, 40));
   }

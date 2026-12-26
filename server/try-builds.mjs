@@ -154,6 +154,9 @@ function plainFailure(error) {
   if (code === "GODOT_BUILD_CANCELLED") {
     return "The build was stopped.";
   }
+  if (code === "GODOT_DISK_CHECK_FAILED") {
+    return "The build was stopped because its disk-space check could not verify running processes.";
+  }
   if (code === "GODOT_DISK_LIMIT") {
     return "The build used too much disk space and was stopped.";
   }
