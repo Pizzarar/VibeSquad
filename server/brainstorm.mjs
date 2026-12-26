@@ -6,7 +6,7 @@ import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
-import { linesFromEndSync } from "./log-tail.mjs";
+import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
 import { FAILOVER_FROM_LABEL, isModelHardDisabled, isProfileDisabled, defaultCoordinatorProfile, customCoordinatorProfiles } from "./provider-failover.mjs";
@@ -275,6 +275,10 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const laneLogPath = join(logsDir, `${safeTeam}--${safeLane}.jsonl`);
   const tDir = join(baseHome, "teams", safeTeam);
   const teamLogPath = join(tDir, "log.jsonl");
+  // Under a test runner without VS_ALLOW_REAL_HOME=1, never write into the developer's real ~/.vibesquad logs.
+  if (isForbiddenRealHome(baseHome)) {
+    return { entry, path: laneLogPath, teamLogPath, skipped: true };
+  }
   if (actionAudit) {
     // The team log controls replay. Persist it before attempting the lane copy.
     mkdirSync(tDir, { recursive: true });
@@ -480,6 +484,8 @@ function formatSpawnSubParts(parts) {
 const restartedAgents = new Map();
 const lastAutoRestartByLane = new Map();
 const buddySpikeAlertedDay = new Set();
+const buddySpikeCheckInFlight = new Set();
+let buddySpikeGeneration = 0;
 
 /** idea-3557: default cooldown window for deduping repeat automated Buddy restarts in the same lane/cause (5 min). */
 export const BUDDY_RESTART_DEDUPE_COOLDOWN_MS = 5 * 60_000;
@@ -496,7 +502,7 @@ export function classifyBuddyRestartCause(reason, { isStart = false } = {}) {
   if (r === "handoff") return "handoff";
   if (/^buddy-restart-verb\b/.test(r)) return "cli_restart";
   if (r === "manual" || !r) return "manual";
-  if (/drain|restart-request/.test(r)) return "restart_drain";
+  if (/^(?:restart-request|drain)(?:$|[\s:_-])/.test(r)) return "restart_drain";
   return "other";
 }
 
@@ -531,40 +537,68 @@ function saveDedupeMap(baseHome, map) {
   } catch { /* best-effort persistence */ }
 }
 
-function maybeWarnBuddyRestartSpike({ teamId, laneId, agentId, baseHome }) {
+const LOG_TS_RE = /"ts"\s*:\s*"([^"]+)"/;
+const SPIKE_YIELD_EVERY = 2000;
+
+export function maybeWarnBuddyRestartSpike({ teamId, laneId, agentId, baseHome, nowMs = Date.now() }) {
   try {
     const home = baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
-    if (!home || isForbiddenRealHome(home)) return;
-    const nowMs = Date.now();
+    if (!home || isForbiddenRealHome(home)) return false;
     const day = new Date(nowMs).toISOString().slice(0, 10);
     const key = `${teamId}:${day}`;
-    if (buddySpikeAlertedDay.has(key)) return;
+    if (buddySpikeAlertedDay.has(key) || buddySpikeCheckInFlight.has(key)) return false;
     const logFile = join(home, "teams", safeSegment(teamId || "vibesquad"), "log.jsonl");
-    if (!existsSync(logFile)) return;
-    const recs = [];
-    for (const line of linesFromEndSync(logFile)) {
-      try {
-        const e = JSON.parse(line);
-        const t = Date.parse(e?.ts ?? "");
-        if (!Number.isFinite(t)) continue;
-        if (nowMs - t > 14 * 86_400_000) break;
-        recs.push({ t, type: e.type, text: e.text });
-      } catch { /* skip bad line */ }
-    }
-    const spike = checkBuddyRestartSpike(recs, { nowMs });
-    if (!spike.spiked) return;
-    buddySpikeAlertedDay.add(key);
-    const causeList = Object.entries(spike.causes).map(([k, n]) => `${k}=${n}`).join(",");
-    const text = `buddy-restart-spike: ${spike.lastPerDay}/day vs ${spike.priorPerDay}/day (ratio=${spike.ratio ?? "new"}) causes=${causeList || "none"}`;
-    console.warn(`[vibesquad] ${text}`);
-    appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text });
-  } catch { /* alerting never blocks a restart */ }
+    const gen = buddySpikeGeneration;
+    buddySpikeCheckInFlight.add(key);
+    setImmediate(() => {
+      void (async () => {
+        if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+        const recs = [];
+        let scanned = 0;
+        for await (const line of linesFromEnd(logFile)) {
+          scanned += 1;
+          if (scanned % SPIKE_YIELD_EVERY === 0) {
+            await new Promise((r) => setImmediate(r));
+            if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+          }
+          const tsMatch = LOG_TS_RE.exec(line);
+          if (tsMatch) {
+            const t = Date.parse(tsMatch[1]);
+            if (Number.isFinite(t) && nowMs - t > 14 * 86_400_000) break;
+          }
+          if (!line.includes("brainstorm-restart")) continue;
+          try {
+            const e = JSON.parse(line);
+            const t = Date.parse(e?.ts ?? "");
+            if (!Number.isFinite(t)) continue;
+            if (nowMs - t > 14 * 86_400_000) break;
+            recs.push({ t, type: e.type, text: e.text });
+          } catch { /* skip bad line */ }
+        }
+        if (gen !== buddySpikeGeneration || buddySpikeAlertedDay.has(key)) return;
+        const spike = checkBuddyRestartSpike(recs, { nowMs });
+        if (!spike.spiked) return;
+        buddySpikeAlertedDay.add(key);
+        const causeList = Object.entries(spike.causes).map(([k, n]) => `${k}=${n}`).join(",");
+        const text = `buddy-restart-spike: ${spike.lastPerDay}/day vs ${spike.priorPerDay}/day (ratio=${spike.ratio ?? "new"}) causes=${causeList || "none"}`;
+        console.warn(`[vibesquad] ${text}`);
+        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text }, { homeDir: home });
+      })()
+        .catch(() => { /* alerting never blocks a restart */ })
+        .finally(() => {
+          if (gen === buddySpikeGeneration) buddySpikeCheckInFlight.delete(key);
+        });
+    });
+    return true;
+  } catch { /* alerting never blocks a restart */ return false; }
 }
 
 export function resetBrainstormRestartState() {
   restartedAgents.clear();
   lastAutoRestartByLane.clear();
   buddySpikeAlertedDay.clear();
+  buddySpikeCheckInFlight.clear();
+  buddySpikeGeneration += 1;
 }
 
 function parseBrainstormTopic(agent) {

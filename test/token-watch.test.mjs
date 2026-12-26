@@ -18,8 +18,14 @@ afterEach(() => resetLeadHandoffState());
 const tick = () => new Promise((r) => setTimeout(r, 15));
 
 const tmpDirs = [];
-test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
+const prevVsHome = process.env.VIBESQUAD_HOME;
+test.after(() => {
+  if (prevVsHome === undefined) delete process.env.VIBESQUAD_HOME;
+  else process.env.VIBESQUAD_HOME = prevVsHome;
+  for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} }
+});
 const mkTmp = () => { const d = mkdtempSync(join(tmpdir(), "vs-token-watch-")); tmpDirs.push(d); return d; };
+process.env.VIBESQUAD_HOME = mkTmp();
 
 /** Fake RunnerBackend: stores agents, records writes, and replays events to listeners. Labels persist across watcher instances. */
 function makeRunner() {

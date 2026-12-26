@@ -64,8 +64,9 @@ export const DEFAULT_DEADLINE_MIN = 30;
 export const MAX_DEADLINE_MIN = 240;
 export const TICK_MS = 15_000;
 /**
- * idea-1846: cap how many quiet leads auto-drain (or new drain asks go out) in a single wave per restart request,
- * staggering the rest across subsequent waves so a 60+ lead restart never triggers a simultaneous wake/drain storm.
+ * idea-1846: cap how many new drain asks go out in a single wave per restart request,
+ * staggering the rest across subsequent waves so a 60+ lead restart never triggers a simultaneous wake storm.
+ * Quiet auto-drains send zero prompts and hold nothing, so they complete immediately without capping.
  */
 export const DEFAULT_AUTO_DRAIN_CAP = 10;
 export const DEFAULT_AUTO_DRAIN_STAGGER_MS = TICK_MS;
@@ -873,7 +874,6 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       const auto = [];
       const lastWaveAt = Date.parse(req.autoDrainWaveAt ?? "");
       const waveOpen = !Number.isFinite(lastWaveAt) || staggerMs <= 0 || now - lastWaveAt >= staggerMs;
-      let waveAuto = 0;
       let waveAsks = 0;
       const ask = (l, a) => {
         delete a.quiet;
@@ -901,8 +901,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           if (l.active) a.wasActive = true;
           if (verdict?.ok) {
             a.quiet = true;
-            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
-            else a.staggered = at;
+            autoDrain(l, a);
           } else if (verdict?.unprobedOnly) {
             a.quiet = true;
             a.holdoff = at;
@@ -931,11 +930,11 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         }
         if (a.staggered) {
           if (verdict?.ok) {
-            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
+            autoDrain(l, a);
           } else if (verdict?.unprobedOnly) {
             delete a.staggered;
             a.holdoff = at;
-          } else {
+          } else if (verdict && !verdict.ok && !verdict.unprobedOnly) {
             ask(l, a);
             waveAsks++;
           }
@@ -944,8 +943,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         if (a.askDeferred) {
           if (verdict?.ok) {
             delete a.askDeferred;
-            if (waveOpen && waveAuto < cap) { autoDrain(l, a); waveAuto++; }
-            else a.staggered = at;
+            autoDrain(l, a);
           } else if (verdict?.unprobedOnly) {
             delete a.askDeferred;
             a.holdoff = at;
@@ -962,7 +960,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           waveAsks++;
         }
       }
-      if (waveOpen && (waveAuto > 0 || waveAsks > 0)) req.autoDrainWaveAt = at;
+      if (waveOpen && waveAsks > 0) req.autoDrainWaveAt = at;
       const live = new Set(leads.map((l) => l.leadId));
       for (const id of Object.keys(req.asked)) {
         if (!live.has(id) && !req.gone[id]) { req.gone[id] = at; event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} is gone: counts as drained`); }

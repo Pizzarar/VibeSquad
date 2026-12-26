@@ -23,7 +23,9 @@ import {
 } from "../server/usage-lifecycle.mjs";
 import {
   BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
+  appendVsLogEntry,
   classifyBuddyRestartCause,
+  maybeWarnBuddyRestartSpike,
   performBrainstormRestart,
   resetBrainstormRestartState,
 } from "../server/brainstorm.mjs";
@@ -127,9 +129,9 @@ function readLogEntries(vsHome, team = "vibesquad") {
   return readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
-// ---- idea-1846: cap auto-drain at N leads per wave and stagger the rest -----------------------------------------------
+// ---- idea-1846: quiet auto-drains complete without capping; drain asks cap per wave and stagger the rest --------------
 
-test("idea-1846: auto-drain caps per wave and staggers the rest across waves without prompting them", () => {
+test("idea-1846 (M1): quiet auto-drains complete in one tick without capping or prompting", () => {
   assert.equal(DEFAULT_AUTO_DRAIN_CAP, 10);
   assert.ok(DEFAULT_AUTO_DRAIN_STAGGER_MS >= 10_000);
   assert.equal(parseAutoDrainCap("4"), 4);
@@ -143,40 +145,26 @@ test("idea-1846: auto-drain caps per wave and staggers the rest across waves wit
   const emptyHeld = { byLead: {}, unresolved: [], gone: [] };
   const req = makeReq();
 
-  // Wave 1: capped at 10, 15 staggered, stays draining (does NOT jump to ready/firing on holders-drained).
-  let actions = stepRequest(req, { now: T0, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
-  assert.equal(req.state, "draining", "must stay draining while staggered auto-drains remain");
-  assert.equal(actions.filter((a) => a.kind === "ask").length, 0, "staggered leads must never be prompted");
-  assert.equal(Object.keys(req.drained).length, 10);
-  assert.equal(Object.values(req.asked).filter((a) => a.staggered).length, 15);
-  assert.match(formatRequestStatus(req, T0), /staggered/i);
-
-  // Inside stagger window: no extra leads auto-drained.
-  actions = stepRequest(req, { now: T0 + 5_000, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
-  assert.equal(req.state, "draining");
-  assert.equal(Object.keys(req.drained).length, 10);
-
-  // Wave 2: next 10 auto-drained, 5 remain staggered.
-  actions = stepRequest(req, { now: T0 + 15_000, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
-  assert.equal(req.state, "draining");
-  assert.equal(Object.keys(req.drained).length, 20);
-  assert.equal(Object.values(req.asked).filter((a) => a.staggered).length, 5);
-
-  // Wave 3: final 5 auto-drained -> fires.
-  actions = stepRequest(req, { now: T0 + 30_000, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
-  assert.equal(Object.keys(req.drained).length, 25);
+  const actions = stepRequest(req, { now: T0, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
+  assert.equal(actions.filter((a) => a.kind === "ask").length, 0, "quiet auto-drains must never be prompted");
+  assert.equal(Object.keys(req.drained).length, 25, "all quiet leads auto-drain immediately without capping");
   assert.equal(Object.values(req.asked).filter((a) => a.staggered).length, 0);
   assert.equal(req.state, "firing");
   assert.ok(actions.some((a) => a.kind === "fire"));
 });
 
-test("idea-1846: staggered lead that gains real work is immediately asked instead of waiting silently", () => {
+test("idea-1846: legacy staggered lead that gains real work is immediately asked instead of waiting silently", () => {
   const leads = [makeLead(1), makeLead(2), makeLead(3)];
-  const verdicts = Object.fromEntries(leads.map((l) => [l.leadId, { ok: true }]));
-  const req = makeReq();
-  stepRequest(req, { now: T0, leads, held: { byLead: {}, unresolved: [], gone: [] }, verdicts, autoDrainCap: 1, autoDrainStaggerMs: 60_000 });
-  assert.equal(Object.keys(req.drained).length, 1);
-  assert.ok(req.asked["rn-l2"].staggered);
+  const req = makeReq({
+    state: "draining",
+    drainingAt: iso(T0),
+    asked: {
+      "rn-l1": { team: "vibesquad", lane: "lane-1", title: "Lane 1", askedAt: iso(T0), quiet: true, auto: iso(T0) },
+      "rn-l2": { team: "vibesquad", lane: "lane-2", title: "Lane 2", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
+      "rn-l3": { team: "vibesquad", lane: "lane-3", title: "Lane 3", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
+    },
+    drained: { "rn-l1": iso(T0) },
+  });
 
   const actions = stepRequest(req, {
     now: T0 + 1_000,
@@ -189,6 +177,43 @@ test("idea-1846: staggered lead that gains real work is immediately asked instea
   assert.deepEqual(actions.filter((a) => a.kind === "ask").map((a) => a.leadId), ["rn-l2"]);
   assert.equal(req.asked["rn-l2"].staggered, undefined);
   assert.equal(req.asked["rn-l2"].quiet, undefined);
+  assert.equal(req.drained["rn-l3"], iso(T0 + 1_000), "remaining quiet staggered lead drains immediately");
+});
+
+test("idea-1846 (H1): missing/null verdict on tick 2 does not trigger an uncapped ask storm", () => {
+  const leads = Array.from({ length: 15 }, (_, i) => makeLead(i + 1));
+  const held = {
+    byLead: Object.fromEntries(leads.map((l) => [l.leadId, [{ agentId: `w-${l.leadId}`, work: [{ pid: 100, cmd: "npm test" }] }]])),
+    unresolved: [],
+    gone: [],
+  };
+  const verdicts = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: false }]));
+  const req = makeReq();
+
+  // Tick 1: cap=5 asks go out, 10 leads deferred.
+  const a1 = stepRequest(req, { now: T0, leads, held, verdicts, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(a1.filter((a) => a.kind === "ask").length, 5);
+  assert.equal(Object.values(req.asked).filter((a) => a.askDeferred).length, 10);
+
+  // Tick 2 (inside stagger window) with null verdicts (e.g. health read failed / autoDrainVerdicts threw): 0 new asks.
+  const a2 = stepRequest(req, { now: T0 + 5_000, leads, held: null, verdicts: null, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(a2.filter((a) => a.kind === "ask").length, 0, "null verdict inside stagger window must not bypass cap");
+  assert.equal(Object.values(req.asked).filter((a) => a.askDeferred).length, 10);
+
+  // Tick 3 (wave open) with null verdicts: still capped at 5 asks, never all 10 at once.
+  const a3 = stepRequest(req, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
+  assert.equal(a3.filter((a) => a.kind === "ask").length, 5, "null verdict on open wave must respect cap");
+  assert.equal(Object.values(req.asked).filter((a) => a.askDeferred).length, 5);
+
+  // Legacy persisted `staggered` leads with missing/null verdict must never fall through to an uncapped ask.
+  const legacyReq = makeReq({
+    state: "draining",
+    drainingAt: iso(T0),
+    asked: Object.fromEntries(leads.map((l) => [l.leadId, { team: l.team, lane: l.lane, title: l.title, askedAt: iso(T0), quiet: true, staggered: iso(T0) }])),
+  });
+  const aLegacy = stepRequest(legacyReq, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 2, autoDrainStaggerMs: 15_000 });
+  assert.equal(aLegacy.filter((a) => a.kind === "ask").length, 0, "legacy staggered leads must not be asked on null verdict");
+  assert.equal(Object.values(legacyReq.asked).filter((a) => a.staggered).length, 15);
 });
 
 test("idea-1846: ask fan-out is also capped per wave when many leads hold work", () => {
@@ -252,9 +277,12 @@ test("idea-3018: lifecycleMetricOf excludes drained, lead, restart-request, and 
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart-deduped (auto-token-limit)" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart-skipped: drain" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (restart-request): 0 tok" }), null);
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (restart-request-drain): 0 tok" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (drain): 0 tok" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (manual) cause=manual role=lead: 0 tok" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (manual) cause=restart_drain: 0 tok" }), null);
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (buddy-restart-verb: stuck after drain) cause=cli_restart: 0 tok" }), "buddyRestarts");
+  assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "brainstorm-restart (drain fix): 0 tok" }), "buddyRestarts");
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "buddy-restart-deduped (auto-token-limit) cause=token_limit" }), null);
   assert.equal(lifecycleMetricOf({ t: T0, type: "metric", text: "restart-request rr-1 auto-drained 44 lead(s)" }), null);
 });
@@ -296,8 +324,11 @@ test("idea-3231 + idea-3557: classifyBuddyRestartCause maps reasons to structure
   assert.equal(classifyBuddyRestartCause("auto-something"), "auto_other");
   assert.equal(classifyBuddyRestartCause("handoff"), "handoff");
   assert.equal(classifyBuddyRestartCause("buddy-restart-verb: stale"), "cli_restart");
+  assert.equal(classifyBuddyRestartCause("buddy-restart-verb: stuck after drain"), "cli_restart");
   assert.equal(classifyBuddyRestartCause("manual"), "manual");
   assert.equal(classifyBuddyRestartCause("restart-request-drain"), "restart_drain");
+  assert.equal(classifyBuddyRestartCause("drain"), "restart_drain");
+  assert.equal(classifyBuddyRestartCause("recovered-after-drain"), "other");
   assert.equal(classifyBuddyRestartCause("mystery"), "other");
 });
 
@@ -399,4 +430,73 @@ test("idea-3231: checkBuddyRestartSpike detects >2x baseline and breaks down cau
   const lc = buildLifecyclePerDay(recs, { nowMs });
   const lines = lifecyclePromptLines(lc).join("\n");
   assert.match(lines, /buddyRestarts.*SHIFT up/);
+});
+
+// ---- H2 + M2: real-home log write guard and non-blocking spike check -------------------------------------------------
+
+test("H2: appendVsLogEntry skips writing to real home under test runner unless VS_ALLOW_REAL_HOME=1", () => {
+  const fakeRealHome = tmp();
+  const prevReal = process.env.VS_TEST_REAL_HOME;
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevAllow = process.env.VS_ALLOW_REAL_HOME;
+  process.env.VS_TEST_REAL_HOME = fakeRealHome;
+  process.env.VIBESQUAD_HOME = fakeRealHome;
+  delete process.env.VS_ALLOW_REAL_HOME;
+  try {
+    const res = appendVsLogEntry({ teamId: "vibesquad", laneId: "feat", agent: "bs-1", type: "metric", text: "brainstorm-restart (manual): 0 tok" });
+    assert.equal(res.skipped, true);
+    assert.equal(existsSync(path.join(fakeRealHome, "teams", "vibesquad", "log.jsonl")), false);
+    assert.equal(existsSync(path.join(fakeRealHome, "logs", "vibesquad--feat.jsonl")), false);
+
+    // Explicitly passing homeDir pointing at real home is also blocked.
+    const res2 = appendVsLogEntry({ teamId: "vibesquad", laneId: "feat", agent: "bs-1", type: "metric", text: "brainstorm-restart (manual): 0 tok" }, { homeDir: fakeRealHome });
+    assert.equal(res2.skipped, true);
+    assert.equal(existsSync(path.join(fakeRealHome, "teams", "vibesquad", "log.jsonl")), false);
+
+    // VS_ALLOW_REAL_HOME=1 opts out.
+    process.env.VS_ALLOW_REAL_HOME = "1";
+    const res3 = appendVsLogEntry({ teamId: "vibesquad", laneId: "feat", agent: "bs-1", type: "metric", text: "brainstorm-restart (manual): 0 tok" });
+    assert.equal(res3.skipped, undefined);
+    assert.equal(existsSync(path.join(fakeRealHome, "teams", "vibesquad", "log.jsonl")), true);
+  } finally {
+    if (prevReal === undefined) delete process.env.VS_TEST_REAL_HOME; else process.env.VS_TEST_REAL_HOME = prevReal;
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevAllow === undefined) delete process.env.VS_ALLOW_REAL_HOME; else process.env.VS_ALLOW_REAL_HOME = prevAllow;
+  }
+});
+
+test("M2: maybeWarnBuddyRestartSpike scans asynchronously without blocking the caller tick", async () => {
+  resetBrainstormRestartState();
+  const vsHome = tmp();
+  const tDir = path.join(vsHome, "teams", "spike-team");
+  mkdirSync(tDir, { recursive: true });
+  const day = 86_400_000;
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const lines = [];
+  for (let d = 7; d <= 13; d++) {
+    lines.push(JSON.stringify({ ts: new Date(nowMs - d * day).toISOString(), type: "metric", text: "brainstorm-restart (auto-token-limit) cause=token_limit: 150000 tok" }));
+  }
+  for (let d = 0; d <= 6; d++) {
+    for (let i = 0; i < 3; i++) {
+      lines.push(JSON.stringify({ ts: new Date(nowMs - d * day - i * 1000).toISOString(), type: "metric", text: "brainstorm-restart (auto-token-limit) cause=token_limit: 150000 tok" }));
+    }
+  }
+  writeFileSync(path.join(tDir, "log.jsonl"), lines.join("\n") + "\n", "utf8");
+
+  const scheduled = maybeWarnBuddyRestartSpike({ teamId: "spike-team", laneId: "feat", agentId: "bs-1", baseHome: vsHome, nowMs });
+  assert.equal(scheduled, true);
+  // Must NOT have appended synchronously on the same tick.
+  assert.equal(readLogEntries(vsHome, "spike-team").some((e) => String(e.text ?? "").startsWith("buddy-restart-spike:")), false);
+
+  // After async scan completes, spike metric is recorded once.
+  const deadline = Date.now() + 2000;
+  let found = [];
+  while (Date.now() < deadline) {
+    found = readLogEntries(vsHome, "spike-team").filter((e) => String(e.text ?? "").startsWith("buddy-restart-spike:"));
+    if (found.length) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(found.length, 1);
+  assert.match(found[0].text, /ratio=3/);
+  assert.match(found[0].text, /token_limit=21/);
 });

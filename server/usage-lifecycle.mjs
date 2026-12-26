@@ -25,7 +25,10 @@ export function lifecycleMetricOf(e) {
     if (/^brainstorm-restart(?: |\()/.test(text)) {
       // idea-3018: never count drained leads, restart-request drains, or non-buddy entries as buddy restarts.
       if (/\brole=(?:lead|worker|digest)\b/i.test(text)) return null;
-      if (/\bcause=restart_drain\b|\((?:restart-request|drain)[\s:)-]/i.test(text)) return null;
+      const cause = /\bcause=([a-z0-9_-]+)/i.exec(text)?.[1]?.toLowerCase();
+      if (cause === "restart_drain") return null;
+      // Legacy lines without a cause= code: match only exact restart-request/drain reason tokens, not free-text mentions.
+      if (!cause && /\((?:restart-request|drain)(?:[-_][^\s):]*)?\)/i.test(text)) return null;
       return "buddyRestarts";
     }
     if (text.startsWith("compact-step ")) {
