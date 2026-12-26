@@ -1199,10 +1199,19 @@ export function foldedAncestors(req) {
   return req.tips.map((t) => String(t ?? "").trim()).filter((t) => t && t !== tip);
 }
 
+function resolveRefCommitAsync(repoRoot, ref) {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", repoRoot, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], { windowsHide: true, timeout: 15_000 }, (err, out) => {
+      const sha = String(out ?? "").trim();
+      resolve(!err && /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null);
+    });
+  });
+}
+
 /**
  * Run the tip sync via the live runtime (its git guard, drain guard, build-if-stale and copy) async, so the loop never
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
- * Returns { ok: true, commit, built } | { ok: false, reason }.
+ * Returns { ok: true, commit, built, warnings? } | { ok: false, reason }.
  */
 export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
   if (!repoRoot) return Promise.resolve({ ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" });
@@ -1231,17 +1240,31 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
     child.stdout.on("data", (b) => { out = (out + b).slice(-4000); });
     child.stderr.on("data", (b) => { out = (out + b).slice(-4000); });
     child.on("error", (err) => { clearTimeout(timer); done({ ok: false, reason: `sync-runtime did not start: ${clean(err?.message ?? err, 200)}` }); });
-    child.on("close", (code) => {
+    child.on("close", async (code) => {
       clearTimeout(timer);
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
         const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
-        const allHex = allRequested.length > 0 && allRequested.every((t) => /^[0-9a-f]{7,40}$/i.test(t));
-        if (allHex && (!res.commit || !allRequested.some((t) => tipMatches(t, res.commit)))) {
-          return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+        if (allRequested.length > 0) {
+          const targets = [];
+          let anyUnresolved = false;
+          for (const t of allRequested) {
+            if (/^[0-9a-f]{7,40}$/i.test(t)) {
+              targets.push(t);
+            } else {
+              const sha = await resolveRefCommitAsync(repoRoot, t);
+              if (sha) targets.push(sha);
+              else anyUnresolved = true;
+            }
+          }
+          const matched = Boolean(res.commit) && targets.some((t) => tipMatches(t, res.commit));
+          if (!matched && (!anyUnresolved || !res.commit)) {
+            return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
+          }
         }
-        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built) });
+        const warnings = Array.isArray(res.warnings) ? res.warnings.map((w) => String(w ?? "").trim()).filter(Boolean) : [];
+        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built), ...(warnings.length ? { warnings } : {}) });
       }
       const why = timedOut ? `sync-runtime timed out after ${Math.round(timeoutMs / 60_000)} min`
         : res?.skipped ? `skipped: ${res.skipped}`
@@ -1699,8 +1722,10 @@ export function createRestartRequestLoop({
             if (doc.current?.id !== req.id) return;
             const at = iso(now());
             if (s?.ok) {
-              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built) };
+              const warnings = Array.isArray(s.warnings) ? s.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
+              doc.current.sync = { ok: true, at, commit: s.commit ?? null, built: Boolean(s.built), ...(warnings.length ? { warnings } : {}) };
               event(doc.current, at, `synced the runtime to ${String(s.commit ?? "?").slice(0, 7)}`);
+              for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
             } else {
               doc.current.sync = { ok: false, at, reason: clean(s?.reason ?? "unknown", 300), note: s.note };
               doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };

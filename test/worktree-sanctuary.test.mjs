@@ -794,3 +794,27 @@ test("idea-1376: an existing branch is untouched (never reset to origin/<default
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("idea-1420 A3: createManagedWorktree errors when the branch is already checked out elsewhere", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-sanctuary-1420-a3-"));
+  const wtDir = resolve(root, "sanctuary");
+  const env = { VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const repo = join(root, "repo");
+    initRepo(repo, { branch: "master" });
+    // Main checkout currently has `master` checked out; creating a managed worktree for `master` must error.
+    assert.throws(
+      () => createManagedWorktree(repo, "master", { env }),
+      /already used by worktree|already checked out/i,
+    );
+    // Also error if a branch is checked out in another linked worktree outside the target path.
+    const otherWt = join(root, "other-wt");
+    runGit(["worktree", "add", "-b", "feat-1420", otherWt, "master"], repo);
+    assert.throws(
+      () => createManagedWorktree(repo, "feat-1420", { env }),
+      /already used by worktree|already checked out/i,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
