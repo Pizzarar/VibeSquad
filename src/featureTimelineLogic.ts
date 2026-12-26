@@ -1521,8 +1521,7 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   return {
     known, shown, quiet, coming: known ? comingOut : [], approved: known ? approvedOut : [], counts, doneWindow: DONE_WINDOW,
     ...(waitingTotal > 0 ? { waitingTotal } : {}),
-    ...(waitingOverflow.length ? { waitingOverflow } : {}),
-    laneBlockedCap: LANE_BLOCKED_CAP,
+    ...(waitingOverflow.length ? { waitingOverflow, laneBlockedCap: LANE_BLOCKED_CAP } : {}),
     ...(known && landedRows.length ? { landed: landedRows } : {}),
     ...(partlyLanded.size ? { partlyLanded: [...partlyLanded] } : {}),
   };
