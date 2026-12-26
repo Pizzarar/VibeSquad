@@ -22,6 +22,8 @@ import {
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
+import { DarkroomEditOverlay, DarkroomEditToolbar, createInitialEditState, type DarkroomEditState } from "./DarkroomEditTools";
+import { mapServerTakeToAsset, type EditTakeResponse } from "./darkroomEditLogic";
 import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
@@ -244,8 +246,8 @@ type StageCamera = {
 
 type StageToolControl = { tool: StageTool; setTool: (tool: StageTool) => void };
 
-function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
-  src: string; overlay?: DarkroomOverlay;
+function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, forceChecker, hideBaseImage, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
+  src: string; overlay?: DarkroomOverlay; forceChecker?: boolean; hideBaseImage?: boolean;
 }) {
   const stage = useRef<HTMLDivElement>(null);
   const space = useRef(false);
@@ -315,7 +317,7 @@ function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, 
   const startGesture = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!transform || !image || drag.current || (e.button !== 0 && e.button !== 1)) return;
     const override = e.button === 1 || space.current;
-    if (!override && e.target instanceof Element && e.target.closest(".dr-marker")) return;
+    if (!override && e.target instanceof Element && e.target.closest(".dr-marker, .dr-edit-interactive")) return;
     const gestureTool = override ? "Pan" : tool;
     const start = naturalPoint(e, image, transform);
     if (gestureTool !== "Pan" && !containsImagePoint(start, image)) return;
@@ -377,12 +379,13 @@ function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, 
           onClick={() => { setTool(item); stage.current?.focus(); }}>{item}</button>)}
     </div>
     <div ref={stage} tabIndex={0} role="region" aria-label="Image stage" data-testid="darkroom-stage"
-      className={`dr-stage ${checker ? "dr-checker" : ""} ${dragging ? "dr-dragging" : `dr-tool-${tool.toLowerCase()}`}`}
+      className={`dr-stage ${checker || forceChecker ? "dr-checker" : ""} ${dragging ? "dr-dragging" : `dr-tool-${tool.toLowerCase()}`}`}
       onPointerDown={startGesture} onPointerMove={moveGesture} onPointerUp={endGesture} onPointerCancel={cancelGesture} onLostPointerCapture={cancelGesture}>
       {!failed && <img className="dr-stage-image" src={src} alt="" draggable={false}
         style={transform && image ? {
           width: image.width, height: image.height, transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
           imageRendering: pixelated ? "pixelated" : undefined,
+          opacity: hideBaseImage ? 0 : undefined,
         } : { visibility: "hidden" }}
         onLoad={({ currentTarget: el }) => {
           if (!el.naturalWidth || !el.naturalHeight) { setFailed(true); return; }
@@ -400,8 +403,9 @@ function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, 
   </>;
 }
 
-function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
+function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, forceChecker, hideBaseImage, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
   cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay; promotedAsset?: MediaAsset; onPromoted: (asset: MediaAsset) => void;
+  forceChecker?: boolean; hideBaseImage?: boolean;
 }) {
   const media = useMedia(cwd, asset);
   const [failed, setFailed] = useState(false);
@@ -424,7 +428,7 @@ function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annot
     {manifest?.pruned ? <div className="dr-stage dr-stage-message">Pruned · Metadata only</div>
       : !media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
-      : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} {...annotationState} />
+      : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} forceChecker={forceChecker} hideBaseImage={hideBaseImage} {...annotationState} />
       : <div className="dr-stage dr-player">
         <video src={media.url} controls playsInline onError={() => setFailed(true)} />
       </div>}
@@ -1863,6 +1867,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const initialFilterPicked = useRef(false);
   const returnToSortAfterRedo = useRef<{ advance: boolean; fromKey: string; entry: DedupedAsset } | null>(null);
   const [image, setImage] = useState<HTMLImageElement>();
+  const [editOpen, setEditOpen] = useState(false);
+  const [editState, setEditState] = useState<DarkroomEditState>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
@@ -1970,7 +1976,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const labels = useMemo(() => takeLabels(takes), [takes]);
   const pruneOthers = otherPrunableTakes(takes, selected);
   const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
-  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); };
+  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); setEditOpen(false); setEditState(undefined); };
   const returnToBoard = () => {
     const pendingRedo = returnToSortAfterRedo.current;
     returnToSortAfterRedo.current = null;
@@ -2334,6 +2340,58 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       {needsYou} need{needsYou === 1 ? "s" : ""} you
     </button>
   );
+  const handleToggleEdit = () => {
+    if (editOpen) {
+      setEditOpen(false);
+      setEditState(undefined);
+      return;
+    }
+    if (!image || asset?.kind !== "image" || asset.manifest?.pruned) return;
+    setTool("Pan");
+    setFeedback(undefined);
+    setEditState(createInitialEditState({ width: image.naturalWidth, height: image.naturalHeight }));
+    setEditOpen(true);
+  };
+  const handleEditSaved = async (newTakes: EditTakeResponse[], summary: string) => {
+    setEditOpen(false);
+    setEditState(undefined);
+    if (!newTakes.length) return;
+    const mappedAssets = newTakes.map(mapServerTakeToAsset);
+    const newKeys = mappedAssets.map(assetKey);
+    const firstKey = newKeys[0];
+    setGeneratedIndex((current) => {
+      if (!current) return current;
+      const existing = new Set(current.items.map((item) => `${item.source}:${item.path}`));
+      const added = mappedAssets.flatMap((m) => m.manifest && !existing.has(`${m.manifest.source}:${m.manifest.path}`) ? [m.manifest] : []);
+      if (!added.length) return current;
+      return {
+        ...current,
+        items: [...current.items, ...added],
+        counts: { ...current.counts, generated: current.counts.generated + added.length },
+        total: (current.total ?? current.items.length) + added.length,
+      };
+    });
+    setSubject((current) => {
+      if (!current) return current;
+      const merged = [...current.keys];
+      for (const k of newKeys) {
+        if (!merged.includes(k)) merged.push(k);
+      }
+      return { ...current, keys: merged };
+    });
+    clearTakeControls();
+    setSelection({ key: firstKey, viewport: undefined });
+    setFeedback({ message: summary });
+    try {
+      await refreshArt();
+    } catch {
+      // Keep the newly created take visible and selected even if background refresh fails.
+    }
+  };
+  const activeEdit = editOpen && editState && image && asset?.kind === "image" && !asset.manifest?.pruned
+    ? editState
+    : undefined;
+  const cutoutPreviewActive = Boolean(activeEdit && activeEdit.mode === "cutout" && activeEdit.previewCutout);
   const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
@@ -2438,6 +2496,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
             <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
+            {asset.kind === "image" && !asset.manifest?.pruned && (
+              <button type="button" aria-pressed={Boolean(activeEdit)} disabled={!image || DEMO}
+                data-testid="dr-fix-picture-btn" onClick={handleToggleEdit}>✂ Fix picture</button>
+            )}
             <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
               <button type="submit" disabled={!canSend || !stageAgent || sendingTake || DEMO}
                 title={!canSend ? SEND_BLOCKED : !stageAgent ? "Nobody is working in this project to ask" : undefined}>↻ New Take</button>
@@ -2450,15 +2512,41 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {feedback && <span role={feedback.error ? "alert" : "status"}>{feedback.message}</span>}
           </div>
         </header>
+        {activeEdit && image && cwd && (
+          <DarkroomEditToolbar
+            cwd={cwd}
+            asset={asset}
+            image={{ width: image.naturalWidth, height: image.naturalHeight }}
+            imageEl={image}
+            state={activeEdit}
+            canSend={canSend && !DEMO}
+            onChange={(update) => setEditState((cur) => cur ? update(cur) : cur)}
+            onSaved={(newTakes, summary) => void handleEditSaved(newTakes, summary)}
+            onClose={() => { setEditOpen(false); setEditState(undefined); }}
+          />
+        )}
         <div className="dr-layout">
           <section className="dr-preview" aria-label="Media preview">
             <AssetPreview key={selected} cwd={index.cwd} asset={asset} initialViewport={selection?.viewport}
               onViewport={captureViewport} tool={tool} setTool={setTool}
+              forceChecker={cutoutPreviewActive}
+              hideBaseImage={cutoutPreviewActive}
               promotedAsset={resolvePromotedAsset(visualProjectAssets, index.cwd, asset.manifest?.promotedTo)}
               onPromoted={(item) => openSubject(buildSubjects(visualProjectAssets, verdicts)
                 .find((card) => card.takes.some((take) => assetKey(take) === assetKey(item))) ?? { title: item.name, takes: [item] }, item)}
               annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
-              overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
+              overlay={activeEdit && image
+                ? (imgSize, transform) => <>
+                    {stageOverlay?.(asset, imgSize, transform)}
+                    <DarkroomEditOverlay
+                      image={imgSize}
+                      imageEl={image}
+                      transform={transform}
+                      state={activeEdit}
+                      onChange={(update) => setEditState((cur) => cur ? update(cur) : cur)}
+                    />
+                  </>
+                : stageOverlay && ((imgSize, transform) => stageOverlay(asset, imgSize, transform))} />
           </section>
           {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
             <h2>{mockSkin ? "What’s off" : "Annotations"}</h2>
