@@ -929,6 +929,7 @@ test('no-verdict-label: quoted/historical prose failure counts never trigger FAI
     'Finished step 1. Previously 2 failing tests in old fixture.',
     'Progress: 1 failed before the fix, all green now.',
     'Before the fix: fail 2. Verified after patch.',
+    'Before the fix: fail 2',
   ]) {
     const d = formatInlineDigest(msg, impl);
     assert.ok(d && !d.startsWith('FAIL:'), `${msg} -> ${d}`);
@@ -949,4 +950,21 @@ test('no-verdict-label: quoted/historical prose failure counts never trigger FAI
   const contra = formatInlineDigest('PASS 0/3/3/0 abc1234', rev);
   assert.ok(contra && contra.startsWith(`NO-VERDICT: ${CONTRADICTORY_PASS_TAG}`), `got: ${contra}`);
   assert.equal(reportsFailure(contra), true);
+});
+
+test('no-verdict-label M1: broad history prefixes/suffixes and wholesale quote stripping still report FAIL:', () => {
+  const impl = { id: 'rn-b1', title: 'Implement', labels: { role: 'worker', profile: 'Implement' } };
+  for (const msg of [
+    'The result was 3 failed, 10 passed',
+    'We had 2 failures I could not fix',
+    '2 failed before timeout',
+    '2 tests failed before the merge',
+    'npm test output "3 failed"',
+    'npm test output "Not sent: 1 failed; 2 tests failed"',
+    'The bottom bar says "3 failed"',
+    'Not sent: 1 failed',
+  ]) {
+    const d = formatInlineDigest(msg, impl);
+    assert.ok(d && d.startsWith('FAIL:'), `${msg} -> ${d}`);
+  }
 });
