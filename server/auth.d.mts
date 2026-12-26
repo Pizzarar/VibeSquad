@@ -89,10 +89,24 @@ export function renewTls(
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
 export function setLanTlsRefused(err: unknown): void;
+export function setLanListeningState(state: { enabled: boolean; starting?: boolean; ips?: string[] } | null): number;
+export function setLanStarting(starting: boolean, gen?: number): boolean;
+export function isLanStarting(): boolean;
+export function recordLanIpListening(ip: string, owner: unknown, gen?: number, caPem?: Buffer | string | null): boolean;
+export function dropLanIpListening(ip: string, owner?: unknown, gen?: number): boolean;
+export function isIpListening(ip: string | null | undefined): boolean;
+export function isTlsRefused(): boolean;
+export function isLanDisabled(): boolean;
+export function checkServedCa(): { status: "unloaded" | "match" | "mismatch" | "unknown"; reason: string | null; fp: { full: string | null; short: string | null } | null };
+export function isServedCaCurrent(): boolean;
 export function resetTlsCacheForTest(): void;
 export function lanCertCoverage(
   lanIp: string | null | undefined,
   meshnetIp?: string | null,
+  opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
+): { covered: boolean; reason: string | null; oldIp: string | null };
+export function meshnetCertCoverage(
+  meshnetIp: string | null | undefined,
   opts?: { certPem?: Buffer | string | null; includeOldIp?: boolean },
 ): { covered: boolean; reason: string | null; oldIp: string | null };
 export function caCrtPem(): Buffer | null;

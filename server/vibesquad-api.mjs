@@ -121,7 +121,7 @@ import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { handleChatGrantAsk } from "./chat-grant.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, lanCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isIpListening, isLanDisabled, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, isServedCaCurrent, isTlsRefused, lanCertCoverage, meshnetCertCoverage, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -3854,9 +3854,17 @@ export function handleDesktopUpdateJson(req, res, rootDir = REPO_ROOT) {
     return res.end();
   }
   const { port, meshnetIp, lanIp } = netConfig();
-  const lanUsableIp = lanIp && lanCertCoverage(lanIp, meshnetIp).covered ? lanIp : null;
+  const blocked = isTlsRefused() || isLanDisabled() || !isServedCaCurrent();
+  const lanUsableIp =
+    !blocked && lanIp && lanCertCoverage(lanIp, meshnetIp, { includeOldIp: false }).covered && isIpListening(lanIp)
+      ? lanIp
+      : null;
+  const meshnetUsableIp =
+    !blocked && meshnetIp && meshnetCertCoverage(meshnetIp, { includeOldIp: false }).covered && isIpListening(meshnetIp)
+      ? meshnetIp
+      : null;
   const reqHost = String(req.headers.host || "").split(":")[0];
-  const remoteHost = reqHost && (reqHost === lanUsableIp || reqHost === meshnetIp) ? reqHost : lanUsableIp || meshnetIp || null;
+  const remoteHost = reqHost && (reqHost === lanUsableIp || reqHost === meshnetUsableIp) ? reqHost : lanUsableIp || meshnetUsableIp || null;
   const version = readDesktopVersion(rootDir);
   if (!remoteHost && !(req?.socket && isLocal(req))) {
     return sendJson(res, 200, {

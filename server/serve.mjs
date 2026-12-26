@@ -45,6 +45,10 @@ import {
   originRefusal,
   sendCrossSiteRefused,
   sendUnpaired,
+  dropLanIpListening,
+  recordLanIpListening,
+  setLanListeningState,
+  setLanStarting,
   setLanTlsRefused,
   setNoFraming,
 } from "./auth.mjs";
@@ -678,6 +682,7 @@ if (isMain) {
     console.error("reconcileWavesOnBoot failed (server continues booting):", err?.message ?? err);
   }
   getApi();
+  setLanListeningState({ enabled: Boolean(lanEnabled), starting: Boolean(lanEnabled) });
   server.listen(port, "127.0.0.1", async () => {
     // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
     if (process.env.VS_RUNNER_HOOKS !== "0") {
@@ -724,6 +729,7 @@ if (isMain) {
       const { meshnetIp, meshnetHost, lanIp } = netConfig();
       const bindIps = wantLan ? [...new Set([lanIp, meshnetIp].filter((ip) => ip && ip !== "127.0.0.1"))] : [];
       setExposure(wantLan, bindIps, applyLanListeners);
+      const listenGen = setLanListeningState({ enabled: Boolean(wantLan), starting: Boolean(wantLan) && bindIps.length > 0 });
       if (!wantLan) {
         setLanTlsRefused(null);
         console.log("Loopback only. Pass --lan (or VIBESQUAD_LAN=1) or enable in Settings to listen on LAN/meshnet.");
@@ -731,21 +737,44 @@ if (isMain) {
       }
       if (bindIps.length > 0) {
         const nextMuxes = [];
+        let pending = bindIps.length;
         try {
           const tls = getTls();
           const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
           for (const ip of bindIps) {
             const { mux } = createMeshnetMux({ port, meshnetHost, tls });
+            let muxDead = false;
+            let settled = false;
+            const settle = () => {
+              if (settled) return;
+              settled = true;
+              pending -= 1;
+              if (pending <= 0) setLanStarting(false, listenGen);
+            };
             mux.on("error", (err) => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
               console.warn(`TLS/HTTP mux listener on ${ip}:${port} failed:`, err.message);
+              settle();
+            });
+            mux.on("close", () => {
+              muxDead = true;
+              dropLanIpListening(ip, mux, listenGen);
+              settle();
             });
             mux.listen(port, ip, () => {
+              if (muxDead) {
+                settle();
+                return;
+              }
+              recordLanIpListening(ip, mux, listenGen, tls.ca);
               const label = ip === lanIp
                 ? lanCert.covered
                   ? `Home LAN https://${ip}:${port}`
                   : `Home LAN ${ip}:${port} (HTTPS unavailable: certificate doesn't cover ${ip})`
                 : `Meshnet https://${meshnetHost}:${port} (${ip}:${port})`;
               console.log(`VibeSquad HTTPS/HTTP mux serving on ${label}`);
+              settle();
             });
             nextMuxes.push(mux);
           }
@@ -757,6 +786,7 @@ if (isMain) {
               m.close();
             } catch {}
           }
+          setLanListeningState({ enabled: true, starting: false });
           setLanTlsRefused(err);
           console.warn("TLS setup skipped:", err);
         }

@@ -71,9 +71,18 @@ const openModalStack: symbol[] = [];
 export function Modal(props: { title: string; onClose: () => void; onBack?: () => boolean | void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean; className?: string }) {
   const { onClose, onBack } = props;
   const openerRef = useRef(document.activeElement as HTMLElement | null); // render-time: before autoFocus children run
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   usePhoneBackLayer(true, () => (onBack ? onBack() : onCloseRef.current()));
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    const cur = document.activeElement;
+    if (!cur || !el.contains(cur)) {
+      el.focus({ preventScroll: true });
+    }
+  }, []);
   useEffect(() => {
     const opener = openerRef.current;
     return () => {
@@ -101,7 +110,15 @@ export function Modal(props: { title: string; onClose: () => void; onBack?: () =
   }, []);
   return (
     <div className="modal-back" onMouseDown={onClose}>
-      <div className={`modal ${props.wide ? "wide" : ""} ${props.className ?? ""}`} onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label={props.title}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`modal ${props.wide ? "wide" : ""} ${props.className ?? ""}`}
+        onMouseDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label={props.title}
+      >
         <div className="modal-head">
           <span>{props.title}</span>
           <button className="btn ghost small" onClick={onClose}>

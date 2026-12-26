@@ -139,17 +139,71 @@
   min-width: 0;
 }
 
+.pair-lan-unavailable .field-label {
+  font-size: 13px;
+  font-weight: 700;
+}
+
 .pair-lan-unavailable.is-info {
   border-color: var(--line);
   background: color-mix(in srgb, var(--cyan, #4fd6cf) 7%, var(--panel));
+}
+
+.pair-lan-unavailable-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pair-lan-unavailable-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.pair-lan-cmd-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pair-lan-cmd-lead {
+  line-height: 1.35;
+}
+
+.pair-lan-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pair-lan-cmd {
+  display: inline-block;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--navy, var(--bg));
+  color: var(--cyan-t, var(--text));
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  user-select: all;
+}
+
+.pair-lan-cmd-detail {
+  line-height: 1.4;
 }
 
 .pair-option-seg button.is-unavailable,
 .pair-option-seg button:disabled {
   opacity: 1;
   color: var(--muted);
-  background: var(--navy);
-  border-color: var(--line);
+  background: transparent;
+  border-color: transparent;
   cursor: not-allowed;
   text-decoration: line-through;
 }
@@ -183,6 +237,16 @@
 
 .pair-summary-toggle {
   flex: none;
+}
+
+.pair-qr-invalid {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  text-align: center;
+  box-sizing: border-box;
+  background: var(--well);
+  border: 1px dashed var(--line);
 }
 
 .pair-options-panel {
@@ -548,10 +612,17 @@
 .pair-unknown-sources-list {
   margin: 0;
   padding-left: 18px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 16px;
-  line-height: 1.3;
+  display: block;
+  list-style: decimal;
+  line-height: 1.35;
+}
+
+.pair-unknown-sources-list > li {
+  display: list-item;
+}
+
+.pair-unknown-sources-list > li + li {
+  margin-top: 2px;
 }
 
 :root[data-theme="light"] .pair-qr-label-download {
@@ -725,6 +796,81 @@ html[data-skin="final-mock"] .pair-phone-step::before {
 
 html[data-skin="final-mock"] .pair-browser-details {
   background: color-mix(in srgb, var(--panel) 88%, var(--navy));
+}
+
+html[data-skin="final-mock"] .pair-options-panel .pair-option-box {
+  background: var(--well);
+  border: 1px solid var(--line);
+  border-image: none;
+  box-shadow: none;
+  padding: 10px 12px;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-image: none;
+  border-radius: 6px;
+  box-shadow: none;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button {
+  border: 1px solid var(--line);
+  border-image: none;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.3;
+  padding: 6px 10px;
+  min-height: 30px;
+  letter-spacing: 0;
+  text-shadow: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button:hover:not(.on):not(:disabled):not(.is-unavailable) {
+  background: var(--panel-hi);
+  color: var(--text);
+  border-color: var(--line);
+  border-image: none;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button.is-unavailable,
+html[data-skin="final-mock"] .pair-modal .seg button:disabled {
+  opacity: 1;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+html[data-skin="final-mock"] .pair-modal .seg button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
+}
+
+:root[data-skin="final-mock"]:root .pair-modal .seg button.on {
+  background: var(--cyan-fill, var(--cyan));
+  color: var(--on-cyan-fill, var(--on-pastel, #07040f)) !important;
+  border-color: var(--cyan);
+  border-image: none;
+  text-shadow: none;
+  box-shadow: none;
+  font-weight: 700;
+}
+
+html[data-skin="final-mock"] .pair-phone-step-box[tabindex="-1"]:focus-visible,
+html[data-skin="final-mock"] .pair-phone-step-box[tabindex="-1"]:focus {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
 }
 
 @media (max-width: 480px) {

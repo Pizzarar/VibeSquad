@@ -235,6 +235,24 @@ test("P6 pair window: 3-step phone flow, closed browser cert section, unchanged 
       assert.ok(m.sw <= m.cw + 1, `${label} overflow: scrollWidth=${m.sw} > clientWidth=${m.cw}`);
     };
 
+    // Android sideload steps sit one per line at 1440px (no run-together inline list items).
+    const sideloadRows = await page.getByTestId("android-apk-card").locator(".pair-unknown-sources-list > li").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { text: el.textContent?.trim(), top: r.top, bottom: r.bottom, display: getComputedStyle(el).display };
+      }),
+    );
+    assert.equal(sideloadRows.length, 3, "three sideload steps");
+    for (let i = 0; i < sideloadRows.length; i++) {
+      assert.equal(sideloadRows[i].display, "list-item", `step ${i + 1} renders as list-item`);
+      if (i > 0) {
+        assert.ok(
+          sideloadRows[i].top >= sideloadRows[i - 1].bottom - 1,
+          `sideload step ${i + 1} starts on a new row: ${JSON.stringify(sideloadRows)}`,
+        );
+      }
+    }
+
     await checkOverflow("final-mock-1440");
     await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-closed");
 
@@ -357,19 +375,29 @@ test("P6 pair window: no-app state shows one message, browser button opens & scr
     assert.equal(await page.getByTestId("android-github-unavailable").count(), 0, "no repeated second message");
     assert.match(await page.getByTestId("android-apk-missing").innerText(), /The phone app isn't published yet\. Use a browser for now\./);
     assert.equal(await page.locator(".pair-phone-qr").count(), 0, "QR hidden until user says they have the app");
-    assert.match(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
-    assert.match(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
+    assert.doesNotMatch(await page.getByTestId("pair-step-scan").innerText(), /after you install the app/i);
+    assert.doesNotMatch(await page.getByTestId("pair-step-pair").innerText(), /after you install the app/i);
 
-    // Clicking "Use a browser instead" inside Step 1 opens the browser section.
+    // Clicking "Use a browser instead" inside Step 1 opens the browser section and moves focus to its toggle.
     await page.getByTestId("pair-no-app-browser-btn").click();
     assert.equal(await page.getByTestId("pair-browser-details").evaluate((el) => el.open), true);
     assert.equal(await page.getByTestId("ca-http-link").isVisible(), true);
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "pair-browser-toggle",
+      "focus moved to browser section toggle",
+    );
     await page.getByTestId("pair-browser-toggle").click();
     await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => { el.scrollTop = 0; });
 
-    // Clicking "I already have the app" reveals the QR with the security code beside it.
+    // Clicking "I already have the app" reveals the QR with the security code beside it and moves focus to the QR box.
     await page.getByTestId("pair-have-app-btn").click();
     await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "pair-qr-box",
+      "focus moved to revealed QR box",
+    );
     assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
     assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
     await shot(page.locator(".pair-modal-dialog"), "final-mock-1440-missing-apk");
@@ -453,8 +481,19 @@ test("P6 pair window: GitHub release available shows separate smaller download Q
     }, bodyBox.y + bodyBox.height);
     assert.deepEqual(vis, { install: true, scan: true, pair: true, qr: true, sec: true });
 
-    // Android "Allow from this source" list is visible directly inside the GitHub card.
-    assert.match(await page.getByTestId("android-github-release").getByTestId("pair-unknown-sources").innerText(), /Allow from this source/i);
+    // Android "Allow from this source" list is visible directly inside the GitHub card, one step per line at 1440px.
+    const ghSideload = page.getByTestId("android-github-release").getByTestId("pair-unknown-sources");
+    assert.match(await ghSideload.innerText(), /Allow from this source/i);
+    const ghRows = await ghSideload.locator(".pair-unknown-sources-list > li").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, display: getComputedStyle(el).display };
+      }),
+    );
+    assert.equal(ghRows.length, 3);
+    for (let i = 1; i < ghRows.length; i++) {
+      assert.ok(ghRows[i].top >= ghRows[i - 1].bottom - 1, `GitHub sideload step ${i + 1} starts on a new row: ${JSON.stringify(ghRows)}`);
+    }
 
     // Local copy is folded behind the GitHub release and opens cleanly on click.
     const localFallback = page.getByTestId("android-local-fallback");
@@ -466,5 +505,566 @@ test("P6 pair window: GitHub release available shows separate smaller download Q
     assert.equal(await localFallback.evaluate((el) => el.open), true);
     assert.equal(await page.getByTestId("download-android-apk").getAttribute("href"), `https://${MESH_IP}:4180/VibeSquad.apk`);
     assert.match(await page.getByTestId("android-apk-sha256").innerText(), new RegExp(APK_SHA_SHORT));
+  });
+});
+
+test("P6 pair window follow-ups: role switch POSTs new role, tester QR shows security code, restyled Change panel .seg, no-network retry", { skip }, async (t) => {
+  const startPosts = [];
+  let deviceGets = 0;
+  let noNetwork = false;
+  const routes = fixtureRoutes({ apkAvailable: true }).map(([pat, fn]) => {
+    if (pat === "**/__vibesquad/devices") {
+      return [
+        pat,
+        (r) => {
+          deviceGets++;
+          if (noNetwork) {
+            return r.fulfill({
+              json: {
+                ok: true,
+                devices: sampleDevices(),
+                caFingerprint: { full: FULL_FP, short: SHORT_FP },
+                meshnetHost: "",
+                meshnetIp: null,
+                lanIp: null,
+                port: 4180,
+                caHttpUrl: null,
+                lanCaUrl: null,
+                androidApkAvailable: false,
+                androidApkHttpUrl: null,
+                lanAndroidApkUrl: null,
+              },
+            });
+          }
+          return fn(r);
+        },
+      ];
+    }
+    if (pat === "**/__vibesquad/pair/start") {
+      return [
+        pat,
+        async (r) => {
+          const body = r.request().postDataJSON() ?? null;
+          startPosts.push(body);
+          if (noNetwork) {
+            return r.fulfill({
+              json: {
+                ...samplePair({ apkAvailable: false }),
+                lanIp: null,
+                lanPairUrl: null,
+                lanQrSvg: null,
+                meshnetHost: "",
+                meshnetIp: "",
+                pairUrl: "https://:4180/pair?code=123456",
+                pairIpUrl: "https://:4180/pair?code=123456",
+              },
+            });
+          }
+          return r.fulfill({ json: samplePair({ apkAvailable: true }) });
+        },
+      ];
+    }
+    return [pat, fn];
+  });
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("pair-phone-card").waitFor();
+    assert.deepEqual(startPosts[0], { role: "owner" }, "initial mount POSTs owner role");
+
+    // Open Change panel and check restyled .seg in final-mock (no legacy u3 9-slice border-image).
+    await page.getByTestId("pair-options-toggle").click();
+    await page.getByTestId("pair-options-panel").waitFor();
+    const segStyle = await page.locator(".pair-options-panel .seg").first().evaluate((el) => {
+      const s = getComputedStyle(el);
+      const onBtn = el.querySelector("button.on");
+      const bs = onBtn ? getComputedStyle(onBtn) : null;
+      return {
+        segBorderImage: s.borderImageSource,
+        btnBorderImage: bs?.borderImageSource ?? null,
+        btnBg: bs?.backgroundColor ?? null,
+      };
+    });
+    assert.equal(segStyle.segBorderImage, "none", "Change panel .seg drops legacy 9-slice border-image");
+    assert.equal(segStyle.btnBorderImage, "none", "Change panel .seg button.on drops legacy 9-slice border-image");
+
+    await shot(page, "pair-390-change-panel");
+
+    // Role change -> Playtest POSTs owner-playtest.
+    const beforePlaytest = startPosts.length;
+    const playtestResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-role-playtest").click();
+    await playtestResp;
+    await page.getByTestId("playtest-panel").waitFor();
+    assert.equal(startPosts.length, beforePlaytest + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "owner-playtest", allowedTeams: null });
+
+    // Role change -> Alpha Tester clears stale pair, waits for squad + click, then POSTs bug-tester + allowedTeams.
+    const beforeTester = startPosts.length;
+    await page.getByTestId("pair-role-tester").click();
+    await page.getByTestId("pair-tester-squads").waitFor();
+    assert.equal(startPosts.length, beforeTester, "tester role does not auto-mint");
+    const alphaBox = page.getByTestId("pair-tester-squad-alpha");
+    if (!(await alphaBox.isChecked())) await alphaBox.check();
+    const testerResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-generate").click();
+    await testerResp;
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(startPosts.length, beforeTester + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "bug-tester", allowedTeams: ["alpha"] });
+    assert.equal(await page.locator(".pair-phone-qr-meta [data-testid='pair-security-code']").count(), 1);
+    assert.match(await page.getByTestId("pair-security-code").innerText(), new RegExp(SHORT_FP));
+
+    // Role change -> back to Owner POSTs owner.
+    const beforeOwner = startPosts.length;
+    const ownerResp = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start") && res.request().method() === "POST");
+    await page.getByTestId("pair-role-owner").click();
+    await ownerResp;
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(startPosts.length, beforeOwner + 1);
+    assert.deepEqual(startPosts.at(-1), { role: "owner" });
+  });
+
+  // No-network state on a fresh open: one clear banner with Retry that re-checks devices and mints again.
+  noNetwork = true;
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 390, height: 844 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+
+    await openPairModal(page);
+    await page.getByTestId("pair-lan-unavailable").waitFor();
+    assert.equal(await page.getByTestId("pair-no-network").count(), 0, "no second pair-no-network banner");
+    assert.match(await page.getByTestId("pair-lan-unavailable-text").innerText(), /No LAN or Meshnet address detected\./);
+    const fullText = await page.locator(".pair-modal-dialog").innerText();
+    assert.equal((fullText.match(/No LAN or Meshnet address detected\./g) ?? []).length, 1);
+    assert.doesNotMatch(
+      await page.getByTestId("pair-summary-text").innerText(),
+      /check Wi-Fi or Meshnet/i,
+      "summary strip does not repeat Wi-Fi/Meshnet advice while the banner is showing",
+    );
+
+    // Change panel with no network: intro sentence drops "(unavailable)", disabled chips look less clickable than enabled options.
+    await page.getByTestId("pair-options-toggle").click();
+    await page.getByTestId("pair-options-panel").waitFor();
+    const netBarText = await page.getByTestId("pair-network-mode-bar").innerText();
+    const introText = await page.getByTestId("pair-network-mode-bar").locator(".muted.small").innerText();
+    assert.doesNotMatch(introText, /\(unavailable\)/i, "intro sentence omits (unavailable)");
+    assert.equal((netBarText.match(/\(unavailable\)/gi) ?? []).length, 2, "(unavailable) shown once per disabled chip only");
+    const chipStyles = await page.evaluate(() => {
+      const read = (sel) => {
+        const el = document.querySelector(sel);
+        const s = getComputedStyle(el);
+        return { borderTopColor: s.borderTopColor, borderTopWidth: parseFloat(s.borderTopWidth), bg: s.backgroundColor, textDecorationLine: s.textDecorationLine, cursor: s.cursor };
+      };
+      return {
+        disabledLan: read('[data-testid="mode-home-lan"]'),
+        enabledUnselectedRole: read('[data-testid="pair-role-playtest"]'),
+      };
+    });
+    assert.equal(chipStyles.disabledLan.textDecorationLine, "line-through");
+    assert.equal(chipStyles.disabledLan.cursor, "not-allowed");
+    assert.equal(chipStyles.disabledLan.borderTopColor, "rgba(0, 0, 0, 0)", "disabled chip has no outline");
+    assert.equal(chipStyles.disabledLan.bg, "rgba(0, 0, 0, 0)", "disabled chip has no filled button background");
+    assert.ok(chipStyles.enabledUnselectedRole.borderTopWidth >= 1 && chipStyles.enabledUnselectedRole.borderTopColor !== "rgba(0, 0, 0, 0)", `enabled unselected role has hairline outline: ${JSON.stringify(chipStyles.enabledUnselectedRole)}`);
+    await shot(page, "pair-390-nonet-change");
+
+    const beforeRetryGets = deviceGets;
+    const beforeRetryPosts = startPosts.length;
+    noNetwork = false;
+    const retryDevices = page.waitForResponse((res) => res.url().includes("/__vibesquad/devices"));
+    const retryStart = page.waitForResponse((res) => res.url().includes("/__vibesquad/pair/start"));
+    await page.getByTestId("pair-lan-unavailable-retry").click();
+    await Promise.all([retryDevices, retryStart]);
+    await page.locator(".pair-phone-qr").waitFor();
+    assert.equal(await page.getByTestId("pair-lan-unavailable").count(), 0);
+    assert.ok(deviceGets > beforeRetryGets, "Retry re-fetched devices");
+    assert.ok(startPosts.length > beforeRetryPosts, "Retry re-minted pairing code");
+
+    // 1440 no-network Change panel shot & layout check in a fresh desktop viewport page.
+    noNetwork = true;
+    const { page: desktopPage } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1440, height: 900 } },
+      initScript: skinInit("final-mock", "dark"),
+      routeHandlers: routes,
+      defaultTimeout: 10_000,
+    });
+    await openPairModal(desktopPage);
+    await desktopPage.getByTestId("pair-lan-unavailable").waitFor();
+    await desktopPage.getByTestId("pair-options-toggle").click();
+    await desktopPage.getByTestId("pair-options-panel").waitFor();
+    const deskOv = await desktopPage.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+    assert.ok(deskOv.sw <= deskOv.cw + 1, `no-net 1440 overflow: ${deskOv.sw} > ${deskOv.cw}`);
+    await shot(desktopPage.locator(".pair-modal-dialog"), "pair-1440-nonet-change");
+  });
+});
+
+test("bug-3787 notices: command layout, Copy button, retry labels, desktop badge, headings at 1440x900 and 390x844", { skip }, async (t) => {
+  const noticeShotsDir = process.env.VS_TEST_3787_SHOTS || join(homedir(), ".cache", "vs-test-tmp", "bug-3787-notices", "shots");
+  mkdirSync(noticeShotsDir, { recursive: true });
+  const saveShot = async (target, name) => target.screenshot({ path: join(noticeShotsDir, `${name}.png`) });
+
+  const baseNoNet = {
+    code: "",
+    pairUrl: null,
+    pairIpUrl: null,
+    lanIp: null,
+    lanHttpsUrl: null,
+    lanCaUrl: null,
+    lanDesktopInstallerUrl: null,
+    lanAndroidApkUrl: null,
+    lanPairUrl: null,
+    lanQrSvg: null,
+    lanCertCovered: false,
+    caHttpUrl: null,
+    desktopSetupHttpUrl: null,
+    androidApkHttpUrl: null,
+    androidApkAvailable: false,
+    caFingerprint: { full: FULL_FP, short: SHORT_FP },
+    desktopInstallerSha256: null,
+    androidApkSha256: null,
+    meshnetHost: "",
+    meshnetIp: null,
+    expiresAt: NOW + 300_000,
+    qrSvg: null,
+    qrSvgIp: null,
+  };
+
+  const lanOk = {
+    ...samplePair({ apkAvailable: false }),
+    pairUrl: `https://${LAN_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+    pairIpUrl: `https://${LAN_IP}:4180/pair?code=${FAKE_CODE}&fp=${FULL_FP}`,
+    meshnetHost: "",
+    meshnetIp: null,
+    caHttpUrl: null,
+    desktopSetupHttpUrl: null,
+    androidApkHttpUrl: null,
+    lanCertCovered: true,
+  };
+
+  const cases = [
+    {
+      name: "ip-changed-lan",
+      status: 200,
+      payload: { ...lanOk, lanCertAction: "meshnet-ip-changed" },
+      heading: "Meshnet address changed · Home Wi-Fi works",
+      command: true,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Found automatically on your network",
+      shoot: true,
+    },
+    {
+      name: "ip-changed-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Meshnet address changed", lanCertAction: "meshnet-ip-changed" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+    {
+      name: "uncovered-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Certificate does not cover Meshnet address", lanCertAction: "meshnet-uncovered" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+    {
+      name: "meshnet-new-lan",
+      status: 200,
+      payload: { ...lanOk, lanCertAction: "meshnet-new" },
+      heading: "Meshnet needs a restart · Home Wi-Fi works",
+      command: false,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Found automatically on your network",
+      shoot: true,
+    },
+    {
+      name: "lan-off",
+      status: 503,
+      payload: { ...baseNoNet, error: "Direct pairing is off", lanCertAction: "lan-off" },
+      heading: "DIRECT PAIRING OFF",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "Check again",
+      badge: "Unavailable right now",
+      shoot: false,
+    },
+    {
+      name: "restart-listener-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Listener needs restart", lanCertAction: "restart-listener" },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: false,
+    },
+    {
+      name: "ca-key-problem-none",
+      status: 503,
+      payload: { ...baseNoNet, error: "Key damaged", lanCertAction: "ca-key-problem", lanCertDirectRefused: true },
+      heading: "Phone security key damaged",
+      command: true,
+      rePairCount: 1,
+      retryLabel: "I've restarted, check again",
+      badge: "Unavailable right now",
+      shoot: true,
+    },
+    {
+      name: "restart-listener-meshnet",
+      status: 200,
+      payload: {
+        ...samplePair({ apkAvailable: false }),
+        lanIp: LAN_IP,
+        lanCertCovered: false,
+        lanPairUrl: null,
+        lanQrSvg: null,
+        lanHttpsUrl: null,
+        lanCaUrl: null,
+        lanDesktopInstallerUrl: null,
+        lanAndroidApkUrl: null,
+        lanCertAction: "restart-listener",
+      },
+      heading: "Home Wi-Fi needs a restart · Meshnet works",
+      command: false,
+      rePairCount: 0,
+      retryLabel: null,
+      badge: "Meshnet only right now",
+      mustMatch: /Phone pairing over NordVPN Meshnet works now; no need to wait\./,
+      shoot: false,
+    },
+    {
+      name: "ca-key-problem-meshnet",
+      status: 200,
+      payload: {
+        ...samplePair({ apkAvailable: false }),
+        lanIp: LAN_IP,
+        lanCertCovered: false,
+        lanPairUrl: null,
+        lanQrSvg: null,
+        lanHttpsUrl: null,
+        lanCaUrl: null,
+        lanDesktopInstallerUrl: null,
+        lanAndroidApkUrl: null,
+        lanCertAction: "ca-key-problem",
+      },
+      heading: "Phone security key damaged · Meshnet works",
+      command: true,
+      rePairCount: 1,
+      retryLabel: null,
+      badge: "Meshnet only right now",
+      mustMatch: /NordVPN Meshnet works now\./,
+      shoot: false,
+    },
+    {
+      name: "unverified-tls-refused",
+      status: 503,
+      payload: { ...baseNoNet, error: "Direct pairing couldn't start", lanCertAction: "unverified", lanCertDirectRefused: true },
+      heading: "PHONE PAIRING UNAVAILABLE",
+      command: "vs tls show",
+      secondaryCommand: "vs tls renew",
+      rePairCount: 0,
+      allowPairAgain: true,
+      retryLabel: "Retry",
+      badge: "Unavailable right now",
+      mustMatch: /Direct pairing couldn't start on this PC\./,
+      mustNotMatch: /reopen this window|turn NordVPN Meshnet on|`/i,
+      shoot: false,
+    },
+    {
+      name: "no-net-no-action",
+      status: 503,
+      payload: { ...baseNoNet, error: "no LAN or Meshnet IP detected", lanCertCovered: null, lanCertAction: null },
+      heading: "NO NETWORK AVAILABLE",
+      command: false,
+      rePairCount: 0,
+      retryLabel: "Retry",
+      badge: "Unavailable right now",
+      noSteps: true,
+      noFooterErr: true,
+      noSummaryReason: true,
+      shoot: false,
+    },
+    {
+      name: "relay-only-no-action",
+      status: 200,
+      payload: {
+        ...baseNoNet,
+        code: FAKE_CODE,
+        lanCertCovered: null,
+        lanCertAction: null,
+        relay: {
+          endpoint: "wss://relay.example",
+          hostId: "host-1",
+          connected: true,
+          link: `https://relay.example/#code=${FAKE_CODE}`,
+          qrSvg: FAKE_QR("relay"),
+        },
+      },
+      heading: null,
+      command: false,
+      rePairCount: 0,
+      retryLabel: null,
+      badge: "Unavailable right now",
+      noSteps: true,
+      relayFirstAboveFold: true,
+      shoot: false,
+    },
+  ];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const vp of [
+      { label: "1440", width: 1440, height: 900 },
+      { label: "390", width: 390, height: 844 },
+    ]) {
+      for (const c of cases) {
+        const routes = fixtureRoutes({ apkAvailable: false }).filter(([pat]) => !pat.includes("pair/start") && !pat.includes("/devices"));
+        routes.push([
+          "**/__vibesquad/devices",
+          (r) =>
+            r.fulfill({
+              json: {
+                ok: true,
+                devices: sampleDevices(),
+                caFingerprint: { full: FULL_FP, short: SHORT_FP },
+                meshnetHost: c.payload.meshnetHost || "",
+                meshnetIp: c.payload.meshnetIp || null,
+                lanIp: c.payload.lanIp || null,
+                lanCertCovered: c.payload.lanCertCovered,
+                lanCertAction: c.payload.lanCertAction,
+                lanCertDirectRefused: c.payload.lanCertDirectRefused ?? false,
+                port: 4180,
+              },
+            }),
+        ]);
+        routes.push(["**/__vibesquad/pair/start", (r) => r.fulfill({ status: c.status, json: c.payload })]);
+
+        const { page } = await openPage({
+          url: baseUrl + "/",
+          contextOptions: { viewport: { width: vp.width, height: vp.height }, permissions: ["clipboard-read", "clipboard-write"] },
+          initScript: skinInit("final-mock", "dark"),
+          routeHandlers: routes,
+          defaultTimeout: 10_000,
+        });
+
+        await openPairModal(page);
+        if (c.relayFirstAboveFold) {
+          await page.getByTestId("relay-pair-card").waitFor();
+        } else {
+          await page.getByTestId("pair-lan-unavailable").waitFor();
+        }
+
+        const tag = `${c.name}-${vp.label}`;
+        // Dialog accessibility check (Item 8): aria-modal + focus inside dialog on open.
+        const dialog = page.locator(".pair-modal-dialog");
+        assert.equal(await dialog.getAttribute("aria-modal"), "true", `${tag} aria-modal`);
+        assert.equal(
+          await page.evaluate(() => Boolean(document.activeElement?.closest(".pair-modal-dialog"))),
+          true,
+          `${tag} dialog takes focus on open`,
+        );
+
+        if (c.heading) {
+          assert.equal((await page.getByTestId("pair-lan-unavailable-heading").innerText()).trim(), c.heading, tag);
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-unavailable").count(), 0, `${tag} no banner expected`);
+        }
+        assert.equal((await page.getByTestId("desktop-pair-badge").innerText()).trim(), c.badge, tag);
+
+        if (c.noSteps) {
+          assert.equal(await page.getByTestId("pair-phone-steps").count(), 0, `${tag} steps must be hidden`);
+        }
+        if (c.noFooterErr) {
+          assert.equal(await page.getByTestId("pair-error").count(), 0, `${tag} no repeated footer error`);
+        }
+        if (c.noSummaryReason) {
+          const sumTxt = await page.getByTestId("pair-summary-text").innerText();
+          assert.doesNotMatch(sumTxt, /No network available|Phone pairing unavailable/i, `${tag} summary must not repeat reason`);
+        }
+        if (c.relayFirstAboveFold) {
+          const relayBox = await page.getByTestId("relay-pair-card").boundingBox();
+          const summaryBox = await page.getByTestId("pair-summary-bar").boundingBox();
+          assert.ok(relayBox && summaryBox, `${tag} relay and summary boxes exist`);
+          assert.ok(relayBox.y < summaryBox.y, `${tag} relay card must come before summary bar`);
+          assert.ok(relayBox.y >= 0 && relayBox.y < vp.height * 0.5, `${tag} relay card must start above the fold (y=${relayBox.y}, vh=${vp.height})`);
+        }
+
+        if (c.heading) {
+          const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
+          assert.equal((noticeText.match(/Phones already paired will need to pair again after the restart\./g) ?? []).length, c.rePairCount, `${tag} re-pair sentence`);
+          if (c.rePairCount === 0 && !c.allowPairAgain) assert.doesNotMatch(noticeText, /pair again/i, `${tag} no re-pair claim`);
+          if (c.allowPairAgain) assert.match(noticeText, /\(phones pair again\)/i, `${tag} mentions phones pair again`);
+          assert.doesNotMatch(noticeText, /if this message stays/i, `${tag} no restart-alone claim`);
+          if (c.mustMatch) assert.match(noticeText, c.mustMatch, `${tag} mustMatch`);
+          if (c.mustNotMatch) assert.doesNotMatch(noticeText, c.mustNotMatch, `${tag} mustNotMatch`);
+        }
+
+        if (c.command) {
+          const expectedCmd = typeof c.command === "string" ? c.command : "vs tls renew";
+          if (!c.secondaryCommand) {
+            const lead = page.getByTestId("pair-lan-command-lead");
+            assert.equal(await lead.locator("b").count(), 1, `${tag} bold lead`);
+            const noticeText = await page.getByTestId("pair-lan-unavailable-text").innerText();
+            assert.match(noticeText, /in a terminal on this PC/i, `${tag} where to run`);
+          }
+          assert.equal((await page.getByTestId("pair-lan-command").innerText()).trim(), expectedCmd, `${tag} command text`);
+          const copyBtn = page.getByTestId("pair-lan-command-copy");
+          await copyBtn.click();
+          await page.waitForFunction(() => {
+            const txt = document.querySelector('[data-testid="pair-lan-command-copy"]')?.textContent?.trim();
+            return txt === "Copied" || txt === "Couldn't copy";
+          });
+          const labelAfter = (await copyBtn.innerText()).trim();
+          assert.ok(labelAfter === "Copied" || labelAfter === "Couldn't copy", `${tag} copy feedback: ${labelAfter}`);
+          if (labelAfter === "Copied") {
+            const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => expectedCmd);
+            assert.equal(clip, expectedCmd, `${tag} clipboard content`);
+          }
+          if (c.secondaryCommand) {
+            assert.equal((await page.getByTestId("pair-lan-command-secondary").innerText()).trim(), c.secondaryCommand, `${tag} secondary command`);
+            assert.equal(await page.getByTestId("pair-lan-command-secondary-copy").count(), 1, `${tag} secondary copy button`);
+          }
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-command").count(), 0, `${tag} no command block`);
+        }
+
+        if (c.retryLabel) {
+          assert.equal((await page.getByTestId("pair-lan-unavailable-retry").innerText()).trim(), c.retryLabel, `${tag} retry label`);
+        } else {
+          assert.equal(await page.getByTestId("pair-lan-unavailable-retry").count(), 0, `${tag} no retry button when network works`);
+        }
+
+        const ov = await page.locator(".pair-modal-dialog .modal-body").evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+        assert.ok(ov.sw <= ov.cw + 1, `${tag} horizontal overflow: ${ov.sw} > ${ov.cw}`);
+
+        if (c.shoot) {
+          await saveShot(page.locator(".pair-modal-dialog"), tag);
+        }
+        await page.close();
+      }
+    }
   });
 });
