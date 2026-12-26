@@ -5933,11 +5933,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     const pendingContextResumePath = () => path.join(baseDir(), CONTEXT_RESUME_PENDING_FILE);
-    const readPendingContextResumes = (): Record<string, PendingContextResume> => {
+    const preserveCorruptPendingFile = (file: string, reason: string) => {
+      const backup = `${file}.corrupt-${Date.now()}-${process.pid}`;
       try {
-        const raw = JSON.parse(fs.readFileSync(pendingContextResumePath(), "utf8"));
-        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-      } catch {
+        fs.renameSync(file, backup);
+        log(`context-resume corrupt pending file preserved at ${backup}: ${reason}`);
+      } catch (renameErr) {
+        try {
+          fs.copyFileSync(file, backup);
+          log(`context-resume corrupt pending file copied to ${backup}: ${reason}`);
+        } catch (copyErr) {
+          log(`context-resume corrupt pending file backup failed (${reason}): ${renameErr}; ${copyErr}`);
+        }
+      }
+    };
+    const readPendingContextResumes = (): Record<string, PendingContextResume> => {
+      const file = pendingContextResumePath();
+      let text: string;
+      try {
+        text = fs.readFileSync(file, "utf8");
+      } catch (e: any) {
+        if (e?.code === "ENOENT") return {};
+        preserveCorruptPendingFile(file, String(e?.message ?? e));
+        return {};
+      }
+      try {
+        const raw = JSON.parse(text);
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+        preserveCorruptPendingFile(file, "pending file is not a JSON object");
+        return {};
+      } catch (e: any) {
+        preserveCorruptPendingFile(file, String(e?.message ?? e));
         return {};
       }
     };
@@ -6040,9 +6066,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       paseo: Paseo,
       entry: PendingContextResume,
       reason: string,
-      { markAutoArchived = true }: { markAutoArchived?: boolean } = {},
+      { markAutoArchived = true, pendingKey }: { markAutoArchived?: boolean; pendingKey?: string } = {},
     ): Promise<{ handled: boolean }> {
       setPendingContextResume(entry.deadId, null);
+      if (pendingKey && pendingKey !== entry.deadId) setPendingContextResume(pendingKey, null);
+      contextResumeDone.add(entry.deadId);
+      if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
       if (markAutoArchived) {
         await deps.setLabels(entry.deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume fallback auto-archive label failed for ${entry.deadId}: ${e}`));
       }
@@ -6157,24 +6186,58 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return true;
     }
 
+    function buildFallbackEntryFromPartial(
+      deadId: string,
+      raw: any,
+      deadSnap: any,
+      rawLastFallback = "",
+    ): PendingContextResume | null {
+      const snapLabels: Labels = deadSnap?.labels && typeof deadSnap.labels === "object" ? deadSnap.labels : {};
+      const rawLabels: Labels = raw?.labels && typeof raw.labels === "object" && !Array.isArray(raw.labels) ? raw.labels : {};
+      const labels: Labels = { ...snapLabels, ...rawLabels };
+      const cwd = String(raw?.cwd ?? deadSnap?.cwd ?? "").trim();
+      const rawWhere = raw?.where && typeof raw.where === "object" && typeof raw.where.team === "string" && raw.where.team.trim() && typeof raw.where.lane === "string" && raw.where.lane.trim()
+        ? { team: raw.where.team.trim(), lane: raw.where.lane.trim() }
+        : null;
+      const where = rawWhere ?? teamOf(labels, cwd || undefined);
+      if (!where) return null;
+      return {
+        deadId,
+        turnId: typeof raw?.turnId === "string" ? raw.turnId : null,
+        where,
+        title: String(raw?.title ?? deadSnap?.title ?? "").trim() || deadId,
+        cwd,
+        worktreePath: String(raw?.worktreePath ?? cwd).trim(),
+        profileName: String(raw?.profileName ?? labels.profile ?? deadSnap?.profile ?? "").trim(),
+        fromProvider: String(raw?.fromProvider ?? deadSnap?.provider ?? "").trim(),
+        fromModel: String(raw?.fromModel ?? deadSnap?.model ?? "").trim(),
+        labels,
+        depth: Number(raw?.depth) || 0,
+        nextStep: String(raw?.nextStep ?? "").trim(),
+        rawLast: String(raw?.rawLast ?? "").trim() || rawLastFallback,
+        originalPrompt: String(raw?.originalPrompt ?? "").trim(),
+        createdAt: typeof raw?.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+      };
+    }
+
     async function runRecoverPendingContextResumes(paseo: Paseo): Promise<void> {
       const pending = readPendingContextResumes();
       const entries = Object.entries(pending);
       if (!entries.length) return;
       for (const [key, entry] of entries) {
-        if (!isValidPendingContextResume(entry)) {
+        const valid = isValidPendingContextResume(entry);
+        const deadId = valid
+          ? entry.deadId.trim()
+          : (typeof (entry as any)?.deadId === "string" && (entry as any).deadId.trim()
+              ? (entry as any).deadId.trim()
+              : (typeof key === "string" && key.trim() ? key.trim() : ""));
+        if (!deadId) {
           log(`context-resume dropping malformed pending entry: ${key}`);
           setPendingContextResume(key, null);
           continue;
         }
-        const deadId = entry.deadId.trim();
-        const ageMs = Date.now() - entry.createdAt;
-        if (ageMs > CONTEXT_RESUME_PENDING_MAX_AGE_MS || ageMs < -5 * 60_000) {
-          log(`context-resume dropping stale pending entry for ${deadId} (ageMs=${ageMs})`);
-          setPendingContextResume(key, null);
-          if (deadId !== key) setPendingContextResume(deadId, null);
-          continue;
-        }
+        const ageMs = valid ? Date.now() - entry.createdAt : 0;
+        const isStale = valid && (ageMs > CONTEXT_RESUME_PENDING_MAX_AGE_MS || ageMs < -5 * 60_000);
         if (contextResumeInFlight.has(deadId) || contextResumeDone.has(deadId)) continue;
         contextResumeInFlight.add(deadId);
         try {
@@ -6183,7 +6246,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const { entries: allEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
             all = (allEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
           } catch {
-            await fallbackAfterArchive(paseo, entry, "recovery-list-failed");
+            if (valid) {
+              await fallbackAfterArchive(paseo, entry, isStale ? "stale-pending" : "recovery-list-failed", { pendingKey: key });
+            } else {
+              const fb = buildFallbackEntryFromPartial(deadId, entry, null);
+              if (fb) await fallbackAfterArchive(paseo, fb, "malformed-pending", { markAutoArchived: false, pendingKey: key });
+              else {
+                log(`context-resume dropping malformed pending entry: ${key}`);
+                setPendingContextResume(key, null);
+              }
+            }
             continue;
           }
           const deadSnap = all.find((a) => a?.id === deadId);
@@ -6198,11 +6270,40 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
             }
             setPendingContextResume(deadId, null);
+            if (key !== deadId) setPendingContextResume(key, null);
             if (watch) {
               const { retargeted } = await watch.retarget(deadId, existingId, "context-limit resume");
               if (retargeted.length) log(`watch retarget ${deadId} -> ${existingId}: ${retargeted.join(", ")}`);
             }
-            logContextResumeMetric(entry.where, `result=skipped reason=already-resumed(${existingId}) agent=${deadId}`);
+            const whereForLog = valid ? entry.where : buildFallbackEntryFromPartial(deadId, entry, deadSnap)?.where ?? null;
+            logContextResumeMetric(whereForLog, `result=skipped reason=already-resumed(${existingId}) agent=${deadId}`);
+            continue;
+          }
+          if (!valid) {
+            let rawLastFallback = "";
+            if (deadSnap && !String((entry as any)?.rawLast ?? "").trim()) {
+              try {
+                const tl = (await paseo.agents.ref(deadId).timeline.refetch({ direction: "tail", limit: 20 })).entries ?? [];
+                for (let i = tl.length - 1; i >= 0; i--) {
+                  const it = tl[i]?.item;
+                  if (it?.type === "assistant_message" && typeof it.text === "string" && it.text.trim()) {
+                    rawLastFallback = it.text.trim();
+                    break;
+                  }
+                }
+              } catch {}
+            }
+            const fb = buildFallbackEntryFromPartial(deadId, entry, deadSnap, rawLastFallback);
+            if (fb) {
+              await fallbackAfterArchive(paseo, fb, "malformed-pending", { markAutoArchived: Boolean(deadSnap?.archivedAt), pendingKey: key });
+            } else {
+              log(`context-resume dropping malformed pending entry: ${key}`);
+              setPendingContextResume(key, null);
+            }
+            continue;
+          }
+          if (isStale) {
+            await fallbackAfterArchive(paseo, entry, "stale-pending", { markAutoArchived: Boolean(!deadSnap || deadSnap.archivedAt), pendingKey: key });
             continue;
           }
           if (deadSnap && !deadSnap.archivedAt) {

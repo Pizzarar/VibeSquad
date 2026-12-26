@@ -6,7 +6,7 @@ import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -970,7 +970,7 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
     hostE2.dispose();
   }
 
-  // Case F: old/expired pending entry must not block startup or spawn anything, and is cleared.
+  // Case F: old/expired pending entry must not spawn, must run fallbackAfterArchive (digest + lead ping), and is cleared.
   const wF = makeWorker("rn-crash-f", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
   const stale = { ...mkPending("rn-crash-f"), createdAt: Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 60_000 };
   writeFileSync(pendingPath, JSON.stringify({ "rn-crash-f": stale }));
@@ -979,8 +979,16 @@ test("2067-18: restart between archive and create recovers pending resume (spawn
   try {
     await hostF.dispose.recoverPendingContextResumes();
     assert.equal(backendF.created.length, 0, "stale pending entry must not spawn anything");
-    assert.equal(backendF.sent.length, 0, "stale pending entry must not send lead pings");
+    const pingsF = backendF.sent.filter((m) => m.id === lead.id);
+    assert.equal(pingsF.length, 1, "stale pending entry must ping lead via fallbackAfterArchive");
+    assert.match(pingsF[0].text, /stale-pending/);
+    assert.match(pingsF[0].text, /Done: updated app\.js and committed wip\./);
+    const doneF = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-crash-f");
+    assert.equal(doneF.length, 1, "stale pending entry must write [done] digest");
     assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-f"], undefined, "stale entry cleared");
+    // Re-running recovery must not ping twice.
+    await hostF.dispose.recoverPendingContextResumes();
+    assert.equal(backendF.sent.filter((m) => m.id === lead.id).length, 1, "stale entry must never ping twice");
   } finally {
     hostF.dispose();
   }
@@ -1342,4 +1350,104 @@ test("2067-22: H1 — RunnerBackend.sendAgentPrompt refuses to wake superseded w
   const res = await backend.sendAgentPrompt("rn-fallback", "still reachable");
   assert.equal(res.ok, true);
   assert.deepEqual(unarchived, ["rn-fallback"]);
+});
+
+test("2067-23: M1 — stale/malformed entries run fallbackAfterArchive (never twice, skipped if successor exists); corrupt file kept aside", async () => {
+  writeTeams();
+  const lead = makeLead();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+
+  // (a) Stale entry where successor ALREADY exists -> no ping, no spawn, repairs respawnedAs.
+  const wStaleSucc = makeWorker("rn-m1-stale-succ", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const succStale = makeWorker("rn-m1-stale-s1", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-m1-stale-succ" } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-m1-stale-succ": {
+      deadId: "rn-m1-stale-succ",
+      turnId: "t-m1-ss",
+      where: { team: "vibesquad", lane: "bug-chaser" },
+      title: "Worker-rn-m1-stale-succ",
+      cwd: LINKED_WT,
+      worktreePath: LINKED_WT,
+      profileName: "Implement",
+      fromProvider: "claude",
+      fromModel: "claude-opus-5-5",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", "vs.parent": "rn-lead" },
+      depth: 0,
+      nextStep: "finish",
+      rawLast: HANDOFF_NOTE,
+      originalPrompt: ORIG_PROMPT,
+      createdAt: Date.now() - CONTEXT_RESUME_PENDING_MAX_AGE_MS - 120_000,
+    },
+  }));
+  const backendA = makeFakeBackend({ agents: [lead, wStaleSucc, succStale] });
+  const hostA = await createRunnerHookHost(backendA, { startWatcher: false });
+  try {
+    await hostA.dispose.recoverPendingContextResumes();
+    assert.equal(backendA.created.length, 0);
+    assert.equal(backendA.sent.filter((m) => m.id === lead.id).length, 0, "stale entry with existing successor must not ping lead");
+    assert.equal(backendA.agents.get("rn-m1-stale-succ").labels[RESPAWNED_AS_LABEL], "rn-m1-stale-s1");
+    assert.notEqual(backendA.agents.get("rn-m1-stale-succ").labels["vs.auto-archived"], "1");
+  } finally {
+    hostA.dispose();
+  }
+
+  // (b) Malformed entry that still names a worker -> fallbackAfterArchive writes digest + pings lead with final note (once).
+  const wMal = makeWorker("rn-m1-mal", { archivedAt: new Date().toISOString(), labels: { job: "unit-2067-demo" } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-m1-mal": {
+      deadId: "rn-m1-mal",
+      // Missing worktreePath, fromProvider, createdAt, where (recovered from deadSnap)
+      rawLast: HANDOFF_NOTE,
+    },
+  }));
+  const backendB = makeFakeBackend({ agents: [lead, wMal] });
+  const hostB = await createRunnerHookHost(backendB, { startWatcher: false });
+  try {
+    await hostB.dispose.recoverPendingContextResumes();
+    assert.equal(backendB.created.length, 0);
+    const pingsB = backendB.sent.filter((m) => m.id === lead.id);
+    assert.equal(pingsB.length, 1, "malformed entry naming a worker must ping lead via fallbackAfterArchive");
+    assert.match(pingsB[0].text, /malformed-pending/);
+    assert.match(pingsB[0].text, /Done: updated app\.js and committed wip\./);
+    const doneB = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-m1-mal");
+    assert.equal(doneB.length, 1, "malformed entry naming a worker must write [done] digest");
+    assert.equal(backendB.agents.get("rn-m1-mal").labels["vs.auto-archived"], "1");
+    // Re-running recovery never pings twice.
+    await hostB.dispose.recoverPendingContextResumes();
+    assert.equal(backendB.sent.filter((m) => m.id === lead.id).length, 1);
+  } finally {
+    hostB.dispose();
+  }
+
+  // (c) Malformed entry naming a worker that ALREADY has a successor -> no ping.
+  const wMalSucc = makeWorker("rn-m1-mal-succ", { archivedAt: new Date().toISOString() });
+  const succMal = makeWorker("rn-m1-mal-s1", { status: "running", labels: { [RESPAWN_OF_LABEL]: "rn-m1-mal-succ" } });
+  writeFileSync(pendingPath, JSON.stringify({
+    "rn-m1-mal-succ": { deadId: "rn-m1-mal-succ", rawLast: HANDOFF_NOTE },
+  }));
+  const backendC = makeFakeBackend({ agents: [lead, wMalSucc, succMal] });
+  const hostC = await createRunnerHookHost(backendC, { startWatcher: false });
+  try {
+    await hostC.dispose.recoverPendingContextResumes();
+    assert.equal(backendC.sent.filter((m) => m.id === lead.id).length, 0, "malformed entry with existing successor must not ping lead");
+    assert.equal(backendC.agents.get("rn-m1-mal-succ").labels[RESPAWNED_AS_LABEL], "rn-m1-mal-s1");
+  } finally {
+    hostC.dispose();
+  }
+
+  // (d) Corrupt pending file -> preserved as a backup copy aside instead of being overwritten.
+  const corruptBody = "{corrupt-json-payload-m1!!!";
+  writeFileSync(pendingPath, corruptBody);
+  const beforeBackups = readdirSync(VS_HOME).filter((f) => f.startsWith(`${CONTEXT_RESUME_PENDING_FILE}.corrupt-`));
+  const backendD = makeFakeBackend({ agents: [lead] });
+  const hostD = await createRunnerHookHost(backendD, { startWatcher: false });
+  try {
+    await hostD.dispose.recoverPendingContextResumes();
+    const afterBackups = readdirSync(VS_HOME).filter((f) => f.startsWith(`${CONTEXT_RESUME_PENDING_FILE}.corrupt-`));
+    assert.ok(afterBackups.length > beforeBackups.length, "corrupt pending file must be preserved aside");
+    const newest = afterBackups.find((f) => !beforeBackups.includes(f));
+    assert.equal(readFileSync(path.join(VS_HOME, newest), "utf8"), corruptBody, "preserved corrupt copy must keep original contents");
+  } finally {
+    hostD.dispose();
+  }
 });
