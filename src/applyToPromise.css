@@ -59,8 +59,19 @@
   outline: 2px solid var(--focus, var(--cyan));
   outline-offset: 2px;
 }
-.tl-assistant .promise-action { font-size: 13px; padding: 4px 8px; }
+.tl-assistant .promise-action { font-size: 12px; padding: 2px 7px; }
 .tl-assistant > .promise-actions { flex-wrap: wrap; max-width: calc(100% - 16px); }
+/* Keep Apply to Promise in flow below the message/timestamp so hovering never covers narrow bubble text or shifts scroll position (idea-3542). */
+.tl-assistant:not(:has(.decision-card)) > .promise-actions {
+  position: static;
+  width: fit-content;
+  max-width: 100%;
+  margin: 2px 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
 .tl-assistant:not(:hover, .tl-selected) > .promise-actions:not(:focus-within) {
   opacity: 0;
   pointer-events: none;

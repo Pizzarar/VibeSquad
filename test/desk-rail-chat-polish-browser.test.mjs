@@ -207,5 +207,47 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
       const textLean = await deskCard.locator(".boring-decision-choice.is-lean").allTextContents();
       assert.match(textLean.join(" "), new RegExp(longAlt.slice(0, 30)));
     });
+
+    await t.test("6 (idea-3542): hovering narrow chat bubble Apply to Promise never covers bubble text or timestamp", async () => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+        el.style.cssText += ";width:260px;max-width:260px;min-width:0";
+        for (const panel of el.querySelectorAll(".shell-v2-right-panels")) panel.style.cssText += ";width:260px;max-width:260px";
+      });
+      const msg = timeline.locator(".tl-assistant:not(:has(.decision-card))").last();
+      await msg.scrollIntoViewIfNeeded();
+      await msg.hover();
+      const applyBtn = msg.locator(".promise-action");
+      await applyBtn.waitFor({ state: "visible" });
+      const res = await msg.evaluate(el => {
+        const btn = el.querySelector(".promise-action");
+        const br = btn.getBoundingClientRect();
+        const meta = el.querySelector(".shell-v2-chat-meta, .tl-stamp");
+        const mr = meta ? meta.getBoundingClientRect() : null;
+        const md = el.querySelector(".tl-md");
+        const textRects = [];
+        const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (!node.textContent.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const r of range.getClientRects()) if (r.width > 0 && r.height > 0) textRects.push(r);
+        }
+        const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+        return {
+          overlapsText: textRects.some(r => br.left < r.right - 0.5 && br.right > r.left + 0.5 && br.top < r.bottom - 0.5 && br.bottom > r.top + 0.5),
+          overlapsMeta: mr ? (br.left < mr.right - 0.5 && br.right > mr.left + 0.5 && br.top < mr.bottom - 0.5 && br.bottom > mr.top + 0.5) : false,
+          btnClickable: Boolean(hit && (hit === btn || btn.contains(hit))),
+        };
+      });
+      assert.equal(res.overlapsText, false, "Apply to Promise must not cover bubble text in a narrow chat");
+      assert.equal(res.overlapsMeta, false, "Apply to Promise must not cover the timestamp row in a narrow chat");
+      assert.equal(res.btnClickable, true, "Apply to Promise must remain clickable");
+      await page.getByTestId("shell-v2-right-stack").evaluate(el => {
+        el.style.width = ""; el.style.maxWidth = ""; el.style.minWidth = "";
+        for (const panel of el.querySelectorAll(".shell-v2-right-panels")) { panel.style.width = ""; panel.style.maxWidth = ""; }
+      });
+    });
   });
 });
