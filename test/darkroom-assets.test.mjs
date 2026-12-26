@@ -705,3 +705,128 @@ test("async content hashing stays accurate and bounded across duplicate files", 
   assert.match(a.contentHash, /^[0-9a-f]{64}$/);
   assert.equal(a.contentHash, b.contentHash);
 });
+
+test("M1: listVersion stays stable across pages of one snapshot and changes after cache reset", async (t) => {
+  const { generated, index } = await fixture(t);
+  put(join(generated, "a.png"));
+  put(join(generated, "b.png"));
+  const p0 = await index({ offset: "0", limit: "1" });
+  const p1 = await index({ offset: "1", limit: "1" });
+  assert.equal(typeof p0.listVersion, "string");
+  assert.ok(p0.listVersion.length > 0);
+  assert.equal(p0.listVersion, p1.listVersion);
+
+  resetDarkroomCache();
+  const after = await index({ offset: "0", limit: "1" });
+  assert.equal(typeof after.listVersion, "string");
+  assert.notEqual(after.listVersion, p0.listVersion);
+});
+
+test("L1: undo accepts legacy WIP, APPROVED, and FAIL manifest statuses while still rejecting invalid statuses with 400", async (t) => {
+  const { generated, post, index } = await mutationFixture(t);
+  for (const name of ["w.png", "a.png", "f.png"]) put(join(generated, "art/legacy", name));
+  put(join(generated, "art/legacy/manifest.json"), JSON.stringify({
+    lane: "art",
+    unit: "legacy",
+    entries: [
+      { file: "w.png", verdict: "WIP" },
+      { file: "a.png", verdict: "APPROVED" },
+      { file: "f.png", verdict: "FAIL" },
+    ],
+  }));
+
+  // Overwrite all three with REMOVED
+  const sorted = await post("status", {
+    items: [
+      { source: "generated", path: "art/legacy/w.png", verdict: "REMOVED" },
+      { source: "generated", path: "art/legacy/a.png", verdict: "REMOVED" },
+      { source: "generated", path: "art/legacy/f.png", verdict: "REMOVED" },
+    ],
+  });
+  assert.equal(sorted.status, 200);
+  assert.equal((await sorted.json()).updatedCount, 3);
+
+  // Undo restores each exact legacy status
+  const undone = await post("status", {
+    items: [
+      { source: "generated", path: "art/legacy/w.png", verdict: "WIP" },
+      { source: "generated", path: "art/legacy/a.png", verdict: "APPROVED" },
+      { source: "generated", path: "art/legacy/f.png", verdict: "FAIL" },
+    ],
+  });
+  assert.equal(undone.status, 200);
+  assert.equal((await undone.json()).updatedCount, 3);
+
+  resetDarkroomCache();
+  const after = await index();
+  const byPath = new Map(after.items.map((item) => [item.path, item]));
+  assert.equal(byPath.get("art/legacy/w.png").verdict, "WIP");
+  assert.equal(byPath.get("art/legacy/a.png").verdict, "APPROVED");
+  assert.equal(byPath.get("art/legacy/f.png").verdict, "FAIL");
+
+  // Single-item undo also accepts legacy values
+  assert.equal((await post("status", { source: "generated", path: "art/legacy/w.png", verdict: "PASS" })).status, 200);
+  assert.equal((await post("status", { source: "generated", path: "art/legacy/w.png", verdict: "WIP" })).status, 200);
+
+  // Invalid statuses are still rejected with 400
+  for (const invalid of ["FAILED", "BOGUS", "wip", ""]) {
+    const singleBad = await post("status", { source: "generated", path: "art/legacy/w.png", verdict: invalid });
+    assert.equal(singleBad.status, 400, `single invalid=${JSON.stringify(invalid)}`);
+    const batchBad = await post("status", {
+      items: [{ source: "generated", path: "art/legacy/w.png", verdict: invalid }],
+    });
+    assert.equal(batchBad.status, 400, `batch invalid=${JSON.stringify(invalid)}`);
+    const batchBody = await batchBad.json();
+    assert.equal(batchBody.failed[0].error, "invalid status");
+  }
+});
+
+test("L2: corrupt .darkroom-state.json reports metadata unreadable for every affected picture in a batch", async (t) => {
+  const { generated, scratch, cwd, post } = await mutationFixture(t);
+  put(join(cwd, "art/p1.png"));
+  put(join(cwd, "art/p2.png"));
+  put(join(scratch, "draft/s1.png"));
+  put(join(generated, "loose.png"));
+  const statePath = put(join(generated, ".darkroom-state.json"), "{corrupt-json");
+
+  const res = await post("status", {
+    items: [
+      { source: "project", path: "art/p1.png", verdict: "PASS" },
+      { source: "project", path: "art/p2.png", verdict: "REMOVED" },
+      { source: "scratch", path: "draft/s1.png", verdict: "REDO" },
+      { source: "generated", path: "loose.png", verdict: "PASS" },
+    ],
+  });
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.failed.length, 4);
+  assert.deepEqual(body.failed.map((f) => f.index), [0, 1, 2, 3]);
+  for (const failure of body.failed) {
+    assert.equal(failure.error, "metadata unreadable");
+  }
+  assert.equal(readFileSync(statePath, "utf8"), "{corrupt-json");
+});
+
+test("L3: failing batch item with >300-char path returns bounded path plus exact index", async (t) => {
+  const { cwd, post } = await mutationFixture(t);
+  put(join(cwd, "art/ok.png"));
+  const longDir = Array.from({ length: 12 }, (_, i) => `nested_folder_${String(i).padStart(2, "0")}_segment`).join("/");
+  const longPath = `${longDir}/missing_picture_very_end.png`;
+  assert.ok(longPath.length > 300);
+
+  const res = await post("status", {
+    items: [
+      { source: "project", path: "art/ok.png", verdict: "PASS" },
+      { source: "project", path: longPath, verdict: "REMOVED" },
+    ],
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.updatedCount, 1);
+  assert.equal(body.failed.length, 1);
+  assert.equal(body.failed[0].index, 1);
+  assert.equal(body.failed[0].source, "project");
+  assert.equal(body.failed[0].path.length, 300);
+  assert.equal(body.failed[0].error, "file not found");
+});

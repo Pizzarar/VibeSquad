@@ -10,59 +10,111 @@ export type BoardAction = "status" | "pin" | "prune";
 
 const PAGE_LIMIT = 1000;
 const MAX_PAGES = 200;
+const MAX_LIST_RESTARTS = 2;
 const MUTATION_CHUNK = 1000;
 
 /** Fetches every page of the Darkroom generated/scratch index so nothing is silently left out. */
 export async function fetchAllBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
   const base = generatedMediaUrl(cwd) + (includeNoise ? "&includeNoise=1" : "");
-  const allItems: GeneratedAssetIndex["items"] = [];
-  const skippedSeen = new Set<string>();
-  const skippedFolders: SkippedFolder[] = [];
-  let verdicts: Record<string, string> = {};
-  let counts = { generated: 0, scratch: 0, repoScratch: 0 };
-  let truncated = false;
-  let total = 0;
-  let offset = 0;
 
-  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
-    const url = `${base}&offset=${offset}&limit=${PAGE_LIMIT}`;
-    const response = await fetch(url, { signal });
-    if (!response.ok) throw new Error("Could not load generated media.");
-    const result = await response.json();
-    if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
+  for (let restart = 0; restart <= MAX_LIST_RESTARTS; restart++) {
+    const allItems: GeneratedAssetIndex["items"] = [];
+    const seenItemKeys = new Set<string>();
+    const skippedSeen = new Set<string>();
+    const skippedFolders: SkippedFolder[] = [];
+    let verdicts: Record<string, string> = {};
+    let counts = { generated: 0, scratch: 0, repoScratch: 0 };
+    let truncated = false;
+    let total = 0;
+    let offset = 0;
+    let expectedVersion: string | undefined;
+    let restarted = false;
+    let completed = false;
 
-    allItems.push(...result.items);
-    if (result.verdicts && typeof result.verdicts === "object") {
-      verdicts = { ...verdicts, ...result.verdicts };
-    }
-    if (result.counts) counts = result.totalCounts ?? result.counts;
-    if (typeof result.total === "number") total = result.total;
-    if (result.truncated) truncated = true;
-    if (Array.isArray(result.skippedFolders)) {
-      for (const entry of result.skippedFolders) {
-        const key = `${entry.source}\0${entry.folder}\0${entry.reason}`;
-        if (!skippedSeen.has(key)) {
-          skippedSeen.add(key);
-          skippedFolders.push(entry);
+    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
+      const url = `${base}&offset=${offset}&limit=${PAGE_LIMIT}`;
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error("Could not load generated media.");
+      const result = await response.json();
+      if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
+
+      const pageVersion = typeof result.listVersion === "string" && result.listVersion ? result.listVersion : undefined;
+      if (pageVersion !== undefined) {
+        if (expectedVersion === undefined) {
+          expectedVersion = pageVersion;
+        } else if (pageVersion !== expectedVersion) {
+          if (restart < MAX_LIST_RESTARTS) {
+            restarted = true;
+            break;
+          }
+          truncated = true;
+          completed = true;
+          break;
         }
       }
+
+      for (const item of result.items) {
+        if (typeof item?.source === "string" && typeof item?.path === "string") {
+          const itemKey = `${item.source}:${item.path}`;
+          if (seenItemKeys.has(itemKey)) continue;
+          seenItemKeys.add(itemKey);
+        }
+        allItems.push(item);
+      }
+      if (result.verdicts && typeof result.verdicts === "object") {
+        verdicts = { ...verdicts, ...result.verdicts };
+      }
+      if (result.counts) counts = result.totalCounts ?? result.counts;
+      if (typeof result.total === "number") total = result.total;
+      if (result.truncated) truncated = true;
+      if (Array.isArray(result.skippedFolders)) {
+        for (const entry of result.skippedFolders) {
+          const key = `${entry.source}\0${entry.folder}\0${entry.reason}`;
+          if (!skippedSeen.has(key)) {
+            skippedSeen.add(key);
+            skippedFolders.push(entry);
+          }
+        }
+      }
+
+      if (!result.hasMore) {
+        completed = true;
+        break;
+      }
+      if (typeof result.nextOffset !== "number" || result.nextOffset <= offset || !result.items.length) {
+        truncated = true;
+        completed = true;
+        break;
+      }
+      offset = result.nextOffset;
     }
 
-    if (!result.hasMore || typeof result.nextOffset !== "number" || result.nextOffset <= offset || !result.items.length) {
-      break;
-    }
-    offset = result.nextOffset;
+    if (restarted) continue;
+    if (!completed) truncated = true;
+
+    return {
+      items: allItems,
+      verdicts,
+      counts,
+      total: total || allItems.length,
+      hasMore: false,
+      nextOffset: null,
+      ...(expectedVersion !== undefined ? { listVersion: expectedVersion } : {}),
+      truncated,
+      skippedFolders,
+    };
   }
 
+  // Unreachable in practice because the final iteration returns unconditionally.
   return {
-    items: allItems,
-    verdicts,
-    counts,
-    total: total || allItems.length,
+    items: [],
+    verdicts: {},
+    counts: { generated: 0, scratch: 0, repoScratch: 0 },
+    total: 0,
     hasMore: false,
     nextOffset: null,
-    truncated,
-    skippedFolders,
+    truncated: true,
+    skippedFolders: [],
   };
 }
 
@@ -71,6 +123,33 @@ export function unsortableReason(asset: BoardAsset): string | null {
   if (asset.manifest?.pruned) return "deleted earlier (info only)";
   if (asset.manifest?.source === "repo-scratch") return "lives in repo scratch folder (read-only)";
   return null;
+}
+
+function resolveChunkFailure(
+  entry: unknown,
+  chunk: ReadonlyArray<{ asset: BoardAsset; verdict: VerdictValue }>,
+  fallbackError: string,
+): BatchFailure {
+  const raw = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+  const error = typeof raw.error === "string" && raw.error ? raw.error : fallbackError;
+  const idx = raw.index;
+  if (typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < chunk.length) {
+    return {
+      source: chunk[idx].asset.manifest?.source ?? "project",
+      path: chunk[idx].asset.path,
+      error,
+    };
+  }
+  const rawSource = typeof raw.source === "string" ? raw.source : "";
+  const rawPath = typeof raw.path === "string" ? raw.path : "";
+  if (chunk.length === 1 && (!rawPath || rawPath === chunk[0].asset.path.slice(0, 300))) {
+    return {
+      source: chunk[0].asset.manifest?.source ?? "project",
+      path: chunk[0].asset.path,
+      error,
+    };
+  }
+  return { source: rawSource, path: rawPath, error };
 }
 
 /** Updates status/verdict on one or many assets (chunked for large selections). Never drops items silently or discards earlier chunk progress on failure. Never deletes files. */
@@ -150,16 +229,8 @@ export async function mutateBoardStatusBatch(
     if (!response.ok || !result?.ok) {
       const errMsg = typeof result?.error === "string" && result.error ? result.error : "could not update";
       if (Array.isArray(result?.failed) && result.failed.length) {
-        const seen = new Set<string>();
         for (const entry of result.failed) {
-          const src = typeof entry?.source === "string" ? entry.source : "";
-          const p = typeof entry?.path === "string" ? entry.path : "";
-          seen.add(`${src}:${p}`);
-          failed.push({
-            source: src,
-            path: p,
-            error: typeof entry?.error === "string" && entry.error ? entry.error : errMsg,
-          });
+          failed.push(resolveChunkFailure(entry, chunk, errMsg));
         }
         continue;
       }
@@ -178,11 +249,7 @@ export async function mutateBoardStatusBatch(
     const chunkUpdated = typeof result.updatedCount === "number" ? result.updatedCount : chunk.length - chunkFailed.length;
     updatedCount += Math.max(0, chunkUpdated);
     for (const entry of chunkFailed) {
-      failed.push({
-        source: typeof entry?.source === "string" ? entry.source : "",
-        path: typeof entry?.path === "string" ? entry.path : "",
-        error: typeof entry?.error === "string" ? entry.error : "could not update",
-      });
+      failed.push(resolveChunkFailure(entry, chunk, "could not update"));
     }
   }
 

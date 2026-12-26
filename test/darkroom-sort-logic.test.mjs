@@ -29,7 +29,7 @@ import {
   toggleFolderSelection,
 } from "../src/darkroomSortLogic.ts";
 import { assembleBulkRedoBrief, assembleDeleteRequestBrief, deleteRequestTarget, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
-import { formatBatchFailures, mutateBoardStatusBatch, unsortableReason } from "../src/darkroomClient.ts";
+import { fetchAllBoardAssets, formatBatchFailures, mutateBoardStatusBatch, unsortableReason } from "../src/darkroomClient.ts";
 import { indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
 
 const proj = (path, extra = {}) => ({ ...indexMedia([path])[0], ...extra });
@@ -369,4 +369,180 @@ test("DarkroomApiError with stateUnknown is never treated as a confirmed refusal
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("M1: fetchAllBoardAssets restarts and deduplicates on listVersion change, sets truncated on retry exhaustion and MAX_PAGES", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const makeItem = (name) => ({
+    source: "generated",
+    path: `art/unit/${name}.png`,
+    name: `${name}.png`,
+    ext: "png",
+    size: 10,
+    modifiedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  // 1. Mid-paging listVersion change restarts from offset 0 and returns deduplicated snapshot v2
+  const calls = [];
+  let phase = 0;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url), "http://x");
+    const offset = Number(parsed.searchParams.get("offset"));
+    calls.push(offset);
+    let payload;
+    if (phase === 0 && offset === 0) {
+      phase = 1;
+      payload = { items: [makeItem("old_a")], total: 2, offset: 0, limit: 1000, hasMore: true, nextOffset: 1000, counts: { generated: 2, scratch: 0, repoScratch: 0 }, verdicts: { "generated:art/unit/old_a.png": "PASS" }, listVersion: "v1", truncated: false, skippedFolders: [] };
+    } else if (phase === 1 && offset === 1000) {
+      phase = 2;
+      payload = { items: [makeItem("v2_b")], total: 2, offset: 1000, limit: 1000, hasMore: false, nextOffset: null, counts: { generated: 2, scratch: 0, repoScratch: 0 }, verdicts: {}, listVersion: "v2", truncated: false, skippedFolders: [] };
+    } else if (offset === 0) {
+      payload = { items: [makeItem("v2_a"), makeItem("v2_a")], total: 2, offset: 0, limit: 1000, hasMore: true, nextOffset: 1000, counts: { generated: 2, scratch: 0, repoScratch: 0 }, verdicts: { "generated:art/unit/v2_a.png": "REDO" }, listVersion: "v2", truncated: false, skippedFolders: [] };
+    } else {
+      payload = { items: [makeItem("v2_b")], total: 2, offset: 1000, limit: 1000, hasMore: false, nextOffset: null, counts: { generated: 2, scratch: 0, repoScratch: 0 }, verdicts: {}, listVersion: "v2", truncated: false, skippedFolders: [] };
+    }
+    return { ok: true, async json() { return payload; } };
+  };
+  const restarted = await fetchAllBoardAssets("/fixture/repo", new AbortController().signal);
+  assert.deepEqual(calls, [0, 1000, 0, 1000]);
+  assert.equal(restarted.truncated, false);
+  assert.equal(restarted.listVersion, "v2");
+  assert.deepEqual(restarted.items.map((i) => i.name), ["v2_a.png", "v2_b.png"]);
+  assert.deepEqual(restarted.verdicts, { "generated:art/unit/v2_a.png": "REDO" });
+
+  // 2. Persistent version churn exhausts retries and surfaces truncated: true honestly
+  let seq = 0;
+  let churnCalls = 0;
+  globalThis.fetch = async (url) => {
+    churnCalls++;
+    const offset = Number(new URL(String(url), "http://x").searchParams.get("offset"));
+    const v = `v${++seq}`;
+    return {
+      ok: true,
+      async json() {
+        return {
+          items: [makeItem(`item_${seq}`)],
+          total: 2000,
+          offset,
+          limit: 1000,
+          hasMore: true,
+          nextOffset: offset + 1000,
+          counts: { generated: 2000, scratch: 0, repoScratch: 0 },
+          verdicts: {},
+          listVersion: v,
+          truncated: false,
+          skippedFolders: [],
+        };
+      },
+    };
+  };
+  const exhausted = await fetchAllBoardAssets("/fixture/repo", new AbortController().signal);
+  assert.equal(exhausted.truncated, true);
+  assert.equal(churnCalls, 6); // 3 attempts x 2 pages each (mismatch detected on page 2)
+
+  // 3. Hitting MAX_PAGES (200) with hasMore: true sets truncated: true
+  let pageHits = 0;
+  globalThis.fetch = async (url) => {
+    pageHits++;
+    const offset = Number(new URL(String(url), "http://x").searchParams.get("offset"));
+    return {
+      ok: true,
+      async json() {
+        return {
+          items: [makeItem(`p_${pageHits}`)],
+          total: 250_000,
+          offset,
+          limit: 1000,
+          hasMore: true,
+          nextOffset: offset + 1000,
+          counts: { generated: 250_000, scratch: 0, repoScratch: 0 },
+          verdicts: {},
+          listVersion: "stable-big",
+          truncated: false,
+          skippedFolders: [],
+        };
+      },
+    };
+  };
+  const capped = await fetchAllBoardAssets("/fixture/repo", new AbortController().signal);
+  assert.equal(pageHits, 200);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.items.length, 200);
+
+  // 4. Exactly MAX_PAGES (200) pages where the 200th has hasMore: false stays truncated: false
+  let exactHits = 0;
+  globalThis.fetch = async (url) => {
+    exactHits++;
+    const offset = Number(new URL(String(url), "http://x").searchParams.get("offset"));
+    const hasMore = exactHits < 200;
+    return {
+      ok: true,
+      async json() {
+        return {
+          items: [makeItem(`e_${exactHits}`)],
+          total: 200,
+          offset,
+          limit: 1000,
+          hasMore,
+          nextOffset: hasMore ? offset + 1000 : null,
+          counts: { generated: 200, scratch: 0, repoScratch: 0 },
+          verdicts: {},
+          listVersion: "exact-200",
+          truncated: false,
+          skippedFolders: [],
+        };
+      },
+    };
+  };
+  const exact = await fetchAllBoardAssets("/fixture/repo", new AbortController().signal);
+  assert.equal(exactHits, 200);
+  assert.equal(exact.truncated, false);
+});
+
+test("L1: buildUndoEntry preserves legacy WIP, APPROVED, and FAIL verdicts (uppercased)", () => {
+  const w = gen("art/legacy/w.png", { verdict: "wip" });
+  const a = gen("art/legacy/a.png", { verdict: "APPROVED" });
+  const f = gen("art/legacy/f.png", { verdict: "FAIL" });
+  const entry = buildUndoEntry("Removed", dedupeAssets([w, a, f]), {}, "REMOVED");
+  assert.equal(entry.items.find((i) => i.asset.path === "art/legacy/w.png").before, "WIP");
+  assert.equal(entry.items.find((i) => i.asset.path === "art/legacy/a.png").before, "APPROVED");
+  assert.equal(entry.items.find((i) => i.asset.path === "art/legacy/f.png").before, "FAIL");
+});
+
+test("L3: mutateBoardStatusBatch resolves >300-char failing paths by index so client rollback matches exact full key", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const longDir = Array.from({ length: 12 }, (_, i) => `nested_folder_${String(i).padStart(2, "0")}_segment`).join("/");
+  const longPath = `${longDir}/deep_sprite_final.png`;
+  assert.ok(longPath.length > 300);
+
+  const okAsset = proj("art/ok.png");
+  const longAsset = proj(longPath);
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    async json() {
+      return {
+        ok: true,
+        updatedCount: 1,
+        failed: [{ index: 1, source: "project", path: longPath.slice(0, 300), error: "file not found" }],
+      };
+    },
+  });
+
+  const res = await mutateBoardStatusBatch("/fixture/repo", [
+    { asset: okAsset, verdict: "PASS" },
+    { asset: longAsset, verdict: "REMOVED" },
+  ]);
+  assert.equal(res.updatedCount, 1);
+  assert.equal(res.failed.length, 1);
+  assert.equal(res.failed[0].source, "project");
+  assert.equal(res.failed[0].path, longPath);
+  const failedKeys = new Set(res.failed.map((f) => `${f.source}:${f.path}`));
+  assert.equal(failedKeys.has(`project:${longPath}`), true);
+  assert.equal(failedKeys.has("project:art/ok.png"), false);
+  assert.match(formatBatchFailures(res.failed, res.updatedCount), /deep_sprite_final\.png/);
 });
