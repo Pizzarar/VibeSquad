@@ -100,6 +100,7 @@ const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toL
  * unknown agent (no record) closes nothing but its own asks.
  */
 const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
+const SENSITIVE_REF_RE = /^(?:secret|secrets|credential|credentials|token|api[-_]?key|private[-_]?key|signing[-_]?key|keystore|password|env|push|master[-_]?push|git[-_]?push|delete|remove|drop|destroy|purge|billing|money|payment|spend|charge|invoice|stripe|paypal|refund|purchase):/i;
 const BUTTON_ONLY_CARD_TYPES = new Set(["owner-confirm"]);
 
 /**
@@ -230,6 +231,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       }
       const typed = typedMetaOf(e);
       const buttonOnly = isButtonOnlyDecision({ kind: e.kind, action, ...typed }, e);
+      const sensitiveRef = Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && SENSITIVE_REF_RE.test(r));
       const messagePrefix = `message:${e.agent}/`;
       const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
         typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
@@ -247,6 +249,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
         ...(buttonOnly ? { buttonOnly: true } : {}),
+        ...(sensitiveRef ? { sensitiveRef: true } : {}),
         structured,
         ...typed,
         rawText: text,
