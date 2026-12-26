@@ -319,6 +319,12 @@ export function projectFromCwd(cwd: string): string {
   return new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project") ?? "";
 }
 
+const RAW_SYSTEM_ERROR_RE = /\b(EACCES|EPERM|ENOENT|ENOSPC|EROFS|EBUSY|EEXIST|EISDIR|ENOTDIR|EINVAL|EXDEV|EMFILE|ENFILE|EIO|ENOTEMPTY|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EPIPE)\b|\b(rename|unlink|stat|lstat|fstat|mkdir|rmdir|chmod|chown|opendir|scandir|readlink|symlink|copyfile)\b|\bstack\b|\/(?:home|Users|tmp|var|etc|root|proc|sys|opt|usr)\/|[A-Za-z]:\\/i;
+
+export function isRawSystemError(rawError: string): boolean {
+  return RAW_SYSTEM_ERROR_RE.test(rawError || "");
+}
+
 /** Turns server status codes and raw errors into plain sentences with a next step. */
 export function plainDarkroomError(status: number, rawError: string, action: DarkroomApiAction): string {
   const lower = (rawError || "").toLowerCase();
@@ -366,20 +372,41 @@ export function plainDarkroomError(status: number, rawError: string, action: Dar
     return "That file could not be found. Refresh the board and try again.";
   }
   if (status === 403) {
-    if (action === "apply") return "That spot is not allowed for game pictures. Pick a normal folder inside the game repo.";
-    if (action === "trash") return "That file cannot be moved to trash because it is protected or linked outside its folder.";
+    if (action === "apply") return "That path isn't allowed. Use a folder and file name, like assets/hero.png.";
+    if (action === "trash") return "Could not move it to trash. The picture is still where it was.";
     return "Permission was refused for that file. Check the folder and try again.";
   }
   if (status === 413) {
     return "That request was too large. Try with fewer items at once.";
   }
-  if (status === 400 && action === "apply" && lower.includes("no commits")) {
-    return "This game folder has no git commits yet. Make a first commit before putting pictures on a branch.";
+  if (status === 400 && action === "apply") {
+    if (lower.includes("no commits")) {
+      return "This game folder has no git commits yet. Make a first commit before putting pictures on a branch.";
+    }
+    if (lower.includes("path") || lower.includes("segment") || lower.includes("traversal") || lower.includes("symlink") || lower.includes("target") || lower.includes("extension")) {
+      return "That path isn't allowed. Use a folder and file name, like assets/hero.png.";
+    }
   }
-  if (rawError && rawError.length < 180) {
+  if (action === "trash") {
+    if (!rawError || isRawSystemError(rawError) || status >= 500) {
+      return "Could not move it to trash. The picture is still where it was.";
+    }
+    if (lower.includes("selection") || lower.includes("invalid items") || lower.includes("select")) {
+      return `${rawError.replace(/\.$/, "")}. Check your selection and try again.`;
+    }
+    return "Could not move it to trash. The picture is still where it was.";
+  }
+  if (rawError && !isRawSystemError(rawError) && rawError.length < 180) {
     const cleaned = rawError.replace(/\.$/, "");
-    return `${cleaned}. Check your selection and try again.`;
+    if (status === 400 && (lower.includes("selection") || lower.includes("select") || lower.includes("items list"))) {
+      return `${cleaned}. Check your selection and try again.`;
+    }
+    return `${cleaned}.`;
   }
+  if (action === "restore") return "Could not restore that item. It is still in Trash.";
+  if (action === "empty-trash") return "Could not empty Trash. Your items are still there.";
+  if (action === "apply") return "Could not save this picture to a branch. Try again.";
+  if (action === "usage") return "Could not check where this picture is used. Try again.";
   return "That did not finish. Refresh and try again.";
 }
 

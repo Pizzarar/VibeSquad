@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { BoardAsset } from "./darkroomBoard.ts";
 import {
-  applyDarkroomToBranch,
   DarkroomApiError,
   emptyDarkroomTrash,
   fetchDarkroomTrash,
   fetchDarkroomUsage,
   formatTrashTimeEt,
+  isRawSystemError,
   moveAssetToTrash,
   restoreTrashEntry,
   type ApplyResult,
@@ -19,6 +19,36 @@ import { formatFileSize } from "./FilePreview";
 
 const SUPPORTED_PICTURE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg"]);
 const BLOCKED_SEGMENTS = new Set([".git", ".gitmodules", ".trash", ".registry"]);
+export const DISALLOWED_PATH_MSG = "That path isn't allowed. Use a folder and file name, like assets/hero.png.";
+export const TRASH_FAIL_MSG = "Could not move it to trash. The picture is still where it was.";
+
+export type ApplyJobState = {
+  key: string;
+  targetPath: string;
+  status: "saving" | "done" | "error";
+  result?: ApplyResult;
+  error?: string;
+  rawError?: string;
+};
+
+type FriendlyError = {
+  message: string;
+  raw?: string;
+};
+
+function toFriendlyError(err: unknown, fallback: string, forceFallbackForRaw = false): FriendlyError {
+  if (err instanceof DarkroomApiError) {
+    const raw = err.code && err.code !== err.message ? err.code : undefined;
+    return { message: err.message || fallback, ...(raw ? { raw } : {}) };
+  }
+  if (err instanceof Error) {
+    if (forceFallbackForRaw || isRawSystemError(err.message)) {
+      return { message: fallback, ...(err.message && err.message !== fallback ? { raw: err.message } : {}) };
+    }
+    return { message: err.message || fallback };
+  }
+  return { message: fallback };
+}
 
 function pathExt(path: string): string {
   const slash = path.lastIndexOf("/");
@@ -35,6 +65,22 @@ function fileBaseName(path: string): string {
 function parentFolder(path: string): string {
   const slash = path.lastIndexOf("/");
   return slash >= 0 ? path.slice(0, slash) : "";
+}
+
+/** Keeps the start and filename visible by shortening long middle folder segments. */
+export function middleTruncatePath(file: string, maxLen = 38): string {
+  if (file.length <= maxLen) return file;
+  const slash = file.lastIndexOf("/");
+  const base = slash >= 0 ? file.slice(slash + 1) : file;
+  const dir = slash >= 0 ? file.slice(0, slash) : "";
+  if (!dir) {
+    const keepHead = Math.max(8, Math.floor((maxLen - 1) * 0.45));
+    const keepTail = Math.max(8, maxLen - 1 - keepHead);
+    return `${base.slice(0, keepHead)}…${base.slice(-keepTail)}`;
+  }
+  const budgetForDir = maxLen - base.length - 2; // "…/" + base
+  if (budgetForDir <= 3) return `…/${base}`;
+  return `${dir.slice(0, budgetForDir)}…/${base}`;
 }
 
 function sourcePlainLabel(source: string): string {
@@ -68,13 +114,13 @@ function validateApplyTarget(raw: string, sourceExt: string): string | null {
   const value = raw.trim();
   if (!value) return "Enter a target file path in the game folder.";
   if (value.includes("\\") || value.startsWith("/") || value.endsWith("/")) {
-    return "Use a relative path with forward slashes, like assets/hero.png.";
+    return DISALLOWED_PATH_MSG;
   }
   const segments = value.split("/");
   for (const seg of segments) {
-    if (!seg || seg === "." || seg === "..") return "Remove empty, '.', or '..' parts from the path.";
-    if (BLOCKED_SEGMENTS.has(seg.toLowerCase())) return `The folder '${seg}' cannot be used for game pictures.`;
-    if (/[. ]$/.test(seg) || /:/u.test(seg)) return "Remove trailing dots, spaces, or colons from the path.";
+    if (!seg || seg === "." || seg === "..") return DISALLOWED_PATH_MSG;
+    if (BLOCKED_SEGMENTS.has(seg.toLowerCase())) return DISALLOWED_PATH_MSG;
+    if (/[. ]$/.test(seg) || /:/u.test(seg)) return DISALLOWED_PATH_MSG;
   }
   const ext = pathExt(value);
   if (!SUPPORTED_PICTURE_EXTS.has(ext)) {
@@ -157,36 +203,73 @@ function useDialogFocus(
   }, [open, dialogRef, initialFocusRef]);
 }
 
+function ErrorWithDetails({ error, testId }: { error: FriendlyError; testId?: string }) {
+  return (
+    <div className="dr-use-error" role="alert" data-testid={testId}>
+      <p>{error.message}</p>
+      {error.raw && (
+        <details className="dr-use-details">
+          <summary>Details</summary>
+          <pre className="dr-use-details-raw">{error.raw}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function UsageMatchList({ items, label, max = 6 }: {
   items: readonly UsageMatch[];
   label: string;
   max?: number;
 }) {
+  const [showDetails, setShowDetails] = useState(false);
   if (!items.length) return null;
   const shown = items.slice(0, max);
   const extra = items.length - shown.length;
+  const hasAnyDetails = shown.some((entry) => Boolean(entry.matchKind || entry.preview || entry.redacted || entry.binary));
   return (
     <div className="dr-use-list-wrap">
-      <div className="dr-use-list-label">{label}</div>
+      <div className="dr-use-list-head">
+        <span className="dr-use-list-label">{label}</span>
+        {hasAnyDetails && (
+          <button
+            type="button"
+            className="dr-use-link-btn"
+            aria-expanded={showDetails}
+            data-testid="dr-usage-details-toggle"
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            {showDetails ? "Hide details" : "Show details"}
+          </button>
+        )}
+      </div>
       <ul className="dr-use-list">
-        {shown.map((entry, idx) => (
-          <li key={`${entry.file}:${entry.line}:${idx}`}>
-            <div className="dr-use-file">
-              <span className="dr-use-path" title={`${entry.file}:${entry.line}`}>
-                {entry.file}
-                <span className="dr-use-line">:{entry.line}</span>
-              </span>
-              <span className="dr-use-kind">{matchKindPlainLabel(entry.matchKind)}</span>
-            </div>
-            {entry.redacted
-              ? <div className="dr-use-snippet dr-use-muted">Hidden (sensitive file)</div>
-              : entry.binary
-                ? <div className="dr-use-snippet dr-use-muted">Binary file</div>
-                : entry.preview
-                  ? <div className="dr-use-snippet">{entry.preview}</div>
-                  : null}
-          </li>
-        ))}
+        {shown.map((entry, idx) => {
+          const fullTitle = `${entry.file}:${entry.line}`;
+          const displayPath = middleTruncatePath(entry.file);
+          return (
+            <li key={`${entry.file}:${entry.line}:${idx}`}>
+              <div className="dr-use-file">
+                <span className="dr-use-path" title={fullTitle}>
+                  <span className="dr-use-path-text">{displayPath}</span>
+                  <span className="dr-use-line">:{entry.line}</span>
+                </span>
+                {showDetails && (
+                  <span className="dr-use-kind" data-testid="dr-usage-kind">{matchKindPlainLabel(entry.matchKind)}</span>
+                )}
+              </div>
+              {showDetails && (
+                entry.redacted
+                  ? <div className="dr-use-snippet dr-use-muted">Hidden (sensitive file)</div>
+                  : entry.binary
+                    ? <div className="dr-use-snippet dr-use-muted">Binary file</div>
+                    : entry.preview
+                      ? <div className="dr-use-snippet" data-testid="dr-usage-snippet">{entry.preview}</div>
+                      : null
+              )}
+            </li>
+          );
+        })}
       </ul>
       {extra > 0 && <p className="dr-use-more">And {extra} more {extra === 1 ? "place" : "places"}.</p>}
     </div>
@@ -196,96 +279,88 @@ function UsageMatchList({ items, label, max = 6 }: {
 /** Dialog to apply the open picture onto a new git side branch without touching the game checkout. */
 function PutInGameDialog({
   open,
-  cwd,
   asset,
   defaultTargetPath,
   folders,
+  existingPaths,
   canSend,
+  applyJob,
+  onStartApply,
+  onClearApplyResult,
   onClose,
-  onApplied,
 }: {
   open: boolean;
-  cwd: string;
   asset: BoardAsset;
   defaultTargetPath: string;
   folders: readonly string[];
+  existingPaths: ReadonlySet<string>;
   canSend: boolean;
+  applyJob: ApplyJobState | null;
+  onStartApply: (targetPath: string) => void;
+  onClearApplyResult: () => void;
   onClose: () => void;
-  onApplied: (result: ApplyResult) => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const doneBtnRef = useRef<HTMLButtonElement>(null);
-  const busyRef = useRef(false);
   const [targetPath, setTargetPath] = useState(defaultTargetPath);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState<ApplyResult | null>(null);
+  const [localError, setLocalError] = useState<FriendlyError | null>(null);
+
+  const isSaving = applyJob?.status === "saving";
+  const result = applyJob?.status === "done" ? applyJob.result ?? null : null;
+  const displayError: FriendlyError | null = localError
+    ?? (applyJob?.status === "error" && applyJob.error
+      ? { message: applyJob.error, ...(applyJob.rawError ? { raw: applyJob.rawError } : {}) }
+      : null);
 
   useEffect(() => {
     if (!open) return;
-    setTargetPath(defaultTargetPath);
-    setSubmitting(false);
-    setError("");
-    setResult(null);
-    busyRef.current = false;
-  }, [open, defaultTargetPath]);
+    setTargetPath(isSaving || result ? (applyJob?.targetPath ?? defaultTargetPath) : defaultTargetPath);
+    setLocalError(null);
+  }, [open, defaultTargetPath, isSaving, result, applyJob?.targetPath]);
 
   useEffect(() => {
-    if (result) {
+    if (result && open) {
       window.requestAnimationFrame(() => doneBtnRef.current?.focus());
     }
-  }, [result]);
+  }, [result, open]);
 
-  useDialogFocus(open, dialogRef, () => {
-    if (!busyRef.current) onClose();
-  }, inputRef);
+  useDialogFocus(open, dialogRef, onClose, inputRef);
 
   if (!open) return null;
 
-  const source = asset.manifest?.source ?? "project";
   const sourceExt = pathExt(asset.path);
-  const selectedFolder = parentFolder(targetPath.trim());
+  const trimmedTarget = targetPath.trim();
+  const selectedFolder = parentFolder(trimmedTarget);
   const folderOptions = folders.includes(selectedFolder) || !selectedFolder
     ? folders
     : [selectedFolder, ...folders];
   const validationError = validateApplyTarget(targetPath, sourceExt);
+  const replacesExisting = !validationError && existingPaths.has(trimmedTarget);
 
   const handleFolderPick = (folder: string) => {
-    const name = fileBaseName(targetPath.trim()) || fileBaseName(asset.path);
+    const name = fileBaseName(trimmedTarget) || fileBaseName(asset.path);
     setTargetPath(folder ? `${folder}/${name}` : name);
-    setError("");
+    setLocalError(null);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSend || busyRef.current || result) return;
-    const trimmed = targetPath.trim();
-    const issue = validateApplyTarget(trimmed, sourceExt);
+    if (!canSend || isSaving || result) return;
+    const issue = validateApplyTarget(trimmedTarget, sourceExt);
     if (issue) {
-      setError(issue);
+      setLocalError({ message: issue });
       return;
     }
-    busyRef.current = true;
-    setSubmitting(true);
-    setError("");
-    try {
-      const applied = await applyDarkroomToBranch(cwd, source, asset.path, trimmed);
-      setResult(applied);
-      onApplied(applied);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save this picture to a branch. Try again.");
-    } finally {
-      busyRef.current = false;
-      setSubmitting(false);
-    }
+    setLocalError(null);
+    onStartApply(trimmedTarget);
   };
 
   const dimLabel = (dim: { width: number; height: number } | null) => dim ? `${dim.width}×${dim.height}` : "unknown size";
 
   return (
     <div className="dr-use-backdrop" onMouseDown={(e) => {
-      if (e.target === e.currentTarget && !busyRef.current) onClose();
+      if (e.target === e.currentTarget) onClose();
     }}>
       <div
         ref={dialogRef}
@@ -298,11 +373,11 @@ function PutInGameDialog({
       >
         <header className="dr-use-dialog-head">
           <h2 id="dr-apply-title">{result ? "Saved to a side branch" : "Put in game"}</h2>
-          <button type="button" className="dr-use-close" aria-label="Close dialog" disabled={submitting} onClick={onClose}>×</button>
+          <button type="button" className="dr-use-close" aria-label="Close dialog" onClick={onClose}>×</button>
         </header>
 
         {!result ? (
-          <form className="dr-use-dialog-body" onSubmit={(e) => void handleSubmit(e)}>
+          <form className="dr-use-dialog-body" onSubmit={handleSubmit}>
             <p className="dr-use-safety-note" role="note">
               This saves the picture on a new side branch. It does not touch the game itself.
             </p>
@@ -311,7 +386,7 @@ function PutInGameDialog({
               <select
                 aria-label="Target folder"
                 value={selectedFolder}
-                disabled={submitting}
+                disabled={isSaving}
                 onChange={(e) => handleFolderPick(e.target.value)}
               >
                 <option value="">Game root folder</option>
@@ -327,29 +402,37 @@ function PutInGameDialog({
                 type="text"
                 aria-label="Target path"
                 value={targetPath}
-                disabled={submitting}
+                disabled={isSaving}
                 placeholder="assets/hero.png"
                 onChange={(e) => {
                   setTargetPath(e.target.value);
-                  if (error) setError("");
+                  if (localError) setLocalError(null);
                 }}
               />
             </label>
-            {validationError && !error && (
-              <p className="dr-use-hint" role="status">{validationError}</p>
+            {replacesExisting && (
+              <p className="dr-use-warning" role="status" data-testid="dr-apply-replace-warn">
+                This replaces the picture already there.
+              </p>
             )}
-            {error && (
-              <p className="dr-use-error" role="alert">{error}</p>
+            {isSaving && (
+              <p className="dr-use-hint" role="status" data-testid="dr-apply-saving">
+                Saving on a new side branch… You can close this dialog and the result will still appear.
+              </p>
             )}
+            {validationError && !displayError && (
+              <p className="dr-use-hint" role="status" data-testid="dr-apply-hint">{validationError}</p>
+            )}
+            {displayError && <ErrorWithDetails error={displayError} />}
             <footer className="dr-use-dialog-foot">
-              <button type="button" disabled={submitting} onClick={onClose}>Cancel</button>
+              <button type="button" onClick={onClose}>{isSaving ? "Hide" : "Cancel"}</button>
               <button
                 type="submit"
                 className="dr-use-primary"
-                disabled={!canSend || submitting || Boolean(validationError)}
+                disabled={!canSend || isSaving || Boolean(validationError)}
                 data-testid="dr-apply-confirm"
               >
-                {submitting ? "Saving…" : "Save to branch"}
+                {isSaving ? "Saving…" : "Save to branch"}
               </button>
             </footer>
           </form>
@@ -386,7 +469,15 @@ function PutInGameDialog({
               <p className="dr-use-warning" role="alert">{result.manifestWarning}</p>
             )}
             <footer className="dr-use-dialog-foot">
-              <button ref={doneBtnRef} type="button" className="dr-use-primary" onClick={onClose}>
+              <button
+                ref={doneBtnRef}
+                type="button"
+                className="dr-use-primary"
+                onClick={() => {
+                  onClearApplyResult();
+                  onClose();
+                }}
+              >
                 Done
               </button>
             </footer>
@@ -405,6 +496,7 @@ function TrashConfirmDialog({
   usageLoading,
   usageError,
   busy,
+  error,
   onCancel,
   onConfirm,
 }: {
@@ -414,6 +506,7 @@ function TrashConfirmDialog({
   usageLoading: boolean;
   usageError: string;
   busy: boolean;
+  error: FriendlyError | null;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -467,6 +560,7 @@ function TrashConfirmDialog({
           <p className="dr-use-warning-text">{body}</p>
           {usage && usage.usedBy.length > 0 && <UsageMatchList items={usage.usedBy} label="Used in" max={6} />}
           {usage && usage.possibleUses.length > 0 && <UsageMatchList items={usage.possibleUses} label="Possible matches" max={4} />}
+          {error && <ErrorWithDetails error={error} testId="dr-trash-warn-error" />}
           <footer className="dr-use-dialog-foot">
             <button ref={keepBtnRef} type="button" disabled={busy} onClick={onCancel}>Keep picture</button>
             <button
@@ -493,6 +587,7 @@ export function DarkroomTrashDrawer({
   onClose,
   onChanged,
   onCountChange,
+  onEmptied,
 }: {
   open: boolean;
   cwd: string;
@@ -500,40 +595,72 @@ export function DarkroomTrashDrawer({
   onClose: () => void;
   onChanged: (message: string, restored?: { source: string; path: string }) => void;
   onCountChange?: (count: number) => void;
+  onEmptied?: (ids: string[]) => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const cancelEmptyRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
+  const reqSeqRef = useRef(0);
+  const currentCwdRef = useRef(cwd);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  currentCwdRef.current = cwd;
 
   const [data, setData] = useState<TrashListResult | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState("");
   const [busyKey, setBusyKey] = useState("");
   const [confirmSnapshot, setConfirmSnapshot] = useState<{ items: TrashEntry[]; totalBytes: number } | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (externalSignal?: AbortSignal) => {
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
+    const onExternalAbort = () => ac.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) ac.abort();
+      else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const reqId = ++reqSeqRef.current;
+    const reqCwd = cwd;
     setLoading(true);
-    setError("");
+    setError(null);
     try {
-      const result = await fetchDarkroomTrash(cwd, signal);
-      if (signal?.aborted) return;
+      const result = await fetchDarkroomTrash(reqCwd, ac.signal);
+      if (ac.signal.aborted || reqSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
       setData(result);
       onCountChange?.(result.count);
     } catch (err) {
-      if (signal?.aborted) return;
-      setError(err instanceof Error ? err.message : "Could not load Trash. Try again.");
+      if (ac.signal.aborted || reqSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return;
+      setError(toFriendlyError(err, "Could not load Trash. Try again."));
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+      if (!ac.signal.aborted && reqSeqRef.current === reqId && currentCwdRef.current === reqCwd) {
+        setLoading(false);
+      }
     }
   }, [cwd, onCountChange]);
 
+  // Reset immediately when project switches so old project data never leaks or accepts late replies.
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    loadAbortRef.current?.abort();
+    setData(null);
+    setError(null);
+    setNotice("");
+    setConfirmSnapshot(null);
+    setBusyKey("");
+    busyRef.current = false;
+  }, [cwd]);
+
   useEffect(() => {
     if (!open) {
+      reqSeqRef.current += 1;
+      loadAbortRef.current?.abort();
       setConfirmSnapshot(null);
       setNotice("");
-      setError("");
+      setError(null);
       setBusyKey("");
       busyRef.current = false;
       return;
@@ -565,42 +692,49 @@ export function DarkroomTrashDrawer({
 
   const handleRestore = async (entry: TrashEntry) => {
     if (!canSend || busyRef.current) return;
+    const reqCwd = cwd;
     busyRef.current = true;
     setBusyKey(`restore:${entry.source}:${entry.id}`);
-    setError("");
+    setError(null);
     setNotice("");
     try {
-      await restoreTrashEntry(cwd, entry.source, entry.id);
+      await restoreTrashEntry(reqCwd, entry.source, entry.id);
+      if (currentCwdRef.current !== reqCwd) return;
       const name = fileBaseName(entry.originalRelPath);
       const msg = `Restored ${name}.`;
       setNotice(msg);
       onChanged(msg, { source: entry.source, path: entry.originalRelPath });
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not restore that item. Try again.");
+      if (currentCwdRef.current !== reqCwd) return;
+      setError(toFriendlyError(err, "Could not restore that item. It is still in Trash."));
     } finally {
-      busyRef.current = false;
-      setBusyKey("");
+      if (currentCwdRef.current === reqCwd) {
+        busyRef.current = false;
+        setBusyKey("");
+      }
     }
   };
 
   const handleOpenEmptyConfirm = () => {
     if (!canSend || busyRef.current || !items.length) return;
     const snapBytes = items.reduce((sum, item) => sum + item.bytes, 0);
-    setError("");
+    setError(null);
     setNotice("");
     setConfirmSnapshot({ items: [...items], totalBytes: snapBytes });
   };
 
   const handleEmptyConfirmed = async () => {
     if (!canSend || busyRef.current || !confirmSnapshot) return;
+    const reqCwd = cwd;
     busyRef.current = true;
     setBusyKey("empty");
-    setError("");
+    setError(null);
     setNotice("");
     const ids = confirmSnapshot.items.map((item) => item.id);
     try {
-      const result = await emptyDarkroomTrash(cwd, ids);
+      const result = await emptyDarkroomTrash(reqCwd, ids);
+      if (currentCwdRef.current !== reqCwd) return;
       const noun = result.reclaimedCount === 1 ? "item" : "items";
       const unreadableNote = result.unreadable?.length
         ? ` ${result.unreadable.length} unreadable ${result.unreadable.length === 1 ? "entry was" : "entries were"} skipped.`
@@ -608,17 +742,21 @@ export function DarkroomTrashDrawer({
       const msg = `Freed ${formatFileSize(result.reclaimedBytes)} by emptying ${result.reclaimedCount} ${noun}.${unreadableNote}`;
       setConfirmSnapshot(null);
       setNotice(msg);
+      onEmptied?.(ids);
       onChanged(msg);
       await load();
     } catch (err) {
+      if (currentCwdRef.current !== reqCwd) return;
       setConfirmSnapshot(null);
-      setError(err instanceof Error ? err.message : "Could not empty Trash. Refresh and try again.");
+      setError(toFriendlyError(err, "Could not empty Trash. Your items are still there."));
       if (err instanceof DarkroomApiError && err.status === 404) {
         await load();
       }
     } finally {
-      busyRef.current = false;
-      setBusyKey("");
+      if (currentCwdRef.current === reqCwd) {
+        busyRef.current = false;
+        setBusyKey("");
+      }
     }
   };
 
@@ -650,7 +788,7 @@ export function DarkroomTrashDrawer({
 
         <div className="dr-trash-body">
           {notice && <p className="dr-use-success" role="status">{notice}</p>}
-          {error && <p className="dr-use-error" role="alert">{error}</p>}
+          {error && <ErrorWithDetails error={error} />}
           {data?.unreadable && data.unreadable.length > 0 && (
             <p className="dr-use-warning" role="status">
               {data.unreadable.length} unreadable {data.unreadable.length === 1 ? "entry" : "entries"} could not be listed and will be left alone.
@@ -736,7 +874,7 @@ export function DarkroomTrashDrawer({
   );
 }
 
-/** Side panel (desktop) / bottom sheet trigger (phone) showing Usage, Put in game, and Trash controls. */
+/** Side panel (desktop) / compact non-blocking dock (phone) showing Usage, Put in game, and Trash controls. */
 export function DarkroomUsePanel({
   cwd,
   asset,
@@ -744,10 +882,15 @@ export function DarkroomUsePanel({
   canSend,
   demo,
   trashCount,
+  isTrashed,
+  trashedEntry,
+  applyJob,
+  onStartApply,
+  onClearApplyResult,
   onOpenTrash,
-  onTrashChanged,
-  onApplied,
-  onFeedback,
+  onTrashMoved,
+  onTrashRestored,
+  onDetailsOpenChange,
 }: {
   cwd: string;
   asset: BoardAsset;
@@ -755,29 +898,44 @@ export function DarkroomUsePanel({
   canSend: boolean;
   demo: boolean;
   trashCount: number | null;
+  isTrashed: boolean;
+  trashedEntry: TrashEntry | null;
+  applyJob: ApplyJobState | null;
+  onStartApply: (source: string, assetPath: string, targetPath: string) => void;
+  onClearApplyResult: (key: string) => void;
   onOpenTrash: () => void;
-  onTrashChanged: (message: string, trashedAsset?: BoardAsset) => void;
-  onApplied: (result: ApplyResult) => void;
-  onFeedback: (message: string, error?: boolean) => void;
+  onTrashMoved: (entry: TrashEntry, asset: BoardAsset, message: string) => void;
+  onTrashRestored: (source: string, path: string, message: string) => void;
+  onDetailsOpenChange?: (open: boolean) => void;
 }) {
   const source = asset.manifest?.source ?? "project";
-  const isPruned = Boolean(asset.manifest?.pruned);
+  const assetName = fileBaseName(asset.path);
   const scanPath = source === "project"
     ? asset.path
     : asset.manifest?.promotedTo ?? "";
-  const canScan = Boolean(scanPath) && !isPruned && !demo;
+  const canScan = Boolean(scanPath) && !isTrashed && !demo;
+  const applyKey = `${cwd}\0${source}\0${asset.path}`;
+  const currentApplyJob = applyJob?.key === applyKey ? applyJob : null;
 
   const [usage, setUsage] = useState<UsageResult | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState("");
   const [usageAttempt, setUsageAttempt] = useState(0);
 
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [applyOpen, setApplyOpen] = useState(false);
   const [warnOpen, setWarnOpen] = useState(false);
   const [trashing, setTrashing] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoredMsg, setRestoredMsg] = useState("");
+  const [trashErr, setTrashErr] = useState<{ error: FriendlyError; origin: "panel" | "warn" } | null>(null);
   const trashingRef = useRef(false);
-  const sheetRef = useRef<HTMLDivElement>(null);
+  const restoringRef = useRef(false);
+
+  const setPhoneDetailsOpen = useCallback((next: boolean) => {
+    setDetailsOpen(next);
+    onDetailsOpenChange?.(next);
+  }, [onDetailsOpenChange]);
 
   useEffect(() => {
     setUsage(null);
@@ -803,13 +961,14 @@ export function DarkroomUsePanel({
     return () => ac.abort();
   }, [cwd, scanPath, canScan, usageAttempt]);
 
-  // Close transient confirmation dialogs when switching picture; leave sheet behavior clean.
+  // Reset transient errors and dialogs when switching picture.
   useEffect(() => {
     setWarnOpen(false);
     setApplyOpen(false);
-  }, [asset.path, source]);
-
-  useDialogFocus(sheetOpen && !applyOpen && !warnOpen, sheetRef, () => setSheetOpen(false));
+    setTrashErr(null);
+    setRestoredMsg("");
+    setPhoneDetailsOpen(false);
+  }, [asset.path, source, cwd, setPhoneDetailsOpen]);
 
   const folders = useMemo(() => {
     const set = new Set<string>();
@@ -826,6 +985,14 @@ export function DarkroomUsePanel({
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [projectAssets, usage]);
 
+  const existingPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of projectAssets) {
+      if (!item.manifest?.pruned) set.add(item.path);
+    }
+    return set;
+  }, [projectAssets]);
+
   const defaultTargetPath = useMemo(() => {
     if (asset.manifest?.promotedTo) return asset.manifest.promotedTo;
     if (source === "project") return asset.path;
@@ -838,11 +1005,13 @@ export function DarkroomUsePanel({
   const usedCount = usage?.usedBy.length ?? 0;
   const maybeCount = usage?.possibleUses.length ?? 0;
   const confirmedUnused = Boolean(usage && !incomplete && usage.unused && usedCount === 0 && maybeCount === 0);
+  const skippedList = usage?.skipped ?? [];
 
   let badgeText = "Not in game";
   let badgeTone: "used" | "unused" | "warn" | "neutral" = "neutral";
-  if (isPruned) {
+  if (isTrashed) {
     badgeText = "In trash";
+    badgeTone = "warn";
   } else if (!scanPath) {
     badgeText = "Not in game yet";
   } else if (usageLoading) {
@@ -864,32 +1033,65 @@ export function DarkroomUsePanel({
     badgeTone = "unused";
   }
 
-  const canApply = canSend && !demo && !isPruned && asset.kind === "image" && SUPPORTED_PICTURE_EXTS.has(pathExt(asset.path));
-  const canTrash = canSend && !demo && !isPruned && !asset.manifest?.pinned && source !== "repo-scratch";
+  const canApply = canSend && !demo && !isTrashed && asset.kind === "image" && SUPPORTED_PICTURE_EXTS.has(pathExt(asset.path));
+  const canTrash = canSend && !demo && !isTrashed && !asset.manifest?.pinned && source !== "repo-scratch";
+  const applySaving = currentApplyJob?.status === "saving";
 
-  const performTrash = async () => {
+  const performTrash = async (origin: "panel" | "warn") => {
     if (!canTrash || trashingRef.current) return;
     trashingRef.current = true;
     setTrashing(true);
+    setTrashErr(null);
+    setRestoredMsg("");
     try {
       const { item } = await moveAssetToTrash(cwd, source, asset.path);
-      const message = `Moved ${formatFileSize(item.bytes)} to trash.`;
+      const message = `Moved ${assetName} to trash.`;
       setWarnOpen(false);
-      setSheetOpen(false);
-      onTrashChanged(message, asset);
-      onFeedback(message);
+      onTrashMoved(item, asset, message);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Could not move this picture to trash. Try again.";
-      setWarnOpen(false);
-      onFeedback(message, true);
+      setTrashErr({ error: toFriendlyError(err, TRASH_FAIL_MSG, true), origin });
     } finally {
       trashingRef.current = false;
       setTrashing(false);
     }
   };
 
+  const performRestore = async () => {
+    if (!canSend || demo || restoringRef.current) return;
+    restoringRef.current = true;
+    setRestoring(true);
+    setTrashErr(null);
+    try {
+      let targetEntry = trashedEntry;
+      if (!targetEntry) {
+        const list = await fetchDarkroomTrash(cwd);
+        targetEntry = list.items.find((item) => item.source === source && item.originalRelPath === asset.path) ?? null;
+      }
+      if (!targetEntry) {
+        setTrashErr({
+          error: { message: "That trashed item could not be found. Open Trash to see what is left." },
+          origin: "panel",
+        });
+        return;
+      }
+      await restoreTrashEntry(cwd, targetEntry.source, targetEntry.id);
+      const msg = `Restored ${assetName}.`;
+      setRestoredMsg(msg);
+      onTrashRestored(targetEntry.source, targetEntry.originalRelPath, msg);
+    } catch (err) {
+      setTrashErr({
+        error: toFriendlyError(err, "Could not restore this picture. It is still in Trash."),
+        origin: "panel",
+      });
+    } finally {
+      restoringRef.current = false;
+      setRestoring(false);
+    }
+  };
+
   const handleTrashClick = () => {
     if (!canTrash || trashingRef.current) return;
+    setTrashErr(null);
     const needsWarning = Boolean(
       scanPath && (
         usedCount > 0
@@ -900,167 +1102,236 @@ export function DarkroomUsePanel({
       ),
     );
     if (needsWarning) {
-      setSheetOpen(false);
       setWarnOpen(true);
       return;
     }
-    void performTrash();
+    void performTrash("panel");
   };
 
-  const renderPanelContent = () => (
-    <div className="dr-use-content">
-      <div className="dr-use-status-row">
-        <span className={`dr-use-badge dr-use-badge-${badgeTone}`} data-testid="dr-usage-badge">{badgeText}</span>
-        {canScan && (
-          <button
-            type="button"
-            className="dr-use-refresh"
-            disabled={usageLoading}
-            onClick={() => setUsageAttempt((n) => n + 1)}
-          >
-            {usageLoading ? "…" : "Recheck"}
-          </button>
-        )}
-      </div>
+  const trashLabel = trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash";
+  const movedBannerText = `Moved ${assetName} to trash.`;
+  const panelError = trashErr?.origin === "panel" ? trashErr.error : null;
 
-      {!scanPath && !isPruned && (
+  const hasExpandableDetails = !isTrashed && Boolean(
+    !scanPath
+    || source !== "project"
+    || usageError
+    || incomplete
+    || confirmedUnused
+    || (usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0))
+    || skippedList.length > 0,
+  );
+
+  const detailsToggleLabel = usedCount > 0 || maybeCount > 0
+    ? "Used list"
+    : "Details";
+
+  const renderDetailsContent = () => (
+    <>
+      {!scanPath && !isTrashed && (
         <p className="dr-use-note">
           This picture is not in the game folder yet. Use Put in game to place it on a side branch.
         </p>
       )}
-      {scanPath && source !== "project" && (
+      {scanPath && source !== "project" && !isTrashed && (
         <p className="dr-use-note">
           Checking game spot <span className="dr-use-mono">{scanPath}</span>.
         </p>
       )}
-      {usageError && (
+      {usageError && !isTrashed && (
         <p className="dr-use-error" role="alert">{usageError}</p>
       )}
-      {incomplete && usage && (
+      {incomplete && usage && !isTrashed && (
         <p className="dr-use-warning" role="status" data-testid="dr-usage-incomplete">
           Could not finish checking the whole game ({usage.incompleteReasons.map(incompleteReasonPlain).join(", ") || "partial scan"}).
           {usedCount === 0 ? " Do not assume this picture is unused." : ""}
+          {skippedList.length > 0 ? ` Skipped folders: ${skippedList.join(", ")}.` : ""}
         </p>
       )}
-      {confirmedUnused && (
+      {confirmedUnused && !isTrashed && (
         <p className="dr-use-note" data-testid="dr-usage-unused">
-          No references found in the game folder.
+          No references found in the game folder. Pictures loaded by a name built while the game runs cannot be found by this check.
+          {skippedList.length > 0 ? ` Skipped folders: ${skippedList.join(", ")}.` : ""}
         </p>
       )}
-      {usage && usage.usedBy.length > 0 && (
+      {!confirmedUnused && !incomplete && skippedList.length > 0 && !isTrashed && (
+        <p className="dr-use-note" data-testid="dr-usage-skipped">
+          Skipped folders: {skippedList.join(", ")}.
+        </p>
+      )}
+      {!isTrashed && usage && usage.usedBy.length > 0 && (
         <UsageMatchList items={usage.usedBy} label="Used in" max={5} />
       )}
-      {usage && usage.possibleUses.length > 0 && (
+      {!isTrashed && usage && usage.possibleUses.length > 0 && (
         <UsageMatchList items={usage.possibleUses} label="Possible places" max={4} />
       )}
+    </>
+  );
 
-      <div className="dr-use-actions">
+  const renderActions = () => (
+    <div className="dr-use-actions">
+      {isTrashed ? (
         <button
           type="button"
           className="dr-use-primary"
-          disabled={!canApply}
-          title={!canSend ? "Only your own device can change art" : isPruned ? "Restore from Trash first" : undefined}
-          data-testid="dr-put-in-game-btn"
-          onClick={() => {
-            setSheetOpen(false);
-            setApplyOpen(true);
-          }}
+          disabled={!canSend || demo || restoring}
+          data-testid="dr-trash-restore-btn"
+          onClick={() => void performRestore()}
         >
-          Put in game
+          {restoring ? "Restoring…" : "Restore"}
         </button>
-        <button
-          type="button"
-          disabled={!canTrash || trashing}
-          title={asset.manifest?.pinned ? "Unpin this picture before moving it to trash"
-            : source === "repo-scratch" ? "Repo scratch files are read-only here"
-              : !canSend ? "Only your own device can change art" : undefined}
-          data-testid="dr-move-to-trash-btn"
-          onClick={handleTrashClick}
-        >
-          {trashing ? "Moving…" : "Move to trash"}
-        </button>
-        <button
-          type="button"
-          data-testid="dr-open-trash-btn"
-          onClick={() => {
-            setSheetOpen(false);
-            onOpenTrash();
-          }}
-        >
-          {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
-        </button>
-      </div>
+      ) : (
+        <>
+          <button
+            type="button"
+            className="dr-use-primary"
+            disabled={!canApply}
+            title={!canSend ? "Only your own device can change art" : undefined}
+            data-testid="dr-put-in-game-btn"
+            onClick={() => setApplyOpen(true)}
+          >
+            {applySaving ? "Saving…" : "Put in game"}
+          </button>
+          <button
+            type="button"
+            disabled={!canTrash || trashing}
+            title={asset.manifest?.pinned ? "Unpin this picture before moving it to trash"
+              : source === "repo-scratch" ? "Repo scratch files are read-only here"
+                : !canSend ? "Only your own device can change art" : undefined}
+            data-testid="dr-move-to-trash-btn"
+            onClick={handleTrashClick}
+          >
+            {trashing ? "Moving…" : "Move to trash"}
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        data-testid="dr-open-trash-btn"
+        onClick={onOpenTrash}
+      >
+        {trashLabel}
+      </button>
     </div>
   );
 
+  const renderMovedUndoBar = () => isTrashed ? (
+    <div className="dr-use-moved-banner" role="status" data-testid="dr-trash-moved-banner">
+      <span>{movedBannerText}</span>
+      <button
+        type="button"
+        disabled={!canSend || demo || restoring}
+        data-testid="dr-trash-undo-btn"
+        onClick={() => void performRestore()}
+      >
+        {restoring ? "Undoing…" : "Undo"}
+      </button>
+    </div>
+  ) : null;
+
+  const renderRestoredBanner = () => !isTrashed && restoredMsg ? (
+    <p className="dr-use-success" role="status" data-testid="dr-trash-restored-banner">{restoredMsg}</p>
+  ) : null;
+
   return (
     <>
+      {/* Desktop sidebar panel */}
       <section className="dr-use-panel" aria-label="Game use and trash" data-testid="dr-use-panel">
         <div className="dr-use-panel-head">
           <h2>Use &amp; trash</h2>
         </div>
-        {renderPanelContent()}
+        <div className="dr-use-content">
+          <div className="dr-use-status-row">
+            <span className={`dr-use-badge dr-use-badge-${badgeTone}`} data-testid="dr-usage-badge">{badgeText}</span>
+            {canScan && (
+              <button
+                type="button"
+                className="dr-use-refresh"
+                disabled={usageLoading}
+                onClick={() => setUsageAttempt((n) => n + 1)}
+              >
+                {usageLoading ? "…" : "Recheck"}
+              </button>
+            )}
+          </div>
+          {renderMovedUndoBar()}
+          {renderRestoredBanner()}
+          {panelError && <ErrorWithDetails error={panelError} testId="dr-trash-error" />}
+          {renderDetailsContent()}
+          {renderActions()}
+        </div>
       </section>
 
+      {/* Phone compact non-blocking dock (picture + Fix picture crop handles stay visible & interactive) */}
       <div className="dr-use-mobile-bar" data-testid="dr-use-mobile-bar">
-        <span className={`dr-use-badge dr-use-badge-${badgeTone}`}>{badgeText}</span>
-        <button
-          type="button"
-          className="dr-use-mobile-trigger"
-          aria-expanded={sheetOpen}
-          data-testid="dr-use-sheet-btn"
-          onClick={() => setSheetOpen(true)}
-        >
-          Use &amp; trash
-        </button>
-      </div>
-
-      {sheetOpen && (
-        <div className="dr-use-backdrop dr-use-sheet-backdrop" onMouseDown={(e) => {
-          if (e.target === e.currentTarget) setSheetOpen(false);
-        }}>
-          <div
-            ref={sheetRef}
-            className="dr-use-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Use and trash"
-            tabIndex={-1}
-            data-testid="dr-use-sheet"
-          >
-            <div className="dr-use-sheet-grab" aria-hidden="true" />
-            <header className="dr-use-dialog-head">
-              <h2>Use &amp; trash</h2>
-              <button type="button" className="dr-use-close" aria-label="Close panel" onClick={() => setSheetOpen(false)}>×</button>
-            </header>
-            {renderPanelContent()}
+        <div className="dr-use-mobile-top">
+          <span className={`dr-use-badge dr-use-badge-${badgeTone}`} data-testid="dr-mobile-usage-badge">{badgeText}</span>
+          <div className="dr-use-mobile-top-actions">
+            {canScan && (
+              <button
+                type="button"
+                className="dr-use-mobile-chip"
+                disabled={usageLoading}
+                onClick={() => setUsageAttempt((n) => n + 1)}
+              >
+                {usageLoading ? "…" : "Recheck"}
+              </button>
+            )}
+            {hasExpandableDetails && (
+              <button
+                type="button"
+                className="dr-use-mobile-trigger"
+                aria-expanded={detailsOpen}
+                data-testid="dr-use-sheet-btn"
+                onClick={() => setPhoneDetailsOpen(!detailsOpen)}
+              >
+                {detailsOpen ? "Hide list" : `${detailsToggleLabel} ▾`}
+              </button>
+            )}
           </div>
         </div>
-      )}
+        {renderMovedUndoBar()}
+        {renderRestoredBanner()}
+        {panelError && <ErrorWithDetails error={panelError} testId="dr-mobile-trash-error" />}
+        {detailsOpen && hasExpandableDetails && (
+          <div
+            className="dr-use-mobile-details"
+            role="region"
+            aria-label="Where this picture is used"
+            data-testid="dr-use-sheet"
+          >
+            {renderDetailsContent()}
+          </div>
+        )}
+        {renderActions()}
+      </div>
 
       <PutInGameDialog
         open={applyOpen}
-        cwd={cwd}
         asset={asset}
         defaultTargetPath={defaultTargetPath}
         folders={folders}
+        existingPaths={existingPaths}
         canSend={canSend && !demo}
+        applyJob={currentApplyJob}
+        onStartApply={(targetPath) => onStartApply(source, asset.path, targetPath)}
+        onClearApplyResult={() => onClearApplyResult(applyKey)}
         onClose={() => setApplyOpen(false)}
-        onApplied={(res) => {
-          onApplied(res);
-          onFeedback(`Saved to branch ${res.branch}.`);
-        }}
       />
 
       <TrashConfirmDialog
         open={warnOpen}
-        assetName={fileBaseName(asset.path)}
+        assetName={assetName}
         usage={usage}
         usageLoading={usageLoading}
         usageError={usageError}
         busy={trashing}
-        onCancel={() => setWarnOpen(false)}
-        onConfirm={() => void performTrash()}
+        error={trashErr?.origin === "warn" ? trashErr.error : null}
+        onCancel={() => {
+          setWarnOpen(false);
+          if (trashErr?.origin === "warn") setTrashErr(null);
+        }}
+        onConfirm={() => void performTrash("warn")}
       />
     </>
   );

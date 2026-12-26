@@ -1,14 +1,15 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PNG } from "pngjs";
+import { handleDarkroomTrash } from "../server/darkroom-trash.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const shotsDir = process.env.VS_TEST_DARKROOM_USE_SHOTS
-  || join(homedir(), ".vibesquad", "scratch", "VibeSquad", "hub680-darkroom-shots");
+  || join(homedir(), ".vibesquad", "scratch", "VibeSquad", "hub687-darkroom-shots");
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -185,6 +186,8 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
   const emptyPosts = [];
   let applyMode = "ok"; // "ok" | "409" | "501" | "503"
   let applyDelayMs = 120;
+  let trashMode = "ok"; // "ok" | "eacces"
+  let failFilesRefresh = false;
   let injectedNewItemOnEmptyConfirm = false;
 
   const pageErrors = [];
@@ -214,6 +217,9 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
             });
           }
           if (url.pathname === "/__vibesquad/files") {
+            if (failFilesRefresh) {
+              return route.fulfill({ status: 500, json: { error: "files unavailable" } });
+            }
             return route.fulfill({
               json: {
                 cwd: FIXTURE_CWD,
@@ -268,7 +274,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
                   state: "used",
                   inGame: "yes",
                   usedBy: [
-                    { file: "scenes/title.tscn", line: 14, matchKind: "godot-res", preview: 'ext_resource path="res://assets/hero.png"' },
+                    { file: "scenes/levels/world_one/very/deep/nested/final_room.tscn", line: 14, matchKind: "godot-res", preview: 'ext_resource path="res://assets/hero.png"' },
                     { file: "scenes/player.tscn", line: 28, matchKind: "godot-uid", preview: 'texture = ExtResource("uid://hero1")' },
                   ],
                   possibleUses: [],
@@ -295,7 +301,7 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
                   truncated: false,
                   incomplete: false,
                   incompleteReasons: [],
-                  skipped: [],
+                  skipped: ["node_modules", ".godot"],
                   note: "No references found.",
                 },
               });
@@ -370,6 +376,12 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
           if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "POST") {
             const body = req.postDataJSON();
             trashPosts.push(body);
+            if (trashMode === "eacces") {
+              return route.fulfill({
+                status: 500,
+                json: { ok: false, error: "EACCES: permission denied, rename '/home/user/game/assets/x.png' -> '.trash/abc'" },
+              });
+            }
             const entry = {
               id: `trash-new-${trashSeq++}`,
               originalRelPath: body.path,
@@ -419,174 +431,314 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
 
       page.on("pageerror", (err) => pageErrors.push(err.message));
 
-      const openUsePanel = async () => {
+      const assertOnScreen = async (locator, desc) => {
+        const box = await locator.boundingBox();
+        assert.ok(box && box.width > 0 && box.height > 0, `${desc} must be visible with non-zero box`);
+        assert.ok(
+          box.x >= -1 && box.y >= -1 && box.x + box.width <= viewport.width + 1 && box.y + box.height <= viewport.height + 1,
+          `${desc} must fit on screen ${viewport.width}x${viewport.height} (got x=${box.x.toFixed(1)}, y=${box.y.toFixed(1)}, w=${box.width.toFixed(1)}, h=${box.height.toFixed(1)})`,
+        );
+        return box;
+      };
+
+      const getUseContainer = async () => {
         if (isPhone) {
-          const btn = page.getByTestId("dr-use-sheet-btn");
-          await btn.waitFor({ state: "visible", timeout: 8_000 });
-          const box = await btn.boundingBox();
-          assert.ok(box && box.height >= 44, `phone Use & trash button must be >=44px tall (got ${box?.height})`);
-          await btn.click();
-          await page.getByTestId("dr-use-sheet").waitFor({ state: "visible", timeout: 5_000 });
-          return page.getByTestId("dr-use-sheet");
+          const bar = page.getByTestId("dr-use-mobile-bar");
+          await bar.waitFor({ state: "visible", timeout: 8_000 });
+          return bar;
         }
         const panel = page.getByTestId("dr-use-panel");
         await panel.waitFor({ state: "visible", timeout: 8_000 });
         return panel;
       };
 
-      const closeSheetIfPhone = async () => {
-        if (isPhone && await page.getByTestId("dr-use-sheet").isVisible().catch(() => false)) {
-          await page.keyboard.press("Escape");
-          await page.getByTestId("dr-use-sheet").waitFor({ state: "hidden", timeout: 5_000 });
+      const openUseDetailsIfPhone = async () => {
+        if (!isPhone) return page.getByTestId("dr-use-panel");
+        const bar = page.getByTestId("dr-use-mobile-bar");
+        await bar.waitFor({ state: "visible", timeout: 8_000 });
+        const toggle = bar.getByTestId("dr-use-sheet-btn");
+        if (await toggle.isVisible().catch(() => false)) {
+          const expanded = await toggle.getAttribute("aria-expanded");
+          if (expanded !== "true") {
+            const box = await toggle.boundingBox();
+            assert.ok(box && box.height >= 44, `phone details toggle must be >=44px tall (got ${box?.height})`);
+            await toggle.click();
+          }
+          await bar.getByTestId("dr-use-sheet").waitFor({ state: "visible", timeout: 5_000 });
+          return bar.getByTestId("dr-use-sheet");
+        }
+        return bar;
+      };
+
+      const closeDetailsIfPhone = async () => {
+        if (!isPhone) return;
+        const bar = page.getByTestId("dr-use-mobile-bar");
+        const toggle = bar.getByTestId("dr-use-sheet-btn");
+        if (await toggle.isVisible().catch(() => false) && await toggle.getAttribute("aria-expanded") === "true") {
+          await toggle.click();
+          await bar.getByTestId("dr-use-sheet").waitFor({ state: "hidden", timeout: 5_000 });
         }
       };
 
       await openProjectDarkroom(page, baseUrl);
 
-      // 1. USED picture
-      await ensureStageOpenFor(page, "hero.png");
-      let container = await openUsePanel();
-      await container.getByTestId("dr-usage-badge").filter({ hasText: "Used in 2" }).waitFor({ state: "visible" });
-      assert.match(await container.innerText(), /scenes\/title\.tscn/);
-      assert.match(await container.innerText(), /scenes\/player\.tscn/);
+      // 0. Item 2: Board Trash button reachable on Views screen at both 1280 and 390 without sideways scroll
+      const boardTrashBtn = page.getByTestId("dr-board-trash-btn");
+      await boardTrashBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await assertOnScreen(boardTrashBtn, "board Trash button on Views screen");
+      if (isPhone) {
+        const vbBox = await boardTrashBtn.boundingBox();
+        assert.ok(vbBox && vbBox.height >= 44, `phone board Trash button must be >=44px tall (got ${vbBox?.height})`);
+      }
       if (captureShots) {
         await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-used-dark.png`) });
+        await page.screenshot({ path: join(shotsDir, `${label}-board-trash-dark.png`) });
         await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-used-light.png`) });
+        await page.screenshot({ path: join(shotsDir, `${label}-board-trash-light.png`) });
         await setTheme(page, "dark");
       }
 
-      // 2. Open Fix picture edit and verify dialogs do not drop it
-      await closeSheetIfPhone();
+      // 1. USED picture + compact phone dock (Item 3) + middle-truncated path & details toggle (Item 5)
+      await ensureStageOpenFor(page, "hero.png");
+      let container = await getUseContainer();
+      const badgeLocator = isPhone ? container.getByTestId("dr-mobile-usage-badge") : container.getByTestId("dr-usage-badge");
+      await badgeLocator.filter({ hasText: "Used in 2" }).waitFor({ state: "visible" });
+      if (isPhone) {
+        // Verify compact row shows badge + all 3 action buttons at >=44px height on screen without opening sheet!
+        await assertOnScreen(badgeLocator, "phone compact badge");
+        for (const tid of ["dr-put-in-game-btn", "dr-move-to-trash-btn", "dr-open-trash-btn"]) {
+          const box = await assertOnScreen(container.getByTestId(tid), `phone compact ${tid}`);
+          assert.ok(box.height >= 44, `phone compact ${tid} must be >=44px tall (got ${box.height})`);
+        }
+        assert.equal(await container.getByTestId("dr-use-sheet").count(), 0, "Used in list must start collapsed behind toggle on phone");
+        const stageBox = await page.locator(".dr-stage").boundingBox();
+        assert.ok(stageBox && stageBox.height >= 200, `picture stage must stay prominently visible on phone (got ${stageBox?.height})`);
+      }
+      if (captureShots) {
+        await setTheme(page, "dark");
+        await page.screenshot({ path: join(shotsDir, `${label}-compact-dark.png`) });
+        await setTheme(page, "light");
+        await page.screenshot({ path: join(shotsDir, `${label}-compact-light.png`) });
+        await setTheme(page, "dark");
+      }
+
+      const detailsContainer = await openUseDetailsIfPhone();
+      const listText = await detailsContainer.innerText();
+      assert.match(listText, /final_room\.tscn\s*:14/, "filename and line must stay visible after middle truncation");
+      assert.match(listText, /player\.tscn\s*:28/);
+      // Code snippet, Res path, UID must be hidden behind toggle by default
+      assert.equal(await detailsContainer.getByTestId("dr-usage-kind").count(), 0, "match kind pills must be hidden behind toggle");
+      assert.equal(await detailsContainer.getByTestId("dr-usage-snippet").count(), 0, "code snippets must be hidden behind toggle");
+      // Verify full path is in title attribute
+      const longTitle = await detailsContainer.locator(".dr-use-path").first().getAttribute("title");
+      assert.equal(longTitle, "scenes/levels/world_one/very/deep/nested/final_room.tscn:14");
+      // Toggle details open and verify Res path / UID / code preview appear
+      await detailsContainer.getByTestId("dr-usage-details-toggle").click();
+      await detailsContainer.getByTestId("dr-usage-kind").first().waitFor({ state: "visible" });
+      assert.match(await detailsContainer.innerText(), /Res path/);
+      assert.match(await detailsContainer.innerText(), /UID/);
+      assert.match(await detailsContainer.innerText(), /ext_resource/);
+      if (isPhone) {
+        // Verify picture is NOT covered by a blocking backdrop while details are open!
+        const hitStage = await page.evaluate(() => {
+          const el = document.querySelector(".dr-stage");
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(top && (el.contains(top) || top.closest(".dr-preview")));
+        });
+        assert.equal(hitStage, true, "picture must remain uncovered and interactive with phone details open");
+      }
+
+      // 2. Open Fix picture edit and verify picture & crop handles remain usable (Item 3)
+      await closeDetailsIfPhone();
       await page.getByTestId("dr-fix-picture-btn").click();
       await page.locator(".dr-edit-bar").waitFor({ state: "visible", timeout: 5_000 });
-      container = await openUsePanel();
+      await waitForUi(page);
+      const fixStageBox = await page.locator(".dr-stage").boundingBox();
+      assert.ok(fixStageBox && fixStageBox.height >= (isPhone ? 150 : 250), `picture must remain usable with Fix picture open (got ${fixStageBox?.height})`);
+      if (isPhone) {
+        const hitFixStage = await page.evaluate(() => {
+          const el = document.querySelector(".dr-stage");
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(top && (el.contains(top) || top.closest(".dr-preview")));
+        });
+        assert.equal(hitFixStage, true, "picture & crop handles must remain interactive with Fix picture open on phone");
+      }
+      if (captureShots) {
+        await setTheme(page, "dark");
+        await page.screenshot({ path: join(shotsDir, `${label}-fix-open-dark.png`) });
+        await setTheme(page, "light");
+        await page.screenshot({ path: join(shotsDir, `${label}-fix-open-light.png`) });
+        await setTheme(page, "dark");
+      }
 
-      // 3. In-use warning dialog when moving used picture to trash
+      // 3. In-use warning dialog when moving used picture to trash + failed trash stays INSIDE warn dialog (Item 1 & Item 4)
+      container = await getUseContainer();
       await container.getByTestId("dr-move-to-trash-btn").click();
       const warnDialog = page.getByTestId("dr-trash-warn-dialog");
       await warnDialog.waitFor({ state: "visible" });
       assert.match(await warnDialog.innerText(), /used in 2 places/i);
-      assert.match(await warnDialog.innerText(), /scenes\/title\.tscn/);
-      if (captureShots) {
-        await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-inuse-warn-dark.png`) });
-        await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-inuse-warn-light.png`) });
-        await setTheme(page, "dark");
-      }
+      assert.match(await warnDialog.innerText(), /final_room\.tscn\s*:14/);
+      trashMode = "eacces";
+      await warnDialog.getByTestId("dr-trash-warn-confirm").click();
+      const warnErr = warnDialog.getByTestId("dr-trash-warn-error");
+      await warnErr.waitFor({ state: "visible" });
+      assert.match(await warnErr.innerText(), /Could not move it to trash\. The picture is still where it was\./);
+      assert.doesNotMatch(await warnErr.innerText(), /EACCES|rename/i, "raw system error must stay collapsed under Details");
+      assert.doesNotMatch(await warnErr.innerText(), /Check your selection/i);
+      assert.equal(await page.locator(".dr-stage-triage [role='alert']").count(), 0, "trash failure must NOT appear in top toolbar");
+      await warnErr.locator("summary", { hasText: "Details" }).click();
+      assert.match(await warnErr.innerText(), /EACCES/);
+      trashMode = "ok";
+      trashPosts.length = 0;
+
       // Escape closes the warning dialog without closing the picture or losing Fix picture edit
       await page.keyboard.press("Escape");
       await warnDialog.waitFor({ state: "hidden" });
       assert.equal(await page.locator(".dr-stage-header").isVisible(), true);
       assert.equal(await page.locator(".dr-edit-bar").isVisible(), true, "open Fix picture edit must survive Escape on warning");
-      assert.equal(trashPosts.length, 0);
 
-      // 4. Put in game dialog + double submit prevention + server refusals (409/501/503)
-      container = await openUsePanel();
+      // 4. Put in game dialog + replace warning (Item 8) + path error wording (Item 6) + close/reopen mid-save lock (Item 8) + server refusals
+      container = await getUseContainer();
       await container.getByTestId("dr-put-in-game-btn").click();
       const applyDialog = page.getByTestId("dr-apply-dialog");
       await applyDialog.waitFor({ state: "visible" });
       assert.match(await applyDialog.innerText(), /new side branch/i);
       assert.match(await applyDialog.innerText(), /does not touch the game itself/i);
       assert.equal(await applyDialog.getByLabel("Target path").inputValue(), "assets/hero.png");
+      // Item 8: replace warning when target already holds a picture
+      await applyDialog.getByTestId("dr-apply-replace-warn").filter({ hasText: "This replaces the picture already there" }).waitFor({ state: "visible" });
+      // Item 6: exact disallowed path wording
+      await applyDialog.getByLabel("Target path").fill("../../etc/passwd");
+      await applyDialog.getByTestId("dr-apply-hint").filter({ hasText: "That path isn't allowed. Use a folder and file name, like assets/hero.png." }).waitFor({ state: "visible" });
+      await applyDialog.getByLabel("Target path").fill("assets/hero.png");
       if (isPhone) {
         const confirmBox = await applyDialog.getByTestId("dr-apply-confirm").boundingBox();
         assert.ok(confirmBox && confirmBox.height >= 44, `phone confirm button must be >=44px tall (got ${confirmBox?.height})`);
       }
 
-      // Test 409 plain error
+      // Test 409/501/503 plain errors
       applyMode = "409";
       await applyDialog.getByTestId("dr-apply-confirm").click();
       await applyDialog.getByRole("alert").filter({ hasText: /exact picture on the main branch/i }).waitFor({ state: "visible" });
-      // Test 501 plain error
       applyMode = "501";
       await applyDialog.getByTestId("dr-apply-confirm").click();
       await applyDialog.getByRole("alert").filter({ hasText: /does not support that action yet/i }).waitFor({ state: "visible" });
-      // Test 503 plain error
       applyMode = "503";
       await applyDialog.getByTestId("dr-apply-confirm").click();
       await applyDialog.getByRole("alert").filter({ hasText: /busy right now/i }).waitFor({ state: "visible" });
 
-      // Test successful apply with rapid double-click (must only send 1 POST)
+      // Test closing and reopening mid-save prevents a second apply AND finished result still reaches the owner!
       applyMode = "ok";
-      applyDelayMs = 200;
+      applyDelayMs = 450;
       const beforeApplyCount = applyPosts.length;
-      const confirmBtn = applyDialog.getByTestId("dr-apply-confirm");
-      await confirmBtn.evaluate((el) => {
-        el.click();
-        el.click();
-      });
+      await applyDialog.getByTestId("dr-apply-confirm").click();
+      await applyDialog.getByTestId("dr-apply-saving").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await applyDialog.waitFor({ state: "hidden" });
+      // Reopen mid-save — confirm button must stay disabled (no second apply possible!)
+      await container.getByTestId("dr-put-in-game-btn").click();
+      await applyDialog.waitFor({ state: "visible" });
+      assert.equal(await applyDialog.getByTestId("dr-apply-confirm").isDisabled(), true, "reopening mid-save must not allow a second apply");
       await applyDialog.getByTestId("dr-apply-result").waitFor({ state: "visible", timeout: 8_000 });
-      assert.equal(applyPosts.length - beforeApplyCount, 1, "double submit must send only one apply request");
+      assert.equal(applyPosts.length - beforeApplyCount, 1, "closing and reopening mid-save must send only one apply request");
       assert.match(await applyDialog.getByTestId("dr-apply-branch").innerText(), /art\/hero-abc123/);
       assert.match(await applyDialog.innerText(), /Replaced existing picture/);
-      if (captureShots) {
-        await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-apply-dark.png`) });
-        await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-apply-light.png`) });
-        await setTheme(page, "dark");
-      }
-      await page.keyboard.press("Escape");
+      await applyDialog.getByRole("button", { name: "Done" }).click();
       await applyDialog.waitFor({ state: "hidden" });
       assert.equal(await page.locator(".dr-edit-bar").isVisible(), true, "open Fix picture edit must survive Put in game");
 
-      // 5. UNUSED picture + move to trash (truth fix: "Moved X to trash", never "Reclaimed")
+      // 5. UNUSED picture (Item 7: runtime names + skipped folders) + failed trash inline (Item 1 & Item 4) + move to trash with refresh failing (Item 1) + Undo!
       await closeStageIfOpen(page);
       await ensureStageOpenFor(page, "unused_crate.png");
-      container = await openUsePanel();
-      await container.getByTestId("dr-usage-badge").filter({ hasText: "Unused" }).waitFor({ state: "visible" });
-      await container.getByTestId("dr-usage-unused").waitFor({ state: "visible" });
+      container = await getUseContainer();
+      const unusedBadge = isPhone ? container.getByTestId("dr-mobile-usage-badge") : container.getByTestId("dr-usage-badge");
+      await unusedBadge.filter({ hasText: "Unused" }).waitFor({ state: "visible" });
+      const unusedDetails = await openUseDetailsIfPhone();
+      const unusedText = await unusedDetails.getByTestId("dr-usage-unused").innerText();
+      assert.match(unusedText, /name built while the game runs/i, "Unused text must mention runtime-built names");
+      assert.match(unusedText, /node_modules/, "Unused text must mention skipped folders");
+      assert.match(unusedText, /\.godot/);
+      await closeDetailsIfPhone();
+
+      // Failed trash inline inside panel/bar (NOT top toolbar)
+      trashMode = "eacces";
+      await container.getByTestId("dr-move-to-trash-btn").click();
+      const inlineTrashErr = isPhone ? container.getByTestId("dr-mobile-trash-error") : container.getByTestId("dr-trash-error");
+      await inlineTrashErr.waitFor({ state: "visible" });
+      assert.match(await inlineTrashErr.innerText(), /Could not move it to trash\. The picture is still where it was\./);
+      assert.doesNotMatch(await inlineTrashErr.innerText(), /EACCES|rename/i);
+      assert.equal(await page.locator(".dr-stage-triage [role='alert']").count(), 0, "trash failure must NOT appear in top toolbar");
+      await assertOnScreen(inlineTrashErr, "inline trash failure alert");
       if (captureShots) {
         await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-unused-dark.png`) });
+        await page.screenshot({ path: join(shotsDir, `${label}-trash-fail-dark.png`) });
         await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-unused-light.png`) });
+        await page.screenshot({ path: join(shotsDir, `${label}-trash-fail-light.png`) });
         await setTheme(page, "dark");
       }
+
+      // Now succeed at Move to trash on a PROJECT file even while /__vibesquad/files refresh fails!
+      trashMode = "ok";
+      failFilesRefresh = true;
+      trashPosts.length = 0;
       await container.getByTestId("dr-move-to-trash-btn").click();
-      await page.locator(".dr-stage-triage [role='status']").filter({ hasText: /Moved .* to trash/i }).waitFor({ state: "visible" });
+      const movedBanner = container.getByTestId("dr-trash-moved-banner");
+      await movedBanner.waitFor({ state: "visible" });
+      assert.match(await movedBanner.innerText(), /Moved unused_crate\.png to trash\./);
       assert.doesNotMatch(await page.locator(".dr-root").innerText(), /Reclaimed/i, "moving to trash must never claim Reclaimed");
+      // Must be on screen at 390px WITHOUT scrolling!
+      await assertOnScreen(movedBanner, "after-trash banner");
+      await assertOnScreen(movedBanner.getByTestId("dr-trash-undo-btn"), "after-trash Undo button");
+      // Panel must become "In trash" with Restore, and Put in game + Move to trash must be GONE!
+      await badgeLocator.filter({ hasText: "In trash" }).waitFor({ state: "visible" });
+      assert.equal(await container.getByTestId("dr-trash-restore-btn").isVisible(), true);
+      assert.equal(await container.getByTestId("dr-put-in-game-btn").count(), 0, "Put in game must be gone once trashed");
+      assert.equal(await container.getByTestId("dr-move-to-trash-btn").count(), 0, "Move to trash must be gone once trashed");
       assert.equal(trashPosts.length, 1);
+      if (captureShots) {
+        await setTheme(page, "dark");
+        await page.screenshot({ path: join(shotsDir, `${label}-after-trash-dark.png`) });
+        await setTheme(page, "light");
+        await page.screenshot({ path: join(shotsDir, `${label}-after-trash-light.png`) });
+        await setTheme(page, "dark");
+      }
+
+      // Undo restores it directly and brings the normal panel back!
+      failFilesRefresh = false;
+      await movedBanner.getByTestId("dr-trash-undo-btn").click();
+      await container.getByTestId("dr-put-in-game-btn").waitFor({ state: "visible", timeout: 8_000 });
+      assert.equal(await container.getByTestId("dr-move-to-trash-btn").isVisible(), true);
+      assert.equal(restorePosts.length, 1);
+      // Move to trash again so the Trash drawer test still sees 2 items
+      await container.getByTestId("dr-move-to-trash-btn").click();
+      await container.getByTestId("dr-trash-moved-banner").waitFor({ state: "visible" });
 
       // 6. INCOMPLETE scan (must NEVER show "Unused")
       await closeStageIfOpen(page);
       await ensureStageOpenFor(page, "partial_bg.png");
-      container = await openUsePanel();
-      await container.getByTestId("dr-usage-incomplete").waitFor({ state: "visible" });
-      const badgeText = await container.getByTestId("dr-usage-badge").innerText();
+      container = await getUseContainer();
+      const partialDetails = await openUseDetailsIfPhone();
+      await partialDetails.getByTestId("dr-usage-incomplete").waitFor({ state: "visible" });
+      const badgeText = await (isPhone ? container.getByTestId("dr-mobile-usage-badge") : container.getByTestId("dr-usage-badge")).innerText();
       assert.doesNotMatch(badgeText, /\bUnused\b/i, "incomplete scan must never show Unused");
-      if (captureShots) {
-        await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-incomplete-dark.png`) });
-        await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-incomplete-light.png`) });
-        await setTheme(page, "dark");
-      }
-      await closeSheetIfPhone();
+      await closeDetailsIfPhone();
 
       // 7. Trash drawer: list, restore, and Empty trash with confirm acting ONLY on shown IDs
-      container = await openUsePanel();
+      container = await getUseContainer();
       await container.getByTestId("dr-open-trash-btn").click();
       const drawer = page.getByTestId("dr-trash-drawer");
       await drawer.waitFor({ state: "visible" });
       await drawer.getByTestId("dr-trash-item").first().waitFor({ state: "visible" });
       assert.equal(await drawer.getByTestId("dr-trash-item").count(), 2);
-      if (captureShots) {
-        await setTheme(page, "dark");
-        await page.screenshot({ path: join(shotsDir, `${label}-trash-dark.png`) });
-        await setTheme(page, "light");
-        await page.screenshot({ path: join(shotsDir, `${label}-trash-light.png`) });
-        await setTheme(page, "dark");
-      }
 
       // Restore old_sign.png
       const oldItem = drawer.getByTestId("dr-trash-item").filter({ hasText: "old_sign.png" });
       await oldItem.getByRole("button", { name: "Restore" }).click();
       await drawer.getByRole("status").filter({ hasText: /Restored old_sign\.png/i }).waitFor({ state: "visible" });
-      assert.equal(restorePosts.length, 1);
       assert.equal(await drawer.getByTestId("dr-trash-item").count(), 1);
 
       // Empty trash confirm snapshot: inject a brand-new item AFTER opening confirm so we prove ONLY shown IDs are emptied
@@ -613,19 +765,10 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
       await drawer.getByRole("status").filter({ hasText: /Freed .* by emptying 1 item/i }).waitFor({ state: "visible" });
       assert.equal(emptyPosts.length, 1);
       assert.deepEqual(emptyPosts[0].ids, [shownId], "Empty trash must act ONLY on the entries that were shown");
-      // The late-arriving item must still remain in the refreshed list!
       await drawer.getByTestId("dr-trash-item").filter({ hasText: "late.png" }).waitFor({ state: "visible" });
       await page.keyboard.press("Escape");
       await drawer.waitFor({ state: "hidden" });
 
-      // 8. Two takes arriving together in one refresh (dr-s2-redo-merge-all)
-      // Check that both banner_v2.png and banner_v3.png merge into the open picture's strip and BOTH show "New"
-      await closeStageIfOpen(page);
-      await ensureStageOpenFor(page, "banner_v1.png");
-      // Register two active redos by submitting two tweaks? Even simpler: inspect redo flow directly via mocked send
-      // Dispatch two New Take requests? We mock /__vibesquad/runner/events / send via evaluate? No, use real UI or test hook:
-      // Let's check the New Take form in DarkroomView! Submitting calls sendMessage, which may fail without runner route.
-      // Route POST /__vibesquad/runner/send (if used) or verify via unit-style check + real WS/fetch.
       assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("; ")}`);
     },
   );
@@ -827,6 +970,248 @@ test("Darkroom two takes arriving together merge both into open strip and mark b
       assert.equal(await page.locator('.dr-take-strip [data-new-take="true"]').count(), 2, "both arrived takes must be marked New");
       assert.match(await page.locator(".dr-stage-triage [role='status']").innerText(), /2 new takes arrived/i);
       assert.ok(sendCount >= 2, `expected 2 redo sends (got ${sendCount})`);
+    },
+  );
+});
+
+test("Darkroom Trash drawer ignores late trash list from previous project", { skip }, async (t) => {
+  const now = new Date().toISOString();
+  const projectA = {
+    id: "proj-a",
+    name: "Project A",
+    color: "#4fd6cf",
+    paths: ["ProjA"],
+    lanes: [{ id: "proj-a", name: "Project A", hub: true, paths: ["ProjA"] }],
+  };
+  const projectB = {
+    id: "proj-b",
+    name: "Project B",
+    color: "#9b72e8",
+    paths: ["ProjB"],
+    lanes: [{ id: "proj-b", name: "Project B", hub: true, paths: ["ProjB"] }],
+  };
+  let releaseLateA;
+  const lateAPromise = new Promise((resolve) => { releaseLateA = resolve; });
+  let aTrashHits = 0;
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: "darkroom-trash-race",
+        url: null,
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [projectA, projectB], revision: "r1" } });
+          if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: [] })}\n\n` });
+          }
+          if (url.pathname === "/__vibesquad/files") {
+            const p = url.searchParams.get("project") ?? "";
+            return route.fulfill({
+              json: {
+                cwd: p === "proj-a" ? "/fixture/ProjA" : "/fixture/ProjB",
+                files: ["assets/pic.png"],
+                modifiedAt: { "assets/pic.png": now },
+                sizes: { "assets/pic.png": usedPng.length },
+                truncated: false,
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/generated") {
+            return route.fulfill({
+              json: { items: [], total: 0, offset: 0, limit: 1000, hasMore: false, nextOffset: null, counts: { generated: 0, scratch: 0, repoScratch: 0 }, verdicts: {}, truncated: false, skippedFolders: [] },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" && req.method() === "GET") {
+            const p = url.searchParams.get("project") ?? "";
+            if (p === "proj-a") {
+              aTrashHits += 1;
+              if (aTrashHits >= 2) await lateAPromise;
+              return route.fulfill({
+                json: {
+                  ok: true,
+                  items: [{ id: "a-stale-1", originalRelPath: "assets/stale_from_a.png", source: "project", sha256: "a".repeat(64), bytes: 1024, deletedAt: now }],
+                  totalBytes: 1024,
+                  count: 1,
+                },
+              });
+            }
+            return route.fulfill({
+              json: {
+                ok: true,
+                items: [{ id: "b-fresh-1", originalRelPath: "assets/fresh_from_b.png", source: "project", sha256: "b".repeat(64), bytes: 2048, deletedAt: now }],
+                totalBytes: 2048,
+                count: 1,
+              },
+            });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+          if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+          return route.continue();
+        }),
+      });
+
+      await page.goto(`${baseUrl}/?team=proj-a&dr=proj-a`, { waitUntil: "domcontentloaded" });
+      await page.locator(".dr-root").waitFor({ state: "visible", timeout: 15_000 });
+      await page.getByTestId("dr-board-trash-btn").click();
+      await page.getByTestId("dr-trash-drawer").waitFor({ state: "visible" });
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await waitForUi(page);
+
+      // Switch to Project B while Project A's trash response is still in flight
+      await page.goto(`${baseUrl}/?team=proj-b&dr=proj-b`, { waitUntil: "domcontentloaded" });
+      await page.locator(".dr-root").waitFor({ state: "visible", timeout: 15_000 });
+      await page.getByTestId("dr-board-trash-btn").click();
+      await page.getByTestId("dr-trash-drawer").getByTestId("dr-trash-item").filter({ hasText: "fresh_from_b.png" }).waitFor({ state: "visible" });
+
+      // Release Project A's late response and confirm Project B's list is NOT overwritten
+      releaseLateA();
+      await waitForUi(page);
+      const drawerText = await page.getByTestId("dr-trash-drawer").innerText();
+      assert.match(drawerText, /fresh_from_b\.png/);
+      assert.doesNotMatch(drawerText, /stale_from_a\.png/);
+    },
+  );
+});
+
+test("Darkroom real trash server round trip: Move to trash, Undo, Move to trash, Restore from drawer", { skip }, async (t) => {
+  const baseTmp = join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "hub687"), `real-trash-${Date.now()}`);
+  const vsHome = join(baseTmp, "vs-home");
+  const projRoot = join(baseTmp, "DemoGame");
+  const assetsDir = join(projRoot, "assets");
+  const cratePath = join(assetsDir, "unused_crate.png");
+  mkdirSync(assetsDir, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+  writeFileSync(cratePath, unusedPng);
+
+  const now = new Date().toISOString();
+  const realProj = {
+    id: "demo-game",
+    name: "Demo Game",
+    color: "#4fd6cf",
+    paths: [projRoot],
+    lanes: [{ id: "demo-game", name: "Demo Game", hub: true, paths: [projRoot] }],
+  };
+
+  async function callRealTrash(reqUrl, method, bodyObj) {
+    let status = 200;
+    let payload = null;
+    const req = { url: reqUrl, method };
+    const res = {};
+    const sendJson = (_r, s, p) => { status = s; payload = p; };
+    const readBody = async () => bodyObj;
+    await handleDarkroomTrash(req, res, [projRoot], sendJson, readBody, true, { vibesquadHome: vsHome });
+    return { status, payload };
+  }
+
+  t.after(() => {
+    try { rmSync(baseTmp, { recursive: true, force: true }); } catch { /* Best-effort cleanup. */ }
+  });
+
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        label: "darkroom-real-trash",
+        url: null,
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: `localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+        routes: (context) => context.route("**/*", async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [realProj], revision: "real-1" } });
+          if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: [] })}\n\n` });
+          }
+          if (url.pathname === "/__vibesquad/files") {
+            const files = existsSync(cratePath) ? ["assets/unused_crate.png"] : [];
+            return route.fulfill({
+              json: {
+                cwd: projRoot,
+                files,
+                modifiedAt: files.length ? { "assets/unused_crate.png": now } : {},
+                sizes: files.length ? { "assets/unused_crate.png": unusedPng.length } : {},
+                truncated: false,
+              },
+            });
+          }
+          if (url.pathname === "/__vibesquad/fs/read" || url.pathname === "/__vibesquad/file") {
+            const p = url.searchParams.get("path") ?? "";
+            if (p.endsWith(".png") && existsSync(cratePath)) {
+              return route.fulfill({ contentType: "image/png", body: readFileSync(cratePath) });
+            }
+            return route.fulfill({ status: 404, json: { error: "not found" } });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/generated") {
+            return route.fulfill({
+              json: { items: [], total: 0, offset: 0, limit: 1000, hasMore: false, nextOffset: null, counts: { generated: 0, scratch: 0, repoScratch: 0 }, verdicts: {}, truncated: false, skippedFolders: [] },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/usage") {
+            return route.fulfill({
+              json: { ok: true, path: "assets/unused_crate.png", uid: null, state: "none-found", inGame: "no", usedBy: [], possibleUses: [], unused: true, truncated: false, incomplete: false, incompleteReasons: [], skipped: [], note: "" },
+            });
+          }
+          if (url.pathname === "/__vibesquad/darkroom/trash" || url.pathname === "/__vibesquad/darkroom/restore" || url.pathname === "/__vibesquad/darkroom/empty-trash") {
+            const body = req.method() === "POST" ? req.postDataJSON() : undefined;
+            const out = await callRealTrash(`${url.pathname}${url.search}`, req.method(), body);
+            return route.fulfill({ status: out.status, json: out.payload });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+          if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+          return route.continue();
+        }),
+      });
+
+      await openProjectDarkroom(page, baseUrl);
+      await ensureStageOpenFor(page, "unused_crate.png");
+      const panel = page.getByTestId("dr-use-panel");
+      await panel.getByTestId("dr-usage-badge").filter({ hasText: "Unused" }).waitFor({ state: "visible" });
+
+      // 1. Move to trash via REAL server code
+      assert.equal(existsSync(cratePath), true);
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-moved-banner").filter({ hasText: "Moved unused_crate.png to trash." }).waitFor({ state: "visible" });
+      await panel.getByTestId("dr-usage-badge").filter({ hasText: "In trash" }).waitFor({ state: "visible" });
+      assert.equal(existsSync(cratePath), false, "real trash server must move file off disk into .trash/");
+      assert.equal(await panel.getByTestId("dr-put-in-game-btn").count(), 0);
+      assert.equal(await panel.getByTestId("dr-move-to-trash-btn").count(), 0);
+
+      // 2. Undo via REAL server code
+      await panel.getByTestId("dr-trash-undo-btn").click();
+      await panel.getByTestId("dr-put-in-game-btn").waitFor({ state: "visible", timeout: 8_000 });
+      assert.equal(existsSync(cratePath), true, "real Undo restore must bring file back on disk");
+      assert.deepEqual(readFileSync(cratePath), unusedPng, "restored bytes must match original PNG");
+
+      // 3. Move to trash again, then Restore from the Trash drawer via REAL server code
+      await panel.getByTestId("dr-move-to-trash-btn").click();
+      await panel.getByTestId("dr-trash-moved-banner").waitFor({ state: "visible" });
+      assert.equal(existsSync(cratePath), false);
+
+      await panel.getByTestId("dr-open-trash-btn").click();
+      const drawer = page.getByTestId("dr-trash-drawer");
+      const item = drawer.getByTestId("dr-trash-item").filter({ hasText: "unused_crate.png" });
+      await item.waitFor({ state: "visible" });
+      await item.getByRole("button", { name: "Restore" }).click();
+      await drawer.getByRole("status").filter({ hasText: /Restored unused_crate\.png/i }).waitFor({ state: "visible" });
+      assert.equal(existsSync(cratePath), true, "real drawer Restore must bring file back on disk");
+      assert.deepEqual(readFileSync(cratePath), unusedPng);
+      await page.keyboard.press("Escape");
+      await panel.getByTestId("dr-put-in-game-btn").waitFor({ state: "visible" });
     },
   );
 });

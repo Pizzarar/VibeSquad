@@ -29,8 +29,8 @@ import {
 } from "./darkroomBoard";
 import { DarkroomEditOverlay, DarkroomEditToolbar, createInitialEditState, type DarkroomEditState } from "./DarkroomEditTools";
 import { mapServerTakeToAsset, type EditTakeResponse } from "./darkroomEditLogic";
-import { fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type VerdictValue } from "./darkroomClient";
-import { DarkroomTrashDrawer, DarkroomUsePanel } from "./DarkroomUsePanel";
+import { applyDarkroomToBranch, DarkroomApiError, fetchAllBoardAssets, fetchDarkroomTrash, formatBatchFailures, isRawSystemError, mutateBoardStatusBatch, unsortableReason, type BatchFailure, type BoardAction, type BoardChange, type TrashEntry, type VerdictValue } from "./darkroomClient";
+import { DarkroomTrashDrawer, DarkroomUsePanel, type ApplyJobState } from "./DarkroomUsePanel";
 import { DarkroomBrowseView, pickDefaultSortFilter } from "./DarkroomBrowseView";
 import { DarkroomSortMode } from "./DarkroomSortMode";
 import {
@@ -1334,6 +1334,13 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
         {actionError && <div role="alert">{actionError}</div>}
         {skippedNotice && <div role="status" data-testid="dr-skipped-warning">{skippedNotice}</div>}
       </div>}
+      {mockMode === "browse" && onOpenTrash && (
+        <div className="dr-browse-trash-strip">
+          <button type="button" className="mock-t" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+            {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
+          </button>
+        </div>
+      )}
       {mockMode === "browse" && !loading && !error && cwd ? (
         <DarkroomBrowseView
           projectId={projectId}
@@ -1695,6 +1702,11 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             Go through them
           </button>
         )}
+        {legacyBrowse && onOpenTrash && (
+          <button type="button" data-testid="dr-board-trash-btn" onClick={onOpenTrash}>
+            {trashCount !== null && trashCount > 0 ? `Trash (${trashCount})` : "Trash"}
+          </button>
+        )}
       </div>
       {!legacyBrowse && statusButtons}
       {!legacyBrowse && filterBar}
@@ -1930,6 +1942,11 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [highlightedTakeKeys, setHighlightedTakeKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashCount, setTrashCount] = useState<number | null>(null);
+  const [trashedEntries, setTrashedEntries] = useState<ReadonlyMap<string, { entry: TrashEntry; asset: BoardAsset }>>(() => new Map());
+  const [useDetailsOpen, setUseDetailsOpen] = useState(false);
+  const [applyJob, setApplyJob] = useState<ApplyJobState | null>(null);
+  const applyInFlightRef = useRef(new Set<string>());
+  const currentCwdRef = useRef<string | undefined>(undefined);
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
@@ -2057,11 +2074,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return changed ? next : current;
     });
   }, []);
+  currentCwdRef.current = cwd;
   useEffect(() => {
+    setTrashCount(null);
+    setTrashedEntries(new Map());
+    setApplyJob(null);
     if (!cwd || !canSend || DEMO) return;
     const ac = new AbortController();
     fetchDarkroomTrash(cwd, ac.signal)
-      .then((res) => { if (!ac.signal.aborted) setTrashCount(res.count); })
+      .then((res) => { if (!ac.signal.aborted && currentCwdRef.current === cwd) setTrashCount(res.count); })
       .catch(() => { /* Keep badge silent when trash endpoint is unavailable or non-owner. */ });
     return () => ac.abort();
   }, [cwd, canSend]);
@@ -2143,15 +2164,17 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setTab(statuses.has("Needs Review") || !statuses.has("Good") ? "Needs Review" : "Good");
   }, [chosenTab, index, generatedIndex, visual, verdicts]);
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
-  const asset = assetsByKey.get(selected);
+  const trashedStageRecord = selected ? trashedEntries.get(selected) : undefined;
+  const asset = assetsByKey.get(selected) ?? trashedStageRecord?.asset;
+  const isStageAssetTrashed = Boolean(asset && (asset.manifest?.pruned || trashedEntries.has(assetKey(asset))));
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
-    const item = assetsByKey.get(key);
+    const item = assetsByKey.get(key) ?? trashedEntries.get(key)?.asset;
     return item ? [item] : [];
-  }), [subject, assetsByKey]);
+  }), [subject, assetsByKey, trashedEntries]);
   const labels = useMemo(() => takeLabels(takes), [takes]);
   const pruneOthers = otherPrunableTakes(takes, selected);
   const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
-  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); setEditOpen(false); setEditState(undefined); };
+  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); setEditOpen(false); setEditState(undefined); setUseDetailsOpen(false); };
   const returnToBoard = () => {
     const pendingRedo = returnToSortAfterRedo.current;
     returnToSortAfterRedo.current = null;
@@ -2447,6 +2470,34 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   });
+  const startApplyJob = useCallback((source: string, assetPath: string, targetPath: string) => {
+    if (!cwd || !canSend || DEMO) return;
+    const key = `${cwd}\0${source}\0${assetPath}`;
+    if (applyInFlightRef.current.has(key)) return;
+    applyInFlightRef.current.add(key);
+    const reqCwd = cwd;
+    setApplyJob({ key, targetPath, status: "saving" });
+    applyDarkroomToBranch(reqCwd, source, assetPath, targetPath)
+      .then((res) => {
+        if (currentCwdRef.current !== reqCwd) return;
+        setApplyJob({ key, targetPath, status: "done", result: res });
+        setFeedback({ message: `Saved to branch ${res.branch}.` });
+        void refreshArt().catch(() => { /* Keep branch result visible. */ });
+      })
+      .catch((err) => {
+        if (currentCwdRef.current !== reqCwd) return;
+        const message = err instanceof Error && (!isRawSystemError(err.message) || err instanceof DarkroomApiError)
+          ? err.message
+          : "Could not save this picture to a branch. Try again.";
+        const rawError = err instanceof DarkroomApiError && err.code && err.code !== err.message
+          ? err.code
+          : err instanceof Error && err.message !== message ? err.message : undefined;
+        setApplyJob({ key, targetPath, status: "error", error: message, rawError });
+      })
+      .finally(() => {
+        applyInFlightRef.current.delete(key);
+      });
+  }, [cwd, canSend]);
   const applyChange = (items: BoardAsset[], change: BoardChange) => setChanges((current) => {
     const next = new Map(current);
     for (const item of items) {
@@ -2605,7 +2656,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       // Keep the newly created take visible and selected even if background refresh fails.
     }
   };
-  const activeEdit = editOpen && editState && image && asset?.kind === "image" && !asset.manifest?.pruned
+  const activeEdit = editOpen && editState && image && asset?.kind === "image" && !isStageAssetTrashed
     ? editState
     : undefined;
   const cutoutPreviewActive = Boolean(activeEdit && activeEdit.mode === "cutout" && activeEdit.previewCutout);
@@ -2717,14 +2768,14 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {needsButton}
           </div>
           <div ref={stageTriageRef} className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
-            {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
+            {!isStageAssetTrashed && asset.manifest?.source !== "repo-scratch" &&
               <button type="button" disabled={!canSend || !!pending || DEMO}
                 onClick={() => void mutateStage("status", [asset])}>{mockSkin ? "✓ Keep this take" : "✓ Good"}</button>}
-            {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
+            {!isStageAssetTrashed && asset.manifest?.source === "generated" &&
               <button type="button" disabled={!canSend || !!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
             <button type="button" disabled={!canSend || !footer || DEMO} title={!canSend ? SEND_BLOCKED : undefined} onClick={sendFixes}>✎ Send Fixes</button>
-            {asset.kind === "image" && !asset.manifest?.pruned && (
+            {asset.kind === "image" && !isStageAssetTrashed && (
               <button type="button" aria-pressed={Boolean(activeEdit)} disabled={!image || DEMO}
                 data-testid="dr-fix-picture-btn" onClick={handleToggleEdit}>✂ Fix picture</button>
             )}
@@ -2776,7 +2827,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   </>
                 : stageOverlay && ((imgSize, transform) => stageOverlay(asset, imgSize, transform))} />
           </section>
-          <aside className="dr-inspector" aria-label={asset?.kind === "image" || footer != null ? "Annotations" : "Game use and trash"}>
+          <aside className="dr-inspector" data-use-details-open={useDetailsOpen ? "true" : undefined} data-edit-open={activeEdit ? "true" : undefined} aria-label={asset?.kind === "image" || footer != null ? "Annotations" : "Game use and trash"}>
             {cwd && (
               <DarkroomUsePanel
                 cwd={cwd}
@@ -2785,20 +2836,44 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 canSend={canSend}
                 demo={DEMO}
                 trashCount={trashCount}
+                isTrashed={isStageAssetTrashed}
+                trashedEntry={trashedEntries.get(assetKey(asset))?.entry ?? null}
+                applyJob={applyJob}
+                onStartApply={startApplyJob}
+                onClearApplyResult={(key) => setApplyJob((cur) => cur?.key === key && cur.status !== "saving" ? null : cur)}
                 onOpenTrash={() => setTrashOpen(true)}
-                onTrashChanged={(message, trashedAsset) => {
-                  if (trashedAsset) {
-                    applyChange([trashedAsset], { pruned: true });
-                    setTrashCount((current) => current === null ? 1 : current + 1);
-                  }
+                onDetailsOpenChange={setUseDetailsOpen}
+                onTrashMoved={(entry, trashedAsset, message) => {
+                  const key = assetKey(trashedAsset);
+                  setTrashedEntries((current) => {
+                    const next = new Map(current);
+                    next.set(key, { entry, asset: trashedAsset });
+                    return next;
+                  });
+                  if (trashedAsset.manifest) applyChange([trashedAsset], { pruned: true });
+                  setTrashCount((current) => current === null ? 1 : current + 1);
                   setFeedback({ message });
-                  void refreshArt().catch(() => { /* Keep optimistic pruned state. */ });
+                  void refreshArt().catch(() => { /* Keep optimistic trashed state. */ });
                 }}
-                onApplied={(res) => {
-                  setFeedback({ message: `Saved to branch ${res.branch}.` });
-                  void refreshArt().catch(() => { /* Keep branch result visible. */ });
+                onTrashRestored={(source, path, message) => {
+                  const key = `${source}:${path}`;
+                  setTrashedEntries((current) => {
+                    if (!current.has(key)) return current;
+                    const next = new Map(current);
+                    next.delete(key);
+                    return next;
+                  });
+                  setChanges((current) => {
+                    if (!current.has(key)) return current;
+                    const next = new Map(current);
+                    next.set(key, { ...next.get(key), pruned: false });
+                    return next;
+                  });
+                  setTrashCount((current) => current === null ? 0 : Math.max(0, current - 1));
+                  setFeedback({ message });
+                  void refreshArt().catch(() => { /* Keep restored state visible. */ });
+                  setLoadAttempt((n) => n + 1);
                 }}
-                onFeedback={(message, isError) => setFeedback({ message, error: isError })}
               />
             )}
             {(asset?.kind === "image" || footer != null) && <>
@@ -2839,9 +2914,29 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           canSend={canSend && !DEMO}
           onClose={() => setTrashOpen(false)}
           onCountChange={setTrashCount}
+          onEmptied={(ids) => {
+            const idSet = new Set(ids);
+            setTrashedEntries((current) => {
+              let changed = false;
+              const next = new Map(current);
+              for (const [k, v] of next) {
+                if (idSet.has(v.entry.id)) {
+                  next.delete(k);
+                  changed = true;
+                }
+              }
+              return changed ? next : current;
+            });
+          }}
           onChanged={(message, restored) => {
             if (restored) {
               const restoredKey = `${restored.source}:${restored.path}`;
+              setTrashedEntries((current) => {
+                if (!current.has(restoredKey)) return current;
+                const next = new Map(current);
+                next.delete(restoredKey);
+                return next;
+              });
               setChanges((current) => {
                 if (!current.has(restoredKey)) return current;
                 const next = new Map(current);
