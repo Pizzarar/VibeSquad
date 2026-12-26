@@ -665,7 +665,11 @@ if (isMain) {
   server.once("close", releaseServerLock);
   server.once("error", releaseServerLock);
   try {
-    installVsShim();
+    // When start-up skips a shim pointing elsewhere, sync-runtime owns refreshing ~/.vibesquad/runtime.
+    const shimRes = installVsShim({ repoint: false });
+    for (const entry of shimRes?.skipped ?? []) {
+      console.log(`[vs-shim] ${entry.reason}`);
+    }
   } catch {}
   try {
     lockDownVibesquadHome();
