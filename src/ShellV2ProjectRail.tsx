@@ -305,7 +305,7 @@ export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0
                 </span>}
             </span>
             <span className="shell-v2-rail-dot" />
-            <WorkingSignal marker="dot" running={railRunning} className="shell-v2-rail-working" testId="rail-working-signal" />
+            <WorkingSignal marker="dot" announce={false} running={railRunning} className="shell-v2-rail-working" testId="rail-working-signal" />
             {(needsYou === null || needsYou > 0) && (
               <span className="shell-v2-rail-badge" data-unknown={needsYou === null || undefined}>{needsYou === null ? "—" : needsYou}</span>
             )}

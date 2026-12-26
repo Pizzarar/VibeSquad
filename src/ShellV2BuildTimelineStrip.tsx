@@ -50,6 +50,8 @@ export type BuildPageModel = {
   /** Runner-confirmed running agents (an agent count). */
   running: number;
   loading: boolean;
+  /** True when the scheduler read failed (unavailable), distinct from initial load (`loading`). */
+  unavailable?: boolean;
   /** No live scheduler claim: snapshot missing/errored or the runner link is not up. */
   unknown: boolean;
   /** Runner link the model was built under; anything but "up" means scheduler state is last known, not live. */
@@ -323,7 +325,8 @@ export function modelFor(input: ModelInput, view: TeamView | undefined, decision
     needs,
     building: activeWorkLanes.size,
     running: isLive ? view?.running ?? 0 : 0,
-    loading: !status || !!input.error,
+    loading: !status && !input.error,
+    unavailable: !!input.error,
     unknown: !isLive,
     link,
   };
@@ -388,6 +391,14 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
   const lanesClaim = liveClaim(link, model.building);
   const lanesBuilding = lanesClaim.n;
   const stale = link !== "up";
+  const noSnapshot = model.loading || Boolean(model.unavailable);
+  const presenceCopy = model.unavailable
+    ? statusUnknownCopy(model.building)
+    : stale
+      ? lastKnownCopy(link, lanesClaim.lastKnown)
+      : model.loading
+        ? "Loading status…"
+        : runningCopy(lanesBuilding, runningNow);
   useEffect(() => {
     const flow = flowRef.current;
     if (!flow) return;
@@ -410,13 +421,13 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
     <header className="shell-v2-build-timeline-header">
       <h2>Build flow</h2>
       <div className="shell-v2-build-status-actions">
-        <div className="shell-v2-build-presence" data-quiet={!model.loading && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
-          data-offline={stale || undefined} data-warn={model.loading || stale || undefined}
-          data-unknown={model.loading || stale || undefined}
+        <div className="shell-v2-build-presence" data-quiet={!noSnapshot && !stale && lanesBuilding === 0 && runningNow === 0 || undefined}
+          data-offline={stale || undefined} data-warn={noSnapshot || stale || undefined}
+          data-unknown={noSnapshot || stale || undefined}
           data-testid="shell-v2-build-presence" role="status" aria-live="polite">
           <span className="shell-v2-build-presence-dot" aria-hidden="true" />
-          <strong>{model.loading ? statusUnknownCopy(model.building) : stale ? lastKnownCopy(link, lanesClaim.lastKnown) : runningCopy(lanesBuilding, runningNow)}</strong>
-          {!model.loading && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
+          <strong>{presenceCopy}</strong>
+          {!noSnapshot && !stale && lanesBuilding + runningNow > 0 && <span>{model.slices.filter(node => node.state === "queued").length} ready</span>}
         </div>
       </div>
     </header>
@@ -453,8 +464,11 @@ export function ShellV2BuildTimelineStrip({ model, onOpenLane, onOpenDecide }: {
       </li>;
       })}
     </ol> : <div className="shell-v2-build-flow-empty">
-      {model.unknown ? <UnknownNote text="Status unknown: cannot tell what is active or queued." testId="shell-v2-build-flow-unknown" />
-        : <span>No active, queued, or gated slices.</span>}
+      {model.loading && !stale
+        ? <UnknownNote text="Loading build status…" testId="shell-v2-build-flow-unknown" />
+        : model.unknown
+          ? <UnknownNote text="Status unknown: cannot tell what is active or queued." testId="shell-v2-build-flow-unknown" />
+          : <span>No active, queued, or gated slices.</span>}
     </div>}
   </section>;
 }
