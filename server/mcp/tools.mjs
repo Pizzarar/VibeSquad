@@ -795,7 +795,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     labels[CTX_REASON_LABEL] = ctxArm.reason;
   }
   const spawnCwd = clean(args.cwd) || ctx.cwd;
-  const allowMainCheckout = hasMainCheckoutOptOut(labels, ctx.env);
+  const allowMainCheckout = hasMainCheckoutOptOut(labels);
   if (allowMainCheckout) labels[ALLOW_MAIN_CHECKOUT_LABEL] = "1";
   const writerTarget = profileName || profile?.roleKey || profile?.name || labels.profile || "";
   if (!asLead && !allowMainCheckout && writerTarget && isWriterRole(writerTarget)) {

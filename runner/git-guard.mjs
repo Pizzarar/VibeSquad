@@ -298,13 +298,36 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
 
 // ---- repo kind ----
 
-/** Walk up from `dir`: the first `.git` decides. 'main' = a directory (the shared checkout), 'linked' = a gitfile. */
-export function repoKind(dir, { stat = statSync } = {}) {
+/** Walk up from `dir`: the first `.git` decides. 'main' = a directory, or a gitfile whose gitdir has HEAD and no distinct commondir (submodule / --separate-git-dir, matching server/git-refs-fs.mjs gitCheckoutKind); 'linked' = a linked worktree gitfile. */
+export function repoKind(dir, { stat = statSync, readFile = readFileSync } = {}) {
+  const sameDir = (a, b) => {
+    let ra, rb;
+    try { ra = realpathSync.native(a); rb = realpathSync.native(b); } catch { ra = path.resolve(a); rb = path.resolve(b); }
+    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  };
   let d = resolveHost(dir);
   for (;;) {
+    const dotGit = path.join(d, '.git');
     let st = null;
-    try { st = stat(path.join(d, '.git')); } catch { /* none here */ }
-    if (st) return { kind: st.isDirectory() ? 'main' : 'linked', root: d };
+    try { st = stat(dotGit); } catch { /* none here */ }
+    if (st) {
+      if (st.isDirectory()) return { kind: 'main', root: d };
+      try {
+        const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFile(dotGit, 'utf8'));
+        if (m) {
+          const gitDir = path.resolve(d, m[1]);
+          if (exists(path.join(gitDir, 'HEAD'))) {
+            let commonRaw = null;
+            try { commonRaw = readFile(path.join(gitDir, 'commondir'), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+            const commonTrim = commonRaw?.trim();
+            if (commonRaw === null || (commonTrim && sameDir(gitDir, path.resolve(gitDir, commonTrim)))) {
+              return { kind: 'main', root: d };
+            }
+          }
+        }
+      } catch { /* unreadable/unparseable .git file: keep linked */ }
+      return { kind: 'linked', root: d };
+    }
     const up = path.dirname(d);
     if (up === d) return { kind: 'none', root: null };
     d = up;

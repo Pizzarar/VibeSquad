@@ -54,6 +54,14 @@ test('repoKind: main checkout = .git directory, linked worktree = .git file, pla
   assert.equal(repoKind(PLAIN).kind, 'none');
 });
 
+test('idea-1423: repoKind classifies a --separate-git-dir checkout (.git file, no commondir) as main, matching gitCheckoutKind', () => {
+  const sepRepo = path.join(root, 'sep-repo');
+  const sepGit = path.join(root, 'sep-git');
+  execFileSync('git', ['init', '-q', `--separate-git-dir=${sepGit}`, sepRepo], { stdio: 'ignore' });
+  assert.deepEqual(repoKind(sepRepo), { kind: 'main', root: sepRepo });
+  assert.deepEqual(repoKind(path.join(sepRepo, 'nested')), { kind: 'main', root: sepRepo });
+});
+
 test('destructive git in the main checkout is refused (cwd, subdir, every listed verb)', () => {
   for (const cmd of [
     'git reset --hard', 'git reset --hard HEAD~1', 'git reset --hard origin/master',
