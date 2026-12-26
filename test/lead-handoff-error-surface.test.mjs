@@ -114,4 +114,45 @@ test("idea-2628: MCP handoff_lead surfaces redacted pool reason from server and 
       return true;
     },
   );
+
+  // L2: in-process fallback when VS server is unreachable must redact host paths as well as secrets.
+  const hostPath = `${process.cwd()}/secret-dispatch-ledger.json`;
+  const inProcCtx = {
+    identity: { role: "lead", team: "vibesquad", lane: "bug-chaser", agentId: "rn-lead-1", token: "tok-1" },
+    teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "bug-chaser", name: "Bug Chaser" }] }],
+    verifyAgent: async () => ({ id: "rn-lead-1", role: "lead", team: "vibesquad", lane: "bug-chaser", labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } }),
+    withBackend: async (_o, fn) =>
+      fn({
+        fetchAgent: async () => ({
+          agent: { id: "rn-lead-1", title: "★ Lead", status: "idle", labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } },
+        }),
+      }),
+    fetch: async () => {
+      throw new Error("ECONNREFUSED");
+    },
+    inProcessDeps: {
+      oldLead: { id: "rn-lead-1", title: "★ Lead", status: "idle", cwd: process.cwd(), labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } },
+      agents: [{ id: "rn-lead-1", title: "★ Lead", status: "idle", cwd: process.cwd(), labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } }],
+      agentClient: {
+        fetchAgents: async () => [{ agent: { id: "rn-lead-1", title: "★ Lead", status: "idle", cwd: process.cwd(), labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } } }],
+        fetchAgent: async () => ({ agent: { id: "rn-lead-1", title: "★ Lead", status: "idle", cwd: process.cwd(), labels: { role: "lead", team: "vibesquad", lane: "bug-chaser" } } }),
+        updateAgent: async () => {
+          throw spillRefusal("dispatch", { ledger: `EACCES: permission denied, open '${hostPath}' Bearer sk-live-1234567890123456` });
+        },
+        createAgent: async () => {
+          throw spillRefusal("dispatch", { ledger: `EACCES: permission denied, open '${hostPath}' Bearer sk-live-1234567890123456` });
+        },
+      },
+    },
+  };
+  await assert.rejects(
+    callTool(inProcCtx, "handoff_lead", {}),
+    (err) => {
+      assert.match(err.message, /handoff failed:/);
+      assert.match(err.message, /No eligible pool for dispatch|request failed|host path/i);
+      assert.doesNotMatch(err.message, /secret-dispatch-ledger\.json/);
+      assert.doesNotMatch(err.message, /sk-live-1234567890123456/);
+      return true;
+    },
+  );
 });

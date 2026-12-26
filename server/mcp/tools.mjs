@@ -18,7 +18,7 @@ import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, 
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
 import { planPathInText } from "../plan-log.mjs";
-import { redactErrorSecrets } from "../redact-host-paths.mjs";
+import { redactErrorSecrets, redactHostPaths } from "../redact-host-paths.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { UI_PHASE_LABEL, isUiPhaseLabel } from "../provider-registry.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
@@ -1279,7 +1279,8 @@ async function handoffLead(ctx, args = {}) {
       try {
         res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp({ ...body, ...(ctx.inProcessDeps ?? {}) });
       } catch (inProcErr) {
-        throw new Error(`handoff failed: ${redactErrorSecrets(inProcErr?.message ?? inProcErr)}`);
+        const safeInProc = redactHostPaths({ error: redactErrorSecrets(inProcErr?.message ?? inProcErr) }).error;
+        throw new Error(`handoff failed: ${safeInProc}`);
       }
     }
   }
