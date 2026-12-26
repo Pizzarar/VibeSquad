@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { PROMISE_SORT_KEY, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { formatEasternTime, PROMISE_SORT_KEY, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -2253,9 +2253,10 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
     // (b3) Fresh 1280x620 with stale gitStatus ("Changes as of ... ET"): notice visible, no subbar overlap/clipping,
     // and fresh payload shows nothing extra.
     {
+      const staleAsOf = "2026-12-25T06:20:00Z";
       const stalePayload = {
         ...realPayload,
-        gitStatus: { stale: true, asOf: "2026-12-25T06:20:00Z", reason: "stale" },
+        gitStatus: { stale: true, asOf: staleAsOf, reason: "stale" },
       };
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
@@ -2267,7 +2268,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
       await page.getByTestId("pv-changes-as-of").waitFor({ state: "visible", timeout: 10_000 });
       await waitForSettle(page);
       const text = await page.getByTestId("pv-changes-as-of").innerText();
-      assert.match(text, /Changes as of 1:20 AM ET/);
+      assert.equal(text.trim(), `Changes as of ${formatEasternTime(staleAsOf)}`);
       assert.equal(await page.getByTestId("pv-updated-at").count(), 0, "stale notice replaces Updated line");
 
       const subbarCheck = await page.evaluate(() => {
