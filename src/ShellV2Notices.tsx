@@ -44,7 +44,8 @@ const KINDS: [selector: string, label: string][] = [
   [".read-only-banner", "Read-only"],
   [".config-warning-banner", "Config warning"],
   [".quota-alert", "Quota alert"],
-  [".stale-build-banner", "Older build"],
+  [".stale-build-banner[data-unknown='true']", "Build unknown"],
+  [".stale-build-banner:not([data-unknown='true'])", "Older build"],
   [".update-available-banner", "Update ready"],
   [".boring-asleep-bar", "Asleep"],
 ];

@@ -9,7 +9,7 @@ import { statusDot } from "./daemonOverlay";
 import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import type { ProviderQuotaView } from "./antigravity";
-import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
+import { dismissStaleBuild, dismissUpdateBanner, isStaleBuildUnknown, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, staleBuildReasonLabel, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
 import { archiveAgent, detachAgent, getPaseoState, hasAnyArchived, retireAgent, spawnTeamAgent, updateAgent, upsertLocalAgent, usePaseo } from "./paseo";
 import { dateBucketBounds, mergeArchivedMembers, useArchivedQuery } from "./archivedQuery";
 import { defaultSpawnConfigFor } from "./antigravity";
@@ -622,11 +622,11 @@ const Sidebar = memo(function Sidebar(props: {
               className="btn ghost small sidebar-icon-btn"
               data-testid="open-diagnostics-btn"
               onClick={props.onDiagnostics}
-              title={staleBuild ? `Diagnostics & Logs (build ${staleBuild.behind} commit(s) behind)` : "Diagnostics & Logs"}
+              title={isStaleBuildUnknown(staleBuild) ? `Diagnostics & Logs (build freshness unknown)` : staleBuild ? `Diagnostics & Logs (build ${staleBuild.behind} commit(s) behind)` : "Diagnostics & Logs"}
               aria-label="Diagnostics & Logs"
             >
               🩺
-              {staleBuild && !isRemote() && <span className="sidebar-stale-dot" />}
+              {staleBuild && !isStaleBuildUnknown(staleBuild) && !isRemote() && <span className="sidebar-stale-dot" />}
             </button>
             <button
               type="button"
@@ -2432,10 +2432,13 @@ export function App() {
         <div
           className="stale-build-banner"
           data-testid="stale-build-banner"
+          data-unknown={isStaleBuildUnknown(staleBuild) ? "true" : undefined}
           role="status"
         >
           <span>
-            {`Running an older build: ${staleBuild.behind} commit${staleBuild.behind === 1 ? "" : "s"} behind (${staleBuild.built} → ${staleBuild.head}).`}
+            {isStaleBuildUnknown(staleBuild)
+              ? `Build freshness unknown (${staleBuildReasonLabel(staleBuild.reason)}).`
+              : `Running an older build: ${staleBuild.behind} commit${staleBuild.behind === 1 ? "" : "s"} behind (${staleBuild.built} → ${staleBuild.head}).`}
           </span>
           <button
             type="button"
