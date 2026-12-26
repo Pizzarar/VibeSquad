@@ -104,6 +104,26 @@ function applyRefusal(root, dir, args, files) {
   return null;
 }
 
+function gitOutputTargets(g) {
+  const targets = [];
+  for (let i = 0; i < g.args.length; i++) {
+    const arg = g.args[i];
+    if (arg === '--') break;
+    if (arg === '--output') { targets.push(g.args[++i]); continue; }
+    if (arg.startsWith('--output=')) { targets.push(arg.slice('--output='.length)); continue; }
+    if (g.sub === 'format-patch' || g.sub === 'archive') {
+      if (arg === '-o' || arg === '--output-directory') { targets.push(g.args[++i]); continue; }
+      if (arg.startsWith('--output-directory=')) { targets.push(arg.slice('--output-directory='.length)); continue; }
+      if (arg.startsWith('-o') && arg.length > 2) { targets.push(arg.slice(2)); continue; }
+    }
+    if (g.sub === 'config') {
+      if (arg === '-f' || arg === '--file') { targets.push(g.args[++i]); continue; }
+      if (arg.startsWith('--file=')) { targets.push(arg.slice('--file='.length)); continue; }
+    }
+  }
+  return targets;
+}
+
 function gitRefusal(args, cwd, env, fromPath = false) {
   const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
     { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
@@ -111,6 +131,13 @@ function gitRefusal(args, cwd, env, fromPath = false) {
   if (fromPath) {
     const v = mainCommitViolation(label, g);
     if (v) return v.root && isScratchRepo(v.root, env) ? null : gitGuardRefusalText(v);
+  }
+  // idea-2997: explicit output files/dirs (--output, format-patch -o/--output-directory, archive -o, config -f)
+  // can point into main's source dirs even from a linked worktree or on a read-only subcommand.
+  const outTargets = gitOutputTargets(g);
+  if (outTargets.length) {
+    const outWhy = checkSource(typeof g.dir === 'string' ? g.dir : cwd, outTargets);
+    if (outWhy) return outWhy;
   }
   // A lead can merge in a clean main checkout they own. Check the rest of
   // the shell command (including redirects) independently of this exemption.
@@ -234,13 +261,7 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       }
       // R17 guards checkouts. Explicit file targets can point outside one.
       const { g } = classifyGit(args.map(text => ({ text })), cwd, {});
-      const targets = [];
-      for (const [i, arg] of g.args.entries()) {
-        if (arg === '--') break;
-        if (arg === '--output' || (g.sub === 'config' && ['-f', '--file'].includes(arg))) targets.push(g.args[i + 1]);
-        if (arg.startsWith('--output=') || (g.sub === 'config' && arg.startsWith('--file='))) targets.push(arg.slice(arg.indexOf('=') + 1));
-      }
-      return check(typeof g.dir === 'string' ? g.dir : cwd, targets);
+      return check(typeof g.dir === 'string' ? g.dir : cwd, gitOutputTargets(g));
     }
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
       // 1219C-G grok r4 H1: a hard link shares the inode, so a later write through it edits its source. A policy with

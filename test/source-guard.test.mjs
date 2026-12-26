@@ -414,3 +414,48 @@ for (const [cmd, ...args] of [['git', 'status', '--short'], ['git', 'diff', '--s
     assert.equal(run(cmd === 'git' ? ['restore', '--help'] : ['-i', 's/a/b/']).status, 77);
   });
 }
+
+test('idea-2997: git --output and format-patch -o/--output-directory refuse writes into main source dirs', () => {
+  const refusedInMain = [
+    ['diff', '--output=src/x.mjs'],
+    ['diff', '--output', 'src/x.mjs'],
+    ['log', '--output=server/x.mjs'],
+    ['log', '--output', 'server/x.mjs'],
+    ['format-patch', '-o', 'runner', '-1'],
+    ['format-patch', '-orunner', '-1'],
+    ['format-patch', '--output-directory=src', '-1'],
+    ['format-patch', '--output-directory', 'server', '-1'],
+    ['archive', '-o', 'src/a.tar', 'HEAD'],
+    ['archive', '--output=server/a.tar', 'HEAD'],
+  ];
+  for (const args of refusedInMain) {
+    assert.match(sourceArgvRefusal('git', args, { cwd: main }) ?? '', /R17/, `argv main: git ${args.join(' ')}`);
+    assert.match(sourceCommandRefusal(`git ${args.join(' ')}`, { cwd: main }) ?? '', /R17/, `cmd main: git ${args.join(' ')}`);
+    assert.equal(sourceArgvRefusal('git', args, { cwd: linked }), null, `argv linked: git ${args.join(' ')}`);
+    assert.equal(sourceCommandRefusal(`git ${args.join(' ')}`, { cwd: linked }), null, `cmd linked: git ${args.join(' ')}`);
+  }
+  const refusedFromLinked = [
+    ['diff', `--output=${join(main, 'src', 'x.mjs')}`],
+    ['log', '--output', join(main, 'server', 'x.mjs')],
+    ['format-patch', '-o', join(main, 'runner'), '-1'],
+    ['format-patch', `-o${join(main, 'runner')}`, '-1'],
+    ['format-patch', `--output-directory=${join(main, 'src')}`, '-1'],
+    ['format-patch', '--output-directory', join(main, 'server'), '-1'],
+  ];
+  for (const args of refusedFromLinked) {
+    assert.match(sourceArgvRefusal('git', args, { cwd: linked }) ?? '', /R17/, `argv linked->main: git ${args.join(' ')}`);
+    const quoted = args.map(a => (a.includes(' ') ? `"${a}"` : a)).join(' ');
+    assert.match(sourceCommandRefusal(`git ${quoted}`, { cwd: linked }) ?? '', /R17/, `cmd linked->main: git ${quoted}`);
+  }
+  const allowed = [
+    ['diff', '--output=docs/out.diff'],
+    ['log', '--output', join(root, 'log.txt')],
+    ['format-patch', '-o', 'docs', '-1'],
+    ['format-patch', '-o', join(root, 'patches'), '-1'],
+    ['format-patch', `--output-directory=${join(root, 'patches')}`, '-1'],
+    ['diff', '--', '--output=src/x.mjs'],
+  ];
+  for (const args of allowed) {
+    assert.equal(sourceArgvRefusal('git', args, { cwd: main }), null, `allowed main: git ${args.join(' ')}`);
+  }
+});
