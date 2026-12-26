@@ -56,6 +56,7 @@ export function startTokenWatcher({
   compactCrossing,
   briefWaitMs = BRIEF_WAIT_MS,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
+  restartRetryMs = 5_000,
   workerGuard,
   baseHome,
   profilesPath,
@@ -79,6 +80,7 @@ export function startTokenWatcher({
   const busy = new Set();
   const warned = new Set();
   const restarted = new Set();
+  const restartRetried = new Set();
   // idea-353: the flag wrap-up nudge (sent only when compact-first did not run or did not help, idea-2880) needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
   // woken by that watch anyway, so the notice is held and re-tried (it steers into that turn); an idle lead with nothing armed is woken once.
   const heldNotices = new Map(); // lead id -> notice text
@@ -190,10 +192,32 @@ export function startTokenWatcher({
     const s = String(a?.status ?? "").toLowerCase();
     return s === "running" || s === "initializing";
   };
+  const isLiveBuddy = (a) =>
+    Boolean(a && !a.archivedAt && a.status !== "closed" && !a.labels?.["vs.restarted-into"] && effectiveAgentRole(a) === "brainstorm");
+
+  async function hasOtherLiveBuddy(agent) {
+    const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
+    const topic = String(agent.labels?.topic ?? "").trim().toLowerCase();
+    const candidates = new Map(live);
+    if (typeof runner.listAgents === "function") {
+      const roster = await runner.listAgents();
+      for (const item of Array.isArray(roster) ? roster : []) {
+        const a = item?.agent ?? item;
+        if (a?.id) candidates.set(a.id, a);
+      }
+    }
+    for (const other of candidates.values()) {
+      if (!other?.id || other.id === agent.id || !isLiveBuddy(other)) continue;
+      const o = resolveTeamAndLane(other, rootDir);
+      const oTopic = String(other.labels?.topic ?? "").trim().toLowerCase();
+      if (o.teamId === teamId && o.laneId === laneId && oTopic === topic) return true;
+    }
+    return false;
+  }
 
   async function evaluateBuddy(agent) {
     let labels = agent.labels ?? {};
-    if (labels["vs.restarted-into"] || restarted.has(agent.id) || cooldownTimers.has(agent.id)) return;
+    if (labels["vs.restarted-into"] || restarted.has(agent.id) || cooldownTimers.has(agent.id) || retryTimers.has(agent.id)) return;
     const used = leadUsedTokens(agent);
     const { warnTokens, restartTokens } = getBuddyThresholds(agent);
     // K2c: one compaction attempt per crossing of the restart cap (re-armed under min(90%, 75%) = 75% of it, the one stage being
@@ -253,14 +277,34 @@ export function startTokenWatcher({
       // owner's message lost. The turn's end (idle upsert / turn_ended) re-evaluates. The snapshot can lag, so the runner's
       // status now decides too; an unreadable status keeps the snapshot's answer.
       const now = isMidTurn(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
-      if (now && (now.archivedAt || now.status === "closed" || now.labels?.["vs.restarted-into"] || effectiveAgentRole(now) !== "brainstorm")) {
+      if (now && !isLiveBuddy(now)) {
         clearCooldownTimer(agent.id);
+        clearRetryTimer(agent.id);
         restartWaiting.delete(agent.id);
         return;
       }
       if (isMidTurn(agent) || isMidTurn(now)) {
         restartWaiting.add(agent.id);
         return;
+      }
+      if (restartRetried.has(agent.id)) {
+        if (typeof runner.fetchAgent === "function" && !now) {
+          restartWaiting.delete(agent.id);
+          return;
+        }
+        let otherLive = false;
+        try {
+          otherLive = await hasOtherLiveBuddy(now ?? agent);
+        } catch (e) {
+          restarted.add(agent.id);
+          console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
+          return;
+        }
+        if (otherLive) {
+          restarted.add(agent.id);
+          restartWaiting.delete(agent.id);
+          return;
+        }
       }
       // G1 R2: a Buddy that jumped past the warn in one turn (agy 21k->158k) updates its brief first, now that it is idle; the restart
       // follows that brief turn's end (turn_ended), or briefWaitMs if the turn never comes. The compaction branch above already nudged.
@@ -278,11 +322,37 @@ export function startTokenWatcher({
       briefPending.delete(agent.id);
       restartWaiting.delete(agent.id);
       restarted.add(agent.id);
-      const res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
-      if (res?.skipped && res?.reason === "cooldown-active") {
+      let res;
+      let err = null;
+      try {
+        res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
+      } catch (e) {
+        err = e;
+      }
+      if (!err && res?.skipped && res?.reason === "cooldown-active") {
         restarted.delete(agent.id);
         armCooldownTimer(agent.id, res.retryAfterMs);
+        return;
       }
+      const failed = Boolean(err) || res?.ok === false;
+      if (!failed) return;
+      const partial =
+        Boolean(res?.newAgentId || res?.agent?.id || res?.spawned === true || res?.retired === true) ||
+        Boolean(err?.newAgentId || err?.agent?.id || err?.spawned === true || err?.retired === true) ||
+        !isLiveBuddy(agent) ||
+        (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)));
+      if (partial) {
+        console.warn(`[vibesquad] buddy restart partial ${agent.id}: treating as done (${err ? (err?.message ?? err) : (res?.error ?? res?.reason ?? "ok:false")})`);
+        return;
+      }
+      const detail = err ? (err?.message ?? String(err)) : (res?.error ?? res?.reason ?? "ok:false");
+      if (!restartRetried.has(agent.id)) {
+        restartRetried.add(agent.id);
+        restarted.delete(agent.id);
+        armRetryTimer(agent.id);
+        return;
+      }
+      console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${detail}`);
       return;
     }
     if (used >= warnTokens && labels[WARN_LABEL] !== "1" && !warned.has(agent.id)) {
@@ -434,11 +504,32 @@ export function startTokenWatcher({
     const t = setTimeout(() => {
       cooldownTimers.delete(id);
       const a = live.get(id);
-      if (!a || a.archivedAt || a.status === "closed" || effectiveAgentRole(a) !== "brainstorm" || a.labels?.["vs.restarted-into"]) return;
+      if (!isLiveBuddy(a)) return;
       if (busy.has(id)) { restartWaiting.add(id); recheck.add(id); } else runEvaluate(a, "agent");
     }, delay);
     t.unref?.();
     cooldownTimers.set(id, t);
+  }
+  // Retry once after backoff when a Buddy auto-restart throws or returns ok:false (non-cooldown).
+  const retryTimers = new Map();
+  function clearRetryTimer(id) {
+    const t = retryTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      retryTimers.delete(id);
+    }
+  }
+  function armRetryTimer(id) {
+    clearRetryTimer(id);
+    const delay = Math.max(10, Number.isFinite(restartRetryMs) ? restartRetryMs : 5_000);
+    const t = setTimeout(() => {
+      retryTimers.delete(id);
+      const a = live.get(id);
+      if (!isLiveBuddy(a)) return;
+      if (busy.has(id)) { restartWaiting.add(id); recheck.add(id); } else runEvaluate(a, "agent");
+    }, delay);
+    t.unref?.();
+    retryTimers.set(id, t);
   }
 
   const stop = runner.subscribeEvents((ev) => {
@@ -455,6 +546,7 @@ export function startTokenWatcher({
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
       clearCooldownTimer(ev.agentId);
+      clearRetryTimer(ev.agentId);
       if (gone) reviveCappedPredecessor(gone, true);
     }
     if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
@@ -471,8 +563,9 @@ export function startTokenWatcher({
     for (const agent of agents) {
       if (!agent?.id) continue;
       live.set(agent.id, agent);
-      if (agent.archivedAt || agent.status === "closed" || agent.labels?.["vs.restarted-into"] || effectiveAgentRole(agent) !== "brainstorm") {
+      if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);
+        clearRetryTimer(agent.id);
       }
       reviveCappedPredecessor(agent, false);
       if (busy.has(agent.id)) {
@@ -493,6 +586,8 @@ export function startTokenWatcher({
     briefTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);
     cooldownTimers.clear();
+    for (const t of retryTimers.values()) clearTimeout(t);
+    retryTimers.clear();
     return stop();
   };
   return { stop: stopAll, evaluate, coordinator: coord, workerGuard: workers };
