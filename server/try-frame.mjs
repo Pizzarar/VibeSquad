@@ -295,7 +295,7 @@ export function isTryFrameAssetRequest(req) {
     try {
       next = decodeURIComponent(cur);
     } catch {
-      return true;
+      return false;
     }
     if (next === cur) return true;
     if (hasUnsafeSubPath(next) || next.split("/").length !== cur.split("/").length) return false;
