@@ -201,3 +201,52 @@ test("B (idea-3624, idea-3625, idea-3435): manual-only, off, and UX Review with 
   assert.equal(rUx.route?.provider, "claude");
   assert.equal(rUx.route?.crossLine?.family, "claude");
 });
+
+// ---------------------------------------------------------------------------
+// Group C: Mechanical review fallback (idea-3451) & already-fixed 2920/2937
+// ---------------------------------------------------------------------------
+test("C (idea-3451): stakes=mechanical Review reaches same-family fallback when remaining peers have no cheap rung and are capped at mid", () => {
+  const crossLines = {
+    claude: { models: ["haiku"], records: [["haiku"]], modelsKnown: true },
+    gemini: { models: [], records: [], modelsKnown: false },
+    codex: { models: [], records: [], modelsKnown: false },
+    kimi: { models: [], records: [], modelsKnown: false },
+  };
+  const uAllCapped = [...REVIEW_PEERS.map(exhausted), exhausted("agy-claude")];
+  const qMech = quotaSnapshot(uAllCapped, [], { role: "review", stakes: "mechanical", now, ignoreDiskCaps: true });
+  const rMech = roleSpawnProfile("Review", {
+    ...qMech, usageList: uAllCapped, now, stakes: "mechanical",
+    writerFamilies: ["claude", "gemini", "codex", "kimi"], crossLines,
+  });
+  assert.equal(rMech.reviewWaits ?? null, null, `mechanical should fall back: ${JSON.stringify(rMech.reviewWaits)}`);
+  assert.equal(rMech.route?.provider, "claude");
+  assert.equal(rMech.route?.model, "claude-sonnet-5-5");
+  assert.equal(rMech.route?.crossLine?.mode, "cross");
+
+  // Negative: when grok-sub is UP at mid (no cheap rung), an explicit pin into writer's family at stakes=mechanical is STILL refused.
+  const uGrokUp = [open("grok-sub"), ...REVIEW_PEERS.filter((p) => p !== "grok-sub").map(exhausted), exhausted("agy-claude")];
+  const qGrokUp = quotaSnapshot(uGrokUp, [], { role: "review", stakes: "mechanical", now, ignoreDiskCaps: true });
+  const rPinRefused = roleSpawnProfile("Review", {
+    ...qGrokUp, usageList: uGrokUp, now, stakes: "mechanical",
+    override: { provider: "claude", model: "claude-sonnet-5-5" },
+    writerFamilies: ["claude"], claudeCross: crossLines.claude,
+  });
+  assert.equal(rPinRefused.profile, null);
+  assert.equal(rPinRefused.reviewWaits?.kind, "pinned");
+  assert.match(crossLineBlocker({ family: "claude", writers: ["claude"], caps: REVIEW_PEERS.filter((p) => p !== "grok-sub"), stakes: "mechanical", role: "review" }), /^uncapped:grok-sub/);
+});
+
+test("C (idea-2920, idea-2937): already fixed — mechanical Claude writer admitted and mechanical Review steps up to grok-sub", () => {
+  const uGrokUp = [open("grok-sub"), ...REVIEW_PEERS.filter((p) => p !== "grok-sub").map(exhausted), exhausted("agy-claude")];
+  const elig = eligibleReviewersForWriter("claude", { stakes: "mechanical", usageList: uGrokUp, now });
+  assert.equal(elig.reason, "");
+  assert.ok(elig.eligible.some((e) => e.pool === "grok-sub"));
+
+  const adm = writerReviewAdmission("claude", { stakes: "mechanical", usageList: uGrokUp, now });
+  assert.equal(adm.reason, "");
+
+  const qRev = quotaSnapshot(uGrokUp, [], { role: "review", stakes: "mechanical", now, ignoreDiskCaps: true });
+  const rRev = roleSpawnProfile("Review", { ...qRev, usageList: uGrokUp, now, stakes: "mechanical", writerFamilies: ["claude"] });
+  assert.equal(rRev.reviewWaits ?? null, null);
+  assert.equal(rRev.route?.provider, "grok-sub");
+});

@@ -1170,9 +1170,17 @@ export function crossLineBlocker({ waived = false, family = "", writers = [], wr
   // idea-3379/3369: only routes with an active rung for this role and tier count as an independent reviewer that is up.
   // idea-3216: for unpinned non-tierA-security reviews, a lease-reserved peer (at headroom limit) is not currently up.
   const scope = { ...(role ? { role } : {}), ...(chain ? { chain } : {}), ...(ladder ? { ladder } : {}), ...(routingModes ? { routingModes } : {}) };
-  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid", scope)
+  const tier = stakesTier(stakes) ?? "mid";
+  const open = crossCapFamilies(fam, tier, scope)
     .filter((f) => !disabled.has(f) && !capped.has(f) && !reservedSet.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
+  // idea-3451 / idea-2951: mechanical Review steps up from cheap to mid when no cheap route survives;
+  // check mid peers too so a same-family pin is still refused while an uncapped mid reviewer is up.
+  if (tier === "cheap") {
+    const stepUpOpen = crossCapFamilies(fam, "mid", scope)
+      .filter((f) => !disabled.has(f) && !capped.has(f) && !reservedSet.has(f));
+    if (stepUpOpen.length) return `uncapped:${stepUpOpen.join("+")}`;
+  }
   return "";
 }
 /**

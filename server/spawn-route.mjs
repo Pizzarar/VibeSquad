@@ -424,21 +424,10 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     }
     return { kind, writer: writers, pinned: "", ...waits };
   };
-  // A fully disabled independent chain can still qualify for the existing
-  // cross-line verdict. Never return a disabled route as the all-capped pick.
-  let earlyPairRoute = null;
-  if (!route?.provider && !weakestTierAReviewPin && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
-    if (writers.length && !explicit) {
-      if (pairWriters && Array.isArray(rule.pair) && rule.pair.length) {
-        earlyPairRoute = pairRoute({ pair: rule.pair, writers: pairWriters, writersUnresolved, stakes, roleTier: found.role.tier, rungs, base, table, found, caps: capList });
-      }
-      if (!earlyPairRoute) {
-        return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: independentReviewWait(route?.spill?.exclusions) };
-      }
-      route = earlyPairRoute;
-    } else {
-      return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route?.spill?.nextResetAt ?? null }) };
-    }
+  // A fully disabled or rung-less independent chain can still qualify for
+  // pair or cross-line verdicts below. Never return a disabled route as the all-capped pick.
+  if (!route?.provider && !weakestTierAReviewPin && !(writers.length && !explicit) && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
+    return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}, "all-capped", { nextResetAt: route?.spill?.nextResetAt ?? null }) };
   }
   let explicitCapped = false;
   let applied = unavailableOverride ? { provider: ovProvider, model: ovModel, hopped: true, modelDropped, refused: false } : null;
@@ -485,9 +474,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       explicit && pairWriters && landed && pairWriters.includes(landed) &&
       (!ovModel || pairWriters.includes(reviewFamilyOf(ovProvider, ovModel))),
     );
-    if (earlyPairRoute) {
-      // Already selected via pairRoute when independent chain was empty.
-    } else if (explicitPair) {
+    if (explicitPair) {
       const pv = pairReviewVerdict({ family: landed, reviewerModel: route.model, writers: pairWriters, writersUnresolved, stakes });
       if (pv.ok) {
         route = { ...route, pairReview: { family: landed, reviewer: pv.reviewer, mode: "pair", model: route.model, writers: [...pairWriters] } };
