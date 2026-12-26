@@ -3186,6 +3186,8 @@ export function Timeline({
   const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
   const pendingBackstageAnchorRef = useRef<{ key: string; offset: number } | null>(null);
   const backstageBasePadTopRef = useRef<number | null>(null);
+  const backstageAddedPadRef = useRef(0);
+  const backstageAnchorKeyRef = useRef<string | null>(null);
   const clearBackstageAnchor = (el: HTMLDivElement | null) => {
     if (el?.dataset.backstageAnchored) {
       delete el.dataset.backstageAnchored;
@@ -3193,6 +3195,38 @@ export function Timeline({
       el.style.paddingTop = "";
     }
     backstageBasePadTopRef.current = null;
+    backstageAddedPadRef.current = 0;
+    backstageAnchorKeyRef.current = null;
+  };
+  const releaseBackstageAnchorIfOutgrown = (el: HTMLDivElement, allowTrim = false) => {
+    if (!el.dataset.backstageAnchored) return;
+    const added = backstageAddedPadRef.current;
+    const unpaddedHeight = el.scrollHeight - added;
+    if (unpaddedHeight > el.clientHeight && el.scrollTop >= added) {
+      const prevTop = el.scrollTop;
+      clearBackstageAnchor(el);
+      el.scrollTop = Math.max(0, prevTop - added);
+      return;
+    }
+    if (allowTrim && unpaddedHeight > el.clientHeight && el.scrollTop === 0 && added > 0 && backstageAnchorKeyRef.current) {
+      const btn = Array.from(el.querySelectorAll<HTMLElement>("[data-backstage-key]"))
+        .find((node) => node.dataset.backstageKey === backstageAnchorKeyRef.current);
+      if (btn) {
+        const btnBottom = btn.getBoundingClientRect().bottom - el.getBoundingClientRect().top;
+        if (btnBottom > el.clientHeight) {
+          const trim = Math.min(added, btnBottom - el.clientHeight);
+          const nextAdded = added - trim;
+          if (nextAdded <= 0) clearBackstageAnchor(el);
+          else {
+            const basePad = backstageBasePadTopRef.current ?? 0;
+            backstageAddedPadRef.current = nextAdded;
+            el.style.paddingTop = `${basePad + nextAdded}px`;
+          }
+          const afterBottom = btn.getBoundingClientRect().bottom - el.getBoundingClientRect().top;
+          if (afterBottom > el.clientHeight) el.scrollTop += afterBottom - el.clientHeight;
+        }
+      }
+    }
   };
   useEffect(() => {
     clearBackstageAnchor(timelineRef.current);
@@ -3203,30 +3237,50 @@ export function Timeline({
     const el = timelineRef.current;
     if (!anchor || !el) return;
     pendingBackstageAnchorRef.current = null;
+    // Clear any previous synthetic anchor styles before measuring so old styles never carry across toggles.
+    const prevAdded = el.dataset.backstageAnchored ? backstageAddedPadRef.current : 0;
+    const prevScrollTop = el.scrollTop;
+    clearBackstageAnchor(el);
+    if (prevAdded > 0) el.scrollTop = Math.max(0, prevScrollTop - prevAdded);
     const btn = Array.from(el.querySelectorAll<HTMLElement>("[data-backstage-key]"))
       .find((node) => node.dataset.backstageKey === anchor.key);
-    if (btn) {
+    if (expandedBackstage.size === 0) {
+      if (el.scrollHeight <= el.clientHeight) {
+        el.scrollTop = 0;
+      } else if (btn) {
+        const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        el.scrollTop = Math.max(0, el.scrollTop + (nextTop - anchor.offset));
+      }
+    } else if (btn) {
       const nextTop = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
       const targetScroll = el.scrollTop + (nextTop - anchor.offset);
       if (targetScroll >= 0) {
         el.scrollTop = targetScroll;
       } else {
         // Short bottom-aligned timelines cannot scroll negative; switch to flex-start and pad the top to keep the toggle pinned.
-        if (backstageBasePadTopRef.current === null) {
-          backstageBasePadTopRef.current = parseFloat(getComputedStyle(el).paddingTop) || 0;
-        }
-        const basePad = backstageBasePadTopRef.current;
-        el.dataset.backstageAnchored = "1";
+        const basePad = parseFloat(getComputedStyle(el).paddingTop) || 0;
         el.style.justifyContent = "flex-start";
         el.style.paddingTop = `${basePad}px`;
         el.scrollTop = 0;
         const topFromStart = btn.getBoundingClientRect().top - el.getBoundingClientRect().top;
         const neededPad = Math.max(0, anchor.offset - topFromStart);
-        el.style.paddingTop = `${basePad + neededPad}px`;
+        if (neededPad > 0) {
+          el.dataset.backstageAnchored = "1";
+          el.style.paddingTop = `${basePad + neededPad}px`;
+          backstageBasePadTopRef.current = basePad;
+          backstageAddedPadRef.current = neededPad;
+          backstageAnchorKeyRef.current = anchor.key;
+        } else {
+          el.style.justifyContent = "";
+          el.style.paddingTop = "";
+        }
       }
     }
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-    pinned.current = near;
+    const added = el.dataset.backstageAnchored ? backstageAddedPadRef.current : 0;
+    const unpaddedGap = el.scrollHeight - added - el.scrollTop - el.clientHeight;
+    const actualGap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = added > 0 ? actualGap < 60 : unpaddedGap < 60;
+    pinned.current = added > 0 ? false : near;
     setIsPinned((p) => (p === near ? p : near));
   }, [expandedBackstage]);
   const [agentTrafficOpen, setAgentTrafficOpen] = useState(false);
@@ -3363,12 +3417,22 @@ export function Timeline({
   const stickToBottom = () => {
     const el = timelineRef.current;
     if (!el || !el.offsetParent) return;
+    const prevHeight = seenHeight.current;
+    const shrunk = prevHeight > 0 && el.clientHeight < prevHeight;
     seenHeight.current = el.clientHeight;
     if (pendingRevealRef.current.size > 0) {
       revealPendingNow(el);
       return;
     }
     if (pendingPrependRef.current) return;
+    if (el.dataset.backstageAnchored) {
+      releaseBackstageAnchorIfOutgrown(el, shrunk);
+      if (el.dataset.backstageAnchored) {
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (gap >= 60) setIsPinned((p) => (p ? false : p));
+        return;
+      }
+    }
     if (pinned.current) el.scrollTop = el.scrollHeight;
   };
   useLayoutEffect(() => {
@@ -3888,8 +3952,19 @@ export function Timeline({
           const shrunk = mock && pinned.current && el.clientHeight < seenHeight.current;
           seenHeight.current = el.clientHeight;
           if (shrunk) { stickToBottom(); return; }
-          const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-          pinned.current = near;
+          releaseBackstageAnchorIfOutgrown(el);
+          const actualGap = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const near = actualGap < 60;
+          if (el.dataset.backstageAnchored) {
+            if (near && actualGap <= 2) {
+              clearBackstageAnchor(el);
+              pinned.current = true;
+            } else {
+              pinned.current = false;
+            }
+          } else {
+            pinned.current = near;
+          }
           setIsPinned((p) => (p === near ? p : near));
           // Scrolling up near the top lazily loads older pages / earlier handoff leads.
           if (!near && el.scrollTop < 120 && el.scrollHeight > el.clientHeight + 60 && hasMore && !loadingMore) {

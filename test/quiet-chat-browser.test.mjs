@@ -580,5 +580,140 @@ test("One Chat keeps owner & unresolved wake visible, folds agent turns & owner:
         await page.close?.();
       });
     }
+
+    // Short-chat backstage resting position: open+reply+close, open+grow-past-view, open+close+open, resize while open (1440 & 390)
+    for (const [width, height, label] of [[1440, 900, "desktop-1440"], [390, 844, "phone-390"]]) {
+      await t.test(`short-chat-anchor-lifecycle-${label}`, async () => {
+        const { page } = await openPage({
+          url: null,
+          contextOptions: { viewport: { width, height }, colorScheme: "dark", hasTouch: width <= 600 },
+          initScript: makeInit("dark", "default"),
+          routeHandlers: routes,
+        });
+        await page.goto(baseUrl + (width <= 600 ? "/?team=vibesquad" : "/?team=vibesquad&focus=needs-you"));
+        const scope = width <= 600
+          ? page.getByTestId("phone-cockpit")
+          : page.getByRole("region", { name: "Overlord chat" });
+        if (width <= 600) {
+          await scope.waitFor();
+          const chatTab = page.getByRole("tab", { name: /^Chat/ });
+          if (await chatTab.count()) await chatTab.first().click();
+        }
+        const toggle = scope.locator(".tl-backstage-toggle").last();
+        await toggle.waitFor({ timeout: 20_000 });
+        await page.waitForTimeout(200);
+
+        const snap = () => toggle.evaluate((el) => {
+          const sc = el.closest(".timeline");
+          return {
+            top: el.getBoundingClientRect().top - (sc?.getBoundingClientRect().top ?? 0),
+            bottom: el.getBoundingClientRect().bottom - (sc?.getBoundingClientRect().top ?? 0),
+            scrollTop: sc?.scrollTop ?? 0,
+            scrollHeight: sc?.scrollHeight ?? 0,
+            clientHeight: sc?.clientHeight ?? 0,
+            anchored: sc?.dataset.backstageAnchored ?? "",
+            inlineJustify: sc?.style.justifyContent ?? "",
+            inlinePadTop: sc?.style.paddingTop ?? "",
+            gap: (sc?.scrollHeight ?? 0) - (sc?.scrollTop ?? 0) - (sc?.clientHeight ?? 0),
+            expanded: el.getAttribute("aria-expanded"),
+          };
+        });
+        const emitOwnerReply = async (seqStart, text) => {
+          const ts = new Date().toISOString();
+          await page.evaluate(({ seqStart, text, ts }) => {
+            window.emitRunner({
+              kind: "timeline",
+              agentId: "rn-overlord",
+              event: { type: "output", text, seq: seqStart, ts: Date.now() },
+            });
+            window.emitRunner({
+              kind: "timeline",
+              agentId: "rn-overlord",
+              event: { type: "turn_done", seq: seqStart + 1, ts: Date.now() },
+            });
+          }, { seqStart, text, ts });
+          await page.waitForTimeout(150);
+        };
+        const tapToggle = async () => {
+          if (width <= 600) await toggle.tap(); else await toggle.click();
+          await page.waitForTimeout(200);
+        };
+
+        // 1. Open, close, open again: no stale styles carried across openings, <= 2px movement
+        const init = await snap();
+        assert.ok(init.gap <= 2, `initial short chat must rest at bottom (${label}, gap=${init.gap})`);
+        await tapToggle();
+        const open1 = await snap();
+        assert.equal(open1.expanded, "true");
+        assert.ok(Math.abs(open1.top - init.top) <= 2, `open1 moved toggle (${label}: ${init.top} -> ${open1.top})`);
+        await tapToggle();
+        const closed1 = await snap();
+        assert.equal(closed1.expanded, "false");
+        assert.equal(closed1.anchored, "", `anchor must clear on close (${label})`);
+        assert.equal(closed1.inlineJustify, "", `inline justify-content must clear on close (${label})`);
+        assert.equal(closed1.inlinePadTop, "", `inline padding-top must clear on close (${label})`);
+        assert.ok(Math.abs(closed1.top - init.top) <= 2, `close1 moved toggle (${label}: ${init.top} -> ${closed1.top})`);
+        assert.ok(closed1.gap <= 2, `chat must rest at bottom after close1 (${label}, gap=${closed1.gap})`);
+        await tapToggle();
+        const open2 = await snap();
+        assert.equal(open2.expanded, "true");
+        assert.ok(Math.abs(open2.top - init.top) <= 2, `open2 moved toggle (${label}: ${init.top} -> ${open2.top})`);
+        assert.equal(open2.inlinePadTop, open1.inlinePadTop, `open2 must not carry stale padding (${label}: ${open1.inlinePadTop} vs ${open2.inlinePadTop})`);
+
+        // 2. While open, receive a new reply -> view must not jump; then close -> rests at bottom with no gap
+        const beforeReply = await snap();
+        await emitOwnerReply(200, "Fresh reply while the agent run is open.");
+        const afterReplyOpen = await snap();
+        assert.ok(
+          Math.abs(afterReplyOpen.top - beforeReply.top) <= 2,
+          `streaming reply moved toggle while open (${label}: ${beforeReply.top} -> ${afterReplyOpen.top})`,
+        );
+        await tapToggle();
+        const closedAfterReply = await snap();
+        assert.equal(closedAfterReply.expanded, "false");
+        assert.equal(closedAfterReply.anchored, "", `anchor must clear on close after reply (${label})`);
+        assert.equal(closedAfterReply.inlineJustify, "", `inline justify-content must clear on close after reply (${label})`);
+        assert.equal(closedAfterReply.inlinePadTop, "", `inline padding-top must clear on close after reply (${label})`);
+        assert.ok(closedAfterReply.gap <= 2, `chat must rest at bottom after close+reply (${label}, gap=${closedAfterReply.gap})`);
+
+        // 3. Resize while open (shorter then taller) -> toggle stays within viewport and clears on close
+        await tapToggle();
+        const beforeResize = await snap();
+        assert.equal(beforeResize.expanded, "true");
+        await page.setViewportSize({ width, height: width <= 600 ? 520 : 480 });
+        await page.waitForTimeout(200);
+        const shorter = await snap();
+        assert.ok(shorter.bottom <= shorter.clientHeight + 2, `toggle clipped below shorter viewport (${label}: bottom=${shorter.bottom}, clientHeight=${shorter.clientHeight})`);
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(200);
+        await tapToggle();
+        const closedAfterResize = await snap();
+        assert.equal(closedAfterResize.anchored, "", `anchor must clear on close after resize (${label})`);
+        assert.equal(closedAfterResize.inlinePadTop, "", `inline padding-top must clear on close after resize (${label})`);
+        assert.ok(closedAfterResize.gap <= 2, `chat must rest at bottom after resize+close (${label}, gap=${closedAfterResize.gap})`);
+
+        // 4. Open, then grow past the view -> scrolling past added padding releases dead top padding
+        await tapToggle();
+        const openBeforeGrow = await snap();
+        for (let k = 0; k < 10; k++) {
+          await emitOwnerReply(220 + k * 2, `Growth line ${k}: enough text to outgrow the chat viewport cleanly and force scrolling.`);
+        }
+        const afterGrow = await snap();
+        assert.ok(
+          Math.abs(afterGrow.top - openBeforeGrow.top) <= 2,
+          `growing replies moved toggle while open (${label}: ${openBeforeGrow.top} -> ${afterGrow.top})`,
+        );
+        await toggle.evaluate((el) => {
+          const sc = el.closest(".timeline");
+          if (sc) sc.scrollTop = sc.scrollHeight;
+        });
+        await page.waitForTimeout(200);
+        const afterScrollPast = await snap();
+        assert.equal(afterScrollPast.anchored, "", `scrolling past outgrown content must clear anchor (${label})`);
+        assert.equal(afterScrollPast.inlinePadTop, "", `scrolling past outgrown content must clear padding-top (${label})`);
+        assert.equal(afterScrollPast.inlineJustify, "", `scrolling past outgrown content must clear justify-content (${label})`);
+        await page.close?.();
+      });
+    }
   });
 });
