@@ -276,11 +276,19 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
 
         const failed = frame.getByTestId("tl-pending-failed");
         await failed.waitFor({ timeout: 5_000 });
+        assert.match(await failed.getByRole("alert").innerText(), /Not sent: demo: connection dropped/);
         assert.equal(await frame.getByTestId("send-error").count(), 0, "demo failed bubble must suppress duplicate send-error banner");
         assert.equal(await ta.inputValue(), "", "demo failed send must keep draft in Retry bubble");
         assert.equal(await ta.getAttribute("placeholder"), "Message is in Retry above");
         assert.equal(await sendBtn.isDisabled(), true);
         assert.equal(inputPosts.length, 0, "demo failed send must not hit /input");
+
+        const retryBtn = failed.getByRole("button", { name: "Retry", exact: true });
+        const dismissBtn = failed.getByRole("button", { name: "Dismiss", exact: true });
+        const retryBox = await retryBtn.boundingBox();
+        const dismissBox = await dismissBtn.boundingBox();
+        assert.ok(retryBox && retryBox.width >= 43.5 && retryBox.height >= 43.5, `demo Retry target < 44px: ${JSON.stringify(retryBox)}`);
+        assert.ok(dismissBox && dismissBox.width >= 43.5 && dismissBox.height >= 43.5, `demo Dismiss target < 44px: ${JSON.stringify(dismissBox)}`);
 
         if (SHOTS_DIR) {
           mkdirSync(SHOTS_DIR, { recursive: true });
@@ -288,22 +296,45 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         }
 
         // Retry succeeds in demo mode and removes the bubble without leaving Sending… stuck.
-        await failed.getByRole("button", { name: "Retry", exact: true }).tap();
-        await page.waitForTimeout(150);
+        await retryBtn.tap();
+        await page.waitForFunction(() => {
+          const root = document.querySelector('[data-testid="phone-mock-chat"]');
+          if (!root) return false;
+          const taEl = root.querySelector("textarea");
+          return !root.querySelector('[data-testid="tl-pending-failed"]')
+            && !root.querySelector('[data-testid="tl-pending-pending"]')
+            && taEl?.getAttribute("placeholder") === "Steer Overlord";
+        }, undefined, { timeout: 5_000 });
         assert.equal(await frame.getByTestId("tl-pending-failed").count(), 0);
         assert.equal(await frame.getByTestId("tl-pending-pending").count(), 0);
         assert.equal(await ta.getAttribute("placeholder"), "Steer Overlord");
+        assert.equal(await ta.inputValue(), "");
         assert.equal(inputPosts.length, 0, "demo Retry must not hit /input");
 
-        // Dismiss path also clears the failed bubble and placeholder hint.
+        // Send stays disabled while empty (draftEmpty in Composer.tsx), and is re-enabled once the user types.
+        assert.equal(await sendBtn.isDisabled(), true, "Send button stays disabled while composer is empty");
         await ta.fill("Demo dismiss message");
+        assert.equal(await sendBtn.isDisabled(), false, "Send button must be enabled after Retry once user types");
+
+        // Dismiss path clears the failed bubble and placeholder hint while keeping draft cleared
+        // (AgentDrawer.tsx intentionally does not restore draft on phone chat so Retry + Send cannot double-send).
         await sendBtn.tap();
         await failed.waitFor({ timeout: 5_000 });
         assert.equal(await ta.getAttribute("placeholder"), "Message is in Retry above");
-        await failed.getByRole("button", { name: "Dismiss", exact: true }).tap();
-        await page.waitForTimeout(100);
+        assert.equal(await ta.inputValue(), "");
+        await dismissBtn.tap();
+        await page.waitForFunction(() => {
+          const root = document.querySelector('[data-testid="phone-mock-chat"]');
+          if (!root) return false;
+          const taEl = root.querySelector("textarea");
+          return !root.querySelector('[data-testid="tl-pending-failed"]')
+            && !root.querySelector('[data-testid="tl-pending-pending"]')
+            && taEl?.getAttribute("placeholder") === "Steer Overlord";
+        }, undefined, { timeout: 5_000 });
         assert.equal(await frame.getByTestId("tl-pending-failed").count(), 0);
+        assert.equal(await frame.getByTestId("tl-pending-pending").count(), 0);
         assert.equal(await ta.getAttribute("placeholder"), "Steer Overlord");
+        assert.equal(await ta.inputValue(), "", "Dismiss must keep draft cleared (not restored)");
         await page.close();
 
         // Plain ?demo=1 (without demoFailSend) keeps no-op send behavior.
@@ -314,8 +345,13 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         await plainFrame.waitFor();
         await plainFrame.locator("textarea").fill("Plain demo message");
         await plainFrame.locator(".shell-v2-chat-send").tap();
-        await plain.page.waitForTimeout(150);
+        await plain.page.waitForFunction(() => {
+          const taEl = document.querySelector('[data-testid="phone-mock-chat"] textarea');
+          return Boolean(taEl && taEl.value === "");
+        }, undefined, { timeout: 5_000 });
+        await plain.page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         assert.equal(await plainFrame.getByTestId("tl-pending-failed").count(), 0);
+        assert.equal(await plainFrame.getByTestId("tl-pending-pending").count(), 0);
         assert.equal(await plainFrame.getByTestId("send-error").count(), 0);
         await plain.page.close();
       });
