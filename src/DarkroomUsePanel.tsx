@@ -604,7 +604,7 @@ function TrashConfirmDialog({
           <p className="dr-use-warning-text">{body}</p>
           {usage && usage.usedBy.length > 0 && <UsageMatchList items={usage.usedBy} label="Used in" max={6} />}
           {usage && usage.possibleUses.length > 0 && <UsageMatchList items={usage.possibleUses} label="Possible matches" max={4} />}
-          {usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0) && (
+          {usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0 || incomplete) && (
             <p className="dr-use-note dr-use-runtime-note" data-testid="dr-usage-runtime-note">{RUNTIME_NAME_NOTE}</p>
           )}
           {error && <ErrorWithDetails error={error} testId="dr-trash-warn-error" />}
@@ -629,7 +629,7 @@ function TrashConfirmDialog({
   );
 }
 
-export type TrashListStatus = "idle" | "loading" | "loaded" | "error";
+export type TrashListStatus = "idle" | "loading" | "loaded" | "error" | "unavailable";
 
 /** Modal drawer for viewing, restoring, and permanently emptying Darkroom Trash entries. */
 export function DarkroomTrashDrawer({
@@ -641,6 +641,7 @@ export function DarkroomTrashDrawer({
   onCountChange,
   onEmptied,
   onListLoaded,
+  onFetchStart,
   onUnknownRefresh,
 }: {
   open: boolean;
@@ -650,7 +651,8 @@ export function DarkroomTrashDrawer({
   onChanged: (message: string, restored?: { source: string; path: string }, opts?: { skipBanner?: boolean }) => void;
   onCountChange?: (count: number) => void;
   onEmptied?: (emptied: Array<{ source: string; id: string }>) => void;
-  onListLoaded?: (result: TrashListResult) => void;
+  onListLoaded?: (result: TrashListResult, reqCwd: string, reqId?: number) => void;
+  onFetchStart?: () => number;
   onUnknownRefresh?: () => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -684,6 +686,7 @@ export function DarkroomTrashDrawer({
       else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
     const reqId = ++reqSeqRef.current;
+    const globalSeq = onFetchStart?.();
     const reqCwd = cwd;
     setLoading(true);
     if (!opts?.preserveError) setError(null);
@@ -692,7 +695,7 @@ export function DarkroomTrashDrawer({
       if (ac.signal.aborted || reqSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return null;
       setData(result);
       onCountChange?.(result.count);
-      onListLoaded?.(result);
+      onListLoaded?.(result, reqCwd, globalSeq);
       return opts?.returnResult ? result : null;
     } catch (err) {
       if (ac.signal.aborted || reqSeqRef.current !== reqId || currentCwdRef.current !== reqCwd) return null;
@@ -706,7 +709,7 @@ export function DarkroomTrashDrawer({
         setLoading(false);
       }
     }
-  }, [cwd, onCountChange, onListLoaded]);
+  }, [cwd, onCountChange, onListLoaded, onFetchStart]);
 
   // Reset immediately when project switches so old project data never leaks or accepts late replies.
   useEffect(() => {
@@ -774,6 +777,13 @@ export function DarkroomTrashDrawer({
       if (currentCwdRef.current !== reqCwd) return;
       const name = fileBaseName(entry.originalRelPath);
       const msg = `Restored ${name}.`;
+      setData((cur) => {
+        if (!cur) return cur;
+        const kept = cur.items.filter((item) => !(item.source === entry.source && item.id === entry.id));
+        if (kept.length === cur.items.length) return cur;
+        const keptBytes = kept.reduce((sum, item) => sum + item.bytes, 0);
+        return { ...cur, items: kept, count: kept.length, totalBytes: keptBytes };
+      });
       setNotice(msg);
       onChanged(msg, { source: entry.source, path: entry.originalRelPath });
       await load();
@@ -977,6 +987,11 @@ export function DarkroomTrashDrawer({
                         <span className="dr-trash-item-meta">
                           {sourcePlainLabel(entry.source)} · {formatFileSize(entry.bytes)} · {formatTrashTimeEt(entry.deletedAt)}
                         </span>
+                        {entry.liveExists && (
+                          <span className="dr-trash-item-note" data-testid="dr-trash-item-live-exists">
+                            A newer file is at this path.
+                          </span>
+                        )}
                         {wasSkipped && (
                           <span className="dr-trash-item-skipped" data-testid="dr-trash-item-skipped">
                             Couldn't read. Still here.
@@ -1061,6 +1076,7 @@ export function DarkroomUsePanel({
   onClearApplyResult,
   onOpenTrash,
   onTrashListLoaded,
+  onTrashFetchStart,
   onTrashMoved,
   onTrashRestored,
   onTrashUnknown,
@@ -1079,7 +1095,8 @@ export function DarkroomUsePanel({
   onStartApply: (source: string, assetPath: string, targetPath: string) => void;
   onClearApplyResult: (key: string) => void;
   onOpenTrash: () => void;
-  onTrashListLoaded?: (result: TrashListResult) => void;
+  onTrashListLoaded?: (result: TrashListResult, reqCwd: string, reqId?: number) => void;
+  onTrashFetchStart?: () => number;
   onTrashMoved: (entry: TrashEntry, asset: BoardAsset, message: string, opts?: { fromRefresh?: boolean }) => void;
   onTrashRestored: (source: string, path: string, message: string, opts?: { fromRefresh?: boolean }) => void;
   onTrashUnknown?: () => void;
@@ -1091,9 +1108,11 @@ export function DarkroomUsePanel({
     ? asset.path
     : asset.manifest?.promotedTo ?? "";
   const hasTrashRecord = Boolean(trashedEntry);
-  const isGhostPruned = isTrashed && !hasTrashRecord && trashListStatus === "loaded";
-  const isTrashChecking = isTrashed && !hasTrashRecord && (trashListStatus === "loading" || trashListStatus === "idle");
-  const isTrashLookupFailed = isTrashed && !hasTrashRecord && trashListStatus === "error";
+  const trashUnavailable = trashListStatus === "unavailable" || !canSend || demo;
+  const isGhostPruned = isTrashed && !hasTrashRecord && !trashUnavailable && trashListStatus === "loaded";
+  const isTrashChecking = isTrashed && !hasTrashRecord && !trashUnavailable && (trashListStatus === "loading" || trashListStatus === "idle");
+  const isTrashLookupFailed = isTrashed && !hasTrashRecord && !trashUnavailable && trashListStatus === "error";
+  const isTrashUnavailable = isTrashed && !hasTrashRecord && trashUnavailable;
   const canScan = Boolean(scanPath) && !isTrashed && !demo;
   const applyKey = `${cwd}\0${source}\0${asset.path}`;
   const currentApplyJob = applyJob?.key === applyKey ? applyJob : null;
@@ -1109,22 +1128,60 @@ export function DarkroomUsePanel({
   const [usageAttempt, setUsageAttempt] = useState(0);
 
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [applyOpen, setApplyOpen] = useState(false);
-  const [warnOpen, setWarnOpen] = useState(false);
+  const [applyOpenKey, setApplyOpenKey] = useState<string | null>(null);
+  const [warnOpenKey, setWarnOpenKey] = useState<string | null>(null);
   const [trashingKeys, setTrashingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [restoringKeys, setRestoringKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [restoredMsg, setRestoredMsg] = useState("");
+  const [restoredMsgByKey, setRestoredMsgByKey] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [trashErrByKey, setTrashErrByKey] = useState<ReadonlyMap<string, { error: FriendlyError; origin: "panel" | "warn" }>>(() => new Map());
   const [checkedByKey, setCheckedByKey] = useState<ReadonlyMap<string, CheckedTrashState>>(() => new Map());
   const trashingKeysRef = useRef(new Set<string>());
   const restoringKeysRef = useRef(new Set<string>());
+  const trashFetchSeqRef = useRef(0);
+  const trashFetchControllersRef = useRef(new Set<AbortController>());
+  const actionSeqByKeyRef = useRef(new Map<string, number>());
   const currentCwdRef = useRef(cwd);
   currentCwdRef.current = cwd;
 
+  const applyOpen = applyOpenKey === applyKey;
+  const warnOpen = warnOpenKey === applyKey;
   const trashing = trashingKeys.has(applyKey);
   const restoring = restoringKeys.has(applyKey);
+  const restoredMsg = restoredMsgByKey.get(applyKey) ?? "";
   const trashErr = trashErrByKey.get(applyKey) ?? null;
   const checkedState = checkedByKey.get(applyKey) ?? null;
+
+  const nextKeyActionSeq = useCallback((key: string) => {
+    const next = (actionSeqByKeyRef.current.get(key) ?? 0) + 1;
+    actionSeqByKeyRef.current.set(key, next);
+    return next;
+  }, []);
+
+  const abortPanelTrashFetches = useCallback(() => {
+    trashFetchSeqRef.current += 1;
+    for (const ac of trashFetchControllersRef.current) ac.abort();
+    trashFetchControllersRef.current.clear();
+  }, []);
+
+  const fetchGuardedTrash = useCallback(async (reqCwd: string): Promise<TrashListResult | null> => {
+    const ac = new AbortController();
+    trashFetchControllersRef.current.add(ac);
+    const reqId = ++trashFetchSeqRef.current;
+    const globalSeq = onTrashFetchStart?.();
+    try {
+      const result = await fetchDarkroomTrash(reqCwd, ac.signal);
+      if (ac.signal.aborted || currentCwdRef.current !== reqCwd) return null;
+      if (trashFetchSeqRef.current === reqId) {
+        onTrashListLoaded?.(result, reqCwd, globalSeq);
+      }
+      return result;
+    } catch (err) {
+      if (ac.signal.aborted || currentCwdRef.current !== reqCwd) return null;
+      throw err;
+    } finally {
+      trashFetchControllersRef.current.delete(ac);
+    }
+  }, [onTrashListLoaded, onTrashFetchStart]);
 
   const setKeyErr = useCallback((key: string, entry: { error: FriendlyError; origin: "panel" | "warn" } | null) => {
     setTrashErrByKey((current) => {
@@ -1146,19 +1203,38 @@ export function DarkroomUsePanel({
     });
   }, []);
 
+  const setKeyRestored = useCallback((key: string, msg: string) => {
+    setRestoredMsgByKey((current) => {
+      if (!msg && !current.has(key)) return current;
+      const next = new Map(current);
+      if (msg) next.set(key, msg);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
   const setPhoneDetailsOpen = useCallback((next: boolean) => {
     setDetailsOpen(next);
     onDetailsOpenChange?.(next);
   }, [onDetailsOpenChange]);
 
   useEffect(() => {
+    abortPanelTrashFetches();
+    actionSeqByKeyRef.current.clear();
     setTrashErrByKey(new Map());
     setCheckedByKey(new Map());
+    setRestoredMsgByKey(new Map());
+    setWarnOpenKey(null);
+    setApplyOpenKey(null);
     trashingKeysRef.current.clear();
     restoringKeysRef.current.clear();
     setTrashingKeys(new Set());
     setRestoringKeys(new Set());
-  }, [cwd]);
+  }, [cwd, abortPanelTrashFetches]);
+
+  useEffect(() => () => {
+    abortPanelTrashFetches();
+  }, [abortPanelTrashFetches]);
 
   useEffect(() => {
     setUsage(null);
@@ -1184,13 +1260,16 @@ export function DarkroomUsePanel({
     return () => ac.abort();
   }, [cwd, scanPath, canScan, usageAttempt]);
 
-  // Reset transient dialogs when switching picture (keep per-picture errors so background results stay honest).
+  // Reset transient dialogs when switching picture (keep per-picture banners/errors scoped so background results never bleed).
   useEffect(() => {
-    setWarnOpen(false);
-    setApplyOpen(false);
-    setRestoredMsg("");
+    const leavingKey = applyKey;
+    setWarnOpenKey(null);
+    setApplyOpenKey(null);
     setPhoneDetailsOpen(false);
-  }, [asset.path, source, cwd, setPhoneDetailsOpen]);
+    return () => {
+      setKeyRestored(leavingKey, "");
+    };
+  }, [applyKey, setPhoneDetailsOpen, setKeyRestored]);
 
   const folders = useMemo(() => {
     const set = new Set<string>();
@@ -1269,19 +1348,20 @@ export function DarkroomUsePanel({
     const reqAsset = asset;
     const reqName = assetName;
     const reqSource = source;
+    const actionSeq = nextKeyActionSeq(reqKey);
     trashingKeysRef.current.add(reqKey);
     setTrashingKeys((current) => new Set(current).add(reqKey));
     setKeyErr(reqKey, null);
     setKeyChecked(reqKey, null);
-    setRestoredMsg("");
+    setKeyRestored(reqKey, "");
     try {
       const { item } = await moveAssetToTrash(reqCwd, reqSource, reqAsset.path);
-      if (currentCwdRef.current !== reqCwd) return;
+      if (currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
       const message = `Moved ${reqName} to trash.`;
-      setWarnOpen(false);
+      setWarnOpenKey((cur) => cur === reqKey ? null : cur);
       onTrashMoved(item, reqAsset, message);
     } catch (err) {
-      if (currentCwdRef.current !== reqCwd) return;
+      if (currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
       const unconfirmed = !isConfirmedDarkroomRefusal(err);
       setKeyErr(reqKey, {
         error: toFriendlyError(err, unconfirmed ? TRASH_UNKNOWN_MSG : TRASH_FAIL_MSG, true),
@@ -1290,13 +1370,12 @@ export function DarkroomUsePanel({
       if (unconfirmed) {
         onTrashUnknown?.();
         try {
-          const refreshed = await fetchDarkroomTrash(reqCwd);
-          if (currentCwdRef.current !== reqCwd) return;
-          onTrashListLoaded?.(refreshed);
+          const refreshed = await fetchGuardedTrash(reqCwd);
+          if (!refreshed || currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
           const found = refreshed.items.find((item) => item.source === reqSource && item.originalRelPath === reqAsset.path);
           setKeyErr(reqKey, null);
           if (found) {
-            setWarnOpen(false);
+            setWarnOpenKey((cur) => cur === reqKey ? null : cur);
             setKeyChecked(reqKey, { kind: "in-trash", entry: found, message: "Checked: it is in Trash." });
             onTrashMoved(found, reqAsset, "Checked: it is in Trash.", { fromRefresh: true });
           } else {
@@ -1326,6 +1405,7 @@ export function DarkroomUsePanel({
     const reqName = assetName;
     const reqSource = source;
     const reqPath = asset.path;
+    const actionSeq = nextKeyActionSeq(reqKey);
     let targetEntry = trashedEntry;
     restoringKeysRef.current.add(reqKey);
     setRestoringKeys((current) => new Set(current).add(reqKey));
@@ -1333,29 +1413,28 @@ export function DarkroomUsePanel({
     setKeyChecked(reqKey, null);
     try {
       if (!targetEntry) {
-        let lookedUp: TrashListResult;
+        let lookedUp: TrashListResult | null;
         try {
-          lookedUp = await fetchDarkroomTrash(reqCwd);
+          lookedUp = await fetchGuardedTrash(reqCwd);
         } catch (err) {
-          if (currentCwdRef.current !== reqCwd) return;
+          if (currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
           setKeyErr(reqKey, {
             error: toFriendlyError(err, "Couldn't check Trash right now. Try again.", true),
             origin: "panel",
           });
           return;
         }
-        if (currentCwdRef.current !== reqCwd) return;
-        onTrashListLoaded?.(lookedUp);
+        if (!lookedUp || currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
         targetEntry = lookedUp.items.find((item) => item.source === reqSource && item.originalRelPath === reqPath) ?? null;
         if (!targetEntry) return;
       }
       await restoreTrashEntry(reqCwd, targetEntry.source, targetEntry.id);
-      if (currentCwdRef.current !== reqCwd) return;
+      if (currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
       const msg = `Restored ${reqName}.`;
-      setRestoredMsg(msg);
+      setKeyRestored(reqKey, msg);
       onTrashRestored(targetEntry.source, targetEntry.originalRelPath, msg);
     } catch (err) {
-      if (currentCwdRef.current !== reqCwd) return;
+      if (currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
       const unconfirmed = !isConfirmedDarkroomRefusal(err);
       setKeyErr(reqKey, {
         error: toFriendlyError(err, unconfirmed ? RESTORE_UNKNOWN_MSG : RESTORE_REFUSED_MSG, true),
@@ -1364,16 +1443,15 @@ export function DarkroomUsePanel({
       if (unconfirmed && targetEntry) {
         onTrashUnknown?.();
         try {
-          const refreshed = await fetchDarkroomTrash(reqCwd);
-          if (currentCwdRef.current !== reqCwd) return;
-          onTrashListLoaded?.(refreshed);
+          const refreshed = await fetchGuardedTrash(reqCwd);
+          if (!refreshed || currentCwdRef.current !== reqCwd || actionSeqByKeyRef.current.get(reqKey) !== actionSeq) return;
           setKeyErr(reqKey, null);
           const stillThere = refreshed.items.find((item) => item.source === targetEntry!.source && item.id === targetEntry!.id);
           if (stillThere) {
             setKeyChecked(reqKey, { kind: "restore-still-in-trash", entry: stillThere, message: "Checked: still in Trash." });
           } else {
             const msg = "Checked: no longer in Trash.";
-            setRestoredMsg(msg);
+            setKeyRestored(reqKey, msg);
             onTrashRestored(targetEntry.source, targetEntry.originalRelPath, msg, { fromRefresh: true });
           }
         } catch {
@@ -1406,7 +1484,7 @@ export function DarkroomUsePanel({
       ),
     );
     if (needsWarning) {
-      setWarnOpen(true);
+      setWarnOpenKey(applyKey);
       return;
     }
     void performTrash("panel");
@@ -1422,6 +1500,7 @@ export function DarkroomUsePanel({
     isGhostPruned
     || isTrashChecking
     || isTrashLookupFailed
+    || isTrashUnavailable
     || (!isTrashed && (
       !scanPath
       || source !== "project"
@@ -1439,6 +1518,11 @@ export function DarkroomUsePanel({
 
   const renderDetailsContent = () => (
     <>
+      {isTrashUnavailable && (
+        <p className="dr-use-note" data-testid="dr-trash-unavailable-note">
+          {demo ? "Trash isn't available in demo mode." : "Trash can't be checked in read-only mode."}
+        </p>
+      )}
       {isTrashChecking && (
         <p className="dr-use-note" data-testid="dr-trash-checking-note">
           Checking Trash…
@@ -1491,7 +1575,7 @@ export function DarkroomUsePanel({
       {!isTrashed && usage && usage.possibleUses.length > 0 && (
         <UsageMatchList items={usage.possibleUses} label="Possible places" max={4} />
       )}
-      {!isTrashed && usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0) && (
+      {!isTrashed && usage && (usage.usedBy.length > 0 || usage.possibleUses.length > 0 || incomplete) && (
         <p className="dr-use-note dr-use-runtime-note" data-testid="dr-usage-runtime-note">{RUNTIME_NAME_NOTE}</p>
       )}
     </>
@@ -1519,7 +1603,7 @@ export function DarkroomUsePanel({
             disabled={!canApply}
             title={!canSend ? "Only your own device can change art" : undefined}
             data-testid="dr-put-in-game-btn"
-            onClick={() => setApplyOpen(true)}
+            onClick={() => setApplyOpenKey(applyKey)}
           >
             {applySaving ? "Saving…" : "Put in game"}
           </button>
@@ -1681,7 +1765,7 @@ export function DarkroomUsePanel({
         applyJob={currentApplyJob}
         onStartApply={(targetPath) => onStartApply(source, asset.path, targetPath)}
         onClearApplyResult={() => onClearApplyResult(applyKey)}
-        onClose={() => setApplyOpen(false)}
+        onClose={() => setApplyOpenKey((cur) => cur === applyKey ? null : cur)}
       />
 
       <TrashConfirmDialog
@@ -1694,7 +1778,7 @@ export function DarkroomUsePanel({
         error={trashErr?.origin === "warn" ? trashErr.error : null}
         checkedMessage={checkedState?.kind === "still-in-folder" ? checkedState.message : undefined}
         onCancel={() => {
-          setWarnOpen(false);
+          setWarnOpenKey((cur) => cur === applyKey ? null : cur);
           if (trashErr?.origin === "warn") setKeyErr(applyKey, null);
         }}
         onConfirm={() => void performTrash("warn")}

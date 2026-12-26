@@ -2265,6 +2265,10 @@ html:root .dr-root .dr-use-close {
   color: #eab308;
   font-weight: 500;
 }
+.dr-trash-item-note {
+  font-size: 12px;
+  color: var(--dr-muted);
+}
 .dr-bulk-hide-hint {
   font-size: 12px;
   color: var(--dr-muted);

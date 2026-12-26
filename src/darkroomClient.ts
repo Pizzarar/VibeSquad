@@ -278,6 +278,7 @@ export type TrashEntry = {
   sha256: string;
   bytes: number;
   deletedAt: string;
+  liveExists?: boolean;
 };
 
 export type TrashUnreadable = {
