@@ -83,6 +83,7 @@ const {
   RESUME_MODE_LABEL,
   RESUME_DEPTH_LABEL,
   CONTEXT_RESUME_MAX_DEPTH,
+  CONTEXT_RESUME_PENDING_FILE,
   MIDRUN_BRIEF_MAX_CHARS,
   formatMidRunResumeBrief,
   unwrapOriginalPrompt,
@@ -757,4 +758,139 @@ test("2067-16: long handoff note + big diff stay under 32k backstop and preserve
   assert.ok(!brief2.endsWith("...(resume brief truncated)"), "brief2 must not hit 32k backstop");
   assert.ok(brief2.includes(sentinel), "brief2 must preserve the end of the original task prompt");
   assert.equal(brief2.split("## Original task prompt").length - 1, 1, "no nested original prompt headers");
+});
+
+test("2067-17: post-archive spawn failure includes final note in lead ping and writes [done] digest (even with no lead)", async () => {
+  writeTeams();
+  const w1 = makeWorker("rn-lost-1", { labels: { job: "unit-2067-demo" } });
+  const lead = makeLead();
+  setGuardMarks({ "rn-lost-1": { soft: new Date().toISOString() } });
+  const backend1 = makeFakeBackend({
+    agents: [lead, w1],
+    timelines: { "rn-lost-1": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failCreate: true,
+  });
+  const host1 = await createRunnerHookHost(backend1, { startWatcher: false });
+  try {
+    await host1.emit("agent.turn_ended", { agent: w1, turnId: "t-lost-1", outcome: { kind: "completed" } });
+    assert.equal(backend1.created.length, 0);
+    assert.ok(backend1.archived.includes("rn-lost-1"), "worker was archived before spawn attempt");
+    const pings = backend1.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /spawn-failed\(runner capacity exhausted\)/);
+    assert.match(pings[0].text, /Done: updated app\.js and committed wip\./, "lead ping must include final note");
+    assert.match(pings[0].text, /CONTINUE: write unit tests and run typecheck/);
+    const done1 = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-lost-1");
+    assert.equal(done1.length, 1, "[done] digest must still be written after post-archive spawn failure");
+    const pendingAfter = JSON.parse(readFileSync(path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE), "utf8"));
+    assert.equal(pendingAfter["rn-lost-1"], undefined, "pending mark cleared after fallback");
+  } finally {
+    host1.dispose();
+  }
+
+  // No lead resolves: [done] digest is still written.
+  const w2 = makeWorker("rn-lost-nolead", { labels: { job: "unit-2067-demo", "vs.parent": "" } });
+  setGuardMarks({ "rn-lost-nolead": { soft: new Date().toISOString() } });
+  const backend2 = makeFakeBackend({
+    agents: [w2], // no lead in roster
+    timelines: { "rn-lost-nolead": mkTimeline(ORIG_PROMPT, HANDOFF_NOTE) },
+    failCreate: true,
+  });
+  const host2 = await createRunnerHookHost(backend2, { startWatcher: false });
+  try {
+    await host2.emit("agent.turn_ended", { agent: w2, turnId: "t-lost-2", outcome: { kind: "completed" } });
+    assert.equal(backend2.created.length, 0);
+    const done2 = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-lost-nolead");
+    assert.equal(done2.length, 1, "[done] digest must still be written when no lead resolves");
+  } finally {
+    host2.dispose();
+  }
+});
+
+test("2067-18: restart between archive and create recovers pending resume (spawns once, falls back on error, never duplicates)", async () => {
+  writeTeams();
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const mkPending = (deadId) => ({
+    deadId,
+    turnId: `t-${deadId}`,
+    where: { team: "vibesquad", lane: "bug-chaser" },
+    title: `Worker-${deadId}`,
+    cwd: LINKED_WT,
+    worktreePath: LINKED_WT,
+    profileName: "Implement",
+    fromProvider: "claude",
+    fromModel: "claude-opus-5-5",
+    modeId: "bypassPermissions",
+    thinkingOptionId: "medium",
+    labels: {
+      team: "vibesquad",
+      lane: "bug-chaser",
+      role: "worker",
+      profile: "Implement",
+      stakes: "normal",
+      unit: "unit-2067-demo",
+      job: "unit-2067-demo",
+      "vs.parent": "rn-lead",
+    },
+    depth: 0,
+    nextStep: "write unit tests and run typecheck",
+    rawLast: HANDOFF_NOTE,
+    originalPrompt: ORIG_PROMPT,
+    createdAt: Date.now(),
+  });
+
+  // Case A: archived worker + durable pending mark -> restart finishes the one spawn and clears mark.
+  const wA = makeWorker("rn-crash-a", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const lead = makeLead();
+  writeFileSync(pendingPath, JSON.stringify({ "rn-crash-a": mkPending("rn-crash-a") }));
+  const backendA = makeFakeBackend({ agents: [lead, wA] });
+  const hostA = await createRunnerHookHost(backendA, { startWatcher: false });
+  try {
+    await hostA.dispose.recoverPendingContextResumes();
+    assert.equal(backendA.created.length, 1, "recovery spawns exactly one successor");
+    assert.equal(backendA.created[0].labels[RESPAWN_OF_LABEL], "rn-crash-a");
+    assert.equal(backendA.agents.get("rn-crash-a").labels[RESPAWNED_AS_LABEL], backendA.created[0].id);
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-a"], undefined, "pending mark cleared");
+    // Re-running recovery spawns nothing more.
+    await hostA.dispose.recoverPendingContextResumes();
+    assert.equal(backendA.created.length, 1);
+  } finally {
+    hostA.dispose();
+  }
+
+  // Case B: restart after archive when create fails -> falls back to [done] digest + lead ping with final note.
+  const wB = makeWorker("rn-crash-b", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-crash-b": mkPending("rn-crash-b") }));
+  const backendB = makeFakeBackend({ agents: [lead, wB], failCreate: true });
+  const hostB = await createRunnerHookHost(backendB, { startWatcher: false });
+  try {
+    await hostB.dispose.recoverPendingContextResumes();
+    assert.equal(backendB.created.length, 0);
+    const pings = backendB.sent.filter((m) => m.id === lead.id);
+    assert.equal(pings.length, 1);
+    assert.match(pings[0].text, /Done: updated app\.js and committed wip\./);
+    const doneB = readTeamLog().filter((e) => e.type === "done" && e.agent === "rn-crash-b");
+    assert.equal(doneB.length, 1, "recovery failure writes [done] digest");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-b"], undefined);
+  } finally {
+    hostB.dispose();
+  }
+
+  // Case C: restart after create succeeded (successor already exists) -> never spawns a second successor.
+  const wC = makeWorker("rn-crash-c", { archivedAt: new Date().toISOString(), labels: { "vs.auto-archived": "1" } });
+  const existingC = makeWorker("rn-crash-c-succ", {
+    status: "running",
+    labels: { [RESPAWN_OF_LABEL]: "rn-crash-c", [RESUME_MODE_LABEL]: "context", [RESUME_DEPTH_LABEL]: "1" },
+  });
+  writeFileSync(pendingPath, JSON.stringify({ "rn-crash-c": mkPending("rn-crash-c") }));
+  const backendC = makeFakeBackend({ agents: [lead, wC, existingC] });
+  const hostC = await createRunnerHookHost(backendC, { startWatcher: false });
+  try {
+    await hostC.dispose.recoverPendingContextResumes();
+    assert.equal(backendC.created.length, 0, "must never spawn a second successor when one already exists");
+    assert.equal(backendC.agents.get("rn-crash-c").labels[RESPAWNED_AS_LABEL], "rn-crash-c-succ");
+    assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))["rn-crash-c"], undefined);
+  } finally {
+    hostC.dispose();
+  }
 });

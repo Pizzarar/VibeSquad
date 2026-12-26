@@ -317,6 +317,8 @@ export const RESUME_MODE_LABEL = "vs.resume";
 export const RESUME_DEPTH_LABEL = "vs.resume-depth";
 /** idea-2067: lifetime cap of automatic wrap-up successors per original task. */
 export const CONTEXT_RESUME_MAX_DEPTH = 3;
+/** idea-2067: durable file recording an archived worker whose context-resume successor spawn is still pending across restarts. */
+export const CONTEXT_RESUME_PENDING_FILE = "context-resume-pending.json";
 /** An upstream exit older than this is a restart catch-up replay, not a fresh death: never respawned (same window as the cap). */
 export const UPSTREAM_RESPAWN_MAX_AGE_MS = 10 * 60_000;
 /** Timeline rows read to judge the dead worker's first turn; a timeline this long is no first-turn death. */
@@ -5873,7 +5875,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
             const role = effectiveAgentRole({ labels });
             if (role === "worker") {
-              const ctxResume = await maybeResumeAfterWrapUp(paseo, agent, labels, me);
+              const ctxResume = await maybeResumeAfterWrapUp(paseo, agent, labels, me, turnId);
               if (!ctxResume.handled) {
                 try {
                   await spawnDigest(paseo, agent, turnId, labels, me);
@@ -5899,6 +5901,53 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const contextResumeInFlight = new Set<string>();
     const contextResumeDone = new Set<string>();
 
+    interface PendingContextResume {
+      deadId: string;
+      turnId: string | null;
+      where: { team: string; lane: string };
+      title: string;
+      cwd: string;
+      worktreePath: string;
+      profileName: string;
+      fromProvider: string;
+      fromModel: string;
+      modeId?: string;
+      thinkingOptionId?: string;
+      featureValues?: Record<string, any>;
+      labels: Labels;
+      depth: number;
+      nextStep: string;
+      rawLast: string;
+      originalPrompt: string;
+      createdAt: number;
+    }
+
+    const pendingContextResumePath = () => path.join(baseDir(), CONTEXT_RESUME_PENDING_FILE);
+    const readPendingContextResumes = (): Record<string, PendingContextResume> => {
+      try {
+        const raw = JSON.parse(fs.readFileSync(pendingContextResumePath(), "utf8"));
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      } catch {
+        return {};
+      }
+    };
+    const setPendingContextResume = (deadId: string, entry: PendingContextResume | null) => {
+      try {
+        const file = pendingContextResumePath();
+        const cur = readPendingContextResumes();
+        if (entry) cur[deadId] = entry;
+        else delete cur[deadId];
+        const keys = Object.keys(cur);
+        for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete cur[k];
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(cur), "utf8");
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        log(`context-resume pending mark write failed for ${deadId}: ${e}`);
+      }
+    };
+
     const samePathFs = (a: string, b: string): boolean => {
       const norm = (p: string) => {
         try { return fs.realpathSync(p); } catch { return path.resolve(p); }
@@ -5920,6 +5969,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return Math.max(Number(labels[RESUME_DEPTH_LABEL]) || 0, walked);
     };
 
+    const logContextResumeMetric = (where: { team: string; lane: string } | null, text: string) => {
+      const line = `context-resume ${text}`;
+      log(line);
+      if (!where) return;
+      try { appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text: line }); } catch {}
+    };
+
     async function notifyContextResumeLead(paseo: Paseo, where: { team: string; lane: string }, labels: Labels, text: string) {
       let lead: AgentSnap | null = null;
       const pid = parentOf({ labels });
@@ -5932,7 +5988,187 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       await paseo.agents.ref(lead.id).send(text, { serverPing: true }).catch((e: unknown) => log(`context-resume lead ping failed: ${e}`));
     }
 
-    async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null): Promise<{ handled: boolean }> {
+    function writeArchivedContextDigest(entry: PendingContextResume) {
+      const tid = String(entry.turnId ?? "").trim();
+      if (tid && readDigestedTurns()[entry.deadId] === tid) return;
+      const workerDesc: InlineDigestWorker = {
+        id: entry.deadId,
+        title: entry.title,
+        profile: entry.profileName || null,
+        role: entry.labels.role ?? "worker",
+        model: entry.fromModel || null,
+        labels: entry.labels,
+      };
+      const text = formatInlineDigest(entry.rawLast, workerDesc);
+      if (!text) return;
+      const teamId = teamIdOf(entry.where.team, currentTeams());
+      try {
+        appendLog(teamId, {
+          agent: entry.deadId,
+          lane: entry.where.lane,
+          type: "done",
+          text,
+          refs: [entry.deadId],
+        });
+        if (tid) persistDigestedTurn(entry.deadId, tid);
+      } catch (e) {
+        log(`context-resume fallback digest failed for ${entry.deadId}: ${e}`);
+      }
+    }
+
+    async function fallbackAfterArchive(paseo: Paseo, entry: PendingContextResume, reason: string): Promise<{ handled: boolean }> {
+      setPendingContextResume(entry.deadId, null);
+      logContextResumeMetric(entry.where, `result=skipped reason=${reason} agent=${entry.deadId}`);
+      writeArchivedContextDigest(entry);
+      const noteSnippet = defangPromptFences(String(entry.rawLast ?? "").slice(-2000)).trim();
+      const pingText =
+        `${entry.title} (${entry.deadId}) wrapped up (not auto-resumed: ${reason}); spawn a fresh worker from its final note.` +
+        (noteSnippet ? `\n\nFinal note:\n${noteSnippet}` : "");
+      await notifyContextResumeLead(paseo, entry.where, entry.labels, pingText);
+      return { handled: true };
+    }
+
+    async function finishArchivedContextResume(
+      paseo: Paseo,
+      entry: PendingContextResume,
+      gitState: { branch: string; commits: string; status: string; diffStat: string; diff: string },
+    ): Promise<{ handled: boolean }> {
+      const { deadId, where, title, worktreePath, profileName, fromProvider, fromModel, modeId, thinkingOptionId, featureValues, labels, depth, nextStep, rawLast, originalPrompt } = entry;
+      const fromFam = spawnFamily(fromProvider, fromModel) || fromProvider;
+      const spawnPrompt = formatMidRunResumeBrief({
+        mode: "context",
+        deadId,
+        fromFam,
+        toFam: fromFam,
+        why: nextStep.slice(0, 160),
+        worktreeCwd: worktreePath,
+        ...gitState,
+        lastReport: rawLast,
+        originalPrompt,
+      });
+      const baseRespawn = respawnLabels(labels, profileName, deadId);
+      if (!profileName) delete baseRespawn.profile;
+      const newLabels: Labels = {
+        ...baseRespawn,
+        ...(fromProvider ? { provider: fromProvider } : {}),
+        ...(fromModel ? { model: fromModel } : {}),
+        [RESUME_MODE_LABEL]: "context",
+        [RESUME_DEPTH_LABEL]: String(depth + 1),
+      };
+      let newId = "";
+      try {
+        const handle = await paseo.agents.create({
+          config: {
+            provider: fromModel ? `${fromProvider}/${fromModel}` : fromProvider,
+            ...(modeId ? { modeId } : {}),
+            ...(thinkingOptionId ? { thinkingOptionId } : {}),
+            ...(featureValues ? { featureValues: { ...featureValues } } : {}),
+          },
+          cwd: worktreePath,
+          title,
+          prompt: spawnPrompt,
+          labels: newLabels,
+          ...(profileName ? { env: { VS_PROFILE: profileName } } : {}),
+        });
+        newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
+      } catch (err) {
+        return await fallbackAfterArchive(paseo, entry, `spawn-failed(${String((err as any)?.message ?? err).slice(0, 80)})`);
+      }
+      if (!newId) return await fallbackAfterArchive(paseo, entry, "spawn-no-id");
+      contextResumeDone.add(deadId);
+      if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
+      await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: newId }).catch((e: unknown) => log(`context-resume respawnedAs failed for ${deadId}: ${e}`));
+      setPendingContextResume(deadId, null);
+      if (watch) {
+        const { retargeted } = await watch.retarget(deadId, newId, "context-limit resume");
+        if (retargeted.length) log(`watch retarget ${deadId} -> ${newId}: ${retargeted.join(", ")}`);
+      }
+      await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) wrapped up; continued on ${newId} (${depth + 1}/${CONTEXT_RESUME_MAX_DEPTH}).`);
+      logContextResumeMetric(where, `result=resumed agent=${deadId} new=${newId} provider=${fromFam} profile=${profileName || "?"} depth=${depth + 1}`);
+      return { handled: true };
+    }
+
+    async function recoverPendingContextResumes(paseo: Paseo): Promise<void> {
+      const pending = readPendingContextResumes();
+      const entries = Object.values(pending);
+      if (!entries.length) return;
+      for (const entry of entries) {
+        const deadId = String(entry?.deadId ?? "").trim();
+        if (!deadId || contextResumeInFlight.has(deadId) || contextResumeDone.has(deadId)) continue;
+        contextResumeInFlight.add(deadId);
+        try {
+          let all: any[] = [];
+          try {
+            const { entries: allEntries } = await paseo.agents.list({ filter: { includeArchived: true } });
+            all = (allEntries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
+          } catch {
+            await fallbackAfterArchive(paseo, entry, "recovery-list-failed");
+            continue;
+          }
+          const prior = all.find((a) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+          if (prior) {
+            contextResumeDone.add(deadId);
+            if (prior.id) await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: prior.id }).catch(() => {});
+            const deadSnap = all.find((a) => a?.id === deadId);
+            if (deadSnap && !deadSnap.archivedAt) {
+              await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
+              await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
+            }
+            setPendingContextResume(deadId, null);
+            if (watch && prior.id) {
+              const { retargeted } = await watch.retarget(deadId, prior.id, "context-limit resume");
+              if (retargeted.length) log(`watch retarget ${deadId} -> ${prior.id}: ${retargeted.join(", ")}`);
+            }
+            logContextResumeMetric(entry.where, `result=skipped reason=already-resumed(${prior.id}) agent=${deadId}`);
+            continue;
+          }
+          const deadSnap = all.find((a) => a?.id === deadId);
+          if (deadSnap && !deadSnap.archivedAt) {
+            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
+            let archived = false;
+            try {
+              await paseo.agents.ref(deadId).archive();
+              archived = true;
+            } catch {
+              try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume recovery archive failed for ${deadId}: ${e}`); }
+            }
+            if (!archived) {
+              await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+              await fallbackAfterArchive(paseo, entry, "archive-failed");
+              continue;
+            }
+          }
+          if (entry.labels["vs.scheduler-attempt"]) {
+            await fallbackAfterArchive(paseo, entry, "scheduler-owned");
+            continue;
+          }
+          if (!isWorkerAutoResumeEnabled({ id: deadId, cwd: entry.cwd, labels: entry.labels }, REPO_ROOT)) {
+            await fallbackAfterArchive(paseo, entry, "disabled");
+            continue;
+          }
+          const depth = walkRespawnDepth(deadId, entry.labels, all);
+          if (depth >= CONTEXT_RESUME_MAX_DEPTH) {
+            await fallbackAfterArchive(paseo, entry, `resume-cap(${depth}/${CONTEXT_RESUME_MAX_DEPTH})`);
+            continue;
+          }
+          const busyOther = all.find((a) =>
+            a?.id && a.id !== deadId && !a.archivedAt && !a.archived && a.labels?.[AUTO_ARCHIVED_LABEL] !== "1" &&
+            a.status !== "closed" && a.status !== "cancelled" && !isRetiredAgent(a) && !isDigestAgent(a.labels ?? {}, a.title) &&
+            a.cwd && samePathFs(String(a.cwd), entry.worktreePath),
+          );
+          if (busyOther) {
+            await fallbackAfterArchive(paseo, entry, `worktree-busy(${busyOther.id})`);
+            continue;
+          }
+          const gitState = await gatherWorktreeResumeState(entry.worktreePath, null);
+          await finishArchivedContextResume(paseo, { ...entry, depth }, gitState);
+        } finally {
+          contextResumeInFlight.delete(deadId);
+        }
+      }
+    }
+
+    async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null, turnId: string | null = null): Promise<{ handled: boolean }> {
       const deadId = String(agent?.id ?? "").trim();
       if (!deadId) return { handled: false };
       if (contextResumeInFlight.has(deadId)) return { handled: true };
@@ -5967,12 +6203,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         const cwd = String(me?.cwd ?? agent?.cwd ?? "").trim();
         const where = teamOf(labels, cwd || undefined);
-        const metric = (text: string) => {
-          const line = `context-resume ${text}`;
-          log(line);
-          if (!where) return;
-          try { appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text: line }); } catch {}
-        };
+        const metric = (text: string) => logContextResumeMetric(where, text);
         const fallbackToLead = async (reason: string) => {
           metric(`result=skipped reason=${reason} agent=${deadId}`);
           if (where) await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) wrapped up (not auto-resumed: ${reason}); spawn a fresh worker from its final note.`);
@@ -6004,6 +6235,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
             await Promise.resolve().then(() => paseo.agents.ref(deadId).archive()).catch(() => deps.archiveAgent(deadId)).catch(() => {});
           }
+          setPendingContextResume(deadId, null);
           metric(`result=skipped reason=already-resumed(${prior.id}) agent=${deadId}`);
           return { handled: true };
         }
@@ -6031,27 +6263,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (!fromProvider) return await fallbackToLead("no-provider");
 
         const gitState = await gatherWorktreeResumeState(wt.path, wt.dirs);
-        const fromFam = spawnFamily(fromProvider, fromModel) || fromProvider;
-        const spawnPrompt = formatMidRunResumeBrief({
-          mode: "context",
+        const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
+        const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;
+        const thinkingOptionId = (fresh as any)?.thinkingOptionId ?? (me as any)?.thinkingOptionId ?? srcCfg.thinkingOptionId;
+        const featureValues = (fresh as any)?.featureValues ?? (me as any)?.featureValues ?? srcCfg.featureValues;
+        const pendingEntry: PendingContextResume = {
           deadId,
-          fromFam,
-          toFam: fromFam,
-          why: nextStep.slice(0, 160),
-          worktreeCwd: wt.path,
-          ...gitState,
-          lastReport: rawLast,
+          turnId,
+          where,
+          title,
+          cwd,
+          worktreePath: wt.path,
+          profileName,
+          fromProvider,
+          fromModel,
+          ...(modeId ? { modeId } : {}),
+          ...(thinkingOptionId ? { thinkingOptionId } : {}),
+          ...(featureValues ? { featureValues: { ...featureValues } } : {}),
+          labels: { ...labels },
+          depth,
+          nextStep,
+          rawLast,
           originalPrompt,
-        });
-        const baseRespawn = respawnLabels(labels, profileName, deadId);
-        if (!profileName) delete baseRespawn.profile;
-        const newLabels: Labels = {
-          ...baseRespawn,
-          ...(fromProvider ? { provider: fromProvider } : {}),
-          ...(fromModel ? { model: fromModel } : {}),
-          [RESUME_MODE_LABEL]: "context",
-          [RESUME_DEPTH_LABEL]: String(depth + 1),
+          createdAt: Date.now(),
         };
+        // Persist the pending mark BEFORE archiving so a crash/restart between archive and create finishes the one spawn or falls back to digest + ping.
+        setPendingContextResume(deadId, pendingEntry);
         // Archive the finished worker BEFORE spawning the successor so the old worker is archived before the new one can write.
         await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((e: unknown) => log(`context-resume auto-archive label failed for ${deadId}: ${e}`));
         let archived = false;
@@ -6062,44 +6299,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           try { await deps.archiveAgent(deadId); archived = true; } catch (e) { log(`context-resume archive failed for ${deadId}: ${e}`); }
         }
         if (!archived) {
+          setPendingContextResume(deadId, null);
           await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "" }).catch((e: unknown) => log(`context-resume auto-archive rollback failed for ${deadId}: ${e}`));
           return await fallbackToLead("archive-failed");
         }
 
-        const srcCfg = (fresh as any)?.config ?? (me as any)?.config ?? (agent as any)?.config ?? {};
-        const modeId = (fresh as any)?.modeId ?? (me as any)?.modeId ?? srcCfg.modeId;
-        const thinkingOptionId = (fresh as any)?.thinkingOptionId ?? (me as any)?.thinkingOptionId ?? srcCfg.thinkingOptionId;
-        const featureValues = (fresh as any)?.featureValues ?? (me as any)?.featureValues ?? srcCfg.featureValues;
-        let newId = "";
-        try {
-          const handle = await paseo.agents.create({
-            config: {
-              provider: fromModel ? `${fromProvider}/${fromModel}` : fromProvider,
-              ...(modeId ? { modeId } : {}),
-              ...(thinkingOptionId ? { thinkingOptionId } : {}),
-              ...(featureValues ? { featureValues: { ...featureValues } } : {}),
-            },
-            cwd: wt.path,
-            title,
-            prompt: spawnPrompt,
-            labels: newLabels,
-            ...(profileName ? { env: { VS_PROFILE: profileName } } : {}),
-          });
-          newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
-        } catch (err) {
-          return await fallbackToLead(`spawn-failed(${String((err as any)?.message ?? err).slice(0, 80)})`);
-        }
-        if (!newId) return await fallbackToLead("spawn-no-id");
-        contextResumeDone.add(deadId);
-        if (contextResumeDone.size > 500) contextResumeDone.delete(contextResumeDone.values().next().value as string);
-        await deps.setLabels(deadId, { [RESPAWNED_AS_LABEL]: newId }).catch((e: unknown) => log(`context-resume respawnedAs failed for ${deadId}: ${e}`));
-        if (watch) {
-          const { retargeted } = await watch.retarget(deadId, newId, "context-limit resume");
-          if (retargeted.length) log(`watch retarget ${deadId} -> ${newId}: ${retargeted.join(", ")}`);
-        }
-        await notifyContextResumeLead(paseo, where, labels, `${title} (${deadId}) wrapped up; continued on ${newId} (${depth + 1}/${CONTEXT_RESUME_MAX_DEPTH}).`);
-        metric(`result=resumed agent=${deadId} new=${newId} provider=${fromFam} profile=${profileName || "?"} depth=${depth + 1}`);
-        return { handled: true };
+        return await finishArchivedContextResume(paseo, pendingEntry, gitState);
       } finally {
         contextResumeInFlight.delete(deadId);
       }
@@ -8571,8 +8776,11 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).confirmTakeover = handoffCoordinator.confirmTakeover;
     (dispose as any).sendAgentPrompt = (req: any, ctx?: any) =>
       handleSendAgentPrompt(req, ctx ?? { paseo: paseoApi });
+    (dispose as any).recoverPendingContextResumes = () =>
+      paseoApi ? recoverPendingContextResumes(paseoApi) : Promise.resolve();
     (dispose as any).setPaseo = (p: Paseo) => {
       paseoApi = p;
+      void recoverPendingContextResumes(p).catch((err) => log(`context-resume recovery failed: ${err}`));
     };
     return dispose;
   };
