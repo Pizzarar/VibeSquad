@@ -98,7 +98,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
     if (scopedRole === "lead" && opts.leadDefault === true && rung?.model && rung === DEFAULT_STAKES_LADDER[family]?.[s]) {
       const head = roleRungs(family, "top", "lead", DEFAULT_TIER_LADDER[family]?.top, {
         stakes: s, ...(opts.routingModes ? { routingModes: opts.routingModes } : {}),
-        selectModel: (m, e) => (opts.caps?.some(c => capBlocksModel(c, m)) || availableSpawnModel(family, m, e) === null ? null : m),
+        selectModel: (m, e) => (opts.caps?.some(c => capBlocksModel(c, m, family)) || availableSpawnModel(family, m, e) === null ? null : m),
       })[0];
       if (head?.model && head.model !== rung.model) rung = { ...rung, model: head.model };
     }

@@ -14,25 +14,61 @@ import {
 import { resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
-import { modelCapKey, capBlocksModel } from "../server/provider-registry.mjs";
+import { modelCapKey, modelOnlyCapKey, capBlocksModel } from "../server/provider-registry.mjs";
+import { capUsageList } from "../server/lead-handoff.mjs";
 
-test("idea-3161: normalizedCapKey preserves registered model ids instead of collapsing to the whole family", () => {
+test("idea-3161 + M1 + L1: only capScope:model rows (claude-opus-5-6) and cheap Gemini models cap a single model; other model ids cap their whole pool", () => {
+  // capScope: "model" row
+  assert.equal(modelOnlyCapKey("claude-opus-5-6"), "claude-opus-5-6");
   assert.equal(modelCapKey("claude-opus-5-6"), "claude-opus-5-6");
-  assert.equal(modelCapKey("claude-opus-5-5"), "claude-opus-5-5");
-  assert.equal(modelCapKey("gpt-6.3-astra"), "gpt-6.3-astra");
-  assert.equal(modelCapKey("claude"), "");
-  assert.equal(modelCapKey("anthropic"), "");
-  assert.equal(modelCapKey("codex"), "");
-
   assert.equal(normalizedCapKey("claude-opus-5-6"), "claude-opus-5-6");
-  assert.equal(normalizedCapKey("claude-sonnet-5-5"), "claude-sonnet-5-5");
+
+  // Non-capScope:model rows keep pool-wide cap semantics (M1)
+  for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gpt-6.3-astra", "claude", "anthropic", "codex"]) {
+    assert.equal(modelOnlyCapKey(id), "", `modelOnlyCapKey(${id})`);
+    assert.equal(modelCapKey(id), "", `modelCapKey(${id})`);
+  }
+  assert.equal(normalizedCapKey("gemini-4-neon"), "antigravity-cli");
+  assert.equal(normalizedCapKey("claude-opus-5-5"), "claude");
+  assert.equal(normalizedCapKey("claude-sonnet-5-5"), "claude");
   assert.equal(normalizedCapKey("claude"), "claude");
   assert.equal(normalizedCapKey("anthropic"), "claude");
 
+  // L1: grok-sub/grok-4.7 normalizes back to grok-sub
+  assert.equal(normalizedCapKey("grok-sub/grok-4.7"), "grok-sub");
+
+  // Capping gemini-4-neon or claude-opus-5-5 caps the whole pool
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", [{ id: "gemini-4-neon", status: "exhausted", usedPct: 100 }], 95, { ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", [], 95, { cappedProviders: ["gemini-4-neon"], ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+  assert.equal(
+    isProviderOverQuota("claude", [], 95, { cappedProviders: ["claude-opus-5-5"], ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+  assert.notEqual(
+    resolveRoute({ role: "lead", caps: ["claude-opus-5-5"], advertisedModels: {} }).provider,
+    "claude",
+  );
+  assert.notEqual(
+    resolveRoute({ role: "implement", caps: ["gemini-4-neon"], advertisedModels: {} }).provider,
+    "antigravity-cli",
+  );
+});
+
+test("M2: capBlocksModel compares pool so native claude caps never block agy-claude variants or vice versa", () => {
   assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-6"), true);
-  assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-6-high"), true);
+  assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-6", "claude"), true);
+  assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-6-high", "claude"), true);
+  assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-6-high", "agy-claude"), false);
   assert.equal(capBlocksModel("claude-opus-5-6", "claude-opus-5-5"), false);
   assert.equal(capBlocksModel("claude-opus-5-6", "claude-sonnet-5-5"), false);
+  assert.equal(capBlocksModel("claude-opus-5-5", "claude-opus-5-5-high"), false);
+  assert.equal(capBlocksModel("claude-opus-5-5-high", "claude-opus-5-5"), false);
 });
 
 test("idea-3161: capping claude-opus-5-6 does not cap the whole claude family in isProviderOverQuota or disk caps", () => {
@@ -56,12 +92,21 @@ test("idea-3161: capping claude-opus-5-6 does not cap the whole claude family in
       isProviderOverQuota("claude", [], 95, { useDiskCaps: true, cappedProvidersPath: capPath }).overQuota,
       false,
     );
+
+    // Non-capScope:model id stored via vs cap add (normalizeKey: false) still caps its whole pool when read.
+    setProviderCapped("gemini-4-neon", true, { reason: "cli cap", normalizeKey: false, cappedProvidersPath: capPath });
+    const caps2 = readCappedProviders({ useDiskCaps: true, cappedProvidersPath: capPath });
+    assert.ok(caps2["antigravity-cli"], "gemini-4-neon normalizes to antigravity-cli pool cap");
+    assert.equal(
+      isProviderOverQuota("antigravity-cli", [], 95, { useDiskCaps: true, cappedProvidersPath: capPath }).overQuota,
+      true,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("idea-3161: capping one model only blocks that model in resolveProfileWithFailover, resolveRoute, and roleSpawnProfile", () => {
+test("idea-3161: capping claude-opus-5-6 only blocks that model in resolveProfileWithFailover, resolveRoute, and roleSpawnProfile", () => {
   // Implement - Sonnet (claude-sonnet-5-5) stays on claude when only claude-opus-5-6 is capped.
   const sonnet = resolveProfileWithFailover("Implement - Sonnet", DEFAULT_PACK_PROFILES, [], {
     cappedProviders: ["claude-opus-5-6"],
@@ -104,11 +149,9 @@ test("idea-3161: capping one model only blocks that model in resolveProfileWithF
   assert.equal(leadSpawn?.profile?.provider, "claude");
   assert.equal(leadSpawn?.profile?.model, "claude-opus-5-5");
 
-  // Capping claude-sonnet-5-5 blocks Implement - Sonnet (fails over), while leaving Lead - Claude (Opus) unaffected.
-  const sonnetBlocked = resolveProfileWithFailover("Implement - Sonnet", DEFAULT_PACK_PROFILES, [], {
-    cappedProviders: ["claude-sonnet-5-5"],
-    ignoreDiskCaps: true,
-  });
-  assert.equal(sonnetBlocked.failedOver, true);
-  assert.notEqual(sonnetBlocked.profile?.model, "claude-sonnet-5-5");
+  // lead-handoff capUsageList agrees: gemini-4-neon caps antigravity-cli pool, claude-opus-5-6 stays model-scoped.
+  const handoffList = capUsageList({ ignoreDiskCaps: true, cappedProviders: { "gemini-4-neon": { reason: "cli cap" }, "claude-opus-5-6": { reason: "cli cap" } } });
+  assert.ok(handoffList.some(e => e.id === "antigravity-cli"), "gemini-4-neon normalizes to antigravity-cli in capUsageList");
+  assert.ok(handoffList.some(e => e.id === "claude-opus-5-6"), "claude-opus-5-6 stays model-scoped in capUsageList");
+  assert.ok(!handoffList.some(e => e.id === "claude"), "claude-opus-5-6 does not cap claude pool in capUsageList");
 });

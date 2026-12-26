@@ -130,6 +130,10 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
     const reserved = slot?.count ?? 0;
     const margin = known ? (c.margin ?? (quota.hard - quota.usedPct)) - reserved : null;
     const soft = quota.softOverQuota || (known && quota.softThreshold != null && quota.usedPct + reserved >= quota.softThreshold);
+    const fallbackWeekly = Boolean(c.fallbackWeekly ?? (quota.fallbackWeekly && quota.fallbackWeeklyOverQuota));
+    const fallbackWeeklyPct = Number.isFinite(c.fallbackWeeklyUsedPct) ? c.fallbackWeeklyUsedPct
+      : Number.isFinite(quota.fallbackWeeklyUsedPct) ? quota.fallbackWeeklyUsedPct
+      : Number.isFinite(quota.usedPct) ? quota.usedPct : Infinity;
     const invalidMargin = c.margin != null && !Number.isFinite(c.margin);
     const noHeadroom = invalidMargin || (known && (!Number.isFinite(margin) || margin <= 0));
     const reason = c.exclude || (quota.status === "unknown" && quota.overQuota && "quota-unknown")
@@ -141,14 +145,14 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
       pressure = true;
       continue;
     }
-    if (soft) pressure = true;
-    eligible.push({ candidate: c, stakes: c.stakes, tier: c.tier, requestedTier: c.requestedTier, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, preferred: c.preferred, row });
+    if (soft || fallbackWeekly) pressure = true;
+    eligible.push({ candidate: c, stakes: c.stakes, tier: c.tier, requestedTier: c.requestedTier, margin, soft: !!soft, fallbackWeekly, fallbackWeeklyPct, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, preferred: c.preferred, row });
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
-  if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
+  if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly || !eligible[0]?.known)) {
     // Legacy pins and stored overrides retain margin-based spill.
     const rankedRole = useScores ? role : undefined;
-    const spilled = force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft;
+    const spilled = force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly;
     const ownerRole = useOwnerChain && (useScores || spilled) ? role : undefined;
     // A flat plan with no price must not demote a legacy preference.
     const unpriced = new Set();
@@ -159,7 +163,9 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
         && !OWNER_ROLE_CHAINS[ownerRole]?.includes(e.candidate.pool);
     }
     eligible.sort((a, b) =>
-      Number(a.lateProbe) - Number(b.lateProbe)
+      Number(a.fallbackWeekly) - Number(b.fallbackWeekly)
+      || (a.fallbackWeekly && b.fallbackWeekly ? a.fallbackWeeklyPct - b.fallbackWeeklyPct : 0)
+      || Number(a.lateProbe) - Number(b.lateProbe)
       || Number(a.soft) - Number(b.soft)
       || ((a.tier !== "cheap" || b.tier !== "cheap") && ownerRoleRank(ownerRole, a.candidate.pool) - ownerRoleRank(ownerRole, b.candidate.pool))
       || Number(b.known) - Number(a.known)

@@ -491,7 +491,7 @@ const providerEntries = {
       // claude route); beside Opus 5.5 on the top/tierA rungs as a trial line (a rung alternative: 5.5 stays the first/default rung,
       // the Lead chain Opus->Sol->Neon is untouched). CLI id verified 12-21: `claude --model claude-opus-5-6 -p` answers (unknown window warning only).
       // 12-22 owner: preferredFor lead = the Lead / Overlord default Opus (Opus 5.5 while 5.6 is off / manual-only / unadvertised).
-      { id: "claude-opus-5-6", key: "CLAUDE_OPUS_56_MODEL", label: "Opus 5.6", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, preferredFor: ["lead"],
+      { id: "claude-opus-5-6", key: "CLAUDE_OPUS_56_MODEL", label: "Opus 5.6", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, preferredFor: ["lead"], capScope: "model",
         ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L31", "2026-12-21", { implement: opusScores.implement, lead: opusScores.lead, "ux-review": opusScores["ux-review"], "art-director": opusScores["art-director"], "art-painter": opusScores["art-painter"] }), // 5.5 priors carried over until 5.6 has runs
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "idea-3138 owner: spatial-role first rung + tierA Implement/Lead trial line beside opus-5-5" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
@@ -1162,31 +1162,47 @@ export function cheapModelCapKey(value) {
 
 export const isCheapModelCap = value => Boolean(cheapModelCapKey(value));
 
-/**
- * idea-3161: canonical model-scoped cap key for any registered model id (cheap Gemini/Helium models or any other
- * model row like `claude-opus-5-6`, `gpt-6.3-astra`), leaving provider/pool/family aliases as whole-family caps.
- */
-export function modelCapKey(value) {
-  const cheap = cheapModelCapKey(value);
-  if (cheap) return cheap;
+/** opus56-rollout r1 M2 / idea-3161: a cap naming a `capScope: "model"` row (or its effort variant) caps that model, not its pool. Every other id keeps pool caps. */
+export function modelOnlyCapKey(value) {
   const id = String(value ?? "").trim().toLowerCase();
   if (!id || providerModeKey(id)) return "";
   const exact = rowsById.get(id);
-  if (exact) return exact.id.toLowerCase();
+  if (exact) return exact.capScope === "model" ? exact.id.toLowerCase() : "";
   const stripped = id.replace(/\[[a-z]+\]$/, "").replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
-  if (stripped !== id && rowsById.has(stripped)) return id;
+  if (stripped !== id) {
+    const base = rowsById.get(stripped);
+    if (base?.capScope === "model") return id;
+  }
   return "";
+}
+
+/**
+ * idea-3161: canonical model-scoped cap key for cheap Gemini/Helium models or registry rows marked `capScope: "model"`,
+ * leaving all other model ids and provider/pool/family aliases as whole-pool caps.
+ */
+export function modelCapKey(value) {
+  return cheapModelCapKey(value) || modelOnlyCapKey(value);
 }
 
 export const isModelCap = value => Boolean(modelCapKey(value));
 
-/** Whether a model cap blocks a candidate model id. All Helium efforts share one cap bucket
+function capPoolOf(id) {
+  const exact = rowsById.get(id);
+  if (exact) return exact.pool ?? exact.provider ?? "";
+  const stripped = id.replace(/\[[a-z]+\]$/, "").replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  const base = rowsById.get(stripped) ?? registryRow(id);
+  return base?.pool ?? base?.provider ?? "";
+}
+
+/** Whether a model cap blocks a candidate model id on the same pool. All Helium efforts share one cap bucket
  *  because agy /usage only reports pool-level quotas (no per-effort evidence). Other model caps
- *  block only that exact model (and its effort variants when the base id is capped). */
-export function capBlocksModel(cap, model) {
+ *  block only that exact model (and its effort variants when the base id is capped) on the same pool. */
+export function capBlocksModel(cap, model, pool) {
+  const explicitPool = pool ? normalizeProviderFamily(pool) : "";
   const cCheap = cheapModelCapKey(cap);
   const mCheap = cheapModelCapKey(model);
   if (cCheap && mCheap) {
+    if (explicitPool && explicitPool !== ANTIGRAVITY_PROVIDER_ID) return false;
     if (cCheap === mCheap) return true;
     const strip = id => id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
     return Boolean(geminiCheapBase) && strip(cCheap) === geminiCheapBase && strip(mCheap) === geminiCheapBase;
@@ -1195,6 +1211,9 @@ export function capBlocksModel(cap, model) {
   if (!c) return false;
   const m = modelCapKey(model);
   if (!m) return false;
+  const cPool = capPoolOf(c);
+  const mPool = explicitPool || capPoolOf(m);
+  if (cPool && mPool && cPool !== mPool) return false;
   if (c === m) return true;
   const strip = id => id.replace(/\[[a-z]+\]$/, "").replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
   return strip(c) === strip(m) && (c === strip(c) || m === strip(m));

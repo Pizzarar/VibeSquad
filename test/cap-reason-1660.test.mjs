@@ -55,7 +55,7 @@ test("familyCapDetail: manual cap vs cli cap", () => {
 });
 
 test("isProviderOverQuota reason carries the binding window; manual cap reason says manual", () => {
-  const q = isProviderOverQuota("antigravity-cli", agy());
+  const q = isProviderOverQuota("antigravity-cli", agy(), undefined, { now: Date.parse("2026-12-06T15:00:00.000Z") });
   assert.equal(q.overQuota, true);
   assert.equal(q.reason, "antigravity-cli usage 100% >= 95%");
   assert.equal(q.capDetail, "quota window: 5h window 100% until 2026-12-06T18:32:00.000Z (weekly 76%)");

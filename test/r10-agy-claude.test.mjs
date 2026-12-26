@@ -40,7 +40,7 @@ delete process.env.VIBESQUAD_TEAMS_FILE;
 
 const CWD = "/projects/VibeSquad/.worktrees/r10-agy-claude-test";
 const ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH"];
-const NOW = Date.parse("2026-11-25T16:00:00.000Z");
+const NOW = Date.now();
 const MIN = 60_000;
 const iso = (ms) => new Date(ms).toISOString();
 

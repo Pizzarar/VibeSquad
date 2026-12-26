@@ -53,8 +53,10 @@ export function availableCheapModel(provider, model, effort, { advertisedModels 
 }
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
-/** idea-2750: skip a fallback pool once its weekly limit reaches 90% so failover avoids near-empty pools. */
+/** idea-2750: deprioritize a fallback pool once its weekly limit reaches 90% so failover prefers healthier pools first. */
 export const FALLBACK_WEEKLY_QUOTA_THRESHOLD = 90;
+/** Hysteresis margin for early auto-cap clearance: a reading must be at least 10 pts under the hard line so lagging readings don't flap. */
+const AUTO_CAP_RECOVERY_MARGIN = 10;
 const USAGE_MAX_AGE_MS = 5 * 3600_000;
 const USAGE_WINDOW_MS = Object.freeze({ "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000, monthly: 31 * 24 * 3600_000 });
 const AUTO_FAULT_REASON_RE = /^(?:insufficient balance|upstream failure|binary missing|third-party quota|provider quota|opencode-go limit|grok-sub limit)\b|insufficient[ _](?:account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\bopencode go subscription required\b/i;
@@ -675,6 +677,38 @@ function isAutoFaultCapEntry(entry) {
   return Boolean(reason && AUTO_FAULT_REASON_RE.test(reason));
 }
 
+function normalizeUsageWindowName(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "weekly" || s === "7d" || s === "7-day" || s === "week") return "weekly";
+  if (s === "5h" || s === "5-hour" || s === "5 hour" || s === "session") return "5h";
+  if (s === "monthly" || s === "30d" || s === "31d" || s === "month") return "monthly";
+  if (s === "daily" || s === "24h" || s === "day") return "daily";
+  return s;
+}
+
+function capWindowName(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  const direct = normalizeUsageWindowName(entry.window ?? entry.quotaWindow);
+  if (direct) return direct;
+  const reason = String(entry.reason ?? "").toLowerCase();
+  if (/\b(?:weekly|7d|7-day|week)\b/.test(reason)) return "weekly";
+  if (/\b(?:5h|5-hour|5 hour|session)\b/.test(reason)) return "5h";
+  if (/\b(?:monthly|30d|31d|month)\b/.test(reason)) return "monthly";
+  if (/\b(?:daily|24h|day)\b/.test(reason)) return "daily";
+  return "";
+}
+
+function isPoolReadingFor(item, targetFamily) {
+  if (!item || typeof item !== "object" || !targetFamily) return false;
+  if (item.model) return false;
+  const itemId = item.id ?? item.provider ?? item.sourceId;
+  if (!itemId || isModelCap(itemId)) return false;
+  if (!providerModeKey(itemId)) return false;
+  if (targetFamily === GROK_SUB_POOL) return quotaPoolOf(itemId) === targetFamily;
+  return capKin(targetFamily).includes(normalizeProviderFamily(itemId));
+}
+
 function isUsageItemFresh(w, entry, now) {
   if (!w || typeof w !== "object") return false;
   const resetMs = capExpiryMs(w);
@@ -977,9 +1011,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   if (!targetFamily) {
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
-  const checkClock = typeof opts.now === "number" && Number.isFinite(opts.now);
-  const now = checkClock ? opts.now : Date.now();
-  const windowNow = checkClock ? now : undefined;
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
   const limitThreshold = quotaHardLine(targetFamily, threshold, opts);
 
   // B2: a disabled provider is permanently over quota, whatever the caps / usage rows say.
@@ -989,19 +1021,31 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 
   const list = extractUsageList(usageProviders);
   const matching = list.filter(item => matchesProvider(item, targetFamily));
-  // A fresh healthy reading strictly newer than an auto-fault cap supersedes it; deliberate manual caps stay.
+  const recoveryLine = Math.max(0, limitThreshold - AUTO_CAP_RECOVERY_MARGIN);
+  // An auto-fault cap clears early only on a reading that proves recovery for the same pool and same window,
+  // with a real number safely below the hard line (hysteresis against flapping) and checkedAt in (capUpdatedMs, now].
+  // Caps with unknown windows run until resetsAt; manual caps never clear early.
   const hasLaterHealthyReading = (capEntry) => {
     if (!isAutoFaultCapEntry(capEntry)) return false;
+    const capWindow = capWindowName(capEntry);
+    if (!capWindow) return false;
     const capUpdatedMs = parseTimeMs(capEntry.updatedAt ?? capEntry.at);
     if (!Number.isFinite(capUpdatedMs)) return false;
     return matching.some(item => {
+      if (!isPoolReadingFor(item, targetFamily)) return false;
       if (!["", "ok"].includes(usageEntryStatus(item))) return false;
-      const seenMs = parseTimeMs(item.checkedAt ?? item.at);
-      if (!Number.isFinite(seenMs) || seenMs <= capUpdatedMs) return false;
-      const activeWin = usageEntryWindows(item).filter(w => isUsageItemFresh(w, item, now));
-      const itemFresh = isUsageItemFresh(item, item, now);
-      if (!itemFresh && !activeWin.length) return false;
-      return !(itemFresh && usageOverLine(item, limitThreshold)) && !activeWin.some(w => usageOverLine(w, limitThreshold));
+      return usageEntryWindows(item).some(w => {
+        if (!w || typeof w !== "object") return false;
+        if (normalizeUsageWindowName(w.window ?? w.label ?? w.name) !== capWindow) return false;
+        const used = typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
+          ? w.usedPct
+          : typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? 100 - w.remainingPct : null;
+        if (used === null || used < 0 || used > 100) return false;
+        const seenMs = parseTimeMs(w.checkedAt ?? w.at ?? item.checkedAt ?? item.at);
+        if (!Number.isFinite(seenMs) || seenMs <= capUpdatedMs || seenMs > now) return false;
+        if (!isUsageItemFresh(w, item, now)) return false;
+        return used < recoveryLine;
+      });
     });
   };
   const resetIsoOf = (e) => {
@@ -1059,8 +1103,8 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   const softLimit = resolveSoftQuotaThreshold(targetFamily, opts);
   const status = usageEntryStatus(entry);
   const rawWindows = liveMatching.length === 1 ? usageEntryWindows(entry) : liveMatching.flatMap(item => [item, ...usageEntryWindows(item)]);
-  const windows = checkClock ? rawWindows.filter(w => isUsageItemFresh(w, entry, now)) : rawWindows;
-  const entryFresh = checkClock ? isUsageItemFresh(entry, entry, now) : true;
+  const windows = rawWindows.filter(w => isUsageItemFresh(w, entry, now));
+  const entryFresh = isUsageItemFresh(entry, entry, now);
 
   if (status === "unavailable" || status === "error" || status === "exhausted") {
     const topUsed = typeof entry.usedPct === "number" && Number.isFinite(entry.usedPct) ? entry.usedPct : null;
@@ -1122,8 +1166,8 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 
   if ((entryFresh && usageOverLine(entry, limitThreshold)) || windows.some((w) => usageOverLine(w, limitThreshold))) {
     const reportedPct = effectiveUsedPct ?? limitThreshold;
-    const binding = bindingQuotaWindows(entry, limitThreshold, windowNow);
-    const bw = describeQuotaBinding(entry, limitThreshold, windowNow);
+    const binding = bindingQuotaWindows(entry, limitThreshold, now);
+    const bw = describeQuotaBinding(entry, limitThreshold, now);
     const resetsAt = binding?.resetsAt ?? resetIsoOf(entry);
     // Only a measured percentage can bind automatic routing alone. A manual
     // cap or an exhausted/error status above always binds both routes.
@@ -1143,24 +1187,20 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     };
   }
 
-  // idea-2750: skip a fallback pool at or over 90% of its weekly limit.
+  // idea-2750: mark a fallback pool at or over 90% of its weekly limit so spill ranks healthier pools first
+  // (never hard-refusing pools still under the 95% hard line).
   const fallbackWeeklyReason = fallbackWeekly
     ? `${targetFamily} weekly usage ${fallbackWeekly.usedPct}% >= ${FALLBACK_WEEKLY_QUOTA_THRESHOLD}%`
     : null;
-  if (opts.fallback === true && fallbackWeekly) {
-    return {
-      overQuota: true,
-      autoCapOnly: true,
-      reason: fallbackWeeklyReason,
-      capDetail: `weekly window ${fallbackWeekly.usedPct}%${fallbackWeekly.resetsAt ? ` until ${fallbackWeekly.resetsAt}` : ""}`,
-      resetsAt: fallbackWeekly.resetsAt,
-      usedPct: effectiveUsedPct,
-      softOverQuota: false,
-      softThreshold: softLimit,
-      softReason: null,
-      hasRow: true,
-    };
-  }
+  const fallbackWeeklyMeta = fallbackWeekly
+    ? {
+        fallbackWeeklyOverQuota: true,
+        fallbackWeeklyUsedPct: fallbackWeekly.usedPct,
+        fallbackWeeklyReason,
+        fallbackWeeklyResetsAt: fallbackWeekly.resetsAt,
+        ...(opts.fallback === true ? { fallbackWeekly: true } : {}),
+      }
+    : {};
 
   // Soft quota line (@per PLAN_PER_QUOTA_FIT_1126 C): under hard line, >= soft line -> interruptible work only.
   if (!isInterruptibleWork(opts)) {
@@ -1179,7 +1219,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
         softThreshold: softLimit,
         softReason: `${targetFamily} pool ${reportedPct}% >= soft ${softLimit}: interruptible only`,
         hasRow: true,
-        ...(fallbackWeekly ? { fallbackWeeklyOverQuota: true, fallbackWeeklyReason, fallbackWeeklyResetsAt: fallbackWeekly.resetsAt } : {}),
+        ...fallbackWeeklyMeta,
       };
     }
   }
@@ -1192,14 +1232,15 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     softThreshold: softLimit,
     softReason: null,
     hasRow: true,
-    ...(fallbackWeekly ? { fallbackWeeklyOverQuota: true, fallbackWeeklyReason, fallbackWeeklyResetsAt: fallbackWeekly.resetsAt } : {}),
+    ...fallbackWeeklyMeta,
   };
 }
 
 export function poolQuota(pool, usage, opts = {}) {
-  const hardOpts = { ...opts, now: opts.now ?? Date.now(), explicitPick: opts.explicitPick ?? false };
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
+  const hardOpts = { ...opts, now, explicitPick: opts.explicitPick ?? false };
   const hard = quotaHardLine(quotaPoolOf(pool), opts.threshold, hardOpts);
-  const q = isProviderOverQuota(pool, usage, opts.threshold, { ...opts, explicitPick: opts.explicitPick ?? false });
+  const q = isProviderOverQuota(pool, usage, opts.threshold, hardOpts);
   return { ...q, hard, softThreshold: isInterruptibleWork(opts) ? null : q.softThreshold };
 }
 
@@ -1258,7 +1299,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     ...extractUsageList(usageProviders).filter(isModelCapUsage).map(entry => entry.id),
     ...Object.keys(readCappedProviders(checkOpts)).filter(isModelCap),
   ];
-  const modelCapped = (model) => Boolean(model && modelCaps.some(cap => capBlocksModel(cap, model)));
+  const modelCapped = (model, pool) => Boolean(model && modelCaps.some(cap => capBlocksModel(cap, model, pool)));
   const stakesRouteFor = p => stakesLadder
     ? resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes, caps: modelCaps })
     : null;
@@ -1280,8 +1321,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   }) !== null;
   const primaryModel = opts.requestedModel || explicitModel || targetModel(profile);
   const unavailable = !available(profile, primaryModel);
-  const primaryModelCapped = modelCapped(primaryModel);
   const primary = spawnFamily(profile.provider, primaryModel);
+  const primaryModelCapped = modelCapped(primaryModel, primary);
   const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
   const regionBlocked = Boolean(regionBlockedModel);
   let check = regionBlocked
@@ -1389,13 +1430,16 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     }
     const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
     const candTargetModel = targetModel(target);
-    if (modelCapped(model) || modelCapped(candTargetModel)) return { name: cand.name, exclusion: "model-capped" };
+    const pool = spawnFamily(target.provider, target.model);
+    if (modelCapped(model, pool) || modelCapped(candTargetModel, pool)) return { name: cand.name, exclusion: "model-capped" };
     if (!available(target, candTargetModel)) return { name: cand.name, exclusion: "model-unavailable" };
     if (skipCandidate?.(target) || blocked(target)) return { name: cand.name, exclusion: "excluded-or-disabled" };
-    const pool = spawnFamily(target.provider, target.model);
+    const q = poolQuota(pool, usageProviders, { ...checkOpts, fallback: !review });
     return {
       choice: {
-        pool, model, profile: target, quota: poolQuota(pool, usageProviders, { ...checkOpts, fallback: !review }),
+        pool, model, profile: target, quota: q,
+        fallbackWeekly: !review && Boolean(q.fallbackWeeklyOverQuota),
+        fallbackWeeklyUsedPct: q.fallbackWeeklyUsedPct,
         late: coordinator && modelRow?.lateFor?.includes(profile.role),
       },
     };

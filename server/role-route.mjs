@@ -316,7 +316,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
   const select = (pool, model, effort) => availableSpawnModel(pool, model, effort, advertisedModels);
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter(k => caps[k]);
-  const modelCapped = (model) => Boolean(model && capList.some(c => capBlocksModel(c, model)));
+  const modelCapped = (model, pool) => Boolean(model && capList.some(c => capBlocksModel(c, model, pool)));
   const selectCheap = (pool, model, effort) => availableCheapModel(pool, model, effort, { advertisedModels, caps: capList, routingModes });
   const exEffort = nonEmpty(ex.effort) ?? nonEmpty(ex.thinkingOptionId);
   const exMode = nonEmpty(ex.modeId);
@@ -385,7 +385,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
       const options = { routingModes, writers, modality, now, lookup, stakes: rs };
-      let pick = roleRungs(pool, t, found?.key, rung, { ...options, modeEffort: (model, effort) => checkEffort(pool, effort, model), selectModel: (model, effort) => t === "cheap" ? selectCheap(pool, model, checkEffort(pool, effort, model)) : modelCapped(model) ? null : select(pool, model, checkEffort(pool, effort, model)) })[0];
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, modeEffort: (model, effort) => checkEffort(pool, effort, model), selectModel: (model, effort) => t === "cheap" ? selectCheap(pool, model, checkEffort(pool, effort, model)) : modelCapped(model, pool) ? null : select(pool, model, checkEffort(pool, effort, model)) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
         const defaultPick = roleRungs(pool, t, found?.key, rung, {
@@ -393,7 +393,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
         })[0];
         const effort = callerModel.effort || (defaultPick && checkEffort(pool, defaultPick.effort, callerModel.model));
         const model = defaultPick && select(pool, callerModel.model, effort);
-        if (model && !modelCapped(model) && routingMode(pool, model, routingModes, effort) !== "off" &&
+        if (model && !modelCapped(model, pool) && routingMode(pool, model, routingModes, effort) !== "off" &&
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
@@ -417,6 +417,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
         return "inactive-or-role";
       }
     }
+    if (modelCapped(target, p)) return "model-capped";
     if (selectCheap(p, target, mid?.effort || sr.effort || hop.effort) === null) return "model-unavailable";
     // idea-3109 r12 M1: a ladder rung replaces the saved model at launch, so only the launch model's mode governs
     // (matches provider-failover's blocked(): an off Sonnet replaced by an active Opus rung still launches).
@@ -472,8 +473,8 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
   const unknownSet = interruptible ? new Set() : new Set(softCapMap(unknown).keys());
-  const pinnedModelCapped = modelCapped(exModel);
   const pinRow = !exProvider && exModel ? modeRow(exModel) : null;
+  const pinnedModelCapped = modelCapped(exModel, exProvider || pinRow?.pool || pinRow?.provider);
   const modelFam = !exProvider && exModel ? pinRow?.pool || pinRow?.provider || routeProviderFamily(exModel) : "";
   let provider;
   /** R10: the walk chose `provider` (an uncapped family), so the capped ones before it were really walked past. */
@@ -504,8 +505,10 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
       return {
         pool,
         ...(legacy ? { model: hopOf(pool)?.model } : choice(pool)),
-        quota: { ...q, softOverQuota: softMap.has(pool), ...(fallbackWeekly && q?.fallbackWeeklyResetsAt ? { resetsAt: q.fallbackWeeklyResetsAt } : {}) },
-        exclude: capped.has(pool) ? (q?.reason || "hard-capped") : fallbackWeekly ? (q?.fallbackWeeklyReason || "fallback-weekly-capped") : false,
+        quota: { ...q, softOverQuota: softMap.has(pool) },
+        fallbackWeekly,
+        fallbackWeeklyUsedPct: q?.fallbackWeeklyUsedPct,
+        exclude: capped.has(pool) ? (q?.reason || "hard-capped") : false,
       };
     });
     // The flags-only API has no numeric margins. Preserve its known/unknown

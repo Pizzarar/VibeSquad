@@ -11,7 +11,7 @@ import { QUOTA_WINDOW_MS, usageFromLimits } from "../server/limits-read.mjs";
 import { AGY_CLAUDE_FAMILY } from "../server/model-ids.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 
-const NOW = Date.parse("2026-11-25T16:00:00.000Z");
+const NOW = Date.now();
 const MIN = 60_000;
 const upstreamExit = { type: "exit", upstream: true, error: "HTTP 503 service unavailable" };
 

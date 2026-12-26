@@ -164,7 +164,7 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
     ...extra.filter(isModelCap),
   ];
   const unknown = [], softCaps = {}, quota = {};
-  const options = { ...opts, disabledProviders: [] };
+  const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
   for (const pool of poolIds(extra.filter(key => !isModelCap(key)))) {
     const q = poolQuota(pool, usageList, options);

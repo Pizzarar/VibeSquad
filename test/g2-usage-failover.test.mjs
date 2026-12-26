@@ -17,7 +17,7 @@ process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
-const NOW = Date.parse("2026-11-25T13:50:00.000Z");
+const NOW = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
 const MIN = 60_000;
 /** A readLimits row (the shape readLimits returns). */
@@ -490,7 +490,7 @@ test("idea-1330 / idea-1439: usageFromLimits treats epoch-0 resetsAt as unknown 
     );
     const before = liveQuotaUsage({ home, now: t0 + 30 * MIN });
     assert.equal(before.length, 1);
-    assert.equal(isProviderOverQuota("claude", before).overQuota, true);
+    assert.equal(isProviderOverQuota("claude", before, undefined, { now: t0 + 30 * MIN }).overQuota, true);
     const after = liveQuotaUsage({ home, now: resetAt + 1000 });
     assert.deepEqual(after, [], "expired when now advances past resetsAt even with warm rowsCache");
     // Re-querying an earlier `now` on the same warm cache still sees the row (cache wasn't frozen at a later now).

@@ -18,40 +18,98 @@ import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 const NOW = Date.parse("2026-12-26T12:00:00.000Z");
 const HOUR = 3600_000;
 
-test("idea-2750: fallback pool at >= 90% weekly is skipped during failover, while primary at 93% stays eligible", () => {
+test("idea-2750 + H1: >=90% weekly fallbacks are ordered last (lowest first), healthy pools win first, and only >=95% refuses", () => {
   assert.equal(FALLBACK_WEEKLY_QUOTA_THRESHOLD, 90);
   const resetSoon = new Date(NOW + 2 * HOUR).toISOString();
-  const usage = [
+
+  // 1) One healthy pool among >=90% fallbacks is chosen first.
+  const usageWithHealthy = [
     { id: "claude", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
     { id: "antigravity-cli", windows: [{ window: "weekly", usedPct: 93, resetsAt: resetSoon }] },
     { id: "codex", windows: [{ window: "weekly", usedPct: 30, resetsAt: resetSoon }] },
   ];
+  assert.equal(isProviderOverQuota("antigravity-cli", usageWithHealthy, 95, { now: NOW }).overQuota, false);
+  const fb = isProviderOverQuota("antigravity-cli", usageWithHealthy, 95, { now: NOW, fallback: true });
+  assert.equal(fb.overQuota, false, "93% weekly fallback is deprioritized, not hard overQuota");
+  assert.equal(fb.fallbackWeeklyOverQuota, true);
+  assert.equal(fb.fallbackWeeklyUsedPct, 93);
 
-  // Primary antigravity-cli at 93% weekly is still under the 95% hard line.
-  assert.equal(isProviderOverQuota("antigravity-cli", usage, 95, { now: NOW }).overQuota, false);
-  // As a fallback candidate, 93% weekly >= 90% is over quota.
-  const fb = isProviderOverQuota("antigravity-cli", usage, 95, { now: NOW, fallback: true });
-  assert.equal(fb.overQuota, true);
-  assert.match(String(fb.reason), /weekly/i);
+  const foHealthy = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, usageWithHealthy, { now: NOW, ignoreDiskCaps: true });
+  assert.equal(foHealthy.failedOver, true);
+  assert.equal(foHealthy.profile?.provider, "codex");
 
-  // resolveProfileWithFailover: Lead - Claude (claude 100%) skips antigravity-cli (93% weekly) and picks codex.
-  const fo = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, usage, { now: NOW, ignoreDiskCaps: true });
-  assert.equal(fo.failedOver, true);
-  assert.equal(fo.profile?.provider, "codex");
-
-  // resolveRoute: Implement (claude 100%, antigravity-cli 93% weekly, codex 30% weekly) skips antigravity-cli and picks codex.
-  const snap = quotaSnapshot(usage, [], { now: NOW, stakes: "normal", role: "implement" });
-  const route = resolveRoute({
+  const snapHealthy = quotaSnapshot(usageWithHealthy, [], { now: NOW, stakes: "normal", role: "implement" });
+  const routeHealthy = resolveRoute({
     role: "implement",
-    caps: snap.caps,
-    quota: snap.quota,
+    caps: snapHealthy.caps,
+    quota: snapHealthy.quota,
     now: NOW,
     advertisedModels: {},
   });
-  assert.equal(route.provider, "codex");
+  assert.equal(routeHealthy.provider, "codex");
+
+  // 2) H1: every fallback at 90-94% still routes (lowest weekly % first), never refuses.
+  const allHigh90s = [
+    { id: "claude", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
+    { id: "codex", windows: [{ window: "weekly", usedPct: 91, resetsAt: resetSoon }] },
+    { id: "antigravity-cli", windows: [{ window: "weekly", usedPct: 93, resetsAt: resetSoon }] },
+    { id: "agy-claude", windows: [{ window: "weekly", usedPct: 92, resetsAt: resetSoon }] },
+    { id: "opencode-go", windows: [{ window: "weekly", usedPct: 91, resetsAt: resetSoon }] },
+  ];
+  const foAll90s = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, allHigh90s, { now: NOW, ignoreDiskCaps: true });
+  assert.equal(foAll90s.refusal, undefined, "must not refuse when fallbacks are 91-93%");
+  assert.equal(foAll90s.failedOver, true);
+  assert.equal(foAll90s.profile?.provider, "codex");
+
+  const snapLead90s = quotaSnapshot(allHigh90s, [], { now: NOW, stakes: "normal", role: "lead" });
+  const routeLead90s = resolveRoute({
+    role: "lead",
+    caps: snapLead90s.caps,
+    softCaps: snapLead90s.softCaps,
+    quota: snapLead90s.quota,
+    now: NOW,
+    advertisedModels: {},
+  });
+  assert.equal(routeLead90s.capped, false);
+  assert.equal(routeLead90s.provider, "codex");
+
+  // Lowest weekly % wins even when it is later in chain order (antigravity-cli 91% beats codex 93%).
+  const agyLowest = [
+    { id: "claude", windows: [{ window: "weekly", usedPct: 100, resetsAt: resetSoon }] },
+    { id: "codex", windows: [{ window: "weekly", usedPct: 93, resetsAt: resetSoon }] },
+    { id: "antigravity-cli", windows: [{ window: "weekly", usedPct: 91, resetsAt: resetSoon }] },
+    { id: "agy-claude", windows: [{ window: "weekly", usedPct: 92, resetsAt: resetSoon }] },
+    { id: "opencode-go", windows: [{ window: "weekly", usedPct: 94, resetsAt: resetSoon }] },
+  ];
+  const foLowest = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, agyLowest, { now: NOW, ignoreDiskCaps: true });
+  assert.equal(foLowest.refusal, undefined);
+  assert.equal(foLowest.profile?.provider, "antigravity-cli");
+
+  const snapLowest = quotaSnapshot(agyLowest, [], { now: NOW, stakes: "normal", role: "lead" });
+  const routeLowest = resolveRoute({
+    role: "lead",
+    caps: snapLowest.caps,
+    softCaps: snapLowest.softCaps,
+    quota: snapLowest.quota,
+    now: NOW,
+    advertisedModels: {},
+  });
+  assert.equal(routeLowest.capped, false);
+  assert.equal(routeLowest.provider, "antigravity-cli");
+
+  // Review exemption stays: review role does not deprioritize a 91% weekly fallback.
+  const reviewSnap = quotaSnapshot(agyLowest, [], { now: NOW, stakes: "normal", role: "review" });
+  const reviewRoute = resolveRoute({
+    role: "review",
+    caps: reviewSnap.caps,
+    quota: reviewSnap.quota,
+    now: NOW,
+    advertisedModels: {},
+  });
+  assert.equal(reviewRoute.capped, false);
 });
 
-test("idea-2281 + expiry/staleness: 100% weekly skips pre-spawn, lifts after resetsAt, and stale/missing readings never cap", () => {
+test("idea-2281 + expiry/staleness + L2: 100% weekly skips pre-spawn, lifts after resetsAt, and stale/missing readings never cap even without explicit now", () => {
   const pastReset = new Date(NOW - 60_000).toISOString();
   const futureReset = new Date(NOW + 4 * HOUR).toISOString();
 
@@ -76,35 +134,87 @@ test("idea-2281 + expiry/staleness: 100% weekly skips pre-spawn, lifts after res
   const stale = [{ id: "antigravity-cli", windows: [{ window: "5h", usedPct: 100, checkedAt: new Date(NOW - 6 * HOUR).toISOString() }] }];
   assert.equal(isProviderOverQuota("antigravity-cli", stale, 95, { now: NOW, ignoreDiskCaps: true }).overQuota, false);
 
+  // L2: callers of poolQuota / isProviderOverQuota that omit `now` still reject stale readings.
+  const staleLive = [{ id: "antigravity-cli", windows: [{ window: "5h", usedPct: 100, checkedAt: new Date(Date.now() - 6 * HOUR).toISOString() }] }];
+  assert.equal(poolQuota("antigravity-cli", staleLive, { ignoreDiskCaps: true }).overQuota, false);
+  assert.equal(isProviderOverQuota("antigravity-cli", staleLive, 95, { ignoreDiskCaps: true }).overQuota, false);
+
   // Missing reading does not count as capped.
   assert.equal(isProviderOverQuota("antigravity-cli", [], 95, { now: NOW, ignoreDiskCaps: true }).overQuota, false);
 });
 
-test("auto-fault cap clears when a later healthy reading shows room, while manual owner cap stays", () => {
+test("M3: auto-fault cap clears early only on same-pool, same-window, real-number recovery under hysteresis with non-future checkedAt", () => {
   const t1 = new Date(NOW - 10 * 60_000).toISOString();
   const t2 = new Date(NOW - 2 * 60_000).toISOString();
-  const resetLater = new Date(NOW + 20 * 60_000).toISOString();
+  const futureCheck = new Date(NOW + 48 * HOUR).toISOString();
+  const resetLater = new Date(NOW + 72 * HOUR).toISOString();
 
-  const laterHealthy = [{ id: "antigravity-cli", status: "ok", usedPct: 25, checkedAt: t2 }];
+  const weeklyAutoCap = {
+    "antigravity-cli": { reason: "provider quota: weekly limit", updatedAt: t1, resetsAt: resetLater },
+  };
 
-  // Auto-fault cap set at t1 is superseded by healthy reading at t2 > t1.
-  const autoCap = { "antigravity-cli": { reason: "provider quota: RESOURCE_EXHAUSTED", updatedAt: t1, resetsAt: resetLater } };
+  // Valid recovery: same pool, same window ("weekly"), real number well under 95%, t1 < checkedAt <= NOW.
+  const validRecovery = [
+    { id: "antigravity-cli", status: "ok", checkedAt: t2, windows: [{ window: "weekly", usedPct: 25, checkedAt: t2 }] },
+  ];
   assert.equal(
-    isProviderOverQuota("antigravity-cli", laterHealthy, 95, { cappedProviders: autoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    isProviderOverQuota("antigravity-cli", validRecovery, 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
     false,
   );
 
-  // Auto-fault cap in usageProviders list is also superseded by a later healthy reading.
+  // Auto-fault cap in usageProviders list is also superseded by a valid recovery reading.
   const mixedUsage = [
-    { id: "antigravity-cli", status: "exhausted", reason: "provider quota: RESOURCE_EXHAUSTED", updatedAt: t1, resetsAt: resetLater },
-    { id: "antigravity-cli", status: "ok", usedPct: 25, checkedAt: t2 },
+    { id: "antigravity-cli", status: "exhausted", reason: "provider quota: weekly limit", updatedAt: t1, resetsAt: resetLater },
+    ...validRecovery,
   ];
   assert.equal(isProviderOverQuota("antigravity-cli", mixedUsage, 95, { now: NOW, ignoreDiskCaps: true }).overQuota, false);
 
-  // Manual owner cap (cli cap) is NEVER overridden by a healthy usage reading.
-  const manualCap = { "antigravity-cli": { reason: "cli cap", updatedAt: t1 } };
+  // 1) Status "ok" with no numbers clears nothing.
   assert.equal(
-    isProviderOverQuota("antigravity-cli", laterHealthy, 95, { cappedProviders: manualCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    isProviderOverQuota("antigravity-cli", [{ id: "antigravity-cli", status: "ok", checkedAt: t2 }], 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 2) Another window (5h at 10%) clears nothing for a weekly cap.
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", [{ id: "antigravity-cli", status: "ok", checkedAt: t2, windows: [{ window: "5h", usedPct: 10, checkedAt: t2 }] }], 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 3) Future checkedAt clears nothing.
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", [{ id: "antigravity-cli", status: "ok", checkedAt: futureCheck, windows: [{ window: "weekly", usedPct: 10, checkedAt: futureCheck }] }], 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 4) Sibling model (gemini-helium) clears nothing for the antigravity-cli pool cap.
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", [{ id: "gemini-helium", status: "ok", checkedAt: t2, windows: [{ window: "weekly", usedPct: 5, checkedAt: t2 }] }], 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 5) Cap with unknown window runs until its reset (never clears early).
+  const unknownWindowCap = {
+    "antigravity-cli": { reason: "provider quota: RESOURCE_EXHAUSTED", updatedAt: t1, resetsAt: resetLater },
+  };
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", validRecovery, 95, { cappedProviders: unknownWindowCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 6) Flapping guard: a reading just under 95% (94%) must NOT clear the cap.
+  const justUnder = [
+    { id: "antigravity-cli", status: "ok", checkedAt: t2, windows: [{ window: "weekly", usedPct: 94, checkedAt: t2 }] },
+  ];
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", justUnder, 95, { cappedProviders: weeklyAutoCap, now: NOW, ignoreDiskCaps: true }).overQuota,
+    true,
+  );
+
+  // 7) Manual owner cap (cli cap) is NEVER overridden by a healthy usage reading.
+  const manualCap = { "antigravity-cli": { reason: "cli cap", window: "weekly", updatedAt: t1 } };
+  assert.equal(
+    isProviderOverQuota("antigravity-cli", validRecovery, 95, { cappedProviders: manualCap, now: NOW, ignoreDiskCaps: true }).overQuota,
     true,
   );
 });
