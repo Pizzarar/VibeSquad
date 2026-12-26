@@ -6,7 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   pyRow, csvSafe, csvUnsafe, textHash, splitRecords, toObj, findRecord, parseNote, joinNote, markRow, applyMarks,
-  listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, assertNoGitRedirections,
+  listMarks, reviewBranch, marksFor, SHEET, lockKey, worktreeFor, runReviewTool, reviewPack, buildSafePythonEnv,
+  rollbackWorktree, assertNoGitRedirections, assertSupportedRefFormat,
 } from "../server/storybook/marks.mjs";
 import { runGit, fetchRepo } from "../server/storybook/git-read.mjs";
 import { scrubPaths } from "../server/storybook/api.mjs";
@@ -1167,4 +1168,211 @@ test("security 4: branch-name clash (loose or packed parent ref refs/heads/story
     const api = marksFor(f3.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
     await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => e.status === 409 && /conflicting branch or ref/i.test(e.message));
   } finally { f3.cleanup(); }
+}));
+
+// ── sb-apply-residuals (rn-3b92eb5fcac6): M1, L1, L2, L3, L4 ──
+
+test("sb-apply-residuals M1: runReviewTool and runPython allowlist env and pin safe Python vars", { skip: !hasPython && "python3 missing" }, async () => {
+  const fake = makeFakeRepo();
+  const secretKeys = ["SB_TEST_SECRET_TOKEN", "VIBESQUAD_LOCAL_TOKEN", "AWS_SECRET_ACCESS_KEY", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS"];
+  const saved = Object.fromEntries(secretKeys.map((k) => [k, process.env[k]]));
+  try {
+    process.env.SB_TEST_SECRET_TOKEN = "super-secret-value";
+    process.env.VIBESQUAD_LOCAL_TOKEN = "vs-secret";
+    process.env.AWS_SECRET_ACCESS_KEY = "aws-secret";
+    process.env.PYTHONPATH = "/evil/pythonpath";
+    process.env.PYTHONSTARTUP = "/evil/startup.py";
+    process.env.NODE_OPTIONS = "--require=/evil.js";
+
+    // Pure allowlist check
+    const built = buildSafePythonEnv(process.env);
+    for (const k of secretKeys) assert.equal(built[k], undefined, `buildSafePythonEnv must strip ${k}`);
+    assert.equal(built.PATH, process.env.PATH);
+    assert.equal(built.PYTHONNOUSERSITE, "1");
+    assert.equal(built.PYTHONDONTWRITEBYTECODE, "1");
+    assert.equal(built.PYTHONUTF8, "1");
+    assert.equal(built.PYTHONIOENCODING, "utf-8");
+
+    // Runtime check via runReviewTool
+    const toolRes = await runReviewTool(fake.clone, ["-c", "import json,os; print(json.dumps(dict(os.environ)))"], { timeoutMs: 5000 });
+    assert.equal(toolRes.ok, true, toolRes.out);
+    const toolEnv = JSON.parse(toolRes.out);
+    for (const k of secretKeys) assert.equal(toolEnv[k], undefined, `runReviewTool must strip ${k}`);
+    assert.equal(toolEnv.PYTHONNOUSERSITE, "1");
+    assert.equal(toolEnv.PYTHONDONTWRITEBYTECODE, "1");
+    assert.equal(toolEnv.PYTHONUTF8, "1");
+    assert.equal(toolEnv.PYTHONIOENCODING, "utf-8");
+    assert.ok(toolEnv.PATH, "runReviewTool must preserve PATH");
+
+    // Runtime check via reviewPack -> runPython
+    fs.mkdirSync(path.join(fake.clone, "tools"), { recursive: true });
+    fs.writeFileSync(path.join(fake.clone, "tools", "review_pack.py"), "import json, os\nprint(json.dumps(dict(os.environ)))\n");
+    const pyRes = await reviewPack(fake.clone, "--check", { timeoutMs: 5000 });
+    assert.equal(pyRes.ok, true, pyRes.out);
+    const pyEnv = JSON.parse(pyRes.out);
+    for (const k of secretKeys) assert.equal(pyEnv[k], undefined, `runPython must strip ${k}`);
+    assert.equal(pyEnv.PYTHONNOUSERSITE, "1");
+    assert.equal(pyEnv.PYTHONDONTWRITEBYTECODE, "1");
+    assert.equal(pyEnv.PYTHONUTF8, "1");
+    assert.equal(pyEnv.PYTHONIOENCODING, "utf-8");
+    assert.ok(pyEnv.PATH, "runPython must preserve PATH");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    fake.cleanup();
+  }
+});
+
+test("sb-apply-residuals L1: runGit forces GIT_ALLOW_PROTOCOL='' for non-fetch commands even when poisoned", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const saved = process.env.GIT_ALLOW_PROTOCOL;
+  try {
+    process.env.GIT_ALLOW_PROTOCOL = "file:http:https:ssh:ext";
+    // Use git -c alias to verify the child git process actually sees GIT_ALLOW_PROTOCOL=""
+    git(fake.clone, "config", "alias.showproto", "!printf '%s' \"${GIT_ALLOW_PROTOCOL-UNSET}\"");
+    const res = await runGit(fake.clone, ["showproto"]);
+    assert.equal(res.ok, true, res.err);
+    assert.equal(res.out, "", "GIT_ALLOW_PROTOCOL must be forced to empty string (not unset or inherited)");
+
+    // Protocol transport remains blocked in non-fetch runGit
+    const lsRemote = await runGit(fake.clone, ["ls-remote", `file://${fake.origin}`]);
+    assert.equal(lsRemote.ok, false);
+  } finally {
+    if (saved === undefined) delete process.env.GIT_ALLOW_PROTOCOL; else process.env.GIT_ALLOW_PROTOCOL = saved;
+    fake.cleanup();
+  }
+}));
+
+test("sb-apply-residuals L2: applyIn runs assertNoGitRedirections before git add", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  // Fake review_pack.py: on --apply --yes it edits data/questlines.json; on --write it plants a symlink in .git/index.lock.
+  const plantScript = `
+import json, os, subprocess, sys
+mode = sys.argv[1]
+if mode == "--apply":
+    if "--yes" in sys.argv:
+        p = "data/questlines.json"
+        d = json.load(open(p, "r", encoding="utf-8"))
+        d["questlines"]["popper"]["steps"][0]["title"] = "Harbor Runs"
+        json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+    sys.exit(0)
+if mode == "--write":
+    target = os.path.join("..", "..", "l2-out", "target")
+    if os.path.exists(target):
+        git_dir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], text=True).strip()
+        link = os.path.join(git_dir, "index.lock")
+        if not os.path.lexists(link):
+            os.symlink(os.path.abspath(target), link)
+    sys.exit(0)
+sys.exit(0)
+`;
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": plantScript });
+  const outside = path.join(fake.root, "l2-out");
+  fs.mkdirSync(outside, { recursive: true });
+  try {
+    const indexLockTarget = path.join(outside, "target");
+    fs.writeFileSync(indexLockTarget, "untouched");
+
+    const wtRoot = path.join(fake.root, "wt");
+    const api = marksFor(fake.clone, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+    await api.set([{ target: DOCK_TITLE, action: "edit", text: "Harbor Runs" }]);
+    const prev = await api.previewApply();
+    assert.equal(prev.counts.changes, 1);
+
+    const wt = path.join(wtRoot, "storybook-review-2026-11-27");
+    const headBefore = git(wt, "rev-parse", "HEAD");
+    await assert.rejects(api.apply(prev.digest), (e) => e.status === 403 && /index lock file/i.test(e.message));
+    assert.equal(git(wt, "rev-parse", "HEAD"), headBefore, "HEAD must not advance");
+    assert.equal(git(wt, "diff", "--cached", "--name-only"), "", "git add must not have staged anything");
+    assert.equal(fs.readFileSync(indexLockTarget, "utf8"), "untouched", "symlink target must remain untouched");
+    const wtGitDir = git(wt, "rev-parse", "--absolute-git-dir");
+    fs.rmSync(path.join(wtGitDir, "index.lock"), { force: true });
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-apply-residuals L3: rollbackWorktree uses lstat/unlink for symlinks (inside, outside, dangling, and savedBuffers)", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const outside = fs.mkdtempSync(path.join(path.dirname(fake.root), "sb-l3-out-"));
+  try {
+    const wt = fake.clone;
+    const headBefore = git(wt, "rev-parse", "HEAD");
+    const outsideVictim = path.join(outside, "victim.txt");
+    fs.writeFileSync(outsideVictim, "OUTSIDE-SAFE");
+    const insideTarget = path.join(wt, "data", "questlines.json");
+    const insideOrig = fs.readFileSync(insideTarget, "utf8");
+
+    // 1. Untracked symlink pointing inside wt -> unlink only the symlink, keep target file intact
+    const linkInside = path.join(wt, "link-inside.json");
+    fs.symlinkSync(insideTarget, linkInside);
+    // 2. Untracked symlink pointing outside wt -> unlink only the symlink, keep outside target intact
+    const linkOutside = path.join(wt, "link-outside.txt");
+    fs.symlinkSync(outsideVictim, linkOutside);
+    // 3. Untracked dangling symlink -> unlink it cleanly
+    const linkDangling = path.join(wt, "link-dangling");
+    fs.symlinkSync(path.join(outside, "does-not-exist"), linkDangling);
+    // 4. savedBuffers entry whose path was replaced by a symlink pointing outside -> unlink symlink & restore file, never overwrite outside target
+    const savedRel = "docs/review/notes.txt";
+    const savedFull = path.join(wt, savedRel);
+    fs.mkdirSync(path.dirname(savedFull), { recursive: true });
+    fs.symlinkSync(outsideVictim, savedFull);
+    const savedBuffers = new Map([[savedRel, Buffer.from("RESTORED-INSIDE", "utf8")]]);
+
+    await rollbackWorktree(wt, headBefore, new Set(), savedBuffers);
+
+    assert.equal(fs.lstatSync(linkInside, { throwIfNoEntry: false }), undefined, "link-inside must be unlinked");
+    assert.equal(fs.readFileSync(insideTarget, "utf8"), insideOrig, "inside target must not be deleted");
+    assert.equal(fs.lstatSync(linkOutside, { throwIfNoEntry: false }), undefined, "link-outside must be unlinked");
+    assert.equal(fs.readFileSync(outsideVictim, "utf8"), "OUTSIDE-SAFE", "outside target must not be deleted or overwritten");
+    assert.equal(fs.lstatSync(linkDangling, { throwIfNoEntry: false }), undefined, "dangling symlink must be unlinked");
+    const restoredSt = fs.lstatSync(savedFull);
+    assert.equal(restoredSt.isSymbolicLink(), false, "savedBuffers target must be restored as regular file");
+    assert.equal(fs.readFileSync(savedFull, "utf8"), "RESTORED-INSIDE");
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    fake.cleanup();
+  }
+}));
+
+test("sb-apply-residuals L4: reftable repos are rejected with 400 and symlinked reftable dirs with 403", async () => withGitEnv(async () => {
+  // 1. Symlinked .git/reftable and symlinked entry inside .git/reftable -> 403
+  const f1 = makeFakeRepo();
+  const outside = fs.mkdtempSync(path.join(path.dirname(f1.root), "sb-l4-out-"));
+  try {
+    const gitDir = fs.realpathSync.native(path.join(f1.clone, ".git"));
+    const outsideDir = path.join(outside, "rt");
+    const outsideFile = path.join(outside, "tbl");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsideFile, "");
+
+    const rtPath = path.join(gitDir, "reftable");
+    fs.symlinkSync(outsideDir, rtPath);
+    assert.throws(() => assertNoGitRedirections(gitDir, gitDir, "storybook/review-2026-11-27"), (e) => e.status === 403);
+    fs.rmSync(rtPath, { force: true });
+
+    fs.mkdirSync(rtPath, { recursive: true });
+    fs.symlinkSync(outsideFile, path.join(rtPath, "evil.ref"));
+    assert.throws(() => assertNoGitRedirections(gitDir, gitDir, "storybook/review-2026-11-27"), (e) => e.status === 403);
+    fs.rmSync(rtPath, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    f1.cleanup();
+  }
+
+  // 2. Real reftable repo (skip if git < 2.45 lacks --ref-format=reftable)
+  const f2 = makeFakeRepo();
+  const rtRepo = path.join(f2.root, "reftable-repo");
+  try {
+    const init = spawnSync("git", ["init", "-q", "-b", "main", "--ref-format=reftable", rtRepo], { encoding: "utf8" });
+    if (init.status === 0) {
+      fs.writeFileSync(path.join(rtRepo, "README.md"), "hi\n");
+      git(rtRepo, "add", "README.md");
+      git(rtRepo, "commit", "-q", "-m", "init reftable");
+      await assert.rejects(assertSupportedRefFormat(rtRepo), (e) => e.status === 400 && /reftable/i.test(e.message));
+      const wtRoot = path.join(f2.root, "wt-rt");
+      const api = marksFor(rtRepo, { now: () => new Date("2026-11-27T12:00:00Z"), autoCommitMs: 0, managedPath: wtPathFor(wtRoot) });
+      await assert.rejects(api.set([{ target: WARY, action: "ok" }]), (e) => e.status === 400 && /reftable/i.test(e.message));
+    }
+  } finally {
+    f2.cleanup();
+  }
 }));

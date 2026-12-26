@@ -249,7 +249,7 @@ test("review_pack.py --write syncs on commit and rolls back cleanly on failure",
 if "--check" in sys.argv:
   sys.exit(0)
 if "--write" in sys.argv:
-  if os.environ.get("FAIL_WRITE") == "1":
+  if os.path.exists(os.path.join("..", "..", "fail-write")):
     sys.stderr.write("synthetic write failure\\n")
     sys.exit(2)
   with open("data/questlines.json", "r", encoding="utf-8") as f:
@@ -262,6 +262,7 @@ sys.exit(0)
 `;
   const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": toolScript, "docs/review/TEXT_REVIEW.md": "steps=3\n" });
   const wtRoot = path.join(fake.root, "wt");
+  const failFlag = path.join(fake.root, "fail-write");
   try {
     const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
     const wt = path.join(wtRoot, "storybook-review-2026-12-26");
@@ -272,20 +273,20 @@ sys.exit(0)
 
     const headBeforeFail = git(wt, "rev-parse", "HEAD");
     const questBeforeFail = fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8");
-    process.env.FAIL_WRITE = "1";
+    fs.writeFileSync(failFlag, "1");
     try {
       await assert.rejects(
         api.mutate({ action: "quest-step-add", trader: "popper", id: "popper_4", title: "Should Rollback", story: "No." }),
         (e) => e.status === 409 && /review_pack --write failed/.test(e.message),
       );
     } finally {
-      delete process.env.FAIL_WRITE;
+      fs.rmSync(failFlag, { force: true });
     }
     assert.equal(git(wt, "rev-parse", "HEAD"), headBeforeFail, "no commit after failed --write");
     assert.equal(git(wt, "status", "--porcelain"), "", "worktree rolled back cleanly");
     assert.equal(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"), questBeforeFail, "data file restored byte-for-byte");
   } finally {
-    delete process.env.FAIL_WRITE;
+    fs.rmSync(failFlag, { force: true });
     fake.cleanup();
   }
 }));

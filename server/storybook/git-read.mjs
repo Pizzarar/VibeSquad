@@ -53,6 +53,7 @@ const SAFE_GIT_ENV = Object.freeze({
   GIT_ASKPASS: "",
   SSH_ASKPASS: "",
   GCM_INTERACTIVE: "never",
+  GIT_ALLOW_PROTOCOL: "",
   LC_ALL: "C",
 });
 
