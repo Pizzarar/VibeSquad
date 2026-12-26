@@ -148,36 +148,8 @@ test("idea-1846 (M1): quiet auto-drains complete in one tick without capping or 
   const actions = stepRequest(req, { now: T0, leads, held: emptyHeld, verdicts, autoDrainCap: 10, autoDrainStaggerMs: 15_000 });
   assert.equal(actions.filter((a) => a.kind === "ask").length, 0, "quiet auto-drains must never be prompted");
   assert.equal(Object.keys(req.drained).length, 25, "all quiet leads auto-drain immediately without capping");
-  assert.equal(Object.values(req.asked).filter((a) => a.staggered).length, 0);
   assert.equal(req.state, "firing");
   assert.ok(actions.some((a) => a.kind === "fire"));
-});
-
-test("idea-1846: legacy staggered lead that gains real work is immediately asked instead of waiting silently", () => {
-  const leads = [makeLead(1), makeLead(2), makeLead(3)];
-  const req = makeReq({
-    state: "draining",
-    drainingAt: iso(T0),
-    asked: {
-      "rn-l1": { team: "vibesquad", lane: "lane-1", title: "Lane 1", askedAt: iso(T0), quiet: true, auto: iso(T0) },
-      "rn-l2": { team: "vibesquad", lane: "lane-2", title: "Lane 2", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
-      "rn-l3": { team: "vibesquad", lane: "lane-3", title: "Lane 3", askedAt: iso(T0), quiet: true, staggered: iso(T0) },
-    },
-    drained: { "rn-l1": iso(T0) },
-  });
-
-  const actions = stepRequest(req, {
-    now: T0 + 1_000,
-    leads,
-    held: { byLead: { "rn-l2": [{ agentId: "rn-w2", work: [{ pid: 99, cmd: "npm test" }] }] }, unresolved: [], gone: [] },
-    verdicts: { "rn-l1": { ok: true }, "rn-l2": { ok: false, ids: ["rn-w2"], unprobedOnly: false }, "rn-l3": { ok: true } },
-    autoDrainCap: 1,
-    autoDrainStaggerMs: 60_000,
-  });
-  assert.deepEqual(actions.filter((a) => a.kind === "ask").map((a) => a.leadId), ["rn-l2"]);
-  assert.equal(req.asked["rn-l2"].staggered, undefined);
-  assert.equal(req.asked["rn-l2"].quiet, undefined);
-  assert.equal(req.drained["rn-l3"], iso(T0 + 1_000), "remaining quiet staggered lead drains immediately");
 });
 
 test("idea-1846 (H1): missing/null verdict on tick 2 does not trigger an uncapped ask storm", () => {
@@ -204,16 +176,6 @@ test("idea-1846 (H1): missing/null verdict on tick 2 does not trigger an uncappe
   const a3 = stepRequest(req, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 5, autoDrainStaggerMs: 15_000 });
   assert.equal(a3.filter((a) => a.kind === "ask").length, 5, "null verdict on open wave must respect cap");
   assert.equal(Object.values(req.asked).filter((a) => a.askDeferred).length, 5);
-
-  // Legacy persisted `staggered` leads with missing/null verdict must never fall through to an uncapped ask.
-  const legacyReq = makeReq({
-    state: "draining",
-    drainingAt: iso(T0),
-    asked: Object.fromEntries(leads.map((l) => [l.leadId, { team: l.team, lane: l.lane, title: l.title, askedAt: iso(T0), quiet: true, staggered: iso(T0) }])),
-  });
-  const aLegacy = stepRequest(legacyReq, { now: T0 + 15_000, leads, held: null, verdicts: null, autoDrainCap: 2, autoDrainStaggerMs: 15_000 });
-  assert.equal(aLegacy.filter((a) => a.kind === "ask").length, 0, "legacy staggered leads must not be asked on null verdict");
-  assert.equal(Object.values(legacyReq.asked).filter((a) => a.staggered).length, 15);
 });
 
 test("idea-1846: ask fan-out is also capped per wave when many leads hold work", () => {

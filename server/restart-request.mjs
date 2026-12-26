@@ -802,11 +802,9 @@ export function pendingLeads(req) {
     const held = req.held?.byLead?.[leadId] ?? [];
     const why = a.holdoff
       ? "not drained, not asked yet (its lane's holders have no shell listed: waiting for their first probe)"
-      : a.staggered
-        ? "not drained (auto-drain staggered: queued for next wave)"
-        : a.askDeferred
-          ? "not drained (drain ask deferred: queued for next wave)"
-          : "not drained";
+      : a.askDeferred
+        ? "not drained (drain ask deferred: queued for next wave)"
+        : "not drained";
     if (!req.drained?.[leadId]) out.push({ leadId, ...a, reason: held.length ? `${why}; runner holds ${heldLine(held)}` : why });
     else if (held.length) out.push({ leadId, ...a, reason: `logged '${DRAINED_TEXT}' but the runner still holds ${heldLine(held)}` });
   }
@@ -878,14 +876,12 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       const ask = (l, a) => {
         delete a.quiet;
         delete a.holdoff;
-        delete a.staggered;
         delete a.askDeferred;
         a.promptedAt = at;
         actions.push({ kind: "ask", leadId: l.leadId, text: requestAskText(req, l, req.held?.byLead?.[l.leadId], now) });
       };
       const autoDrain = (l, a) => {
         delete a.holdoff;
-        delete a.staggered;
         delete a.askDeferred;
         a.auto = at;
         req.drained[l.leadId] = at;
@@ -928,18 +924,6 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           }
           continue;
         }
-        if (a.staggered) {
-          if (verdict?.ok) {
-            autoDrain(l, a);
-          } else if (verdict?.unprobedOnly) {
-            delete a.staggered;
-            a.holdoff = at;
-          } else if (verdict && !verdict.ok && !verdict.unprobedOnly) {
-            ask(l, a);
-            waveAsks++;
-          }
-          continue;
-        }
         if (a.askDeferred) {
           if (verdict?.ok) {
             delete a.askDeferred;
@@ -966,8 +950,8 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         if (!live.has(id) && !req.gone[id]) { req.gone[id] = at; event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} is gone: counts as drained`); }
       }
       const asks = actions.filter((x) => x.kind === "ask").length;
-      const staggered = Object.entries(req.asked).filter(([id, a]) => (a.staggered || a.askDeferred) && !req.drained[id] && !req.gone[id]).length;
-      const staggerNote = staggered ? `; ${staggered} staggered (cap ${cap}/wave, stagger ${Math.round(staggerMs / 1000)}s)` : "";
+      const deferred = Object.entries(req.asked).filter(([id, a]) => a.askDeferred && !req.drained[id] && !req.gone[id]).length;
+      const staggerNote = deferred ? `; ${deferred} deferred (cap ${cap}/wave, stagger ${Math.round(staggerMs / 1000)}s)` : "";
       if (req.state === "requested") {
         req.state = "draining";
         req.drainingAt = at;
@@ -986,7 +970,6 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       // A lead that logged its own drain took a turn on it: it gets the close notice to lift its hold, like an asked lead.
       delete req.asked[id].quiet;
       delete req.asked[id].holdoff;
-      delete req.asked[id].staggered;
       delete req.asked[id].askDeferred;
       if (req.drained[id]) continue; // duplicates (or already auto-drained) change nothing else
       req.drained[id] = ts;
@@ -1000,7 +983,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       return close();
     }
     const pend = pendingLeads(req);
-    const staggeredRemaining = Object.entries(req.asked).some(([id, a]) => (a.staggered || a.askDeferred) && !req.drained[id] && !req.gone[id]);
+    const deferredRemaining = Object.entries(req.asked).some(([id, a]) => a.askDeferred && !req.drained[id] && !req.gone[id]);
     // idea-402: a server-recorded (auto) drain only stands on THIS tick's held list: with it unknown now, the request waits
     // (the deadline still fires as before). Self-reported drains keep their existing behavior.
     // Bug36 L1: per lead, not just "some verdicts": an auto drain whose lead has no ok verdict on this tick (unknown, or a
@@ -1014,7 +997,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     // the lead rule too: an unresolved/unowned holder has no lead to drain, so "every asked lead drained" says nothing about it.
     const known = held ? liveHolderIds(req.held, req.requestedBy) : null;
     const holders = leads ? known : null;
-    if (holders && !holders.length && !staggeredRemaining) {
+    if (holders && !holders.length && !deferredRemaining) {
       // r2 L1: checked first, so a tick whose leads all auto-drained on an empty held list reads holders-drained too.
       req.state = "ready";
       req.readyAt = at;
@@ -1325,7 +1308,6 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
     const st = req.gone?.[id] ? `gone ${req.gone[id]} (counts as drained)`
       : req.drained?.[id] ? `drained ${req.drained[id]}${a.auto ? ` (auto: runner holds no work in its lane${a.quiet ? ", not prompted" : ""})` : ""}`
       : a.holdoff ? `NOT drained (ask held since ${a.holdoff}: its holders have no shell listed yet, waiting for their first probe)`
-      : a.staggered ? `NOT drained (auto-drain staggered since ${a.staggered}: queued for next wave)`
       : a.askDeferred ? `NOT drained (drain ask deferred since ${a.askDeferred}: queued for next wave)`
       : "NOT drained";
     lines.push(`  - ${leadName({ leadId: id, ...a })}: ${st}${a.error ? `; ask failed: ${a.error}` : ""}${held.length ? `; runner holds ${heldLine(held)}` : ""}`);
