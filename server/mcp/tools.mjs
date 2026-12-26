@@ -1269,7 +1269,12 @@ async function handoffLead(ctx, args = {}) {
       } catch (e) {
         if (!e?.unreachable) throw e;
         via = "in-process (VS server unreachable)";
-        res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp({ ...body, ...(ctx.inProcessDeps ?? {}) });
+        const { baseHome, readCompactOutcome, agentsForTest, ...inProcBody } = ctx.inProcessDeps ?? {};
+        res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp(
+          { ...body, ...inProcBody },
+          ctx.rootDir,
+          { baseHome: baseHome ?? ctx.baseHome, readCompactOutcome, agentsForTest },
+        );
       }
     }
     if (res?.ok === false || res?.error) throw new Error(`lead retire failed: ${res.error ?? "unknown"}`);
@@ -1401,7 +1406,12 @@ async function handoffLead(ctx, args = {}) {
       if (!e?.unreachable) throw e;
       via = "in-process (VS server unreachable)";
       try {
-        res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp({ ...body, ...(ctx.inProcessDeps ?? {}) });
+        const { baseHome, readCompactOutcome, agentsForTest, ...inProcBody } = ctx.inProcessDeps ?? {};
+        res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp(
+          { ...body, ...inProcBody },
+          ctx.rootDir,
+          { baseHome: baseHome ?? ctx.baseHome, readCompactOutcome, agentsForTest },
+        );
       } catch (inProcErr) {
         const safeInProc = redactHostPaths({ error: redactErrorSecrets(inProcErr?.message ?? inProcErr) }).error;
         throw new Error(`handoff failed: ${safeInProc}`);

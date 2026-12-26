@@ -937,7 +937,7 @@ test("HTTP handoff with a real-shaped daemon client re-points the open workers t
     });
     const agents = new Map([oldLead, worker("w1"), worker("w2"), worker("w3", { status: "closed" })].map((a) => [a.id, a]));
     const client = fakeDaemonClient(agents, 2);
-    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir);
+    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, profilesPath: env.profilesPath }, env.dir, { baseHome: env.vsHome });
     assert.ok(client.calls.fetchAgents.length >= 1, "the real list call is used");
     const succId = res?.successor?.id ?? res?.successorId ?? "succ-http";
     for (const id of ["w1", "w2"]) {
@@ -977,7 +977,7 @@ test("idea-418: the handoff re-owns the predecessor's armed watch sets to the su
 
     const agents = new Map([oldLead, w1].map((a) => [a.id, a]));
     const client = fakeDaemonClient(agents, 2);
-    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir);
+    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, profilesPath: env.profilesPath }, env.dir, { baseHome: env.vsHome });
     const succId = res?.successor?.id ?? res?.successorId;
     assert.ok(succId, JSON.stringify(res));
     assert.deepEqual([...(res.reownedWatches ?? [])].sort(), [armed, suite].sort());
@@ -1027,7 +1027,7 @@ test("idea-418: a corrupt watches.json does not stop the handoff, and the regist
 
     const agents = new Map([oldLead, w1].map((a) => [a.id, a]));
     const client = fakeDaemonClient(agents, 2);
-    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir);
+    const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, profilesPath: env.profilesPath }, env.dir, { baseHome: env.vsHome });
     const succId = res?.successor?.id ?? res?.successorId;
     assert.ok(res?.ok && succId, JSON.stringify(res));
     assert.deepEqual(res.reownedWatches, []);
@@ -1132,12 +1132,13 @@ test("HTTP self-handoff without oldLead resolves Hub8 from daemon, titles succes
 
     // Simulate HTTP body after sanitizeBody strips oldLead: only { trigger: "self", lane: "vibesquad" } or { agentId }
     const [r1, r2] = await Promise.all([
-      performLeadHandoffHttp({ trigger: "self", lane: "vibesquad", agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir),
-      performLeadHandoffHttp({ trigger: "self", agentId: hub8.id, agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir),
+      performLeadHandoffHttp({ trigger: "self", lane: "vibesquad", agentClient: client, profilesPath: env.profilesPath }, env.dir, { baseHome: env.vsHome }),
+      performLeadHandoffHttp({ trigger: "self", agentId: hub8.id, agentClient: client, profilesPath: env.profilesPath }, env.dir, { baseHome: env.vsHome }),
     ]);
     const r3 = await performLeadHandoffHttp(
-      { trigger: "self", agentId: hub8.id, agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath },
+      { trigger: "self", agentId: hub8.id, agentClient: client, profilesPath: env.profilesPath },
       env.dir,
+      { baseHome: env.vsHome },
     );
 
     assert.equal(client.calls.createAgent.length, 1, "must spawn only one successor across concurrent and sequential retries");
@@ -1183,8 +1184,9 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
     };
 
     const rFast = await performLeadHandoffHttp(
-      { trigger: "self", agentId: hub8.id, httpWaitMs: 20, agentClient: slowClient, baseHome: env.vsHome, profilesPath: env.profilesPath },
+      { trigger: "self", agentId: hub8.id, httpWaitMs: 20, agentClient: slowClient, profilesPath: env.profilesPath },
       env.dir,
+      { baseHome: env.vsHome },
     );
     assert.equal(rFast.accepted, true);
     assert.equal(rFast.status, 202);
@@ -1193,8 +1195,9 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
 
     // Retry after completion resolves the same successor without spawning a second one
     const rRetry = await performLeadHandoffHttp(
-      { trigger: "self", agentId: hub8.id, agentClient: slowClient, baseHome: env.vsHome, profilesPath: env.profilesPath },
+      { trigger: "self", agentId: hub8.id, agentClient: slowClient, profilesPath: env.profilesPath },
       env.dir,
+      { baseHome: env.vsHome },
     );
     assert.equal(rRetry.deduped, true);
     assert.equal(rRetry.successorId, "succ-http");
@@ -1507,7 +1510,7 @@ test("F4b: self handoff lists and transfers only open predecessor cards, preserv
   assert.match(prompt, /Label question/);
   assert.doesNotMatch(prompt, /Closed question|Worker question|Elsewhere|Open question\?\s*---/);
   const successor = agents.get(res.successorId);
-  const takeover = await performLeadHandoffHttp({ confirmSuccessorId: successor.id, agentClient: client, baseHome: env.vsHome }, env.dir);
+  const takeover = await performLeadHandoffHttp({ confirmSuccessorId: successor.id, agentClient: client }, env.dir, { baseHome: env.vsHome });
   assert.equal(takeover.confirmed, true);
   const after = await collect();
   assert.deepEqual(after.map((i) => i.id).sort(), before.map((i) => i.id).sort());
@@ -2460,11 +2463,11 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
     };
     const logPath = join(env.vsHome, "teams", "site", "log.jsonl");
     const readLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
-    const run = (body) =>
+    const run = (body, opts = {}) =>
       performLeadHandoffHttp(
-        { trigger: "self", agentId: lead.id, agentClient: client, baseHome: env.vsHome, profilesPath: env.profilesPath, ...body },
+        { trigger: "self", agentId: lead.id, agentClient: client, profilesPath: env.profilesPath, ...body },
         env.dir,
-        { agentsForTest: [...agents.values()] },
+        { agentsForTest: [...agents.values()], baseHome: env.vsHome, ...opts },
       );
     const cleanup = () => {
       if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
@@ -2547,7 +2550,7 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
   {
     const c = mkCase();
     try {
-      const r = await c.run({ callerId: c.lead.id, readCompactOutcome: () => { throw new Error("EACCES"); } });
+      const r = await c.run({ callerId: c.lead.id }, { readCompactOutcome: () => { throw new Error("EACCES"); } });
       assert.equal(r.ok, true);
       assert.match(c.readLog(), /reason=state-unreadable/);
     } finally { c.env.cleanup(); }
@@ -2654,4 +2657,124 @@ test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounde
     latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
     "still-over",
   );
+});
+
+test("idea-3870: agent callers on performLeadHandoffHttp are restricted to manual trigger allowlist, never trust body usedTokens/baseHome/readCompactOutcome, and bare handoff-flagged=1 does not count as vs-requested", async () => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const mkLead = (id, lane, ord = "1") => ({
+      id,
+      title: `Lead ${id}`,
+      status: "idle",
+      cwd: env.dir,
+      labels: { role: "lead", team: "site", lane, ord, profile: "Lead" },
+      lastUsage: { inputTokens: 10_000, outputTokens: 1_000 },
+    });
+    const selfLead = mkLead("rn-lead-self", "site-polish", "1");
+    const sameLaneLead = mkLead("rn-lead-same", "site-polish", "2");
+    const otherLaneLead = mkLead("rn-lead-other", "vibesquad", "1");
+    const agents = new Map([
+      [selfLead.id, selfLead],
+      [sameLaneLead.id, sameLaneLead],
+      [otherLaneLead.id, otherLaneLead],
+    ]);
+    let touched = 0;
+    const spyClient = {
+      fetchAgents: async () => { touched++; return { entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } }; },
+      fetchAgent: async (id) => { touched++; return { agent: agents.get(id) ?? null }; },
+      createAgent: async () => { touched++; return { id: "rn-evil-succ", title: "Evil", status: "running", cwd: env.dir, labels: {} }; },
+      updateAgent: async () => { touched++; return { ok: true }; },
+      sendAgentPrompt: async () => { touched++; return { ok: true }; },
+    };
+
+    // 1. Exact exploit: agent lead sends trigger:"auto" with usedTokens:310000 against itself, same-lane lead, and other-lane lead.
+    for (const target of [selfLead, sameLaneLead, otherLaneLead]) {
+      touched = 0;
+      await assert.rejects(
+        performLeadHandoffHttp(
+          { trigger: "auto", agentId: target.id, callerId: selfLead.id, usedTokens: 310_000, agentClient: spyClient, profilesPath: env.profilesPath },
+          env.dir,
+          { agentsForTest: [...agents.values()], baseHome: env.vsHome },
+        ),
+        (e) => e.status === 403 && /self, buddy or overlord/i.test(e.message),
+        `exploit trigger=auto against ${target.id} must be 403`,
+      );
+      assert.equal(touched, 0, `exploit against ${target.id} must be refused before reading or mutating any lead state`);
+    }
+
+    // 2. Missing and unknown triggers from an agent caller -> 403 before touching any state.
+    for (const badBody of [
+      { agentId: selfLead.id, callerId: selfLead.id },
+      { trigger: "", agentId: selfLead.id, callerId: selfLead.id },
+      { trigger: "auto-250", agentId: otherLaneLead.id, callerId: selfLead.id, usedTokens: 260_000 },
+      { trigger: "hard-300", agentId: otherLaneLead.id, callerId: selfLead.id, usedTokens: 310_000 },
+      { trigger: "bogus", agentId: selfLead.id, callerId: selfLead.id },
+    ]) {
+      touched = 0;
+      await assert.rejects(
+        performLeadHandoffHttp(
+          { ...badBody, agentClient: spyClient, profilesPath: env.profilesPath },
+          env.dir,
+          { agentsForTest: [...agents.values()], baseHome: env.vsHome },
+        ),
+        (e) => e.status === 403,
+        `trigger=${JSON.stringify(badBody.trigger)} must be 403`,
+      );
+      assert.equal(touched, 0, `refusal for trigger=${JSON.stringify(badBody.trigger)} must not read or mutate state`);
+    }
+
+    // 3. Body baseHome and readCompactOutcome are ignored (only function options arg is honored).
+    const fakeHome = join(env.dir, "forged-home");
+    mkdirSync(join(fakeHome, "teams", "site"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, "teams", "site", "log.jsonl"),
+      JSON.stringify({ ts: new Date().toISOString(), lane: "site-polish", agent: selfLead.id, type: "metric", text: `compact-step lead agent=${selfLead.id} outcome=failed before=160000 after=160000 cap=150000 ms=100 attempts=1` }) + "\n",
+    );
+    await assert.rejects(
+      performLeadHandoffHttp(
+        {
+          trigger: "self",
+          agentId: selfLead.id,
+          callerId: selfLead.id,
+          baseHome: fakeHome,
+          readCompactOutcome: () => "failed",
+          agentClient: spyClient,
+          profilesPath: env.profilesPath,
+        },
+        env.dir,
+        { agentsForTest: [...agents.values()], baseHome: env.vsHome },
+      ),
+      (e) => e.status === 409,
+      "forged body.baseHome and body.readCompactOutcome must be ignored so healthy lead is still refused with 409",
+    );
+
+    // 4. Owner caller (no callerId) may still send trigger:"auto" with usedTokens (e.g. server/owner threshold path).
+    const ownerRes = await performLeadHandoffHttp(
+      { trigger: "auto", agentId: selfLead.id, usedTokens: 310_000, agentClient: spyClient, profilesPath: env.profilesPath },
+      env.dir,
+      { agentsForTest: [...agents.values()], baseHome: env.vsHome },
+    );
+    assert.equal(ownerRes.stage, "hard-300");
+    assert.equal(ownerRes.triggered, true);
+    assert.equal(ownerRes.usedTokens, 310_000);
+
+    // 5. Bare handoff-flagged=1 without a server stage stamp does NOT count as "VS asked".
+    const bareFlagged = {
+      id: "rn-bare-flagged",
+      status: "idle",
+      labels: { role: "lead", team: "site", lane: "site-polish", ord: "1", "handoff-flagged": "1" },
+    };
+    assert.equal(selfHandoffVerdict(bareFlagged).refuse, true, "bare handoff-flagged=1 must not bypass self-handoff gate");
+    const withServerStamp = {
+      ...bareFlagged,
+      labels: { ...bareFlagged.labels, "handoff-nudged": "1" },
+    };
+    assert.equal(selfHandoffVerdict(withServerStamp).refuse, false, "handoff-flagged=1 paired with server handoff-nudged=1 still counts as vs-requested");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
 });
