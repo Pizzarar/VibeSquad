@@ -5478,12 +5478,15 @@ test('idea-2636: folded ledger units backfill unambiguous Squad from lane/code, 
   assert.ok(!beta.merged.units.some((u) => u.sha === 'arch-sh'));
 });
 
-test('idea-2637: archived non-excluded units survive git outage without reviving excluded rows or folding on healthy empty repo', () => {
+test('idea-2637: archived non-excluded units fold when git returns merges (even with empty squad window), not on empty/throwing git', () => {
   const home = tmp();
   clearUsageCache();
   const T0 = Date.UTC(2026, 11, 20, 12);
   fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
-    teams: [{ id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }] }],
+    teams: [
+      { id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }] },
+      { id: 'beta', lanes: [{ id: 'ui', code: 'ui' }] },
+    ],
   }));
   const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
   fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
@@ -5497,9 +5500,24 @@ test('idea-2637: archived non-excluded units survive git outage without reviving
   const empty = getUsage({ home, git: noGit, usageReview: { suppressSchedule: true } });
   assert.deepEqual(empty.merged.units, []);
 
-  // Git outage (throws): non-excluded archived units survive; excluded stale row stays excluded
+  // Throwing git (existing contract providers-catalog.test.mjs:357): does not revive ledger rows
   clearUsageCache();
   const outage = getUsage({ home, git: () => { throw new Error('git unavailable'); }, usageReview: { suppressSchedule: true } });
-  assert.deepEqual(outage.merged.units.map((u) => u.sha), ['arch-ok']);
-  assert.equal(outage.merged.units[0].fromLedger, true);
+  assert.deepEqual(outage.merged.units, []);
+
+  // Non-empty git log where current Squad (alpha) has 0 raw merges: non-excluded archived unit folds, excluded stays excluded
+  const betaOnlyGit = (args) => {
+    if (args[0] === 'rev-parse') return 'b-m1\n';
+    if (args[0] === 'log') return [
+      L('b-m1', 'a1 b1', sec(T0), "Merge branch 'unit-ui-live' (@ui)"),
+      L('b1', 'a1', sec(T0 - 1000), 'feat (@ui)'),
+      L('a1', 'root', sec(T0 - 5000), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  clearUsageCache();
+  const alpha = getUsage({ home, git: betaOnlyGit, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  assert.deepEqual(alpha.merged.units.map((u) => u.sha), ['arch-ok']);
+  assert.equal(alpha.merged.units[0].fromLedger, true);
 });
