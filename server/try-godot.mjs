@@ -931,7 +931,7 @@ function buildTmpfsDriverScript() {
     `export XDG_CACHE_HOME="${SANDBOX_HOME}/.cache"`,
     'export CI="1"',
     'export LANG="C.UTF-8"',
-    `mkdir -p "${SANDBOX_SCRATCH}/work" "${SANDBOX_SCRATCH}/home/.local/share" "${SANDBOX_SCRATCH}/home/.config" "${SANDBOX_SCRATCH}/home/.cache" || { printf "ERR:disk\\n" >&5; exit 94; }`,
+    `mkdir -p "${SANDBOX_SCRATCH}/work" "${SANDBOX_SCRATCH}/xdg-home/.local/share" "${SANDBOX_SCRATCH}/xdg-home/.config" "${SANDBOX_SCRATCH}/xdg-home/.cache" || { printf "ERR:disk\\n" >&5; exit 94; }`,
     `cp_err=$(cp -r --no-dereference --preserve=mode,timestamps "${SANDBOX_SRC}/." "${SANDBOX_SCRATCH}/work/" 2>&1)`,
     "cp_rc=$?",
     'if [ "$cp_rc" -ne 0 ]; then',
@@ -997,7 +997,7 @@ function buildBwrapTmpfsArgs({
     "--size", String(maxScratchBytes),
     "--tmpfs", SANDBOX_SCRATCH,
     "--symlink", `${SANDBOX_SCRATCH}/work`, SANDBOX_WORK,
-    "--symlink", `${SANDBOX_SCRATCH}/home`, SANDBOX_HOME,
+    "--symlink", `${SANDBOX_SCRATCH}/xdg-home`, SANDBOX_HOME,
   ];
 
   const usrReal = assertNonSymlinkEntry("/usr", "dir", "/usr");
