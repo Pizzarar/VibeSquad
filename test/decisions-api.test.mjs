@@ -585,3 +585,34 @@ test("idea-3055: createOpenAskIndex matches openDecisions for refused restart-re
     "restart-request rr-new refused before restart (old runtime kept): runtime NOT updated. Fix the reason, request again.",
   ]);
 });
+
+test("bug790 item 16: failed log write reports failure and leaves the decision open instead of closing in memory", async () => {
+  dec.resetDecisionStateForTest();
+  const openBefore = await dec.collectOpenDecisions({ teams: TEAMS, agents: [], now: NOW });
+  const target = openBefore.find((i) => i.ask.includes("Second hub ask"));
+  assert.ok(target, "fixture decision must be open before test");
+
+  const labelUpdates = [];
+  const results = await dec.answerDecisions(
+    [{ id: target.id, choice: "dismiss" }],
+    {
+      teams: TEAMS,
+      ownerName: "you",
+      now: NOW,
+      backend: {
+        listAgents: async () => [],
+        sendAgentPrompt: async () => { throw new Error("should not send on dismiss"); },
+        updateAgent: async (id, patch) => { labelUpdates.push([id, patch]); },
+      },
+      appendLog: () => { throw new Error("ENOSPC: disk full"); },
+    },
+  );
+  assert.equal(results[0].status, "failed");
+  assert.equal(results[0].logged, false);
+  assert.match(results[0].error, /stays open/i);
+  assert.equal(labelUpdates.length, 0, "must not clear needs-you label when log write fails");
+
+  // Because it was NOT added to closedHere, the item is still open on the very next read.
+  const openAfter = await list();
+  assert.ok(byAsk(openAfter, "Second hub ask"), "item must stay open after failed log write");
+});

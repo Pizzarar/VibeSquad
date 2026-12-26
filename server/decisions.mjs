@@ -1793,19 +1793,28 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
   }
   const deliveredTo = outcome.target ?? null;
   const via = outcome.via ?? null;
-  closedHere.set(item.id, Date.now());
-  for (const id of alsoCloses) closedHere.set(id, Date.now());
-  notifyAnswered(item, ans);
   const summary = choiceLabel(item, ans);
+  const summaryFull = choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity });
   const text = deliveryLogSummary(item, ans, { deliveredTo, via });
-  let logged = true;
   try {
     // G1: superseded older asks of the same asker close with this entry (first ref stays the answered item).
     appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
   } catch (e) {
-    logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
+    return {
+      status: "failed",
+      ...(deliveredTo ? { target: deliveredTo, via, delivered: true } : {}),
+      logged: false,
+      error: deliveredTo
+        ? "answer was sent, but could not write it to the log; the item stays open"
+        : "could not write the answer to the log; the item stays open",
+      summary,
+      summaryFull,
+    };
   }
+  closedHere.set(item.id, Date.now());
+  for (const id of alsoCloses) closedHere.set(id, Date.now());
+  notifyAnswered(item, ans);
   // The label stays on its original agent across handoffs. Match the stable
   // id before clearing so a later raise (or the successor's label) survives.
   if (item.source === "label" && typeof backend.updateAgent === "function") {
@@ -1828,9 +1837,9 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
   return {
     status: outcome.status,
     ...(deliveredTo ? { target: deliveredTo, via } : {}),
-    logged,
+    logged: true,
     summary,
-    summaryFull: choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity }),
+    summaryFull,
   };
 }
 
