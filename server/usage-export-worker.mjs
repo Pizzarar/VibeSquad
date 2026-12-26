@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
-import { applyRunEvent, createFixOfferAccumulator } from "../scripts/audit-owner-stamps.mjs";
+import { applyRunEvent, createFixOfferAccumulator, extractTopLevelTs } from "../scripts/audit-owner-stamps.mjs";
 import { auditTrust, createCommsCollector, readLogs } from "../scripts/audit-trust.mjs";
 import { auditW1Scorecard, foldFrictionAgent, FRICTION_EVENT_TYPES, readFrictionAgents } from "../scripts/w1-scorecard.mjs";
 
@@ -9,7 +9,6 @@ const MINUTE = 60_000;
 const FAST_EXPORT_TYPE_RE = /"type"\s*:\s*"(?:created|meta|archive|unarchive|cancel|exit|error|status|session|model|tool_call|turn_done|output|input|usage)"|"versionId"\s*:/;
 const FAST_TOOL_CALL_RE = /"type"\s*:\s*"tool"/;
 const FAST_PHASE_CALL_RE = /"phase"\s*:\s*"call"/;
-const FAST_TS_RE = /"ts"\s*:\s*(\d+(?:\.\d+)?)/;
 const COMMS_EXTRA_TYPES = new Set(["created", "output", "session", "model", "tool_call", "turn_done"]);
 
 function scanExportAgents(home, { since, until, now }) {
@@ -42,8 +41,8 @@ function scanExportAgents(home, { since, until, now }) {
         if (!line) continue;
         const isToolCall = FAST_TOOL_CALL_RE.test(line) && FAST_PHASE_CALL_RE.test(line);
         if (!isToolCall && !FAST_EXPORT_TYPE_RE.test(line)) {
-          const tm = FAST_TS_RE.exec(line);
-          if (tm) run.endTs = Math.max(run.endTs || 0, Number(tm[1]));
+          const ts = extractTopLevelTs(line);
+          if (ts) run.endTs = Math.max(run.endTs || 0, ts);
           continue;
         }
         let e;

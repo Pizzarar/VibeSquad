@@ -253,7 +253,20 @@ export const isReviewer = (profile, firstInput) => /review/i.test(profile || '')
 export function unitOf(text) { const m = (text || '').match(/\b(unit-[a-z0-9][a-z0-9-]*)/); return m ? m[1] : null; }
 
 const FAST_LOAD_RUN_TYPE_RE = /"type"\s*:\s*"(?:created|output|status|usage|input)"/;
-const FAST_TS_RE = /"ts"\s*:\s*(\d+(?:\.\d+)?)/;
+// LogStore writes { seq, ts, type, ... }; match only a leading top-level numeric ts without parsing the line.
+const FAST_TOP_TS_RE = /^\{\s*(?:"seq"\s*:\s*\d+\s*,\s*)?"ts"\s*:\s*(\d+(?:\.\d+)?)\s*[,}]/;
+
+export function extractTopLevelTs(line) {
+  const m = FAST_TOP_TS_RE.exec(line);
+  if (m) return Number(m[1]);
+  if (!line.includes('"ts"')) return null;
+  try {
+    const ts = JSON.parse(line)?.ts;
+    return typeof ts === 'number' && Number.isFinite(ts) ? ts : null;
+  } catch {
+    return null;
+  }
+}
 
 export function applyRunEvent(run, e) {
   if (e.type === 'created') { run.ts = e.ts; run.cwd = e.cwd || ''; Object.assign(run, { role: e.meta?.role, lane: e.meta?.lane, team: e.meta?.team, profile: e.meta?.profile, title: e.meta?.title, labels: e.meta?.labels || {} }); }
@@ -271,8 +284,8 @@ export function loadRuns(dir) {
     for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
       if (!line) continue;
       if (!FAST_LOAD_RUN_TYPE_RE.test(line)) {
-        const tm = FAST_TS_RE.exec(line);
-        if (tm) run.endTs = Math.max(run.endTs || 0, Number(tm[1]));
+        const ts = extractTopLevelTs(line);
+        if (ts) run.endTs = Math.max(run.endTs || 0, ts);
         continue;
       }
       let e; try { e = JSON.parse(line); } catch { continue; }
