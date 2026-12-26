@@ -1,7 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
@@ -11,7 +10,8 @@ import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, with
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
-const OUT = join(homedir(), ".vibesquad/scratch/VibeSquad/desk-redesign-mock/build/live");
+const OUT = process.env.VS_TEST_LIVENESS_SHOTS || "";
+const saveShot = (page, name) => (OUT ? page.screenshot({ path: join(OUT, name) }) : Promise.resolve());
 const registry = { ...TEAMS_REGISTRY, teams: TEAMS_REGISTRY.teams.map(team => ({ ...team, lanes: [...team.lanes, { id: "desk", name: "Desk" }] })) };
 const work = [{ workId: "w-build", project: "vibesquad", lane: "desk", state: "active", nextAction: "Build the page" }];
 const mk = (id, role, status = "running") => ({ id, title: id, status, cwd: "/workspace/vibesquad", provider: "codex", labels: { team: "vibesquad", lane: "desk", role } });
@@ -40,7 +40,7 @@ async function open(openPage, baseUrl, url) {
 }
 
 test("cockpit: rail, header and Build Flow drop live claims when the runner disconnects", { skip }, async t => {
-  mkdirSync(OUT, { recursive: true });
+  if (OUT) mkdirSync(OUT, { recursive: true });
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const page = await open(openPage, baseUrl, "/?team=vibesquad&focus=1");
     const rail = page.locator('[data-rail-project="vibesquad"]');
@@ -53,7 +53,7 @@ test("cockpit: rail, header and Build Flow drop live claims when the runner disc
     assert.equal(await header.getAttribute("data-state"), "building");
     assert.match(await presence.textContent(), /2 agents running/);
     assert.doesNotMatch(await presence.textContent(), /0 building|lanes idle/);
-    await page.screenshot({ path: join(OUT, "disconnect-1-up.png") });
+    await saveShot(page, "disconnect-1-up.png");
 
     await page.evaluate(() => window.emitRunner({ kind: "disconnected" }));
     await page.waitForFunction(() => !document.querySelector('[data-testid="rail-working-signal"]'));
@@ -70,7 +70,7 @@ test("cockpit: rail, header and Build Flow drop live claims when the runner disc
     assert.match(flow, /Runner offline/);
     assert.doesNotMatch(flow.replace(/last known:[^·]*/i, ""), LIVE_CLAIM);
     assert.equal(await presence.getAttribute("data-offline"), "true");
-    await page.screenshot({ path: join(OUT, "disconnect-2-down.png") });
+    await saveShot(page, "disconnect-2-down.png");
     // Reconnect: the claims return, so the gate is a gate and not a one-way switch.
     await page.evaluate(() => window.emitRunner({ kind: "connected" }));
     await page.waitForFunction(() => document.querySelector('[data-rail-project="vibesquad"]')?.getAttribute("data-state") === "building");
@@ -88,7 +88,7 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
     assert.equal(await pulse.getAttribute("data-active"), "true");
     const facts = () => timeline.locator(".tl-inspector-body").textContent();
     assert.doesNotMatch(await facts(), /Agents building0(?!\s*·)/);
-    await page.screenshot({ path: join(OUT, "disconnect-3-timeline-up.png") });
+    await saveShot(page, "disconnect-3-timeline-up.png");
 
     await page.evaluate(() => window.emitRunner({ kind: "disconnected" }));
     await page.waitForFunction(() => /Runner offline/.test(document.querySelector(".tl-build-pulse")?.textContent ?? ""));
@@ -101,7 +101,7 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
     assert.match(down, /Cards—/);
     assert.match(down, /Agents building—/);
     assert.doesNotMatch(down, /live work|idle spaces?|working/i);
-    await page.screenshot({ path: join(OUT, "disconnect-4-timeline-down.png") });
+    await saveShot(page, "disconnect-4-timeline-down.png");
 
     // Board view: the Active tile headline and its note.
     await page.evaluate(() => window.emitRunner({ kind: "connected" }));
@@ -109,13 +109,13 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
     const tile = page.locator('.tb-tile[data-bucket="active"]');
     await tile.waitFor();
     await page.waitForFunction(() => /\d/.test(document.querySelector('.tb-tile[data-bucket="active"] b')?.textContent ?? ""));
-    await page.screenshot({ path: join(OUT, "disconnect-5-board-up.png") });
+    await saveShot(page, "disconnect-5-board-up.png");
     await page.evaluate(() => window.emitRunner({ kind: "disconnected" }));
     await page.waitForFunction(() => document.querySelector('.tb-tile[data-bucket="active"] b')?.textContent === "—");
     assert.match(await tile.textContent(), /Runner offline/);
     assert.doesNotMatch(await tile.textContent(), /nothing running|no agent running/);
     assert.equal(await page.getByTestId("board-row-working-signal").count(), 0);
     assert.equal(await page.locator('.tb-it[data-kind="run"], .tb-it[data-kind="rev"]').count(), 0);
-    await page.screenshot({ path: join(OUT, "disconnect-6-board-down.png") });
+    await saveShot(page, "disconnect-6-board-down.png");
   });
 });

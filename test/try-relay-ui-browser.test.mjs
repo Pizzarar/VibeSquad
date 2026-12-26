@@ -1,13 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build as viteBuild } from "vite";
-import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, newestMtime, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
 import { createRelayServer } from "../server/relay-server.mjs";
 import { createInProcessDispatcher, createRelayHost, loadOrCreateHostKeypair, selfCertifyingHostId } from "../server/relay-tunnel.mjs";
 import { createTryFrameStore, isTryFrameAssetPath, TRY_FRAME_PREFIX } from "../server/try-frame.mjs";
@@ -15,8 +14,8 @@ import { discoverGodotEngines, findWebTemplates, pickGodotEngine } from "../serv
 import { TRY_RELAY_UNAVAILABLE_MESSAGE } from "../src/shellV2TryMonitorLogic.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const SHOTS_DIR = process.env.VS_TEST_TRY_RELAY_SHOTS_DIR || join(homedir(), ".vibesquad", "scratch", "VibeSquad", "hub684-try-relay-shots");
-const SAVE_SHOTS = Boolean(process.env.VS_TEST_TRY_RELAY_SHOTS_DIR || process.env.VS_TEST_SAVE_TRY_RELAY_SHOTS === "1");
+const SHOTS_DIR = process.env.VS_TEST_TRY_RELAY_SHOTS_DIR || "";
+const SAVE_SHOTS = Boolean(SHOTS_DIR);
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -285,10 +284,27 @@ createRoot(document.getElementById("root")!).render(<Harness />);
   writeFileSync(join(staticDir, "index.html"), readFileSync(join(tmpRoot, "harness-dist", "index.html"), "utf8"));
 }
 
+function isRemoteDistFresh(remoteDist) {
+  const indexHtml = join(remoteDist, "index.html");
+  const trySandboxHtml = join(remoteDist, "try-sandbox.html");
+  const sriManifest = join(remoteDist, "sri-manifest.json");
+  if (!existsSync(indexHtml) || !existsSync(trySandboxHtml) || !existsSync(sriManifest)) return false;
+  const distMtime = Math.min(statSync(trySandboxHtml).mtimeMs, statSync(sriManifest).mtimeMs);
+  const srcMtime = newestMtime([
+    join(ROOT, "index.html"),
+    join(ROOT, "try-sandbox.html"),
+    join(ROOT, "src"),
+    join(ROOT, "public"),
+    join(ROOT, "vite.config.ts"),
+    join(ROOT, "package.json"),
+  ]);
+  return srcMtime > 0 && distMtime > srcMtime;
+}
+
 test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save isolation, size prompt, cancel, lost, 404/503", { skip: browserSkip, timeout: 180_000 }, async () => {
   const staticDir = join(tmpRoot, "dist-remote");
   const remoteDist = join(ROOT, "dist-remote");
-  if (existsSync(join(remoteDist, "try-sandbox.html"))) {
+  if (isRemoteDistFresh(remoteDist)) {
     cpSync(remoteDist, staticDir, { recursive: true });
   } else {
     execFileSync(

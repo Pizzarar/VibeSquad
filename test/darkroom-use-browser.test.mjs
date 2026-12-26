@@ -9,8 +9,7 @@ import { PNG } from "pngjs";
 import { handleDarkroomTrash } from "../server/darkroom-trash.mjs";
 import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-const shotsDir = process.env.VS_TEST_DARKROOM_USE_SHOTS
-  || join(homedir(), ".vibesquad", "scratch", "VibeSquad", "hub687-darkroom-shots");
+const shotsDir = process.env.VS_TEST_DARKROOM_USE_SHOTS || "";
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
@@ -796,13 +795,13 @@ async function runDarkroomUseScenario(t, { viewport, label, captureShots }) {
 }
 
 test("Darkroom Use Panel & Trash: desktop 1280px (used, unused, incomplete, put in game, refusals, trash, restore, empty confirm, in-use warn)", { skip }, async (t) => {
-  mkdirSync(shotsDir, { recursive: true });
-  await runDarkroomUseScenario(t, { viewport: { width: 1280, height: 800 }, label: "desktop", captureShots: true });
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
+  await runDarkroomUseScenario(t, { viewport: { width: 1280, height: 800 }, label: "desktop", captureShots: Boolean(shotsDir) });
 });
 
 test("Darkroom Use Panel & Trash: phone 390px bottom sheet & 44px touch targets", { skip }, async (t) => {
-  mkdirSync(shotsDir, { recursive: true });
-  await runDarkroomUseScenario(t, { viewport: { width: 390, height: 844 }, label: "phone", captureShots: true });
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
+  await runDarkroomUseScenario(t, { viewport: { width: 390, height: 844 }, label: "phone", captureShots: Boolean(shotsDir) });
 });
 
 test("Darkroom two takes arriving together merge both into open strip and mark both New (edit closed & edit open)", { skip }, async (t) => {
