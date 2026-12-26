@@ -1569,4 +1569,37 @@ test("review L1/L2: shutdown logs when skipping peer-locked phone and still stop
       s.close();
     }
   }
+
+  // Case L3: outside shutdown, LOCK_FAILED and DEVICE_KEY_UNAVAILABLE return their own codes (503), not DEPLOY_BUSY (409).
+  for (const [label, lockErr, expectedCode] of [
+    ["DEVICE_KEY_UNAVAILABLE", Object.assign(new Error("no key"), { code: "DEVICE_KEY_UNAVAILABLE" }), "DEVICE_KEY_UNAVAILABLE"],
+    ["LOCK_FAILED", Object.assign(new Error("cannot write lock"), { code: "LOCK_FAILED" }), "LOCK_FAILED"],
+    ["EACCES", Object.assign(new Error("permission denied"), { code: "EACCES" }), "LOCK_FAILED"],
+  ]) {
+    const h = createFakeDeviceHost({
+      devices: [],
+      practiceConfigured: true,
+      practiceBootMs: 20,
+      practiceAvd: "vs_pixel_x86_64",
+    });
+    const fakeDeploy = {
+      ...createDeviceDeployManager({ home, scratchRoot, project: projectName, repoRoot: process.cwd() }),
+      acquireDeviceStopLock: () => { throw lockErr; },
+    };
+    const r = createDeviceRoutes({ getHost: () => h, pingMs: 0, env: { VS_DEVICE_FAKE: "1" }, deployManager: fakeDeploy });
+    const s = createServer((req, res) => { if (!r.handleHttp(req, res)) { res.writeHead(404); res.end(); } });
+    await new Promise((res) => s.listen(0, "127.0.0.1", res));
+    const p = s.address().port;
+    try {
+      assert.equal((await http(p, "POST", `${DEVICE_PREFIX}practice/start`, LOCAL, {})).status, 202);
+      await until(async () => (await http(p, "GET", `${DEVICE_PREFIX}practice`, LOCAL)).body.state === "running");
+      const stopRes = await http(p, "POST", `${DEVICE_PREFIX}practice/stop`, LOCAL, {});
+      assert.equal(stopRes.status, 503, `${label}: expected 503, got ${stopRes.status}`);
+      assert.equal(stopRes.body.code, expectedCode, `${label}: expected ${expectedCode}, got ${stopRes.body.code}`);
+      assert.notEqual(stopRes.body.otherServer, true, `${label}: must not set otherServer`);
+      await r.closeAll();
+    } finally {
+      s.close();
+    }
+  }
 });

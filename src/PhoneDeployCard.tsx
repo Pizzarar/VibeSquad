@@ -1,5 +1,5 @@
 // "Try a branch" deploy card inside the Phone play station side panel (@and P5b, idea-2868).
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   buildDeployStatusAnnouncement,
   buildDeploySteps,
@@ -986,9 +986,9 @@ export function PhoneDeployCard(props: {
   const scrollTrackingActive = jobIsActive || isStarting;
 
   // Track user-initiated scrolls on the active scroller and outer cockpit centre while a job is starting or running
-  // so we never yank the person back on completion. Use useLayoutEffect so listeners attach in the same commit as
-  // Start before the first auto-scroll or first-frame scroll key/drag can fire.
-  useLayoutEffect(() => {
+  // so we never yank the person back on completion. Declared before the Start auto-scroll effect so listeners attach first
+  // without forcing a synchronous layout before paint.
+  useEffect(() => {
     if (!scrollTrackingActive) return;
     const card = cardRef.current;
     if (!card) return;
