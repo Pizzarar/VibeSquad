@@ -699,3 +699,97 @@ test("Home scrolled to the bottom keeps the last card above the tab bar", { skip
     await page.close();
   });
 });
+
+test("Ask a second model keeps Timeline sheet and phoneTryViewer intact as a single Back layer (idea-3749)", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const now = new Date().toISOString();
+    const agents = [
+      ...makeAgents(),
+      {
+        id: "riffbot-alpha",
+        title: "RiffBot",
+        status: "running",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        cwd: "/ws/alpha",
+        updatedAt: now,
+        labels: { team: "alpha", lane: "hub", role: "brainstorm", profile: "Buddy - Claude" },
+      },
+    ];
+    const { page } = await openRealPhone(openPage, baseUrl, {
+      viewport: { width: 360, height: 640 },
+      agentsPayload: agents,
+    });
+    await page.route("**/__vibesquad/council/seats*", r => r.fulfill({
+      json: {
+        ok: true,
+        preamble: "Guest reviewer.",
+        limits: { maxPacketChars: 16000, maxOutputChars: 2500, maxQuestionChars: 2000 },
+        seats: [
+          { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", available: true, toolsAllowed: [] },
+        ],
+      },
+    }));
+    await page.route("**/__vibesquad/council/asks*", r => r.fulfill({ json: { ok: true, asks: [] } }));
+    await page.route(/\/runner\/agents\/riffbot-alpha\/timeline/, r => r.fulfill({ json: { entries: [], hasOlder: false } }));
+
+    const askBtn = page.getByTestId("phone-ask-second-model-btn");
+    const modal = page.getByTestId("council-ask-modal");
+
+    // 1. Timeline sheet + ⋯ menu -> Ask a second model: single Back layer on top of __vsPvPartSheet.
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    const pv = page.getByTestId("promise-view");
+    await pv.waitFor();
+    const openSheetBtn = pv.locator(".pv-phone-part-card, .pv-phone-open-btn, [data-testid='pv-phone-open-part']").first();
+    await openSheetBtn.waitFor();
+    await openSheetBtn.tap();
+    await page.waitForFunction(() => Boolean(history.state?.__vsPvPartSheet));
+    const sheetToken = await page.evaluate(() => history.state.__vsPvPartSheet);
+
+    await page.getByTestId("phone-more").tap();
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    await modal.waitFor();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.evaluate(() => history.state.__vsPvPartSheet), sheetToken, "__vsPvPartSheet preserved under council modal");
+    assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+
+    await page.goBack();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.evaluate(() => history.state.__vsPvPartSheet), sheetToken, "__vsPvPartSheet survives council Back");
+    assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+
+    await page.goBack();
+    await page.waitForFunction(() => !history.state?.__vsPvPartSheet);
+    assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+
+    // 2. Try viewer (phoneTryViewer) + ⋯ menu -> Ask a second model: single Back layer on top of phoneTryViewer.
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    const tryCard = page.getByRole("button", { name: /HUD layout pass/i }).first();
+    await tryCard.waitFor();
+    await tryCard.tap();
+    await page.waitForFunction(() => Boolean(history.state?.phoneTryViewer));
+    const viewerToken = await page.evaluate(() => history.state.phoneTryViewer);
+
+    await page.getByTestId("phone-more").tap();
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    await modal.waitFor();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.evaluate(() => history.state.phoneTryViewer), viewerToken, "phoneTryViewer preserved under council modal");
+    assert.equal(await page.locator("#shell-v2-phone-tab-try").getAttribute("aria-selected"), "true");
+
+    await page.goBack();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.evaluate(() => history.state.phoneTryViewer), viewerToken, "phoneTryViewer survives council Back");
+    assert.equal(await page.locator("#shell-v2-phone-tab-try").getAttribute("aria-selected"), "true");
+
+    await page.goBack();
+    await page.waitForFunction(() => !history.state?.phoneTryViewer);
+    assert.equal(await page.locator("#shell-v2-phone-tab-try").getAttribute("aria-selected"), "true");
+
+    await page.close();
+  });
+});

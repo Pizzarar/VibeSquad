@@ -136,7 +136,7 @@ test("new phone look at 360x640: menu scrolls and taps open Conference, RiffBot,
     await page.getByTestId("phone-back-overlord").tap();
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
 
-    // 4. Tap Ask a second model -> council modal opens on RiffBot.
+    // 4. Tap Ask a second model -> council modal opens without leaving Overlord.
     await page.getByTestId("phone-more").tap();
     await askBtn.scrollIntoViewIfNeeded();
     await askBtn.tap();
@@ -144,8 +144,13 @@ test("new phone look at 360x640: menu scrolls and taps open Conference, RiffBot,
     await modal.waitFor();
     await modal.getByTestId("council-seat").first().waitFor();
     await modal.getByTestId("council-question").waitFor();
-    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "riffbot");
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
     await page.screenshot({ path: path.join(SHOTS, "phone-ask-second-model-360x640.png") });
+    await modal.getByTestId("council-cancel").tap();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
 
     assert.deepEqual(errors, [], `unexpected pageerrors: ${errors}`);
   } finally {
@@ -393,4 +398,112 @@ test("Ask a second model Cancel and Ask guest buttons are >= 44px on phone width
       assert.ok(sendBox && sendBox.height >= 44, `${cfg.width}x${cfg.height} Ask guest button height ${sendBox?.height} must be >= 44px`);
     } finally { await context.close(); }
   }
+});
+
+test("Ask a second model keeps Overlord, Needs you, and Home with a single Back layer (idea-3749a)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  try {
+    // Re-enter from about:blank so a final Back proves no dead layer remains on history.
+    await page.goto("about:blank");
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+
+    const askBtn = page.getByTestId("phone-ask-second-model-btn");
+    const modal = page.getByTestId("council-ask-modal");
+
+    // Overlord -> open modal -> Back closes modal and stays on Overlord, next Back leaves page.
+    await page.getByTestId("phone-more").tap();
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    await modal.waitFor();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    await page.goBack();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+    await page.goBack();
+    assert.equal(page.url(), "about:blank", "single Back after closing Ask a second model on Overlord must leave the page");
+
+    // Re-enter app -> Home -> open modal -> Cancel closes modal and stays on Home, next Back leaves page.
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.locator("#shell-v2-phone-tab-home").tap();
+    await page.getByTestId("phone-home").waitFor();
+    await page.getByTestId("phone-more").tap();
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    await modal.waitFor();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+    await modal.getByTestId("council-cancel").tap();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+    await page.goBack();
+    assert.equal(page.url(), "about:blank", "single Back after closing Ask a second model on Home must leave the page");
+
+    // Re-enter app -> Needs you (BoringDecisionDesk pushes ?view=decisions) -> open modal -> Back closes modal only -> next Back pops to ?team= and clears Needs you.
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.locator("#shell-v2-phone-tab-needs").tap();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.getByTestId("phone-more").tap();
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    await modal.waitFor();
+    await page.waitForFunction(() => Array.isArray(history.state?.__vsPhoneLayers) && history.state.__vsPhoneLayers.length === 1);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "decide");
+    await page.goBack();
+    await modal.waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("team") === "vibesquad");
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "overlord");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false");
+  } finally { await context.close(); }
+});
+
+test("popstate restores surface matching URL: Back to ?team= clears Needs you, Forward restores it (idea-3749b)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  try {
+    await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), "overlord");
+
+    // Push ?view=decisions and open Decide, matching a link/notification transition to Needs you.
+    await page.evaluate(() => {
+      const p = new URLSearchParams(location.search);
+      p.delete("team");
+      p.set("view", "decisions");
+      history.pushState(null, "", `${location.pathname}?${p.toString()}${location.hash}`);
+      window.dispatchEvent(new CustomEvent("vs:open-decide", { detail: { askId: null } }));
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+
+    // Back pops to ?team=vibesquad -> Needs you must clear and Chat/Overlord must show.
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("team") === "vibesquad");
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "overlord");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false");
+
+    // Forward returns to ?view=decisions -> Needs you must restore.
+    await page.goForward();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+
+    // Back again clears Needs you back to Overlord.
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "overlord");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+  } finally { await context.close(); }
 });
