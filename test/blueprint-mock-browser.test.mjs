@@ -826,6 +826,14 @@ test("Blueprint Open screen navigates to VibeSquad pages and Wireframe screens, 
     await inspector.getByRole("heading", { name: "Home" }).waitFor();
     assert.equal(await node("Home").getAttribute("aria-pressed"), "true");
 
+    // 5b. At 1280px wide, selecting Feature keeps its neighbour Darkroom reachable beside the inspector panel
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await node("Feature").click();
+    await inspector.getByRole("heading", { name: "Feature" }).waitFor();
+    await node("Darkroom").click();
+    await inspector.getByRole("heading", { name: "Darkroom" }).waitFor();
+    await page.setViewportSize({ width: 1440, height: 900 });
+
     // 6. Phone screenshots at 390x844 (dark & light) via standalone ?bp= host (mobile shell hides desktop station strip)
     if (openShotsDir) {
       await page.setViewportSize({ width: 390, height: 844 });
@@ -977,10 +985,10 @@ test("Blueprint large folders, picker start, chip bar overflow, folder-only noti
     }],
   });
 
-  await withBrowserSession({ signal: AbortSignal.timeout(90_000), workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const pageErrors = [];
     const requestedFolders = [];
-    const { page, baseUrl } = await openPage({
+    const { page } = await openPage({
       label: "bp-ux-r2",
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: () => {
@@ -990,16 +998,29 @@ test("Blueprint large folders, picker start, chip bar overflow, folder-only noti
         localStorage.setItem("vs.skin", "final-mock");
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
       },
-      routes: (route) => {
+      routes: (context) => context.route("**/*", async (route) => {
         const url = new URL(route.request().url());
-        if (url.pathname === "/__vibesquad/teams") {
-          return route.fulfill({ json: { teams: [sampleProject, project], leadHandoffTokens: 150000 } });
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: [] })}\n\n` });
         }
-        if (url.pathname === "/__vibesquad/state") {
-          return route.fulfill({ json: { agents: [], sessions: [], teams: [sampleProject, project], inbox: {}, serverTime: now } });
+        if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [sampleProject, project], revision: "bp-ux-r2" } });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/scheduler/status") {
+          return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
         }
+        if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (url.pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (url.pathname === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/find") return route.fulfill({ json: { ok: true, items: [] } });
+        if (url.pathname === "/__vibesquad/proposals/stages") return route.fulfill({ json: { ok: true, stages: {} } });
+        if (url.pathname === "/__vibesquad/leave") return route.fulfill({ json: { ok: true, projects: [] } });
+        if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") {
-          return route.fulfill({ json: { ok: true, cwd, files: [] } });
+          return route.fulfill({ json: { cwd, files: [], truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/mock-artifacts/screens") {
+          return route.fulfill({ json: { ok: true, screens: [] } });
         }
         if (url.pathname === "/__vibesquad/blueprint/graph") {
           const proj = url.searchParams.get("project");
@@ -1013,7 +1034,7 @@ test("Blueprint large folders, picker start, chip bar overflow, folder-only noti
         if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
-      },
+      }),
       url: null,
       defaultTimeout: 10_000,
     });

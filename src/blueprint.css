@@ -590,7 +590,7 @@ html[data-skin="final-mock"] .bp-root .bp-edge-target:is([data-state="active"], 
 
 /* Right detail column (always visible under final-mock) */
 html[data-skin="final-mock"] .bp-root .bp-mock-inspector {
-  flex: 0 0 clamp(240px, 23vw, 300px);
+  flex: 0 0 clamp(220px, 24%, 280px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
   blueprintMap, centerViewport, clampViewport, edgePath, filterBlueprint, fitViewport, folderDisplayName,
+  frameSelectionViewport,
   groupNodesByFolder, healthLabels, indexBlueprint, issueLabel, layoutBlueprint, layoutBlueprintFlow,
   layoutBlueprintFolders, nodeBadges, nodeFolder, READABLE_MIN_SCALE, shouldCollapseFoldersByDefault,
   shouldGroupByFolder, spreadBlueprintFlow, summarizeHealth, zoomViewport, FLOW_COL_STEP,
@@ -553,6 +554,8 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [showDetails, setShowDetails] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const autoSelectedFor = useRef<string | undefined>(undefined);
+  const loadedScopeRef = useRef<string | undefined>(undefined);
+  const pendingFrameFor = useRef<string | undefined>(undefined);
   const [rewire, changeRewire] = useReducer(transitionRewire, { step: "off" });
   const [note, setNote] = useState("");
   const [targetSearch, setTargetSearch] = useState("");
@@ -634,6 +637,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           throw new Error("Unexpected graph response.");
         }
         if (!signal.aborted) {
+          loadedScopeRef.current = `${projectId}::${activeFolder ?? ""}`;
           setGraph(result);
           const mergedFolders = [
             ...(Array.isArray(result.folders) ? result.folders : []),
@@ -947,14 +951,15 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     return graph.scopedFolder ? `${graph.scopedFolder}: ${summary} (whole-project links checked)` : summary;
   }, [data.nodes, graph, index, isFolderScopedOnly]);
   useLayoutEffect(() => {
-    if (!skinOn || !graph || pickingTarget || autoSelectedFor.current === projectId) return;
+    if (!skinOn || !graph || pickingTarget || loadedScopeRef.current !== folderScopeKey || autoSelectedFor.current === folderScopeKey) return;
     if (folderGrouped && effectiveOpenFolders.size === 0) {
-      autoSelectedFor.current = projectId;
+      autoSelectedFor.current = folderScopeKey;
       return;
     }
     const savedId = loadBlueprintSelection(projectId);
     if (savedId && layout.placements.has(savedId)) {
-      autoSelectedFor.current = projectId;
+      autoSelectedFor.current = folderScopeKey;
+      pendingFrameFor.current = savedId;
       setSelected({ kind: "node", id: savedId });
       return;
     }
@@ -963,10 +968,11 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       ?? screens.find((node) => index.controls.get(node.id)?.some((control) => nodeBadges(control, index.issues.get(control.id) ?? []).length > 0))
       ?? screens[0];
     if (firstIssue) {
-      autoSelectedFor.current = projectId;
+      autoSelectedFor.current = folderScopeKey;
+      pendingFrameFor.current = firstIssue.id;
       setSelected({ kind: "node", id: firstIssue.id });
     }
-  }, [skinOn, graph, pickingTarget, projectId, layout, index, folderGrouped, effectiveOpenFolders.size]);
+  }, [skinOn, graph, pickingTarget, projectId, folderScopeKey, layout, index, folderGrouped, effectiveOpenFolders.size]);
   const selectionVisible = !selected || (selected.kind === "node"
     ? layout.placements.has(selected.id)
     : edges.some(({ edge }) => edge.id === selected.id));
@@ -1009,15 +1015,40 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     setCenter(undefined);
     setCamera(next);
   };
+  const frameSelection = (id: string) => {
+    if (!skinOn || stage.width <= 1 || stage.height <= 1) return;
+    const target = layout.placements.get(id);
+    if (!target) return;
+    const neighborIds = new Set<string>();
+    for (const edge of edges) {
+      if (edge.from === id) neighborIds.add(edge.to);
+      if (edge.to === id) neighborIds.add(edge.from);
+    }
+    const neighbors = [...neighborIds].flatMap((neighborId) => layout.placements.get(neighborId) ?? []);
+    const next = frameSelectionViewport(view, target, neighbors, stage, layout);
+    if (next.x !== view.x || next.y !== view.y || next.scale !== view.scale) {
+      setCenter(undefined);
+      setCamera(next);
+    }
+  };
+  useLayoutEffect(() => {
+    const id = pendingFrameFor.current;
+    if (!id || !skinOn || stage.width <= 1 || stage.height <= 1 || !layout.placements.has(id)) return;
+    pendingFrameFor.current = undefined;
+    frameSelection(id);
+  });
   const zoom = (factor: number) => moveCamera(zoomViewport(view, factor, { x: stage.width / 2, y: stage.height / 2 }, stage, layout));
   const closeInspector = () => {
     setSelected(undefined);
     if (skinOn) saveBlueprintSelection(projectId, null);
     setInspector(false);
   };
-  const select = (selection: Selection) => {
+  const select = (selection: Selection, frame = true) => {
     setSelected(selection);
-    if (skinOn && selection.kind === "node") saveBlueprintSelection(projectId, selection.id);
+    if (skinOn && selection.kind === "node") {
+      saveBlueprintSelection(projectId, selection.id);
+      if (frame) frameSelection(selection.id);
+    }
     setInspector(true);
   };
   function jumpToNode(id: string) {
@@ -1038,7 +1069,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
     setCamera(view);
     setCenter(id);
-    select({ kind: "node", id });
+    select({ kind: "node", id }, false);
   }
   function toggleFolder(folder: string) {
     setOpenFolders((prev) => {
@@ -1068,6 +1099,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     setActiveFolder(folder);
     setAttempt(0);
     autoSelectedFor.current = undefined;
+    pendingFrameFor.current = undefined;
   }
   const selectedNode = selected?.kind === "node" ? index.nodes.get(selected.id) : undefined;
   const selectedEdge = selected?.kind === "edge" ? edges.find(({ edge }) => edge.id === selected.id)?.edge : undefined;
@@ -1201,6 +1233,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     setNote("");
     setTargetSearch("");
     setError("");
+    if (graph && !isFolderPickerStart) setShowPartialMap(true);
     setBusy(true);
     setAttempt((previous) => previous + 1);
   }
@@ -1248,7 +1281,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     <div className="bp-toolbar bp-mock-toolbar" data-owns-escape={ownsEscape}>
       <button type="button" className="mock-t" disabled={pickingTarget || (graph?.truncated && health !== "dead")} aria-pressed={health === "dead"}
         title={graph?.truncated ? "Dead ends are only checked when the whole project can be read." : isFolderScopedOnly ? "Only checks links inside this folder." : undefined}
-        onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setHovered(undefined); moveCamera(); }}>
+        onClick={() => { setHealth(health === "dead" ? "all" : "dead"); setSearch(""); setSearchFocused(false); setHovered(undefined); moveCamera(); }}>
         {health === "dead" ? "Show everything" : isFolderScopedOnly ? "No link in folder" : "Show dead ends"}
       </button>
       {isNarrow && !isFolderPickerStart && !pickingTarget && (

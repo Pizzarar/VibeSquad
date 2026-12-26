@@ -227,6 +227,52 @@ export function clampViewport(view: Viewport, stage: Size, graph: Size): Viewpor
   return { scale: view.scale, x: axis(view.x, stage.width, graph.width), y: axis(view.y, stage.height, graph.height) };
 }
 
+/** Pans minimally so a selected node and its neighbours stay inside the stage; leaves the view alone if all fit. */
+export function frameSelectionViewport(
+  view: Viewport,
+  target: Point & Size,
+  neighbors: readonly (Point & Size)[],
+  stage: Size,
+  graph: Size,
+  pad = 16,
+): Viewport {
+  const inside = (box: Point & Size) => {
+    const left = box.x * view.scale + view.x;
+    const right = (box.x + box.width) * view.scale + view.x;
+    const top = box.y * view.scale + view.y;
+    const bottom = (box.y + box.height) * view.scale + view.y;
+    return left >= 0 && right <= stage.width && top >= 0 && bottom <= stage.height;
+  };
+  if (inside(target) && neighbors.every(inside)) return view;
+  const all = [target, ...neighbors];
+  const shiftAxis = (offset: number, min: number, max: number, extent: number, tMin: number, tMax: number) => {
+    const span = (max - min) * view.scale;
+    const useLo = span <= extent - pad * 2 ? min : tMin;
+    const useHi = span <= extent - pad * 2 ? max : tMax;
+    const margin = Math.min(pad, Math.max(0, (extent - (useHi - useLo) * view.scale) / 2));
+    if (useLo * view.scale + offset < margin) return margin - useLo * view.scale;
+    if (useHi * view.scale + offset > extent - margin) return extent - margin - useHi * view.scale;
+    return offset;
+  };
+  const x = shiftAxis(
+    view.x,
+    Math.min(...all.map((box) => box.x)),
+    Math.max(...all.map((box) => box.x + box.width)),
+    stage.width,
+    target.x,
+    target.x + target.width,
+  );
+  const y = shiftAxis(
+    view.y,
+    Math.min(...all.map((box) => box.y)),
+    Math.max(...all.map((box) => box.y + box.height)),
+    stage.height,
+    target.y,
+    target.y + target.height,
+  );
+  return clampViewport({ scale: view.scale, x, y }, stage, graph);
+}
+
 export function zoomViewport(view: Viewport, factor: number, anchor: Point, stage: Size, graph: Size) {
   const minimum = Math.min(MIN_ZOOM, fitViewport(stage, graph).scale);
   const scale = clamp(view.scale * factor, minimum, 2.5);

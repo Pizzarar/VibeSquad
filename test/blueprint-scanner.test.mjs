@@ -659,15 +659,15 @@ test("folder-scoped scanning keeps project-relative paths, re-enables dead-end c
 
 test("cross-folder links prevent false dead ends when whole-project links fit under the cap", (t) => {
   const { root, put } = fixture(t);
-  put("entry/App.tsx", 'import { TargetScreen } from "../target/TargetScreen";\nexport default function App() { return <TargetScreen />; }');
-  put("target/TargetScreen.tsx", "export function TargetScreen() { return <main />; }");
+  put("src/App.tsx", 'import { TargetScreen } from "../dest/TargetScreen";\nexport default function App() { return <TargetScreen />; }');
+  put("dest/TargetScreen.tsx", "export function TargetScreen() { return <main />; }");
   put("extra/One.tsx", "export function One() { return <main />; }");
   put("extra/Two.tsx", "export function Two() { return <main />; }");
 
-  // Full cap: whole project fits, so TargetScreen is linked from entry/App.tsx and is NOT a dead end.
-  const checked = scanBlueprint(root, { folder: "target", now: 200 });
+  // Full cap: whole project fits, so TargetScreen is linked from src/App.tsx and is NOT a dead end.
+  const checked = scanBlueprint(root, { folder: "dest", now: 200 });
   validateGraph(checked);
-  assert.equal(checked.scopedFolder, "target");
+  assert.equal(checked.scopedFolder, "dest");
   assert.equal(checked.scopedLinks, "project");
   assert.equal(checked.summary.screens, 1);
   assert.equal(checked.summary.deadScreens, 0);
@@ -676,10 +676,10 @@ test("cross-folder links prevent false dead ends when whole-project links fit un
   assert.equal(target.meta?.externalIncoming, true);
   assert.deepEqual(target.meta?.externalFrom, ["App"]);
 
-  // Tight cap: whole project is truncated, so target/ only checks links inside target/ and marks scopedLinks="folder".
-  const folderOnly = scanBlueprint(root, { maxFiles: 2, folder: "target", now: 200 });
+  // Tight cap: whole project is truncated, so dest/ only checks links inside dest/ and marks scopedLinks="folder".
+  const folderOnly = scanBlueprint(root, { maxFiles: 2, folder: "dest", now: 200 });
   validateGraph(folderOnly);
-  assert.equal(folderOnly.scopedFolder, "target");
+  assert.equal(folderOnly.scopedFolder, "dest");
   assert.equal(folderOnly.scopedLinks, "folder");
   assert.equal(folderOnly.summary.deadScreens, 1);
   assert.equal(folderOnly.issues[0].message, "No link from inside this folder");
