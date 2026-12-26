@@ -1272,6 +1272,10 @@ test("Blueprint residuals: loadedScopeRef folder-open guard, hidden empty phone 
     results: [{ adapter: "react", nodes: bigFolderNodes, edges: [], issues: [] }],
   });
 
+  let releaseCollapsed = () => {};
+  const collapsedGate = new Promise((resolve) => { releaseCollapsed = resolve; });
+  t.after(releaseCollapsed);
+
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     const pageErrors = [];
     const { page } = await openPage({
@@ -1310,7 +1314,10 @@ test("Blueprint residuals: loadedScopeRef folder-open guard, hidden empty phone 
           const proj = url.searchParams.get("project");
           const folder = url.searchParams.get("folder");
           if (proj === deadProject.id) return route.fulfill({ json: deadPhoneGraph });
-          if (proj === collapsedProject.id) return route.fulfill({ json: collapsedGraph });
+          if (proj === collapsedProject.id) {
+            await collapsedGate;
+            return route.fulfill({ json: collapsedGraph });
+          }
           if (folder === "areas/big") return route.fulfill({ json: bigFolderGraph });
           if (folder === "areas/small") {
             await new Promise((r) => setTimeout(r, 150));
@@ -1355,6 +1362,10 @@ test("Blueprint residuals: loadedScopeRef folder-open guard, hidden empty phone 
     assert.ok(pickerVsLayout.pickerH >= pickerVsLayout.layoutH - 2, `picker fills phone layout (${pickerVsLayout.pickerH} vs ${pickerVsLayout.layoutH})`);
 
     await page.goto(`${baseUrl}/?team=${collapsedProject.id}&bp=${collapsedProject.id}`);
+    await root.getByText("Loading Blueprint…").waitFor();
+    assert.equal(await root.locator(".bp-mock-inspector").count(), 0, "empty phone inspector hidden while loading on phone");
+    assert.equal(await root.getByRole("region", { name: "Blueprint list view" }).count(), 0, "list view waits for graph before rendering empty state");
+    releaseCollapsed();
     await root.getByRole("region", { name: "Blueprint list view" }).waitFor();
     assert.equal(await root.locator(".bp-mock-inspector").count(), 0, "empty phone inspector hidden on collapsed big-start with nothing selected");
     await root.locator(".bp-list-item").first().click();
