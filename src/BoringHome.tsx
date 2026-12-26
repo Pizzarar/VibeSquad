@@ -1052,7 +1052,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     <button
                       type="button"
                       className="home-mock-need-btn"
-                      data-testid={`home-project-needs-${team.id}`}
+                      data-testid={`home-needs-count-${team.id}`}
                       data-state="unknown"
                       aria-label={`Can't check what needs you in ${team.name}`}
                       onClick={onOpenAttention}
@@ -1066,7 +1066,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                     <button
                       type="button"
                       className="home-mock-need-btn"
-                      data-testid={`home-project-needs-${team.id}`}
+                      data-testid={`home-needs-count-${team.id}`}
                       aria-label={`${statusLine.needCount} ${statusLine.needCount === 1 ? "needs" : "need"} you in ${team.name}`}
                       onClick={onOpenAttention}
                     >
@@ -1188,11 +1188,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
           {!countsKnown ? (
             <button type="button" className="home-badge home-attention"
-              data-testid={`home-project-needs-${team.id}`}
+              data-testid={`home-needs-count-${team.id}`}
               data-status="unknown" aria-label={`Can't check what needs you in ${team.name}`}
               onClick={onOpenAttention}>Count unavailable</button>
           ) : projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
-            data-testid={`home-project-needs-${team.id}`}
+            data-testid={`home-needs-count-${team.id}`}
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
             onClick={onOpenAttention}>{projectDecideCount} {projectDecideCount === 1 ? "needs" : "need"} you</button>}
         </div>
