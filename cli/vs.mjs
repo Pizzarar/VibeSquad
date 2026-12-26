@@ -3580,11 +3580,15 @@ const PROMISE_USAGE = [
   '       vs promise piece-add <promiseId>/<partId> "<text>" [--team <team>] [--json]',
 ].join("\n");
 
+const PROMISE_READ_SUBS = new Set(["list", "ls"]);
+
 /**
  * Caller check for `vs promise`: lead, Overlord (hub lead) of the target Squad, or owner shell (owner proof, no agent env).
+ * Read-only `list`/`ls` also allows verified same-Squad workers and Buddies (idea-3712).
  * Uses the same verified-token pattern as assertPinAdminCaller / assertRestartCaller (never trusts VS_ROLE/VS_LANE/VS_TEAM).
  */
 export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = process.env, { identity = null, hasOwnerProof = ownerProofFromEnv, verify = (c) => verifyAgentForRestart(c, env) } = {}) {
+  const isRead = PROMISE_READ_SUBS.has(String(sub ?? "").toLowerCase());
   const id = String(env.VS_AGENT_ID ?? "").trim() || String(env.PASEO_AGENT_ID ?? "").trim();
   const hasToken = Boolean(String(env.VS_AGENT_TOKEN ?? "").trim());
   if (!id || !isRunnerId(id)) {
@@ -3613,7 +3617,7 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
   }
   const role = String(who.role ?? "").trim().toLowerCase();
   const callerTeam = String(who.team?.id ?? "").trim();
-  if (role !== "lead") {
+  if (!isRead && role !== "lead") {
     throw new Error(`vs promise ${sub}: ${id} is a ${role || "worker"}; only a lead, the Overlord or the owner may run vs promise.`);
   }
   const wantTeam = String(teamId ?? "").trim();
@@ -3623,7 +3627,8 @@ export async function assertPromiseCaller(sub, teamId, teams = TEAM_DEFS, env = 
     const wantCanon = wantHit.kind === "found" ? wantHit.team.id : wantTeam;
     const callerCanon = callerHit.kind === "found" ? callerHit.team.id : callerTeam;
     if (!callerCanon || callerCanon.toLowerCase() !== wantCanon.toLowerCase()) {
-      throw new Error(`vs promise ${sub}: ${id} is a lead of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
+      const whoLabel = role === "lead" ? "lead" : role || "worker";
+      throw new Error(`vs promise ${sub}: ${id} is a ${whoLabel} of Squad "${callerTeam || "?"}", not "${wantTeam}"; refusing cross-Squad promise access.`);
     }
   }
   return { owner: false, id, role, team: callerTeam, lane: who.lane ?? "" };
