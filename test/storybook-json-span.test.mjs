@@ -656,3 +656,55 @@ test("scanCodeReferences finishes complete on 700 files + 3 MB script, names 2 f
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("json-span rename-key and swap-keys preserve untouched bytes, floats, escapes, CRLF, and reject bad ops", () => {
+  const raw = [
+    "{",
+    '\t"keep": 1.0,',
+    '\t"items": {',
+    '\t\t"alpha": "caf\\u00e9",',
+    '\t\t"beta": 2.0,',
+    '\t\t"gamma": { "n": 3.0 }',
+    "\t}",
+    "}",
+  ].join("\r\n");
+
+  const expectedRenamed = JSON.parse(raw);
+  expectedRenamed.items = { alpha: expectedRenamed.items.alpha, beta_two: 2.0, gamma: expectedRenamed.items.gamma };
+  const renamed = applyJsonEdits(raw, [{ op: "rename-key", path: ["items"], fromKey: "beta", toKey: "beta_two" }], expectedRenamed);
+  assert.ok(renamed.includes('\t"keep": 1.0,\r\n'));
+  assert.ok(renamed.includes('\t\t"alpha": "caf\\u00e9",\r\n'));
+  assert.ok(renamed.includes('\t\t"beta_two": 2.0,\r\n'));
+  assert.ok(renamed.includes('\t\t"gamma": { "n": 3.0 }'));
+  assert.deepEqual(Object.keys(JSON.parse(renamed).items), ["alpha", "beta_two", "gamma"]);
+  assert.deepEqual(changedLineNumbers(raw, renamed), [5]);
+  assert.equal(renamed.endsWith("\n"), false);
+
+  const swapped = applyJsonEdits(raw, [{ op: "swap-keys", path: ["items"], keyA: "alpha", keyB: "beta" }]);
+  assert.ok(swapped.includes('\t"keep": 1.0,\r\n'));
+  assert.ok(swapped.includes('\t\t"beta": 2.0,\r\n\t\t"alpha": "caf\\u00e9",\r\n'));
+  assert.ok(swapped.includes('\t\t"gamma": { "n": 3.0 }'));
+  assert.deepEqual(Object.keys(JSON.parse(swapped).items), ["beta", "alpha", "gamma"]);
+
+  // Reject duplicate target, missing key, forbidden key, and non-object target.
+  assert.throws(
+    () => applyJsonEdits(raw, [{ op: "rename-key", path: ["items"], fromKey: "alpha", toKey: "beta" }]),
+    (e) => e instanceof JsonSpanError && e.status === 409,
+  );
+  assert.throws(
+    () => applyJsonEdits(raw, [{ op: "rename-key", path: ["items"], fromKey: "missing", toKey: "x" }]),
+    (e) => e instanceof JsonSpanError,
+  );
+  assert.throws(
+    () => applyJsonEdits(raw, [{ op: "rename-key", path: ["items"], fromKey: "alpha", toKey: "__proto__" }]),
+    (e) => e instanceof JsonSpanError && e.status === 400,
+  );
+  assert.throws(
+    () => applyJsonEdits(raw, [{ op: "swap-keys", path: ["items"], keyA: "alpha", keyB: "missing" }]),
+    (e) => e instanceof JsonSpanError,
+  );
+  assert.throws(
+    () => applyJsonEdits('{"arr":[1,2]}', [{ op: "swap-keys", path: ["arr"], keyA: "0", keyB: "1" }]),
+    (e) => e instanceof JsonSpanError,
+  );
+});

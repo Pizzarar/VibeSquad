@@ -559,6 +559,14 @@
   width: auto;
 }
 
+.sb-root .sb-sheet-line-actions {
+  margin-left: 0;
+}
+
+.sb-root .sb-sheet-line > .sb-author-form {
+  margin-top: 8px;
+}
+
 .sb-root .sb-author-result {
   margin-top: 6px;
   width: 100%;
@@ -700,6 +708,10 @@
 
   .sb-root .sb-author-confirm .sb-author-confirm-txt {
     flex: 1 0 100%;
+  }
+
+  .sb-root .sb-sheet-line-actions {
+    width: 100%;
   }
 }
 

@@ -475,3 +475,38 @@ test("sb-author-lows 4: undo disabled reasons use clear plain wording", () => {
   assert.match(marksSrc, /aria-describedby=\{undoDisabled && undoWhyId \? undoWhyId : undefined\}/);
   assert.match(breakSrc, /aria-describedby=\{!canUndo && undoWhyId \? undoWhyId : undefined\}/);
 });
+
+test("sb-author-cast-more: plain-English authorResultSummary & tooltip for character remove/rename/move and line rename/move", () => {
+  const base = { branch: "storybook/review-2026-12-26", committed: "abcdef1234567890", file: "data/traders.json", files: ["data/traders.json"], reviewPack: "ok" };
+
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "character-remove", subject: "x", result: { kind: "trader", displayName: "Scout" } }, { label: "Scout", kind: "trader", id: "scout" }),
+    'Removed character "Scout" in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "character-rename", subject: "x", result: { kind: "squad", displayName: "Bishop", newId: "bishop" } }, { label: "Bishop", kind: "squad", id: "rook", newId: "bishop" }),
+    'Renamed squad member "Bishop" (new ID "bishop") in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "character-move", subject: "x", result: { kind: "trader", displayName: "Scout", from: 3, to: 2, count: 3 } }, { label: "Scout", kind: "trader", direction: "up" }),
+    'Moved character "Scout" up (position 2 of 3) in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "line-rename", subject: "x", result: { speaker: "popper", key: "wary", newKey: "guarded" } }, { label: "wary", id: "popper.wary", newKey: "guarded" }),
+    'Renamed line "wary" to "guarded" in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "line-move", subject: "x", result: { speaker: "popper", key: "wary", from: 1, to: 2, count: 2 } }, { label: "wary", direction: "down" }),
+    'Moved line "wary" down (position 2 of 2) in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "line-move", subject: "x", result: { speaker: "popper", key: "wary", toSpeaker: "doc", toKey: "gate" } }, { label: "wary", toSpeaker: "doc", toSpeakerName: "Doc", toKey: "gate" }),
+    'Moved line "wary" to Doc in your review copy — main game untouched.',
+  );
+  assert.equal(
+    M.authorResultSummary({ ...base, action: "undo", subject: "storybook undo 2026-12-26: move line", result: { originalAction: "line-move", speaker: "popper", key: "wary", toSpeaker: "doc" } }, { label: "wary", toSpeaker: "doc", toSpeakerName: "Doc" }),
+    'Undone: moved line "wary" to Doc in your review copy — main game untouched.',
+  );
+  const tip = M.authorResultTooltip({ ...base, action: "line-move", subject: "storybook author: move", result: { id: "popper.wary", toSpeaker: "doc", toKey: "gate" } }, { id: "popper.wary", toSpeaker: "doc", toKey: "gate" });
+  assert.match(tip, /Moved to: doc\.gate/);
+});

@@ -384,9 +384,15 @@ export type AuthorPayload =
   | { action: "quest-step-update"; trader: string; id: string; field: "task.item_id" | "task.enemy_id" | "task.location" | "task.room" | "task.skill" | "task.qty" | "task.level"; value: string | number; expectedSha: string; expectedValue?: string | number | null }
   | { action: "location-roster-fix"; location: string; field: "enemy_pool.add" | "boss.enemy_id"; value: string; expectedSha: string; expectedValue?: string | number | null }
   | { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }
+  | { action: "character-remove"; kind: "trader" | "squad"; id: string }
+  | { action: "character-rename"; kind: "trader" | "squad"; id: string; newId?: string; displayName?: string; description?: string }
+  | { action: "character-move"; kind: "trader" | "squad"; id: string; direction: "up" | "down" }
   | { action: "line-add"; speaker: string; key: string; text: string }
   | { action: "line-remove"; target?: "relation"; speaker: string; key: string }
   | { action: "line-remove"; target: "quest-story"; trader: string; id: string }
+  | { action: "line-rename"; speaker: string; key: string; newKey: string }
+  | { action: "line-move"; speaker: string; key: string; direction: "up" | "down" }
+  | { action: "line-move"; speaker: string; key: string; toSpeaker: string; toKey?: string }
   | { action: "undo"; commit: string };
 
 export type AuthorLostMark = {
@@ -403,6 +409,11 @@ export type AuthorDisplayMeta = {
   traderName?: string;
   speakerName?: string;
   id?: string;
+  newId?: string;
+  newKey?: string;
+  toSpeaker?: string;
+  toSpeakerName?: string;
+  toKey?: string;
   kind?: "trader" | "squad";
   direction?: "up" | "down";
   target?: "relation" | "quest-story";
@@ -468,6 +479,29 @@ function plainActionPhrase(
       const noun = kind === "squad" ? "squad member" : "character";
       return name ? `${cap("Added", "added")} ${noun} "${name}"` : `${cap("Added", "added")} a ${noun}`;
     }
+    case "character-remove": {
+      const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
+      const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");
+      const noun = kind === "squad" ? "squad member" : "character";
+      return name ? `${cap("Removed", "removed")} ${noun} "${name}"` : `${cap("Removed", "removed")} a ${noun}`;
+    }
+    case "character-rename": {
+      const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
+      const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");
+      const noun = kind === "squad" ? "squad member" : "character";
+      const renamedId = meta?.newId || (typeof result?.newId === "string" ? result.newId : "");
+      if (renamedId && name) return `${cap("Renamed", "renamed")} ${noun} "${name}" (new ID "${renamedId}")`;
+      return name ? `${cap("Updated", "updated")} ${noun} "${name}"` : `${cap("Updated", "updated")} a ${noun}`;
+    }
+    case "character-move": {
+      const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
+      const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");
+      const noun = kind === "squad" ? "squad member" : "character";
+      const pos = typeof result?.to === "number" && typeof result?.count === "number" ? ` (position ${result.to} of ${result.count})` : "";
+      return name
+        ? `${cap("Moved", "moved")} ${noun} "${name}"${dir ? ` ${dir}` : ""}${pos}`
+        : `${cap("Moved", "moved")} a ${noun}${dir ? ` ${dir}` : ""}${pos}`;
+    }
     case "line-add":
       return lbl ? `${cap("Added", "added")} line "${lbl}"` : `${cap("Added", "added")} a dialogue line`;
     case "line-remove": {
@@ -476,6 +510,20 @@ function plainActionPhrase(
         return lbl ? `${cap("Cleared", "cleared")} story line from "${lbl}"` : `${cap("Cleared", "cleared")} a story line`;
       }
       return lbl ? `${cap("Removed", "removed")} line "${lbl}"` : `${cap("Removed", "removed")} a dialogue line`;
+    }
+    case "line-rename": {
+      const nextKey = meta?.newKey || (typeof result?.newKey === "string" ? result.newKey : "");
+      return nextKey
+        ? `${cap("Renamed", "renamed")} line${lbl ? ` "${lbl}"` : ""} to "${nextKey}"`
+        : `${cap("Renamed", "renamed")} a dialogue line`;
+    }
+    case "line-move": {
+      const dest = meta?.toSpeakerName || meta?.toSpeaker || (typeof result?.toSpeaker === "string" ? result.toSpeaker : "");
+      if (dest) {
+        return `${cap("Moved", "moved")} line${lbl ? ` "${lbl}"` : ""} to ${dest}`;
+      }
+      const pos = typeof result?.to === "number" && typeof result?.count === "number" ? ` (position ${result.to} of ${result.count})` : "";
+      return `${cap("Moved", "moved")} line${lbl ? ` "${lbl}"` : ""}${dir ? ` ${dir}` : ""}${pos}`;
     }
     default: {
       const stripped = String(subject ?? "").replace(/^storybook (?:author|undo) [^\s:]+:\s*/, "").trim();
@@ -546,6 +594,15 @@ export function authorResultTooltip(r: AuthorResult | null | undefined, meta?: A
   const lines = [r.subject, `${r.branch} (${short})`];
   const rawId = meta?.id ?? (typeof r.result?.id === "string" ? r.result.id : "");
   if (rawId) lines.push(`ID: ${rawId}`);
+  const newId = meta?.newId ?? (typeof r.result?.newId === "string" ? r.result.newId : "");
+  if (newId) lines.push(`New ID: ${newId}`);
+  const newKey = meta?.newKey ?? (typeof r.result?.newKey === "string" ? r.result.newKey : "");
+  if (newKey) lines.push(`New line ID: ${newKey}`);
+  const toSpeaker = meta?.toSpeaker ?? (typeof r.result?.toSpeaker === "string" ? r.result.toSpeaker : "");
+  if (toSpeaker) {
+    const toKey = meta?.toKey ?? (typeof r.result?.toKey === "string" ? r.result.toKey : "");
+    lines.push(`Moved to: ${toKey ? `${toSpeaker}.${toKey}` : toSpeaker}`);
+  }
   if (typeof r.result?.dependencyNote === "string" && r.result.dependencyNote.trim()) {
     lines.push(r.result.dependencyNote.trim());
   }
