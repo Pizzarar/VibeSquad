@@ -5,10 +5,68 @@ import { useSyncExternalStore } from "react";
 import type { QueuedTurnItem } from "./Composer";
 
 export const QUEUE_STORAGE_KEY = "vs.composer-queue";
+export const UNSENT_DROPPED_STORAGE_KEY = "vs.composer-queue-unsent";
+const MAX_DROPPED_ITEMS = 50;
 const EMPTY: QueuedTurnItem[] = [];
+const EMPTY_DROPPED: DroppedQueuedItem[] = [];
+
+export type DroppedQueuedItem = {
+  id: string;
+  agentId: string;
+  text: string;
+  createdAt: number;
+  droppedAt: number;
+};
 
 let queues: Record<string, QueuedTurnItem[]> = load();
+let dropped: DroppedQueuedItem[] = loadDropped();
 const listeners = new Set<() => void>();
+const droppedListeners = new Set<() => void>();
+
+function loadDropped(): DroppedQueuedItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(UNSENT_DROPPED_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((q) => q && typeof q.id === "string" && typeof q.agentId === "string" && typeof q.text === "string" && q.text.length > 0)
+      .slice(-MAX_DROPPED_ITEMS)
+      .map((q) => ({
+        id: q.id,
+        agentId: q.agentId,
+        text: q.text,
+        createdAt: Number(q.createdAt) || 0,
+        droppedAt: Number(q.droppedAt) || 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function commitDropped(next: DroppedQueuedItem[]) {
+  dropped = next.length > MAX_DROPPED_ITEMS ? next.slice(-MAX_DROPPED_ITEMS) : next;
+  try {
+    if (dropped.length) localStorage.setItem(UNSENT_DROPPED_STORAGE_KEY, JSON.stringify(dropped));
+    else localStorage.removeItem(UNSENT_DROPPED_STORAGE_KEY);
+  } catch {
+    /* storage full or unavailable: the in-memory list still works */
+  }
+  for (const l of droppedListeners) l();
+}
+
+export const getDroppedQueued = (): DroppedQueuedItem[] => (dropped.length ? dropped : EMPTY_DROPPED);
+export const subscribeDroppedQueued = (l: () => void) => (droppedListeners.add(l), () => void droppedListeners.delete(l));
+export function useDroppedQueued(): DroppedQueuedItem[] {
+  return useSyncExternalStore(subscribeDroppedQueued, getDroppedQueued);
+}
+
+export function dismissDroppedQueued(id: string) {
+  const next = dropped.filter((item) => item.id !== id);
+  if (next.length !== dropped.length) commitDropped(next);
+}
+
+export function clearDroppedQueued() {
+  if (dropped.length) commitDropped([]);
+}
 
 function load(): Record<string, QueuedTurnItem[]> {
   try {
@@ -83,14 +141,34 @@ export const rosterForQueue = (st: { rosterLoaded: boolean; agents: Map<string, 
   has: (id: string) => st.agents.has(id),
 });
 
-/** Drop queued entries for agents that are gone from the roster (lingered in vs.composer-queue forever). */
+/** Drop queued entries for agents that are gone from the roster, saving their text word-for-word so nothing is lost. */
 export function pruneQueued(has: (agentId: string) => boolean) {
   const next: Record<string, QueuedTurnItem[]> = {};
+  const rescued: DroppedQueuedItem[] = [];
+  const existingKeys = new Set(dropped.map((d) => `${d.agentId}\0${d.id}`));
+  const now = Date.now();
   let changed = false;
   for (const [id, list] of Object.entries(queues)) {
-    if (has(id)) next[id] = list;
-    else changed = true;
+    if (has(id)) {
+      next[id] = list;
+    } else {
+      changed = true;
+      for (const item of list) {
+        if (!item.text) continue;
+        const key = `${id}\0${item.id}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        rescued.push({
+          id: item.id,
+          agentId: id,
+          text: item.text,
+          createdAt: Number(item.createdAt) || 0,
+          droppedAt: now,
+        });
+      }
+    }
   }
+  if (rescued.length) commitDropped([...dropped, ...rescued]);
   if (changed) commit(next);
 }
 
@@ -126,6 +204,10 @@ export function startQueueFlusher(deps: FlushDeps): () => void {
 }
 
 export function __resetQueueForTest(opts: { keepStorage?: boolean } = {}) {
-  if (!opts.keepStorage) localStorage.removeItem(QUEUE_STORAGE_KEY);
+  if (!opts.keepStorage) {
+    localStorage.removeItem(QUEUE_STORAGE_KEY);
+    localStorage.removeItem(UNSENT_DROPPED_STORAGE_KEY);
+  }
   queues = load();
+  dropped = loadDropped();
 }

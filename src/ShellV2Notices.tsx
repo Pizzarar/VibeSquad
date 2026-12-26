@@ -43,6 +43,7 @@ const KINDS: [selector: string, label: string][] = [
   [".daemon-status-pill", "Disconnected"],
   [".read-only-banner", "Read-only"],
   [".config-warning-banner", "Config warning"],
+  [".dropped-queued-banner", "Unsent message"],
   [".quota-alert", "Quota alert"],
   [".stale-build-banner[data-unknown='true']", "Build unknown"],
   [".stale-build-banner:not([data-unknown='true'])", "Older build"],

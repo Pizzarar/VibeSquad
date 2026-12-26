@@ -1,4 +1,5 @@
 import { ChatFileDialogHost } from "./ChatFileActions";
+import { dismissDroppedQueued, useDroppedQueued } from "./composerQueue";
 import { isTrustedWindowMessage } from "./trustedMessage";
 import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
@@ -1613,6 +1614,7 @@ export function App() {
   const configWarnings = useConfigWarnings();
   const staleBuild = useStaleBuild();
   const staleBuildDismissed = useStaleBuildDismissed();
+  const droppedQueued = useDroppedQueued();
   const localReadOnly = useLocalReadOnly();
   const deviceRole = useDeviceRole();
   useEffect(() => {
@@ -2456,6 +2458,42 @@ export function App() {
           >
             ✕
           </button>
+        </div>
+      )}
+      {droppedQueued.length > 0 && (
+        <div
+          className="dropped-queued-banner warning-banner"
+          data-testid="dropped-queued-banner"
+          role="alert"
+        >
+          <div>
+            <strong>{`${droppedQueued.length} unsent queued ${droppedQueued.length === 1 ? "message" : "messages"} (agent left roster)`}</strong>
+            <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+              {droppedQueued.map((item) => (
+                <div key={`${item.agentId}:${item.id}`} data-testid={`dropped-queued-item-${item.id}`} style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                  <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", flex: 1, fontFamily: "inherit" }}>{item.text}</pre>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    data-testid={`copy-dropped-queued-${item.id}`}
+                    aria-label="Copy unsent message"
+                    onClick={() => void navigator.clipboard?.writeText(item.text).catch(() => {})}
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    data-testid={`dismiss-dropped-queued-${item.id}`}
+                    aria-label="Dismiss unsent message"
+                    onClick={() => dismissDroppedQueued(item.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
       {configWarnings.length > 0 && (

@@ -209,3 +209,36 @@ test("rescueHandedOffQueues + flusher: never auto-sends to idle successor and ke
   assert.deepEqual(q.getQueued("amb").map((i) => i.text), ["keep me"], "ambiguous gone lead stays recoverable");
   assert.deepEqual(q.getQueued("stray"), [], "unrelated gone agent is still pruned");
 });
+
+test("bug790 item 15: gone worker and gone lead with no successor preserve queued text word-for-word", () => {
+  reset(["worker", "lead-solo", "old-lead", "succ"]);
+  const exactWorker = "Keep every   space\nand newline — exact!";
+  const exactLead = "Unanswered lead note: check §15.";
+  q.enqueueQueued("worker", item("w1", exactWorker));
+  q.enqueueQueued("lead-solo", item("l1", exactLead));
+  q.enqueueQueued("old-lead", item("o1", "goes to successor"));
+
+  const succ = lead("succ", { status: "idle", labels: { "vs.handoff-from": "old-lead" } });
+  const agents = new Map([["succ", succ]]);
+
+  const keepIds = wire.rescueHandedOffQueues(agents);
+  q.pruneQueued((id) => agents.has(id) || keepIds.has(id));
+
+  assert.deepEqual(q.getQueued("worker"), []);
+  assert.deepEqual(q.getQueued("lead-solo"), []);
+  assert.equal(drafts.getDraft("succ:draft"), "goes to successor");
+
+  const saved = q.getDroppedQueued();
+  assert.deepEqual(saved.map((d) => [d.agentId, d.id, d.text]), [
+    ["worker", "w1", exactWorker],
+    ["lead-solo", "l1", exactLead],
+  ], "worker and no-successor lead messages must survive word-for-word");
+
+  // Reloading from localStorage keeps them intact.
+  q.__resetQueueForTest({ keepStorage: true });
+  assert.deepEqual(q.getDroppedQueued().map((d) => d.text), [exactWorker, exactLead]);
+
+  // Dismiss removes only the chosen item.
+  q.dismissDroppedQueued("w1");
+  assert.deepEqual(q.getDroppedQueued().map((d) => d.id), ["l1"]);
+});
