@@ -604,9 +604,13 @@ export async function listRunnerAgents({ env = process.env } = {}) {
  */
 export const endsTurn = (e) => {
   if (e.type === "turn_done" || e.type === "exit") return true;
-  if (e.type === "status") return e.status === "idle" || e.status === "lost" || e.status === "parked";
+  if (e.type === "status") return e.status === "idle" || e.status === "lost" || (e.status === "parked" && e.queued !== true);
   return false;
 };
+
+// A boundary that resets all ownership state for windowed reads: excludes status: "lost" (carries lostOwner)
+// and status: "parked" (older runners omit queued: true when a queued prompt is still owed, matching reduceTurn).
+const isCleanTurnBoundary = (e) => endsTurn(e) && !(e.type === "status" && (e.status === "lost" || e.status === "parked"));
 
 const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
 
@@ -669,17 +673,24 @@ export function resolveWakeTurnOwner(event, toolTurns, invalidatedBefore = 0) {
 export function toTimeline(events, opts = {}) {
   const entries = [];
   const toolIdx = new Map();
+  // idea-3196: FIFO queues for same-turn duplicate open call ids (lazy: only populated on a collision).
+  // Neither Claude nor ACP puts any disambiguator on result/update events; pairing same-turn open calls
+  // in order avoids leaving the older call stuck running and overwriting the newer one when both resolve.
+  const toolQueues = new Map();
+  let curTurnStartIdx = 0;
   // idea-3155: tool_use id -> array of turn records seen inside this loaded window.
   // Storing every call (including owner/unowned/untrusted/invalidated) ensures reused ids stay ambiguous and visible.
   const toolTurns = new Map();
   let nextTurnIdx = 0;
   let invalidatedBefore = 0;
   const wakeTrustedFromSeq = opts?.windowStart > 0
-    ? (events.find((e) => endsTurn(e) && !(e.type === "status" && e.status === "lost"))?.seq ?? Infinity)
+    ? (events.find(isCleanTurnBoundary)?.seq ?? Infinity)
     : -Infinity;
   const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
   let turnOwner;
+  let isQueued = false;
+  let errSinceInput = false;
   let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
   const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? (lostOwner ?? "resume") : e.owner === true ? "owner" : e.senderId || e.origin || (e.owner === false ? "server" : "owner"));
@@ -688,6 +699,7 @@ export function toTimeline(events, opts = {}) {
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
     // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
     // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
+    const wasIdle = turnOwner === undefined && !isQueued;
     let rowOwner;
     if (e.type === "wake") {
       if (turnOwner === undefined) {
@@ -736,7 +748,23 @@ export function toTimeline(events, opts = {}) {
       ...(rowOwner ? { turnOwnerQueued: true } : {}),
     };
     const last = entries[entries.length - 1];
-    const turnEnds = endsTurn(e);
+    // idea-2842: a park while a queued prompt is still owed (tagged queued: true, or untagged while queued with no error
+    // since input, matching reduceTurn) does not clear owed ownership, though it still invalidates prior tool_use ids for wakes.
+    const isParkedOwed = e.type === "status" && e.status === "parked" && (e.queued === true || (isQueued && !errSinceInput));
+    const turnEnds = endsTurn(e) && !isParkedOwed;
+    if (e.type === "input") {
+      if (wasIdle) errSinceInput = false;
+    } else if (e.type === "error") {
+      errSinceInput = true;
+    } else if (e.type === "status") {
+      if (e.status === "queued") isQueued = true;
+      else if (e.status !== "parked" || !isParkedOwed) isQueued = false;
+    } else if (e.type === "exit") {
+      isQueued = false;
+    }
+    if (isParkedOwed) {
+      invalidatedBefore = nextTurnIdx;
+    }
     if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
       if (e.type === "exit" || (e.type === "status" && (e.status === "parked" || e.status === "lost"))) {
@@ -779,15 +807,33 @@ export function toTimeline(events, opts = {}) {
             if (!list) { list = []; toolTurns.set(e.id, list); }
             if (list[list.length - 1] !== currentTurn) list.push(currentTurn);
           }
-          toolIdx.set(e.id, entries.length);
+          const newIdx = entries.length;
+          const prevIdx = toolIdx.get(e.id);
+          const q = toolQueues.get(e.id);
+          if (q && q.length > 0 && q[0] >= curTurnStartIdx) {
+            q.push(newIdx);
+          } else if (prevIdx !== undefined && prevIdx >= curTurnStartIdx && entries[prevIdx]?.item?.status === "running") {
+            toolQueues.set(e.id, [prevIdx, newIdx]);
+          }
+          toolIdx.set(e.id, newIdx);
           entries.push({ ...base, item: { type: "tool_call", callId: e.id, name: e.name ?? "tool", status: "running", detail: { input: e.input, kind: e.kind } } });
         } else {
-          const t = entries[toolIdx.get(e.id)];
+          const q = toolQueues.get(e.id);
+          const idx = q && q.length > 0 ? q[0] : toolIdx.get(e.id);
+          const t = entries[idx];
           if (t) {
             const failed = e.isError || e.status === "failed";
-            t.item.status = failed ? "failed" : e.status === "completed" || e.phase === "result" ? "completed" : t.item.status;
+            const completed = !failed && (e.status === "completed" || e.phase === "result");
+            t.item.status = failed ? "failed" : completed ? "completed" : t.item.status;
             if (failed) t.item.error = "tool failed";
             t.seqEnd = e.seq;
+            if (q && q.length > 0 && (failed || completed || e.status === "cancelled" || e.status === "canceled" || e.status === "error")) {
+              q.shift();
+              if (q.length === 0) {
+                toolQueues.delete(e.id);
+                toolIdx.set(e.id, idx);
+              }
+            }
           }
         }
         break;
@@ -806,10 +852,14 @@ export function toTimeline(events, opts = {}) {
     // Only turn_done proves completion. idle / parked / lost / exit clear ownership without completing the turn;
     // expose that distinct boundary to reply coalescing and backstage folding. When exit emits an error row, mark
     // that row rather than the entry before it.
-    if (turnEnds && entries.length) {
-      const entry = entries[entries.length - 1];
-      if (e.type === "turn_done") entry.turnEnd = true;
-      else entry.ownerBoundary = true;
+    if (turnEnds) {
+      if (entries.length) {
+        const entry = entries[entries.length - 1];
+        if (e.type === "turn_done") entry.turnEnd = true;
+        else entry.ownerBoundary = true;
+      }
+      curTurnStartIdx = entries.length;
+      if (toolQueues.size > 0) toolQueues.clear();
     }
   }
   return entries;
@@ -2322,13 +2372,22 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      // Only a full turn-ending event (endsTurn except status: "lost", which carries lostOwner into a following resume turn)
-      // resets all ownership state, so it is the one boundary a window can trust: a first input may be an agent relay inside an
-      // owner turn that began before the window. A queued owner input consumed after it but logged before the window is unknown too;
-      // an inputs-consumed with no upTo consumes all queued (the full rebuild's rule), so it counts as reaching below the window.
-      const boundary = r.events.find((e) => endsTurn(e) && !(e.type === "status" && e.status === "lost"));
+      // Only a full turn-ending event (isCleanTurnBoundary: excludes status: "lost", which carries lostOwner into a following
+      // resume turn, and status: "parked", which may hold an owed prompt on older runners) resets all ownership state.
+      // A queued owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo
+      // consumes all queued (the full rebuild's rule). Also regrow if an ownTurn input sits before the boundary and a later
+      // inputs-consumed covers it, because the window could not tell whether a turn was already open at that input (idea-2842).
+      const boundary = r.events.find(isCleanTurnBoundary);
       if (!boundary) continue;
-      if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from))) continue;
+      let earlyOwnSeq = Infinity;
+      let hasUnsafeEarlyOwn = false;
+      for (const e of r.events) {
+        if (e.type === "input" && e.ownTurn === true && e.seq < boundary.seq) {
+          if (Number.isSafeInteger(e.seq)) earlyOwnSeq = Math.min(earlyOwnSeq, e.seq);
+          else hasUnsafeEarlyOwn = true;
+        }
+      }
+      if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from || hasUnsafeEarlyOwn || e.upTo >= earlyOwnSeq))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
       // A tool result whose call sits before the window still counts toward lastSeq.
