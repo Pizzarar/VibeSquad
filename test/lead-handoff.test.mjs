@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, checkLeadSelfHandoff, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, latestCompactOutcomeFromLog, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/backend/runner-backend.mjs";
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
@@ -2552,4 +2552,106 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
       assert.match(c.readLog(), /reason=state-unreadable/);
     } finally { c.env.cleanup(); }
   }
+});
+
+test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounded tail read, and owner-asked hint", async (t) => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+
+  // L3: refusal hint mentions "the owner asked" for both normal and --force paths.
+  const healthyLead = { id: "rn-hint-1", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" } };
+  const vNormal = selfHandoffVerdict(healthyLead);
+  assert.equal(vNormal.refuse, true);
+  assert.match(vNormal.message, /the owner asked/i);
+  const vForce = selfHandoffVerdict(healthyLead, { force: true });
+  assert.equal(vForce.refuse, true);
+  assert.match(vForce.message, /the owner asked/i);
+
+  // L1: after a failed compaction is logged, re-arming writes an explicit cleared outcome so checkLeadSelfHandoff
+  // does NOT fall back to the old log entry and allow a healthy lead's handoff.
+  const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+  mkdirSync(dirname(logPath), { recursive: true });
+  writeFileSync(
+    logPath,
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      lane: "vibesquad",
+      agent: "lead-rearm-l1",
+      type: "metric",
+      text: "compact-step lead agent=lead-rearm-l1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+    }) + "\n",
+    "utf8",
+  );
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "failed" }));
+  const lead = h.addLead("lead-rearm-l1", {}, "claude");
+  lead.status = "idle";
+
+  // Crossing triggers failed compaction -> stamps vs.compact-outcome="failed"
+  await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 10_000 });
+  assert.equal(h.agents.get(lead.id).labels["vs.compact-outcome"], "failed");
+
+  // Drop below re-arm line -> re-arms and writes an explicit cleared outcome (not "")
+  await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 40_000 });
+  const afterRearm = h.agents.get(lead.id);
+  assert.ok(afterRearm.labels["vs.compact-outcome"] && afterRearm.labels["vs.compact-outcome"] !== "failed", "cleared outcome must be explicit non-empty value");
+  const verdictAfterRearm = checkLeadSelfHandoff(afterRearm, { rootDir: env.dir, baseHome: env.vsHome });
+  assert.equal(verdictAfterRearm.refuse, true, "re-armed healthy lead must be refused despite old outcome=failed in log");
+
+  // L1b: ok compaction also overwrites a prior failed outcome explicitly (not "").
+  const hOk = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 45_000 }));
+  const leadOk = hOk.addLead("lead-ok-l1", { "vs.compact-outcome": "failed" }, "claude");
+  leadOk.status = "idle";
+  writeFileSync(
+    logPath,
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      lane: "vibesquad",
+      agent: "lead-ok-l1",
+      type: "metric",
+      text: "compact-step lead agent=lead-ok-l1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+    }) + "\n",
+    { flag: "a", encoding: "utf8" },
+  );
+  await hOk.coordinator.evaluateLead(leadOk, { usedTokens: LEAD_FLAG_DEFAULT + 10_000 });
+  const afterOk = hOk.agents.get(leadOk.id);
+  assert.equal(afterOk.labels["vs.compact-outcome"], "ok");
+  assert.equal(checkLeadSelfHandoff(afterOk, { rootDir: env.dir, baseHome: env.vsHome }).refuse, true);
+
+  // L2: latestCompactOutcomeFromLog reads a bounded tail instead of the whole file.
+  const bigLog = join(env.vsHome, "teams", "bigteam", "log.jsonl");
+  mkdirSync(dirname(bigLog), { recursive: true });
+  const oldFailed = JSON.stringify({
+    ts: "2026-12-01T00:00:00.000Z",
+    lane: "biglane",
+    agent: "rn-tail-1",
+    type: "metric",
+    text: "compact-step lead agent=rn-tail-1 outcome=failed before=160000 after=? cap=150000 ms=500 attempts=1",
+  }) + "\n";
+  const noiseLine = JSON.stringify({ ts: "2026-12-26T00:00:00.000Z", lane: "biglane", agent: "rn-other", type: "note", text: "x".repeat(200) }) + "\n";
+  // > 2500 lines of noise after the ancient failed entry pushes it outside the bounded tail.
+  writeFileSync(bigLog, oldFailed + noiseLine.repeat(3000), "utf8");
+  assert.equal(
+    latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
+    null,
+    "ancient entry outside bounded tail should not be read",
+  );
+  // Appending a recent entry in the tail is found immediately.
+  const recentStillOver = JSON.stringify({
+    ts: "2026-12-26T12:00:00.000Z",
+    lane: "biglane",
+    agent: "rn-tail-1",
+    type: "metric",
+    text: "compact-step lead agent=rn-tail-1 outcome=still-over before=160000 after=155000 cap=150000 ms=500 attempts=1",
+  }) + "\n";
+  writeFileSync(bigLog, recentStillOver, { flag: "a", encoding: "utf8" });
+  assert.equal(
+    latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
+    "still-over",
+  );
 });

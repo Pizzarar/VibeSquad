@@ -14,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
+import { linesFromEndSync } from "./log-tail.mjs";
 import { redactErrorSecrets } from "./redact-host-paths.mjs";
 import {
   appendVsLogEntry,
@@ -450,11 +451,15 @@ export function overlordFloorVerdict(lead, { force = false, steer = "" } = {}) {
   return { refuse: true, forced: false, tokens, known, healthy, message: `lead ${lead.id} is under ${LEAD_HANDOFF_MIN_TOKENS} tokens (${tokens}) and ${why}: steer first (ladder 1-2), then retry (--force with --steer skips the floor and is logged)` };
 }
 
+const COMPACT_OUTCOME_TAIL_LINES = 2000;
+const COMPACT_OUTCOME_TAIL_BYTES = 2 * 1024 * 1024;
+
 /**
- * idea-3849: read the latest `compact-step lead agent=<leadId> outcome=...` metric from the lane/team log.
- * Missing log files (ENOENT) return null; any other I/O error throws so callers fail open (state-unreadable).
+ * idea-3849 / Bug736 L2: read the latest `compact-step lead agent=<leadId> outcome=...` metric from a bounded tail of the
+ * lane/team log (avoiding full-file sync reads on large live logs). Missing log files (ENOENT) return null; any other I/O
+ * error throws so callers fail open (state-unreadable).
  */
-export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome }) {
+export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, maxLines = COMPACT_OUTCOME_TAIL_LINES, maxBytes = COMPACT_OUTCOME_TAIL_BYTES }) {
   if (!leadId || !teamId) return null;
   const home = getBaseHome(baseHome);
   const safeTeam = safeSegment(teamId);
@@ -467,29 +472,36 @@ export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome }
   let latest = null;
   let latestTs = -Infinity;
   for (const file of candidates) {
-    let raw;
+    let scannedLines = 0;
+    let scannedBytes = 0;
     try {
-      raw = readFileSync(file, "utf8");
+      for (const line of linesFromEndSync(file)) {
+        scannedLines += 1;
+        scannedBytes += line.length + 1;
+        if (line.includes(prefix)) {
+          let entry;
+          try { entry = JSON.parse(line); } catch { entry = null; }
+          if (entry?.type === "metric") {
+            const text = String(entry.text ?? "");
+            if (text.startsWith(prefix)) {
+              const m = text.match(/\boutcome=([a-z0-9_-]+)/i);
+              if (m) {
+                const ts = Date.parse(entry.ts ?? "");
+                const score = Number.isFinite(ts) ? ts : latestTs + 1;
+                if (score >= latestTs) {
+                  latestTs = score;
+                  latest = m[1].toLowerCase();
+                }
+                break; // linesFromEndSync yields newest first; first match in this file is its latest
+              }
+            }
+          }
+        }
+        if (scannedLines >= maxLines || scannedBytes >= maxBytes) break;
+      }
     } catch (err) {
       if (err?.code === "ENOENT") continue;
       throw err;
-    }
-    const lines = raw.split(/\r?\n/);
-    for (const line of lines) {
-      if (!line || !line.includes(prefix)) continue;
-      let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (entry?.type !== "metric") continue;
-      const text = String(entry.text ?? "");
-      if (!text.startsWith(prefix)) continue;
-      const m = text.match(/\boutcome=([a-z0-9_-]+)/i);
-      if (!m) continue;
-      const ts = Date.parse(entry.ts ?? "");
-      const score = Number.isFinite(ts) ? ts : latestTs + 1;
-      if (score >= latestTs) {
-        latestTs = score;
-        latest = m[1].toLowerCase();
-      }
     }
   }
   return latest;
@@ -538,8 +550,8 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
     return { refuse: false, allowReason: "unhealthy", logReason: status === "error" || status === "errored" ? "lead-error" : "lead-wedged" };
   }
   const hint = force === true
-    ? '--force requires a non-empty --reason if you are wedged'
-    : 'pass --reason "<why>" if you are wedged';
+    ? '--force requires a non-empty --reason if you are wedged or the owner asked'
+    : 'pass --reason "<why>" if you are wedged or the owner asked';
   return {
     refuse: true,
     message: `self-handoff refused: lead ${lead.id} is healthy — VS compacts you in place, keep working (${hint})`,
@@ -3743,7 +3755,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
-          ...(labels[COMPACT_OUTCOME_LABEL] ? { [COMPACT_OUTCOME_LABEL]: "" } : {}),
+          ...(labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared" ? { [COMPACT_OUTCOME_LABEL]: "cleared" } : {}),
           ...(await softFlagClear("compact re-arm token-flag clear")),
         };
         labels = { ...labels, ...patch };
@@ -3773,7 +3785,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (res?.outcome === "ok") {
           const patch = {
             ...(await softFlagClear("compact soft-flag clear")),
-            ...(labels[COMPACT_OUTCOME_LABEL] ? { [COMPACT_OUTCOME_LABEL]: "" } : {}),
+            ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
           };
           if (Object.keys(patch).length) {
             labels = { ...labels, ...patch };
