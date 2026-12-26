@@ -2446,6 +2446,8 @@ export interface Deps {
    */
   clearLabelsIf?(agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }): Promise<{ applied: boolean }>;
   archiveAgent(agentId: string): Promise<void>;
+  /** Conditional runner archive: checks turns/lastSeq/idle atomically before marking vs.auto-archived and archiving. */
+  archiveAgentIf?(agentId: string, opts: { ifTurns?: number; ifLastSeq?: number; autoArchived?: boolean }): Promise<{ applied?: boolean }>;
   deleteHeartbeat?(agentId: string): Promise<void>;
   debounceMs: number;
   retryBaseMs: number;
@@ -2694,6 +2696,7 @@ interface AgentSnap {
   lastUserMessageAt?: string;
   lastTurnAt?: string;
   turns?: number;
+  lastSeq?: number;
   requiresAttention?: boolean;
   errorTurnId?: string | null;
   bgHeld?: boolean;
@@ -7724,21 +7727,42 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
         if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
         if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
-        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns) return;
-        doneReported.delete(agentId);
-        try {
-          await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
-        } catch (e) {
-          log(`auto-archive marker failed for ${agentId}: ${e}`);
-          return;
-        }
+        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return;
+        const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
+        const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
         let archived = false;
-        try {
-          await deps.archiveAgent(agentId);
-          archived = true;
-        } catch (e) {
-          log(`worker auto-close failed for ${agentId}: ${e}`);
-          await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+        if (deps.archiveAgentIf && (hasTurns || hasLastSeq)) {
+          try {
+            const res = await deps.archiveAgentIf(agentId, {
+              ...(hasTurns ? { ifTurns: fresh.turns } : {}),
+              ...(hasLastSeq ? { ifLastSeq: fresh.lastSeq } : {}),
+              autoArchived: true,
+            });
+            if (res?.applied === false) {
+              log(`worker auto-close skipped (stale snapshot): ${agentId}`);
+              return;
+            }
+            doneReported.delete(agentId);
+            archived = true;
+          } catch (e) {
+            log(`worker auto-close failed for ${agentId}: ${e}`);
+            return;
+          }
+        } else {
+          doneReported.delete(agentId);
+          try {
+            await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
+          } catch (e) {
+            log(`auto-archive marker failed for ${agentId}: ${e}`);
+            return;
+          }
+          try {
+            await deps.archiveAgent(agentId);
+            archived = true;
+          } catch (e) {
+            log(`worker auto-close failed for ${agentId}: ${e}`);
+            await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+          }
         }
         if (archived) {
           const prev = digested.get(agentId);

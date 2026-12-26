@@ -247,6 +247,7 @@ export function toAgent(rec) {
     pendingPermissions: (rec.pendingPermissions ?? []).map((p) => ({ id: p.id, toolName: p.toolName ?? null })),
     ...usageFields(rec.usage),
     ...(Number.isInteger(rec.turns) && rec.turns >= 0 ? { turns: rec.turns } : {}),
+    ...(Number.isSafeInteger(rec.lastSeq) && rec.lastSeq >= 0 ? { lastSeq: rec.lastSeq } : {}),
     createdAt: iso(rec.createdAt),
     updatedAt: iso(rec.updatedAt ?? rec.createdAt),
     lastActivityAt: iso(rec.updatedAt ?? rec.createdAt),
@@ -2421,7 +2422,20 @@ export class RunnerBackend {
   async archiveAgent(id, opts = {}) {
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, {}, asCaller(opts));
+    const hasGuard = opts.ifTurns !== undefined || opts.ifLastSeq !== undefined || opts.autoArchived !== undefined;
+    const body = hasGuard
+      ? {
+          ...(opts.ifTurns !== undefined ? { ifTurns: opts.ifTurns } : {}),
+          ...(opts.ifLastSeq !== undefined ? { ifLastSeq: opts.ifLastSeq } : {}),
+          ...(opts.autoArchived !== undefined ? { autoArchived: opts.autoArchived } : {}),
+        }
+      : {};
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, body, asCaller(opts));
+    if (r?.applied === false) return { archivedAt: null, applied: false };
+    // Older runners ignore `autoArchived` and omit `applied`; keep the marker best-effort so auto-archived workers stay revivable.
+    if (opts.autoArchived === true && r?.applied === undefined) {
+      await this.updateAgent(id, { labels: { "vs.auto-archived": "1" } }, { caller: null }).catch(() => {});
+    }
     // idea-2821: an archived agent keeps no token-flag needs-you card. Server-side compare-and-clear (no caller): the runner
     // clears only if the label is still token-flag text when it writes, so an owner ask set since the snapshot above survives,
     // and only while the agent is still archived (an unarchive since keeps its labels). Best effort, never blocks the archive.
@@ -2430,7 +2444,12 @@ export class RunnerBackend {
     }
     await this.deleteHeartbeat(id).catch(() => {}); // an archived agent's self-heartbeats would otherwise fire at it forever
     await this.refreshLaneWhosHere(lane);
-    return { archivedAt: new Date().toISOString() };
+    return { archivedAt: new Date().toISOString(), ...(r?.applied !== undefined ? { applied: r.applied } : {}) };
+  }
+
+  /** Compare-and-archive wrapper: archives only if runner-side turns/lastSeq still match and no prompt/turn is active/queued. */
+  async archiveAgentIf(id, opts = {}) {
+    return this.archiveAgent(id, opts);
   }
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */

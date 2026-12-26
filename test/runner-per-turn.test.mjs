@@ -476,3 +476,52 @@ test('worker sends stay strict FIFO and never use the over-cap budget', async ()
   finishAll(spawnImpl);
   runner.shutdown();
 });
+
+test('w23-wakes-left L1: conditional archive checks turns/lastSeq/queue atomically before marking vs.auto-archived', async () => {
+  const { runner, spawnImpl } = setup({ parkGraceMs: 60_000 });
+  const a = mk(runner);
+  const b = mk(runner);
+  await tick();
+  const s0 = runner.status(a);
+  const sb = runner.status(b);
+
+  // Fill claude cap so a follow-up send queues instead of starting immediately.
+  const fillers = Array.from({ length: 6 }, () => mk(runner));
+  await tick();
+  fillers.forEach((id) => runner.send(id, 'busy'));
+
+  // Queue a prompt onto `a` after the snapshot was taken.
+  const queued = runner.send(a, 'follow-up');
+  assert.equal(queued.queued, true, 'follow-up prompt queued behind cap');
+
+  // Conditional archive with the stale snapshot must refuse without archiving, marking vs.auto-archived, or dropping the prompt.
+  assert.deepEqual(runner.archive(a, { ifTurns: s0.turns, ifLastSeq: s0.lastSeq, autoArchived: true }), { applied: false });
+  assert.equal(runner.status(a).archivedAt, null, 'agent stays unarchived');
+  assert.equal(runner.status(a).meta?.labels?.['vs.auto-archived'], undefined, 'vs.auto-archived not set on refused archive');
+  assert.equal(runner.queue.filter((j) => j.id === a).length, 1, 'queued prompt is preserved');
+
+  // Even with the latest lastSeq/turns, an agent with a queued prompt must not be conditionally archived.
+  const sQueued = runner.status(a);
+  assert.deepEqual(runner.archive(a, { ifTurns: sQueued.turns, ifLastSeq: sQueued.lastSeq, autoArchived: true }), { applied: false });
+  assert.equal(runner.status(a).archivedAt, null, 'queued agent stays unarchived');
+  assert.equal(runner.queue.filter((j) => j.id === a).length, 1, 'queued prompt still preserved');
+
+  // Mismatched ifTurns refuses too.
+  assert.deepEqual(runner.archive(b, { ifTurns: sb.turns + 1, ifLastSeq: sb.lastSeq, autoArchived: true }), { applied: false });
+  assert.equal(runner.status(b).archivedAt, null, 'turns mismatch stays unarchived');
+
+  // Matching idle snapshot archives and sets vs.auto-archived=1 atomically (and rejects a second call).
+  assert.deepEqual(runner.archive(b, { ifTurns: sb.turns, ifLastSeq: sb.lastSeq, autoArchived: true }), { applied: true });
+  const sbAfter = runner.status(b);
+  assert.ok(sbAfter.archivedAt, 'matching idle agent archived');
+  assert.equal(sbAfter.meta?.labels?.['vs.auto-archived'], '1', 'vs.auto-archived set atomically');
+  assert.deepEqual(runner.archive(b, { ifTurns: sbAfter.turns, ifLastSeq: sbAfter.lastSeq, autoArchived: true }), { applied: false });
+
+  // Invalid guard arguments throw.
+  assert.throws(() => runner.archive(b, { ifTurns: -1 }), /ifTurns/);
+  assert.throws(() => runner.archive(b, { ifLastSeq: 'bad' }), /ifLastSeq/);
+  assert.throws(() => runner.archive(b, { autoArchived: 'yes' }), /autoArchived/);
+
+  finishAll(spawnImpl);
+  runner.shutdown();
+});

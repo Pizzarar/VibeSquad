@@ -195,6 +195,7 @@ function harness(
     openAskMaxBytes?: number;
     onSetLabels?: (id: string, labels: Record<string, string>) => void;
     onArchive?: (id: string) => void;
+    archiveAgentIf?: (id: string, opts: { ifTurns?: number; ifLastSeq?: number; autoArchived?: boolean }) => Promise<{ applied?: boolean }>;
     watchSets?: false | Record<string, any>;
   },
 ) {
@@ -243,6 +244,7 @@ function harness(
         if (name) a.title = name;
       }
     },
+    ...(opts.archiveAgentIf ? { archiveAgentIf: opts.archiveAgentIf } : {}),
     archiveAgent: async (agentId: string) => {
       opts.onArchive?.(agentId);
       archivedIds.push(agentId);
@@ -4558,6 +4560,78 @@ test(
       assert.ok(captured.some((m) => m.includes("w-supp") && /suppressed|skipped/i.test(m)), `expected suppressed-text trace, got: ${JSON.stringify(captured)}`);
     } finally {
       console.log = origLog;
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "w23-wakes-left L1: archiveDeliveredWorker checks lastSeq and delegates atomically to archiveAgentIf",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const t0 = "2026-12-26T10:00:00.000Z";
+    const mk = (id: string, lastSeq: number) => ({
+      id,
+      title: id,
+      cwd: join(briefRoot, id),
+      status: "idle",
+      lastPromptAt: t0,
+      turns: 1,
+      lastSeq,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker" },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-seq-adv", mk("w-seq-adv", 10)],
+      ["w-if-refuse", mk("w-if-refuse", 20)],
+      ["w-if-ok", mk("w-if-ok", 30)],
+    ]);
+    const guardCalls: Array<{ id: string; opts: any }> = [];
+    const h = harness(agents, {
+      briefRoot,
+      leadWakeCooldownMs: 10,
+      isWorktreeDirty: async (cwd?: string) => {
+        if (cwd?.endsWith("w-seq-adv")) agents.get("w-seq-adv").lastSeq = 11;
+        return false;
+      },
+      archiveAgentIf: async (id, opts) => {
+        guardCalls.push({ id, opts });
+        if (id === "w-if-refuse") return { applied: false };
+        const a = agents.get(id);
+        if (a) {
+          a.labels = { ...(a.labels ?? {}), "vs.auto-archived": "1" };
+          a.archivedAt = new Date().toISOString();
+        }
+        return { applied: true };
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead-1"));
+      const logDir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, "log.jsonl"),
+        [
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-seq-adv", lane: "vibesquad", type: "done", text: "PASS: ok", refs: ["w-seq-adv"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-if-refuse", lane: "vibesquad", type: "done", text: "PASS: ok", refs: ["w-if-refuse"] }),
+          JSON.stringify({ ts: new Date().toISOString(), agent: "w-if-ok", lane: "vibesquad", type: "done", text: "PASS: ok", refs: ["w-if-ok"] }),
+        ].join("\n") + "\n",
+      );
+      h.scanLogs(false);
+      await wait(150);
+      assert.deepEqual(
+        guardCalls.sort((a, b) => a.id.localeCompare(b.id)),
+        [
+          { id: "w-if-ok", opts: { ifTurns: 1, ifLastSeq: 30, autoArchived: true } },
+          { id: "w-if-refuse", opts: { ifTurns: 1, ifLastSeq: 20, autoArchived: true } },
+        ],
+        "w-seq-adv stopped before archive; others delegated with ifTurns/ifLastSeq/autoArchived",
+      );
+      assert.equal(h.setLabelsCalls.filter((c) => c.labels["vs.auto-archived"] === "1").length, 0, "atomic archiveAgentIf path skips separate setLabels call");
+      assert.equal(agents.get("w-seq-adv").archivedAt, undefined);
+      assert.equal(agents.get("w-if-refuse").archivedAt, undefined);
+      assert.ok(agents.get("w-if-ok").archivedAt);
+      assert.equal(agents.get("w-if-ok").labels["vs.auto-archived"], "1");
+    } finally {
       h.stop?.();
     }
   }),
