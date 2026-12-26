@@ -10,7 +10,7 @@
 //    and overwrite the running install.
 // Tests that need their own home still set VIBESQUAD_HOME; process.env is per test file (one process each). Spawned children inherit.
 import "../helpers/default-test-isolation.mjs";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { TEST_SCRATCH_PREFIX } from "../../scripts/test-child-env.mjs";
@@ -29,7 +29,9 @@ if (scratch) {
   else process.env.TMPDIR = scratch;
   // idea-3632: stop git (and gitDirsFs) from walking out of this run's scratch dir into a stray .git in a shared temp root.
   const ceil = String(process.env.GIT_CEILING_DIRECTORIES || "").split(delimiter).filter(Boolean);
-  if (!ceil.includes(scratch)) ceil.push(scratch);
+  for (const p of [scratch, (() => { try { return realpathSync(scratch); } catch { return null; } })()]) {
+    if (p && !ceil.includes(p)) ceil.push(p);
+  }
   process.env.GIT_CEILING_DIRECTORIES = ceil.join(delimiter);
 }
 const home = mkdtempSync(join(tmpdir(), "vs-test-home-"));

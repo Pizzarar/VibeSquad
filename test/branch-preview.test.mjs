@@ -280,27 +280,47 @@ test("idea-3176: same-SHA dead-server restart keeps pinned version and judging u
   process.kill(p.pid, "SIGKILL");
   assert.equal(await waitUntil(() => !pidAlive(p.pid), 3000), true);
 
-  // A failed same-SHA restart must NOT prune the existing pinned version or clear previousPinnedVersionId.
+  // A failed same-SHA restart must NOT prune the existing pinned version or clear previousPinnedVersionId,
+  // and must clear its dead port/url/runnablePath so the kept version never points at a dead port.
   await assert.rejects(
     startPreview({ ...o, build: async () => { throw new Error("transient build failure"); } }),
     /transient build failure/,
   );
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready", "failed same-SHA restart must not prune pinned version");
+  const keptAfterFail = getVersion("demo", p.versionId, f.opts);
+  assert.equal(keptAfterFail.status, "ready", "failed same-SHA restart must not prune pinned version");
+  assert.equal(keptAfterFail.launchScript, null, "kept version must not point at dead launchScript");
+  assert.equal(keptAfterFail.runnablePath, null, "kept version must not point at deleted scratch");
+  assert.equal(keptAfterFail.meta?.port, null, "kept version must not point at dead port");
+  assert.equal(keptAfterFail.meta?.url, null, "kept version must not point at dead url");
   assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId, "judging undo target must survive failed same-SHA restart");
 
-  // A succeeding same-SHA restart reuses the version and keeps it ready + keeps undo target.
+  // A succeeding same-SHA restart reuses the version, restores live port/url, and keeps undo target.
   const p2 = await startPreview(o);
   assert.equal(p2.versionId, p.versionId);
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "ready");
+  const liveAgain = getVersion("demo", p.versionId, f.opts);
+  assert.equal(liveAgain.status, "ready");
+  assert.equal(liveAgain.meta?.port, p2.port);
+  assert.equal(liveAgain.launchScript, p2.url);
   assert.equal(getJudgingSession("demo", f.opts).previousPinnedVersionId, p.versionId);
+
+  // u10-followups: if the pin file is missing when a dead server restarts (so prior.versionId cannot be reused),
+  // the old version is pruned instead of orphaned.
+  process.kill(p2.pid, "SIGKILL");
+  assert.equal(await waitUntil(() => !pidAlive(p2.pid), 3000), true);
+  const { pinFile } = await import("../server/preview-read.mjs");
+  rmSync(pinFile("demo", "feat/x", f.home), { force: true });
+  const p2b = await startPreview(o);
+  assert.notEqual(p2b.versionId, p2.versionId);
+  assert.equal(getVersion("demo", p2.versionId, f.opts).status, "pruned", "unreusable prior version must be pruned, not orphaned");
+  assert.equal(getVersion("demo", p2b.versionId, f.opts).status, "ready");
 
   // Refreshing to a NEW SHA DOES prune the outgoing version.
   git(f.repo, "checkout", "-q", "feat/x");
   const newSha = commit(f.repo, "advance for refresh");
   const p3 = await startPreview({ ...o, refresh: true });
   assert.equal(p3.pinnedSha, newSha);
-  assert.notEqual(p3.versionId, p.versionId);
-  assert.equal(getVersion("demo", p.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
+  assert.notEqual(p3.versionId, p2b.versionId);
+  assert.equal(getVersion("demo", p2b.versionId, f.opts).status, "pruned", "outgoing version must be pruned when SHA changes");
   assert.equal(getVersion("demo", p3.versionId, f.opts).status, "ready");
 });
 

@@ -524,7 +524,7 @@ test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage close
     b.close = async () => { b.closed = true; b.connected = false; b.emit("disconnected"); };
     b.newContext = async () => {
       if (!b.connected) throw new Error("Target page, context or browser has been closed");
-      return { browserId: id };
+      return { browserId: id, browser: () => b };
     };
     made.push(b);
     return b;
@@ -538,14 +538,26 @@ test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage close
   const browser = await wrapped.chromium.launch({ headless: true, args: ["--no-sandbox"] });
   assert.deepEqual(seenOpts[0].args, ["--no-sandbox", "--disable-gpu"], "headless launch gets --disable-gpu");
 
-  // Normal case uses browser 0.
-  assert.equal((await browser.newContext()).browserId, 0);
+  // Normal case uses browser 0, and context.browser() returns the proxy (w17 L3).
+  const ctx0 = await browser.newContext();
+  assert.equal(ctx0.browserId, 0);
+  assert.equal(ctx0.browser(), browser, "context.browser() returns the wrapped browser proxy");
 
-  // Unexpected crash disconnects browser 0; the next newContext relaunches browser 1 instead of cascading.
-  made[0].connected = false;
-  made[0].emit("disconnected");
-  assert.equal((await browser.newContext()).browserId, 1, "relaunch isolates next test after unexpected crash");
-  assert.equal(seenOpts.length, 2);
+  // Unexpected crash disconnects browser 0; the next newContext relaunches browser 1 and logs the relaunch (w17 L4).
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    made[0].connected = false;
+    made[0].emit("disconnected");
+    const ctx1 = await browser.newContext();
+    assert.equal(ctx1.browserId, 1, "relaunch isolates next test after unexpected crash");
+    assert.equal(ctx1.browser(), browser, "relaunched context.browser() still returns the proxy");
+    assert.equal(seenOpts.length, 2);
+    assert.ok(warns.some((w) => /relaunching \(1\//.test(w)), `expected relaunch warning, got: ${JSON.stringify(warns)}`);
+  } finally {
+    console.warn = origWarn;
+  }
 
   // Cap at MAX_CRASH_RELAUNCHES: after exhausting relaunches, dead browser errors propagate.
   for (let i = 1; i <= MAX_CRASH_RELAUNCHES; i++) {

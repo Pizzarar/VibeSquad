@@ -12,8 +12,11 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { findViolation, gitArgvViolation, gitGuardDecision, msysToWin, scratchRootsOf, repoKind, tokenize } from '../runner/git-guard.mjs';
 import { createClaudeAdapter, drainHookSettings, DRAIN_HOOK_SCRIPT, isWorkerAgent } from '../runner/adapters/claude.mjs';
+import { fixtureNode } from './helpers/git-shim-home.mjs';
 
+const posix = process.platform !== 'win32';
 const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'vs-git-guard-')));
+const accountNode = posix ? fixtureNode(root) : process.execPath;
 after(() => rmSync(root, { recursive: true, force: true }));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -37,11 +40,11 @@ const env = { HOME: root, WT };
 const ROOT_RE = new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s'"$;&|()<>]*`, 'g');
 const sh = (cmd) => (process.platform === 'win32' ? cmd.replace(ROOT_RE, (p) => p.replace(/\\/g, '/')) : cmd);
 const bad = (cmd, cwd = MAIN, e = env) => {
-  const v = findViolation(sh(cmd), { cwd, env: e });
+  const v = findViolation(sh(cmd), { cwd, env: e, scratchRoots: [] });
   assert.ok(v, `expected refusal: ${sh(cmd)} (cwd ${cwd})`);
   return v;
 };
-const ok = (cmd, cwd = MAIN, e = env) => assert.equal(findViolation(sh(cmd), { cwd, env: e }), null, `expected pass: ${sh(cmd)} (cwd ${cwd})`);
+const ok = (cmd, cwd = MAIN, e = env) => assert.equal(findViolation(sh(cmd), { cwd, env: e, scratchRoots: [] }), null, `expected pass: ${sh(cmd)} (cwd ${cwd})`);
 
 test('repoKind: main checkout = .git directory, linked worktree = .git file, plain dir = none', () => {
   assert.deepEqual(repoKind(MAIN), { kind: 'main', root: MAIN });
@@ -327,15 +330,15 @@ test('win32: Git Bash spellings of the main checkout are refused ("C:\\...", C:/
   const msys = (p) => `/${p[0].toLowerCase()}${p.slice(2).replace(/\\/g, '/')}`;
   for (const m of [`"${MAIN}"`, `'${MAIN}'`, MAIN.replace(/\\/g, '/'), msys(MAIN), `/cygdrive${msys(MAIN)}`]) {
     for (const cmd of [`cd ${m} && git reset --hard`, `git -C ${m} clean -fd`, `env -C ${m} git stash`, `pushd ${m}; git checkout .`]) {
-      const v = findViolation(cmd, { cwd: WT, env });
+      const v = findViolation(cmd, { cwd: WT, env, scratchRoots: [] });
       assert.ok(v, `expected refusal: ${cmd}`);
       assert.equal(v.root.toLowerCase(), MAIN.toLowerCase());
     }
     const gd = m.startsWith('"') || m.startsWith("'") ? `${m.slice(0, -1)}/.git${m.at(-1)}` : `${m}/.git`;
-    assert.ok(findViolation(`GIT_DIR=${gd} GIT_WORK_TREE=${m} git restore .`, { cwd: WT, env }), `GIT_DIR=${gd}`);
+    assert.ok(findViolation(`GIT_DIR=${gd} GIT_WORK_TREE=${m} git restore .`, { cwd: WT, env, scratchRoots: [] }), `GIT_DIR=${gd}`);
   }
   // still bash: an unquoted C:\... loses its backslashes, so that cd fails and nothing runs in the main checkout
-  assert.equal(findViolation(`cd ${MAIN} && git reset --hard`, { cwd: WT, env }), null);
+  assert.equal(findViolation(`cd ${MAIN} && git reset --hard`, { cwd: WT, env, scratchRoots: [] }), null);
 });
 
 test('win32: an MSYS cwd (/c/..., /cygdrive/c/...) resolves like its C:\\ form (findViolation, gitArgvViolation, repoKind seeds)', () => {
@@ -354,7 +357,7 @@ test('win32: an MSYS cwd (/c/..., /cygdrive/c/...) resolves like its C:\\ form (
   }
   if (process.platform === 'win32') {
     for (const c of [msys(MAIN), `/cygdrive${msys(MAIN)}`]) {
-      const v = findViolation('git reset --hard', { cwd: c, env });
+      const v = findViolation('git reset --hard', { cwd: c, env, scratchRoots: [] });
       assert.ok(v, `expected refusal for cwd ${c}`);
       assert.equal(v.root.toLowerCase(), MAIN.toLowerCase());
       // scratchRoots: [] so MAIN (a mkdtemp under os.tmpdir()) is not exempted by the default tmpdir scratch root (runner/git-guard.mjs:810)
@@ -399,25 +402,44 @@ test('idea-1392: gitArgvViolation scratchRoots treats ..x children as inside, an
 });
 
 test('gitGuardDecision: Bash and PowerShell only, refusal names vs worktree create + cd', () => {
-  const why = gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: { command: 'git reset --hard' } }, { env });
+  const why = gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: { command: 'git reset --hard' } }, { env, scratchRoots: [] });
   assert.match(why, /vs git-guard: refused `git reset --hard`/);
   assert.match(why, /MAIN checkout/);
   assert.match(why, /vs worktree create <unit>/);
   assert.match(why, /cd <the path it prints> && pwd/);
   assert.ok(why.includes(MAIN));
-  assert.match(gitGuardDecision({ tool_name: 'PowerShell', cwd: WT, tool_input: { command: `Set-Location ${MAIN}; git clean -fd` } }, { env }), /refused/);
-  assert.equal(gitGuardDecision({ tool_name: 'Read', cwd: MAIN, tool_input: { command: 'git reset --hard' } }, { env }), null);
-  assert.equal(gitGuardDecision({ tool_name: 'Bash', cwd: WT, tool_input: { command: 'git reset --hard' } }, { env }), null);
-  assert.equal(gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: {} }, { env }), null);
-  const unres = gitGuardDecision({ tool_name: 'Bash', cwd: WT, tool_input: { command: 'git -C "$(pwd)/../x" reset --hard' } }, { env });
+  assert.match(gitGuardDecision({ tool_name: 'PowerShell', cwd: WT, tool_input: { command: `Set-Location ${MAIN}; git clean -fd` } }, { env, scratchRoots: [] }), /refused/);
+  assert.equal(gitGuardDecision({ tool_name: 'Read', cwd: MAIN, tool_input: { command: 'git reset --hard' } }, { env, scratchRoots: [] }), null);
+  assert.equal(gitGuardDecision({ tool_name: 'Bash', cwd: WT, tool_input: { command: 'git reset --hard' } }, { env, scratchRoots: [] }), null);
+  assert.equal(gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: {} }, { env, scratchRoots: [] }), null);
+  const unres = gitGuardDecision({ tool_name: 'Bash', cwd: WT, tool_input: { command: 'git -C "$(pwd)/../x" reset --hard' } }, { env, scratchRoots: [] });
   assert.match(unres, /could not be resolved/);
   assert.match(unres, /vs worktree create <unit>/);
+});
+
+test('u10-followups: drain-hook git guard allows git commit in throwaway scratch repos, refuses real main checkouts', () => {
+  // Throwaway repo under scratch root (e.g. ~/.cache/vs-test-tmp) is allowed by gitGuardDecision / findViolation.
+  assert.equal(gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: { command: 'git commit -m "throwaway"' } }, { env, scratchRoots: [root] }), null);
+  // Compound command: scratch commit followed by real main checkout write is still refused on the real main checkout.
+  const other = path.join(root, 'outside');
+  mkdirSync(other, { recursive: true });
+  git(other, 'init', '-q', '-b', 'master');
+  assert.match(
+    gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: { command: `git commit -m ok && git -C ${other} commit -m bad` } }, { env, scratchRoots: [MAIN] }),
+    /refused `git commit`/,
+  );
+  // Default scratch policy in drain-hook subprocess: throwaway repo under <home>/.cache/vs-test-tmp passes, real main checkout refuses.
+  const testTmpRepo = path.join(root, '.cache', 'vs-test-tmp', 'throwaway-repo');
+  mkdirSync(testTmpRepo, { recursive: true });
+  git(testTmpRepo, 'init', '-q', '-b', 'master');
+  assert.equal(runHook(['-', '--git-guard'], call(testTmpRepo, 'git commit -m "test fixture"')).status, 0, 'throwaway repo under ~/.cache/vs-test-tmp is allowed');
+  assert.equal(runHook(['-', '--git-guard'], call(MAIN, 'git commit -m "shared main"')).status, 2, 'real main checkout is still refused');
 });
 
 // ---- the hook process and its install ----
 // The hook reads GIT_DIR / GIT_WORK_TREE from its own env (R2 #2): never leak the test runner's (e.g. run from a git hook).
 const hookEnv = (extra = {}) => { const e = { ...process.env, HOME: root, ...extra }; if (!('GIT_DIR' in extra)) delete e.GIT_DIR; if (!('GIT_WORK_TREE' in extra)) delete e.GIT_WORK_TREE; return e; };
-const runHook = (args, input, extra) => spawnSync(process.execPath, [DRAIN_HOOK_SCRIPT, ...args], { input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000, env: hookEnv(extra) });
+const runHook = (args, input, extra) => spawnSync(accountNode, [DRAIN_HOOK_SCRIPT, ...args], { input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000, env: hookEnv(extra) });
 const call = (cwd, command) => ({ tool_name: 'Bash', cwd, tool_input: { command } });
 
 test('R17: Claude non-worker hook follows commit targets and refuses unresolved repositories', () => {
@@ -499,7 +521,8 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
 
   // the installed command runs through a shell and refuses in the main checkout
   const cmd = drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard: true }).PreToolUse[0].hooks[0].command;
-  const sh = (input) => spawnSync(cmd, { shell: true, input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000 });
+  const runCmd = posix ? cmd.replace(/^node\b/, JSON.stringify(accountNode)) : cmd;
+  const sh = (input) => spawnSync(runCmd, { shell: true, input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000 });
   assert.equal(sh(call(MAIN, `git -C ${MAIN} reset --hard`)).status, 2);
   assert.equal(sh(call(WT, 'git reset --hard')).status, 0);
 });

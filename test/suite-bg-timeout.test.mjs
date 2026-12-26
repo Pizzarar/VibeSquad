@@ -28,10 +28,22 @@ test('background suite shapes without a 2h timeout are refused (raw text, no par
   assert.match(suiteBgRefusal(ps('$env:TMPDIR="C:\\t"; npm test -- --queue')), /7200000/);
 });
 test('targeted runs naming a test file pass', () => {
-  for (const c of ['npm test -- test/a.test.mjs', 'npm test -- "test/with space/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1', 'node --test test/a.test.mjs', 'pnpm run test -- test/a.test.mjs', 'yarn run test -- test/a.test.ts']) {
+  for (const c of ['npm test -- test/a.test.mjs', 'npm test -- "test/with space/a.test.mjs"', "npm test -- 'test/a.test.mjs'", 'TMPDIR=/a npm test -- test/a.test.mjs > log 2>&1', 'node --test test/a.test.mjs', 'pnpm run test -- test/a.test.mjs', 'yarn run test -- test/a.test.ts', 'npm test -- test/a.test.mjs test/b.test.mjs test/c.test.mjs test/d.test.mjs']) {
     assert.equal(suiteBgRefusal(bg(c)), null, c);
   }
   assert.equal(suiteBgRefusal({ tool_name: 'PowerShell', tool_input: { command: 'npm test -- "test/a.test.mjs"', run_in_background: true } }), null);
+});
+test('classifyTestRun rules: >4 files, globs, flags, non-test args, or mixed full+small are refused', () => {
+  for (const c of [
+    'npm test -- test/a.test.mjs test/b.test.mjs test/c.test.mjs test/d.test.mjs test/e.test.mjs',
+    'npm test -- test/*.test.mjs',
+    'npm test -- --test-concurrency=4 test/a.test.mjs',
+    'npm test -- test/a.test.mjs test/dir',
+    'npm test -- test/a.test.mjs && npm test',
+    'node scripts/run-tests.mjs test/a.test.mjs test/b.test.mjs test/c.test.mjs test/d.test.mjs test/e.test.mjs',
+  ]) {
+    assert.match(suiteBgRefusal(bg(c)), /7200000/, `should refuse: ${c}`);
+  }
 });
 test('2h timeout, foreground, and unrelated commands pass; errors fail open', () => {
   assert.equal(suiteBgRefusal(bg('npm test -- --queue', { timeout: 7200000 })), null);

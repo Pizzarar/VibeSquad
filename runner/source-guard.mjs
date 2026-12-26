@@ -232,10 +232,31 @@ export function workerKillRefusalText(what) {
   return `vs rule-gate: refused \`${what}\` (pattern/name process kill can terminate other agents' processes). Stop only processes you started, by pid (\`kill <pid>\`).`;
 }
 
+const PS_FILTER_CMDS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'awk', 'gawk', 'mawk', 'sed']);
+
+function isFuserKill(cmd, args) {
+  if (cmd !== 'fuser') return false;
+  for (const a of args) {
+    if (a === '--') break;
+    if (a === '--kill' || /^-[a-zA-Z0-9]*k/.test(a)) return true;
+  }
+  return false;
+}
+
+function isLsofTerse(cmd, args) {
+  if (cmd !== 'lsof') return false;
+  for (const a of args) {
+    if (a === '--') break;
+    if (a === '-t' || /^-[a-zA-Z]*t/.test(a)) return true;
+  }
+  return false;
+}
+
 function containsProcessLookup(script, env, powershell, depth = 0) {
   if (depth > 4 || typeof script !== 'string' || !script.trim()) return null;
   const { tokens } = tokenize(script, { env, powershell });
   let words = [];
+  let prevPipePs = false;
   for (const token of [...tokens, { type: 'op' }]) {
     if (token.type === 'word') {
       for (const sub of token.subs) {
@@ -248,12 +269,16 @@ function containsProcessLookup(script, env, powershell, depth = 0) {
     const { ws } = unwrapCommand(words, process.cwd(), { env, powershell });
     words = [];
     const cmd = path.basename(ws[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
+    const args = ws.slice(1).map(w => w.text);
     if (cmd === 'pgrep' || cmd === 'pidof') return cmd;
+    if (isLsofTerse(cmd, args)) return 'lsof -t';
+    if (prevPipePs && PS_FILTER_CMDS.has(cmd)) return `ps | ${cmd}`;
     if (cmd === 'eval' || SHELLS.includes(cmd)) {
       const inner = cmd === 'eval' ? ws.slice(ws[1]?.text === '--' ? 2 : 1).map(w => w.text).join(' ') : shellScript(ws)?.text;
       const hit = inner && containsProcessLookup(inner, env, powershell, depth + 1);
       if (hit) return hit;
     }
+    prevPipePs = token.op === '|' ? (prevPipePs || cmd === 'ps') : false;
   }
   return null;
 }
@@ -761,7 +786,9 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   let words = [];
   let redirect = false;
   let bare = null; // r11: a bare NAME=value refusal, returned when nothing more specific is found
-  let prevPipeLookup = null; // idea-3011: tracks `pgrep`/`pidof` feeding a downstream `xargs kill` in a pipeline
+  let prevPipeLookup = null; // idea-3011: tracks `pgrep`/`pidof`/`lsof -t`/`ps | grep` feeding a downstream `xargs kill` or `while` loop
+  let prevPipePs = false; // tracks `ps` in the current pipeline so `ps | grep | xargs kill` is caught
+  const loopLookups = []; // stack of active `for`/`while` loops fed by a process lookup
   for (const token of [...tokens, { type: 'op' }]) {
     if (check.dynamic && !['word', 'output', 'op'].includes(token.type)) return 'vs review read-only: refused a shell form this check cannot parse.';
     // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
@@ -782,6 +809,21 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
+    const rawWords = words;
+    const leadWord = !rawWords[0]?.quoted ? rawWords[0]?.text : null;
+    if (leadWord === 'for') {
+      let hit = null;
+      for (const w of rawWords) {
+        for (const sub of w.subs ?? []) {
+          hit = containsProcessLookup(sub, env, powershell);
+          if (hit) break;
+        }
+        if (hit) break;
+      }
+      loopLookups.push(hit);
+    } else if (leadWord === 'while' || leadWord === 'until') {
+      loopLookups.push(prevPipeLookup);
+    }
     const unwrapped = unwrapCommand(words, cwd, { env, powershell });
     const { ws, appended, replace, segDir, segEnv } = unwrapped;
     const at = typeof segDir === 'string' ? segDir : cwd;
@@ -839,13 +881,18 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check, words: ws.slice(1) });
       if (why) return why;
     }
-    // idea-3011: refuse `kill $(pgrep/pidof ...)` and `pgrep/pidof ... | xargs kill` for workers.
-    if (check.worker && cmd === 'kill') {
-      if (prevPipeLookup && appended) return workerKillRefusalText(`${prevPipeLookup} | xargs kill`);
-      for (const w of ws.slice(1)) {
-        for (const sub of w.subs ?? []) {
-          const hit = containsProcessLookup(sub, env, powershell);
-          if (hit) return workerKillRefusalText(`kill $(${hit} ...)`);
+    // idea-3011: refuse `kill $(pgrep/pidof/lsof -t/ps|grep ...)`, `... | xargs kill`, `fuser -k`, and `for`/`while` lookup loops for workers.
+    if (check.worker) {
+      if (isFuserKill(cmd, args)) return workerKillRefusalText('fuser -k');
+      if (cmd === 'kill') {
+        if (prevPipeLookup && appended) return workerKillRefusalText(`${prevPipeLookup} | xargs kill`);
+        const activeLoop = loopLookups.findLast(Boolean);
+        if (activeLoop) return workerKillRefusalText(`${activeLoop} loop -> kill`);
+        for (const w of ws.slice(1)) {
+          for (const sub of w.subs ?? []) {
+            const hit = containsProcessLookup(sub, env, powershell);
+            if (hit) return workerKillRefusalText(`kill $(${hit} ...)`);
+          }
         }
       }
     }
@@ -855,7 +902,16 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       if (why?.startsWith(BARE_ASSIGN)) bare ??= why.slice(BARE_ASSIGN.length);
       else if (why) return why;
     }
-    prevPipeLookup = token.op === '|' ? (prevPipeLookup || (cmd === 'pgrep' || cmd === 'pidof' ? cmd : null)) : null;
+    if (rawWords.some(w => !w.quoted && w.text === 'done') && loopLookups.length) loopLookups.pop();
+    const stageLookup = (cmd === 'pgrep' || cmd === 'pidof')
+      ? cmd
+      : isLsofTerse(cmd, args)
+        ? 'lsof -t'
+        : (prevPipePs && PS_FILTER_CMDS.has(cmd))
+          ? `ps | ${cmd}`
+          : null;
+    prevPipeLookup = token.op === '|' ? (prevPipeLookup || stageLookup) : null;
+    prevPipePs = token.op === '|' ? (prevPipePs || cmd === 'ps') : false;
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
   }
   return bare;

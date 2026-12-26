@@ -198,6 +198,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       if (relaunches >= maxCrashRelaunches) return current;
       if (!relaunching) {
         relaunches++;
+        console.warn(`[browser-env] browser disconnected unexpectedly; relaunching (${relaunches}/${maxCrashRelaunches})`);
         relaunching = withSlot(() => target.launch(injectExe(options)))
           .then((next) => {
             if (callerClosed) {
@@ -211,19 +212,30 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       }
       return relaunching;
     };
-    return new Proxy(initial, {
+    const wrapContext = (ctx) => {
+      if (!ctx || typeof ctx !== "object" || typeof ctx.browser !== "function") return ctx;
+      return new Proxy(ctx, {
+        get(t, prop) {
+          if (prop === "browser") return () => proxy;
+          const v = Reflect.get(t, prop, t);
+          return typeof v === "function" ? v.bind(t) : v;
+        },
+      });
+    };
+    const proxy = new Proxy(initial, {
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
         if (p === "close") return (...a) => { callerClosed = true; return current.close(...a); };
         if (p === "newContext") return async (...a) => {
           const active = await ensureConnected();
-          return active.newContext(...a);
+          return wrapContext(await active.newContext(...a));
         };
         const v = Reflect.get(current, p, current);
         return typeof v === "function" ? v.bind(current) : v;
       },
     });
+    return proxy;
   };
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {

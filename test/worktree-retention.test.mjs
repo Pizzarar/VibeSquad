@@ -27,8 +27,8 @@ import {
 
 const DAY = 86_400_000;
 const LATER = Date.now() + 30 * DAY; // "now" 30 days on: every tree made here is 30 days untouched
-const git = (args, cwd) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
+const git = (args, cwd, env) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000, ...(env ? { env } : {}) }).trim();
 const tryGit = (args, cwd) => {
   try {
     return git(args, cwd);
@@ -147,7 +147,7 @@ test("dry run: a stale unmerged tree with an archived owner is listed with sizes
     // compare with a 1ms tolerance instead of exact float equality.
     const unchanged = (ms) => Math.abs(lstatSync(indexPath).mtimeMs - ms) < 1;
     assert.ok(unchanged(old.getTime()), `dry run left the index alone (mtime ${lstatSync(indexPath).mtimeMs} vs ${old.getTime()})`);
-    git(["status", "--porcelain"], wt);
+    git(["status", "--porcelain"], wt, { ...process.env, GIT_OPTIONAL_LOCKS: "1" });
     assert.ok(!unchanged(old.getTime()), "setup check: a plain status does refresh the index");
   }));
 

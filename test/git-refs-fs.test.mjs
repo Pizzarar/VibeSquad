@@ -265,4 +265,12 @@ test("idea-3632: gitDirsFs ignores a stray empty .git dir (no HEAD) and respects
   fs.writeFileSync(path.join(child, ".git", "HEAD"), "ref: refs/heads/main\n");
   const inner = await gitDirsFs(child, { env: { GIT_CEILING_DIRECTORIES: ceil } });
   assert.equal(inner?.gitDir, path.join(child, ".git"));
+
+  // w17 L5: ceiling matches across symlinks (realpath of both ceiling and walked dirs).
+  const noRepoChild = path.join(base, "sub", "plain");
+  fs.mkdirSync(noRepoChild, { recursive: true });
+  const linkCeil = path.join(base, "sub-link");
+  fs.symlinkSync(ceil, linkCeil, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(await gitDirsFs(noRepoChild, { env: { GIT_CEILING_DIRECTORIES: linkCeil } }), null, "symlinked ceiling stops upward walk");
+  assert.equal(await gitDirsFs(path.join(linkCeil, "plain"), { env: { GIT_CEILING_DIRECTORIES: ceil } }), null, "realpath ceiling stops walk from symlinked cwd");
 });
