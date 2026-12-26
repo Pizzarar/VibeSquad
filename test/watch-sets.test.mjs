@@ -2802,6 +2802,36 @@ test(
 );
 
 test(
+  "idea-2458: a reworded 4-count duplicate [done] is deduped via parseVerdictLine (relayed once)",
+  withPluginEnv(async (sb) => {
+    const agents = new Map([
+      ["lead-1", mk("lead-1", "lead")],
+      ["w-1", mk("w-1", "worker")],
+    ]);
+    const h = await pluginHarness(sb, agents, {
+      timelineFor: (aid) => (aid === "w-1" ? [{ item: { type: "assistant_message", text: "PASS 0/0/1/2 deadbeef: w1 body" } }] : []),
+    });
+    try {
+      const now = Date.now();
+      writeLog(sb, [
+        { ts: iso(now), agent: "dig-1", lane: "vibesquad", type: "done", text: "PASS 0/0/1/2 deadbeef: first summary", refs: ["w-1"] },
+        { ts: iso(now + 10), agent: "dig-2", lane: "vibesquad", type: "done", text: "PASS 0/0/1/2 deadbeef: reworded retry", refs: ["w-1"] },
+        { ts: iso(now + 20), agent: "dig-3", lane: "vibesquad", type: "done", text: "PASS 0/1/2 deadbeef: canonical 3-count retry", refs: ["w-1"] },
+      ]);
+      h.scanLogs(false);
+      await wait(250);
+      const toLead = h.sent.filter((s) => s.to === "lead-1");
+      const relays = toLead.filter((s) => s.text.startsWith("New team log event"));
+      assert.equal(relays.length, 1, JSON.stringify(toLead));
+      assert.doesNotMatch(relays[0].text, /reworded retry/, "4-count reworded duplicate must be dropped");
+      assert.doesNotMatch(relays[0].text, /canonical 3-count retry/, "3-count equivalent duplicate must be dropped");
+    } finally {
+      h.stop();
+    }
+  }),
+);
+
+test(
   "idea-450 H1: an Overlord's watch ping and the lane lead's [done] relay each get the final (keyed by recipient, not worker)",
   withPluginEnv(async (sb) => {
     const agents = new Map([

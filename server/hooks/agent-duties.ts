@@ -177,7 +177,7 @@ import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -7741,7 +7741,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     function duplicateDoneRelay(entry: LogEntry): boolean {
       const worker = String(entry.refs?.[0] ?? entry.agent ?? "").trim();
       if (!worker) return false;
-      const verdict = /^(PASS|FAIL) \d+\/\d+\/\d+ [0-9a-f]{7,40}/m.exec(String(entry.text ?? ""))?.[0] ?? "";
+      let verdict = "";
+      for (const line of String(entry.text ?? "").split(/\r?\n/)) {
+        // Digest [done] lines commonly follow the target with ": <summary>" (parseVerdictLine stops at whitespace/EOL).
+        const cleaned = line.replace(/([0-9a-f]{7,64}|\.md):(?=\s|$)/, "$1");
+        let v = parseVerdictLine(line) ?? parseVerdictLine(cleaned);
+        let tag = "";
+        if (!v && contradictoryPass(cleaned)) {
+          // Relay dedupe only (never a gate): reuse parseVerdictLine for contradictory PASS lines without conflating with FAIL.
+          v = parseVerdictLine(cleaned.replace(/PASS/i, "FAIL"));
+          tag = "CONTRADICTORY ";
+        }
+        if (!v) continue;
+        const target = v.base ? `${v.base}..${v.hash}` : v.hash;
+        const sev = v.severity ?? `${v.high}/${v.medium}/${v.low}`;
+        verdict = `${tag}${v.verdict} ${sev} ${target}`;
+        break;
+      }
       // Same worker + verdict is one completion; without a verdict line fall back to the exact text (non-reviewer worker).
       const key = verdict ? `${worker}\n${verdict}` : `${worker}\n${String(entry.text ?? "").trim()}`;
       const now = Date.now();
