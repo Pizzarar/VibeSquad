@@ -12,9 +12,12 @@ import { spawnFamily } from "./provider-failover.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
-import { suiteStartBlocker } from "./restart-request.mjs";
+import {
+  CONFERENCE_SEAT_TIMEOUT_MS as SEAT_TIMEOUT_MS,
+  CONFERENCE_FINALIZER_TIMEOUT_MS as FINALIZER_TIMEOUT_MS,
+} from "./restart-coord.mjs";
 
-export { parseSlateItems };
+export { parseSlateItems, SEAT_TIMEOUT_MS, FINALIZER_TIMEOUT_MS };
 
 export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
@@ -25,8 +28,6 @@ export const MAX_ROOM_DOCS_CHARS = 400_000;
 export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = council.MAX_OUTPUT_CHARS;
 export const MAX_LINEUP_SEATS = 8;
-export const SEAT_TIMEOUT_MS = 10 * 60_000;
-export const FINALIZER_TIMEOUT_MS = 20 * 60_000;
 
 export function formatSeatTimeoutError(timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return "Ran out of time";
@@ -601,16 +602,8 @@ export function createConferenceRoom(opts = {}) {
     return { room: current, changed };
   }
 
-  function assertNoRestartDrain() {
-    const blocker = suiteStartBlocker(home);
-    if (blocker) {
-      throw new RoomError(409, `restart in progress (${blocker}); wait for the restart to finish before starting a conference round`);
-    }
-  }
-
   async function startRound(id, input) {
     const owner = required(input.message ?? input.owner, "message", MAX_MESSAGE_CHARS, { trim: false });
-    assertNoRestartDrain();
     const roundId = randomUUID();
     const controller = new AbortController();
     controllers.set(roundId, controller);
@@ -620,7 +613,6 @@ export function createConferenceRoom(opts = {}) {
       const capOpts = council.withLastQuota(opts.capOpts);
       await council.warmGuestSeats(capOpts);
       room = await write(rooms => {
-        assertNoRestartDrain();
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
         current.lineup = validateLineup(current.lineup, capOpts);
@@ -665,7 +657,6 @@ export function createConferenceRoom(opts = {}) {
   }
 
   async function startRetryFinalizer(id) {
-    assertNoRestartDrain();
     const capOpts = council.withLastQuota(opts.capOpts);
     await council.warmGuestSeats(capOpts);
     const controller = new AbortController();
@@ -674,7 +665,6 @@ export function createConferenceRoom(opts = {}) {
     let room;
     try {
       room = await write(rooms => {
-        assertNoRestartDrain();
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
         const latest = current.rounds.at(-1);

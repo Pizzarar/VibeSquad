@@ -737,6 +737,11 @@ export function progressLine(p, now = Date.now()) {
   const head = `  vs restart pid ${p.pid}${p.alive ? "" : " (EXITED)"}: ${p.phase ?? "?"}`;
   if (p.phase === "waiting") {
     const left = Math.round((Date.parse(p.waitDeadline ?? "") - now) / 60_000);
+    if (p.runnerUnhealthy) {
+      const conf = Array.isArray(p.conferences) && p.conferences.length ? conferenceDescription(p.conferences) : "conference rounds";
+      const dlConf = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then defers)` : "";
+      return `${head} for ${conf} (runner not healthy)${dlConf}; updated ${p.at ?? "?"}`;
+    }
     const who = Array.isArray(p.heldAgents) && p.heldAgents.length ? `: ${p.heldAgents.slice(0, 6).join(", ")}` : "";
     const dl = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then held work defers, running turns are cut)` : "";
     const conf = Array.isArray(p.conferences) && p.conferences.length ? `, waiting for ${conferenceDescription(p.conferences)}` : "";

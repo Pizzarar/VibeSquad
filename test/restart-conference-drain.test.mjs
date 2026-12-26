@@ -24,8 +24,16 @@ import {
   readRestartRequest,
   stepRequest,
 } from "../server/restart-request.mjs";
-import { restartRuntime } from "../scripts/restart-runtime.mjs";
-import { createConferenceRoom } from "../server/conference-room.mjs";
+import {
+  restartRuntime,
+  CONTROL_FILE,
+} from "../scripts/restart-runtime.mjs";
+import {
+  createConferenceRoom,
+  SEAT_TIMEOUT_MS,
+  FINALIZER_TIMEOUT_MS,
+} from "../server/conference-room.mjs";
+import { readScriptProgress } from "../server/restart-request.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 
 const tmpDirs = [];
@@ -76,6 +84,8 @@ function makeRoom({
 // ---- 1. liveConferenceRounds & conferenceDescription ---------------------------------------------------------------
 
 test("liveConferenceRounds detects active normal and finalizer seats, ignores non-running rounds", () => {
+  assert.equal(SEAT_TIMEOUT_MS, CONFERENCE_SEAT_TIMEOUT_MS);
+  assert.equal(FINALIZER_TIMEOUT_MS, CONFERENCE_FINALIZER_TIMEOUT_MS);
   const home = mkHome();
   const now = Date.parse("2026-12-26T14:00:00.000Z");
   const fiveMinAgo = new Date(now - 5 * 60_000).toISOString();
@@ -259,6 +269,18 @@ test("progressLine and deferredAbortReason format conference rounds clearly", ()
   }, now);
   assert.match(line, /waiting for 1 running conference round \(Sprint Pitch, seat 2\/4, room room-9\)/);
 
+  const unhealthyLine = progressLine({
+    pid: 1234,
+    alive: true,
+    phase: "waiting",
+    runnerUnhealthy: true,
+    conferences: confs,
+    waitDeadline: new Date(now + 5 * 60_000).toISOString(),
+    at: new Date(now).toISOString(),
+  }, now);
+  assert.doesNotMatch(unhealthyLine, /for runner idle/);
+  assert.match(unhealthyLine, /waiting for 1 running conference round \(Sprint Pitch, seat 2\/4, room room-9\) \(runner not healthy\)/);
+
   const reason = deferredAbortReason({ deferred: { conferences: confs } });
   assert.match(reason, /the restart deferred on 1 running conference round \(Sprint Pitch, seat 2\/4, room room-9\)/);
 });
@@ -268,7 +290,7 @@ test("progressLine and deferredAbortReason format conference rounds clearly", ()
 const listen = (srv, port = 0) => new Promise((r) => srv.listen(port, "127.0.0.1", () => r(srv.address().port)));
 const close = (srv) => new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
 
-async function miniWorld({ confRooms = null, onSleep = null } = {}) {
+async function miniWorld({ confRooms = null, onSleep = null, runnerHealthy = true } = {}) {
   const tmp = mkHome("vs-rt-conf-");
   const home = path.join(tmp, "runner");
   const configDir = path.join(tmp, "config");
@@ -289,6 +311,11 @@ async function miniWorld({ confRooms = null, onSleep = null } = {}) {
   const runnerSrv = http.createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/health") {
+      if (!runnerHealthy) {
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
       res.end(JSON.stringify({ ok: true, pid: runnerPid, running: 0, held: 0, heldAgents: [], heldWork: {}, hash: "h1" }));
       return;
     }
@@ -461,20 +488,91 @@ test("restartRuntime does not deadlock on stale running round or corrupt confere
   } finally { await wNoWait.close(); }
 });
 
-// ---- 4. server/conference-room.mjs drain gate & serverPid tracking -------------------------------------------------
+// ---- 4. unhealthy-runner abort, confHome isolation, and conference-room serverPid tracking ---------------------------
 
-test("conference-room refuses new rounds while a restart drain is active, and records/clears serverPid when allowed", async () => {
+test("restartRuntime honors abort immediately and reports accurate progress during unhealthy-runner conference wait", async () => {
+  const t0 = Date.parse("2026-12-26T14:00:00.000Z");
+  let seenProgress = null;
+  let abortWrittenAtSleep = null;
+  let waitPolls = 0;
+  const w = await miniWorld({
+    runnerHealthy: false,
+    confRooms: [makeRoom({ id: "r-unhealthy", title: "Unhealthy Wait", roundId: "rnd-uh", seatStartedAt: new Date(t0 - 10_000).toISOString(), serverPid: 1002 })],
+    onSleep: ({ sleepCount, outDir }) => {
+      const p = readScriptProgress(outDir, { alive: () => true });
+      if (p?.phase === "waiting") {
+        waitPolls++;
+        if (abortWrittenAtSleep === null) {
+          seenProgress = p;
+          abortWrittenAtSleep = sleepCount;
+          fs.writeFileSync(path.join(outDir, CONTROL_FILE), JSON.stringify({
+            pid: process.pid,
+            nonce: "n-abort-1",
+            by: "owner",
+            abort: { reason: "stop wait now" },
+          }));
+        }
+      }
+    },
+  });
+  try {
+    const r = await restartRuntime({ ...w.opts, waitTimeoutSec: 60 }, w.deps, { ...process.env, VIBESQUAD_HOME: w.outDir }, () => {});
+    assert.equal(r.ok, false);
+    assert.equal(waitPolls, 1, "must abort on the first poll instead of waiting out waitTimeoutSec");
+    assert.equal(w.sleepCount, abortWrittenAtSleep, "must not sleep again after abort control is written");
+    assert.equal(w.shutdownCalls, 0, "must not stop runner or server on abort");
+    assert.equal(r.controlAbort?.by, "owner");
+    assert.match(r.errors[0], /aborted by owner while waiting for conference rounds: stop wait now; nothing was stopped/);
+    assert.ok(seenProgress, "expected progress file while waiting");
+    assert.equal(seenProgress.runnerUnhealthy, true);
+    const formatted = progressLine(seenProgress, t0);
+    assert.doesNotMatch(formatted, /for runner idle/);
+    assert.match(formatted, /waiting for 1 running conference round \(Unhealthy Wait.*\(runner not healthy\)/);
+  } finally {
+    await w.close();
+  }
+});
+
+test("restartRuntime confHome prefers opts.outDir over env.VIBESQUAD_HOME", async () => {
+  const t0 = Date.parse("2026-12-26T14:00:00.000Z");
+  const liveEnvHome = mkHome("vs-live-env-");
+  writeRooms(liveEnvHome, [
+    makeRoom({ id: "r-env-live", title: "Live Env Room", roundId: "rnd-env", seatStartedAt: new Date(t0 - 10_000).toISOString(), serverPid: process.pid }),
+  ]);
+  const w = await miniWorld();
+  try {
+    const opts = { ...w.opts };
+    delete opts.vsHome;
+    const r = await restartRuntime(opts, w.deps, { ...process.env, VIBESQUAD_HOME: liveEnvHome }, () => {});
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(r.deferred, undefined, "must not read conference-rooms.json from env.VIBESQUAD_HOME when opts.outDir is set");
+    assert.equal(w.sleepCount, 0, "must not wait on env.VIBESQUAD_HOME conference round");
+    assert.equal(w.shutdownCalls, 1);
+  } finally {
+    await w.close();
+  }
+});
+
+test("conference-room allows starting a round during restart drain, records/clears serverPid, and restart drain waits on it", async () => {
   const home = mkHome("vs-conf-gate-");
   const capOpts = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
   const seat = guestSeats(capOpts).find((s) => s.available);
   assert.ok(seat, "expected at least one available guest seat");
+
   let seenServerPid = null;
+  let releaseSeat = null;
+  let seatStarted = null;
+  const seatStartedPromise = new Promise((r) => { seatStarted = r; });
+  const gate = new Promise((r) => { releaseSeat = r; });
+
   const service = createConferenceRoom({
     baseHome: home,
     capOpts,
     runGuest: async () => {
       const live = liveConferenceRounds(home);
       seenServerPid = live[0]?.serverPid ?? null;
+      seatStarted();
+      await gate;
       return { ok: true, text: "answer\n```slate\n## Where the seats agree\n- Yes\n## Where the seats disagree\n- None\n```" };
     },
   });
@@ -486,23 +584,88 @@ test("conference-room refuses new rounds while a restart drain is active, and re
   });
 
   // Activate a restart request in draining state
-  const now = Date.now();
-  createRestartRequest(home, { tip: "abc1234", requestedBy: "owner", deadlineMin: 30, now, stamp: null });
+  let t = Date.now();
+  createRestartRequest(home, { tip: "abc1234", requestedBy: "owner", deadlineMin: 30, now: t, stamp: null });
 
-  await assert.rejects(
-    () => service.startRound(room.id, { message: "blocked pitch" }),
-    (err) => err?.status === 409 && /restart in progress/.test(err.message),
-  );
+  const fired = [];
+  const loop = createRestartRequestLoop({
+    home,
+    now: () => t,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    teams: () => [{ id: "vibesquad", lanes: [{ id: "vibesquad", hub: true }] }],
+    asleepTeams: () => new Set(),
+    pauseRegistry: () => ({ teams: [] }),
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async (req) => { fired.push(req.id); return { ok: true, out: "launched" }; },
+    stampOf: () => null,
+  });
 
-  // Clear the restart request (mark done) -> round starts, records serverPid while running, clears on done
-  const reqFile = path.join(home, "restart-request.json");
-  const doc = JSON.parse(fs.readFileSync(reqFile, "utf8"));
-  doc.current.state = "done";
-  fs.writeFileSync(reqFile, JSON.stringify(doc, null, 2));
-
-  const res = await service.round(room.id, { message: "allowed pitch" });
-  assert.equal(res.round.status, "done");
+  // Starting a round during an active restart drain is ALLOWED (not refused with 409)
+  const started = await service.startRound(room.id, { message: "allowed during drain" });
+  await seatStartedPromise;
   assert.equal(seenServerPid, process.pid, "running round recorded serverPid");
+  const liveMid = liveConferenceRounds(home);
+  assert.equal(liveMid.length, 1);
+  assert.equal(liveMid[0].roundId, started.roundId);
+  assert.equal(liveMid[0].serverPid, process.pid);
+
+  // Restart drain waits on the round started during the drain
+  const tick1 = await loop.tick();
+  assert.equal(tick1.state, "draining");
+  assert.equal(fired.length, 0, "restart drain must wait for round started during drain");
+  assert.equal(readRestartRequest(home).conferences?.[0]?.roundId, started.roundId);
+
+  // Finish the round -> clears serverPid and allows restart drain to fire
+  releaseSeat();
+  const res = await started.done;
+  assert.equal(res.round.status, "done");
   assert.equal(res.round.serverPid, undefined, "completed round cleared serverPid");
   assert.deepEqual(liveConferenceRounds(home), []);
+
+  t += 5_000;
+  const tick2 = await loop.tick();
+  assert.equal(tick2.state, "firing");
+  assert.equal(fired.length, 1, "restart drain fires once the round finishes");
+
+  // Also verify startRetryFinalizer records serverPid and clears it on done, and stop clears serverPid
+  let retryRelease;
+  let retryStarted;
+  const retryStartedPromise = new Promise((r) => { retryStarted = r; });
+  const retryGate = new Promise((r) => { retryRelease = r; });
+  const retryService = createConferenceRoom({
+    baseHome: home,
+    capOpts,
+    runGuest: async () => {
+      retryStarted();
+      await retryGate;
+      return { ok: true, text: "answer without slate" };
+    },
+  });
+  const room2 = await retryService.create({ squad: "vibesquad", title: "Retry Room", lineup: [seat] });
+  const first = await retryService.startRound(room2.id, { message: "first pitch" });
+  await retryStartedPromise;
+  assert.equal(liveConferenceRounds(home).find((c) => c.roomId === room2.id)?.serverPid, process.pid);
+  // Stop clears serverPid
+  await retryService.stop(room2.id);
+  retryRelease();
+  await first.done;
+  const stoppedRoom = retryService.get(room2.id);
+  assert.equal(stoppedRoom.rounds.at(-1).status, "stopped");
+  assert.equal(stoppedRoom.rounds.at(-1).serverPid, undefined, "stopped round cleared serverPid");
+
+  // Retry finalizer records and clears serverPid
+  let finSeenPid = null;
+  const finService = createConferenceRoom({
+    baseHome: home,
+    capOpts,
+    runGuest: async () => {
+      finSeenPid = liveConferenceRounds(home).find((c) => c.roomId === room2.id)?.serverPid ?? null;
+      return { ok: true, text: "retried\n```slate\n## Where the seats agree\n- Yes\n## Where the seats disagree\n- None\n```" };
+    },
+  });
+  const finRes = await finService.retryFinalizer(room2.id);
+  assert.equal(finSeenPid, process.pid, "retry finalizer recorded serverPid while running");
+  assert.equal(finRes.round.status, "done");
+  assert.equal(finRes.round.serverPid, undefined, "retry finalizer cleared serverPid on done");
 });
