@@ -14,7 +14,7 @@ import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from ".
 import { underTestRunner } from "../test-guard.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
-import { SERVER_DISCOVERY_FILE, fetchWithLocalToken, localTokenPath, readLocalToken, readServerPort } from "../local-token.mjs";
+import { SERVER_DISCOVERY_FILE, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
@@ -186,19 +186,28 @@ function requestAsAgent(ctx, route, { method, body, headers, port, timeoutMs }) 
  * Request as this caller. Agents send their own credentials. Owners use the local-token proof before
  * sending that token. A failed proof or incomplete agent credentials must never trigger a disk fallback.
  */
-async function requestAsCaller(ctx, route, { method, body, timeoutMs }) {
+async function requestAsCaller(ctx, route, { method, body, timeoutMs, resolvePort }) {
   const caller = agentCallerOf(ctx);
   const agentAuth = caller ? agentHeaders(caller) : null;
-  const port = Number(ctx?.env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || 4180);
+  const portFn = typeof resolvePort === "function"
+    ? resolvePort
+    : makeServerPortResolver({
+      env: ctx?.env,
+      home: homeOf(ctx?.env) || homeOf(process.env),
+      readDiscovery: !underTestRunner() || ctx?.env !== process.env,
+    });
   const headers = body === undefined ? {} : { "content-type": "application/json" };
   try {
-    return agentAuth
-      ? await requestAsAgent(ctx, route, {
-        method, body, headers: { ...headers, ...agentAuth }, port, timeoutMs,
-      })
-      : await fetchWithLocalToken(route, {
-        method, body, headers, port, ...localTokenFile(ctx), fetchImpl: ctx.fetch, timeoutMs, tokenOptional: true,
-      });
+    return await retryOnConnRefused(async () => {
+      const port = portFn();
+      return agentAuth
+        ? await requestAsAgent(ctx, route, {
+          method, body, headers: { ...headers, ...agentAuth }, port, timeoutMs,
+        })
+        : await fetchWithLocalToken(route, {
+          method, body, headers, port, ...localTokenFile(ctx), fetchImpl: ctx.fetch, timeoutMs, tokenOptional: true,
+        });
+    });
   } catch (e) {
     if (e?.proofFailed) throw e;
     throw Object.assign(new Error(`VS server unreachable: ${e?.message ?? e}`), {
@@ -209,8 +218,8 @@ async function requestAsCaller(ctx, route, { method, body, timeoutMs }) {
   }
 }
 
-function postAsCaller(ctx, route, body, timeoutMs) {
-  return requestAsCaller(ctx, route, { method: "POST", body, timeoutMs });
+function postAsCaller(ctx, route, body, timeoutMs, resolvePort) {
+  return requestAsCaller(ctx, route, { method: "POST", body, timeoutMs, resolvePort });
 }
 
 async function readVsServerJson(r) {
@@ -227,16 +236,16 @@ async function readVsServerJson(r) {
  * Call the local VS server as this caller. Connection failures carry `unreachable: true` and non-2xx
  * responses carry `status`. Returns the JSON body.
  */
-export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000 } = {}) {
-  return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs));
+export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort } = {}) {
+  return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs, resolvePort));
 }
 
-export async function patchToVsServer(ctx, route, body, { timeoutMs = 20_000 } = {}) {
-  return readVsServerJson(await requestAsCaller(ctx, route, { method: "PATCH", body: JSON.stringify(body ?? {}), timeoutMs }));
+export async function patchToVsServer(ctx, route, body, { timeoutMs = 20_000, resolvePort } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "PATCH", body: JSON.stringify(body ?? {}), timeoutMs, resolvePort }));
 }
 
-export async function getFromVsServer(ctx, route, { timeoutMs = 20_000 } = {}) {
-  return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs }));
+export async function getFromVsServer(ctx, route, { timeoutMs = 20_000, resolvePort } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs, resolvePort }));
 }
 
 /**
@@ -351,9 +360,17 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
           throw down(`VIBESQUAD_HOME is set (${homeVar}) without VIBESQUAD_PORT and no live ${SERVER_DISCOVERY_FILE} port was found for that home; refusing to fall back to 127.0.0.1:4180`);
         }
         const port = resolvedPort ?? 4180;
+        const resolvePort = makeServerPortResolver({
+          port: portVar ? port : undefined,
+          home: isCustomHome ? homeVar : null,
+          fallbackPort: port,
+          allowEnvPort: false,
+          readDiscovery: !portVar && !testRun && isCustomHome,
+        });
+        const callCtx = portVar ? { ...ctx, env: { ...ctx.env, VIBESQUAD_PORT: String(port) } } : ctx;
         let json;
         try {
-          json = await postToVsServer({ ...ctx, env: { ...ctx.env, VIBESQUAD_PORT: String(port) } }, VS_SERVER_SPAWN_ROUTE, body, { timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS });
+          json = await postToVsServer(callCtx, VS_SERVER_SPAWN_ROUTE, body, { timeoutMs: VS_SERVER_SPAWN_TIMEOUT_MS, resolvePort });
         } catch (e) {
           if (e?.timedOut) {
             throw Object.assign(
@@ -362,9 +379,8 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
             );
           }
           if (e?.mayHaveBeenSent) {
-            const detail = String(e?.message ?? e).replace(/^VS server unreachable:\s*/i, "");
             throw Object.assign(
-              new Error(`VS server reply was lost after sending the spawn (${url}: ${detail}): the spawn may still land; check vs who before retrying.`),
+              new Error(`VS server reply was lost after sending the spawn (${url}): the spawn may still land; check vs who before retrying.`),
               { code: "VS_SERVER_REPLY_LOST", status: 502 },
             );
           }

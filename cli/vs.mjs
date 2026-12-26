@@ -91,7 +91,7 @@ import { liveQuotaUsage } from "../server/limits-read.mjs";
 import { createAgyUsagePoller, LimitStore, usageTableProviders } from "../runner/limits.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
-import { fetchWithLocalToken, localTokenPath, readLocalToken, requestLocalLoginUrl } from "../server/local-token.mjs";
+import { fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, requestLocalLoginUrl } from "../server/local-token.mjs";
 import {
   readLaneSpec,
   writeLaneSpec,
@@ -2951,8 +2951,9 @@ export async function commandWorkerPrefixTrial(flags, out = s => process.stdout.
   if (!["on", "off", "status"].includes(action)) throw new Error("Use vs worker-prefix-trial on|off|status");
   const write = action !== "status";
   const data = JSON.stringify({ enabled: action === "on" });
+  const resolvePort = makeServerPortResolver({ home: BASE_DIR });
   const res = await request("/__vibesquad/runner/worker-prefix-trial", {
-    port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    port: resolvePort(), resolvePort, retry: true, file: localTokenPath(BASE_DIR),
     method: write ? "POST" : "GET",
     ...(write ? { headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) }, body: data } : {}),
   });
@@ -2985,8 +2986,9 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
     payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
   }
   const data = JSON.stringify(payload);
+  const resolvePort = makeServerPortResolver({ home: BASE_DIR });
   const res = await request("/__vibesquad/runner/review-waiver", {
-    port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    port: resolvePort(), resolvePort, retry: true, file: localTokenPath(BASE_DIR),
     ...(list ? { method: "GET" } : {
       method: revoke ? "DELETE" : "POST",
       // The local token client uses node:http, which doesn't auto-frame DELETE bodies.
@@ -3010,13 +3012,16 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
 }
 
 // B3 (lean boot): one-time sweep of long-done workers over the running server's runner route (the hook host lives there).
-export async function requestWorkerSweep({ apply = false, port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl } = {}) {
+export async function requestWorkerSweep({ apply = false, port, file = localTokenPath(BASE_DIR), fetchImpl } = {}) {
   // X1 E4a L3: the listener proves it holds this install's token before the token leaves this process.
+  const resolvePort = makeServerPortResolver({ port, home: BASE_DIR });
   const res = await fetchWithLocalToken("/__vibesquad/runner/sweep", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ apply }),
-    port,
+    port: resolvePort(),
+    resolvePort,
+    retry: true,
     file,
     fetchImpl,
     timeoutMs: 120_000,
@@ -3315,7 +3320,7 @@ function commandInstallShim(flags) {
 // The launcher-only bootstrap: the server hands out a single-use nonce URL (the master token never goes on a
 // command line); /__vibesquad/local-login checks it, sets the vs_local cookie and redirects to /.
 async function commandOpen(flags) {
-  const url = await requestLocalLoginUrl({ file: localTokenPath(BASE_DIR) });
+  const url = await requestLocalLoginUrl({ file: localTokenPath(BASE_DIR), resolvePort: makeServerPortResolver({ home: BASE_DIR }), retry: true });
   if (flags.print) {
     process.stdout.write(url + "\n");
     return 0;
@@ -3372,13 +3377,16 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
 }
 
 /** Mints a code on the running local server. Throws when the server is down or has no LAN/Meshnet/relay address. */
-export async function requestPairStart({ port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
+export async function requestPairStart({ port, file = localTokenPath(BASE_DIR), fetchImpl, role, allowedTeams } = {}) {
   // X1 E4a L3: whatever listens on the port must prove it holds this install's token before the token leaves this process.
   const scoped = role === "bug-tester" || role === "owner";
   const headers = { "x-vs-pair-source": "cli", ...(scoped ? { "content-type": "application/json" } : {}) };
+  const resolvePort = makeServerPortResolver({ port, home: BASE_DIR });
   const res = await fetchWithLocalToken("/__vibesquad/pair/start", {
     method: "POST",
-    port,
+    port: resolvePort(),
+    resolvePort,
+    retry: true,
     file,
     fetchImpl,
     timeoutMs: 15_000,
@@ -3408,8 +3416,8 @@ export function parsePairScope(flags) {
 async function commandPair(flags) {
   if (flags._.length) throw new Error(PAIR_USAGE);
   const scope = parsePairScope(flags);
-  const port = Number(process.env.VIBESQUAD_PORT || 4180);
-  const p = await requestPairStart({ port, ...scope });
+  const p = await requestPairStart({ ...scope });
+  const port = Number(process.env.VIBESQUAD_PORT || 0) || readServerPort(BASE_DIR) || 4180;
   // Never echo the SVGs; the terminal gets its own rendering of the same link.
   const { qrSvg: _svg, qrSvgIp: _svgIp, lanQrSvg: _svgLan, relay, ...rest } = p;
   const plain = {
