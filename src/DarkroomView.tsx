@@ -931,7 +931,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
           for (const asset of items) next.delete(assetKey(asset));
           return next;
         });
-        setNotice("Moved " + formatFileSize(result.reclaimedBytes) + " to trash.");
+        setNotice("Moved " + formatFileSize(result.trashedBytes) + " to trash.");
         onTrashChanged?.();
       } else setNotice(action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.");
     } catch (error) {
@@ -2562,7 +2562,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       const { change, result } = await mutateBoardAssets(cwd, action, items);
       applyChange(items, change);
       for (const other of release) applyChange([other], (await mutateBoardAssets(cwd, "status", [other], "NEEDS_REVIEW")).change);
-      const message = action === "prune" ? "Moved " + formatFileSize(result.reclaimedBytes) + " to trash."
+      const message = action === "prune" ? "Moved " + formatFileSize(result.trashedBytes) + " to trash."
         : action === "status" ? (mockSkin ? "Keeping this take." : "Marked Good.") : change.pinned ? "Pinned." : "Unpinned.";
       if (action === "prune") {
         setTrashCount((current) => current === null ? items.length : current + items.length);

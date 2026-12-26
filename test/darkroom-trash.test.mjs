@@ -364,7 +364,7 @@ test("prune routes removed generated and scratch files into .trash and restore c
   assert.deepEqual(await pruneRes.json(), {
     ok: true,
     prunedCount: 2,
-    reclaimedBytes: genBytes.length + scratchBytes.length,
+    trashedBytes: genBytes.length + scratchBytes.length,
   });
   assert.equal(existsSync(genFile), false);
   assert.equal(existsSync(scratchFile), false);
@@ -963,39 +963,68 @@ test("L2: EPERM on source unlink after link or copy undoes new link and keeps tr
   assert.equal(existsSync(join(stuckEntryDir, "meta.json")), true);
 });
 
-test("L3: .trash/.gitignore is written via temp + rename, repairs empty or wrong content, and refuses symlinks", async (t) => {
+test("L3: .trash/.gitignore is written via temp + rename, notes when reset/recreated, repairs empty or wrong content, and refuses symlinks", async (t) => {
   const { cwd, post } = await middlewareFixture(t);
   t.after(() => setTrashFsOpsForTest(null));
 
   const gitignorePath = join(cwd, ".trash", ".gitignore");
   const gitignoreRenames = [];
+  const warnings = [];
   setTrashFsOpsForTest({
     renameSync(from, to) {
       if (to === gitignorePath) gitignoreRenames.push([from, to]);
       return renameSync(from, to);
     },
+    warn(msg) {
+      warnings.push(msg);
+    },
   });
 
-  // Initial creation uses temp + rename.
+  // Initial creation uses temp + rename and does NOT warn.
   put(join(cwd, "a.png"), Buffer.from("A"));
-  assert.equal((await post("trash", { source: "project", path: "a.png" })).status, 200);
+  const rInit = await post("trash", { source: "project", path: "a.png" });
+  assert.equal(rInit.status, 200);
+  assert.equal((await rInit.json()).warnings, undefined);
+  assert.equal(warnings.length, 0);
   assert.equal(gitignoreRenames.length, 1);
   assert.ok(gitignoreRenames[0][0].includes(".gitignore."));
   assert.ok(gitignoreRenames[0][0].endsWith(".tmp"));
   assert.equal(readFileSync(gitignorePath, "utf8"), "*\n");
 
-  // Empty .gitignore is repaired via temp + rename.
+  // Empty .gitignore is repaired via temp + rename and reports a reset warning.
   writeFileSync(gitignorePath, "");
   put(join(cwd, "b.png"), Buffer.from("B"));
-  assert.equal((await post("trash", { source: "project", path: "b.png" })).status, 200);
+  const rEmpty = await post("trash", { source: "project", path: "b.png" });
+  assert.equal(rEmpty.status, 200);
+  const emptyBody = await rEmpty.json();
+  assert.ok(Array.isArray(emptyBody.warnings) && emptyBody.warnings.length === 1);
+  assert.match(emptyBody.warnings[0], /Reset \.trash\/\.gitignore/i);
+  assert.equal(warnings.length, 1);
   assert.equal(gitignoreRenames.length, 2);
   assert.equal(readFileSync(gitignorePath, "utf8"), "*\n");
 
-  // Wrong .gitignore is repaired via temp + rename.
+  // Wrong .gitignore is repaired via temp + rename and reports a reset warning.
   writeFileSync(gitignorePath, "*.jpg\n");
   put(join(cwd, "c.png"), Buffer.from("C"));
-  assert.equal((await post("trash", { source: "project", path: "c.png" })).status, 200);
+  const rWrong = await post("trash", { source: "project", path: "c.png" });
+  assert.equal(rWrong.status, 200);
+  const wrongBody = await rWrong.json();
+  assert.ok(Array.isArray(wrongBody.warnings) && wrongBody.warnings.length === 1);
+  assert.match(wrongBody.warnings[0], /Reset \.trash\/\.gitignore/i);
+  assert.equal(warnings.length, 2);
   assert.equal(gitignoreRenames.length, 3);
+  assert.equal(readFileSync(gitignorePath, "utf8"), "*\n");
+
+  // Deleted .gitignore in an existing .trash directory is recreated with a warning.
+  rmSync(gitignorePath);
+  put(join(cwd, "c2.png"), Buffer.from("C2"));
+  const rMissing = await post("trash", { source: "project", path: "c2.png" });
+  assert.equal(rMissing.status, 200);
+  const missingBody = await rMissing.json();
+  assert.ok(Array.isArray(missingBody.warnings) && missingBody.warnings.length === 1);
+  assert.match(missingBody.warnings[0], /Recreated missing \.trash\/\.gitignore/i);
+  assert.equal(warnings.length, 3);
+  assert.equal(gitignoreRenames.length, 4);
   assert.equal(readFileSync(gitignorePath, "utf8"), "*\n");
 
   // Symlink .gitignore is refused with 403.
@@ -1237,4 +1266,171 @@ test("mid-mutation failures return 500 with stateUnknown instead of 400/403", as
   const preJson = await preRes.json();
   assert.equal(preRes.status, 403);
   assert.equal(preJson.stateUnknown, undefined);
+});
+
+test("Hub795: cross-disk move syncs target folder before unlinking source and undoes dest link if sync fails", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  t.after(() => setTrashFsOpsForTest(null));
+
+  const bytes = Buffer.from("FSYNC-BEFORE-UNLINK-DATA");
+  const filePath = put(join(cwd, "art/sync-order.png"), bytes);
+  const events = [];
+
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === filePath) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      events.push("link-dest");
+      return linkSync(from, to);
+    },
+    async fsyncDirAsync(dir) {
+      if (dir.includes(".trash")) events.push("fsync-dest");
+    },
+    unlinkSync(target) {
+      if (target === filePath) events.push("unlink-src");
+      return unlinkSync(target);
+    },
+  });
+
+  const okRes = await post("trash", { source: "project", path: "art/sync-order.png" });
+  assert.equal(okRes.status, 200);
+  const linkIdx = events.indexOf("link-dest");
+  const firstSyncAfterLink = events.indexOf("fsync-dest", linkIdx + 1);
+  const unlinkIdx = events.indexOf("unlink-src");
+  assert.ok(linkIdx >= 0, `expected link-dest event in ${JSON.stringify(events)}`);
+  assert.ok(firstSyncAfterLink > linkIdx, `expected fsync-dest after link-dest in ${JSON.stringify(events)}`);
+  assert.ok(unlinkIdx > firstSyncAfterLink, `expected unlink-src after fsync-dest in ${JSON.stringify(events)}`);
+
+  // If the pre-unlink destination dir fsync throws, source is NOT unlinked and dest link is undone.
+  const failFile = put(join(cwd, "art/sync-fail.png"), bytes);
+  let sawLink = false;
+  let unlinkedSource = false;
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === failFile) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      sawLink = true;
+      return linkSync(from, to);
+    },
+    async fsyncDirAsync(dir) {
+      if (sawLink && dir.includes(".trash")) {
+        throw makeFsErr("EIO", "pre-unlink dest fsync failed");
+      }
+    },
+    unlinkSync(target) {
+      if (target === failFile) unlinkedSource = true;
+      return unlinkSync(target);
+    },
+  });
+
+  const failRes = await post("trash", { source: "project", path: "art/sync-fail.png" });
+  assert.ok(failRes.status >= 500);
+  assert.equal(unlinkedSource, false, "source must not be unlinked when dest fsync fails");
+  assert.deepEqual(readFileSync(failFile), bytes);
+  assert.equal((await (await get("trash")).json()).count, 1, "only sync-order.png should be in trash");
+});
+
+test("Hub795: cross-disk move refuses cleanly when source is replaced mid-move without removing replacement", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  t.after(() => setTrashFsOpsForTest(null));
+
+  const original = Buffer.from("ORIGINAL-MID-MOVE-111111");
+  const replacement = Buffer.from("REPLACEMENT-KEEP-INTACT!");
+
+  // 1. Source replaced during writeAsync (mid-copy inside copyFileExclusiveAsync).
+  const file1 = put(join(cwd, "art/replaced-copy.png"), original);
+  let copyStarted1 = false;
+  let replaced1 = false;
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === file1) {
+        copyStarted1 = true;
+        throw makeFsErr("EXDEV");
+      }
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      return linkSync(from, to);
+    },
+    async writeAsync(fd, buffer, offset, length) {
+      const res = await writeAsyncReal(fd, buffer, offset, length);
+      if (copyStarted1 && !replaced1) {
+        replaced1 = true;
+        const swap = join(cwd, "art/.swap-copy.png");
+        writeFileSync(swap, replacement);
+        renameSync(swap, file1);
+      }
+      return res;
+    },
+  });
+  const r1 = await post("trash", { source: "project", path: "art/replaced-copy.png" });
+  assert.equal(r1.status, 403);
+  assert.equal(replaced1, true, "expected replacement to happen during copyFileExclusiveAsync");
+  assert.match((await r1.json()).error, /changed during move/i);
+  assert.deepEqual(readFileSync(file1), replacement);
+  assert.equal((await (await get("trash")).json()).count, 0);
+
+  // 2. Source replaced between linkSync(tmp, dest) and unlinkSync(src) (during dest fsync).
+  const file2 = put(join(cwd, "art/replaced-sync.png"), original);
+  let linked2 = false;
+  let replaced2 = false;
+  setTrashFsOpsForTest({
+    renameSync(from, to) {
+      if (from === file2) throw makeFsErr("EXDEV");
+      return renameSync(from, to);
+    },
+    linkSync(from, to) {
+      if (!from.includes(".vs-copy-")) throw makeFsErr("EXDEV");
+      linked2 = true;
+      return linkSync(from, to);
+    },
+    async fsyncDirAsync(dir) {
+      if (linked2 && !replaced2 && dir.includes(".trash")) {
+        replaced2 = true;
+        const swap = join(cwd, "art/.swap-sync.png");
+        writeFileSync(swap, replacement);
+        renameSync(swap, file2);
+      }
+    },
+  });
+  const r2 = await post("trash", { source: "project", path: "art/replaced-sync.png" });
+  assert.equal(r2.status, 403);
+  assert.match((await r2.json()).error, /changed during move/i);
+  assert.deepEqual(readFileSync(file2), replacement);
+  assert.equal((await (await get("trash")).json()).count, 0);
+  // Temp and destination links were cleaned up; no stray trash entry directory remains.
+  assert.deepEqual(readdirSync(join(cwd, ".trash")).filter((n) => n !== ".gitignore" && n !== ".op.lock"), []);
+});
+
+test("Hub795: batch trash drops duplicate paths and moves each unique file once", async (t) => {
+  const { cwd, post, get } = await middlewareFixture(t);
+  const bytesA = Buffer.from("DUP-BATCH-AAA");
+  const bytesB = Buffer.from("DUP-BATCH-BBBB");
+  const fileA = put(join(cwd, "art/dup-a.png"), bytesA);
+  const fileB = put(join(cwd, "art/dup-b.png"), bytesB);
+
+  const res = await post("trash", {
+    items: [
+      { source: "project", path: "art/dup-a.png" },
+      { source: "project", path: "art/dup-a.png" },
+      { source: "project", path: "art/dup-b.png" },
+      { source: "project", path: "art/dup-b.png" },
+    ],
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.count, 2);
+  assert.equal(body.totalBytes, bytesA.length + bytesB.length);
+  assert.deepEqual(body.items.map((x) => x.originalRelPath), ["art/dup-a.png", "art/dup-b.png"]);
+  assert.equal(existsSync(fileA), false);
+  assert.equal(existsSync(fileB), false);
+  assert.equal((await (await get("trash")).json()).count, 2);
 });

@@ -134,7 +134,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
           mutations.push({ path: url.pathname, body });
           assert.equal(body.project, basename(cwd));
           assert.equal(body.cwd, cwd);
-          return route.fulfill({ json: { ok: true, reclaimedBytes: body.items?.length === 2 ? 2097152 : 4096 } });
+          return route.fulfill({ json: { ok: true, trashedBytes: body.items?.length === 2 ? 2097152 : 4096 } });
         }
         if (url.pathname === "/__vibesquad/darkroom/generated" || url.pathname === "/__vibesquad/darkroom/asset") {
           assert.equal(url.searchParams.get("project"), basename(cwd));
