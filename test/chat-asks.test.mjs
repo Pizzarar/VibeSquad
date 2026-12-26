@@ -248,13 +248,18 @@ test("archived, closed, retired, digest, replaced, orphan, and mock-seat chats a
 
   const idx = createChatAskIndex();
   const res = await idx.collect({ teams: TEAMS, agents: all, homeDir: home, now: t0 + 1000 });
-  assert.deepEqual(res.asks.map((a) => a.agentId).sort(), ["rn-live", "rn-replacement"]);
+  assert.deepEqual([...new Set(res.asks.map((a) => a.agentId))].sort(), ["rn-live", "rn-replacement"]);
+  assert.deepEqual(
+    res.asks.filter((a) => a.agentId === "rn-replacement").map((a) => a.offer.summary).sort(),
+    ["SECRET-rn-replaced?", "SECRET-rn-replacement?"],
+    "restarted successor carries predecessor's open ask under its own agentId",
+  );
 
   // Now archive rn-live: it drops immediately and is evicted from the index cache.
   const archivedLive = { ...live, archivedAt: "2026-12-26T08:20:00.000Z" };
-  const res2 = await idx.collect({ teams: TEAMS, agents: [archivedLive, replacement], homeDir: home, now: t0 + 2000 });
-  assert.deepEqual(res2.asks.map((a) => a.agentId), ["rn-replacement"]);
-  assert.equal(idx.stats().agents, 1, "archived agent evicted from cache");
+  const res2 = await idx.collect({ teams: TEAMS, agents: [archivedLive, replaced, replacement], homeDir: home, now: t0 + 2000 });
+  assert.deepEqual([...new Set(res2.asks.map((a) => a.agentId))], ["rn-replacement"]);
+  assert.equal(idx.stats().agents, 2, "archived agent evicted while referenced restart predecessor stays cached");
 });
 
 test("answered offer is returned only when matching an open logged decision (no old chat text leak)", async (t) => {
@@ -443,4 +448,130 @@ test("buildLocalChatOffersByProject dedupes server + remembered jump asks per pr
   assert.equal(alphaOffers.find((o) => o.id === "decision-p:alpha:*:feat:abc").answered, false);
   assert.equal(alphaOffers.find((o) => o.id === "decision-p:alpha:*:feat:ans").answered, true, "remembered ask must not resurrect same answered occurrence");
   assert.equal(map.get("").length, 1, "unscoped jumped ask stays counted");
+});
+
+test("M2: open ask survives restart chain (vs.restarted-from), shows once under new agent, and closes on answer or withdrawal from any link", async (t) => {
+  const home = makeHome(t);
+  const t0 = Date.parse("2026-12-26T08:00:00.000Z");
+
+  // 3-link restart chain: a -> b -> c (c is live; a & b replaced)
+  const a = makeAgent("rn-chain-a", "alpha", "feat", "lead", { title: "Lead A" });
+  const b = makeAgent("rn-chain-b", "alpha", "feat", "lead", { title: "Lead B", labels: { "vs.restarted-from": "rn-chain-a" } });
+  const c = makeAgent("rn-chain-c", "alpha", "feat", "lead", { title: "Lead C", labels: { "vs.restarted-from": "rn-chain-b" } });
+
+  // Also test a handed-over lead stays excluded (existing behavior)
+  const handoffOld = makeAgent("rn-handoff-old", "alpha", "feat", "brainstorm");
+  const handoffNew = makeAgent("rn-handoff-new", "alpha", "feat", "brainstorm", { labels: { "vs.handoff-from": "rn-handoff-old" } });
+
+  // Also test a cross-Squad or mock-seat predecessor is never read
+  const seatPred = makeAgent("rn-seat-pred", "alpha", "feat", "brainstorm", { labels: { mockSeat: "1" } });
+  const afterSeat = makeAgent("rn-after-seat", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-seat-pred" } });
+  const otherSquadPred = makeAgent("rn-beta-pred", "beta", "ui", "brainstorm");
+  const afterOtherSquad = makeAgent("rn-alpha-after-beta", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-beta-pred" } });
+
+  // Loop guard: d restarted from e, e restarted from d (plus f restarted from d so f is live)
+  const loopD = makeAgent("rn-loop-d", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-e" } });
+  const loopE = makeAgent("rn-loop-e", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-d" } });
+  const loopF = makeAgent("rn-loop-f", "alpha", "feat", "worker", { labels: { "vs.restarted-from": "rn-loop-d" } });
+
+  const askA1 = fence({ summary: "Chain choice from A?", action: "Run A" });
+  const askA2 = fence({ summary: "Chain answer from A?", kind: "answer" });
+  const askA3 = fence({ summary: "Withdraw from C?", action: "Old A" });
+  const askA4 = fence({ summary: "Answer from A?", action: "Old A2" });
+  const askB1 = fence({ summary: "Ask from B?", action: "Do B" });
+  const askC1 = fence({ summary: "Ask from C?", action: "Do C" });
+
+  writeAgentLog(home, a.id, [
+    { type: "output", text: askA1, ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+    { type: "output", text: askA2, ts: t0 + 20, seq: 3 },
+    { type: "turn_done", ts: t0 + 30, seq: 4 },
+    { type: "output", text: askA3, ts: t0 + 40, seq: 5 },
+    { type: "turn_done", ts: t0 + 50, seq: 6 },
+    { type: "output", text: askA4, ts: t0 + 60, seq: 7 },
+    { type: "turn_done", ts: t0 + 70, seq: 8 },
+  ]);
+  writeAgentLog(home, b.id, [
+    { type: "output", text: askB1, ts: t0 + 100, seq: 1 },
+    { type: "turn_done", ts: t0 + 110, seq: 2 },
+  ]);
+  writeAgentLog(home, c.id, [
+    { type: "output", text: askC1, ts: t0 + 200, seq: 1 },
+    { type: "turn_done", ts: t0 + 210, seq: 2 },
+  ]);
+  writeAgentLog(home, handoffOld.id, [
+    { type: "output", text: fence({ summary: "Handoff old ask?", action: "No" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  writeAgentLog(home, handoffNew.id, []);
+  writeAgentLog(home, seatPred.id, [
+    { type: "output", text: fence({ summary: "SEAT_PRED_SECRET?", action: "No" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  writeAgentLog(home, afterSeat.id, []);
+  writeAgentLog(home, otherSquadPred.id, [
+    { type: "output", text: fence({ summary: "BETA_PRED_SECRET?", action: "No" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  writeAgentLog(home, afterOtherSquad.id, []);
+  writeAgentLog(home, loopD.id, [
+    { type: "output", text: fence({ summary: "Loop D ask?", action: "Do D" }), ts: t0, seq: 1 },
+    { type: "turn_done", ts: t0 + 10, seq: 2 },
+  ]);
+  writeAgentLog(home, loopE.id, [
+    { type: "output", text: fence({ summary: "Loop E ask?", action: "Do E" }), ts: t0 + 15, seq: 1 },
+    { type: "turn_done", ts: t0 + 25, seq: 2 },
+  ]);
+  writeAgentLog(home, loopF.id, []);
+
+  const allAgents = [a, b, c, handoffOld, handoffNew, seatPred, afterSeat, otherSquadPred, afterOtherSquad, loopD, loopE, loopF];
+  const idx = createChatAskIndex();
+  const initial = await idx.collect({ teams: TEAMS, agents: allAgents, homeDir: home, now: t0 + 5000 });
+
+  const chainAsks = initial.asks.filter((x) => x.agentId === c.id);
+  assert.deepEqual(
+    chainAsks.map((x) => x.offer.summary).sort(),
+    ["Answer from A?", "Ask from B?", "Ask from C?", "Chain answer from A?", "Chain choice from A?", "Withdraw from C?"],
+    "all open asks from restart chain show once under newest live agent",
+  );
+  assert.ok(initial.asks.every((x) => x.agentId !== a.id && x.agentId !== b.id), "replaced agents never emit standalone asks");
+  assert.equal(chainAsks.find((x) => x.offer.summary === "Chain choice from A?").offer.sourceRef, `message:${a.id}/${new Date(t0).toISOString()}`);
+  assert.ok(!initial.asks.some((x) => x.offer.summary === "Handoff old ask?"), "vs.handoff-from predecessor remains excluded");
+  assert.ok(!initial.asks.some((x) => x.offer.summary.includes("SEAT_PRED_SECRET")), "mock-seat predecessor never read");
+  assert.ok(!initial.asks.some((x) => x.offer.summary.includes("BETA_PRED_SECRET")), "cross-Squad predecessor never read");
+
+  const loopAsks = initial.asks.filter((x) => x.agentId === loopF.id);
+  assert.deepEqual(loopAsks.map((x) => x.offer.summary).sort(), ["Loop D ask?", "Loop E ask?"], "restart cycle terminates safely");
+
+  // Answer A1 via choice text under B, answer A2 via transferRef under C, withdraw A3 under C, answer A4 under A
+  const refA2 = `message:${a.id}/${new Date(t0 + 20).toISOString()}`;
+  appendAgentLog(home, b.id, [
+    { type: "input", text: "Approved: Run A. Go ahead.", owner: true, ts: t0 + 300, seq: 3 },
+  ]);
+  appendAgentLog(home, c.id, [
+    { type: "input", text: encodeChatTransfer("Go ahead with answer", refA2, "Lead C"), owner: true, ts: t0 + 310, seq: 3 },
+    { type: "output", text: fence({ status: "withdrawn", summary: "Withdraw from C?" }), ts: t0 + 320, seq: 4 },
+    { type: "turn_done", ts: t0 + 325, seq: 5 },
+  ]);
+  appendAgentLog(home, a.id, [
+    { type: "input", text: "Approved: Old A2. Go ahead.", owner: true, ts: t0 + 330, seq: 9 },
+  ]);
+
+  const after = await idx.collect({ teams: TEAMS, agents: allAgents, homeDir: home, now: t0 + 6000 });
+  const remaining = after.asks.filter((x) => x.agentId === c.id).map((x) => x.offer.summary).sort();
+  assert.deepEqual(remaining, ["Ask from B?", "Ask from C?"], "answers and withdrawals under any link close the ask");
+
+  // Archiving the live head evicts its archived/closed predecessors from cache too
+  const archivedA = { ...a, archivedAt: new Date(t0 + 7000).toISOString() };
+  const archivedB = { ...b, status: "closed", resumable: false };
+  const archivedC = { ...c, archivedAt: new Date(t0 + 7000).toISOString() };
+  // First confirm archived/closed predecessors STILL contribute while c is live
+  const withClosedPreds = await idx.collect({ teams: TEAMS, agents: [archivedA, archivedB, c], homeDir: home, now: t0 + 7000 });
+  assert.deepEqual(
+    withClosedPreds.asks.filter((x) => x.agentId === c.id).map((x) => x.offer.summary).sort(),
+    ["Ask from B?", "Ask from C?"],
+    "archived/closed predecessors still contribute while successor is live",
+  );
+  await idx.collect({ teams: TEAMS, agents: [archivedA, archivedB, archivedC], homeDir: home, now: t0 + 7000 });
+  assert.equal(idx.stats().agents, 0, "unreferenced chain predecessors evicted when successor archives");
 });

@@ -309,7 +309,21 @@ function createEmptyAgentState(file = "") {
     currentAssistant: null, // { text, timestamp, tsMs, sourceRef, offerKeys: Set<string> }
     offers: new Map(), // key -> { offer, answered, withdrawn, superseded, tsMs, seq }
     offerOrderSeq: 0,
+    replies: [], // { text, transferRef, tsMs, seq, matchedOfferTsMs }
+    withdrawals: new Map(), // key -> { summary, supersedes, tsMs, seq }
+    supersedesRefs: new Map(), // key -> { target, tsMs, seq }
   };
+}
+
+function pushBounded(arr, item, max = MAX_OFFERS_PER_AGENT) {
+  arr.push(item);
+  if (arr.length > max) arr.splice(0, arr.length - max);
+}
+
+function setBounded(map, key, val, max = MAX_OFFERS_PER_AGENT) {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > max) map.delete(map.keys().next().value);
 }
 
 function offerKeyOf(offer) {
@@ -335,7 +349,7 @@ function matchesOfferRefOrSummary(rec, target) {
   return false;
 }
 
-function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, previousKeys }) {
+function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, sourceRef, previousKeys }) {
   const newKeys = new Set();
   const prevAnswered = new Map();
   if (previousKeys?.size) {
@@ -345,8 +359,17 @@ function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, previousK
       state.offers.delete(k);
     }
   }
+  const safeTs = Number.isFinite(tsMs) ? tsMs : 0;
+  const safeSeq = Number.isFinite(seq) ? seq : 0;
   for (const item of parsedList) {
     if (item.__withdraw) {
+      const wKey = `${sourceRef ?? safeSeq}\u0000${item.summary ?? ""}\u0000${item.supersedes ?? ""}`;
+      setBounded(state.withdrawals, wKey, {
+        summary: item.summary,
+        supersedes: item.supersedes,
+        tsMs: safeTs,
+        seq: safeSeq,
+      });
       for (const rec of state.offers.values()) {
         if (rec.answered || rec.withdrawn || rec.superseded) continue;
         if (
@@ -361,6 +384,12 @@ function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, previousK
     const { __supersedes, ...offer } = item;
     // Explicit supersedes removes the targeted prior open ask.
     if (__supersedes) {
+      const sKey = `${sourceRef ?? safeSeq}\u0000${__supersedes}`;
+      setBounded(state.supersedesRefs, sKey, {
+        target: __supersedes,
+        tsMs: safeTs,
+        seq: safeSeq,
+      });
       for (const rec of state.offers.values()) {
         if (rec.answered || rec.withdrawn || rec.superseded) continue;
         if (matchesOfferRefOrSummary(rec, __supersedes)) rec.superseded = true;
@@ -382,7 +411,7 @@ function applyAssistantParsed(agentId, state, parsedList, { tsMs, seq, previousK
       answered: wasAnswered,
       withdrawn: false,
       superseded: false,
-      tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+      tsMs: safeTs,
       seq: Number.isFinite(seq) ? seq : ++state.offerOrderSeq,
     });
     newKeys.add(key);
@@ -398,6 +427,7 @@ function flushAssistant(agentId, state, { allowUnclosed = true } = {}) {
   cur.offerKeys = applyAssistantParsed(agentId, state, parsed, {
     tsMs: cur.tsMs,
     seq: cur.seqStart,
+    sourceRef: cur.sourceRef,
     previousKeys: cur.offerKeys,
   });
   if (allowUnclosed) state.currentAssistant = null;
@@ -438,6 +468,13 @@ function ingestEvent(agentId, state, e) {
       return approvalText(rec.offer) === text || rec.offer.alternatives.some((alt) => alternativeText(alt) === text);
     });
     if (target) target.answered = true;
+    pushBounded(state.replies, {
+      text,
+      transferRef: transferRef ?? null,
+      tsMs: Number.isFinite(e.ts) ? e.ts : 0,
+      seq: Number.isFinite(e.seq) ? e.seq : 0,
+      matchedOfferTsMs: target ? target.tsMs : null,
+    });
   }
 }
 
@@ -523,6 +560,90 @@ function buildAmbiguousBaseIds(entries) {
     if (scopes.size > 1) out.add(baseId);
   }
   return out;
+}
+
+function restartChainIds(agent, projectId, agentById, teams) {
+  const chain = [agent.id]; // newest -> oldest
+  const visited = new Set([agent.id]);
+  let cur = agent;
+  while (cur) {
+    const prev = typeof cur.labels?.["vs.restarted-from"] === "string"
+      ? cur.labels["vs.restarted-from"].trim()
+      : "";
+    if (!prev || prev === "start-brainstorm" || !RUNNER_ID_RE.test(prev) || visited.has(prev)) break;
+    const pred = agentById.get(prev);
+    if (!pred) break;
+    if (isDigestAgent(pred) || isSeatTranscript(pred) || !seatLabelsKnown(pred)) break;
+    const predWho = resolveAgentIdentity(pred, { teams, cwd: pred.cwd });
+    if (predWho.isOrphan || !predWho.teamId || predWho.teamId.toLowerCase() !== projectId.toLowerCase()) break;
+    visited.add(prev);
+    chain.push(prev);
+    cur = pred;
+  }
+  return chain.reverse(); // oldest -> newest
+}
+
+function mergeChainOffers(chainStates) {
+  if (chainStates.length === 1) {
+    const only = chainStates[0].state;
+    return only ? [...only.offers.values()].reverse() : [];
+  }
+  const merged = [];
+  const replies = [];
+  const withdrawals = [];
+  const supersedesRefs = [];
+  for (let chainIdx = 0; chainIdx < chainStates.length; chainIdx++) {
+    const { id, state } = chainStates[chainIdx];
+    if (!state) continue;
+    for (const rec of state.offers.values()) {
+      // Newer ask with same canonical id supersedes an older open occurrence across the restart chain.
+      for (const prev of merged) {
+        if (prev.answered || prev.withdrawn || prev.superseded) continue;
+        if (prev.offer.id === rec.offer.id && prev.offer.sourceRef !== rec.offer.sourceRef) {
+          prev.superseded = true;
+        }
+      }
+      merged.push({ ...rec, originAgentId: id, chainIdx });
+    }
+    for (const r of state.replies) replies.push({ ...r, originAgentId: id, chainIdx });
+    for (const w of state.withdrawals.values()) withdrawals.push({ ...w, originAgentId: id, chainIdx });
+    for (const s of state.supersedesRefs.values()) supersedesRefs.push({ ...s, originAgentId: id, chainIdx });
+  }
+  for (const w of withdrawals) {
+    for (const rec of merged) {
+      if (rec.answered || rec.withdrawn || rec.superseded) continue;
+      if (w.tsMs > 0 && rec.tsMs > 0 && w.tsMs < rec.tsMs) continue;
+      if (
+        (w.supersedes && matchesOfferRefOrSummary(rec, w.supersedes)) ||
+        (w.summary && matchesOfferRefOrSummary(rec, w.summary))
+      ) {
+        rec.withdrawn = true;
+      }
+    }
+  }
+  for (const s of supersedesRefs) {
+    for (const rec of merged) {
+      if (rec.answered || rec.withdrawn || rec.superseded) continue;
+      if (s.tsMs > 0 && rec.tsMs > 0 && s.tsMs < rec.tsMs) continue;
+      if (matchesOfferRefOrSummary(rec, s.target)) rec.superseded = true;
+    }
+  }
+  replies.sort((x, y) => ((x.tsMs || 0) - (y.tsMs || 0)) || (x.chainIdx - y.chainIdx) || (x.seq - y.seq));
+  for (const r of replies) {
+    const rev = [...merged].reverse();
+    const target = rev.find((rec) => {
+      if (rec.answered || rec.withdrawn || rec.superseded) return false;
+      if (r.transferRef) return rec.offer.sourceRef === r.transferRef;
+      if (r.tsMs > 0 && rec.tsMs > 0 && r.tsMs < rec.tsMs) return false;
+      if (r.matchedOfferTsMs !== null) {
+        if (rec.originAgentId === r.originAgentId) return false;
+        if (!(rec.tsMs > r.matchedOfferTsMs)) return false;
+      }
+      return approvalText(rec.offer) === r.text || rec.offer.alternatives.some((alt) => alternativeText(alt) === r.text);
+    });
+    if (target) target.answered = true;
+  }
+  return merged.reverse();
 }
 
 /**
@@ -672,8 +793,9 @@ export function createChatAskIndex({
     openDecisions = [],
   } = {}) {
     const replacedIds = replacedChatAgentIds(agents);
+    const agentById = new Map((agents ?? []).filter((a) => a?.id).map((a) => [a.id, a]));
     const eligible = [];
-    const eligibleIds = new Set();
+    const keepIds = new Set();
     for (const agent of agents ?? []) {
       if (!isEligibleChatAskAgent(agent, replacedIds)) continue;
       const who = resolveAgentIdentity(agent, { teams, cwd: agent.cwd });
@@ -681,13 +803,14 @@ export function createChatAskIndex({
       const team = (teams ?? []).find((t) => String(t?.id ?? "").toLowerCase() === String(who.teamId).toLowerCase());
       const projectId = team?.id ? String(team.id) : String(who.teamId);
       const projectName = team?.name ? String(team.name) : projectId;
-      eligible.push({ agent, who, projectId, projectName });
-      eligibleIds.add(agent.id);
+      const chainIds = restartChainIds(agent, projectId, agentById, teams);
+      for (const cid of chainIds) keepIds.add(cid);
+      eligible.push({ agent, who, projectId, projectName, chainIds });
     }
 
-    // Evict archived, closed, retired, replaced, or mock-seat entries immediately so they never linger.
+    // Evict archived, closed, retired, replaced (unreferenced), or mock-seat entries immediately so they never linger.
     for (const cachedId of [...states.keys()]) {
-      if (!eligibleIds.has(cachedId)) states.delete(cachedId);
+      if (!keepIds.has(cachedId)) states.delete(cachedId);
     }
 
     const agentsDir = join(homeDir, "runner", "agents");
@@ -696,11 +819,16 @@ export function createChatAskIndex({
     const scannedAgentIds = [];
 
     for (const entry of eligible) {
-      const { agent, who, projectId, projectName } = entry;
-      const file = join(agentsDir, `${agent.id}.jsonl`);
-      const state = await syncAgent(agent.id, file);
+      const { agent, who, projectId, projectName, chainIds } = entry;
+      const chainStates = [];
+      for (const cid of chainIds) {
+        const file = join(agentsDir, `${cid}.jsonl`);
+        const state = await syncAgent(cid, file);
+        chainStates.push({ id: cid, state });
+      }
       scannedAgentIds.push(agent.id);
-      if (!state || state.offers.size === 0) continue;
+      const records = mergeChainOffers(chainStates);
+      if (records.length === 0) continue;
 
       const labels = agent.labels ?? {};
       const laneRaw = typeof labels.lane === "string" && labels.lane.trim() ? labels.lane.trim() : "";
@@ -708,7 +836,6 @@ export function createChatAskIndex({
       const roleFallback = who.role === "lead" && !laneLabel ? "Overlord" : who.role === "brainstorm" ? "Buddy" : who.role === "lead" ? "Lead" : "Worker";
       const agentTitle = cleanAgentTitle(agent.title, roleFallback);
 
-      const records = [...state.offers.values()].reverse();
       for (const rec of records) {
         if (rec.withdrawn || rec.superseded) continue;
         const baseId = rec.offer.id;
