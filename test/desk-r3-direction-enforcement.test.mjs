@@ -100,7 +100,11 @@ test("lead and Buddy boots reflect current Squad Direction with or without lane 
   const buddy = await boot("brainstorm");
   assert.match(buddy, /Lane spec/);
   assert.match(buddy, /^Direction: polishStopped=true .*releaseFreeze=a1b2c3d/m);
-  assert.doesNotMatch(await boot("worker"), /^Direction:/m);
+  const worker = await boot("worker");
+  assert.deepEqual(
+    worker.match(/^Direction:.*$/gm),
+    ['Direction: polishStopped=true — discretionary polish is stopped. Non-bug inbox accepts require --owner-go "<ref>". releaseFreeze=a1b2c3d release=1.2.3 items=2'],
+  );
   configure({ releaseFreeze: { ...freeze, release: "next\nrelease" } });
   assert.deepEqual((await boot("lead", lead)).match(/^Direction:.*$/gm), ["Direction: releaseFreeze=a1b2c3d release=next release items=2"]);
   configure({ polishStopped: true });
@@ -108,4 +112,17 @@ test("lead and Buddy boots reflect current Squad Direction with or without lane 
   configure({ polishStopped: false });
   assert.doesNotMatch(await boot("brainstorm", buddy), /^Direction:/m);
   assert.doesNotMatch(await boot("lead"), /^Direction:/m);
+  // Fresh plugin instance so the earlier worker boot's canary-in-flight slot doesn't block this check.
+  const clearedHooks = new Map();
+  const stopCleared = createPlugin({ startWatcher: false, briefRoot: home })({
+    before: (name, fn) => { clearedHooks.set(name, fn); return () => clearedHooks.delete(name); },
+    on: () => () => {},
+  });
+  t.after(stopCleared);
+  const bootClearedWorker = async (systemPrompt = "") => {
+    const request = { config: { provider: "claude", cwd: home, systemPrompt }, labels: { team: team.id, lane: "desk", role: "worker" } };
+    const out = await clearedHooks.get("agent.create")({ request });
+    return (out ?? request).config.systemPrompt;
+  };
+  assert.doesNotMatch(await bootClearedWorker(worker), /^Direction:/m);
 });
