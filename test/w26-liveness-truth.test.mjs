@@ -175,7 +175,7 @@ test("idea-3218: BoringHome, WorkingBar, TreeCaret, and BoringAde gate live rost
   assert.match(home, /runnerLink === "up" && view\.running > 0 && <span className="home-mock-lane-state">\{view\.running\} active<\/span>/);
   assert.match(home, /runnerKnown && \(cardView\.running > 0 \|\| status\?\.running\) && <span className="home-badge" data-status="running">Running<\/span>/);
   assert.match(home, /!runnerKnown \? "Status unknown" : lane\.running \? "Running"/);
-  assert.match(home, /decideCountsByProject=\{countsByProject\} watch=\{watch\} runnerKnown=\{runnerLink === "up"\}/);
+  assert.match(home, /decideCountsByProject=\{countsByProject\} countsKnown=\{[^}]+\} watch=\{watch\} runnerKnown=\{runnerLink === "up"\}/);
 
   const wb = read("WorkingBar.tsx");
   assert.match(wb, /useRunnerLink\(\) === "up"/);

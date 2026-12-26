@@ -596,12 +596,13 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // One number: the Decide badge's (every surface shows the published portfolio total). The rail lists this project's rows
   // and says how many more wait in other lanes and projects; the two always add up to the badge.
   const published = usePublishedAttention();
+  const publishedUnknown = Boolean(canDecide && published && published.total === null);
   const decisionCount = canDecide && published ? Math.max(listed, published.total ?? 0) : listed;
   const moreElsewhere = decisionCount - listed;
   const extraTip = otherCards.length ? ` (including ${otherCards.length} attention, blocked or proposal row${otherCards.length === 1 ? "" : "s"})` : "";
-  const showNeeds = needsOpen ?? (decisionCount > 0 || !!sweepResult || !!catchUpResult);
-  // Cockpit: no asks anywhere means no Needs-you column, only the header chip.
-  const collapsed = cockpit === true && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
+  const showNeeds = needsOpen ?? (publishedUnknown || decisionCount > 0 || !!sweepResult || !!catchUpResult);
+  // Cockpit: no asks anywhere means no Needs-you column, only the header chip. Never collapse when the count is unknown.
+  const collapsed = cockpit === true && !publishedUnknown && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
   useEffect(() => {
     if (!cockpit || !canDecide) return publishNeedsChip(null);
     publishNeedsChip({ count: decisionCount, hidden: 0 });

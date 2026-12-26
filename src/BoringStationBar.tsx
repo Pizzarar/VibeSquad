@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent } from "react";
 import type { ActiveSelection, Crumb } from "./BoringAde";
 import { spendPillText, type SpendSummary } from "./shellV2Logic";
 import { UtilityIcon } from "./utilityIcons";
+import { formatDecideCount, isDecideCountDash } from "./decideCounts";
 
 type Action = (event: MouseEvent<HTMLButtonElement>) => void;
 type Props = {
@@ -10,6 +11,7 @@ type Props = {
   projectCrumb: boolean;
   projects: readonly { id: string; name: string }[];
   attentionCount: number | null;
+  attentionUnreadable?: number;
   attentionError: boolean;
   decisionRefreshError?: boolean;
   onHome?: Action;
@@ -32,7 +34,7 @@ type Props = {
 type Disclosure = "projects" | "crumb" | "more";
 
 export function BoringStationBar({
-  selection, crumbs, projectCrumb, projects, attentionCount, attentionError, decisionRefreshError,
+  selection, crumbs, projectCrumb, projects, attentionCount, attentionUnreadable = 0, attentionError, decisionRefreshError,
   onHome, onTry, onDecide, onConference, onSearch, onLeave, onReturn, onUsage, onSettings, onProject, onLane, spend, onShellV2,
 }: Props) {
   const [open, setOpen] = useState<Disclosure | null>(null);
@@ -102,12 +104,12 @@ export function BoringStationBar({
           aria-current={selection.mode === "home" ? "page" : undefined}>
           <UtilityIcon kind="home" className="station-icon" /><span className="station-label">Home</span>
         </button>}
-        <button type="button" className="station-button" title={`Decide · ${attentionCount === null ? "—" : attentionCount}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
-          aria-label={`Decide, ${attentionCount === null ? "status unknown" : `${attentionCount} open`}${decisionRefreshError ? ", refresh failed" : ""}`}
+        <button type="button" className="station-button" title={`Decide · ${formatDecideCount(attentionCount, attentionUnreadable)}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
+          aria-label={`Decide, ${attentionCount === null ? "count unknown" : attentionUnreadable > 0 ? (attentionCount > 0 ? `${attentionCount}+ open, ${attentionUnreadable} ${attentionUnreadable === 1 ? "chat" : "chats"} unreadable` : "count unavailable") : `${attentionCount} open`}${decisionRefreshError ? ", refresh failed" : ""}`}
           aria-current={selection.mode === "decisions" ? "page" : undefined}>
           <UtilityIcon kind="decide" className="station-icon" /><span className="station-label">Decide</span>
           <span data-testid="boring-decisions-nav-count" className="station-count"
-            data-tone={attentionError || decisionRefreshError || attentionCount === null ? "error" : attentionCount ? "attention" : undefined}>{`· ${attentionCount === null ? "—" : attentionCount}`}</span>
+            data-tone={attentionError || decisionRefreshError ? "error" : isDecideCountDash(attentionCount, attentionUnreadable) ? "unknown" : attentionCount ? "attention" : undefined}>{`· ${formatDecideCount(attentionCount, attentionUnreadable)}`}</span>
         </button>
         {onTry && <button type="button" className="station-button" title="Try" aria-label="Try" onClick={onTry}>
           <UtilityIcon kind="try" className="station-icon" /><span className="station-label">Try</span>

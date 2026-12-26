@@ -1,12 +1,18 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { updateAgent } from "./paseo";
 import { getPanes, pruneRestoredTabs } from "./panes";
 import { exitSquadsHome, getPinFocus } from "./pinFocus";
 import { planAgentRename, renameDraftFor } from "./renameAgent";
 import { UNASSIGNED, getFolders, saveTeams, type TeamDef, type TeamView } from "./teams";
-import { computeDecideCounts } from "./decideCounts";
+import { computeDecideCounts, isDecideCountDash } from "./decideCounts";
 import { useDecisionKnown, useOpenDecisions } from "./BoringDecisionDesk";
+import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
+import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
+import { DEMO } from "./demoFlag";
+import { demoLog } from "./demo";
+import { useRememberedChatAsks } from "./decideLink";
+import { dismissedVersion, subscribeDismissed } from "./pinActions";
 import { useProposalCounts } from "./proposalCounts";
 import { usePublishedAttention } from "./shellV2AttentionCounts";
 import {
@@ -27,19 +33,19 @@ let originalHref: string | null = null;
 let dottedHref: string | null = null;
 let unknownHref: string | null = null;
 
-function paintFavicon(count: number | null) {
+function paintFavicon(count: number | null, unreadable = 0) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link) return;
   originalHref ??= link.href;
   const origType = "image/x-icon";
-  if (count !== null && count <= 0) {
+  const unknown = isDecideCountDash(count, unreadable);
+  if (!unknown && count !== null && count <= 0) {
     if (link.href !== originalHref) {
       link.href = originalHref;
       link.type = origType;
     }
     return;
   }
-  const unknown = count === null;
   const cached = unknown ? unknownHref : dottedHref;
   if (cached) {
     link.type = "image/png";
@@ -77,21 +83,37 @@ export function useAttentionTitle(views: readonly TeamView[]) {
   // Prefer the published Shell v2 snapshot when present so unanswered chat offers are included too.
   const openDecisions = useOpenDecisions();
   const decisionsKnown = useDecisionKnown();
+  const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
+  const rememberedChatAsks = useRememberedChatAsks();
+  const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
   const proposalCounts = useProposalCounts();
   const published = usePublishedAttention();
+  const teamIdsKey = views.map((v) => v.team.id).join("|");
+  const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const logsByTeam = useTeamLogs(teamIds, { enabled: !published && teamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
+  const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, openDecisions, logsByTeam);
+  const chatOffersByProject = useMemo(
+    () => buildLocalChatOffersByProject(serverChatAsks, rememberedChatAsks, views, closedMirrorRefsByProject),
+    [serverChatAsks, rememberedChatAsks, views, closedMirrorRefsByProject, dismissedRev],
+  );
   const local = computeDecideCounts({
     decisions: openDecisions,
     views,
     folders: getFolders(),
-    chatOffersByProject: new Map(),
+    chatOffersByProject,
     proposalCounts,
-    decisionsKnown,
+    decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
+    unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0,
   });
   const count: number | null = published ? published.total : local.total;
+  const unreadable: number = published ? (published.unreadable ?? 0) : local.unreadableCount;
   useEffect(() => {
-    document.title = tabTitle(count);
-    paintFavicon(count);
-  }, [count]);
+    document.title = tabTitle(count, undefined, unreadable);
+    paintFavicon(count, unreadable);
+  }, [count, unreadable]);
   useEffect(
     () => () => {
       document.title = BASE_TITLE;

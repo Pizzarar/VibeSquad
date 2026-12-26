@@ -154,6 +154,7 @@ html[data-vibe="boring"] .home-project-status .boring-direction-summary {
 .home-sleep-action { justify-self: start; }
 .home-badge[data-status="needs you"] { color: var(--st-attn); background: var(--st-attn-bg); }
 .home-badge[data-status="error"] { color: var(--st-err); background: var(--st-err-bg); }
+.home-badge[data-status="unknown"] { color: var(--text-3); background: var(--surface-2, transparent); }
 
 @container boring-main (max-width: 420px) {
   html[data-vibe="boring"] .boring-topbar[data-home] {

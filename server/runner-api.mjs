@@ -256,7 +256,19 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       const { config, initialPrompt, prompt, labels, env } = (await readBody(req)) ?? {};
       const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
       for (const [k, v] of Object.entries({ config, labels, env })) if (v !== undefined && !isObj(v)) return sendJson(res, 400, { error: `spawn: ${k} must be an object` });
-      const spawnReq = { config, initialPrompt, prompt, labels, env };
+      const stripRestartLabels = (src) => {
+        if (!src) return src;
+        const out = { ...src };
+        for (const k of Object.keys(out)) if (/^(vs\.restarted-|vs\.restart-)/i.test(k)) delete out[k];
+        return out;
+      };
+      const spawnReq = {
+        config: agent && config?.labels ? { ...config, labels: stripRestartLabels(config.labels) } : config,
+        initialPrompt,
+        prompt,
+        labels: agent && labels ? stripRestartLabels(labels) : labels,
+        env,
+      };
       for (const k of Object.keys(spawnReq)) if (spawnReq[k] === undefined) delete spawnReq[k];
       return sendJson(res, 201, { agent: await backend.createAgent({ ...spawnReq, ...as }) });
     }

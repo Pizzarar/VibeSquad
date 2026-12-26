@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AskText, type DecisionItem } from "./BoringDecisionDesk";
+import { formatDecideCount, isDecideCountDash } from "./decideCounts";
 import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
 import { prepareMessage } from "./paseo";
 import { inkFor } from "./pixel";
@@ -29,10 +30,11 @@ const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = {
   Direction: "Needs you",
 };
 
-export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
+export function ShellV2PhoneTabs({ active, onPick, needsCount, needsUnreadable = 0, tryCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
   needsCount: number | null;
+  needsUnreadable?: number;
   tryCount?: TryBadgeCount;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -46,13 +48,26 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount, tryCount }: {
     event.currentTarget.querySelectorAll("button")[target]?.focus();
   }
 
+  const needsUnknown = isDecideCountDash(needsCount, needsUnreadable);
+  const needsBadge = formatDecideCount(needsCount, needsUnreadable);
+  const needsLabel = needsCount === null
+    ? "Needs you, count unknown"
+    : needsUnreadable > 0
+      ? needsCount > 0
+        ? `Needs you, ${needsCount}+ open, ${needsUnreadable} ${needsUnreadable === 1 ? "chat" : "chats"} unreadable`
+        : "Needs you, count unavailable"
+      : needsCount > 0
+        ? `Needs you, ${needsCount} open`
+        : undefined;
+
   return <nav className="shell-v2-phone-tabs" role="tablist" aria-label="Cockpit" onKeyDown={onKeyDown}>
     {PHONE_TABS.map(tab => <button key={tab} type="button" role="tab" id={`shell-v2-phone-tab-${tab.toLowerCase()}`}
       aria-controls="shell-v2-phone-panel" aria-selected={tab === active} tabIndex={tab === active ? 0 : -1}
+      aria-label={tab === "Needs" ? needsLabel : undefined}
       onClick={() => onPick(tab)}>
       {TAB_LABEL[tab]}
       {tab === "Try" && ((typeof tryCount === "number" && tryCount > 0) || (typeof tryCount === "string" && tryCount.length > 0)) && <span className="shell-v2-decide-count">{tryCount}</span>}
-      {tab === "Needs" && (needsCount === null || needsCount > 0) && <span className="shell-v2-decide-count">{needsCount === null ? "—" : needsCount}</span>}
+      {tab === "Needs" && (needsUnknown || (needsCount !== null && needsCount > 0)) && <span className="shell-v2-decide-count" data-unknown={needsUnknown || undefined} aria-hidden="true">{needsBadge}</span>}
     </button>)}
   </nav>;
 }
@@ -176,13 +191,14 @@ export function countToTry(digest: ReturnDigest | null | undefined): TryBadgeCou
 }
 
 export function ShellV2PhoneHome({
-  views, current, counts, needsTotal, decisions, schedulerFresh = false, teamsLoaded = true, teamsError = false, onRetryTeams,
+  views, current, counts, needsTotal, needsUnreadable = 0, decisions, schedulerFresh = false, teamsLoaded = true, teamsError = false, onRetryTeams,
   onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, onTryCountChange, now,
 }: {
   views: TeamView[];
   current: string | undefined;
   counts: ReadonlyMap<string, number>;
   needsTotal: number | null;
+  needsUnreadable?: number;
   decisions: DecisionItem[];
   schedulerFresh?: boolean;
   teamsLoaded?: boolean;
@@ -249,10 +265,13 @@ export function ShellV2PhoneHome({
   const shownTry = showAllTry ? tryRows : tryRows.slice(0, HOME_TRY_VISIBLE);
   const moreTry = tryRows.length - HOME_TRY_VISIBLE;
 
+  const needsUnknown = isDecideCountDash(needsTotal, needsUnreadable);
+  const needsBadgeText = formatDecideCount(needsTotal, needsUnreadable);
+
   return <section className="phone-home" aria-label="Home" data-testid="phone-home">
     <div className="phone-home-kpi-strip" role="region" aria-label="Studio status">
-      <button type="button" className="phone-home-kpi" data-tone="pink" data-testid="phone-home-kpi-decide" onClick={() => onOpenNeeds()}>
-        <span className="phone-home-kpi-num">{needsTotal === null ? "—" : needsTotal}</span>
+      <button type="button" className="phone-home-kpi" data-tone={needsUnknown ? "unknown" : "pink"} data-unknown={needsUnknown || undefined} data-testid="phone-home-kpi-decide" onClick={() => onOpenNeeds()}>
+        <span className="phone-home-kpi-num">{needsBadgeText}</span>
         <span className="phone-home-kpi-label">to decide</span>
       </button>
       <button type="button" className="phone-home-kpi" data-tone="amber" data-testid="phone-home-kpi-try" onClick={onOpenTryTab}>
@@ -271,7 +290,7 @@ export function ShellV2PhoneHome({
       <div className="phone-home-head">
         <h2 id="phone-home-needs-title" className="mock-px">Needs you</h2>
         <span className="mock-rule" aria-hidden="true" />
-        {(needsTotal === null || needsTotal > 0) && <span className="mock-chip">{needsTotal === null ? "—" : needsTotal}</span>}
+        {(needsUnknown || (needsTotal !== null && needsTotal > 0)) && <span className="mock-chip" data-unknown={needsUnknown || undefined}>{needsBadgeText}</span>}
       </div>
       {needsTotal === null ? (
         <p className="phone-home-muted" role="status">Checking what needs you…</p>
@@ -297,7 +316,7 @@ export function ShellV2PhoneHome({
           </div>
           {(needsTotal > Math.min(sortedDecisions.length, HOME_DECIDE_VISIBLE)) && (
             <button type="button" className="mock-b2 phone-home-more-btn" onClick={() => onOpenNeeds()}>
-              See all {needsTotal} in Needs you
+              See all {needsBadgeText} in Needs you
             </button>
           )}
         </>
@@ -305,7 +324,7 @@ export function ShellV2PhoneHome({
         <div className="phone-home-card">
           <div className="phone-home-card-body">
             <span className="phone-home-card-title">
-              {needsTotal} {needsTotal === 1 ? "item waits" : "items wait"} for your answer
+              {needsUnreadable > 0 ? `${needsTotal}+ items wait` : `${needsTotal} ${needsTotal === 1 ? "item waits" : "items wait"}`} for your answer
             </span>
             <span className="phone-home-card-meta">Open Needs you to review and answer.</span>
           </div>
@@ -384,7 +403,7 @@ export function ShellV2PhoneHome({
         <div className="phone-home-list">
           {views.map(({ team, running, needsYou }) => {
             const name = team.name || team.id;
-            const projNeeds = counts.get(team.id.toLowerCase()) ?? needsYou;
+            const projNeeds = needsUnknown || needsTotal === null ? null : counts.get(team.id.toLowerCase()) ?? needsYou;
             const tileBg = team.color || "var(--panel-hi)";
             const tileInk = team.color ? inkFor(team.color) : "var(--text)";
             const isCurrent = current === team.id;
@@ -399,7 +418,13 @@ export function ShellV2PhoneHome({
                     {live.known ? `${running} running` : <UnknownNote text={`status unknown${running > 0 ? ` · last known ${running} running` : ""}`} />}
                   </span>
                   {" · "}
-                  <span data-state={projNeeds > 0 ? "attn" : "idle"} data-testid="phone-home-project-needs">{projNeeds} need you</span>
+                  <span
+                    data-state={projNeeds === null ? "unknown" : projNeeds > 0 ? "attn" : "idle"}
+                    data-testid="phone-home-project-needs"
+                    aria-label={projNeeds === null ? `Can't check what needs you in ${name}` : undefined}
+                  >
+                    {projNeeds === null ? "Count unavailable" : `${projNeeds} need you`}
+                  </span>
                 </p>
               </div>
               {isCurrent

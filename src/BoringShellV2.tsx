@@ -849,7 +849,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   const [directionRequested, setDirectionRequested] = useState(false);
   const directionOpened = useCallback(() => setDirectionRequested(false), []);
   const homeRail = !cockpit && workspace;
-  const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status) : [];
+  const railProjects = cockpit || homeRail ? projectRailItems(projectViews, projectFolders, attention.counts, feed.status, attention.total) : [];
   const railProject = railProjects.find(item => item.id === project?.id);
   // No scheduler snapshot, or the last read failed: the header makes no live "Building" claim (the strip uses the same rule).
   const liveGate = useLiveness(!!feed.status && !feed.error);
@@ -970,7 +970,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
         <NoticesChip>{notices}</NoticesChip>
         {attention.canDecide && (
           <div className="shell-v2-mock-decide">
-            <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
+            <ShellV2Decide count={decideCount} unreadable={attention.unreadable} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />
           </div>
         )}
         {mockSpend && <span className="shell-v2-mock-spend" data-testid="shell-v2-mock-spend" title={`${formatUsd(mockSpend.usd)} recorded so far for ${project ? `${project.name}'s` : "all projects'"} work${mockSpend.capUsd === null ? "" : `, of a ${formatUsd(mockSpend.capUsd)} limit`}`}>{formatUsd(mockSpend.usd)}</span>}
@@ -999,7 +999,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
       </>}
     </div>
     {effectiveWork && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(effectiveWork.lane, effectiveWork.project)}>Open lane</button>}
-    {attention.canDecide && <ShellV2Decide count={decideCount} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />}
+    {attention.canDecide && <ShellV2Decide count={decideCount} unreadable={attention.unreadable} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}
     {cockpit?.exposure && <div className="shell-v2-exposure">{cockpit.exposure}</div>}
@@ -1064,7 +1064,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
           : station}
         stationId={featureRouteActive ? "feature" : stationId}
         stationHidden={stationHidden} overview={cockpit.overview}
-        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
+        rail={<ShellV2ProjectRail projects={railProjects} decideCount={attention.total} decideUnreadable={attention.unreadable} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant="cockpit" />}
         status={feed.status} error={feed.error} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal} openAttention={openAttention}
         onRefresh={() => { pending.refresh(); feed.refresh(); }}
         more={<ShellV2NeedsMore queue={direction} onOpen={openAttention} />} />
@@ -1074,7 +1074,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   </>} />{oneChat}</>;
 
   return <><>{attention.observers}
-    {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
+    {homeRail && <div className="shell-v2-home-rail"><ShellV2ProjectRail projects={railProjects} decideCount={attention.total} decideUnreadable={attention.unreadable} folders={projectFolders} activeId={project?.id ?? null} onProject={onProject} onNewProject={onNewProject} onSettings={onSettings} onDecide={onDecide} variant={skinOn ? "cockpit" : undefined} /></div>}
     {skinOn
       ? <ShellV2StationStrip project={project} owner={owner} direction={direction} directionRequested={directionRequested}
           onDirectionOpened={directionOpened} openAttention={openAttention} selectionState={stationSelectionState} hiddenByDecideState={stationHiddenState} overview={overview} overviewRequest={overviewRequest} navGen={navGen} mockBar={mockBar} onNeedsProject={onNeedsProject} onStationOpen={onStationOpen} />

@@ -19,11 +19,15 @@ export type DecideCountInput = {
   proposalCounts?: Readonly<Record<string, number>>;
   /** False while the decisions feed is still loading or has an error. */
   decisionsKnown: boolean;
+  /** Number of chats that could not be read completely (e.g. after 10m give-up or dropped oversized line). */
+  unreadableCount?: number;
 };
 
 export type DecideCounts = {
   /** Total open asks + waiting proposals in awake projects (deduped, without `older` asks), or null when unknown. */
   total: number | null;
+  /** Number of chats that could not be read completely. */
+  unreadableCount: number;
   /** Per-project count for awake projects (lowercase projectId -> count, includes waiting proposals). */
   byProject: ReadonlyMap<string, number>;
   /** Uncounted asks + waiting proposals in asleep projects (deduped). */
@@ -202,10 +206,14 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
 
   const total = input.decisionsKnown ? awakeDecisions.filter((item) => !item.older).length + awakeOfferCount + awakeProposalCount : null;
   const asleepCount = asleepDecisions.length + asleepOfferCount + asleepProposalCount;
+  const unreadableCount = typeof input.unreadableCount === "number" && Number.isFinite(input.unreadableCount) && input.unreadableCount > 0
+    ? Math.floor(input.unreadableCount)
+    : 0;
 
   return {
     total,
-    byProject,
+    unreadableCount,
+    byProject: input.decisionsKnown ? byProject : new Map(),
     asleepCount,
     asleepOldestTs,
     awakeDecisions,
@@ -214,7 +222,19 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
   };
 }
 
-/** Format a Decide count for buttons/badges: `"—"` when unknown, else `String(count)`. */
-export function formatDecideCount(count: number | null): string {
-  return count === null ? "—" : String(count);
+/** True when a count should render as the neutral grey unknown dash (unknown, or 0 known with unreadable chats). */
+export function isDecideCountDash(count: number | null, unreadable = 0): boolean {
+  return count === null || (unreadable > 0 && count === 0);
+}
+
+/** Format a Decide count for buttons/badges: `"—"` when unknown or 0-with-unreadable, `"3+"` when partial, else `String(count)`. */
+export function formatDecideCount(count: number | null, unreadable = 0): string {
+  if (count === null) return "—";
+  if (unreadable > 0) return count > 0 ? `${count}+` : "—";
+  return String(count);
+}
+
+/** Banner copy on the Decide page when one or more chats could not be read completely. */
+export function unreadableChatsCopy(count: number): string {
+  return `${count} ${count === 1 ? "chat" : "chats"} could not be read, so there may be more.`;
 }

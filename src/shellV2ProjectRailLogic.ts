@@ -8,7 +8,7 @@ export type RailProject = {
   name: string;
   color: string;
   folder?: string;
-  needsYou: number;
+  needsYou: number | null;
   /** Runner-confirmed running agents (roster status "running") in this project. */
   running: number;
   state: "asleep" | "on hold" | "building" | "idle";
@@ -19,13 +19,15 @@ export function projectRailItems(
   folders: FolderDef[],
   counts: ReadonlyMap<string, number>,
   scheduler: SchedulerStatus | null,
+  decideTotal: number | null = 0,
 ): RailProject[] {
+  const countsKnown = decideTotal !== null;
   return views.map(view => {
     const { id, name, color, direction, folder } = view.team;
     const key = id.toLowerCase();
     const held = scheduler?.projects[key]?.held ?? Boolean(direction?.hold);
     const state = isViewAsleep(view, folders) ? "asleep" : held ? "on hold" : view.running ? "building" : "idle";
-    return { id, name: name || id, color, folder, needsYou: counts.get(key) ?? 0, running: view.running, state };
+    return { id, name: name || id, color, folder, needsYou: countsKnown ? counts.get(key) ?? 0 : null, running: view.running, state };
   });
 }
 

@@ -215,10 +215,12 @@ html[data-skin="final-mock"] .home-mock-kpi[data-tone="pink"] { color: var(--pin
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="amber"] { color: var(--amber-t); }
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="mint"] { color: var(--mint-t); }
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="muted"] { color: var(--mock-body); }
+html[data-skin="final-mock"] .home-mock-kpi[data-tone="unknown"] { color: var(--text-3, #9a97a8); }
 html[data-skin="final-mock"] .home-mock-kpi-label { color: var(--mock-body); }
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="pink"] .home-mock-kpi-label { color: var(--pink-t); }
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="amber"] .home-mock-kpi-label { color: var(--amber-t); }
 html[data-skin="final-mock"] .home-mock-kpi[data-tone="mint"] .home-mock-kpi-label { color: var(--mint-t); }
+html[data-skin="final-mock"] .home-mock-kpi[data-tone="unknown"] .home-mock-kpi-label { color: var(--text-3, #9a97a8); }
 
 /* Scrollable body inside the window */
 html[data-skin="final-mock"] .home-mock-body {
@@ -587,6 +589,9 @@ html[data-skin="final-mock"] .home-mock-need-btn {
 
 html[data-skin="final-mock"] .home-mock-need-btn:hover {
   text-decoration: underline;
+}
+html[data-skin="final-mock"] .home-mock-need-btn[data-state="unknown"] {
+  color: var(--text-3, #9a97a8);
 }
 
 /* Folder groups */

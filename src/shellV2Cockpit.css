@@ -10,6 +10,14 @@
   font-size: .85em;
   font-variant-numeric: tabular-nums;
 }
+.shell-v2-decide-count[data-unknown="true"] {
+  background: #525866;
+  color: #f3f4f6;
+}
+:root[data-theme="light"] .shell-v2-decide-count[data-unknown="true"] {
+  background: #5e6673;
+  color: #ffffff;
+}
 
 .shell-v2-decide-sheet {
   box-sizing: border-box;
@@ -302,7 +310,17 @@ html[data-skin="final-mock"] .phone-home-kpi-num {
 .phone-home-kpi[data-tone="pink"] { color: var(--pink-t, var(--st-err, #ff68a8)); }
 .phone-home-kpi[data-tone="amber"] { color: var(--amber-t, var(--st-attn, #ffc46c)); }
 .phone-home-kpi[data-tone="mint"] { color: var(--mint-t, var(--st-run, #79dfa8)); }
-.phone-home-kpi[data-unknown] { color: var(--st-attn, var(--amber-t, #d9a21b)); }
+.phone-home-kpi[data-tone="unknown"],
+.phone-home-kpi[data-unknown] { color: var(--text-3, #9a97a8); }
+.phone-home-head .mock-chip[data-unknown="true"] {
+  border-image: none;
+  background: #525866;
+  color: #f3f4f6;
+}
+:root[data-theme="light"] .phone-home-head .mock-chip[data-unknown="true"] {
+  background: #5e6673;
+  color: #ffffff;
+}
 
 .phone-home-section {
   display: flex;

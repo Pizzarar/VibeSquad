@@ -167,15 +167,63 @@ export function needsYouMatchesChatOffer(
   return reason.length > 0 && reason === summary;
 }
 
+type DecisionWithdraw = { __withdraw: true; summary: string; supersedes: string };
+
+const EXPLICIT_WITHDRAW_KIND_RE = /^(?:withdraw|withdrawn|cancel|cancelled|canceled|supersede|superseded)$/i;
+const EXPLICIT_WITHDRAW_STATUS_RE = /^(?:withdrawn|cancelled|canceled|superseded)$/i;
+const EXPLICIT_WITHDRAW_BOOL_RE = /^(?:true|1|yes)$/i;
+
+/** Parse an explicit withdrawal marker block inside a vs:decision fence (never treats status: closed/resolved as withdrawn). */
+function parseDecisionWithdraw(body: string): DecisionWithdraw | null {
+  let summary = "";
+  let supersedes = "";
+  let withdrawn = false;
+  for (const line of String(body ?? "").replace(/\r\n/g, "\n").split("\n")) {
+    const t = line.trim();
+    if (!t || /^```/.test(t)) continue;
+    const f = /^([A-Za-z]+)\s*:\s*(.*)$/.exec(t);
+    if (!f) continue;
+    const key = f[1].toLowerCase();
+    const val = clip(f[2]);
+    if (!val) continue;
+    if (key === "kind" && EXPLICIT_WITHDRAW_KIND_RE.test(val)) withdrawn = true;
+    else if (key === "status" && EXPLICIT_WITHDRAW_STATUS_RE.test(val)) withdrawn = true;
+    else if (key === "withdrawn" && EXPLICIT_WITHDRAW_BOOL_RE.test(val)) withdrawn = true;
+    else if (key === "supersedes" && !supersedes) supersedes = val;
+    else if (key === "summary" && !summary) summary = val;
+  }
+  if (!withdrawn || (!summary && !supersedes)) return null;
+  return { __withdraw: true, summary, supersedes };
+}
+
+function withdrawMatchesOffer(w: DecisionWithdraw, offer: DecisionOffer): boolean {
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const matches = (target: string) => {
+    const t = norm(target);
+    if (!t) return false;
+    return norm(offer.id) === t
+      || Boolean(offer.sourceRef && norm(offer.sourceRef) === t)
+      || norm(offer.summary) === t
+      || norm(parseScopedChatAskId(offer.id).baseId) === t;
+  };
+  return Boolean((w.supersedes && matches(w.supersedes)) || (w.summary && matches(w.summary)));
+}
+
 /** A fence nested in another fence is an example. */
-function decisionsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | null)[] {
+function fenceItemsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | DecisionWithdraw | null)[] {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   let outer: { ch: string; len: number } | null = null;
   let block: string[] | null = null;
-  const offers: (DecisionOffer | null)[] = [];
+  const items: (DecisionOffer | DecisionWithdraw | null)[] = [];
   const add = (lines: string[]) => {
-    const d = parseDecision(lines.join("\n"));
-    offers.push(d ? { ...d, id: decisionCardId(agentId, d, sourceRef), ...(sourceRef ? { sourceRef } : {}) } : null);
+    const body = lines.join("\n");
+    const w = parseDecisionWithdraw(body);
+    if (w) {
+      items.push(w);
+      return;
+    }
+    const d = parseDecision(body);
+    items.push(d ? { ...d, id: decisionCardId(agentId, d, sourceRef), ...(sourceRef ? { sourceRef } : {}) } : null);
   };
   for (const line of lines) {
     const f = /^\s{0,3}(`{3,}|~{3,})\s*(\S*)\s*$/.exec(line);
@@ -192,7 +240,11 @@ function decisionsFromText(agentId: string, text: string, sourceRef?: string): (
     }
   }
   if (block) add(block);
-  return offers;
+  return items;
+}
+
+function decisionsFromText(agentId: string, text: string, sourceRef?: string): (DecisionOffer | null)[] {
+  return fenceItemsFromText(agentId, text, sourceRef).map((item) => (item && "__withdraw" in item ? null : item));
 }
 
 export function decisionFromText(agentId: string, text: string, sourceRef?: string): DecisionOffer | null {
@@ -241,32 +293,41 @@ export function chatDecisionStates(
   entries: readonly DecisionEntry[],
   isDismissed: (id: string, sourceRef?: string) => boolean = () => false,
 ) {
-  const offers = new Map<string, { offer: DecisionOffer; chatId: string; answered: boolean }>();
+  const offers = new Map<string, { offer: DecisionOffer; chatId: string; answered: boolean; withdrawn: boolean }>();
   for (const entry of entries) {
     const chatId = entry.sourceAgentId ?? agentId;
     const item = entry.item;
     if (typeof item?.text !== "string" || !item.text.trim()) continue;
     if (item.type === "assistant_message") {
-      for (const offer of decisionsFromText(agentId, item.text, messageSourceRef(agentId, entry))) {
-        if (!offer) continue;
+      for (const parsed of fenceItemsFromText(agentId, item.text, messageSourceRef(agentId, entry))) {
+        if (!parsed) continue;
+        if ("__withdraw" in parsed) {
+          for (const rec of offers.values()) {
+            if (!rec.answered && !rec.withdrawn && withdrawMatchesOffer(parsed, rec.offer)) rec.withdrawn = true;
+          }
+          continue;
+        }
         // Key by offer.id + sourceRef when present so a NEW ask with the same wording never inherits an earlier answered state.
-        const key = offer.sourceRef ? `${offer.id}\u0000${offer.sourceRef}` : offer.id;
+        const key = parsed.sourceRef ? `${parsed.id}\u0000${parsed.sourceRef}` : parsed.id;
         const answered = offers.get(key)?.answered ?? false;
         offers.delete(key);
-        offers.set(key, { offer, chatId, answered });
+        offers.set(key, { offer: parsed, chatId, answered, withdrawn: false });
       }
     } else {
       const reply = parseUserReply(agentId, entry);
       if (!reply) continue;
       const replyTo = [...offers.values()].reverse().find(
-        ({ offer, chatId: source, answered }) => !answered && matchesReply(offer, source, reply, agentId),
+        ({ offer, chatId: source, answered, withdrawn }) => !answered && !withdrawn && matchesReply(offer, source, reply, agentId),
       );
       if (replyTo) replyTo.answered = true;
     }
   }
-  return [...offers.values()].reverse().map(({ offer, answered }) => ({
-    ...offer, answered: answered || isDismissed(offer.id, offer.sourceRef),
-  }));
+  return [...offers.values()]
+    .reverse()
+    .filter(({ withdrawn }) => !withdrawn)
+    .map(({ offer, answered }) => ({
+      ...offer, answered: answered || isDismissed(offer.id, offer.sourceRef),
+    }));
 }
 
 /** Show the newest offer or an older unanswered question. */
@@ -277,6 +338,7 @@ export function decisionFromEntries(
 ): DecisionOffer | null {
   let newest = true;
   const replies: UserReply[] = [];
+  const withdrawals: DecisionWithdraw[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     const reply = parseUserReply(agentId, entry);
@@ -287,11 +349,19 @@ export function decisionFromEntries(
     const it = entry?.item;
     if (it?.type !== "assistant_message" || typeof it.text !== "string" || !it.text.trim()) continue;
     const chatId = entry?.sourceAgentId ?? agentId;
-    const offer = decisionFromText(agentId, it.text, messageSourceRef(agentId, entry));
+    const parsedItems = fenceItemsFromText(agentId, it.text, messageSourceRef(agentId, entry));
+    let offer: DecisionOffer | null = null;
+    for (let j = parsedItems.length - 1; j >= 0; j--) {
+      const p = parsedItems[j];
+      if (!p) continue;
+      if ("__withdraw" in p) withdrawals.push(p);
+      else if (!offer) offer = p;
+    }
     if (offer) {
       const matchIdx = replies.findIndex(r => matchesReply(offer, chatId, r, agentId));
+      const withdrawn = withdrawals.some(w => withdrawMatchesOffer(w, offer));
       if (matchIdx !== -1) replies.splice(matchIdx, 1);
-      else if (!isDismissed(offer.id, offer.sourceRef) && (offer.kind === "answer" || newest)) return offer;
+      else if (!withdrawn && !isDismissed(offer.id, offer.sourceRef) && (offer.kind === "answer" || newest)) return offer;
     }
     newest = false;
   }

@@ -8,7 +8,7 @@ import { useSyncExternalStore } from "react";
  *  - Needs you (right column): this project's open chat offers and decisions only. A different, project-scoped list.
  * useCockpitAttention publishes the snapshot; surfaces that live outside its tree read it here.
  */
-export type AttentionSnapshot = { total: number | null; counts: ReadonlyMap<string, number> };
+export type AttentionSnapshot = { total: number | null; counts: ReadonlyMap<string, number>; unreadable?: number };
 
 export function attentionBadges(snapshot: AttentionSnapshot | null, projectId: string | null) {
   if (!snapshot) return null;
@@ -30,7 +30,7 @@ const listeners = new Set<() => void>();
 
 export function publishAttention(next: AttentionSnapshot | null) {
   if (current === next) return;
-  if (current && next && current.total === next.total && current.counts.size === next.counts.size
+  if (current && next && current.total === next.total && (current.unreadable ?? 0) === (next.unreadable ?? 0) && current.counts.size === next.counts.size
     && [...next.counts].every(([id, count]) => current!.counts.get(id) === count)) return;
   current = next;
   listeners.forEach(listener => listener());

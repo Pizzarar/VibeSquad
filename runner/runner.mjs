@@ -257,7 +257,8 @@ export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ON
  */
 export const HOOK_ONLY_SPAWN_LABELS = [...REVIEW_STAMPS, ...SHADOW_LABELS, 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
-const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
+const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
+const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
 const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName']);
 
@@ -380,7 +381,7 @@ export function scheduleOf(meta = {}) {
 // The protected part of a meta patch (what an agent caller is refused for), or null when the patch touches none of it.
 export function protectedMetaIn(patch = {}) {
   const hit = [];
-  for (const k of Object.keys(patch ?? {})) if (PROTECTED_META_KEYS.includes(k) || isHandoffKey(k)) hit.push(k);
+  for (const k of Object.keys(patch ?? {})) if (PROTECTED_META_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k)) hit.push(k);
   // A falsy labels patch replaces the entire map instead of merging it.
   if (Object.hasOwn(patch ?? {}, 'labels') && (!patch.labels || typeof patch.labels !== 'object' || Array.isArray(patch.labels))) hit.push('labels');
   for (const k of Object.keys(patch?.labels ?? {})) if (isProtectedLabel(k)) hit.push(`labels.${k}`);
@@ -455,7 +456,7 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
   const forbid = (m) => { const e = new Error(m); e.status = 403; return e; };
   const want = identityOf(meta);
   const labels = { ...(meta.labels ?? {}) };
-  for (const k of Object.keys(labels)) if (STRIPPED_SPAWN_LABELS.has(k) || isHandoffKey(k)) delete labels[k];
+  for (const k of Object.keys(labels)) if (STRIPPED_SPAWN_LABELS.has(k) || isHandoffKey(k) || isRestartKey(k)) delete labels[k];
   const out = { ...meta, labels };
   for (const k of ['ord', 'squad', ...DIGEST_SPAWN_LABELS]) delete out[k];
   // Every carrier of the profile (meta.profile wins in identityOf, but labels.profile is folded too): none may be admin-only.

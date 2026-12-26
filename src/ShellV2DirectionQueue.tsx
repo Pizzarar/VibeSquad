@@ -4,6 +4,7 @@ import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { isClosedMirrorRef, offerSourceRefAmbiguity, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { computeDecideCounts } from "./decideCounts";
+import { useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
 import { forgetRememberedChatAsk, useRememberedChatAsks } from "./decideLink";
@@ -30,6 +31,10 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const canDecide = enabled && owner && !readOnly;
   const open = useOpenDecisions();
   const decisionsKnown = useDecisionKnown();
+  const serverChatAsks = useOpenChatAsks();
+  const chatAsksAuthoritative = useChatAsksAuthoritative();
+  const chatAsksOk = useChatAsksOk();
+  const chatAsksUnreadable = useChatAsksUnreadable();
   const proposals = useProposalCounts();
   const proposalStatus = useProposalStatus();
   const proposalsRef = useRef(proposals);
@@ -118,11 +123,17 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       list.push({ id: canonicalId, sourceRef, summary });
       offersByProj.set(proj, list);
     };
-    for (const v of views) {
-      const proj = v.team.id.toLowerCase();
-      for (const m of chatAskMembersForView(v)) {
-        for (const raw of snapshots[m.agent.id] ?? []) {
-          recordOffer(proj, raw.id, raw.sourceRef, raw.summary);
+    if (chatAsksAuthoritative) {
+      for (const entry of serverChatAsks) {
+        recordOffer(entry.projectId.toLowerCase(), entry.offer.id, entry.offer.sourceRef, entry.offer.summary);
+      }
+    } else {
+      for (const v of views) {
+        const proj = v.team.id.toLowerCase();
+        for (const m of chatAskMembersForView(v)) {
+          for (const raw of snapshots[m.agent.id] ?? []) {
+            recordOffer(proj, raw.id, raw.sourceRef, raw.summary);
+          }
         }
       }
     }
@@ -136,7 +147,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       refAmbiguity.set(proj, offerSourceRefAmbiguity(list));
     }
     return { ambiguousBaseIds: ambiguousChatAskBases(entries), refAmbiguityByProject: refAmbiguity };
-  }, [views, snapshots, rememberedChatAsks]);
+  }, [views, snapshots, serverChatAsks, chatAsksAuthoritative, rememberedChatAsks]);
 
   const closedOptsFor = (proj: string, sourceRef: string | undefined, summary: string | undefined) => {
     if (!sourceRef) return undefined;
@@ -165,24 +176,25 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     const members = chatAskMembersForView(view);
     const offerIndex = new Map<string, number>();
     const offers: ChatDecisionState[] = [];
-    for (const m of members) {
-      for (const raw of snapshots[m.agent.id] ?? []) {
-        const canonicalId = scopedChatAskId(raw.id, project);
-        const baseId = parseScopedChatAskId(canonicalId).baseId;
-        const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef, closedOptsFor(project, raw.sourceRef, raw.summary));
-        const answered = raw.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
-          allowLegacyBase: !ambiguousBaseIds.has(baseId),
-          sourceRef: raw.sourceRef,
-        });
-        const normalized = canonicalId === raw.id && answered === raw.answered ? raw : { ...raw, id: canonicalId, answered };
-        const existingIdx = offerIndex.get(canonicalId);
-        if (existingIdx != null) {
-          if (offers[existingIdx].answered && !normalized.answered) offers[existingIdx] = normalized;
-          continue;
-        }
-        offerIndex.set(canonicalId, offers.length);
-        offers.push(normalized);
+    const rawOffersForView = chatAsksAuthoritative
+      ? serverChatAsks.filter(entry => entry.projectId.toLowerCase() === project).map(entry => entry.offer)
+      : members.flatMap(m => snapshots[m.agent.id] ?? []);
+    for (const raw of rawOffersForView) {
+      const canonicalId = scopedChatAskId(raw.id, project);
+      const baseId = parseScopedChatAskId(canonicalId).baseId;
+      const closedMirror = isClosedMirrorRef(closedMirrorRefsByProject, project, raw.sourceRef, closedOptsFor(project, raw.sourceRef, raw.summary));
+      const answered = raw.answered || closedMirror || isDecisionDismissed(canonicalId, [], {
+        allowLegacyBase: !ambiguousBaseIds.has(baseId),
+        sourceRef: raw.sourceRef,
+      });
+      const normalized = canonicalId === raw.id && answered === raw.answered ? raw : { ...raw, id: canonicalId, answered };
+      const existingIdx = offerIndex.get(canonicalId);
+      if (existingIdx != null) {
+        if (offers[existingIdx].answered && !normalized.answered) offers[existingIdx] = normalized;
+        continue;
       }
+      offerIndex.set(canonicalId, offers.length);
+      offers.push(normalized);
     }
     for (const saved of rememberedChatAsks.values()) {
       if (saved.projectId.toLowerCase() !== project) continue;
@@ -224,7 +236,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     const extra = kinds.offer + kinds.attention;
     if (extra > 0) queueOnly.set(view.team.id, extra);
     projects.set(project, { offers, rows });
-    return members.map(m => <InboxChatDecisions key={m.agent.id} member={m} onChange={noteOffers} />);
+    return decisionsKnown && !chatAsksAuthoritative ? members.map(m => <InboxChatDecisions key={m.agent.id} member={m} onChange={noteOffers} />) : [];
   }) : [];
   for (const saved of rememberedChatAsks.values()) {
     const project = saved.projectId.toLowerCase();
@@ -256,14 +268,15 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       forgetAskSend(canonicalId);
     }
   }, [canDecide, forgettableKey, dismissedRev]);
-  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" });
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" && (!chatAsksAuthoritative || chatAsksOk), unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0 });
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;
+  const unreadable = canDecide ? decideCounts.unreadableCount : 0;
   useEffect(() => {
-    publishAttention(canDecide ? { total, counts } : null);
+    publishAttention(canDecide ? { total, counts, unreadable } : null);
   });
   useEffect(() => () => publishAttention(null), []);
-  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total };
+  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total, unreadable };
 }
 
 export function DirectionQueueSummary({ counts, projectId, onOpen }: {

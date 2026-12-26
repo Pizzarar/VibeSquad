@@ -41,6 +41,7 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
+import { collectOpenChatAsks, resetChatAskIndexForTest } from "./chat-asks.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -1757,6 +1758,7 @@ export function resetDecisionStateForTest() {
   postLimiter.reset?.();
   decisionAssistant.reset();
   decisionContext.reset();
+  resetChatAskIndexForTest();
 }
 
 /** Tests only: replace the context source (pass the createContextSource deps); returns it. No arg restores the default. */
@@ -2035,7 +2037,39 @@ export async function handleDecisionsList(req, res, ctx) {
     } catch (e) {
       console.warn(`[vibesquad] decisions assistant failed: ${e?.message ?? e}`);
     }
-    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, agentsOk, generatedAt: new Date(now).toISOString() });
+    // Open unlogged `vs:decision` chat asks across live eligible agents (owner-only, incremental JSONL index).
+    let chatAsks = [];
+    let chatAsksOk = agentsOk;
+    let chatAsksUnreadable = 0;
+    if (agentsOk) {
+      try {
+        const homeDir = ctx.homeDir ?? vsHome();
+        const resolvePredecessor = typeof backend?.fetchAgent === "function"
+          ? async (id) => (await backend.fetchAgent(id))?.agent ?? null
+          : typeof backend?.getAgent === "function"
+            ? async (id) => (await backend.getAgent(id)) ?? null
+            : null;
+        const collected = await collectOpenChatAsks({
+          teams,
+          agents,
+          homeDir,
+          now,
+          dismissedCards: loadUserSettings(homeDir).dismissedCards ?? [],
+          openDecisions: items,
+          ...(resolvePredecessor ? { resolvePredecessor } : {}),
+          ...(ctx.chatAskIndex ? { index: ctx.chatAskIndex } : {}),
+        });
+        chatAsks = collected.asks;
+        if (collected.degraded) chatAsksOk = false;
+        if (Number.isFinite(collected.unreadableCount) && collected.unreadableCount > 0) {
+          chatAsksUnreadable = Math.floor(collected.unreadableCount);
+        }
+      } catch (e) {
+        chatAsksOk = false;
+        console.warn(`[vibesquad] decisions chat-asks failed: ${e?.message ?? e}`);
+      }
+    }
+    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, chatAsks, chatAsksOk, chatAsksUnreadable, agentsOk, generatedAt: new Date(now).toISOString() });
   } catch (e) {
     console.warn(`[vibesquad] decisions list failed: ${e?.message ?? e}`);
     return sendJson(res, 500, { ok: false, error: "decisions list failed; see the server log" });

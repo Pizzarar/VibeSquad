@@ -1297,6 +1297,22 @@ html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-
   border: 1px solid var(--mock-chip-bg);
   background: var(--mock-chip-bg);
 }
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-decide .shell-v2-decide-count[data-unknown="true"],
+html[data-vibe="boring"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-decide .shell-v2-decide-count[data-unknown="true"],
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-phone-tabs .shell-v2-decide-count[data-unknown="true"] {
+  border-image: none;
+  border-color: #525866;
+  background: #525866;
+  color: #f3f4f6;
+}
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] .shell-v2-mock-decide .shell-v2-decide-count[data-unknown="true"],
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"][data-plain="1"] .shell-v2-mock-decide .shell-v2-decide-count[data-unknown="true"],
+html[data-vibe="boring"][data-theme="light"][data-skin="final-mock"] .shell-v2-phone-tabs .shell-v2-decide-count[data-unknown="true"] {
+  border-image: none;
+  border-color: #5e6673;
+  background: #5e6673;
+  color: #ffffff;
+}
 
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-spend {
   font-size: 13px;
