@@ -4752,3 +4752,84 @@ test("H1: watchedRefs and watchedScope return null on corrupt watches.json (even
     sb.cleanup();
   }
 });
+
+test("idea-3467: a snapshot discarded when an event arrives mid-read is retried soon (not 60s), without a tight loop", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    let reads = 0;
+    let engine;
+    const getAgent = async (ref) => {
+      reads++;
+      if (reads === 1) {
+        // Simulate a runner event arriving mid-read so the first snapshot is discarded.
+        clock.t += 100;
+        engine.onRunnerEvent(agentEv(ref, "running"));
+        return { id: ref, status: "running", labels: { role: "worker" } };
+      }
+      return { id: ref, status: "idle", labels: { role: "worker" } };
+    };
+    engine = createWatchEngine({
+      home: sb.home,
+      tmpdir: sb.tmp,
+      now: () => clock.t,
+      getAgent,
+      alive: () => false,
+      deliver: () => true,
+      retryMs: 0,
+    });
+    engine.start();
+    addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-mid" }] }, { home: sb.home, now: clock.t });
+    await engine.tick();
+    assert.equal(reads, 1, "first read ran and was discarded due to mid-read event");
+
+    // Immediate next tick (1s later) must NOT tight-loop.
+    clock.t += 1_000;
+    await engine.tick();
+    assert.equal(reads, 1, "must not tight-loop immediately after mid-read discard");
+
+    // Soon after (well under SNAP_REFRESH_MS = 60s), it retries.
+    clock.t += 5_000;
+    await engine.tick();
+    assert.equal(reads, 2, "discarded snapshot must be retried well before 60s");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3467: a mid-read input event that cleared lastSnap is not re-throttled on discard", async () => {
+  const sb = sandbox();
+  try {
+    const clock = { t: T0 };
+    let reads = 0;
+    let engine;
+    const getAgent = async (ref) => {
+      reads++;
+      if (reads === 1) {
+        clock.t += 100;
+        engine.onRunnerEvent({ kind: "timeline", type: "input", agentId: ref, ts: clock.t });
+        return { id: ref, status: "running", labels: { role: "worker" } };
+      }
+      return { id: ref, status: "idle", labels: { role: "worker" } };
+    };
+    engine = createWatchEngine({
+      home: sb.home,
+      tmpdir: sb.tmp,
+      now: () => clock.t,
+      getAgent,
+      alive: () => false,
+      deliver: () => true,
+      retryMs: 0,
+    });
+    engine.start();
+    addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-mid-in" }] }, { home: sb.home, now: clock.t });
+    await engine.tick();
+    assert.equal(reads, 1);
+
+    clock.t += 100;
+    await engine.tick();
+    assert.equal(reads, 2, "input-cleared lastSnap must stay deleted for immediate reread");
+  } finally {
+    sb.cleanup();
+  }
+});

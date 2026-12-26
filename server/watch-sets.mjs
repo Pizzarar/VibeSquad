@@ -51,6 +51,7 @@ export const FINAL_CAP = 1200;
 export const FINAL_TOTAL_CAP = 4000;
 const REPORTS_PER_AGENT = 20;
 const SNAP_REFRESH_MS = 60_000; // re-read a watched agent this often, so a missed runner event cannot hang the set
+const SNAP_RETRY_MS = 5_000; // idea-3467: after a mid-read event discards a snapshot, retry soon without a tight loop
 const LOSS_CONFIRM_MS = 10_000; // allow an in-place resume to get past the runner's transient lost state
 const BACKFILL_TAIL_BYTES = 4 * 1024 * 1024;
 /** A suite item with one of these refs (or none) matches any run; any other ref must equal the run's agentId. */
@@ -1460,7 +1461,15 @@ export function createWatchEngine({
           const a = await getAgent(ref);
           const readAt = now();
           const current = agents.get(ref);
-          if (current?.lastEventAt !== lastEventAt) continue; // a runner event arrived during the read
+          if (current?.lastEventAt !== lastEventAt) {
+            // idea-3467: a runner event arrived during the read, discarding this snapshot. Pull the refresh timer back so we
+            // reread soon instead of waiting SNAP_REFRESH_MS, without tight-looping; leave an entry cleared by an input event deleted.
+            if (lastSnap.has(ref) && refreshMs > SNAP_RETRY_MS) {
+              const retryStamp = readAt - refreshMs + SNAP_RETRY_MS;
+              if (retryStamp < (lastSnap.get(ref) ?? Infinity)) lastSnap.set(ref, retryStamp);
+            }
+            continue;
+          }
           // Only an authoritative not-found counts as missing. Preserve archive events so completed archived turns
           // still get their final-message read even if the runner has removed the record.
           const snapshot = a === null && !current?.archived ? { id: ref, status: "closed", lost: true } : a;
