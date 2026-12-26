@@ -99,7 +99,30 @@ const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toL
  * own record (from the runner, never entry text) is a lead or Buddy (current or former) of the item's Squad and lane. An
  * unknown agent (no record) closes nothing but its own asks.
  */
+const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
+const BUTTON_ONLY_CARD_TYPES = new Set(["owner-confirm"]);
+
+/**
+ * Hard security invariant (w2-chat-answer-names-card): button-only approval cards
+ * (kind === "action", waiver, sweep-apply, shared-main catch-up, remote-gui/remote-launch,
+ * proposal-authorize, pairing, owner-confirm) must never be treated as chat-answerable,
+ * annotated with `--closes`, or closed via chat / `vs log decision --closes`.
+ */
+export function isButtonOnlyDecision(item, rawEntry = null) {
+  if (!item || typeof item !== "object") return false;
+  if (item.buttonOnly === true) return true;
+  if (item.kind === "action" || Boolean(item.action)) return true;
+  if (typeof item.cardType === "string" && BUTTON_ONLY_CARD_TYPES.has(item.cardType.trim())) return true;
+  const refs = Array.isArray(rawEntry?.refs)
+    ? rawEntry.refs
+    : Array.isArray(item.refs)
+      ? item.refs
+      : [];
+  return refs.some((r) => typeof r === "string" && BUTTON_ONLY_REF_RE.test(r));
+}
+
 export function mayCloseItem(agentId, item, { byId, teams = [] } = {}) {
+  if (isButtonOnlyDecision(item)) return false;
   const who = String(agentId ?? "");
   if (!who) return false;
   if (who === String(item?.askerId ?? "")) return true;
@@ -205,6 +228,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
           continue;
         }
       }
+      const typed = typedMetaOf(e);
+      const buttonOnly = isButtonOnlyDecision({ kind: e.kind, action, ...typed }, e);
       const messagePrefix = `message:${e.agent}/`;
       const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
         typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
@@ -221,8 +246,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
+        ...(buttonOnly ? { buttonOnly: true } : {}),
         structured,
-        ...typedMetaOf(e),
+        ...typed,
         rawText: text,
         ts: tsOf(e.ts),
       });
@@ -242,8 +268,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
-      if (closedByAgent(c, closers, closeCtx)) continue;
-      if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
+      if (!c.buttonOnly && closedByAgent(c, closers, closeCtx)) continue;
+      if (!c.buttonOnly && (laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       if (c.action && startedActions.has(c.id)) c.actionStarted = true;
       if (c.action && failedActions.has(c.id)) c.actionFailed = true;
       items.push(c);
@@ -395,6 +421,8 @@ function slimNeedsYouEntry(e) {
       return null;
     }
   }
+  const buttonOnlyRefs = Array.isArray(e.refs) ? e.refs.map(String).filter((r) => BUTTON_ONLY_REF_RE.test(r)) : [];
+  const cardType = typeof e.cardType === "string" && BUTTON_ONLY_CARD_TYPES.has(e.cardType.trim()) ? e.cardType.trim() : undefined;
   return {
     type: e.type,
     agent: String(e.agent ?? ""),
@@ -402,6 +430,8 @@ function slimNeedsYouEntry(e) {
     ts: e.ts,
     text: String(e.text ?? ""),
     ...(action ? { kind: "action", action } : {}),
+    ...(cardType ? { cardType } : {}),
+    ...(buttonOnlyRefs.length ? { refs: buttonOnlyRefs } : {}),
   };
 }
 
@@ -941,18 +971,107 @@ export async function resolveLogClose({ caller, type, closes, teamId, backend, t
   let item;
   if (want === CLOSES_LAST) {
     // Newest first: items come oldest first, so the last of the caller's own is its newest open needs-you.
-    item = items.filter((i) => i.askerId === caller.id && inSquad(i)).at(-1);
+    // Button-only approval cards are never closed by `vs log decision --closes`.
+    item = items.filter((i) => i.askerId === caller.id && inSquad(i) && !isButtonOnlyDecision(i)).at(-1);
     if (!item) return { closed: false, reason: "you have no open needs-you" };
   } else {
     item = items.find((i) => i.id === want);
     if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
     if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
+    if (isButtonOnlyDecision(item)) {
+      return { id: item.id, closed: false, reason: "button-only approval cards cannot be closed by decision log; the owner must act on the Decision Desk" };
+    }
   }
   if (item.askerId === caller.id) return { id: item.id, closed: true, as: "asker" };
   const rec = (agents ?? []).find((a) => a?.id === caller.id);
   const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
   if (role === "lead" || role === "brainstorm") return { id: item.id, closed: true, as: role === "lead" ? "lead" : "buddy" };
   return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, may close it` };
+}
+
+// ---- w2-chat-answer-names-card: annotate owner chat with open non-action needs-you cards ----
+export const CHAT_OPEN_CARDS_MAX = 5;
+export const CHAT_OPEN_CARD_ASK_MAX = 140;
+
+/**
+ * Pure: open chat-answerable (non-button-only) needs-you cards relevant to `target`, newest first.
+ * Matches cards asked by `target` itself, plus any non-button-only open card in `target`'s lane when
+ * `target` is a non-retired lead or Buddy of that Squad and lane.
+ */
+export function chatAnswerableDecisionsForAgent(items, target, { teams = [] } = {}) {
+  if (!target?.id || !Array.isArray(items) || items.length === 0) return [];
+  const identity = resolveAgentIdentity(target, { teams, cwd: target.cwd });
+  if (identity.isOrphan || !identity.teamId) return [];
+  const isLaneCoordinator = !identity.isRetired && (identity.effectiveRole === "lead" || identity.effectiveRole === "brainstorm");
+  return items
+    .filter((item) => {
+      if (!item || !DECISION_ID_RE.test(String(item.id ?? "")) || isButtonOnlyDecision(item)) return false;
+      if (!sameText(item.squad, identity.teamId)) return false;
+      if (item.askerId === target.id) return true;
+      return isLaneCoordinator && sameText(item.lane, identity.laneId);
+    })
+    .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+}
+
+const cleanChatCardAsk = (raw, max) => {
+  const s = defangPromptFences(String(raw ?? ""))
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069"`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s.length > max ? `${s.slice(0, Math.max(1, max - 1))}…` : s;
+};
+
+/**
+ * Pure: compact footer naming each open chat-answerable card and its exact `vs log decision "<why>" --closes <id>` command.
+ * Button-only cards are filtered out again here as defense in depth. Returns "" when no eligible cards exist.
+ */
+export function formatOpenDecisionChatAnnotation(items, { maxCards = CHAT_OPEN_CARDS_MAX, askMax = CHAT_OPEN_CARD_ASK_MAX } = {}) {
+  const eligible = (Array.isArray(items) ? items : []).filter((i) => i && DECISION_ID_RE.test(String(i.id ?? "")) && !isButtonOnlyDecision(i));
+  if (eligible.length === 0) return "";
+  const cap = Math.max(1, Number(maxCards) || CHAT_OPEN_CARDS_MAX);
+  const shown = eligible.slice(0, cap);
+  const header = shown.length === 1
+    ? "[Decision Desk — open needs-you card in this lane]"
+    : "[Decision Desk — open needs-you cards in this lane]";
+  const intro = shown.length === 1
+    ? "If the owner's message above answers this card, close it with:"
+    : "If the owner's message above answers any of these cards, close each answered card with:";
+  const lines = [header, intro];
+  for (const item of shown) {
+    const ask = cleanChatCardAsk(item.ask || item.rawText || "", askMax);
+    const label = ask ? `"${ask}" ` : "";
+    lines.push(`- ${item.id}: ${label}-> \`vs log decision "<why>" --closes ${item.id}\``);
+  }
+  const extra = eligible.length - shown.length;
+  if (extra > 0) lines.push(`(+${extra} older open card${extra === 1 ? "" : "s"} not listed)`);
+  return lines.join("\n");
+}
+
+/**
+ * Annotates an owner chat message with open non-action needs-you card IDs and `--closes <id>` commands
+ * for `target`'s lane/context. Never annotates slash commands, empty text, or button-only approval cards.
+ */
+export async function annotateOwnerChatForOpenDecisions({ text, target, agents, teams = [], homeDir = vsHome(), now = Date.now(), maxCards = CHAT_OPEN_CARDS_MAX } = {}) {
+  const raw = String(text ?? "");
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("/") || !target?.id || !Array.isArray(teams) || teams.length === 0) return raw;
+  const identity = resolveAgentIdentity(target, { teams, cwd: target.cwd });
+  if (identity.isOrphan || !identity.teamId) return raw;
+  const teamRec = teams.find((t) => sameText(t?.id, identity.teamId));
+  if (!teamRec) return raw;
+  const roster = Array.isArray(agents) && agents.length ? agents : [target];
+  const open = await collectOpenDecisions({
+    teams,
+    selectedTeams: [teamRec],
+    agents: roster,
+    homeDir,
+    now,
+    maxItems: Infinity,
+    closedIds: new Set(closedHere.keys()),
+  });
+  const matched = chatAnswerableDecisionsForAgent(open, target, { teams });
+  const annotation = formatOpenDecisionChatAnnotation(matched, { maxCards });
+  return annotation ? `${raw}\n\n${annotation}` : raw;
 }
 
 // ---- C1 (docs/PLAN_DESK_DD_CHOICES.md): the asker's message as context ----
