@@ -16,7 +16,7 @@ import {
   resolveTeamAndLane,
 } from "./lead-handoff.mjs";
 import { listWatches } from "./watch-sets.mjs";
-import { appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
+import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
 import { COMPACTED_AT, compactBusy, compactNotAttempted, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 import { createWorkerContextGuard, lastAssistantMessage } from "./worker-context-guard.mjs";
@@ -55,6 +55,7 @@ export function startTokenWatcher({
   compactor,
   compactCrossing,
   briefWaitMs = BRIEF_WAIT_MS,
+  cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   workerGuard,
   baseHome,
   profilesPath,
@@ -192,7 +193,7 @@ export function startTokenWatcher({
 
   async function evaluateBuddy(agent) {
     let labels = agent.labels ?? {};
-    if (labels["vs.restarted-into"] || restarted.has(agent.id)) return;
+    if (labels["vs.restarted-into"] || restarted.has(agent.id) || cooldownTimers.has(agent.id)) return;
     const used = leadUsedTokens(agent);
     const { warnTokens, restartTokens } = getBuddyThresholds(agent);
     // K2c: one compaction attempt per crossing of the restart cap (re-armed under min(90%, 75%) = 75% of it, the one stage being
@@ -252,6 +253,11 @@ export function startTokenWatcher({
       // owner's message lost. The turn's end (idle upsert / turn_ended) re-evaluates. The snapshot can lag, so the runner's
       // status now decides too; an unreadable status keeps the snapshot's answer.
       const now = isMidTurn(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
+      if (now && (now.archivedAt || now.status === "closed" || now.labels?.["vs.restarted-into"] || effectiveAgentRole(now) !== "brainstorm")) {
+        clearCooldownTimer(agent.id);
+        restartWaiting.delete(agent.id);
+        return;
+      }
       if (isMidTurn(agent) || isMidTurn(now)) {
         restartWaiting.add(agent.id);
         return;
@@ -272,7 +278,11 @@ export function startTokenWatcher({
       briefPending.delete(agent.id);
       restartWaiting.delete(agent.id);
       restarted.add(agent.id);
-      await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
+      const res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
+      if (res?.skipped && res?.reason === "cooldown-active") {
+        restarted.delete(agent.id);
+        armCooldownTimer(agent.id, res.retryAfterMs);
+      }
       return;
     }
     if (used >= warnTokens && labels[WARN_LABEL] !== "1" && !warned.has(agent.id)) {
@@ -409,6 +419,27 @@ export function startTokenWatcher({
     t.unref?.();
     briefTimers.set(id, t);
   }
+  // Retry a Buddy whose auto-restart was skipped for lane cooldown once the remaining cooldown elapses.
+  const cooldownTimers = new Map();
+  function clearCooldownTimer(id) {
+    const t = cooldownTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      cooldownTimers.delete(id);
+    }
+  }
+  function armCooldownTimer(id, ms) {
+    clearCooldownTimer(id);
+    const delay = Math.max(10, Number.isFinite(ms) ? ms : cooldownRetryMs) + 50;
+    const t = setTimeout(() => {
+      cooldownTimers.delete(id);
+      const a = live.get(id);
+      if (!a || a.archivedAt || a.status === "closed" || effectiveAgentRole(a) !== "brainstorm" || a.labels?.["vs.restarted-into"]) return;
+      if (busy.has(id)) { restartWaiting.add(id); recheck.add(id); } else runEvaluate(a, "agent");
+    }, delay);
+    t.unref?.();
+    cooldownTimers.set(id, t);
+  }
 
   const stop = runner.subscribeEvents((ev) => {
     const agents =
@@ -423,6 +454,7 @@ export function startTokenWatcher({
       const gone = live.get(ev.agentId);
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
+      clearCooldownTimer(ev.agentId);
       if (gone) reviveCappedPredecessor(gone, true);
     }
     if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
@@ -439,6 +471,9 @@ export function startTokenWatcher({
     for (const agent of agents) {
       if (!agent?.id) continue;
       live.set(agent.id, agent);
+      if (agent.archivedAt || agent.status === "closed" || agent.labels?.["vs.restarted-into"] || effectiveAgentRole(agent) !== "brainstorm") {
+        clearCooldownTimer(agent.id);
+      }
       reviveCappedPredecessor(agent, false);
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
@@ -456,6 +491,8 @@ export function startTokenWatcher({
     noticeTimers.clear();
     for (const t of briefTimers.values()) clearTimeout(t);
     briefTimers.clear();
+    for (const t of cooldownTimers.values()) clearTimeout(t);
+    cooldownTimers.clear();
     return stop();
   };
   return { stop: stopAll, evaluate, coordinator: coord, workerGuard: workers };

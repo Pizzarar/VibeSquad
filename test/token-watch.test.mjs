@@ -1094,3 +1094,181 @@ test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rota
   assert.equal(r.sent.length, 0, "no nudge sent to Buddy or worker");
   assert.equal(r.created.length, 0, "no successor spawned for Buddy or worker");
 });
+
+test("w21-restart-retry: cooldown-active clears restarted mark, does not loop during cooldown, and retries once idle after cooldown", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  const calls = [];
+  let inCooldown = true;
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    baseHome: join(rootDir, "home"),
+    restartBuddy: async (body) => {
+      calls.push(body.agentId);
+      if (inCooldown) return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 60 };
+      return { ok: true, newAgentId: "rn-buddy-next" };
+    },
+  });
+  t.after(() => w.stop());
+
+  const b = { ...buddy("rn-buddy-cd"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+  r.agents.set(b.id, b);
+
+  // Over cap during cooldown -> skipped, mark cleared, timer armed.
+  r.usage(b.id, 160_000);
+  await tick();
+  assert.equal(calls.length, 1);
+
+  // Additional usage events during the cooldown must NOT loop restartBuddy.
+  r.usage(b.id, 165_000);
+  r.usage(b.id, 170_000);
+  await tick();
+  assert.equal(calls.length, 1, "must not loop restartBuddy while cooldown timer is armed");
+
+  // Cooldown ends while Buddy is idle with NO new usage event -> timer retries once and succeeds.
+  inCooldown = false;
+  await new Promise((res) => setTimeout(res, 160));
+  assert.equal(calls.length, 2, "timer must retry once cooldown ends even with no new usage event");
+
+  // Extra usage after successful restart must NOT restart twice.
+  r.usage(b.id, 180_000);
+  await tick();
+  assert.equal(calls.length, 2, "must not restart twice after retry succeeds");
+});
+
+test("w21-restart-retry: cooldown retry timer does not restart archived, replaced, asleep, mid-turn, or stopped Buddies", async (t) => {
+  const rootDir = makeRoot();
+
+  // 1) Archived before cooldown ends
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartBuddy: async () => {
+        calls.push(1);
+        return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-arch"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    b.archivedAt = new Date().toISOString();
+    r.emit({ kind: "agent", agent: { ...b } });
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "archived Buddy must not be retried");
+  }
+
+  // 2) Replaced (vs.restarted-into) before cooldown ends
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartBuddy: async () => {
+        calls.push(1);
+        return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-repl"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    b.labels["vs.restarted-into"] = "rn-b-new";
+    b.labels.role = "former-brainstorm";
+    r.emit({ kind: "agent", agent: { ...b, labels: { ...b.labels } } });
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "replaced Buddy must not be retried");
+  }
+
+  // 3) Put to sleep before cooldown ends
+  {
+    const r = makeRunner();
+    const calls = [];
+    let asleep = false;
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      isAsleep: () => asleep,
+      restartBuddy: async () => {
+        calls.push(1);
+        return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-sleep"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    asleep = true;
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "asleep Buddy must not be retried");
+  }
+
+  // 4) Mid-turn when cooldown ends: deferred until turn_ended, then restarted
+  {
+    const r = makeRunner();
+    const calls = [];
+    let inCooldown = true;
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartBuddy: async () => {
+        calls.push(1);
+        if (inCooldown) return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
+        return { ok: true, newAgentId: "rn-b-mt-next" };
+      },
+    });
+    t.after(() => w.stop());
+    const b = { ...buddy("rn-b-mt"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    inCooldown = false;
+    b.status = "running";
+    r.emit({ kind: "agent", agent: { ...b } });
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "mid-turn Buddy must not be restarted when cooldown ends");
+    b.status = "idle";
+    r.emit({ kind: "turn_ended", agentId: b.id, agent: { ...b } });
+    await tick();
+    assert.equal(calls.length, 2, "deferred mid-turn Buddy restarts once turn_ended arrives");
+  }
+
+  // 5) Shutdown clears timer
+  {
+    const r = makeRunner();
+    const calls = [];
+    const w = startTokenWatcher({
+      runner: r,
+      rootDir,
+      baseHome: join(rootDir, "home"),
+      restartBuddy: async () => {
+        calls.push(1);
+        return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
+      },
+    });
+    const b = { ...buddy("rn-b-stop"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    r.agents.set(b.id, b);
+    r.usage(b.id, 160_000);
+    await tick();
+    assert.equal(calls.length, 1);
+    w.stop();
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(calls.length, 1, "shutdown must clear cooldown retry timer");
+  }
+});

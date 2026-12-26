@@ -914,6 +914,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           skipped: true,
           reason: "cooldown-active",
           cause,
+          retryAfterMs: Math.max(0, cooldownMs - ageMs),
           oldAgentId: agentId,
           newAgentId: lastEntry.newAgentId,
           laneId,
