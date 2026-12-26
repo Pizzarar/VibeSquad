@@ -1588,7 +1588,7 @@ export function PhonePane(props: { project?: string; screenId?: string; artifact
     }
     if (practice?.state === "stop_failed") {
       return {
-        text: "Stop not confirmed, retry",
+        text: "Stop failed, retry",
         tone: "err",
         title: practiceOverlayError || undefined,
       };
