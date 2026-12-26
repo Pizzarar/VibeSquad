@@ -3538,9 +3538,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const bareLeadAlias = /^lead$/i.test(requestedProfileName);
         const bareBrainstormAlias = requestedProfileName.toLowerCase() === "brainstorm";
-        // idea-3109 r16 H1: only trusted callers (owner or Overlord) may pin a bare Lead alias via route override.
+        const leadSpawnBeforeRoleRoute = [explicitRole, titleRole, matchedProfile?.role, legacyProfileRole(requestedProfileName)?.role]
+          .includes("lead");
+        // idea-3109 r16 H1 / w22-lead-pin-gate M1: only trusted callers (owner or Overlord) may pin any spawn that becomes a Lead.
         const hasCoordinatorOverride = Boolean(routeOverride?.provider || routeOverride?.model) && (
-          bareBrainstormAlias || (bareLeadAlias && await leadPinTrustedNow())
+          bareLeadAlias
+            ? await leadPinTrustedNow()
+            : bareBrainstormAlias && (!leadSpawnBeforeRoleRoute || await leadPinTrustedNow())
         );
         const spawnRoles = requestedProfileName && (!profileMatch?.explicit || hasCoordinatorOverride) ? liveRoles(loadStoredProfiles()) : undefined;
         // idea-3109 r13 H2: Lead / One Chat routes like normal stakes on stakes=mechanical. The cheap tier walk
@@ -3968,10 +3972,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
-          const effectiveRoleOverride = bareLeadAlias && !await leadPinTrustedNow() ? null : routeOverride;
+          const leadGuardEarly = (leadSpawnBeforeRoleRoute || bareLeadAlias) && !reviewSpawn;
+          const effectiveRoleOverride = leadGuardEarly && !await leadPinTrustedNow() ? null : routeOverride;
           const found = roleNameHit(requestedProfileName, roles, { override: effectiveRoleOverride });
           if (found) {
-            const leadRolePinAllowed = found.key !== "lead" || await leadPinTrustedNow();
+            const leadGuardHere = (leadGuardEarly || found.key === "lead") && !reviewSpawn;
+            const leadRolePinAllowed = !leadGuardHere || await leadPinTrustedNow();
             const args = {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
@@ -3998,7 +4004,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
-            roleRoute = pinDirectRoute(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            const rawRoleRoute = roleSpawnProfile(requestedProfileName, args);
+            roleRoute = leadRolePinAllowed ? pinDirectRoute(rawRoleRoute, requestedProfileName, args) : rawRoleRoute;
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
               if (needsIndependent) for (const family of waits.writer) logReviewerIneligible(family, "refused");
