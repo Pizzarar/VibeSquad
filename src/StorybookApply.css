@@ -36,6 +36,17 @@
 }
 
 .sb-apply-backdrop {
+  --sb-panel: var(--surface-1, var(--panel, #181b24));
+  --sb-panel2: var(--surface-2, var(--panel-hi, #222634));
+  --sb-line: var(--border-strong, var(--line, #2e3446));
+  --sb-text: var(--text-1, var(--text, #eceff6));
+  --sb-text2: var(--text-2, var(--muted, #a8b0c0));
+  --sb-err-text: var(--st-err, #ffb4b4);
+  --sb-err-bg: var(--st-err-bg, rgba(235, 92, 92, 0.14));
+  --sb-err-line: color-mix(in srgb, var(--st-err, #eb5c5c) 45%, transparent);
+  --sb-warn-text: var(--st-attn, #f6cf7a);
+  --sb-warn-bg: var(--st-attn-bg, rgba(242, 184, 75, 0.08));
+  --sb-warn-line: color-mix(in srgb, var(--st-attn, #f2b84b) 45%, transparent);
   position: fixed;
   inset: 0;
   z-index: 60;
@@ -46,19 +57,28 @@
   background: rgba(8, 10, 16, 0.72);
 }
 
+:root[data-theme="light"] .sb-apply-backdrop {
+  --sb-err-text: var(--st-err, #9c123c);
+  --sb-warn-text: #754a00;
+}
+
 .sb-apply-modal {
   width: min(720px, 100%);
   max-height: calc(100dvh - 24px);
   display: flex;
   flex-direction: column;
-  background: var(--sb-panel, #181b24);
-  color: var(--sb-text, #eceff6);
-  border: 1px solid var(--sb-line, #2e3446);
+  background: var(--sb-panel);
+  color: var(--sb-text);
+  border: 1px solid var(--sb-line);
   border-radius: 10px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
+}
+
+.sb-apply-modal:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .sb-apply-head {
@@ -67,7 +87,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--sb-line, #2e3446);
+  border-bottom: 1px solid var(--sb-line);
 }
 
 .sb-apply-title {
@@ -80,7 +100,7 @@
   min-width: 32px;
   min-height: 32px;
   border-radius: 6px;
-  border: 1px solid var(--sb-line, #2e3446);
+  border: 1px solid var(--sb-line);
   background: transparent;
   color: inherit;
   font-size: 16px;
@@ -105,20 +125,32 @@
 .sb-apply-note {
   margin: 0;
   font-size: 12px;
-  color: var(--sb-text2, #a8b0c0);
+  color: var(--sb-text2);
 }
 
 .sb-apply-err {
   padding: 10px 12px;
   border-radius: 6px;
-  background: rgba(235, 92, 92, 0.14);
-  border: 1px solid rgba(235, 92, 92, 0.4);
-  color: #ffb4b4;
+  background: var(--sb-err-bg);
+  border: 1px solid var(--sb-err-line);
+  color: var(--sb-err-text);
   font-size: 13px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.sb-apply-err .sb-mbtn {
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
+  color: var(--sb-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .sb-apply-list {
@@ -133,16 +165,16 @@
 .sb-apply-item {
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--sb-line, #2e3446);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .sb-apply-item-skipped {
-  border-color: rgba(242, 184, 75, 0.4);
-  background: rgba(242, 184, 75, 0.08);
+  border-color: var(--sb-warn-line);
+  background: var(--sb-warn-bg);
 }
 
 .sb-apply-loc {
@@ -150,13 +182,13 @@
   flex-wrap: wrap;
   gap: 8px;
   font-size: 12px;
-  color: var(--sb-text2, #a8b0c0);
+  color: var(--sb-text2);
   word-break: break-word;
 }
 
 .sb-apply-file {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  color: var(--sb-text, #eceff6);
+  color: var(--sb-text);
 }
 
 .sb-apply-diff {
@@ -189,19 +221,19 @@
 .sb-apply-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--sb-text2, #a8b0c0);
+  color: var(--sb-text2);
 }
 
 .sb-apply-reason {
   font-size: 12px;
-  color: #f6cf7a;
+  color: var(--sb-warn-text);
 }
 
 .sb-apply-section-title {
   margin: 4px 0 0;
   font-size: 13px;
   font-weight: 600;
-  color: #f6cf7a;
+  color: var(--sb-warn-text);
 }
 
 .sb-apply-foot {
@@ -211,16 +243,16 @@
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 16px;
-  border-top: 1px solid var(--sb-line, #2e3446);
+  border-top: 1px solid var(--sb-line);
 }
 
 .sb-apply-foot .sb-btn {
   min-height: 36px;
   padding: 6px 14px;
   border-radius: 6px;
-  border: 1px solid var(--sb-line, #3a4258);
-  background: rgba(255, 255, 255, 0.06);
-  color: #eceff6;
+  border: 1px solid var(--sb-line);
+  background: var(--sb-panel2);
+  color: var(--sb-text);
   font-size: 13px;
   cursor: pointer;
 }

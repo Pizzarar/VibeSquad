@@ -283,4 +283,15 @@ test("sb-apply-to-game client: button gating, plain summaries, modal markup, and
   for (const m of applyCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
     assert.ok(Number(m[1]) >= 12, `font-size ${m[1]}px must be at least 12px`);
   }
+  // Light-theme contrast: error and skipped-reason text use theme variables, not fixed light-only hexes
+  assert.doesNotMatch(applyCss, /color:\s*#ffb4b4/i);
+  assert.doesNotMatch(applyCss, /color:\s*#f6cf7a/i);
+  assert.match(applyCss, /\.sb-apply-err\s*\{[^}]*color:\s*var\(--sb-err-text\)/);
+  assert.match(applyCss, /\.sb-apply-reason\s*\{[^}]*color:\s*var\(--sb-warn-text\)/);
+  assert.match(applyCss, /\.sb-apply-section-title\s*\{[^}]*color:\s*var\(--sb-warn-text\)/);
+  assert.match(applyCss, /:root\[data-theme="light"\]\s+\.sb-apply-backdrop/);
+  // Focus moves into the preview modal on open and returns to the trigger button on close
+  assert.match(tsx, /applyModalRef\.current\?\.focus\(\)/);
+  assert.match(tsx, /applyOpenBtnRef\.current\?\.focus\(\)/);
+  assert.match(tsx, /applyCancelBtnRef\.current\?\.focus\(\)/);
 });

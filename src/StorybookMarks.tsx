@@ -270,6 +270,10 @@ export function MarkBatch({ entities, label, m }: { entities: SbEntity[]; label?
 /** Session bar: branch, pending count, Save this review, Put edits into the game files, optional Mark seen, last error. */
 export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean }) {
   const [applyOpen, setApplyOpen] = useState(false);
+  const applyOpenBtnRef = useRef<HTMLButtonElement | null>(null);
+  const applyModalRef = useRef<HTMLDivElement | null>(null);
+  const applyCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasApplyOpenRef = useRef(false);
   const n = m.state.marks.length;
   const saved = m.state.pending ? `${m.state.pending} not saved yet` : "all saved";
   const errBlocked = hasSessionError(m.error, m.state);
@@ -290,6 +294,22 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
     const res = await m.confirmApply(digest);
     if (res) setApplyOpen(false);
   };
+
+  useEffect(() => {
+    if (applyOpen) {
+      wasApplyOpenRef.current = true;
+      applyModalRef.current?.focus();
+    } else if (wasApplyOpenRef.current) {
+      wasApplyOpenRef.current = false;
+      applyOpenBtnRef.current?.focus();
+    }
+  }, [applyOpen]);
+
+  useEffect(() => {
+    if (applyOpen && !m.applyBusy && document.activeElement === applyModalRef.current) {
+      applyCancelBtnRef.current?.focus();
+    }
+  }, [applyOpen, m.applyBusy]);
 
   useEffect(() => {
     if (!applyOpen) return;
@@ -327,6 +347,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
       {m.state.exists && <button type="button" className="sb-btn sb-mbtn-commit" data-testid="sb-end-session" disabled={m.busy || m.applyBusy || !m.state.pending} title="Saves your marks together in the review copy (not sent anywhere)" onClick={() => void m.commit()}>Save this review</button>}
       {m.state.exists && (
         <button
+          ref={applyOpenBtnRef}
           type="button"
           className="sb-btn sb-mbtn-apply"
           data-testid="sb-apply-open"
@@ -370,7 +391,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
       )}
       {applyOpen && typeof document !== "undefined" && createPortal(
         <div className="sb-apply-backdrop" data-testid="sb-apply-backdrop" onClick={(ev) => { if (ev.target === ev.currentTarget) closeApply(); }}>
-          <div className="sb-apply-modal" data-testid="sb-apply-modal" role="dialog" aria-modal="true" aria-label="Put edits into the game files">
+          <div ref={applyModalRef} tabIndex={-1} className="sb-apply-modal" data-testid="sb-apply-modal" role="dialog" aria-modal="true" aria-label="Put edits into the game files">
             <div className="sb-apply-head">
               <h3 className="sb-apply-title">Put edits into the game files</h3>
               <button type="button" className="sb-apply-close" data-testid="sb-apply-close" disabled={m.applyBusy} aria-label="Close preview" onClick={closeApply}>×</button>
@@ -453,7 +474,7 @@ export function MarksBar({ m, onMarkSeen, seenBusy, canMarkSeen }: { m: MarksApi
               )}
             </div>
             <div className="sb-apply-foot">
-              <button type="button" className="sb-btn" data-testid="sb-apply-cancel" disabled={m.applyBusy} onClick={closeApply}>Cancel</button>
+              <button ref={applyCancelBtnRef} type="button" className="sb-btn" data-testid="sb-apply-cancel" disabled={m.applyBusy} onClick={closeApply}>Cancel</button>
               <button
                 type="button"
                 className="sb-btn sb-apply-confirm"
