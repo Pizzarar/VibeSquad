@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   boardKind, pieceName, withoutDoubles, addMissingSlot, ASKED_TTL_MS, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadAskedSlots, loadMissingSlots, markSlotsAsked, mergeMissingSlots, parseMissingSlots,
-  otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId,
+  otherPrunableTakes, removeMissingSlot, saveMissingSlots, slotsWithoutArt, subjectTitle, switchTake, formatTakeChipLabel, takeLabel, takeLabels, unresolvedSlots, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId,
 } from "../src/darkroomBoard.ts";
 import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
 
@@ -36,6 +36,9 @@ test("disambiguates duplicate take labels without changing unique labels", () =>
   ];
   assert.deepEqual(takeLabels(takes.slice(0, 3)), ["Gemini #1", "Gemini #2", "Codex"]);
   assert.deepEqual(takeLabels(takes), ["Gemini #2", "Gemini #3", "Codex", "Gemini #1"]);
+  assert.equal(formatTakeChipLabel("r2", 1), "Take 2 · redo 2");
+  assert.equal(formatTakeChipLabel("r2 #1", 1), "Take 2 · redo 2 #1");
+  assert.equal(formatTakeChipLabel("Gemini #2", 1), "Gemini #2");
 });
 
 test("labels Cleanup choices with a short take name, version and size", () => {

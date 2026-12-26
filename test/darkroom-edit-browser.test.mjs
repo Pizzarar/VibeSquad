@@ -379,7 +379,8 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     await toolbar.getByLabel("Grid columns").fill("2");
     await toolbar.getByLabel("Grid rows").fill("2");
     assert.match(await page.getByTestId("dr-edit-slice-summary").textContent(), /2×2 grid · 4 slices/);
-    assert.equal(await page.locator(".dr-edit-grid line").count(), 2, "2x2 grid draws 1 vertical + 1 horizontal divider");
+    assert.equal(await page.locator(".dr-edit-grid line:not(.dr-edit-grid-outline)").count(), 2, "2x2 grid draws 1 vertical + 1 horizontal divider");
+    assert.equal(await page.locator(".dr-edit-grid line.dr-edit-grid-outline").count(), 2, "2x2 grid draws dark outline under each divider");
     await page.screenshot({ path: join(shotsDir, "dark-slice-1920x1080.png") });
     await toolbar.locator(".dr-edit-save").click();
     await page.getByRole("status").filter({ hasText: "4 slices" }).waitFor();
@@ -406,6 +407,401 @@ test("Darkroom Fix picture toolbar: crop, resize, cutout preview + eyedropper, s
     await page.getByTestId("dr-fix-picture-btn").click();
     await page.getByTestId("dr-edit-toolbar").waitFor();
     await page.screenshot({ path: join(shotsDir, "light-crop-1920x1080.png") });
+
+    assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
+  });
+});
+
+function makeLightSprite(w = 64, h = 64) {
+  const png = new PNG({ width: w, height: h });
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (w * y + x) << 2;
+      const border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+      const cross = Math.abs(x - w / 2) < 4 || Math.abs(y - h / 2) < 4;
+      const color = border
+        ? [225, 222, 232, 255]
+        : cross
+          ? [190, 210, 225, 255]
+          : [250, 249, 252, 255];
+      png.data[i] = color[0];
+      png.data[i + 1] = color[1];
+      png.data[i + 2] = color[2];
+      png.data[i + 3] = color[3];
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+const lightSpritePng = makeLightSprite(64, 64);
+
+function boxesOverlap(a, b, tolerance = 0.5) {
+  return (
+    a.x + tolerance < b.x + b.width
+    && a.x + a.width - tolerance > b.x
+    && a.y + tolerance < b.y + b.height
+    && a.y + a.height - tolerance > b.y
+  );
+}
+
+test("Darkroom Fix picture 390px phone touch targets, no overflow, handle hit areas, outlines, and dark+light shots", { skip }, async (t) => {
+  mkdirSync(shotsDir, { recursive: true });
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "rn-lead", title: "Overlord", provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: "/fixture/Studio", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+  ];
+  const items = [
+    {
+      source: "generated",
+      path: "darkroom/edits/demo_badge.png",
+      name: "demo_badge.png",
+      ext: "png",
+      size: lightSpritePng.length,
+      modifiedAt: "2026-12-26T01:00:00Z",
+      lane: "darkroom",
+      unit: "edits",
+      file: "demo_badge.png",
+      verdict: "NEEDS_REVIEW",
+    },
+    {
+      source: "generated",
+      path: "darkroom/edits/demo_sheet.png",
+      name: "demo_sheet.png",
+      ext: "png",
+      size: sheetPng.length,
+      modifiedAt: "2026-12-26T01:00:00Z",
+      lane: "darkroom",
+      unit: "edits",
+      file: "demo_sheet.png",
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const errors = [];
+    const { page } = await openPage({
+      label: "darkroom-edit-phone",
+      url: null,
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/__vibesquad/files") {
+          return route.fulfill({ json: { cwd: "/fixture/Studio", files: [], truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({
+            json: {
+              items,
+              total: items.length,
+              offset: 0,
+              limit: 1000,
+              hasMore: false,
+              nextOffset: null,
+              counts: { generated: items.length, scratch: 0, repoScratch: 0 },
+              verdicts: {},
+              truncated: false,
+              skippedFolders: [],
+            },
+          });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          const path = url.searchParams.get("path") ?? "";
+          if (path.includes("sheet")) return route.fulfill({ contentType: "image/png", body: sheetPng });
+          return route.fulfill({ contentType: "image/png", body: lightSpritePng });
+        }
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        return route.continue();
+      }),
+      defaultTimeout: 15_000,
+    });
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    const assertPhoneFitAndTouch = async (mode) => {
+      const dims = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        smallControls: [...document.querySelectorAll('.dr-edit-bar button, .dr-edit-bar input[type="number"], .dr-edit-bar input[type="text"]')]
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return { tag: el.tagName, text: (el.textContent || el.getAttribute("aria-label") || "").trim(), h: r.height, w: r.width };
+          })
+          .filter((item) => item.w > 0 && item.h > 0 && item.h < 43.5),
+      }));
+      assert.ok(dims.scrollWidth <= dims.innerWidth, `${mode}: horizontal overflow (${dims.scrollWidth} > ${dims.innerWidth})`);
+      assert.deepEqual(dims.smallControls, [], `${mode}: controls shorter than 44px: ${JSON.stringify(dims.smallControls)}`);
+    };
+
+    const setTheme = async (theme) => {
+      await page.evaluate((next) => {
+        document.documentElement.setAttribute("data-theme", next);
+      }, theme);
+    };
+
+    const openAsset = async (fileName) => {
+      await page.getByTestId("dr-browse-card").filter({ hasText: fileName }).locator(".dr-browse-tile").dblclick();
+      await page.getByTestId("darkroom-stage").waitFor();
+      await page.getByTestId("dr-fix-picture-btn").waitFor();
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('[data-testid="dr-fix-picture-btn"]');
+        return btn && !btn.hasAttribute("disabled");
+      });
+    };
+
+    await page.goto(`${baseUrl}/?team=${project.id}&dr=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "Review pile" }).click();
+    await page.getByTestId("dr-browse").waitFor();
+    await openAsset("demo_badge.png");
+    await page.getByTestId("dr-fix-picture-btn").click();
+    const toolbar = page.getByTestId("dr-edit-toolbar");
+    await toolbar.waitFor();
+
+    // Crop mode (dark + light), dark outline present, 44px hit area on normal crop
+    await toolbar.getByLabel("Crop X").fill("8");
+    await toolbar.getByLabel("Crop Y").fill("8");
+    await toolbar.getByLabel("Crop width").fill("48");
+    await toolbar.getByLabel("Crop height").fill("48");
+    await assertPhoneFitAndTouch("crop");
+    assert.equal(await page.locator(".dr-edit-crop-rect-outline").count(), 1, "Crop outline stroke visible on light pictures");
+    const seHit = await page.locator('.dr-edit-crop-hit[data-handle-hit="se"]').boundingBox();
+    assert.ok(seHit && seHit.width >= 43 && seHit.height >= 43, `Expected ~44px crop hit area, got ${JSON.stringify(seHit)}`);
+    await page.screenshot({ path: join(shotsDir, "phone-dark-crop-390x844.png") });
+    await setTheme("light");
+    await assertPhoneFitAndTouch("crop-light");
+    await page.screenshot({ path: join(shotsDir, "phone-light-crop-390x844.png") });
+    await setTheme("dark");
+
+    // Small crop (8x8): adjacent handle hit areas must not overlap/swallow each other
+    await toolbar.getByLabel("Crop width").fill("8");
+    await toolbar.getByLabel("Crop height").fill("8");
+    const hitBoxes = await page.locator(".dr-edit-crop-hit").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { id: el.getAttribute("data-handle-hit"), x: r.x, y: r.y, width: r.width, height: r.height };
+      }),
+    );
+    for (let i = 0; i < hitBoxes.length; i++) {
+      for (let j = i + 1; j < hitBoxes.length; j++) {
+        assert.equal(
+          boxesOverlap(hitBoxes[i], hitBoxes[j]),
+          false,
+          `Small crop hit areas overlap: ${hitBoxes[i].id} and ${hitBoxes[j].id} (${JSON.stringify(hitBoxes[i])} vs ${JSON.stringify(hitBoxes[j])})`,
+        );
+      }
+    }
+
+    // Resize mode (dark + light)
+    await toolbar.getByRole("tab", { name: "Resize" }).click();
+    await assertPhoneFitAndTouch("resize");
+    await page.screenshot({ path: join(shotsDir, "phone-dark-resize-390x844.png") });
+    await setTheme("light");
+    await assertPhoneFitAndTouch("resize-light");
+    await page.screenshot({ path: join(shotsDir, "phone-light-resize-390x844.png") });
+    await setTheme("dark");
+
+    // Cut background mode (dark + light)
+    await toolbar.getByRole("tab", { name: "Cut background" }).click();
+    await page.getByTestId("dr-edit-cutout-canvas").waitFor();
+    await assertPhoneFitAndTouch("cutout");
+    await page.screenshot({ path: join(shotsDir, "phone-dark-cutout-390x844.png") });
+    await setTheme("light");
+    await assertPhoneFitAndTouch("cutout-light");
+    await page.screenshot({ path: join(shotsDir, "phone-light-cutout-390x844.png") });
+    await setTheme("dark");
+
+    // Slice mode on sheet (dark + light), dark outline present
+    await page.getByRole("button", { name: "← Board" }).click();
+    await page.getByTestId("dr-browse").waitFor();
+    await openAsset("demo_sheet.png");
+    await page.getByTestId("dr-fix-picture-btn").click();
+    await toolbar.getByRole("tab", { name: "Slice sheet" }).click();
+    assert.ok((await page.locator(".dr-edit-grid-outline").count()) >= 3, "Slice grid outline strokes visible on light pictures");
+    await assertPhoneFitAndTouch("slice");
+    await page.screenshot({ path: join(shotsDir, "phone-dark-slice-390x844.png") });
+    await setTheme("light");
+    await assertPhoneFitAndTouch("slice-light");
+    await page.screenshot({ path: join(shotsDir, "phone-light-slice-390x844.png") });
+
+    assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
+  });
+});
+
+test("Darkroom redo-arrived: New pill on board and take strip, Take N · redo N label, scroll without stealing focus, clears when opened", { skip }, async (t) => {
+  mkdirSync(shotsDir, { recursive: true });
+  const now = new Date().toISOString();
+  const agents = [
+    {
+      id: "rn-lead", title: "Overlord", provider: "fixture", model: null, status: "idle",
+      labels: { team: project.id, lane: project.id, role: "lead" },
+      cwd: "/fixture/Studio", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
+    },
+  ];
+  let items = [
+    {
+      source: "generated",
+      path: "darkroom/edits/demo_crate.png",
+      name: "demo_crate.png",
+      ext: "png",
+      size: spritePng.length,
+      modifiedAt: "2026-12-26T01:00:00Z",
+      lane: "darkroom",
+      unit: "edits",
+      file: "demo_crate.png",
+      kind: "prop",
+      verdict: "NEEDS_REVIEW",
+    },
+  ];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const errors = [];
+    const { page } = await openPage({
+      label: "darkroom-redo-arrived",
+      url: null,
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: `localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));`,
+      routes: (context) => context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+        if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+        if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (url.pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+        }
+        if (url.pathname === "/__vibesquad/files") {
+          return route.fulfill({ json: { cwd: "/fixture/Studio", files: [], truncated: false } });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/generated") {
+          return route.fulfill({
+            json: {
+              items,
+              total: items.length,
+              offset: 0,
+              limit: 1000,
+              hasMore: false,
+              nextOffset: null,
+              counts: { generated: items.length, scratch: 0, repoScratch: 0 },
+              verdicts: {},
+              truncated: false,
+              skippedFolders: [],
+            },
+          });
+        }
+        if (url.pathname === "/__vibesquad/darkroom/asset") {
+          const path = url.searchParams.get("path") ?? "";
+          if (path.includes("_v2")) return route.fulfill({ contentType: "image/png", body: sheetPng });
+          if (path.includes("_v3")) return route.fulfill({ contentType: "image/png", body: lightSpritePng });
+          return route.fulfill({ contentType: "image/png", body: spritePng });
+        }
+        if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { entries: [], hasOlder: false } });
+        return route.continue();
+      }),
+      defaultTimeout: 15_000,
+    });
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    await page.goto(`${baseUrl}/?team=${project.id}&dr=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.locator(".dr-mock-tile", { hasText: "Demo Crate" }).waitFor();
+
+    // Ask for a redo from the board, focus a text field, then land an exact redo return.
+    await page.locator(".dr-mock-aside").getByRole("button", { name: "New take", exact: true }).click();
+    await page.getByRole("button", { name: "Send request", exact: true }).click();
+    await page.locator(".dr-mock-take-waiting").waitFor();
+
+    // Re-open the tweak text box to prove arrival scrolling never steals focus from a text field.
+    await page.locator(".dr-mock-aside").getByRole("button", { name: "New take", exact: true }).click();
+    const tweakInput = page.locator(".dr-mock-tweak-form input[aria-label='Optional take tweak']");
+    await tweakInput.focus();
+    const hadInputFocus = await tweakInput.evaluate((el) => document.activeElement === el);
+    assert.equal(hadInputFocus, true);
+
+    items = [
+      ...items,
+      {
+        source: "generated",
+        path: "darkroom/edits/demo_crate_v2.png",
+        name: "demo_crate_v2.png",
+        ext: "png",
+        size: sheetPng.length,
+        modifiedAt: new Date().toISOString(),
+        lane: "darkroom",
+        unit: "edits",
+        file: "demo_crate_v2.png",
+        kind: "prop",
+        round: 2,
+        parentTake: "generated:darkroom/edits/demo_crate.png",
+        verdict: "NEEDS_REVIEW",
+      },
+    ];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.locator(".dr-mock-tile-wrap[data-new-take='true'] .dr-new-take-pill", { hasText: "New" }).waitFor();
+    await page.locator(".dr-mock-take[data-new-take='true'] .dr-new-take-pill", { hasText: "New" }).waitFor();
+    assert.equal(await tweakInput.evaluate((el) => document.activeElement === el), true, "New take scroll must not steal focus from text input");
+    await page.locator(".dr-mock-take", { hasText: /Take \d+ · redo 2/ }).waitFor();
+
+    await page.screenshot({ path: join(shotsDir, "desktop-redo-arrived-board-1440x900.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(shotsDir, "phone-redo-arrived-board-390x844.png") });
+
+    // Clicking the new take clears the New pill.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator(".dr-mock-take[data-new-take='true']").click();
+    assert.equal(await page.locator(".dr-new-take-pill").count(), 0, "Opening new take clears New pill");
+
+    // Open stage on demo_crate_v2, request a redo from the stage, land exact v3 (round 3).
+    await page.getByRole("button", { name: "Say what’s off", exact: true }).click();
+    await page.getByTestId("darkroom-stage").waitFor();
+    await page.getByRole("button", { name: "↻ New Take", exact: true }).click();
+    await page.locator(".dr-take-strip .dr-waiting-badge").waitFor();
+
+    items = [
+      ...items,
+      {
+        source: "generated",
+        path: "darkroom/edits/demo_crate_v3.png",
+        name: "demo_crate_v3.png",
+        ext: "png",
+        size: lightSpritePng.length,
+        modifiedAt: new Date().toISOString(),
+        lane: "darkroom",
+        unit: "edits",
+        file: "demo_crate_v3.png",
+        kind: "prop",
+        round: 3,
+        parentTake: "generated:darkroom/edits/demo_crate_v2.png",
+        verdict: "NEEDS_REVIEW",
+      },
+    ];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.locator(".dr-take-strip button[data-new-take='true'] .dr-new-take-pill", { hasText: "New" }).waitFor();
+    await page.locator(".dr-take-strip button", { hasText: /Take \d+ · redo 3/ }).waitFor();
+
+    await page.screenshot({ path: join(shotsDir, "desktop-redo-arrived-strip-1440x900.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".dr-take-strip button[data-new-take='true']").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotsDir, "phone-redo-arrived-strip-390x844.png") });
+
+    // Returning to board clears the New pill after viewing the arrived take on stage.
+    await page.getByRole("button", { name: "← Board" }).click();
+    await page.locator(".dr-mock-groups").waitFor();
+    assert.equal(await page.locator(".dr-new-take-pill").count(), 0, "Returning from viewed new take clears New pill");
 
     assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join("; ")}`);
   });

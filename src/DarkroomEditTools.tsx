@@ -82,16 +82,35 @@ function parseIntInput(raw: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-const CROP_HANDLES: ReadonlyArray<{ id: CropHandle; label: string; x: (r: CropRect) => number; y: (r: CropRect) => number; cursor: string }> = [
-  { id: "nw", label: "Resize top-left", x: (r) => r.x, y: (r) => r.y, cursor: "nwse-resize" },
-  { id: "n", label: "Resize top", x: (r) => r.x + r.width / 2, y: (r) => r.y, cursor: "ns-resize" },
-  { id: "ne", label: "Resize top-right", x: (r) => r.x + r.width, y: (r) => r.y, cursor: "nesw-resize" },
-  { id: "e", label: "Resize right", x: (r) => r.x + r.width, y: (r) => r.y + r.height / 2, cursor: "ew-resize" },
-  { id: "se", label: "Resize bottom-right", x: (r) => r.x + r.width, y: (r) => r.y + r.height, cursor: "nwse-resize" },
-  { id: "s", label: "Resize bottom", x: (r) => r.x + r.width / 2, y: (r) => r.y + r.height, cursor: "ns-resize" },
-  { id: "sw", label: "Resize bottom-left", x: (r) => r.x, y: (r) => r.y + r.height, cursor: "nesw-resize" },
-  { id: "w", label: "Resize left", x: (r) => r.x, y: (r) => r.y + r.height / 2, cursor: "ew-resize" },
+const CROP_HANDLES: ReadonlyArray<{ id: CropHandle; label: string; corner: boolean; x: (r: CropRect) => number; y: (r: CropRect) => number; cursor: string }> = [
+  { id: "n", label: "Resize top", corner: false, x: (r) => r.x + r.width / 2, y: (r) => r.y, cursor: "ns-resize" },
+  { id: "e", label: "Resize right", corner: false, x: (r) => r.x + r.width, y: (r) => r.y + r.height / 2, cursor: "ew-resize" },
+  { id: "s", label: "Resize bottom", corner: false, x: (r) => r.x + r.width / 2, y: (r) => r.y + r.height, cursor: "ns-resize" },
+  { id: "w", label: "Resize left", corner: false, x: (r) => r.x, y: (r) => r.y + r.height / 2, cursor: "ew-resize" },
+  { id: "nw", label: "Resize top-left", corner: true, x: (r) => r.x, y: (r) => r.y, cursor: "nwse-resize" },
+  { id: "ne", label: "Resize top-right", corner: true, x: (r) => r.x + r.width, y: (r) => r.y, cursor: "nesw-resize" },
+  { id: "se", label: "Resize bottom-right", corner: true, x: (r) => r.x + r.width, y: (r) => r.y + r.height, cursor: "nwse-resize" },
+  { id: "sw", label: "Resize bottom-left", corner: true, x: (r) => r.x, y: (r) => r.y + r.height, cursor: "nesw-resize" },
 ];
+
+const COARSE_OR_NARROW_QUERY = "(pointer: coarse), (max-width: 860px)";
+
+function useCoarseOrNarrow(): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(COARSE_OR_NARROW_QUERY).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(COARSE_OR_NARROW_QUERY);
+    const update = () => setMatches(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+  return matches;
+}
 
 export function DarkroomEditToolbar({
   cwd,
@@ -592,11 +611,16 @@ export function DarkroomEditOverlay({
     }
   };
 
-  const handleSize = Math.min(image.width, image.height, 12 / Math.max(0.05, transform.scale));
+  const isTouchOrNarrow = useCoarseOrNarrow();
+  const scale = Math.max(0.05, transform.scale);
+  const handleSize = Math.min(image.width, image.height, 12 / scale);
   const half = handleSize / 2;
+  const targetHitPx = isTouchOrNarrow ? 44 : 18;
   const sliceGrid = state.mode === "slice" ? computeSliceGrid(image, gridSpecFromState(state), state.skipEmpty) : null;
   const resizeResult = state.mode === "resize" ? computeWholePixelResize(image, state.resizeWidth, state.resizeHeight) : null;
   const { x, y, width, height } = state.crop;
+  const hitW = Math.min(targetHitPx, Math.max(12, (width * scale) / 2 - 1)) / scale;
+  const hitH = Math.min(targetHitPx, Math.max(12, (height * scale) / 2 - 1)) / scale;
 
   const maskPath = `M0,0 H${image.width} V${image.height} H0 Z M${x},${y} V${y + height} H${x + width} V${y} Z`;
 
@@ -633,6 +657,14 @@ export function DarkroomEditOverlay({
           <g>
             <path className="dr-edit-crop-mask" d={maskPath} fillRule="evenodd" />
             <rect
+              className="dr-edit-crop-rect-outline"
+              x={x}
+              y={y}
+              width={width}
+              height={height}
+              vectorEffect="non-scaling-stroke"
+            />
+            <rect
               className="dr-edit-crop-rect dr-edit-interactive"
               x={x}
               y={y}
@@ -645,29 +677,49 @@ export function DarkroomEditOverlay({
               onPointerUp={endCropDrag}
               onPointerCancel={endCropDrag}
             />
-            {CROP_HANDLES.map((handle) => (
-              <rect
-                key={handle.id}
-                className="dr-edit-crop-handle dr-edit-interactive"
-                data-handle={handle.id}
-                aria-label={handle.label}
-                x={handle.x(state.crop) - half}
-                y={handle.y(state.crop) - half}
-                width={handleSize}
-                height={handleSize}
-                vectorEffect="non-scaling-stroke"
-                style={{ cursor: handle.cursor }}
-                onPointerDown={(e) => startCropDrag(e, handle.id)}
-                onPointerMove={moveCropDrag}
-                onPointerUp={endCropDrag}
-                onPointerCancel={endCropDrag}
-              />
-            ))}
+            {CROP_HANDLES.map((handle) => {
+              const hx = handle.x(state.crop);
+              const hy = handle.y(state.crop);
+              return (
+                <g key={handle.id}>
+                  <rect
+                    className="dr-edit-crop-handle"
+                    data-handle={handle.id}
+                    x={hx - half}
+                    y={hy - half}
+                    width={handleSize}
+                    height={handleSize}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <rect
+                    className="dr-edit-crop-hit dr-edit-interactive"
+                    data-handle-hit={handle.id}
+                    aria-label={handle.label}
+                    x={hx - hitW / 2}
+                    y={hy - hitH / 2}
+                    width={hitW}
+                    height={hitH}
+                    style={{ cursor: handle.cursor }}
+                    onPointerDown={(e) => startCropDrag(e, handle.id)}
+                    onPointerMove={moveCropDrag}
+                    onPointerUp={endCropDrag}
+                    onPointerCancel={endCropDrag}
+                  />
+                </g>
+              );
+            })}
           </g>
         )}
 
         {state.mode === "slice" && sliceGrid && (
           <g className={sliceGrid.valid ? "dr-edit-grid" : "dr-edit-grid dr-edit-grid-invalid"}>
+            <rect x={0} y={0} width={image.width} height={image.height} className="dr-edit-grid-outline dr-edit-grid-outline-border" vectorEffect="non-scaling-stroke" />
+            {sliceGrid.linesX.map((lx) => (
+              <line key={`xo-${lx}`} x1={lx} y1={0} x2={lx} y2={image.height} className="dr-edit-grid-outline" vectorEffect="non-scaling-stroke" />
+            ))}
+            {sliceGrid.linesY.map((ly) => (
+              <line key={`yo-${ly}`} x1={0} y1={ly} x2={image.width} y2={ly} className="dr-edit-grid-outline" vectorEffect="non-scaling-stroke" />
+            ))}
             <rect x={0} y={0} width={image.width} height={image.height} className="dr-edit-grid-border" vectorEffect="non-scaling-stroke" />
             {sliceGrid.linesX.map((lx) => (
               <line key={`x-${lx}`} x1={lx} y1={0} x2={lx} y2={image.height} vectorEffect="non-scaling-stroke" />

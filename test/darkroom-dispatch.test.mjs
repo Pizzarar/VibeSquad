@@ -244,7 +244,14 @@ test("active redo arrival matching and auto-select merge keep earlier takes inta
   };
   const resolved = resolveActiveRedos([redo, pendingRedo], [baseTake, exactTake]);
   assert.deepEqual(resolved.waiting, [pendingRedo]);
-  assert.deepEqual(resolved.arrived, [{ redo, take: exactTake }]);
+  assert.deepEqual(resolved.arrived, [{ redo, take: exactTake, exact: true }]);
+
+  // Fallback: a metadata-less take arriving for the same subject card clears waiting without exact highlight.
+  const legacyTake = { path: "art/other-case/knight_v3.png", manifest: { source: "generated" } };
+  const subjectCards = [{ id: "hero-knight", takes: [baseTake, legacyTake] }];
+  const fallbackResolved = resolveActiveRedos([redo, pendingRedo], [baseTake, legacyTake], subjectCards);
+  assert.deepEqual(fallbackResolved.waiting, [pendingRedo]);
+  assert.deepEqual(fallbackResolved.arrived, [{ redo, take: legacyTake, exact: false }]);
 
   // Merging the arrived take appends it without dropping earlier takes or duplicating.
   const merged = mergeArrivedTakeKeys(["generated:art/hero/knight.png"], "generated:art/hero/knight_v2.png");

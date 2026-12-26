@@ -269,8 +269,48 @@ html:root .dr-root .dr-manifest button.dr-promotion {
   inset-inline-start: 6px;
   pointer-events: none;
 }
-.dr-take-strip button[data-new-take="true"] {
+.dr-take-strip button[data-new-take="true"],
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take[data-new-take="true"] {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--dr-active) 55%, transparent);
+}
+.dr-new-take-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dr-active);
+  color: #0b1616;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1.4;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-new-take-pill,
+html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-new-take-pill {
+  color: #ffffff;
+}
+.dr-board-art .dr-new-take-pill {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-start: 6px;
+  z-index: 2;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-stage { position: relative; }
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-tile-stage .dr-new-take-pill {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-start: 6px;
+  z-index: 2;
+}
+html[data-skin="final-mock"] .dr-root.dr-mock-root .dr-mock-take-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 .dr-board-art { position: relative; }
 html:root .dr-root button.dr-board-open {
@@ -1463,6 +1503,11 @@ html[data-skin="final-mock"][data-theme="light"] .dr-root.dr-mock-root .dr-edit-
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 10px;
+  min-width: 0;
+}
+.dr-edit-controls {
+  min-width: 0;
+  align-items: center;
 }
 .dr-edit-head {
   justify-content: space-between;
@@ -1613,12 +1658,21 @@ html:root .dr-root .dr-edit-bar button.dr-edit-save:disabled {
   overflow: visible;
   pointer-events: none;
 }
+.dr-edit-interactive {
+  touch-action: none;
+}
 .dr-edit-eyedropper {
   pointer-events: all;
   cursor: crosshair;
 }
 .dr-edit-crop-mask {
   fill: rgba(10, 6, 20, 0.58);
+  pointer-events: none;
+}
+.dr-edit-crop-rect-outline {
+  fill: none;
+  stroke: rgba(10, 6, 20, 0.92);
+  stroke-width: 4;
   pointer-events: none;
 }
 .dr-edit-crop-rect {
@@ -1631,8 +1685,22 @@ html:root .dr-root .dr-edit-bar button.dr-edit-save:disabled {
 .dr-edit-crop-handle {
   fill: #4ff4e4;
   stroke: #140c26;
-  stroke-width: 1.5;
+  stroke-width: 2;
+  pointer-events: none;
+}
+.dr-edit-crop-hit {
+  fill: transparent;
   pointer-events: all;
+}
+.dr-edit-grid rect.dr-edit-grid-outline,
+.dr-edit-grid line.dr-edit-grid-outline {
+  fill: none;
+  stroke: rgba(10, 6, 20, 0.9);
+  stroke-width: 3.5;
+  stroke-dasharray: none;
+}
+.dr-edit-grid rect.dr-edit-grid-outline-border {
+  stroke-width: 4;
 }
 .dr-edit-grid rect,
 .dr-edit-grid line {
@@ -1648,6 +1716,48 @@ html:root .dr-root .dr-edit-bar button.dr-edit-save:disabled {
 .dr-edit-grid-invalid rect,
 .dr-edit-grid-invalid line {
   stroke: #ff68a8;
+}
+.dr-edit-grid-invalid rect.dr-edit-grid-outline,
+.dr-edit-grid-invalid line.dr-edit-grid-outline {
+  stroke: rgba(10, 6, 20, 0.9);
+}
+@media (pointer: coarse), (max-width: 860px) {
+  .dr-edit-bar {
+    max-height: 44vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px 10px;
+  }
+  html:root .dr-root .dr-edit-bar :is(button, input[type="number"], input[type="text"]) {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .dr-edit-color-field input[type="color"] {
+    width: 44px;
+    height: 44px;
+  }
+  .dr-edit-check {
+    min-height: 44px;
+    padding: 0 4px;
+  }
+  .dr-edit-check input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+  }
+  .dr-edit-slider-field {
+    min-height: 44px;
+  }
+  .dr-edit-slider-field input[type="range"] {
+    min-height: 44px;
+    width: 120px;
+  }
+  .dr-edit-meta button {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .dr-stage-header {
+    overflow-x: hidden;
+  }
 }
 .dr-edit-overlay-badge {
   position: absolute;

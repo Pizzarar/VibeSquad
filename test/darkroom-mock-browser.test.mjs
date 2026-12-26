@@ -446,6 +446,7 @@ test("Darkroom final-mock layout, take compare, honest fallbacks, light/plain co
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.getByText("A new take is here.", { exact: true }).waitFor();
     assert.equal(await page.locator(".dr-mock-take-waiting").count(), 0);
+    assert.equal(await page.locator(".dr-new-take-pill").count(), 0, "Fallback take clears waiting without claiming exact New highlight");
     assert.equal(await compare.getByRole("button").count(), 3);
     await places.getByRole("button", { name: "All", exact: true }).click();
     await page.getByRole("button", { name: "Show all 301", exact: true }).waitFor();

@@ -168,16 +168,32 @@ export function findArrivedRedoTake<T extends Pick<MediaAsset, "path" | "manifes
   );
 }
 
-/** Splits active redos into still-waiting redos and arrived `{ redo, take }` pairs. */
+/** Splits active redos into still-waiting redos and arrived `{ redo, take, exact }` pairs.
+ *  Exact matches (returnPath or parentTake) highlight and auto-select the returned take.
+ *  Fallback matches (a new non-pruned take on the same subject card without metadata) clear
+ *  the waiting badge without claiming an exact highlight match. */
 export function resolveActiveRedos<T extends Pick<MediaAsset, "path" | "manifest">>(
   redos: readonly ActiveRedo[],
   assets: readonly T[],
-): { waiting: ActiveRedo[]; arrived: Array<{ redo: ActiveRedo; take: T }> } {
+  subjectCards: readonly { id: string; takes: readonly T[] }[] = [],
+): { waiting: ActiveRedo[]; arrived: Array<{ redo: ActiveRedo; take: T; exact: boolean }> } {
   const waiting: ActiveRedo[] = [];
-  const arrived: Array<{ redo: ActiveRedo; take: T }> = [];
+  const arrived: Array<{ redo: ActiveRedo; take: T; exact: boolean }> = [];
   for (const redo of redos) {
-    const take = findArrivedRedoTake(redo, assets);
-    if (take) arrived.push({ redo, take });
+    const exactTake = findArrivedRedoTake(redo, assets);
+    if (exactTake) {
+      arrived.push({ redo, take: exactTake, exact: true });
+      continue;
+    }
+    const known = new Set(redo.knownKeys);
+    const matchingCard = subjectCards.find((card) =>
+      (Boolean(redo.subjectId) && card.id === redo.subjectId)
+      || (Boolean(redo.parentTake) && card.takes.some((take) => assetKeyOf(take) === redo.parentTake)),
+    );
+    const fallbackTake = matchingCard?.takes.find((take) =>
+      !take.manifest?.pruned && !known.has(assetKeyOf(take)),
+    );
+    if (fallbackTake) arrived.push({ redo, take: fallbackTake, exact: false });
     else waiting.push(redo);
   }
   return { waiting, arrived };

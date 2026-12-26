@@ -87,6 +87,12 @@ export function takeLabel({ name, path, manifest }: BoardAsset, index: number): 
     ?? `Take ${index + 1}`;
 }
 
+export function formatTakeChipLabel(label: string, index: number): string {
+  const match = /^r(\d+)(?:\s*(#\d+))?$/i.exec(label.trim());
+  if (!match) return label;
+  return `Take ${index + 1} · redo ${match[1]}${match[2] ? ` ${match[2]}` : ""}`;
+}
+
 export function takeLabels(takes: readonly BoardAsset[]): string[] {
   const labels = takes.map(takeLabel);
   const counts = new Map<string, number>();

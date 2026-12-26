@@ -22,7 +22,7 @@ import {
   type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type SkippedFolder, type StageTransform,
 } from "./darkroomLogic";
 import {
-  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, clearAskedSlots, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
+  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, clearAskedSlots, formatTakeChipLabel, isBeingPainted, isBoardArt, keptTake, takeAskId, takesToRelease, waitingTakeId, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
   loadAskedSlots, markSlotsAsked, mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, slotsWithoutArt, subjectTitle, switchTake, takeLabels, takeVerdict, verdictWords, unresolvedSlots,
   pieceName, withoutDoubles,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
@@ -544,7 +544,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   browseFilter, onBrowseFilter, browseSearch, onBrowseSearch, browseFolder, onBrowseFolder,
   sortBusy, sortNotice, sortError, lastUndo, onBatchKeep, onBatchRemove, onBatchRestore, onBatchRedo, onUndo, onStartSort,
   activeBrowseKey, browseScrollRef, initialModePicked,
-  activeRedos = [], highlightedTakeKey = "", allAssetPaths = [], onRedoSent }: {
+  activeRedos = [], highlightedTakeKey = "", allAssetPaths = [], onRedoSent, onOpenTake }: {
   projectId: string;
   projectName: string;
   cwd?: string;
@@ -593,6 +593,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
   highlightedTakeKey?: string;
   allAssetPaths?: readonly string[];
   onRedoSent?: (redo: Omit<ActiveRedo, "sentAt">) => void;
+  onOpenTake?: (key: string) => void;
 }) {
   const canSend = useCanSend();
   const [search, setSearch] = useState("");
@@ -819,7 +820,13 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
     .map((take, idx) => {
       const verdict = takeVerdict(take, verdicts);
       const keeping = !!kept && assetKey(take) === assetKey(kept);
-      return { take, idx, verdict, keeping, label: keeping ? "Keeping" : /^(?:Take \d+|r\d+)$/.test(selectedTakeLabels[idx]) || selectedTakes[idx].manifest?.takeLabel ? selectedTakeLabels[idx] : `Take ${idx + 1}` };
+      const rawLabel = selectedTakeLabels[idx];
+      const label = keeping
+        ? "Keeping"
+        : /^(?:Take \d+|r\d+(?:\s*#\d+)?)$/i.test(rawLabel) || selectedTakes[idx].manifest?.takeLabel
+          ? formatTakeChipLabel(rawLabel, idx)
+          : `Take ${idx + 1}`;
+      return { take, idx, verdict, keeping, label };
     })
     .sort((a, b) => Number(b.keeping) - Number(a.keeping) || a.idx - b.idx),
   [selectedTakes, selectedTakeLabels, verdicts, kept]);
@@ -1138,6 +1145,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
             <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
             <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
           </button>
+          {hasNewTake && <span className="dr-new-take-pill">New</span>}
           {waitingRedo && <span className="dr-waiting-badge" role="status">Waiting for new take…</span>}
           {(canApprove || canPin || canPrune) && <div className="dr-board-triage">
             {canApprove && <button type="button" disabled={!canSend || DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
@@ -1412,6 +1420,7 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                           }}>
                           <span className="dr-mock-tile-stage">
                             {cwd && <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />}
+                            {hasNewTake && <span className="dr-new-take-pill">New</span>}
                           </span>
                           <b className="dr-mock-tile-label">{pieceName(card.title)}</b>
                           {waitingRedo
@@ -1563,12 +1572,15 @@ function ArtBoard({ projectId, projectName, cwd, assets, verdicts, tab, onTab, h
                 {orderedSelectedTakes.map(({ take, verdict, label }) => {
                   const key = assetKey(take);
                   const isPicked = key === assetKey(activeTake);
+                  const isNew = Boolean(highlightedTakeKey) && key === highlightedTakeKey;
                   return <button key={key} type="button" className="dr-mock-take" aria-pressed={isPicked}
+                    data-new-take={isNew ? "true" : undefined}
                     title={take.path} data-verdict={verdict}
-                    onClick={() => { setPickedTakeKey(key); setMockTweakOpen(false); }}>
+                    onClick={() => { setPickedTakeKey(key); setMockTweakOpen(false); onOpenTake?.(key); }}>
                     {cwd && <MockTakeThumb cwd={cwd} asset={take} />}
                     <span className="dr-mock-take-label">
                       {label}
+                      {isNew && <span className="dr-new-take-pill">New</span>}
                     </span>
                   </button>;
                 })}
@@ -1996,6 +2008,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     })];
   }, [projectAssets, generatedIndex, noise, changes]);
   const { visual, audio } = useMemo(() => partitionDarkroomAudio(assets), [assets]);
+  const boardAssets = useMemo(() => visual.filter((item) =>
+    item.manifest?.source !== "scratch" || !item.manifest.pruned), [visual]);
+  const redoSubjects = useMemo(
+    () => (activeRedos.length ? buildSubjects(boardAssets, verdicts) : []),
+    [activeRedos.length, boardAssets, verdicts],
+  );
   const allAssetPaths = useMemo(() => assets.map(assetKey), [assets]);
   const registerRedo = useCallback((redo: Omit<ActiveRedo, "sentAt">) => {
     setActiveRedos((current) => {
@@ -2006,27 +2024,40 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   }, []);
   useEffect(() => {
     if (!activeRedos.length) return;
-    const { waiting, arrived } = resolveActiveRedos(activeRedos, assets);
+    const { waiting, arrived } = resolveActiveRedos(activeRedos, assets, redoSubjects);
     if (!arrived.length) return;
     setActiveRedos(waiting);
-    const latest = arrived[arrived.length - 1];
-    const arrivedKey = assetKey(latest.take);
-    setHighlightedTakeKey(arrivedKey);
-    const openMatch = arrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
-    if (openMatch && subject) {
-      const newKey = assetKey(openMatch.take);
-      setHighlightedTakeKey(newKey);
+    const exactArrived = arrived.filter((item) => item.exact);
+    if (exactArrived.length) {
+      const latest = exactArrived[exactArrived.length - 1];
+      const arrivedKey = assetKey(latest.take);
+      const openMatch = exactArrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
+      if (openMatch && subject) {
+        const newKey = assetKey(openMatch.take);
+        setHighlightedTakeKey(newKey);
+        setSubject((current) => {
+          if (!current || !current.keys.includes(openMatch.redo.parentTake)) return current;
+          return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
+        });
+        clearTakeControls();
+        setSelection({ key: newKey, viewport: undefined });
+        setFeedback({ message: "New take arrived." });
+      } else {
+        setHighlightedTakeKey(arrivedKey);
+        setFeedback({ message: `New take arrived for ${latest.redo.subjectTitle}.` });
+      }
+      return;
+    }
+    const openFallback = arrived.find(({ redo }) => subject && subject.keys.includes(redo.parentTake));
+    if (openFallback && subject) {
+      const newKey = assetKey(openFallback.take);
       setSubject((current) => {
-        if (!current || !current.keys.includes(openMatch.redo.parentTake)) return current;
+        if (!current || !current.keys.includes(openFallback.redo.parentTake)) return current;
         return { ...current, keys: mergeArrivedTakeKeys(current.keys, newKey) };
       });
-      clearTakeControls();
-      setSelection({ key: newKey, viewport: undefined });
       setFeedback({ message: "New take arrived." });
-    } else {
-      setFeedback({ message: `New take arrived for ${latest.redo.subjectTitle}.` });
     }
-  }, [activeRedos, assets, subject]);
+  }, [activeRedos, assets, redoSubjects, subject]);
   const refreshRedoRef = useRef(refreshArt);
   useEffect(() => { refreshRedoRef.current = refreshArt; });
   const pollingRedos = activeRedos.length > 0 && Boolean(index && generatedIndex) && !error;
@@ -2052,8 +2083,6 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   }, [chosenTab, index, generatedIndex, visual, verdicts]);
   const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
   const asset = assetsByKey.get(selected);
-  const boardAssets = useMemo(() => visual.filter((item) =>
-    item.manifest?.source !== "scratch" || !item.manifest.pruned), [visual]);
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
     const item = assetsByKey.get(key);
     return item ? [item] : [];
@@ -2065,6 +2094,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const returnToBoard = () => {
     const pendingRedo = returnToSortAfterRedo.current;
     returnToSortAfterRedo.current = null;
+    if (highlightedTakeKey && selected === highlightedTakeKey) setHighlightedTakeKey("");
     setSelection(undefined);
     setSubject(undefined);
     clearTakeControls();
@@ -2082,16 +2112,22 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const selectTake = (index: number) => {
     if (pending?.action === "prune") return;
     const next = switchTake(takes, index, liveViewport.current);
-    if (!next || next.key === selected) return;
+    if (!next) return;
+    if (highlightedTakeKey && (selected === highlightedTakeKey || next.key === highlightedTakeKey)) {
+      setHighlightedTakeKey("");
+    }
+    if (next.key === selected) return;
     clearTakeControls();
     setSelection(next);
   };
   const openSubject = (card: Pick<SubjectCard, "title" | "takes">, item: MediaAsset) => {
     if (pending?.action === "prune") return;
+    const key = assetKey(item);
+    if (highlightedTakeKey && key === highlightedTakeKey) setHighlightedTakeKey("");
     captureViewport(undefined);
     clearTakeControls();
     setSubject({ title: card.title, keys: card.takes.map(assetKey) });
-    setSelection({ key: assetKey(item) });
+    setSelection({ key });
   };
   const sortDeduped = useMemo(() => dedupeAssets(boardAssets, verdicts), [boardAssets, verdicts]);
   const sortEntries = useMemo(
@@ -2312,6 +2348,17 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     openSubject({ title: entry.asset.name, takes: entry.copies }, entry.asset);
   };
   const stageOpen = Boolean(asset);
+  useEffect(() => {
+    if (!highlightedTakeKey) return;
+    const raf = window.requestAnimationFrame(() => {
+      const selector = stageOpen
+        ? '.dr-take-strip [data-new-take="true"]'
+        : '.dr-mock-take[data-new-take="true"], .dr-mock-tile-wrap[data-new-take="true"], .dr-board-card[data-new-take="true"]';
+      const target = document.querySelector<HTMLElement>(selector);
+      target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [highlightedTakeKey, stageOpen, mockSkin]);
   useLayoutEffect(() => {
     if (stageOpen) stageHeading.current?.focus();
   }, [stageOpen, subject]);
@@ -2556,7 +2603,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         activeRedos={activeRedos}
         highlightedTakeKey={highlightedTakeKey}
         allAssetPaths={allAssetPaths}
-        onRedoSent={registerRedo} />
+        onRedoSent={registerRedo}
+        onOpenTake={(key) => { if (key === highlightedTakeKey) setHighlightedTakeKey(""); }} />
       {sortOpen && !stageOpen && cwd && (
         <DarkroomSortMode
           cwd={cwd}
@@ -2588,12 +2636,14 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               {takes.map((take, i) => {
                 const key = assetKey(take);
                 const verdict = pending?.action === "status" && pending.key === key ? "PASS" : takeVerdict(take, verdicts);
+                const isNew = Boolean(highlightedTakeKey) && key === highlightedTakeKey;
                 return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdictWords(verdict)}
-                  data-new-take={key === highlightedTakeKey ? "true" : undefined}
+                  data-new-take={isNew ? "true" : undefined}
                   disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
                   title={take.path + " · " + verdictWords(verdict)} onClick={() => selectTake(i)}>
                   {i < 9 && <kbd>{i + 1}</kbd>}
-                  {labels[i]}
+                  {formatTakeChipLabel(labels[i], i)}
+                  {isNew && <span className="dr-new-take-pill">New</span>}
                   <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
                 </button>;
               })}
