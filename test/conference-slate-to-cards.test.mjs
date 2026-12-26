@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -8,7 +8,7 @@ import test from "node:test";
 import { createConferenceRoom, handleConference, parseSlateItems, slateToInboxRequestId } from "../server/conference-room.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { readInboxCards } from "../server/inbox.mjs";
-import { canRetryFinalizer, filterRooms } from "../src/conferenceRoomLogic.ts";
+import { canRetryFinalizer, filterRooms, slateCardTitle } from "../src/conferenceRoomLogic.ts";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp");
 
@@ -76,7 +76,15 @@ test("parseSlateItems falls back to one card from the whole Slate when there are
   assert.equal(parsedPlaceholder.items.length, 1);
   assert.equal(parsedPlaceholder.items[0].text, onlyPlaceholders);
 
-  assert.deepEqual(parseSlateItems("   "), { items: [], fallback: false });
+  assert.deepEqual(parseSlateItems("   "), { items: [], fallback: false, omitted: 0 });
+});
+
+test("parseSlateItems reports omitted count when more than 50 items are present", () => {
+  const lines = Array.from({ length: 55 }, (_, i) => `- Task item number ${i + 1}`);
+  const parsed = parseSlateItems(lines.join("\n"));
+  assert.equal(parsed.fallback, false);
+  assert.equal(parsed.items.length, 50);
+  assert.equal(parsed.omitted, 5);
 });
 
 test("to-inbox creates one Inbox card per Slate item without RiffBot and is idempotent on retry", async () => {
@@ -101,11 +109,14 @@ test("to-inbox creates one Inbox card per Slate item without RiffBot and is idem
     assert.equal(first.data.requestId, slateToInboxRequestId(room.id, slate));
     assert.equal(first.data.cards.length, 3);
 
-    // Persisted in real inbox.json with the same requestId.
+    // Persisted in real inbox.json with the same requestId, pinned to room Squad/lane, clean titles.
     const stored = readInboxCards(baseHome);
     assert.equal(stored.length, 3);
     assert.ok(stored.every(c => c.requestId === first.data.requestId));
     assert.ok(stored.every(c => c.source === "conference"));
+    assert.ok(stored.every(c => c.teamId === "vibesquad" && c.laneId === "vibesquad"));
+    assert.ok(stored.every(c => !/from conference/i.test(c.title)), "title must be built from item text only");
+    assert.equal(stored[0].title, slateCardTitle("Add a compact timer badge on the header"));
     assert.ok(stored[0].text.includes("Add a compact timer badge"));
     assert.ok(stored[0].text.includes(`room:${room.id}`));
 
@@ -313,4 +324,136 @@ test("filterRooms searches active and archived rooms across title and Slate text
   assert.deepEqual(filterRooms(rooms, "chime retry").map(r => r.id), ["r2"]);
   assert.deepEqual(filterRooms(rooms, "TIMER").map(r => r.id), ["r1"]);
   assert.deepEqual(filterRooms(rooms, "nonexistent").map(r => r.id), []);
+});
+
+test("H1: to-inbox pins cards to the room's Squad and lane even when words match another project's lane", async () => {
+  const baseHome = makeHome();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = baseHome;
+  try {
+    writeFileSync(join(baseHome, "teams.json"), JSON.stringify({
+      teams: [
+        { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad" }] },
+        { id: "other-proj", name: "Other Project", lanes: [{ id: "main-game" }] },
+      ],
+    }));
+    const longItem = "Rebalance combat loot enemies waves crafting economy and progression curves across every difficulty tier so late runs feel fair";
+    const slate = `## Decisions\n- ${longItem}`;
+    const service = createConferenceRoom({ baseHome, capOpts });
+    const room = await service.create({ squad: "vibesquad", title: "Cross-Project Guard", lineup: seats, slate });
+
+    const res = await callApi(service, "POST", `rooms/${room.id}/to-inbox`);
+    assert.equal(res.status, 200);
+    assert.equal(res.data.cards.length, 1);
+    const stored = readInboxCards(baseHome);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].teamId, "vibesquad");
+    assert.equal(stored[0].laneId, "vibesquad");
+    assert.equal(stored[0].title.endsWith("…"), true, "cut title should end with ellipsis");
+    assert.equal(/from conference/i.test(stored[0].title), false);
+    assert.equal(stored[0].title, slateCardTitle(longItem));
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("H2: retry-finalizer refuses when owner saved a later outcome and re-checks at write time", async () => {
+  const baseHome = makeHome();
+  try {
+    let attempt = 0;
+    let holdWrite;
+    const waitWrite = new Promise(resolve => { holdWrite = resolve; });
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async () => {
+        attempt += 1;
+        if (attempt === 1) return { ok: true, text: "Seat 1 draft" };
+        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
+        // Attempt 3: second room's write-time race
+        if (attempt === 3) return { ok: true, text: "Seat 1 second room" };
+        if (attempt === 4) return { ok: false, timedOut: true, error: "timed out" };
+        await waitWrite;
+        return { ok: true, text: "Late retry.\n```slate\n- Stale retry slate\n```" };
+      },
+    });
+
+    // Part 1: owner saves after failure -> canRetryFinalizer is false and server refuses 409.
+    const room1 = await service.create({ squad: "vibesquad", title: "Owner Save Guard", lineup: seats });
+    await service.round(room1.id, { message: "Write outcome" });
+    assert.equal(canRetryFinalizer(service.get(room1.id)), true);
+
+    const saved = await service.patch(room1.id, { slate: "## Decisions\n- Owner wrote this manually" });
+    assert.equal(canRetryFinalizer(saved), false);
+    const refused = await callApi(service, "POST", `rooms/${room1.id}/retry-finalizer`);
+    assert.equal(refused.status, 409);
+    assert.match(refused.data.error, /edited by the owner/i);
+    assert.match(service.get(room1.id).slate, /Owner wrote this manually/);
+
+    // Part 2: owner save lands on disk while retry is in flight -> write-time check preserves owner slate.
+    const room2 = await service.create({ squad: "vibesquad", title: "Write-Time Race", lineup: seats });
+    await service.round(room2.id, { message: "Race test" });
+    const retryRun = await service.startRetryFinalizer(room2.id);
+    const storePath = join(baseHome, "conference-rooms.json");
+    const store = JSON.parse(readFileSync(storePath, "utf8"));
+    const target = store.rooms.find(r => r.id === room2.id);
+    target.slate = "## Decisions\n- Saved while retry was running";
+    target.slateEditedAt = new Date(Date.now() + 5000).toISOString();
+    target.slateEditedAfterRound = target.rounds.at(-1).roundId;
+    writeFileSync(storePath, JSON.stringify(store));
+    holdWrite();
+    await retryRun.done;
+
+    const after = service.get(room2.id);
+    assert.match(after.slate, /Saved while retry was running/);
+    assert.doesNotMatch(after.slate, /Stale retry slate/);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("M1 & M2: retry-finalizer uses only the round's original doc set and replies before the finalizer", async () => {
+  const baseHome = makeHome();
+  try {
+    const threeSeats = availableSeats.length >= 3 ? availableSeats.slice(0, 3) : [seats[0], seats[1], seats[0]];
+    const calls = [];
+    let attempt = 0;
+    const service = createConferenceRoom({
+      baseHome,
+      capOpts,
+      runGuest: async ({ prompt }) => {
+        attempt += 1;
+        calls.push(prompt);
+        if (attempt === 1) return { ok: true, text: "BEFORE_FINALIZER_REPLY_MARKER" };
+        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
+        if (attempt === 3) return { ok: true, text: "AFTER_FINALIZER_REPLY_MARKER" };
+        return { ok: true, text: "Retried.\n```slate\n- Clean retry\n```" };
+      },
+    });
+
+    const room = await service.create({
+      squad: "vibesquad",
+      title: "Docs and Seat Order",
+      lineup: threeSeats,
+      finalizer: 1,
+      docs: [{ name: "orig.md", text: "ORIGINAL_DOC_MARKER", enabled: true, pinned: false }],
+    });
+    await service.round(room.id, { message: "Check doc and reply scope" });
+
+    // Add both a normal doc and a pinned doc AFTER the failed round.
+    await service.changeDoc(room.id, { input: { name: "later.md", text: "LATER_DOC_MARKER", enabled: true, pinned: false } });
+    await service.changeDoc(room.id, { input: { name: "later-pinned.md", text: "LATER_PINNED_MARKER", enabled: true, pinned: true } });
+
+    await service.retryFinalizer(room.id);
+    const retryPrompt = calls.at(-1);
+    assert.match(retryPrompt, /ORIGINAL_DOC_MARKER/);
+    assert.doesNotMatch(retryPrompt, /LATER_DOC_MARKER/);
+    assert.doesNotMatch(retryPrompt, /LATER_PINNED_MARKER/);
+    assert.match(retryPrompt, /BEFORE_FINALIZER_REPLY_MARKER/);
+    assert.doesNotMatch(retryPrompt, /AFTER_FINALIZER_REPLY_MARKER/);
+  } finally {
+    rmSync(baseHome, { recursive: true, force: true });
+  }
 });

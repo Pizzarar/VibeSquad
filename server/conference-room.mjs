@@ -10,7 +10,7 @@ import { addInboxCardsAsync } from "./inbox.mjs";
 import * as council from "./council-ask.mjs";
 import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
-import { formatSlateCardText, parseSlateItems } from "./conference-slate-items.mjs";
+import { formatSlateCardText, formatSlateCardTitle, parseSlateItems } from "./conference-slate-items.mjs";
 
 export { parseSlateItems };
 
@@ -283,6 +283,14 @@ function edit(room, input, capOpts) {
     checkLength(input.slate, "slate", MAX_SLATE_CHARS);
     room.slate = council.stripFrameTags(input.slate);
     room.slateFlagged = false;
+    const latestRound = room.rounds.at(-1);
+    if (latestRound && room.slate.trim()) {
+      room.slateEditedAt = timestamp();
+      room.slateEditedAfterRound = latestRound.roundId;
+    } else {
+      delete room.slateEditedAt;
+      delete room.slateEditedAfterRound;
+    }
   }
   if (input.draftPitch !== undefined) {
     if (input.draftPitch === null || input.draftPitch === "") {
@@ -551,8 +559,12 @@ export function createConferenceRoom(opts = {}) {
         const images = current.pendingImages;
         current.pendingImages = [];
         delete current.draftPitch;
+        const roundDocIds = current.docs
+          .filter(d => d.enabled && (d.pinned || d.sentInRound == null))
+          .map(d => d.id);
         current.rounds.push({
           roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
+          docIds: roundDocIds,
           slateBefore: current.slate, slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
         dropped = current.rounds.slice(0, -CONFERENCE_ROUNDS_KEEP);
@@ -575,6 +587,13 @@ export function createConferenceRoom(opts = {}) {
     return done;
   }
 
+  function isLaterOwnerSlate(room, latest) {
+    if (!latest || !room.slate.trim()) return false;
+    if (room.slateEditedAfterRound && room.slateEditedAfterRound === latest.roundId) return true;
+    if (typeof latest.slateAfter === "string" && room.slate !== latest.slateAfter) return true;
+    return false;
+  }
+
   async function startRetryFinalizer(id) {
     await council.warmGuestSeats(opts.capOpts);
     const controller = new AbortController();
@@ -588,6 +607,9 @@ export function createConferenceRoom(opts = {}) {
         const latest = current.rounds.at(-1);
         if (!latest) throw new RoomError(400, "no round to retry");
         if (!current.lineup.length) throw new RoomError(400, "lineup is empty");
+        if (isLaterOwnerSlate(current, latest)) {
+          throw new RoomError(409, "outcome was edited by the owner after this round");
+        }
         seatIndex = Number.isInteger(current.finalizer) && current.lineup[current.finalizer]
           ? current.finalizer
           : current.lineup.length - 1;
@@ -622,9 +644,14 @@ export function createConferenceRoom(opts = {}) {
     const { id } = room;
     const latestRound = room.rounds.at(-1);
     const { roundId, owner, images = [] } = latestRound;
+    const expectedSlate = room.slate;
+    const expectedEditedAt = room.slateEditedAt ?? null;
     try {
       const priorSlate = latestRound.slateBefore ?? room.slate;
-      const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound === roundId || d.sentInRound == null));
+      const roundDocSet = Array.isArray(latestRound.docIds) ? new Set(latestRound.docIds) : null;
+      const activeDocs = roundDocSet
+        ? room.docs.filter(d => roundDocSet.has(d.id))
+        : room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound === roundId));
       let payload = null;
       if (images.length) {
         try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }
@@ -635,7 +662,7 @@ export function createConferenceRoom(opts = {}) {
         if (onDisk?.roundId === roundId && onDisk.status === "running") {
           const seat = room.lineup[seatIndex];
           const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
-          const priorReplies = latestRound.replies.filter(r => r.seatIndex !== seatIndex);
+          const priorReplies = latestRound.replies.filter(r => r.seatIndex < seatIndex);
           const prompt = buildRelayPrompt({ docs: activeDocs, slate: priorSlate, owner, replies: priorReplies, isFinalizer: true, images, imageSkip });
           const result = await runSeat(opts, seat, seatIndex, prompt, controller.signal, true, room.squad, !images.length || imageSkip ? null : payload);
           if (!controller.signal.aborted) {
@@ -645,13 +672,18 @@ export function createConferenceRoom(opts = {}) {
               const current = roomById(rooms, id);
               const active = current.rounds.at(-1);
               if (active.roundId !== roundId || !running(current)) return current;
+              const ownerSavedDuringRetry = isLaterOwnerSlate(current, active)
+                || current.slate !== expectedSlate
+                || (current.slateEditedAt ?? null) !== expectedEditedAt;
               active.replies = active.replies.filter(r => r.seatIndex !== seatIndex);
               active.replies.push(reply);
               active.replies.sort((a, b) => a.seatIndex - b.seatIndex);
-              if (result.slate) current.slate = result.slate;
-              current.slateFlagged = !result.slate;
-              active.slateParseOk = Boolean(result.slate);
-              active.slateAfter = current.slate;
+              if (!ownerSavedDuringRetry) {
+                if (result.slate) current.slate = result.slate;
+                current.slateFlagged = !result.slate;
+                active.slateParseOk = Boolean(result.slate);
+                active.slateAfter = current.slate;
+              }
               active.status = "done";
               const included = new Set(activeDocs.map(d => d.id));
               for (const doc of current.docs) {
@@ -684,10 +716,14 @@ export function createConferenceRoom(opts = {}) {
 
   async function relay(room, controller) {
     const { id } = room;
-    const { roundId, owner, images = [] } = room.rounds.at(-1);
+    const latestRound = room.rounds.at(-1);
+    const { roundId, owner, images = [] } = latestRound;
     try {
       const slate = room.slate; // fixed for this round even when the finalizer goes first
-      const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
+      const roundDocSet = Array.isArray(latestRound.docIds) ? new Set(latestRound.docIds) : null;
+      const activeDocs = roundDocSet
+        ? room.docs.filter(d => roundDocSet.has(d.id))
+        : room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
       // This round's images are read once, as in-memory bytes through the pinned attachment store (never a path).
       // They are sent only in this round, only to seats the live registry marks available and image-capable (checked per
       // seat before its packet is built, and again in runSeat before the run). Other seats get a marker.
@@ -842,17 +878,23 @@ export function createConferenceRoom(opts = {}) {
     const result = await addCards({
       ideas,
       teamId: room.squad,
-      defaultLaneId: room.squad,
+      laneId: room.squad,
       source: "conference",
       splitDump: false,
       requestId,
       ...(opts.baseHome ? { baseHome: opts.baseHome } : {}),
-    }, rootDir ?? opts.rootDir);
+    }, rootDir ?? opts.rootDir, {
+      teamId: room.squad,
+      laneId: room.squad,
+      source: "conference",
+      titleFor: (_ideaText, index) => formatSlateCardTitle(parsed.items[index]?.text ?? ""),
+    });
     return {
       roomId: room.id,
       requestId: result.requestId,
       replayed: Boolean(result.replayed),
       fallback: parsed.fallback,
+      omitted: parsed.omitted,
       cards: (result.added ?? []).map(card => ({
         id: card.id,
         title: card.title,

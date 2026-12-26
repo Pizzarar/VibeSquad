@@ -1,7 +1,7 @@
 // @ts-expect-error The shared JS module has no declarations.
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { parseSlateItems } from "../server/conference-slate-items.mjs";
+import { clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
 import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
@@ -177,18 +177,32 @@ export function roomTranscript(room: Room): string {
   return out.join("\n\n") + "\n";
 }
 
-export type SlateCardPreview = { items: { text: string; section: string }[]; fallback: boolean };
+export type SlateCardPreview = { items: { text: string; section: string }[]; fallback: boolean; omitted: number };
 
-/** Preview the Inbox cards that turning this Slate into cards will create (matches server parser). */
+/** Preview the Inbox to-dos that turning this Slate into to-dos will create (matches server parser). */
 export function previewSlateCards(slate: string): SlateCardPreview {
   return parseSlateItems(slate) as SlateCardPreview;
 }
 
-/** True when the latest finished round's finalizer timed out, errored, or left an empty/missing Slate. */
-export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "slate" | "slateFlagged" | "rounds">): boolean {
+/** Build the exact title an Inbox to-do will get from one Slate item (shared with server). */
+export function slateCardTitle(text: string, maxChars = 84): string {
+  return formatSlateCardTitle(text, maxChars) as string;
+}
+
+/** Clip text at a word boundary with "…" when cut (shared with server). */
+export function clipWords(text: string, maxChars: number): string {
+  return clipAtWord(text, maxChars) as string;
+}
+
+/** True when the latest finished round's finalizer timed out, errored, or left an empty/missing Slate (and owner has not saved a later outcome). */
+export function canRetryFinalizer(room: Pick<Room, "lineup" | "finalizer" | "slate" | "slateFlagged" | "slateEditedAfterRound" | "rounds">): boolean {
   if (!room.lineup.length || !room.rounds.length) return false;
   const latest = room.rounds[room.rounds.length - 1];
   if (!latest || latest.status === "running") return false;
+  if (room.slate.trim()) {
+    if (room.slateEditedAfterRound && room.slateEditedAfterRound === latest.roundId) return false;
+    if (typeof latest.slateAfter === "string" && room.slate !== latest.slateAfter) return false;
+  }
   const seatIndex = Number.isInteger(room.finalizer) && room.lineup[room.finalizer]
     ? room.finalizer
     : room.lineup.length - 1;

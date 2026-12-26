@@ -34,6 +34,7 @@ export type Round = {
   interruptedLabel?: string;
   replies: Reply[];
   images?: RoomImage[];
+  slateAfter?: string;
 };
 export type RoomDoc = {
   id: string;
@@ -56,6 +57,7 @@ type RoomFields = {
   finalizerPinned?: boolean;
   slate: string;
   slateFlagged: boolean;
+  slateEditedAfterRound?: string | null;
   /** Server-computed on GET: this process holds a live relay for the running round. False after a restart orphaned it. */
   relayActive?: boolean;
   archived: boolean;
@@ -196,6 +198,7 @@ export type ToInboxResult = {
   requestId: string;
   replayed: boolean;
   fallback: boolean;
+  omitted?: number;
   cards: CreatedInboxCard[];
 };
 

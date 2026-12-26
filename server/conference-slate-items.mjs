@@ -15,12 +15,13 @@ function stripHeadingMarks(line) {
  */
 export function parseSlateItems(slate, { maxItems = DEFAULT_MAX_ITEMS } = {}) {
   const trimmed = typeof slate === "string" ? slate.trim() : "";
-  if (!trimmed) return { items: [], fallback: false };
+  if (!trimmed) return { items: [], fallback: false, omitted: 0 };
 
   const items = [];
   let section = "";
   let fenced = false;
   let lastWasItem = false;
+  let omitted = 0;
 
   for (const raw of trimmed.split(/\r?\n/)) {
     const line = raw.trim();
@@ -53,6 +54,7 @@ export function parseSlateItems(slate, { maxItems = DEFAULT_MAX_ITEMS } = {}) {
         items.push({ text, section });
         lastWasItem = true;
       } else {
+        omitted += 1;
         lastWasItem = false;
       }
       continue;
@@ -67,9 +69,35 @@ export function parseSlateItems(slate, { maxItems = DEFAULT_MAX_ITEMS } = {}) {
   }
 
   if (items.length === 0) {
-    return { items: [{ text: trimmed, section: "" }], fallback: true };
+    return { items: [{ text: trimmed, section: "" }], fallback: true, omitted: 0 };
   }
-  return { items, fallback: false };
+  return { items, fallback: false, omitted };
+}
+
+/** Clip a single-line string at a word boundary, adding "…" when text is cut. */
+export function clipAtWord(text, maxChars = 90) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length <= maxChars) return clean;
+  const budget = Math.max(1, maxChars - 1);
+  const sliced = clean.slice(0, budget);
+  const atSpace = sliced.replace(/\s+\S*$/, "").trim();
+  const base = atSpace.length >= Math.floor(budget * 0.5) ? atSpace : sliced.trimEnd();
+  return `${base.replace(/[,:;.-]+$/, "").trimEnd() || sliced.trimEnd()}…`;
+}
+
+/** Build a clean Inbox to-do title from the item text only (never includes room provenance). */
+export function formatSlateCardTitle(text, maxChars = 84) {
+  const cleaned = String(text ?? "")
+    .split(/\r?\n/)
+    .map(line => line.trim()
+      .replace(/^(?:#{1,6}\s+|>\s*|[-*•]\s+|\d{1,3}[.)]\s+)+/, "")
+      .replace(/\s+#+$/, "")
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .trim())
+    .filter(Boolean)
+    .join(" ");
+  return clipAtWord(cleaned, maxChars) || "Conference item";
 }
 
 /** Format one Slate item into the Inbox card body with room provenance. */
