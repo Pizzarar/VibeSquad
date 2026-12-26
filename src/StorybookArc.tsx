@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { cleanTodo, partitionPlayOrder, playItemLabel, type EntityIndex, type SbArc, type SbArcGate, type SbEntity, type SbPlayItem } from "./storybookLogic";
 import { AuthorResultBanner, ConfirmRemoveButton, type MarksApi } from "./StorybookMarks";
 import { deriveStepId, type AuthorTask } from "./storybookMarksLogic";
+import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
+import { breakMatchKey, type BreakLike } from "./storybookBreakFix";
 
 export type ArcProps = {
   arc: SbArc | undefined;
@@ -18,6 +20,12 @@ export type ArcProps = {
   batch?: (lines: SbEntity[], label: string) => React.ReactNode;
   /** Authoring API on the linked review branch. */
   marks?: MarksApi;
+  /** All real breaks (for step/row badges and inline fixing). */
+  breaks?: readonly BreakLike[];
+  /** Current snapshot commit SHA (sent with break-fix saves to reject stale edits). */
+  snapSha?: string;
+  /** Draft a code-level break to Overlord chat / lane. */
+  onSendToLane?: (b: BreakLike) => void;
 };
 
 const KIND_LABEL: Record<string, string> = { map: "Map", reveal: "Reveal", quest_step: "Quest", contract: "Contract" };
@@ -183,7 +191,7 @@ function AddStepForm({ trader, existingIds, busy, onSave, onCancel }: {
   );
 }
 
-export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, marks }: ArcProps & { mode: "arcs" | "order" }) {
+export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, marks, breaks = [], snapSha = "", onSendToLane }: ArcProps & { mode: "arcs" | "order" }) {
   const byTrader = useMemo(() => (arc?.arcs ?? []).filter((a) => a.steps.length || a.reactions.length), [arc]);
   const allStepIds = useMemo(() => (arc?.arcs ?? []).flatMap((a) => a.steps.map((s) => s.id)), [arc]);
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -195,6 +203,35 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
   const [movedStep, setMovedStep] = useState<{ id: string; n: number } | null>(null);
   const [removedSlot, setRemovedSlot] = useState<{ trader: string; slot: string; afterStepId: string | null; n: number } | null>(null);
   const [focusStepBanner, setFocusStepBanner] = useState<{ id: string; n: number } | null>(null);
+  const [openBreakRow, setOpenBreakRow] = useState<string | null>(null);
+  const [pendingFix, setPendingFix] = useState<{ rowKey: string; fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
+  const [resolvedByRow, setResolvedByRow] = useState<Record<string, ResolvedFixState>>({});
+  const breaksByEntity = useMemo(() => {
+    const map = new Map<string, BreakLike[]>();
+    for (const b of breaks) {
+      const k = b.entity ? `${b.entity.kind}:${b.entity.id}` : (b.nodeId ? `quest_step:${b.nodeId}` : "");
+      if (!k) continue;
+      const list = map.get(k);
+      if (list) list.push(b);
+      else map.set(k, [b]);
+    }
+    return map;
+  }, [breaks]);
+  useEffect(() => {
+    if (!pendingFix || !snapSha || snapSha === pendingFix.preSha) return;
+    const still = breaks.find((b) => breakMatchKey(b) === pendingFix.matchKey);
+    setResolvedByRow((prev) => ({
+      ...prev,
+      [pendingFix.rowKey]: {
+        fixKey: pendingFix.fixKey,
+        title: pendingFix.title,
+        committed: pendingFix.committed,
+        stillBrokenDesc: still ? still.desc : null,
+        branch: pendingFix.branch,
+      },
+    }));
+    setPendingFix(null);
+  }, [pendingFix, snapSha, breaks]);
   useEffect(() => {
     if (!movedStep) return;
     const el = stepRefs.current[movedStep.id];
@@ -251,16 +288,79 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
       </div>
     );
   };
+  const renderBreakDrawer = (rowKey: string, rowBreaks: BreakLike[], extraClass = "") => {
+    const resolved = resolvedByRow[rowKey] ?? null;
+    if (!rowBreaks.length && !resolved) return null;
+    const isOpen = openBreakRow === rowKey;
+    return (
+      <>
+        {resolved && marks && (
+          <div className={extraClass}>
+            <BreakFixResultBanner
+              m={marks}
+              resolved={resolved}
+              onDismiss={() => setResolvedByRow((prev) => { const n = { ...prev }; delete n[rowKey]; return n; })}
+              onUndoDone={() => setResolvedByRow((prev) => { const n = { ...prev }; delete n[rowKey]; return n; })}
+            />
+          </div>
+        )}
+        {isOpen && rowBreaks.length > 0 && (
+          <div className={`sb-arc-break-drawer${extraClass ? ` ${extraClass}` : ""}`} data-testid={`sb-break-drawer-${rowKey}`}>
+            {rowBreaks.map((b) => (
+              <div key={b.id} className="sb-break-item">
+                <div className="sb-break-item-head">
+                  <b className="sb-mock-break-title">{b.title}</b>
+                </div>
+                <p className="sb-break-reason-inline">{b.desc}</p>
+                {marks ? (
+                  <BreakFixPanel
+                    item={b}
+                    marks={marks}
+                    snapSha={snapSha}
+                    onSendToLane={(br) => onSendToLane?.(br)}
+                    onCancel={() => setOpenBreakRow(null)}
+                    onSaved={(meta) => {
+                      setPendingFix({ ...meta, rowKey });
+                      setOpenBreakRow(null);
+                    }}
+                  />
+                ) : (
+                  <p className="sb-break-reason-inline">{b.fix?.kind === "code" ? b.fix.reason : ""}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  };
   const renderPlayRow = (p: SbPlayItem, showPos: boolean) => {
     const e = p.kind === "reveal" ? idx.get("quest_step", p.ref ?? "") : idx.get(p.kind === "map" ? "location" : p.kind, p.id);
     const lbl = playItemLabel(p, idx);
+    const entKey = e ? `${e.kind}:${e.id}` : "";
+    const rowBreaks = entKey ? (breaksByEntity.get(entKey) ?? []) : [];
+    const rowKey = `order:${p.id}`;
+    const hasError = rowBreaks.some((b) => b.severity === "error");
     return (
-      <li key={p.id} className={`sb-order-item sb-order-${p.kind}`}>
+      <li key={p.id} className={`sb-order-item sb-order-${p.kind}${rowBreaks.length ? " sb-order-item-broken" : ""}`}>
         {showPos && <span className="sb-order-pos">{p.pos}</span>}
         <span className="sb-order-kind">{KIND_LABEL[p.kind]}</span>
         {e ? chip(e, lbl) : <span>{lbl ?? p.label}</span>}
         {p.trader && <span className="sb-order-who">{idx.get("trader", p.trader)?.display ?? p.trader}</span>}
+        {rowBreaks.length > 0 && (
+          <button
+            type="button"
+            className="sb-break-badge"
+            data-sev={hasError ? "error" : "warn"}
+            data-testid={`sb-order-break-badge-${p.id}`}
+            aria-expanded={openBreakRow === rowKey}
+            onClick={() => setOpenBreakRow((cur) => (cur === rowKey ? null : rowKey))}
+          >
+            {rowBreaks.length} break{rowBreaks.length === 1 ? "" : "s"}
+          </button>
+        )}
         <Gates gates={p.gates} idx={idx} />
+        {renderBreakDrawer(rowKey, rowBreaks, "sb-order-break-drawer")}
       </li>
     );
   };
@@ -397,11 +497,26 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                       : `Remove "${stepTitle}"?`;
                     const prevId = stepIdx > 0 ? a.steps[stepIdx - 1].id : null;
                     const remSlot = `removed:${a.trader}:${s.id}`;
+                    const stepBreaks = breaksByEntity.get(`quest_step:${s.id}`) ?? [];
+                    const stepRowKey = `step:${s.id}`;
+                    const stepHasError = stepBreaks.some((b) => b.severity === "error");
                     nodes.push(
                       <li key={s.id} ref={(el) => { stepRefs.current[s.id] = el; }} className="sb-arc-step" data-testid={`sb-arc-step-${s.id}`}>
                         <div className="sb-arc-stephead">
                           <span className="sb-order-pos">{s.index}</span>
                           {e ? chip(e, stepTitle) : s.id}
+                          {stepBreaks.length > 0 && (
+                            <button
+                              type="button"
+                              className="sb-break-badge"
+                              data-sev={stepHasError ? "error" : "warn"}
+                              data-testid={`sb-arc-break-badge-${s.id}`}
+                              aria-expanded={openBreakRow === stepRowKey}
+                              onClick={() => setOpenBreakRow((cur) => (cur === stepRowKey ? null : stepRowKey))}
+                            >
+                              {stepBreaks.length} break{stepBreaks.length === 1 ? "" : "s"}
+                            </button>
+                          )}
                           <StepTask e={e} idx={idx} chip={chip} />
                           {canAuthor && (
                             <span className="sb-author-row-btns" data-testid={`sb-author-step-controls-${s.id}`}>
@@ -444,6 +559,7 @@ export function StorybookArc({ arc, idx, chip, openLine, mode, actions, batch, m
                           m={marks}
                           match={(slot) => slot === `step:${s.id}` || (Boolean(marks?.authorError) && slot === remSlot)}
                         />
+                        {renderBreakDrawer(stepRowKey, stepBreaks)}
                         <Gates gates={s.gates} idx={idx} chip={chip} />
                         {s.lines.map((l) => lineRow(l.id, l.field, { trader: a.trader, stepId: s.id, stepTitle }))}
                       </li>,

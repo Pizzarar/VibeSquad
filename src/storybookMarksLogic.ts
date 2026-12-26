@@ -263,6 +263,8 @@ export type AuthorPayload =
   | { action: "quest-step-add"; trader: string; id: string; title: string; story?: string; task?: AuthorTask; rep?: number; index?: number }
   | { action: "quest-step-remove"; trader: string; id: string }
   | { action: "quest-step-reorder"; trader: string; id: string; direction: "up" | "down" }
+  | { action: "quest-step-update"; trader: string; id: string; field: "task.item_id" | "task.enemy_id" | "task.location" | "task.room" | "task.skill" | "task.qty" | "task.level"; value: string | number; expectedSha: string; expectedValue?: string | number | null }
+  | { action: "location-roster-fix"; location: string; field: "enemy_pool.add" | "boss.enemy_id"; value: string; expectedSha: string; expectedValue?: string | number | null }
   | { action: "character-add"; kind: "trader" | "squad"; id: string; displayName: string; description?: string }
   | { action: "line-add"; speaker: string; key: string; text: string }
   | { action: "line-remove"; target?: "relation"; speaker: string; key: string }
@@ -286,6 +288,8 @@ export type AuthorDisplayMeta = {
   kind?: "trader" | "squad";
   direction?: "up" | "down";
   target?: "relation" | "quest-story";
+  field?: string;
+  value?: string;
 };
 
 export type AuthorResult = {
@@ -328,6 +332,18 @@ function plainActionPhrase(
       return lbl
         ? `${cap("Moved", "moved")} "${lbl}"${dir ? ` ${dir}` : ""}`
         : `${cap("Moved", "moved")} a quest step${dir ? ` ${dir}` : ""}`;
+    case "quest-step-update": {
+      const f = meta?.field ?? (typeof result?.field === "string" ? result.field : "field");
+      const v = meta?.value ?? (result?.after !== undefined ? String(result.after) : "");
+      const friendly = f === "task.item_id" ? "item" : f === "task.enemy_id" ? "enemy" : f === "task.location" ? "location" : f === "task.room" ? "room" : f === "task.skill" ? "skill" : f === "task.qty" ? "quantity" : f === "task.level" ? "level" : f;
+      return `${cap("Updated", "updated")} ${friendly}${v ? ` to "${v}"` : ""}`;
+    }
+    case "location-roster-fix": {
+      const f = meta?.field ?? (typeof result?.field === "string" ? result.field : "");
+      const v = meta?.value ?? (typeof result?.added === "string" ? result.added : result?.after !== undefined ? String(result.after) : "");
+      if (f === "boss.enemy_id") return `${cap("Set", "set")} boss${v ? ` to "${v}"` : ""}`;
+      return `${cap("Added", "added")} ${v ? `"${v}"` : "enemy"} to roster`;
+    }
     case "character-add": {
       const kind = meta?.kind ?? (result?.kind === "squad" ? "squad" : "trader");
       const name = lbl || (typeof result?.displayName === "string" ? result.displayName : "");

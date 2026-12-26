@@ -971,3 +971,178 @@ sys.exit(0)
     fake.cleanup();
   }
 }));
+
+test("sb-walk-and-fix: validateAuthorPayload enforces field allowlist, integer bounds, and sha", () => {
+  const sha = "b".repeat(40);
+  assert.deepEqual(
+    validateAuthorPayload({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "bandage", expectedSha: sha }),
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "bandage", expectedSha: sha },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: 12, expectedSha: sha, expectedValue: 30 }),
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: 12, expectedSha: sha, expectedValue: 30 },
+  );
+  assert.deepEqual(
+    validateAuthorPayload({ action: "location-roster-fix", location: "harbor_district", field: "enemy_pool.add", value: "exo_trooper", expectedSha: sha }),
+    { action: "location-roster-fix", location: "harbor_district", field: "enemy_pool.add", value: "exo_trooper", expectedSha: sha },
+  );
+
+  const bad = [
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.__proto__", value: "x", expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "story", value: "hi", expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: 0, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: -3, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: 1.5, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: "5", expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.qty", value: 1_000_001, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.level", value: 0, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.level", value: 10_001, expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "BAD ID", expectedSha: sha },
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "bandage" }, // missing expectedSha
+    { action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "bandage", expectedSha: "short" },
+    { action: "location-roster-fix", location: "harbor_district", field: "default_raid_seconds", value: "exo_trooper", expectedSha: sha },
+    { action: "location-roster-fix", location: "harbor_district", field: "enemy_pool.add", value: "exo_trooper", expectedSha: "bad" },
+  ];
+  for (const b of bad) {
+    assert.throws(() => validateAuthorPayload(b), (err) => err?.status === 400, `expected 400 for ${JSON.stringify(b)}`);
+  }
+});
+
+test("sb-walk-and-fix: valid fix, real-id check, stale refusal, undo, game checkout untouched", async () => withGitEnv(async () => {
+  const customFiles = {
+    ...FILES,
+    "data/rooms.json": JSON.stringify({ meta: {}, rooms: { workshop: { display_name: "Workshop", max_level: 3, upgrade_tiers: [] } } }, null, 2),
+  };
+  const fake = makeFakeRepo(customFiles);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const mainHeadBefore = git(fake.clone, "rev-parse", "HEAD");
+    const mainQlBefore = fs.readFileSync(path.join(fake.clone, "data/questlines.json"), "utf8");
+    const mainLocBefore = fs.readFileSync(path.join(fake.clone, "data/locations.json"), "utf8");
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+
+    // 1. Unknown item id rejected (400)
+    await assert.rejects(
+      () => api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "does_not_exist", expectedSha: mainHeadBefore }),
+      (err) => err?.status === 400 && /unknown item id/i.test(err.message),
+    );
+
+    // 2. Task-type mismatch rejected (400)
+    await assert.rejects(
+      () => api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.enemy_id", value: "scav", expectedSha: mainHeadBefore }),
+      (err) => err?.status === 400 && /cannot be changed/i.test(err.message),
+    );
+
+    // 3. Level above room max_level rejected (400)
+    await assert.rejects(
+      () => api.mutate({ action: "quest-step-update", trader: "doc", id: "doc_1", field: "task.level", value: 9, expectedSha: mainHeadBefore }),
+      (err) => err?.status === 400 && /at most 3/i.test(err.message),
+    );
+
+    // 4. Valid quest-step-update (item_id) succeeds on review branch, game untouched
+    const r1 = await api.mutate({
+      action: "quest-step-update",
+      trader: "popper",
+      id: "popper_1",
+      field: "task.item_id",
+      value: "bandage",
+      expectedSha: mainHeadBefore,
+      expectedValue: "scrap_metal",
+    });
+    assert.equal(r1.file, "data/questlines.json");
+    assert.equal(r1.result.before, "scrap_metal");
+    assert.equal(r1.result.after, "bandage");
+    const qlAfter1 = JSON.parse(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"));
+    assert.equal(qlAfter1.questlines.popper.steps[0].task.item_id, "bandage");
+    assert.equal(git(fake.clone, "rev-parse", "HEAD"), mainHeadBefore, "game checkout HEAD untouched");
+    assert.equal(fs.readFileSync(path.join(fake.clone, "data/questlines.json"), "utf8"), mainQlBefore, "game questlines.json untouched");
+
+    // 5. Stale expectedSha rejected (409) after file changed in r1
+    await assert.rejects(
+      () => api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "cloth", expectedSha: mainHeadBefore }),
+      (err) => err?.status === 409 && /changed since you opened it/i.test(err.message),
+    );
+
+    // 6. Stale expectedValue rejected (409) even with fresh expectedSha
+    await assert.rejects(
+      () => api.mutate({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "cloth", expectedSha: r1.committed, expectedValue: "scrap_metal" }),
+      (err) => err?.status === 409 && /changed since you opened it/i.test(err.message),
+    );
+
+    // 7. Undo reverts quest-step-update cleanly
+    const u1 = await api.mutate({ action: "undo", commit: r1.committed });
+    assert.equal(u1.action, "undo");
+    const qlUndo = JSON.parse(fs.readFileSync(path.join(wt, "data/questlines.json"), "utf8"));
+    assert.equal(qlUndo.questlines.popper.steps[0].task.item_id, "scrap_metal");
+
+    // 8. Location roster fix: unknown enemy rejected (400), valid add succeeds, undo restores data/locations.json
+    const headBeforeLoc = u1.committed;
+    await assert.rejects(
+      () => api.mutate({ action: "location-roster-fix", location: "harbor_district", field: "enemy_pool.add", value: "ghost_enemy", expectedSha: headBeforeLoc }),
+      (err) => err?.status === 400 && /unknown enemy id/i.test(err.message),
+    );
+    const r2 = await api.mutate({
+      action: "location-roster-fix",
+      location: "harbor_district",
+      field: "enemy_pool.add",
+      value: "exo_trooper",
+      expectedSha: headBeforeLoc,
+    });
+    assert.equal(r2.file, "data/locations.json");
+    const locAfter = JSON.parse(fs.readFileSync(path.join(wt, "data/locations.json"), "utf8"));
+    assert.ok(locAfter[0].enemy_pool.some((p) => p.id === "exo_trooper"));
+    assert.equal(fs.readFileSync(path.join(fake.clone, "data/locations.json"), "utf8"), mainLocBefore, "game locations.json untouched");
+
+    // Boss fix + Undo
+    const r3 = await api.mutate({
+      action: "location-roster-fix",
+      location: "harbor_district",
+      field: "boss.enemy_id",
+      value: "exo_trooper",
+      expectedSha: r2.committed,
+      expectedValue: "boss_dockmaster",
+    });
+    const locBoss = JSON.parse(fs.readFileSync(path.join(wt, "data/locations.json"), "utf8"));
+    assert.equal(locBoss[0].boss.enemy_id, "exo_trooper");
+    const u3 = await api.mutate({ action: "undo", commit: r3.committed });
+    const locBossUndo = JSON.parse(fs.readFileSync(path.join(wt, "data/locations.json"), "utf8"));
+    assert.equal(locBossUndo[0].boss.enemy_id, "boss_dockmaster");
+    assert.equal(u3.reverted, r3.committed);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
+test("sb-walk-and-fix: non-owner caller refused (403) on POST /author break fixes", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo(FILES);
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const sha = git(fake.clone, "rev-parse", "HEAD");
+    const res = {
+      statusCode: 0,
+      headers: {},
+      body: "",
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      end(chunk) { this.body = String(chunk ?? ""); },
+    };
+    const req = {
+      method: "POST",
+      url: "/api/storybook/efi/author",
+      headers: { "content-type": "application/json" },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(JSON.stringify({ action: "quest-step-update", trader: "popper", id: "popper_1", field: "task.item_id", value: "bandage", expectedSha: sha }));
+      },
+    };
+    const handled = handleStorybookAuthorRoute(req, res, {
+      caller: { kind: "agent", id: "worker-1" },
+      authorFor: (r, opts) => authorFor(r, { ...opts, now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] }),
+    });
+    assert.equal(handled, true);
+    assert.equal(res.statusCode, 403);
+    assert.deepEqual(JSON.parse(res.body), { error: "owner-only" });
+    assert.equal(fs.existsSync(wtRoot), false, "non-owner must never create a review worktree");
+  } finally {
+    fake.cleanup();
+  }
+}));

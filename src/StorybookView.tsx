@@ -8,7 +8,7 @@ import { rootZoom } from "./pinMenuPlace";
 import {
   SB_CATEGORIES, SB_CATEGORY_LABEL, NO_STORYBOOK,
   SB_CATEGORY_HELP, signalCard, buildListItems, chainToMermaid, checkLabel, characterViews, groupCharacterViews, countByCategory, entityCard, entityNavTarget, filterItems, fmtSource,
-  FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, problemCount, scopeCounts, scopeItems, type FindingScope,
+  FINDING_SCOPE_HELP, FINDING_SCOPE_LABEL, effectiveScope, findingCategory, isDevTodoFinding, isProblem, problemCount, scopeCounts, scopeItems, type FindingScope,
   entityKey, indexEntities, auditCounts, buildTextChanges, canMarkChangesSeen, type SbChanges, interpretLoad, interpretRefresh, questChains, shortSha, describeFreshness, refDisplayLabel, snapshotUrl, toggleCategory, cleanTodo,
   speakerKeyOf,
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbStationView, type SbTab,
@@ -32,6 +32,8 @@ import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storyb
 import { entityTarget, hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
+import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
+import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFix";
 import { vsListProjectMedia } from "./vsFiles";
 import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
@@ -422,14 +424,14 @@ function QuestWeb({ idx, card, sel, setSel, onGo }: { idx: EntityIndex; card: Ca
 
 type QuestMode = SbQuestMode;
 const QUEST_MODES: [QuestMode, string][] = [["arcs", "Story arcs"], ["order", "Play order"], ["web", "Quest web"]];
-function QuestsTab({ snap, idx, card, sel, setSel, onGo, openLine, renderChip, marks, mode, setMode, onMarkSeen, seenBusy, canMarkSeen }: { snap: SbSnapshot; idx: EntityIndex; card: CardApi; sel: string | null; setSel: (s: string) => void; onGo: (e: SbEntity) => void; openLine: (e: SbEntity) => void; renderChip: ChipRenderer; marks?: MarksApi; mode: QuestMode; setMode: (m: QuestMode) => void; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean }) {
+function QuestsTab({ snap, idx, card, sel, setSel, onGo, openLine, renderChip, marks, mode, setMode, onMarkSeen, seenBusy, canMarkSeen, breaks, onSendToLane }: { snap: SbSnapshot; idx: EntityIndex; card: CardApi; sel: string | null; setSel: (s: string) => void; onGo: (e: SbEntity) => void; openLine: (e: SbEntity) => void; renderChip: ChipRenderer; marks?: MarksApi; mode: QuestMode; setMode: (m: QuestMode) => void; onMarkSeen?: () => void; seenBusy?: boolean; canMarkSeen?: boolean; breaks?: readonly BreakLike[]; onSendToLane?: (b: BreakLike) => void }) {
   const chip = renderChip;
   return (
     <div>
       <div className="sb-seg" role="tablist" aria-label="Quest views">
         {QUEST_MODES.map(([m, l]) => <button key={m} type="button" role="tab" aria-selected={mode === m} className="sb-seg-btn" onClick={() => setMode(m)}>{l}</button>)}
       </div>
-      {mode === "web" ? <QuestWeb idx={idx} card={card} sel={sel} setSel={setSel} onGo={onGo} /> : <StorybookArc arc={snap.arc} idx={idx} chip={chip} openLine={openLine} mode={mode} marks={marks}
+      {mode === "web" ? <QuestWeb idx={idx} card={card} sel={sel} setSel={setSel} onGo={onGo} /> : <StorybookArc arc={snap.arc} idx={idx} chip={chip} openLine={openLine} mode={mode} marks={marks} breaks={breaks} snapSha={snap.sha} onSendToLane={onSendToLane}
         actions={marks ? (l) => <MarkButtons e={l} m={marks} /> : undefined} batch={marks ? (ls, label) => <MarkBatch entities={ls} label={label} m={marks} /> : undefined} />}
       {marks && mode === "arcs" && <MarksBar m={marks} onMarkSeen={onMarkSeen} seenBusy={seenBusy} canMarkSeen={canMarkSeen} />}
     </div>
@@ -748,6 +750,7 @@ export type StoryMapBreak = {
   entity: SbEntity | null;
   check: string | null;
   severity: "error" | "warn" | "info";
+  fix?: BreakFixPlan;
 };
 
 export type StoryMapData = {
@@ -881,12 +884,24 @@ function findingTitle(f: SbSnapshot["findings"][number], ent: SbEntity | null | 
 
 /** The design notes (quest audit, voice guide) disagree with the game: the notes need fixing, not the story. */
 const STALE_NOTES_CHECK = "#3";
-/** Errors and warnings are breaks; info rows are only counted. */
+/** Include all real Problems (even info severity) plus any other warn/error findings. Only non-problem info rows become `noteCount`. */
 function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<string, string>, nodeOf: (key: string) => string | null): { breaks: StoryMapBreak[]; noteCount: number } {
   const breaks: StoryMapBreak[] = [];
   let noteCount = 0;
   snap.findings.forEach((f, i) => {
-    if (f.severity === "info") { noteCount++; return; }
+    const cat = findingCategory(f.check);
+    const asItem: ListItem = {
+      key: `f:${i}`,
+      category: cat ?? "inconsistent",
+      check: f.check,
+      severity: f.severity,
+      msg: f.msg,
+      entityRef: f.entityRef,
+      source: f.source,
+      ...(isDevTodoFinding(f) ? { dev: true } : {}),
+    };
+    const realProblem = Boolean(cat && isProblem(asItem));
+    if (f.severity === "info" && !realProblem) { noteCount++; return; }
     const ent = f.entityRef ? idx.get(f.entityRef.kind, f.entityRef.id) : null;
     const plain = plainBreak(f, ent, idx);
     breaks.push({
@@ -898,12 +913,14 @@ function findingBreaks(snap: SbSnapshot, idx: EntityIndex, cast: ReadonlyMap<str
       entity: ent ?? null,
       check: f.check,
       severity: f.severity,
+      fix: classifyBreakFix(f, ent, idx),
     });
   });
   const rank = { error: 0, warn: 1, info: 2 };
-  // Inside each level: breaks in the game before stale notes, then those the map can show.
+  // Inside each level: fixable data breaks first, then breaks in the game before stale notes, then those the map can show.
   const stale = (b: StoryMapBreak) => Number(b.check === STALE_NOTES_CHECK);
-  breaks.sort((a, b) => rank[a.severity] - rank[b.severity] || stale(a) - stale(b) || Number(!a.nodeId) - Number(!b.nodeId));
+  const fixRank = (b: StoryMapBreak) => (b.fix?.kind === "fixable" ? 0 : 1);
+  breaks.sort((a, b) => fixRank(a) - fixRank(b) || rank[a.severity] - rank[b.severity] || stale(a) - stale(b) || Number(!a.nodeId) - Number(!b.nodeId));
   return { breaks, noteCount };
 }
 
@@ -1138,6 +1155,7 @@ export function buildStoryMap(
           entity: n.entity,
           check: null,
           severity: "error",
+          fix: { kind: "code", reason: codeBreakReason(null, n.entity) },
         });
       }
       if (n.deadEnd) {
@@ -1149,6 +1167,7 @@ export function buildStoryMap(
           entity: n.entity,
           check: null,
           severity: "error",
+          fix: { kind: "code", reason: codeBreakReason(null, n.entity) },
         });
       }
     }
@@ -1398,6 +1417,7 @@ function FinalMockStorybookMap({
   onOpenNotes,
   renderChip,
   marks,
+  snapSha,
 }: {
   map: StoryMapData;
   idx: EntityIndex;
@@ -1418,6 +1438,7 @@ function FinalMockStorybookMap({
   onOpenNotes: () => void;
   renderChip: ChipRenderer;
   marks: MarksApi;
+  snapSha: string;
 }) {
   const [mapEl, setMapEl] = useState<HTMLDivElement | null>(null);
   const [room, setRoom] = useState(0);
@@ -1436,7 +1457,30 @@ function FinalMockStorybookMap({
   const portraits = useMemo(() => castPortraitRoles(map.cast), [map.cast]);
   const portrait = (key: string) => `/ui/shell-v2/mascot-${portraits.get(key) ?? CAST_MASCOT_ROLES[0]}-${lightTheme ? "light" : "dark"}.png`;
   const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
-  const [allBreaks, setAllBreaks] = useState(false);
+  const [openBreakKey, setOpenBreakKey] = useState<string | null>(null);
+  const [pendingFix, setPendingFix] = useState<{ fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
+  const [resolvedFix, setResolvedFix] = useState<ResolvedFixState | null>(null);
+  const breakCountByNode = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const b of map.breaks) {
+      if (!b.nodeId) continue;
+      m.set(b.nodeId, (m.get(b.nodeId) ?? 0) + 1);
+    }
+    return m;
+  }, [map.breaks]);
+  const breakGroups = useMemo(() => groupStoryBreaks(map.breaks), [map.breaks]);
+  useEffect(() => {
+    if (!pendingFix || !snapSha || snapSha === pendingFix.preSha) return;
+    const still = map.breaks.find(b => breakMatchKey(b) === pendingFix.matchKey);
+    setResolvedFix({
+      fixKey: pendingFix.fixKey,
+      title: pendingFix.title,
+      committed: pendingFix.committed,
+      stillBrokenDesc: still ? still.desc : null,
+      branch: pendingFix.branch,
+    });
+    setPendingFix(null);
+  }, [pendingFix, snapSha, map.breaks]);
   const selectedId = path[path.length - 1] ?? map.startId;
   const selected = selectedId ? (nodeById.get(selectedId) ?? map.nodes[0] ?? null) : null;
   const pathSet = useMemo(() => new Set(path), [path]);
@@ -1518,7 +1562,59 @@ function FinalMockStorybookMap({
   const followPrev = followIds.filter(id => map.order.indexOf(id) < here).pop();
   const followNext = followIds.find(id => map.order.indexOf(id) > here);
   const unit = map.mode === "scenes" ? "scene" : "quest";
-  const shownBreaks = allBreaks ? map.breaks : map.breaks.slice(0, 3);
+  const renderBreakRow = (b: StoryMapBreak) => {
+    const mKey = breakMatchKey(b);
+    const isOpen = openBreakKey === mKey;
+    const fixable = b.fix?.kind === "fixable";
+    const showResultHere = resolvedFix && b.fix?.kind === "fixable" && b.fix.fixKey === resolvedFix.fixKey && resolvedFix.stillBrokenDesc;
+    return (
+      <div key={b.id} className={`sb-break-item${fixable ? " sb-break-item-fixable" : ""}`} data-testid="sb-mock-break-row" data-fixable={fixable ? "true" : "false"}>
+        <div className="sb-break-item-head">
+          <button
+            type="button"
+            className="sb-mock-break-pick"
+            onClick={() => {
+              if (b.nodeId) onSelectNode(b.nodeId);
+              setOpenBreakKey((cur) => (cur === mKey ? null : mKey));
+            }}
+          >
+            <b className="sb-mock-break-title">{b.title}</b>
+            <span className="sb-mock-break-desc">{b.desc}</span>
+          </button>
+          <button
+            type="button"
+            className="mock-t sb-mock-fix-btn"
+            data-testid="sb-mock-fix-btn"
+            aria-expanded={isOpen}
+            onClick={() => setOpenBreakKey((cur) => (cur === mKey ? null : mKey))}
+          >
+            {fixable ? "Fix it" : "Details"}
+          </button>
+        </div>
+        {showResultHere && (
+          <BreakFixResultBanner
+            m={marks}
+            resolved={resolvedFix}
+            onDismiss={() => setResolvedFix(null)}
+            onUndoDone={() => setResolvedFix(null)}
+          />
+        )}
+        {isOpen && (
+          <BreakFixPanel
+            item={b}
+            marks={marks}
+            snapSha={snapSha}
+            onSendToLane={(br) => onFixBreak(br as StoryMapBreak)}
+            onCancel={() => setOpenBreakKey(null)}
+            onSaved={(meta) => {
+              setPendingFix(meta);
+              setOpenBreakKey(null);
+            }}
+          />
+        )}
+      </div>
+    );
+  };
   const canEdit = selected.lines.some(l => entityTarget(l.entity, marks.lines)) || Boolean(entityTarget(selected.titleLine, marks.lines));
   const pickByNumber = (e: React.KeyboardEvent) => {
     if (e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key) || (e.target as HTMLElement).closest("input, textarea, select, .sb-mark")) return;
@@ -1640,7 +1736,14 @@ function FinalMockStorybookMap({
                 title={[node.title, node.subtitle].filter(Boolean).join("\n")}
                 onClick={() => onSelectNode(node.id)}
               >
-                <span className="sb-mock-node-title">{node.title}</span>
+                <span className="sb-mock-node-title">
+                  {node.title}
+                  {(breakCountByNode.get(node.id) ?? 0) > 0 && (
+                    <span className="sb-break-node-chip" data-testid={`sb-mock-node-breaks-${node.id}`} title={`${breakCountByNode.get(node.id)} break${breakCountByNode.get(node.id) === 1 ? "" : "s"}`}>
+                      {breakCountByNode.get(node.id)}
+                    </span>
+                  )}
+                </span>
                 {node.subtitle && <span className="sb-mock-node-sub" data-tone={subTone}>{node.subtitle}</span>}
               </button>
             );
@@ -1781,37 +1884,31 @@ function FinalMockStorybookMap({
               <h3 className="mock-px sb-mock-aside-h">Breaks to fix {map.breaks.length}</h3>
               <div className="mock-rule" aria-hidden="true" />
             </div>
+            {resolvedFix && !resolvedFix.stillBrokenDesc && (
+              <BreakFixResultBanner
+                m={marks}
+                resolved={resolvedFix}
+                onDismiss={() => setResolvedFix(null)}
+                onUndoDone={() => setResolvedFix(null)}
+              />
+            )}
             {map.breaks.length === 0 ? (
               <p className="sb-mock-quiet">No breaks found.</p>
             ) : (
               <div className="sb-mock-breaks" data-testid="sb-mock-breaks">
-                {shownBreaks.map(b => (
-                  <div key={b.id} className="mock-row sb-mock-break-row" data-testid="sb-mock-break-row">
-                    <button
-                      type="button"
-                      className="sb-mock-break-pick"
-                      onClick={() => {
-                        if (b.nodeId) onSelectNode(b.nodeId);
-                        else onFixBreak(b);
-                      }}
-                    >
-                      <b className="sb-mock-break-title">{b.title}</b>
-                      <span className="sb-mock-break-desc">{b.desc}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="mock-t sb-mock-fix-btn"
-                      data-testid="sb-mock-fix-btn"
-                      onClick={() => onFixBreak(b)}
-                    >
-                      Fix it
-                    </button>
-                  </div>
-                ))}
-                {map.breaks.length > 3 && (
-                  <button type="button" className="mock-t sb-mock-more" data-testid="sb-mock-more-breaks" aria-expanded={allBreaks} onClick={() => setAllBreaks(v => !v)}>
-                    {allBreaks ? "Show fewer" : `Show all ${map.breaks.length}`}
-                  </button>
+                {breakGroups.length === 1 ? (
+                  breakGroups[0].items.map(renderBreakRow)
+                ) : (
+                  breakGroups.map((g) => (
+                    <details key={g.key} open className="sb-break-group" data-testid={`sb-break-group-${g.key}`}>
+                      <summary className="sb-break-group-summary">
+                        {g.label} <span className="sb-count">{g.items.length}</span>
+                      </summary>
+                      <div className="sb-break-group-list">
+                        {g.items.map(renderBreakRow)}
+                      </div>
+                    </details>
+                  ))
                 )}
               </div>
             )}
@@ -2092,6 +2189,12 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // One request sequence shared by the initial GET, ref switches, author refetches, and refresh(): only the newest response may write state,
   // and a project change (or unmount) invalidates everything in flight.
   const seq = useRef(0);
+  // Dedicated sequence for Refresh's busy spinner so a superseded refresh (e.g. author edit starting mid-refresh) never gets stuck on "Refreshing…".
+  const refreshSeq = useRef(0);
+  useEffect(() => {
+    refreshSeq.current++;
+    setBusy(false);
+  }, [projectId]);
   useEffect(() => {
     if (initial) { setState({ kind: "ok", snap: initial }); return; }
     const skip = skipLoadRef.current;
@@ -2230,7 +2333,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
       setSelectedRefWithoutLoad(targetBranch);
       setState(next);
       setMockChatNote(null);
-      setNotice("Switched to your review copy. Review these rows, then try your edit again.");
+      setNotice("Switched to your review copy. Review these rows, then try your edit again. Your text is still here.");
       return { proceed: false, switched: true };
     } catch (e) {
       if (seq.current !== my || curProjectRef.current !== myProject) return { proceed: false };
@@ -2367,6 +2470,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const refresh = async () => {
     skipLoadRef.current = null;
     const my = ++seq.current;
+    const myRefresh = ++refreshSeq.current;
     const myProject = curProjectRef.current;
     const targetRef = selectedRef ?? (marks.authorStale && marks.lastAuthor?.branch ? marks.lastAuthor.branch : null);
     setBusy(true);
@@ -2402,7 +2506,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     } catch (e) {
       if (seq.current === my && curProjectRef.current === myProject) setNotice(`Refresh failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      if (seq.current === my && curProjectRef.current === myProject) setBusy(false);
+      if (refreshSeq.current === myRefresh && curProjectRef.current === myProject) setBusy(false);
     }
   };
   refreshRef.current = refresh;
@@ -2590,6 +2694,14 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     return parts.join(", ");
   }, [storyMap, snap]);
 
+  const questBreaks = useMemo(
+    () => (snap ? findingBreaks(snap, idx, new Map(), (k) => (k.startsWith("quest_step\u0000") ? k.slice("quest_step\u0000".length) : null)).breaks : []),
+    [snap, idx],
+  );
+  const sendBreakToLane = useCallback((b: BreakLike) => {
+    draftToOverlord(`Fix Storybook break: ${b.title}\n${b.desc}\n${b.raw ? `Checker message: ${b.raw}\n` : ""}Project: ${name}\n`);
+  }, [draftToOverlord, name]);
+
   const activeTabContent = snap && (
     <>
       {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
@@ -2612,7 +2724,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
           suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
           header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
           renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
-        {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}
+        {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} breaks={questBreaks} onSendToLane={sendBreakToLane} />}
         {tab === "world" && <Locations idx={idx} findings={snap.findings} sel={sel.world} setSel={pick("world")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "cast" && <Characters idx={idx} findings={snap.findings} sel={sel.cast} setSel={pick("cast")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
         {tab === "items" && <StorybookItems idx={idx} findings={snap.findings} sel={sel.items} setSel={pick("items")} renderChip={renderChip} onReview={openReviewRow} marks={marks} progress={liveProgress} onProgressEntity={openProgressEntity} />}
@@ -2846,6 +2958,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             onOpenNotes={() => openClassicTab("problems")}
             renderChip={renderChip}
             marks={marks}
+            snapSha={snap.sha}
           />
         )}
 

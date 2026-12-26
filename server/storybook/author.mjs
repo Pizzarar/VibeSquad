@@ -33,12 +33,49 @@ export const DATA_FILES = Object.freeze({
   traders: "data/traders.json",
   squad: "data/squad.json",
   relations: "data/trader_relations.json",
+  locations: "data/locations.json",
 });
 
 const ALLOWED_DATA_FILES = new Set(Object.values(DATA_FILES));
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ALLOWED_TASK_TYPES = new Set(["deliver", "kill", "extract", "reach", "other"]);
+
+// Read-only lookup files for validating IDs during break fixes. Never writable by author.mjs (except locations, which is in DATA_FILES).
+const READONLY_LOOKUP_FILES = Object.freeze({
+  items: "data/items.json",
+  enemies: "data/enemies.json",
+  locations: "data/locations.json",
+  rooms: "data/rooms.json",
+  skills: "data/skills.json",
+});
+const ALLOWED_LOOKUP_FILES = new Set(Object.values(READONLY_LOOKUP_FILES));
+
+export const QUEST_FIX_FIELDS = Object.freeze([
+  "task.item_id",
+  "task.enemy_id",
+  "task.location",
+  "task.room",
+  "task.skill",
+  "task.qty",
+  "task.level",
+]);
+const QUEST_FIX_FIELD_SET = new Set(QUEST_FIX_FIELDS);
+const QUEST_FIX_TASK_TYPES = Object.freeze({
+  "task.item_id": new Set(["deliver"]),
+  "task.enemy_id": new Set(["kill"]),
+  "task.location": new Set(["kill", "extract"]),
+  "task.room": new Set(["reach"]),
+  "task.skill": new Set(["reach"]),
+  "task.level": new Set(["reach"]),
+  "task.qty": ALLOWED_TASK_TYPES,
+});
+
+export const LOCATION_FIX_FIELDS = Object.freeze([
+  "enemy_pool.add",
+  "boss.enemy_id",
+]);
+const LOCATION_FIX_FIELD_SET = new Set(LOCATION_FIX_FIELDS);
 
 const MAX_TITLE = 200;
 const MAX_DISPLAY = 120;
@@ -55,6 +92,8 @@ export const AUTHOR_ACTIONS = new Set([
   "quest-step-add",
   "quest-step-remove",
   "quest-step-reorder",
+  "quest-step-update",
+  "location-roster-fix",
   "character-add",
   "line-add",
   "line-remove",
@@ -170,11 +209,33 @@ const ACTION_KEYS = {
   "quest-step-add": new Set(["action", "trader", "id", "title", "story", "task", "rep", "index"]),
   "quest-step-remove": new Set(["action", "trader", "id"]),
   "quest-step-reorder": new Set(["action", "trader", "id", "direction"]),
+  "quest-step-update": new Set(["action", "trader", "id", "field", "value", "expectedSha", "expectedValue"]),
+  "location-roster-fix": new Set(["action", "location", "field", "value", "expectedSha", "expectedValue"]),
   "character-add": new Set(["action", "kind", "id", "displayName", "description"]),
   "line-add": new Set(["action", "speaker", "key", "text"]),
   "line-remove": new Set(["action", "target", "speaker", "key", "trader", "id"]),
   undo: new Set(["action", "commit"]),
 };
+
+function reqSha40(obj, key) {
+  const v = obj[key];
+  if (typeof v !== "string" || !SHA40_RE.test(v)) {
+    throw new MarkError(`${key} must be a 40-character lowercase hex commit hash`, 400);
+  }
+  return v;
+}
+
+function optExpectedValue(obj) {
+  if (!Object.hasOwn(obj, "expectedValue")) return { has: false, value: undefined };
+  const v = obj.expectedValue;
+  if (v === null) return { has: true, value: null };
+  if (typeof v === "string") {
+    if (v.length > MAX_DISPLAY) throw new MarkError(`expectedValue must be at most ${MAX_DISPLAY} characters`, 400);
+    return { has: true, value: v };
+  }
+  if (typeof v === "number" && Number.isFinite(v)) return { has: true, value: v };
+  throw new MarkError("expectedValue must be a string, finite number, or null", 400);
+}
 
 /** Strictly validate and normalize an author mutation payload. Throws MarkError(400) on invalid input. */
 export function validateAuthorPayload(raw) {
@@ -206,6 +267,44 @@ export function validateAuthorPayload(raw) {
         throw new MarkError('direction must be "up" or "down"', 400);
       }
       return { action, trader: reqId(p, "trader"), id: reqId(p, "id"), direction };
+    }
+    case "quest-step-update": {
+      const trader = reqId(p, "trader");
+      const id = reqId(p, "id");
+      const field = p.field;
+      if (typeof field !== "string" || !QUEST_FIX_FIELD_SET.has(field)) {
+        throw new MarkError(`field must be one of: ${QUEST_FIX_FIELDS.join(", ")}`, 400);
+      }
+      let value;
+      if (field === "task.qty") {
+        const v = p.value;
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > MAX_QTY) {
+          throw new MarkError(`value for task.qty must be an integer between 1 and ${MAX_QTY}`, 400);
+        }
+        value = v;
+      } else if (field === "task.level") {
+        const v = p.value;
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > MAX_LEVEL) {
+          throw new MarkError(`value for task.level must be an integer between 1 and ${MAX_LEVEL}`, 400);
+        }
+        value = v;
+      } else {
+        value = reqId(p, "value", "value");
+      }
+      const expectedSha = reqSha40(p, "expectedSha");
+      const exp = optExpectedValue(p);
+      return { action, trader, id, field, value, expectedSha, ...(exp.has ? { expectedValue: exp.value } : {}) };
+    }
+    case "location-roster-fix": {
+      const location = reqId(p, "location");
+      const field = p.field;
+      if (typeof field !== "string" || !LOCATION_FIX_FIELD_SET.has(field)) {
+        throw new MarkError(`field must be one of: ${LOCATION_FIX_FIELDS.join(", ")}`, 400);
+      }
+      const value = reqId(p, "value", "value");
+      const expectedSha = reqSha40(p, "expectedSha");
+      const exp = optExpectedValue(p);
+      return { action, location, field, value, expectedSha, ...(exp.has ? { expectedValue: exp.value } : {}) };
     }
     case "character-add": {
       const kind = p.kind;
@@ -256,9 +355,9 @@ export function validateAuthorPayload(raw) {
  * Verify a target data file is strictly inside the worktree with zero symlink components anywhere along its path.
  * Refuses path traversal, absolute paths, non-allowlisted paths, directories, and symlinks with 403.
  */
-export function assertSafeDataFile(wt, rel) {
-  if (typeof rel !== "string" || !ALLOWED_DATA_FILES.has(rel)) {
-    throw new MarkError("Target data file is not allowed", 403);
+function assertSafeAllowlistedFile(wt, rel, allowSet, label) {
+  if (typeof rel !== "string" || !allowSet.has(rel)) {
+    throw new MarkError(`${label} is not allowed`, 403);
   }
   if (path.isAbsolute(rel) || rel.includes("\\") || rel.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
     throw new MarkError("Invalid target data path", 403);
@@ -289,7 +388,26 @@ export function assertSafeDataFile(wt, rel) {
   return full;
 }
 
-function readJsonChecked(wt, rel) {
+export function assertSafeDataFile(wt, rel) {
+  return assertSafeAllowlistedFile(wt, rel, ALLOWED_DATA_FILES, "Target data file");
+}
+
+function readLookupJson(wt, rel, { allowArray = false } = {}) {
+  const full = assertSafeAllowlistedFile(wt, rel, ALLOWED_LOOKUP_FILES, "Lookup data file");
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(full, "utf8"));
+  } catch {
+    throw new MarkError(`${rel} is not valid JSON`, 409);
+  }
+  if (!doc || typeof doc !== "object" || (!allowArray && Array.isArray(doc))) {
+    throw new MarkError(`${rel} has an unexpected top-level shape`, 409);
+  }
+  assertNoForbiddenKeys(doc, rel);
+  return doc;
+}
+
+function readJsonChecked(wt, rel, { allowArray = false } = {}) {
   const full = assertSafeDataFile(wt, rel);
   let doc;
   try {
@@ -297,11 +415,74 @@ function readJsonChecked(wt, rel) {
   } catch {
     throw new MarkError(`${rel} is not valid JSON`, 409);
   }
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+  if (!doc || typeof doc !== "object" || (!allowArray && Array.isArray(doc))) {
     throw new MarkError(`${rel} has an unexpected top-level shape`, 409);
   }
   assertNoForbiddenKeys(doc, rel);
   return { full, doc };
+}
+
+function readValidIds(wt, kind) {
+  if (kind === "item") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.items);
+    const list = Array.isArray(doc.items) ? doc.items : [];
+    return new Set(list.map((x) => (typeof x?.id === "string" ? x.id : "")).filter(Boolean));
+  }
+  if (kind === "enemy") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.enemies);
+    const map = doc.enemies && typeof doc.enemies === "object" && !Array.isArray(doc.enemies) ? doc.enemies : {};
+    return new Set(Object.keys(map));
+  }
+  if (kind === "location") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.locations, { allowArray: true });
+    const list = Array.isArray(doc) ? doc : (Array.isArray(doc.locations) ? doc.locations : []);
+    return new Set(list.map((x) => (typeof x?.id === "string" ? x.id : "")).filter(Boolean));
+  }
+  if (kind === "room") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.rooms);
+    const map = doc.rooms && typeof doc.rooms === "object" && !Array.isArray(doc.rooms) ? doc.rooms : {};
+    return new Set(Object.keys(map));
+  }
+  if (kind === "skill") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.skills);
+    const map = doc.skills && typeof doc.skills === "object" && !Array.isArray(doc.skills) ? doc.skills : {};
+    return new Set(Object.keys(map));
+  }
+  return new Set();
+}
+
+function readMaxLevel(wt, kind, id) {
+  if (!id) return null;
+  if (kind === "room") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.rooms);
+    const cap = doc.rooms?.[id]?.max_level;
+    return typeof cap === "number" && Number.isFinite(cap) ? cap : null;
+  }
+  if (kind === "skill") {
+    const doc = readLookupJson(wt, READONLY_LOOKUP_FILES.skills);
+    const cap = doc.skills?.[id]?.max_level;
+    return typeof cap === "number" && Number.isFinite(cap) ? cap : null;
+  }
+  return null;
+}
+
+const STALE_FILE_MSG = "This file changed since you opened it. Refresh and try again.";
+
+async function assertFileMatchesExpectedSha(wt, rel, expectedSha) {
+  const typeRes = await runGit(wt, ["cat-file", "-t", expectedSha]);
+  if (!typeRes.ok || typeRes.out.trim() !== "commit") {
+    throw new MarkError(STALE_FILE_MSG, 409);
+  }
+  const expectedBlobRes = await runGit(wt, ["rev-parse", "--verify", `${expectedSha}:${rel}`]);
+  const expectedBlob = expectedBlobRes.ok ? expectedBlobRes.out.trim() : "";
+  if (!SHA40_RE.test(expectedBlob)) {
+    throw new MarkError(STALE_FILE_MSG, 409);
+  }
+  const diskBlobRes = await runGit(wt, ["hash-object", "--", rel]);
+  const diskBlob = diskBlobRes.ok ? diskBlobRes.out.trim() : "";
+  if (!SHA40_RE.test(diskBlob) || expectedBlob !== diskBlob) {
+    throw new MarkError(STALE_FILE_MSG, 409);
+  }
 }
 
 export function writeJsonAtomic(full, doc) {
@@ -385,7 +566,10 @@ function targetFileFor(cmd) {
     case "quest-step-add":
     case "quest-step-remove":
     case "quest-step-reorder":
+    case "quest-step-update":
       return DATA_FILES.questlines;
+    case "location-roster-fix":
+      return DATA_FILES.locations;
     case "character-add":
       return cmd.kind === "trader" ? DATA_FILES.traders : DATA_FILES.squad;
     case "line-add":
@@ -399,7 +583,7 @@ function targetFileFor(cmd) {
 
 function applyMutation(wt, cmd) {
   const rel = targetFileFor(cmd);
-  const { full, doc } = readJsonChecked(wt, rel);
+  const { full, doc } = readJsonChecked(wt, rel, { allowArray: rel === DATA_FILES.locations });
 
   if (cmd.action === "quest-step-add") {
     if (!doc.questlines || typeof doc.questlines !== "object" || Array.isArray(doc.questlines)) {
@@ -482,6 +666,103 @@ function applyMutation(wt, cmd) {
       summary: `move quest step ${cmd.id} ${cmd.direction} in ${cmd.trader}`,
       result: { trader: cmd.trader, id: cmd.id, from: idx + 1, to: nextIdx + 1 },
     };
+  }
+
+  if (cmd.action === "quest-step-update") {
+    if (!doc.questlines || typeof doc.questlines !== "object" || !Object.hasOwn(doc.questlines, cmd.trader)) {
+      throw new MarkError(`Unknown questline trader "${cmd.trader}"`, 404);
+    }
+    const steps = doc.questlines[cmd.trader]?.steps;
+    if (!Array.isArray(steps)) throw new MarkError(`Questline "${cmd.trader}" has no steps array`, 409);
+    const step = steps.find((s) => s?.id === cmd.id);
+    if (!step) throw new MarkError(`Quest step "${cmd.id}" not found under "${cmd.trader}"`, 404);
+    if (!step.task || typeof step.task !== "object" || Array.isArray(step.task) || !ALLOWED_TASK_TYPES.has(step.task.type)) {
+      throw new MarkError(`Quest step "${cmd.id}" has no editable task`, 409);
+    }
+    const allowedTypes = QUEST_FIX_TASK_TYPES[cmd.field];
+    if (!allowedTypes.has(step.task.type)) {
+      throw new MarkError(`Field "${cmd.field}" cannot be changed on a "${step.task.type}" task`, 400);
+    }
+    const subField = cmd.field.slice("task.".length);
+    const before = Object.hasOwn(step.task, subField) ? (step.task[subField] ?? null) : null;
+    if (Object.hasOwn(cmd, "expectedValue") && before !== cmd.expectedValue) {
+      throw new MarkError(STALE_FILE_MSG, 409);
+    }
+    const lookupKind = {
+      item_id: "item",
+      enemy_id: "enemy",
+      location: "location",
+      room: "room",
+      skill: "skill",
+    }[subField];
+    if (lookupKind) {
+      const valid = readValidIds(wt, lookupKind);
+      if (!valid.has(cmd.value)) {
+        throw new MarkError(`Unknown ${lookupKind} id "${cmd.value}"`, 400);
+      }
+    } else if (subField === "level") {
+      const roomCap = readMaxLevel(wt, "room", step.task.room);
+      const skillCap = readMaxLevel(wt, "skill", step.task.skill);
+      const cap = [roomCap, skillCap].filter((x) => x !== null).sort((a, b) => a - b)[0] ?? null;
+      if (cap !== null && cmd.value > cap) {
+        throw new MarkError(`Level must be at most ${cap} (the cap in game data)`, 400);
+      }
+    }
+    if (before === cmd.value) {
+      throw new MarkError("That value is already saved.", 409);
+    }
+    step.task[subField] = cmd.value;
+    writeJsonAtomic(full, doc);
+    return {
+      file: rel,
+      summary: `fix ${cmd.id} ${cmd.field} to ${cmd.value}`,
+      result: { trader: cmd.trader, id: cmd.id, field: cmd.field, before, after: cmd.value },
+    };
+  }
+
+  if (cmd.action === "location-roster-fix") {
+    const list = Array.isArray(doc) ? doc : (Array.isArray(doc.locations) ? doc.locations : null);
+    if (!list) throw new MarkError(`${rel} has no locations array`, 409);
+    const loc = list.find((l) => l && typeof l === "object" && l.id === cmd.location);
+    if (!loc) throw new MarkError(`Unknown location "${cmd.location}"`, 404);
+    const validEnemies = readValidIds(wt, "enemy");
+    if (!validEnemies.has(cmd.value)) {
+      throw new MarkError(`Unknown enemy id "${cmd.value}"`, 400);
+    }
+    if (cmd.field === "enemy_pool.add") {
+      if (!Array.isArray(loc.enemy_pool)) loc.enemy_pool = [];
+      if (loc.enemy_pool.some((p) => p?.id === cmd.value)) {
+        throw new MarkError(`Enemy "${cmd.value}" is already in ${cmd.location}'s roster`, 409);
+      }
+      const maxTime = Number.isFinite(loc.default_raid_seconds) && loc.default_raid_seconds > 0
+        ? loc.default_raid_seconds
+        : 600;
+      loc.enemy_pool.push({ id: cmd.value, tier: 1, min_time_seconds: 0, max_time_seconds: maxTime, weight: 1 });
+      writeJsonAtomic(full, doc);
+      return {
+        file: rel,
+        summary: `add ${cmd.value} to ${cmd.location} roster`,
+        result: { location: cmd.location, field: cmd.field, added: cmd.value },
+      };
+    }
+    if (cmd.field === "boss.enemy_id") {
+      const before = loc.boss && typeof loc.boss === "object" ? (loc.boss.enemy_id ?? null) : null;
+      if (Object.hasOwn(cmd, "expectedValue") && before !== cmd.expectedValue) {
+        throw new MarkError(STALE_FILE_MSG, 409);
+      }
+      if (before === cmd.value) {
+        throw new MarkError("That value is already saved.", 409);
+      }
+      const baseBoss = loc.boss && typeof loc.boss === "object" && !Array.isArray(loc.boss) ? loc.boss : {};
+      loc.boss = { ...baseBoss, enemy_id: cmd.value };
+      writeJsonAtomic(full, doc);
+      return {
+        file: rel,
+        summary: `set ${cmd.location} boss to ${cmd.value}`,
+        result: { location: cmd.location, field: cmd.field, before, after: cmd.value },
+      };
+    }
+    throw new MarkError(`Unsupported location field: ${cmd.field}`, 400);
   }
 
   if (cmd.action === "character-add") {
@@ -647,6 +928,11 @@ async function authorIn(wt, branch, cmd, toolOpts = {}, expectedCommonDir = null
   const initialStatus = await statusEntries(wt);
   if (initialStatus.some((e) => e.file === relFile)) {
     throw new MarkError(`${relFile} already has unsaved changes in the review worktree. Save or discard them before making this change.`, 409);
+  }
+
+  // Refuse stale break fixes when the target file changed since the caller read the snapshot.
+  if (cmd.expectedSha) {
+    await assertFileMatchesExpectedSha(wt, relFile, cmd.expectedSha);
   }
 
   // S1: commit pending owner marks first through commitIn so they are never swept into the author commit or lost silently.
