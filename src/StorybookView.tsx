@@ -1923,6 +1923,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const [activeProblems, setActiveProblems] = useState<Set<SbCategory>>(new Set());
   const [textFocus, setTextFocus] = useState<TextFocus>(null); // "→ line": the Review row to open, scroll to and flash
   const clearTextFocus = useCallback(() => setTextFocus(null), []);
+  const [reviewChromeFolded, setReviewChromeFolded] = useState(false);
   const [scope, setScope] = useState<FindingScope>("problems"); // Problems tab: problems | story
   const [checks, setChecks] = useState<ReadonlySet<string> | null>(null); // Home signal card -> Problems filtered to that signal's checks
   const [changes, setChanges] = useState<SbChanges | null>(null); // V8
@@ -2426,7 +2427,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   const activeTabContent = snap && (
     <>
       {snap.warnings.length > 0 && <details className="sb-warn"><summary>{snap.warnings.length} adapter warning{snap.warnings.length === 1 ? "" : "s"}</summary><ul>{snap.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
-      <nav className="sb-tabs" role="tablist" aria-label="Storybook views">
+      <nav className={`sb-tabs${tab === "review" && reviewChromeFolded ? " sb-tabs-folded" : ""}`} role="tablist" aria-label="Storybook views">
         {TABS.filter((t) => t.built).map(({ id: t, label }) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className="sb-tab" data-testid={`sb-tab-${t}`} onClick={() => pushNav({ tab: t }, { restoreTabScroll: true })}>
             {label}{t === "problems" && <span className="sb-count" data-testid="sb-problem-count" title="Broken references and story issues only; text is under Review, writing gaps under Coverage, drift under Other checks">{problems}</span>}
@@ -2442,6 +2443,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
         {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
           progress={liveProgress} rowStatusBucket={rowStatusBucket}
+          onFocusChromeFoldChange={setReviewChromeFolded}
           suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
           header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
           renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}

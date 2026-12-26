@@ -517,10 +517,17 @@ test("B10 Storybook final-mock dark 1920x1040: layout, Follow filter, playthroug
     await page.getByTestId("sb-mock-fix-btn").first().click();
     await page.getByTestId("sb-mock-notice").waitFor();
 
-    // Views menu preserves all existing Storybook tabs
+    // Views menu preserves all existing Storybook tabs (Review defaults to One at a time with tabs folded)
     await page.getByTestId("sb-mock-views-btn").click();
     await page.getByTestId("sb-mock-views-menu").waitFor();
     await page.getByTestId("sb-mock-view-review").click();
+    const chromeToggle = page.getByTestId("sb-focus-chrome-toggle");
+    if (await chromeToggle.isVisible().catch(() => false)) {
+      await chromeToggle.click();
+    } else {
+      await page.locator(".sb-tabs, [data-testid='sb-focus-chrome-toggle']").first().waitFor();
+      if (await chromeToggle.isVisible().catch(() => false)) await chromeToggle.click();
+    }
     await page.locator(".sb-tabs").waitFor();
     await page.getByTestId("sb-mock-to-map").click();
     await page.getByTestId("sb-mock-map").waitFor();
