@@ -73,6 +73,7 @@ function makeOptions({
   agents = [makeAgent("idle")],
   viewport = { width: 390, height: 844 },
   onRequest = () => null,
+  getTimeline = () => ({ entries: history, hasOlder: false }),
 } = {}) {
   return {
     url: null,
@@ -84,8 +85,9 @@ function makeOptions({
       localStorage.setItem("vs.shell", "v2");
       localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": "dark", "app.vibe": "boring" }));
       ${FAKE_SPEECH}
+      window.__esList = [];
       window.EventSource = class {
-        constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 15); }
+        constructor() { window.__esList.push(this); setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 15); }
         close() {}
       };`,
     routeHandlers: [
@@ -96,7 +98,7 @@ function makeOptions({
         const custom = onRequest(req, url);
         if (custom) return r.fulfill(custom);
         const { pathname } = url;
-        if (pathname.endsWith(`/agents/${OVERLORD}/timeline`)) return r.fulfill({ json: { entries: history, hasOlder: false } });
+        if (pathname.endsWith(`/agents/${OVERLORD}/timeline`)) return r.fulfill({ json: getTimeline() });
         if (pathname.endsWith("/timeline")) return r.fulfill({ json: { entries: [], hasOlder: false } });
         if (pathname.endsWith("/health")) return r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner", lanEnabled: false, exposedIps: [] } });
         if (pathname.endsWith("/runner/status")) return r.fulfill({ json: { enabled: true } });
@@ -356,6 +358,143 @@ test("phone chat polish (idea-3743): spacing, accessible names, failed-send doub
         assert.ok(metrics.bottom <= metrics.vh, `Retry bottom (${metrics.bottom}) must be inside ${metrics.vh}px viewport`);
         assert.ok(metrics.bottom <= metrics.composerTop, `Retry bottom (${metrics.bottom}) must sit above composer (${metrics.composerTop})`);
         assert.equal(metrics.jumpCount, 0, "Follow output pill must hide after user's own send scrolls into view");
+        await page.close();
+      });
+
+      await t.test("320x640 scrolled-up reader is not pulled down by incoming messages or already-seen failed bubble", async () => {
+        // Long history so the chat log comfortably overflows at 320x640.
+        const longEvents = [];
+        for (let i = 0; i < 12; i++) {
+          const base = START + i * 120_000;
+          longEvents.push(
+            { type: "input", owner: true, text: `History message ${i + 1}: checking scroll stability when reading older turns.`, seq: i * 3, ts: base },
+            { type: "output", text: `Reply ${i + 1}: noted, keeping transcript long enough to scroll at 320px.`, seq: i * 3 + 1, ts: base + 30_000 },
+            { type: "turn_done", seq: i * 3 + 2, ts: base + 60_000 },
+          );
+        }
+        let currentEntries = toTimeline(longEvents);
+        let nextSeq = 100;
+
+        const { page } = await openPage(makeOptions({
+          agents: [makeAgent("idle")],
+          viewport: { width: 320, height: 640 },
+          getTimeline: () => ({ entries: currentEntries, hasOlder: false }),
+          onRequest: (req, url) => {
+            if (req.method() === "POST" && url.pathname.endsWith("/input")) {
+              return { status: 500, json: { ok: false, error: "agent unreachable" } };
+            }
+            return null;
+          },
+        }));
+        await page.goto(`${baseUrl}/?team=vibesquad`);
+        await page.locator("#shell-v2-phone-tab-chat").tap();
+        const frame = page.getByTestId("phone-mock-chat");
+        await frame.waitFor();
+        await page.waitForFunction(() => {
+          const tl = document.querySelector('[data-testid="phone-mock-chat"] .timeline');
+          return Boolean(tl && tl.scrollHeight > tl.clientHeight + 80);
+        });
+
+        const tl = frame.locator(".timeline");
+        const jumpPill = frame.getByTestId("tl-jump-bottom");
+        const scrollUpToTop = async () => {
+          await tl.evaluate((el) => {
+            el.scrollTop = 0;
+            el.dispatchEvent(new Event("scroll"));
+          });
+          await jumpPill.waitFor({ timeout: 5_000 });
+        };
+        const emitTimeline = async () => {
+          await page.evaluate((id) => {
+            for (const es of window.__esList ?? []) {
+              es.onmessage?.({ data: JSON.stringify({ kind: "timeline", agentId: id }) });
+            }
+          }, OVERLORD);
+        };
+        const readScrollState = () => tl.evaluate((el) => ({
+          scrollTop: el.scrollTop,
+          distFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+          jumpVisible: Boolean(el.parentElement?.querySelector('[data-testid="tl-jump-bottom"]') || document.querySelector('[data-testid="phone-mock-chat"] [data-testid="tl-jump-bottom"]')),
+          failedCount: document.querySelectorAll('[data-testid="phone-mock-chat"] [data-testid="tl-pending-failed"]').length,
+        }));
+
+        await scrollUpToTop();
+
+        // 1) Incoming assistant message must not pull a scrolled-up reader down.
+        currentEntries = [
+          ...currentEntries,
+          ...toTimeline([
+            { type: "output", text: "INCOMING_REPLY_MARKER from agent", seq: nextSeq++, ts: START + 2_000_000 },
+            { type: "turn_done", seq: nextSeq++, ts: START + 2_001_000 },
+          ]),
+        ];
+        await emitTimeline();
+        await frame.getByText("INCOMING_REPLY_MARKER from agent").waitFor({ timeout: 5_000 });
+        await page.waitForTimeout(150);
+        const afterAssistant = await readScrollState();
+        assert.ok(afterAssistant.scrollTop <= 2, `incoming assistant reply jumped scrollTop to ${afterAssistant.scrollTop}`);
+        assert.ok(afterAssistant.distFromBottom > 80, `reader should remain away from bottom (dist=${afterAssistant.distFromBottom})`);
+        assert.equal(afterAssistant.jumpVisible, true, "Follow output pill must stay visible after incoming assistant message");
+
+        // 2) Incoming message from another device/sender (not the user's own pending send) must not pull down.
+        currentEntries = [
+          ...currentEntries,
+          ...toTimeline([
+            { type: "input", owner: true, clientMsgId: "other-device-msg-1", text: "INCOMING_OTHER_SENDER_MARKER", seq: nextSeq++, ts: START + 2_100_000 },
+            { type: "turn_done", seq: nextSeq++, ts: START + 2_101_000 },
+          ]),
+        ];
+        await emitTimeline();
+        await frame.getByText("INCOMING_OTHER_SENDER_MARKER").waitFor({ timeout: 5_000 });
+        await page.waitForTimeout(150);
+        const afterOtherSender = await readScrollState();
+        assert.ok(afterOtherSender.scrollTop <= 2, `incoming non-pending message jumped scrollTop to ${afterOtherSender.scrollTop}`);
+        assert.ok(afterOtherSender.distFromBottom > 80, `reader should remain away from bottom (dist=${afterOtherSender.distFromBottom})`);
+        assert.equal(afterOtherSender.jumpVisible, true, "Follow output pill must stay visible after incoming other-sender message");
+
+        // 3) User's own failed send reveals the bubble (seenPendingRef records it as failed),
+        // then scrolling back up must hold through re-renders and tab switches.
+        await frame.locator("textarea").fill("Seen failed send at 320");
+        await frame.locator(".shell-v2-chat-send").tap();
+        const failed = frame.getByTestId("tl-pending-failed");
+        await failed.waitFor({ timeout: 5_000 });
+        await page.waitForTimeout(150);
+        assert.equal((await readScrollState()).jumpVisible, false, "positive check: user's own failed send scrolled to bottom");
+
+        await scrollUpToTop();
+
+        // Trigger re-renders via incoming timeline message + roster/agent SSE update.
+        currentEntries = [
+          ...currentEntries,
+          ...toTimeline([
+            { type: "output", text: "AFTER_FAILED_INCOMING_MARKER", seq: nextSeq++, ts: START + 2_200_000 },
+            { type: "turn_done", seq: nextSeq++, ts: START + 2_201_000 },
+          ]),
+        ];
+        await emitTimeline();
+        await page.evaluate((agent) => {
+          for (const es of window.__esList ?? []) {
+            es.onmessage?.({ data: JSON.stringify({ kind: "agent", agent }) });
+          }
+        }, { ...makeAgent("idle"), usedTokens: 46_000 });
+        await frame.getByText("AFTER_FAILED_INCOMING_MARKER").waitFor({ timeout: 5_000 });
+        await page.waitForTimeout(150);
+        const afterRerender = await readScrollState();
+        assert.ok(afterRerender.scrollTop <= 2, `re-render with already-seen failed bubble jumped scrollTop to ${afterRerender.scrollTop}`);
+        assert.ok(afterRerender.distFromBottom > 80, `reader should remain away from bottom after re-render (dist=${afterRerender.distFromBottom})`);
+        assert.equal(afterRerender.jumpVisible, true, "Follow output pill must stay visible after re-render with seen failed bubble");
+        assert.equal(afterRerender.failedCount, 1, "already-seen failed bubble must remain rendered");
+
+        // Tab switch away and back must not re-scroll for the already-seen failed bubble.
+        await page.getByRole("tab", { name: /^Needs you/ }).tap();
+        await page.waitForTimeout(100);
+        await page.getByRole("tab", { name: /^Chat/ }).tap();
+        await page.waitForTimeout(150);
+        const afterTabSwitch = await readScrollState();
+        assert.ok(afterTabSwitch.scrollTop <= 2, `tab switch with already-seen failed bubble jumped scrollTop to ${afterTabSwitch.scrollTop}`);
+        assert.ok(afterTabSwitch.distFromBottom > 80, `reader should remain away from bottom after tab switch (dist=${afterTabSwitch.distFromBottom})`);
+        assert.equal(afterTabSwitch.jumpVisible, true, "Follow output pill must stay visible after tab switch with seen failed bubble");
+        assert.equal(afterTabSwitch.failedCount, 1, "already-seen failed bubble must survive tab switch");
         await page.close();
       });
 
