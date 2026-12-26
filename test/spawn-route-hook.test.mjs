@@ -1207,11 +1207,15 @@ test("Review ceiling refuses unauthorized explicit model pins, admits authorized
           await assert.rejects(() => h.spawnAs(worker, { provider }, {
             env: { VS_PROFILE: name, VS_STAKES: stakes, VS_OVERRIDE_REASON: "check", VS_WRITER_FAMILY: "glm", [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
           }), refused);
-          // The owner's authorized pin runs on the pinned model.
+          // The owner's authorized pin runs on the pinned provider + model (the old name too), and the attested model the
+          // writer/reviewer family checks read names that launch model.
           const out = await h.spawn({ provider }, {
             env: { VS_PROFILE: name, VS_STAKES: stakes, [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
           });
-          assert.equal(out.config.model.split("/").at(-1), model.split("/").at(-1), `${name} ${stakes} ${provider}/${model}`);
+          const at = `${name} ${stakes} ${provider}/${model}`;
+          assert.equal(out.config.model.split("/").at(-1), model.split("/").at(-1), at);
+          assert.equal(out.config.provider, provider, at);
+          assert.equal(out.labels["vs.attested-model"], out.config.model, at);
         }
       }
     }

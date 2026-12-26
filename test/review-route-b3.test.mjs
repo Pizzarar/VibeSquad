@@ -623,9 +623,15 @@ test("idea-3379 Hub54 live case: UX Review normal, Sonnet writer -> unpinned and
     assert.ifError(haiku.refused);
     assert.deepEqual([haiku.config.provider, haiku.config.model], ["claude", "claude-haiku-5-5"]);
     assert.match(String(haiku.labels[CLAUDE_CROSS_LABEL] ?? ""), /^reviewer=haiku mode=(cross|self) /);
-    // An Opus pin at normal stakes stays refused by the Tier A-only review-model rule (idea-3382, not this unit).
-    const opus = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }) });
-    assert.match(String(opus.refused?.message ?? ""), /requires stakes=tierA-security or tierA-invariant for Opus\/Fable review/);
+    // idea-3382: the authorized Opus pin at normal stakes runs as pinned: a Claude line the Sonnet writer did not use.
+    const opusPin = { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: "claude", model: "claude-opus-5-5" }) };
+    const opus = await create({}, opusPin);
+    assert.ifError(opus.refused);
+    assert.deepEqual([opus.config.provider, opus.config.model], ["claude", "claude-opus-5-5"]);
+    assert.match(String(opus.labels[CLAUDE_CROSS_LABEL] ?? ""), /^reviewer=opus mode=cross /);
+    // Without the hook's own grant the same pin is still refused.
+    const opusNoGrant = await create({}, opusPin, { authorized: false });
+    assert.equal(opusNoGrant.refused?.code, "REVIEW_OVERRIDE_UNAUTHORIZED", JSON.stringify(opusNoGrant.config ?? {}));
     // A Grok pin: no grok-sub UX Review rung, refused.
     const grok = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel({ provider: GROK_SUB_POOL, model: "grok-4.7" }) });
     assert.ok(grok.refused, JSON.stringify(grok.config ?? {}));

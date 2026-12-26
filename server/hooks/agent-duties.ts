@@ -3937,8 +3937,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // overwrite the caller's provider/model. An explicit profile owns the provider choice;
         // a fuzzy match only infers a default and must not clobber the caller's selection.
         const wasExplicit = Boolean(profileMatch?.explicit);
+        // idea-3382: an old review name (e.g. `UX Reviewer - Opus`) keeps its own model on a route override (r10b M1, the H1
+        // override test), except the case 3382 lifts: an Opus/Fable pin below tierA that the hook's own reviewOverrideGrant
+        // authorized. It launches as pinned (provider + model) and, like a provider pin, never fails over or lowers to the
+        // mid rung, so the attested model is the pin. Unauthorized pins were refused above; tierA and other models: unchanged.
+        const legacyReviewOverride = !roleRoute && wasExplicit && reviewSpawn && matchedProfile && isReviewRole(matchedProfile.name) &&
+          routeOverride?.model && reviewModelRequiresTierA(routeOverride.model, stakesRaw) &&
+          reviewPinCovers(authorizedReviewPins, routeOverride.model)
+          ? splitProviderModel(routeOverride.provider || matchedProfile.provider, routeOverride.model) : null;
+        if (legacyReviewOverride?.provider && legacyReviewOverride.model && matchedProfile) {
+          matchedProfile = {
+            ...matchedProfile,
+            provider: legacyReviewOverride.provider,
+            model: migrateProviderModelId(legacyReviewOverride.provider, legacyReviewOverride.model),
+          };
+          // Judged by explicit eligibility (manual-only admitted, off refused) in failover and at the final mode check.
+          explicitModelPin = matchedProfile.model;
+        }
         const legacyReviewPinned = !roleRoute && wasExplicit && isReviewRole(matchedProfile?.name) &&
-          Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
+          (Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]) || Boolean(legacyReviewOverride));
 
         // Auto-failover: when the matched profile's provider is over quota or capped, switch
         // to its healthy counterpart before the session is created. No data still
@@ -4502,7 +4519,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes() });
+            // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes() });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;

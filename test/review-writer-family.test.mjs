@@ -1759,13 +1759,14 @@ test(
     } finally {
       h2.stop?.();
     }
-    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross); an Opus pin requires Tier A.
+    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross). idea-3382: this owner's authorized Opus pin
+    // passes the Tier A-only model rule and then hits the writer-family rule (Opus is a writer line), so it still waits.
     const h3 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard });
     try {
       await h3.attachPaseo([...agents, { ...implRun("claude", "claude-opus-5-5"), id: "rn-ev-opus", cwd: repo, status: "running" }]);
       await assert.rejects(
         () => h3.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }),
-        { code: "OPUS_REVIEW_TIERA_ONLY" },
+        { code: "REVIEW_WAITS_WRITER_FAMILY" },
       );
       const hk = await h3.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(hk.config.provider, "claude");
@@ -3037,11 +3038,13 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
         /verifiable full branch base/,
       );
     }
+    // idea-3382: the owner's authorized Opus pin passes the Tier A-only model rule; Claude wrote this tip, so writer
+    // independence still refuses it.
     await assert.rejects(
       () => h.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, {
         labels: LABELS("UX Review", { stakes: "normal", reviewRange: range, [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-opus-5-5" }),
       }),
-      { code: "OPUS_REVIEW_TIERA_ONLY" },
+      { code: "REVIEW_WAITS_WRITER_FAMILY" },
     );
     await assert.rejects(
       () => verifyReview(repo, tip, { ...uxOut.config, labels: uxOut.labels }, async () => []),
