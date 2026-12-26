@@ -17,7 +17,7 @@ The VibeSquad server plugin (`server/hooks/agent-duties.ts`) adds a small, fixed
 4. **Storybook duties** for Squads with `studioEnabled: true` on their team record in `teams.json`. Put story content under `studio/narrative/`, scaffold with `vs story new`, and run `vs story lint` before reporting done. Keep work open if it introduces new `error` findings. Use the CLI to query story data when needed.
 5. **Project-scoped rules** (`teams.json`):
    - **VibeSquad only (`team.id === "vibesquad"`)**: Hypnospace art direction (`VS_ART_STYLE_RULE` on leads, Buddies, Art Director, Art Painter), Normal-mode UI / UX Review phase rules (`VS_UI_UX_PHASE_RULE` on leads), and VibeSquad UX Review specifics (`VS_UX_REVIEW_RULES` on UX Review). Other Squads never receive these.
-   - **Game projects (`gameProject: true`, optional boolean, default off)**: optional team flag on a Squad record in `teams.json` marking it as a game project (validated in `server/teams-file.mjs`).
+   - **Game projects (`gameProject: true`, optional boolean, default off)**: optional team flag on a Squad record in `teams.json` marking it as a game project (validated in `server/teams-file.mjs`). When enabled, all agents on that Squad receive `GAME_BALANCE_RULE` (meta/fun balance rule); non-game Squads never receive it.
 6. **The caller's brief** (the agent's own prompt).
 
 Lead rules never reach workers or brainstorms; brainstorm rules never reach other roles.

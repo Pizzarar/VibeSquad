@@ -60,3 +60,14 @@ test("Hypnospace surrealism line is VibeSquad-only and absent from global packs"
   }
   assert.doesNotMatch(injectedPrefix("worker", "", false, false, false, false, "", { teamId: "vibesquad", roleKey: "implement" }), re);
 });
+
+test("GAME_BALANCE_RULE is injected only when gameProject is true", async () => {
+  const { GAME_BALANCE_RULE, injectedPrefix } = await import("../server/hooks/agent-duties.ts");
+  assert.match(GAME_BALANCE_RULE, /Games always have a meta/);
+  assert.match(GAME_BALANCE_RULE, /Ask: is the best route also fun to play\? If it is boring, fix that, even when the numbers are fair\./);
+  for (const role of ["lead", "brainstorm", "worker"]) {
+    assert.ok(injectedPrefix(role, "", false, false, false, false, "", { teamId: "efi", gameProject: true }).includes(GAME_BALANCE_RULE), role);
+    assert.ok(!injectedPrefix(role, "", false, false, false, false, "", { teamId: "efi", gameProject: false }).includes(GAME_BALANCE_RULE), role);
+    assert.ok(!injectedPrefix(role, "", false, false, false, false, "", { teamId: "vibesquad" }).includes(GAME_BALANCE_RULE), role);
+  }
+});

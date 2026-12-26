@@ -713,6 +713,9 @@ export const BRAINSTORM_PACK = [
   CONFERENCE_FENCE_RULE,
 ].join("\n");
 
+export const GAME_BALANCE_RULE =
+  "Games always have a meta: players will optimize, and some route will be the best one. Keep balancing and aim for fair, but do not chase perfect balance or treat a best route as a bug by itself. Ask: is the best route also fun to play? If it is boring, fix that, even when the numbers are fair.";
+
 /** VibeSquad-only visual, UI/UX phase and UX Reviewer rules (never sent to other teams). */
 export const VS_ART_STYLE_RULE =
   "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.";
@@ -2341,11 +2344,17 @@ export function injectedPrefix(
   opts?: { teamId?: string; gameProject?: boolean; roleKey?: string },
 ): string {
   let teamId = opts?.teamId ?? "";
-  if (!teamId && cwd) {
+  let gameProject = opts?.gameProject === true;
+  if ((!teamId || opts?.gameProject === undefined) && cwd) {
     try {
-      teamId = resolveByCwd(cwd, loadTeams())?.team ?? "";
+      const teams = loadTeams();
+      const hit = resolveByCwd(cwd, teams);
+      if (!teamId) teamId = hit?.team ?? "";
+      if (opts?.gameProject === undefined && hit?.team) {
+        gameProject = teams.find((t) => t.id === hit.team)?.gameProject === true;
+      }
     } catch {
-      teamId = "";
+      if (!teamId) teamId = "";
     }
   }
   const isVibeSquad = teamId.toLowerCase() === "vibesquad";
@@ -2356,6 +2365,7 @@ export function injectedPrefix(
   return [
     role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
+    gameProject && GAME_BALANCE_RULE,
     vsArt && VS_ART_STYLE_RULE,
     vsUiPhase && VS_UI_UX_PHASE_RULE,
     vsUxReview && VS_UX_REVIEW_RULES,
