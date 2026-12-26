@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { DEMO } from "./demoFlag";
 import { getPrefs, pushEventsFromPrefs, subscribePrefs } from "./prefs";
 import { isRemote } from "./remoteSession";
+import { createTrustClient, nativeTrust } from "./vsTrust";
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -164,11 +165,46 @@ export function playAlertChime(): void {
   }
 }
 
+/** Native Android push (unit-and-native-push U3) config sync options. */
+export interface NativePushSyncOpts {
+  isApk?: () => boolean;
+  getBridge?: () => { pushSync(host?: string): Promise<boolean> } | null;
+  host?: string;
+}
+
+/**
+ * APK path for native push: asks the native VsTrust bridge (push_sync) to check
+ * GET /__vibesquad/push/native/config over the pinned connection and sync UnifiedPush.
+ * Never performs a relative JS fetch (bundled pages run on tauri.localhost, not the PC)
+ * and never unregisters from Settings.
+ */
+export async function syncNativePush(opts?: NativePushSyncOpts): Promise<{ enabled: boolean; registered: boolean }> {
+  const isApk = opts?.isApk ?? (() => isRemote() && Boolean(nativeTrust()));
+  if (!isApk()) return { enabled: false, registered: false };
+  const bridge = opts?.getBridge
+    ? opts.getBridge()
+    : (() => {
+        const n = nativeTrust();
+        return n ? createTrustClient(n) : null;
+      })();
+  if (!bridge) return { enabled: false, registered: false };
+  try {
+    const registered = Boolean(await bridge.pushSync(opts?.host));
+    return { enabled: registered, registered };
+  } catch {
+    return { enabled: false, registered: false };
+  }
+}
+
 export const PushNotificationControls = memo(function PushNotificationControls() {
   const [enabled, setEnabled] = useState<boolean>(() => localStorage.getItem("vs.push.enabled") === "1");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const regRef = useRef<ServiceWorkerRegistration | null>(null);
+
+  useEffect(() => {
+    if (isRemote()) void syncNativePush();
+  }, []);
 
   useEffect(() => {
     if (isRemote() || typeof window === "undefined" || !("serviceWorker" in navigator)) return;
