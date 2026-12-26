@@ -1,5 +1,5 @@
 import { cachedModelLists } from "./model-advertisements.mjs";
-import { stripProviderModelPrefix } from "./route-override.mjs";
+import { hasForeignModelPrefix, stripRouteOverrideOnce } from "./route-override.mjs";
 import { WRITER_ROLES } from "./review-rule.mjs";
 import { isRegistryOrder, isTemporaryExclusion, rankRoleWalk, rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
@@ -325,7 +325,7 @@ export function resolveRoute(input = {}, opts = {}) {
 function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, explicit, callerModel, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
   routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
-  const strippedEx = stripProviderModelPrefix(nonEmpty(ex.provider), nonEmpty(ex.model));
+  const strippedEx = stripRouteOverrideOnce(ex);
   const exProvider = nonEmpty(strippedEx.provider);
   const requestedModel = nonEmpty(strippedEx.model);
   const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
@@ -361,6 +361,16 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
   if (REVIEW_ROLES.has(found?.key) && !forced && tier === "top") tier = "mid";
   if (forced) reasons.push("stakes");
+  if (hasForeignModelPrefix(strippedEx)) {
+    return {
+      provider: undefined, model: undefined, effort: undefined, modeId: undefined,
+      tier, reason: "model-unavailable", reasons: ["model-unavailable"],
+      spill: { source: exProvider, exclusions: { [exProvider]: "model-unavailable" } },
+      capped: false, softFailover: false, softReason: null, interruptible: false,
+      stakes: s, role: found?.key ?? null, legacy: legacy?.name ?? null, alias: legacy?.alias ?? null,
+      hop: null, walk: [], skipped: [], disabledOverride: false,
+    };
+  }
   if (isRegionGated(exModel)) return regionRefusal(exModel);
 
   // Walk order: a legacy name's hop profiles (first hop per provider), else the role's provider list.
