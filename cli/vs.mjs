@@ -1558,7 +1558,19 @@ async function commandInbox(flags) {
         res = await postToVsServer(ctx, "/__vibesquad/inbox/move", body);
       } catch (e) {
         if (e?.unreachable) {
-          res = await moveInboxCard({ ...body, baseHome }, undefined, { caller: { kind: "owner" } });
+          let agents = null;
+          try {
+            agents = await listRunnerAgentsLive({ env: process.env });
+          } catch {
+            agents = null;
+          }
+          if (!Array.isArray(agents)) {
+            process.stderr.write("note: server and runner unreachable; live-agent label check skipped\n");
+          }
+          res = await moveInboxCard({ ...body, baseHome }, undefined, {
+            caller: { kind: "owner" },
+            ...(Array.isArray(agents) ? { agents } : {}),
+          });
         } else {
           throw e;
         }
