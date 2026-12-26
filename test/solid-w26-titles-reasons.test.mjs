@@ -608,3 +608,37 @@ test("Security item 4: redactRosterText avoids over-masking prose and non-secret
     assert.ok(out.includes("***"), `${label} missing mask in: ${out}`);
   }
 });
+
+test("overlay/_withLastMessage fails closed without live or live.known", (t) => {
+  const runnerHome = mkTempDir("solid-w26-noknown-");
+  t.after(() => fs.rmSync(runnerHome, { recursive: true, force: true }));
+  const agentsDir = path.join(runnerHome, "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  writeJsonl(path.join(agentsDir, "rn-noknown.jsonl"), [
+    { type: "created", seq: 1, ts: 1000, provider: "claude", model: "m", cwd: "/w", meta: { title: "N", labels: { role: "worker" } } },
+    { type: "input", seq: 2, ts: 2000, text: "go" },
+    { type: "error", seq: 3, ts: 3000, message: "boom failure" },
+  ]);
+
+  const baseAgent = { id: "rn-noknown", status: "idle", updatedAt: "2026-12-26T00:00:03.000Z", labels: { role: "worker" } };
+
+  const noLive = Object.create(RunnerBackend.prototype);
+  Object.defineProperty(noLive, "rc", { value: { home: runnerHome } });
+  Object.defineProperty(noLive, "lastMessageCache", { value: new Map() });
+  assert.equal(noLive._withLastMessage(baseAgent, "boom").lastMessage, undefined);
+
+  const noKnown = Object.create(RunnerBackend.prototype);
+  Object.defineProperty(noKnown, "rc", { value: { home: runnerHome } });
+  Object.defineProperty(noKnown, "lastMessageCache", { value: new Map() });
+  Object.defineProperty(noKnown, "live", {
+    value: { turn: new Map([["rn-noknown", { status: "idle", errored: true, failedTurn: "4" }]]) },
+    writable: true,
+  });
+  const overlaid = noKnown.overlay(baseAgent);
+  assert.equal(overlaid.status, "error");
+  assert.equal(overlaid.errorTurnId, "4");
+  assert.equal(overlaid.lastMessage, undefined);
+
+  noKnown.live.known = new Map();
+  assert.equal(noKnown.overlay(baseAgent).lastMessage, "boom failure");
+});

@@ -2425,9 +2425,10 @@ export class RunnerBackend {
   /** Sink for per-listener seed retry lines (server log + team-log metric under the backend home); tests may replace it. */
   seedLog(msg) { logRunnerMetric(msg, path.dirname(this.rc.home)); } // rc.home is <vibesquad home>/runner
 
-  /** Attach clipped, redacted lastMessage only for agents whose card can show it (never seat transcripts; fail closed if labels unknown). */
+  /** Attach clipped, redacted lastMessage only for agents whose card can show it (never seat transcripts; fail closed if known map or labels unknown). */
   _withLastMessage(agent, fallbackError) {
-    if (!agent || isSeatTranscript(agent) || isSeatTranscript(this.live.known.get(agent.id)) || !seatLabelsKnown(agent) || !needsLastMessage(agent)) return agent;
+    const known = this.live?.known;
+    if (!agent || typeof known?.get !== "function" || isSeatTranscript(agent) || isSeatTranscript(known.get(agent.id)) || !seatLabelsKnown(agent) || !needsLastMessage(agent)) return agent;
     if (typeof agent.lastMessage === "string" && agent.lastMessage) return agent;
     // While the live stream is open, handleLogEvent invalidates lastMessageCache on message-changing events,
     // so usage/meta/status events do not trigger a synchronous 64-320 KB log read. Without a stream, include updatedAt.
