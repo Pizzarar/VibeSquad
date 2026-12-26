@@ -78,6 +78,18 @@ html[data-vibe="boring"] .one-chat-queue-steer {
   word-break: normal;
 }
 
+/* Override boring.css .btn.ok:disabled and styles.css .btn:disabled so a disabled button looks muted. */
+html[data-vibe="boring"] .composer-queued-banner .btn.ok.composer-send-now-btn:disabled {
+  background: var(--surface-3);
+  background-image: none;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  opacity: 1;
+  box-shadow: none;
+  text-shadow: none;
+  cursor: not-allowed;
+}
+
 /* ── Mixed-intent acknowledgment card ─────────────────────────────────────── */
 
 html[data-vibe="boring"] .one-chat-ack {

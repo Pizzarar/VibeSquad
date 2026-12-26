@@ -169,12 +169,15 @@ test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch 
           assert.equal(await waitMeta.getAttribute("aria-live"), "polite");
           assert.equal(await banner.locator('[role="status"]').count(), 1);
 
-          // Check no overlap between Send this now button, cancel button, and meta text.
+          // Check no overlap between Send this now button, cancel button, and meta text, and aria-describedby resolves.
           const metrics = await page.evaluate(() => {
             const b = document.querySelector('[data-testid="composer-queued-banner"]');
             const sendBtn = b.querySelector('[data-testid="composer-send-now-btn"]');
             const cancelBtn = b.querySelector('[data-testid="composer-queued-cancel-btn"]');
             const meta = b.querySelector('[data-testid="composer-queue-wait"]');
+            const steer = b.querySelector('[data-testid="composer-queue-steer"]');
+            const descId = sendBtn.getAttribute("aria-describedby");
+            const descEl = descId ? document.getElementById(descId) : null;
             const r = (el) => el.getBoundingClientRect().toJSON();
             const overlap = (a, c) => !(a.right <= c.left + 1 || c.right <= a.left + 1 || a.bottom <= c.top + 1 || c.bottom <= a.top + 1);
             return {
@@ -182,12 +185,18 @@ test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch 
               sendBtn: r(sendBtn),
               cancelBtn: r(cancelBtn),
               meta: r(meta),
+              descId,
+              descMatchesSteer: Boolean(descEl && descEl === steer),
+              dupIdCount: descId ? document.querySelectorAll(`[id="${CSS.escape(descId)}"]`).length : 0,
               sendCancelOverlap: overlap(r(sendBtn), r(cancelBtn)),
               sendMetaOverlap: overlap(r(sendBtn), r(meta)),
               cancelMetaOverlap: overlap(r(cancelBtn), r(meta)),
               overflowX: b.scrollWidth > b.clientWidth + 1,
             };
           });
+          assert.ok(metrics.descId, `Send this now missing aria-describedby at ${vp.width} ${theme}`);
+          assert.equal(metrics.descMatchesSteer, true, `aria-describedby must resolve to steer span at ${vp.width} ${theme}`);
+          assert.equal(metrics.dupIdCount, 1, `aria-describedby target id must be unique at ${vp.width} ${theme}`);
           assert.equal(metrics.sendCancelOverlap, false, `send/cancel overlap at ${vp.width} ${theme}`);
           assert.equal(metrics.sendMetaOverlap, false, `send/meta overlap at ${vp.width} ${theme}`);
           assert.equal(metrics.cancelMetaOverlap, false, `cancel/meta overlap at ${vp.width} ${theme}`);
@@ -203,38 +212,87 @@ test("idea-3072: One Chat queued wait banner at 1440/1024/390 dark+light (touch 
         }
       }
 
-      // Restarting state: Send this now must be disabled and steer copy says unavailable.
+      // Restarting state: Send this now must be disabled, muted (>= 4.5:1 contrast), cursor not-allowed, and steer copy says unavailable.
+      const restartViewports = [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+      ];
       for (const theme of ["dark", "light"]) {
-        const roster = [
-          mkAgent("rn-garden-ovl", "Garden Overlord", "garden", "garden", "lead", {
-            status: "initializing",
-          }),
-        ];
-        const { page, context } = await openPage({
-          url: `${baseUrl}/?team=garden`,
-          defaultTimeout: 10_000,
-          contextOptions: { viewport: { width: 1440, height: 900 } },
-          initScript: `
-            localStorage.setItem("vs.skin", "off");
-            localStorage.setItem("vs.vibePicked", "1");
-            localStorage.setItem("vs.shell", "v2");
-            localStorage.setItem("vs.firstRunDone", "1");
-            localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
-            localStorage.setItem("vs.composer-queue", JSON.stringify({
-              "rn-garden-ovl": [{ id: "q-r", text: "Wait for restart", createdAt: ${Date.now()} }]
-            }));
-          `,
-          routes: makeRoutes(roster),
-        });
-        const banner = page.getByTestId("composer-queued-banner").first();
-        await banner.waitFor();
-        const sendBtn = page.getByTestId("composer-send-now-btn").first();
-        assert.equal(await sendBtn.isDisabled(), true, "Send this now must be disabled while restarting");
-        assert.match(await page.getByTestId("composer-queue-steer").first().innerText(), /unavailable/i);
-        if (process.env.W24_SAVE_SHOTS === "1") {
-          await page.screenshot({ path: join(SHOTS_DIR, `queue-restarting-1440-${theme}.png`), animations: "disabled" });
+        for (const vp of restartViewports) {
+          const roster = [
+            mkAgent("rn-garden-ovl", "Garden Overlord", "garden", "garden", "lead", {
+              status: "initializing",
+            }),
+          ];
+          const { page, context } = await openPage({
+            url: `${baseUrl}/?team=garden${vp.width === 390 ? "&agent=rn-garden-ovl" : ""}`,
+            defaultTimeout: 10_000,
+            contextOptions: { viewport: vp },
+            initScript: `
+              localStorage.setItem("vs.skin", "off");
+              localStorage.setItem("vs.vibePicked", "1");
+              localStorage.setItem("vs.shell", "v2");
+              localStorage.setItem("vs.firstRunDone", "1");
+              localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.theme": ${JSON.stringify(theme)} }));
+              localStorage.setItem("vs.composer-queue", JSON.stringify({
+                "rn-garden-ovl": [{ id: "q-r", text: "Wait for restart", createdAt: ${Date.now()} }]
+              }));
+            `,
+            routes: makeRoutes(roster),
+          });
+          const banner = page.getByTestId("composer-queued-banner").first();
+          await banner.waitFor();
+          const sendBtn = page.getByTestId("composer-send-now-btn").first();
+          assert.equal(await sendBtn.isDisabled(), true, "Send this now must be disabled while restarting");
+          assert.match(await page.getByTestId("composer-queue-steer").first().innerText(), /unavailable/i);
+
+          const styleCheck = await page.evaluate(() => {
+            const btn = document.querySelector('[data-testid="composer-send-now-btn"]');
+            const steer = document.querySelector('[data-testid="composer-queue-steer"]');
+            const descId = btn.getAttribute("aria-describedby");
+            const descEl = descId ? document.getElementById(descId) : null;
+            const cs = getComputedStyle(btn);
+            const parseRgb = (s) => {
+              const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+              if (!m) return null;
+              return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+            };
+            const relLum = ({ r, g, b }) => {
+              const f = (c) => {
+                const v = c / 255;
+                return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+              };
+              return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+            };
+            const fg = parseRgb(cs.color);
+            const bg = parseRgb(cs.backgroundColor);
+            let contrast = 0;
+            if (fg && bg) {
+              const l1 = relLum(fg);
+              const l2 = relLum(bg);
+              contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+            }
+            return {
+              color: cs.color,
+              backgroundColor: cs.backgroundColor,
+              borderColor: cs.borderColor,
+              cursor: cs.cursor,
+              opacity: cs.opacity,
+              contrast: Math.round(contrast * 100) / 100,
+              descId,
+              descMatchesSteer: Boolean(descEl && descEl === steer),
+            };
+          });
+          t.diagnostic(`restarting ${vp.width} ${theme}: fg=${styleCheck.color} bg=${styleCheck.backgroundColor} border=${styleCheck.borderColor} cursor=${styleCheck.cursor} opacity=${styleCheck.opacity} contrast=${styleCheck.contrast}:1`);
+          assert.equal(styleCheck.cursor, "not-allowed", `disabled cursor at ${vp.width} ${theme}`);
+          assert.ok(styleCheck.contrast >= 4.5, `disabled button contrast ${styleCheck.contrast}:1 < 4.5:1 at ${vp.width} ${theme}`);
+          assert.equal(styleCheck.descMatchesSteer, true, `restarting aria-describedby must resolve to steer span at ${vp.width} ${theme}`);
+
+          if (process.env.W24_SAVE_SHOTS === "1") {
+            await page.screenshot({ path: join(SHOTS_DIR, `queue-restarting-${vp.width}-${theme}.png`), animations: "disabled" });
+          }
+          await context.close();
         }
-        await context.close();
       }
     },
   );

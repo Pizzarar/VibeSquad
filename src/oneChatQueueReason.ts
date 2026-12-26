@@ -105,7 +105,7 @@ export function describeQueueWait(
       ? `Waiting for ${target}'s current turn to finish`
       : "Waiting for the current turn to finish";
   } else {
-    why = "Waiting to send (exact reason unknown right now)";
+    why = "Waiting for the chat to be ready";
   }
 
   let next: string;
@@ -120,7 +120,7 @@ export function describeQueueWait(
   } else if (running || openTool) {
     next = "Sends automatically when this turn finishes";
   } else {
-    next = "Sends automatically when the chat is ready";
+    next = "Sends automatically";
   }
 
   const canSteerNow = !restarting && !disconnected;
@@ -134,7 +134,7 @@ export function describeQueueWait(
   } else if (running) {
     steerEffect = "Interrupts and steers the current turn right now instead of waiting";
   } else {
-    steerEffect = "Tries to send right now instead of waiting";
+    steerEffect = "Sends right now instead of waiting";
   }
 
   return { why, next, steerEffect, canSteerNow };
