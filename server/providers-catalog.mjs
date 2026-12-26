@@ -5941,10 +5941,19 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const backfilledSquadOf = (u, bf) => {
     const lane = u.lane ?? bf?.lane ?? null;
     const laneTeam = lane ? laneTeams.get(lane) ?? null : null;
-    return (!u.lane && laneTeam && (!u.scopeTeams?.length || u.scopeTeams.includes(laneTeam)))
-      ? laneTeam
-      : (u.squad ?? laneTeam ?? bf?.squad ?? ledgerLaneBySha.get(u.sha)?.squad ?? null);
+    const scopedLaneTeam = laneTeam && (!u.scopeTeams?.length || u.scopeTeams.includes(laneTeam)) ? laneTeam : null;
+    return (!u.lane && scopedLaneTeam)
+      ? scopedLaneTeam
+      : (u.squad ?? scopedLaneTeam ?? bf?.squad ?? ledgerLaneBySha.get(u.sha)?.squad ?? null);
   };
+  const uniqueSquadOfLane = (rawLane) => {
+    if (!rawLane || !codes.byTeam) return null;
+    const key = String(rawLane).toLowerCase();
+    const owners = new Set();
+    for (const [teamId, tm] of codes.byTeam) if (teamId && tm.has(key)) owners.add(teamId);
+    return owners.size === 1 ? [...owners][0] : null;
+  };
+  const ledgerRowSquad = (r) => canonSquad(r.squad) ?? (r.lane ? canonSquad(uniqueSquadOfLane(r.lane)) : null);
   const unitSquad = (u) => canonSquad(backfilledSquadOf(u, u.lane ? null : backfillLane(u, null)));
   const squadTarget = canonSquad(squad);
   const laneCost = new Map(lanes.map((l) => [l.lane, l.costUsd]));
@@ -6304,7 +6313,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   // Fold only when the raw source is present but partial: units when git returned a (non-empty) bounded log whose older
   // merges fell off MAX_COMMITS, days when agent logs were pruned (respect the since/until day filter like rows do).
   // usa-54: a row the re-fold marked `excluded` (a back-merge / branch-to-branch merge, not a unit) stays in the file but never folds.
-  const foldedUnits = merged.length > 0 ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squad || r.squad === squad)) : [];
+  const foldedUnits = merged.length > 0 ? ledger.filter((r) => r.kind === "unit" && r.sha && !r.excluded && !rawShas.has(r.sha) && (!squadTarget || ledgerRowSquad(r) === squadTarget)) : [];
   const foldedDays = squad ? [] : ledger.filter((r) => r.kind === "day" && r.day && !rawDays.has(r.day) && (!since || r.day >= since) && (!until || r.day <= until));
   for (const r of foldedUnits) {
     merged.push({
@@ -6312,7 +6321,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       mergedAt: r.ts ?? null, mergedAtMs: toMs(r.ts), firstBranchCtMs: null, subject: "",
       locAdded: r.locAdded ?? 0, locDeleted: r.locDeleted ?? 0, filesChanged: r.filesChanged ?? 0,
       ...(!hasCompleteLoc(r) && { locIncomplete: true }),
-      lane: r.lane ?? null, laneSource: r.lane ? (r.laneSource && r.laneSource !== "none" ? r.laneSource : "ledger") : "none", squad: r.squad ?? null, repo: r.repo ?? null,
+      lane: r.lane ?? null, laneSource: r.lane ? (r.laneSource && r.laneSource !== "none" ? r.laneSource : "ledger") : "none", squad: ledgerRowSquad(r), repo: r.repo ?? null,
       implementerProfile: r.implementerProfile ?? null, implementerProvider: r.implementerProvider ?? null, implementerAgentId: null, ...(Array.isArray(r.implementerShares) ? { implementerShares: r.implementerShares } : {}),
       // usa-58: ledger rows keep the profile, not the run id, so they can never count as attributed: say why (every miss carries a reason)
       attributionMiss: r.implementerProfile ? "ledger-archived-no-agent" : "ledger-archived-unattributed",

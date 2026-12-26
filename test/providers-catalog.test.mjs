@@ -5436,3 +5436,43 @@ test('idea-2743 r4: hygiene dedupe collapses only true mirror copies, not distin
   const s = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
   assert.deepEqual(s.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 2 }]);
 });
+
+test('idea-2636: folded ledger units backfill unambiguous Squad from lane/code, canonicalize casing, and refuse ambiguous multi-team lanes', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({
+    teams: [
+      { id: 'alpha', lanes: [{ id: 'engine', code: 'eng' }, { id: 'shared', code: 'sh' }] },
+      { id: 'beta', lanes: [{ id: 'ui', code: 'ui' }, { id: 'shared', code: 'sh' }] },
+    ],
+  }));
+  const ledgerFile = path.join(home, 'runner', 'usage-ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const base = { kind: 'unit', ts: new Date(T0 - 86400_000).toISOString(), locAdded: 10, locDeleted: 2, filesChanged: 1, reviewRounds: 1, costUsd: 1 };
+  fs.writeFileSync(ledgerFile, [
+    { ...base, sha: 'arch-eng', unit: 'unit-eng-old', lane: 'eng' },                  // no squad, unique code -> alpha
+    { ...base, sha: 'arch-case', unit: 'unit-eng-case', lane: 'engine', squad: 'ALPHA' }, // casing mismatch -> alpha
+    { ...base, sha: 'arch-sh', unit: 'unit-sh-old', lane: 'shared' },                 // ambiguous across alpha & beta -> dropped from both
+    { ...base, sha: 'arch-ui', unit: 'unit-ui-old', lane: 'ui', squad: 'beta' },      // belongs to beta
+  ].map((r) => JSON.stringify(r) + '\n').join(''));
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'm1\n';
+    if (args[0] === 'log') return [
+      L('m1', 'a1 b1', sec(T0), "Merge branch 'unit-eng-live' (@eng)"),
+      L('b1', 'a1', sec(T0 - 1000), 'feat (@eng)'),
+      L('a1', 'root', sec(T0 - 5000), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const alpha = getUsage({ home, git, squad: 'alpha', usageReview: { suppressSchedule: true } });
+  const alphaShas = alpha.merged.units.map((u) => u.sha).sort();
+  assert.deepEqual(alphaShas, ['arch-case', 'arch-eng', 'm1']);
+  for (const u of alpha.merged.units) assert.equal(u.squad, 'alpha');
+
+  clearUsageCache();
+  const beta = getUsage({ home, git, squad: 'beta', usageReview: { suppressSchedule: true } });
+  // Beta has no raw merge in git (idea-2636 focuses on unambiguous filter; ambiguous arch-sh must never appear)
+  assert.ok(!beta.merged.units.some((u) => u.sha === 'arch-sh'));
+});
