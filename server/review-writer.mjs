@@ -318,9 +318,10 @@ function recordWindow(a) {
  *     have switched branch);
  *   - worktree gone or unreadable (fail closed): a writer run of this repo's sanctuary whose lifetime holds an in-scope
  *     own commit's time (or is unknown) is a candidate when its own runner log names the branch or a worktree on it
- *     (`namesBranch(run, names)` true), and an `extra` writer when that log cannot be read (null): it counts as a writer
- *     but never explains a commit, so an unrecorded committer is never hidden behind it. A readable log that never names
- *     the branch drops it (the run never touched the branch).
+ *     (`namesBranch(run, names, { times })` true), and an `extra` writer when that log cannot be read (null): it counts as
+ *     a writer but never explains a commit, so an unrecorded committer is never hidden behind it. A readable log that never
+ *     names the branch drops it only when (idea-2841 M1) it shows no call that may have made an in-scope commit at `times`
+ *     (the commit times inside its lifetime); otherwise namesBranch returns null and it stays an extra.
  * Returns { runs: candidates (the given runs first), extras }.
  */
 export async function widenBranchRuns({ runs = [], names = [], agents = [], worktrees = null, commits = [], namesBranch = null } = {}) {
@@ -346,10 +347,12 @@ export async function widenBranchRuns({ runs = [], names = [], agents = [], work
       continue;
     }
     const w = recordWindow(a);
-    if (w && !times.some((t) => t >= w[0] && t <= w[1])) continue;
+    const inside = w ? times.filter((t) => t >= w[0] && t <= w[1]) : times;
+    if (w && !inside.length) continue;
     let named = null;
     try {
-      named = typeof namesBranch === "function" ? await namesBranch(a, [...logNames]) : null;
+      // idea-2841 M1: the commit times it may have made, so a silent log drops the run only when it shows no commit call.
+      named = typeof namesBranch === "function" ? await namesBranch(a, [...logNames], { times: inside }) : null;
     } catch {
       named = null;
     }
@@ -1381,7 +1384,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null, loadPromiseContext?: (() => Promise<Record<string, any> | null>) | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string, promiseContext?: Record<string, any> | null, loadPromiseContext?: (() => Promise<Record<string, any> | null>) | null} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[], opts?: {times?: number[]}) => Promise<boolean | null>) | null}} [opts]
  * idea-2840: `runWorktrees` (loadRunWorktrees) widens a branch's runs by worktree git state; `namesBranch` (runLogNamesBranch)
  * judges a run whose worktree is gone.
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up

@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { inspectReview, promiseWriters } from "../server/review-risk.mjs";
+import { inspectReview, promiseWriters, verifyReview } from "../server/review-risk.mjs";
 import { branchWriterRuns, resolveWriterFamilies, runBranchNames, widenBranchRuns } from "../server/review-writer.mjs";
 import { loadRunWorktrees, loadWriterEvidence, runLogNamesBranch, spawnBranchLabel } from "../server/review-writer-evidence.mjs";
 
@@ -149,6 +149,57 @@ test("idea-2840: a gone worktree fails closed: unreadable log = extra writer, lo
   // A readable log that never names the branch drops the run: the commit is unexplained again (refuse, never pass).
   writeRunLog(runC.id, "Implement onechat-cx elsewhere", T0 + 65 * MIN);
   await assert.rejects(promiseWriters(f.main, { branch: "onechat-c" }, review, agents, f.main), /Unexplained Tier A commit/);
+});
+
+test("idea-2841 M1: a gone writer whose log never names the branch is not hidden behind an overlapping candidate (tierA-security)", async (t) => {
+  const f = await fixture(t);
+  // w2-c on onechat-c: a gemini run commits auth.mjs, then its worktree is swept (the branch stays).
+  git(f.main, ["worktree", "add", "-q", "-b", "onechat-c", f.wt("w2-c"), "origin/master"]);
+  const c1 = commitFile(f.wt("w2-c"), "auth.mjs", T0 + 70 * MIN);
+  git(f.main, ["worktree", "remove", "--force", f.wt("w2-c")]);
+  const runC = run("rn-wc0000000002", "antigravity-cli", "gemini-4-neon", f.wt("w2-c"), T0 + 65 * MIN, T0 + 75 * MIN);
+  // Its readable log never names the branch (it was given the folder only), but it ran `git commit` just before c1.
+  const logC = (calls) => {
+    const dir = join(process.env.VIBESQUAD_HOME, "runner", "agents");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${runC.id}.jsonl`), [
+      { seq: 0, ts: T0 + 65 * MIN, type: "created", cwd: runC.cwd, prompt: "Implement the auth fix in the folder you were given" },
+      ...calls,
+      { seq: 9, ts: T0 + 75 * MIN, type: "status", status: "idle" },
+    ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  };
+  logC([{ seq: 1, ts: T0 + 69 * MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -am auth" } }]);
+  // A claude run labeled for onechat-c, alive over the same window in another folder: its lifetime alone explains c1.
+  const runD = run("rn-wd0000000002", "claude", "claude-opus-5-5", f.wt("w2-d"), T0 + 60 * MIN, T0 + 80 * MIN);
+  runD.labels.branch = "onechat-c";
+  const agents = [runC, runD];
+  const review = await inspectReview(f.main, { branch: "onechat-c" });
+  assert.equal(review.elevated, true);
+  assert.equal(review.stakes, "tierA-security");
+  assert.equal(git(f.main, ["rev-parse", "onechat-c"]), c1);
+  // Before idea-2841 the silent log dropped runC and Tier A settled on claude alone.
+  assert.deepEqual(await promiseWriters(f.main, { branch: "onechat-c" }, review, agents, f.main), ["claude", "gemini"]);
+  // So a gemini (same-family) reviewer stamped with the claude-only writer set is refused at tierA-security.
+  const reviewer = {
+    id: "rn-rv0000000002", provider: "antigravity-cli", model: "gemini-4-neon", cwd: f.main,
+    labels: { role: "worker", profile: "Review", stakes: review.stakes, "vs.review-tip": review.tip,
+      "vs.review-base": review.base, "vs.review-branch": "onechat-c", "vs.review-writers": "claude" },
+  };
+  await assert.rejects(verifyReview(f.main, review.tip, reviewer, async () => agents), /reviewer-ineligible=gemini/);
+  // A claude reviewer is the writer's family too now; only a third family passes.
+  await assert.rejects(verifyReview(f.main, review.tip, { ...reviewer, provider: "claude", model: "claude-opus-5-5" },
+    async () => agents), /reviewer-ineligible=claude/);
+  await verifyReview(f.main, review.tip, { ...reviewer, provider: "codex", model: "gpt-6.2-sol" }, async () => agents);
+
+  // A readable log with no call that could have committed (only file edits, or nothing near c1): it never made c1, so it
+  // drops as before and the candidate's lifetime explains the commit.
+  logC([{ seq: 1, ts: T0 + 69 * MIN, type: "tool", phase: "call", name: "Write", input: { file_path: join(runC.cwd, "x.txt") } }]);
+  assert.deepEqual(await promiseWriters(f.main, { branch: "onechat-c" }, review, agents, f.main), ["claude"]);
+  logC([{ seq: 1, ts: T0 + 50 * MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -am early" } }]);
+  assert.deepEqual(await promiseWriters(f.main, { branch: "onechat-c" }, review, agents, f.main), ["claude"]);
+  // A log that cannot be parsed: cannot tell, the run stays a writer.
+  writeFileSync(join(process.env.VIBESQUAD_HOME, "runner", "agents", `${runC.id}.jsonl`), "not json\n");
+  assert.deepEqual(await promiseWriters(f.main, { branch: "onechat-c" }, review, agents, f.main), ["claude", "gemini"]);
 });
 
 test("idea-2840: widenBranchRuns never adds a run outside the scope, and needs worktrees to do anything", async () => {

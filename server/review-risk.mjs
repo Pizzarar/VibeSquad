@@ -265,7 +265,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
   // worktree's name (w2-2-a committed to onechat-w2-2-a).
   const worktrees = await loadRunWorktrees(cwd, agents);
   const result = await cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
-    namesBranch: (run, names) => runLogNamesBranch(run.id, names), activityFor: async runs => {
+    namesBranch: (run, names, opts) => runLogNamesBranch(run.id, names, opts), activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
