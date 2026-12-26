@@ -303,3 +303,44 @@ test('idea-3532: archive cancels a pending forced-park wake so it never delivers
     assert.equal(h.sends.length, 1, 'stale forced-park wake must not fire after archive+unarchive');
   } finally { release?.(); h.runner.shutdown(); }
 });
+
+test('idea-3532: same-tick archive+unarchive invalidates a forced-park wake via _bgWakeGen counter and archive bump', async () => {
+  const h = fakeHarness({ parkHoldMaxMs: 60, bgWakeRetryMs: 500 });
+  try {
+    const id = h.create();
+    const origPark = h.runner.park.bind(h.runner);
+    h.runner.park = (pid) => {
+      origPark(pid);
+      // Runs after _forcePark captures wakeGen and before its setImmediate runs: _clearBgWake cannot cancel
+      // the setImmediate, and unarchive clears archived. Only the _bgWakeGen bump in archive() plus the
+      // counter check in _forcedWake() stop delivery.
+      h.runner.archive(pid);
+      h.runner.unarchive(pid);
+    };
+    h.work.set(h.pidOf(id), SHELL);
+    h.endTurn(id);
+    await until(() => types(h.runner, id).includes('park-forced'));
+    await tick(100);
+    assert.equal(h.sends.length, 1, 'same-tick archive+unarchive must block the queued forced-park wake');
+    assert.equal(types(h.runner, id).includes('bg-wake'), false, 'no bg-wake event logged');
+  } finally { h.runner.shutdown(); }
+});
+
+test('idea-3532: _forcedWake refuses to deliver when the agent is archived even with a matching wakeGen', async () => {
+  const h = fakeHarness({ parkHoldMaxMs: 60, bgWakeRetryMs: 500 });
+  try {
+    const id = h.create();
+    h.work.set(h.pidOf(id), SHELL);
+    h.endTurn(id);
+    await until(() => types(h.runner, id).includes('park-forced'));
+    h.runner.archive(id);
+    await until(() => !h.runner.live.has(id) && h.runner.queue.length === 0);
+    const sendsBefore = h.sends.length;
+    const wakesBefore = types(h.runner, id).filter((t) => t === 'bg-wake').length;
+    const curGen = h.runner._bgWakeGen.get(id) ?? 0;
+    h.runner._forcedWake(id, [SHELL], 60, 'max', null, curGen);
+    await tick(40);
+    assert.equal(h.sends.length, sendsBefore, 'archived agent must not receive a forced-park wake');
+    assert.equal(types(h.runner, id).filter((t) => t === 'bg-wake').length, wakesBefore, 'no bg-wake event logged for archived agent');
+  } finally { h.runner.shutdown(); }
+});
