@@ -163,3 +163,19 @@ export function redactHostPathTokens(text, { rootDir = REPO_ROOT, repoRoots = []
   }
   return out;
 }
+
+/**
+ * idea-2628: redact credentials/tokens from error messages before surfacing them to CLI/MCP/HTTP callers.
+ */
+export function redactErrorSecrets(text) {
+  let s = String(text ?? "");
+  if (!s) return "";
+  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED]");
+  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
+  s = s.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]");
+  s = s.replace(
+    /((?:^|[\s"'({,;])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*(?:=>|[=:])\s*)("[^"]*"|'[^']*'|[^\s"',;{}]+)/gi,
+    "$1[REDACTED]",
+  );
+  return s;
+}

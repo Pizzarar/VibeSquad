@@ -18,6 +18,7 @@ import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, 
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
 import { planPathInText } from "../plan-log.mjs";
+import { redactErrorSecrets } from "../redact-host-paths.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { UI_PHASE_LABEL, isUiPhaseLabel } from "../provider-registry.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
@@ -1275,10 +1276,14 @@ async function handoffLead(ctx, args = {}) {
     } catch (e) {
       if (!e?.unreachable) throw e;
       via = "in-process (VS server unreachable)";
-      res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp({ ...body, ...(ctx.inProcessDeps ?? {}) });
+      try {
+        res = await (await import("../lead-handoff.mjs")).performLeadHandoffHttp({ ...body, ...(ctx.inProcessDeps ?? {}) });
+      } catch (inProcErr) {
+        throw new Error(`handoff failed: ${redactErrorSecrets(inProcErr?.message ?? inProcErr)}`);
+      }
     }
   }
-  if (res?.ok === false || res?.error) throw new Error(`handoff failed: ${res.error ?? "unknown"}`);
+  if (res?.ok === false || res?.error) throw new Error(`handoff failed: ${redactErrorSecrets(res.error ?? "unknown")}`);
   // A pre-H1 server doesn't know the route/shape and answers without a successor id: nothing was spawned.
   if (!clean(res?.successorId ?? res?.id)) throw new Error("handoff failed: the VS server returned no successor agent id (server too old for lead handoff, or no agent was created)");
   return handoffView(res, { trigger, via });

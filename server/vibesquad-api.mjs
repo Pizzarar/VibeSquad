@@ -38,7 +38,7 @@ import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
+import { redactErrorSecrets, redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
 import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
@@ -2144,14 +2144,15 @@ const INBOX_BUSY = { status: 503, error: "inbox busy or unwritable; retry", retr
  * `fallback` when that is a 4xx (the handler's validation). Anything else (system, programming, 5xx runner error) is logged
  * and answered generically. A non-owner caller's text still passes redactHostPaths.
  */
-function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROOT } = {}) {
+export function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROOT } = {}) {
   if (isServerSideFsError(e)) return sendServerError(res, e, what);
   const st = Number(e?.status);
   const ours = e?.constructor === Error && e.code === undefined;
-  const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
+  const refused = e?.spawnRefused === true;
+  const status = st >= 400 && st < 500 ? st : refused ? 409 : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
-  const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP", "HOLD_CHANGED", "NOT_HELD"].includes(e?.code)) {
+  const body = { ok: false, error: redactErrorSecrets(String(e?.message ?? e)) };
+  if (status === 409 && ((refused && typeof e?.code === "string") || ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE", "TEAM_ASLEEP", "HOLD_CHANGED", "NOT_HELD"].includes(e?.code))) {
     body.code = e.code;
     if (e.hold) body.hold = e.hold; // the hold as it is now, so a refused Resume can show it
   }

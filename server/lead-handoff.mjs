@@ -14,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
+import { redactErrorSecrets } from "./redact-host-paths.mjs";
 import {
   appendVsLogEntry,
   createAgentClient,
@@ -3112,7 +3113,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // idea-249: a runner answer (it has a status) or a plain Error's text is shown; a system error (fs/IPC, it has a
       // `code`) names host paths: server log only. The HTTP answer also passes redactHostPaths for a non-owner caller.
       console.warn(`[vibesquad] lead-handoff confirm ${id}: could not retire ${rec.oldLeadId}: ${err?.message ?? err}`);
-      const why = Number.isInteger(err?.status) || (err?.constructor === Error && err.code === undefined) ? String(err.message) : "see the server log";
+      const why = err?.spawnRefused || Number.isInteger(err?.status) || (err?.constructor === Error && err.code === undefined) ? redactErrorSecrets(String(err.message)) : "see the server log";
       return { confirmed: false, error: `could not retire the old lead: ${why}`, successorId: id };
     }
     pendingTakeover.delete(id);
