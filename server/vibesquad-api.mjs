@@ -90,6 +90,7 @@ import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.
 import { handleDarkroomEdit } from "./darkroom-edit.mjs";
 import { handleDarkroomUsage } from "./darkroom-usage.mjs";
 import { handleDarkroomApply } from "./darkroom-apply.mjs";
+import { handleDarkroomTrash } from "./darkroom-trash.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -746,6 +747,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (isGitPath(path)) return true; // diffs are file contents (writes are owner-gated as non-GET)
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
   if (path === "/__vibesquad/darkroom/usage") return true; // Darkroom asset usage scan reads project references
+  if (path === "/__vibesquad/darkroom/trash") return true; // Darkroom trash listing exposes deleted file metadata
   return false;
 }
 
@@ -5028,6 +5030,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/darkroom/usage":
         return handleDarkroomUsage(req, res, navRoots(rootDir, opts), sendJson);
+      case "/__vibesquad/darkroom/trash":
+      case "/__vibesquad/darkroom/restore":
+      case "/__vibesquad/darkroom/empty-trash":
+        return handleDarkroomTrash(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/blueprint/graph":
         return handleBlueprintApi(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/list":

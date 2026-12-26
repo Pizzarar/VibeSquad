@@ -9,6 +9,7 @@ import { extname, join, posix, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { withFileLock } from "./file-lock.mjs";
 import { promisify } from "node:util";
+import { moveToTrashSync, restoreFromTrashEntrySync } from "./darkroom-trash.mjs";
 import { confineReq, fsMime, isMediaNoise, isMediaPath, setFileReadHeaders } from "./file-search.mjs";
 
 const readAsync = promisify(fsRead);
@@ -471,7 +472,7 @@ export function commitJson({ tmp, target }) {
 const MANIFEST_LOCK_STALE_MS = 30_000;
 const MANIFEST_LOCK_WAIT_MS = 5_000;
 
-async function withUnitManifestLock(root, dir, fn, { optional = false } = {}) {
+export async function withUnitManifestLock(root, dir, fn, { optional = false } = {}) {
   const parts = dir.split("/");
   let parent = root;
   for (const part of parts) {
@@ -877,7 +878,7 @@ async function pruneAssets(home, { project, items }) {
     // Preflight the entire batch under unit manifest locks, sharing one parsed manifest per unit.
     for (const { source, root, path } of prepared) {
       const stat = mediaStat(root, path, true);
-      if (stat) files.set(join(root, path), { root, path, stat });
+      if (stat) files.set(join(root, path), { source, root, path, stat });
       if (source !== "generated") continue;
       const [lane, unit, ...file] = path.split("/");
       if (!file.length) continue;
@@ -896,21 +897,28 @@ async function pruneAssets(home, { project, items }) {
       }
     }
 
-    // Stage all metadata before unlinking so size, permission or disk-space
+    // Stage all metadata before moving files to trash so size, permission or disk-space
     // failures during writes leave every original file in place.
     const staged = [];
+    const trashed = [];
     let reclaimedBytes = 0;
     try {
       for (const [dir, { root, manifest, changed }] of units) {
         if (changed) staged.push(stageJson(root, dir + "/manifest.json", manifest.data));
       }
-      for (const { root, path, stat } of files.values()) {
+      for (const { source, root, path, stat } of files.values()) {
         const current = mediaStat(root, path, true);
         requireValid(current && current.ino === stat.ino && current.dev === stat.dev);
-        unlinkSync(join(root, path));
-        reclaimedBytes += current.size;
+        const entry = moveToTrashSync(root, path, { source });
+        trashed.push({ root, id: entry.id, source });
+        reclaimedBytes += entry.bytes;
       }
       while (staged.length) commitJson(staged.pop());
+    } catch (error) {
+      for (const entry of trashed.reverse()) {
+        try { restoreFromTrashEntrySync(entry.root, entry.id, { expectedSource: entry.source }); } catch { /* best effort */ }
+      }
+      throw error;
     } finally {
       for (const { tmp } of staged) discardTemp(tmp);
     }
