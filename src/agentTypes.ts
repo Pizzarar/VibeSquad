@@ -133,6 +133,7 @@ export type ActiveTurnBehavior = "interrupt" | "steer";
 
 /** Provenance on a projected runner user_message item. */
 export type TimelineInputProvenance = {
+  owner?: boolean;
   senderId?: string;
   serverPing?: boolean;
   origin?: string;

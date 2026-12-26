@@ -46,6 +46,7 @@ const CATEGORY_ORDER: BackstageCategory[] = ["handoffs", "restarts", "routing", 
 function isAgentTrafficItem(item: any): boolean {
   if (!item || typeof item !== "object" || item.type !== "user_message") return false;
   return Boolean(
+    item.owner === false ||
     (typeof item.senderId === "string" && item.senderId) ||
     item.serverPing === true ||
     (typeof item.origin === "string" && item.origin) ||

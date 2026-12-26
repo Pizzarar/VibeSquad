@@ -1156,6 +1156,18 @@ code {
   color: var(--pink-t);
 }
 
+.tl-user-agent {
+  border-color: var(--line, var(--border));
+  align-self: flex-start;
+}
+
+.tl-agent-sender {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-inline-end: 6px;
+}
+
 .tl-assistant {
   padding: 2px 0;
 }

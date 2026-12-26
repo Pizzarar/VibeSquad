@@ -1082,13 +1082,14 @@ function onMessageClick(ev: React.MouseEvent<HTMLElement>, onSelect?: () => void
   if (shouldSelectMessageOnClick(names, window.getSelection()?.toString() ?? "")) onSelect();
 }
 
-function agentTrafficSender({ item }: Entry): string | undefined {
+export function agentTrafficSender({ item }: Entry): string | undefined {
   if (item?.type !== "user_message") return;
-  const { senderId, origin, resume, serverPing }: TimelineInputProvenance = item;
+  const { owner, senderId, origin, resume, serverPing }: TimelineInputProvenance = item;
   if (typeof senderId === "string" && senderId) return senderId;
   if (serverPing === true) return "server";
   if (typeof origin === "string" && origin) return origin;
   if (resume === true) return "Runner";
+  if (owner === false) return "server";
 }
 
 type PhoneMsgMenuRequest = {
@@ -1304,6 +1305,7 @@ export function TimelineItem({
       const transfer = decodeChatTransfer(clean);
       const sent = parseSentAttachments(transfer?.body ?? clean);
       const parkMessage = onParkText && clean.trim() ? () => onParkText(clean) : undefined;
+      const trafficSender = agentTrafficSender(e);
       const menuBtn = phoneChat && onOpenMsgMenu ? (
         <button
           type="button"
@@ -1314,7 +1316,7 @@ export function TimelineItem({
           onClick={(ev) => {
             ev.stopPropagation();
             onOpenMsgMenu({
-              speaker: agentTrafficSender(e) ?? "You",
+              speaker: trafficSender ?? "You",
               text: clean,
               onPark: parkMessage,
             });
@@ -1325,7 +1327,7 @@ export function TimelineItem({
       ) : null;
       return (
         <div
-          className={`tl tl-user${!phoneChat && selected ? " tl-selected" : ""}`}
+          className={`tl tl-user${trafficSender ? " tl-user-agent" : ""}${!phoneChat && selected ? " tl-selected" : ""}`}
           data-vs-msg={msgId}
           data-selected={!phoneChat && selected ? "true" : undefined}
           onClick={phoneChat ? undefined : (ev) => onMessageClick(ev, onSelect)}
@@ -1333,6 +1335,7 @@ export function TimelineItem({
         >
           {phoneChat && !compactOverlordChat && (
             <div className="tl-msg-head">
+              {trafficSender && <span className="tl-agent-sender" data-testid="tl-agent-sender">{trafficSender}</span>}
               <Stamp iso={e.timestamp} />
               {menuBtn}
             </div>
@@ -1346,7 +1349,11 @@ export function TimelineItem({
           )}
           {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
           {sent.body}
-          {compactOverlordChat ? <ChatBubbleMeta speaker={agentTrafficSender(e) ?? "You"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && <Stamp iso={e.timestamp} />)}
+          {compactOverlordChat ? <ChatBubbleMeta speaker={trafficSender ?? "You"} timestamp={e.timestamp} trailing={menuBtn} /> : (!phoneChat && (
+            trafficSender
+              ? <><span className="tl-agent-sender" data-testid="tl-agent-sender">{trafficSender}</span><Stamp iso={e.timestamp} /></>
+              : <Stamp iso={e.timestamp} />
+          ))}
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
