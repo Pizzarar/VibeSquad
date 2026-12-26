@@ -605,3 +605,106 @@ test("L4: dedupe ignores and prunes future or non-number ts entries and writes a
   assert.equal(saved["vibesquad:feat:"]?.newAgentId, r.newAgentId);
   assert.ok(typeof saved["vibesquad:feat:"].ts === "number" && saved["vibesquad:feat:"].ts <= Date.now());
 });
+
+test("w21-restart-lows (2): deferred lead turning unprobedOnly keeps its held time instead of resetting holdoff", () => {
+  const leads = [makeLead(1), makeLead(2)];
+  const heldBusy = {
+    byLead: Object.fromEntries(leads.map((l) => [l.leadId, [{ agentId: `w-${l.leadId}`, work: [{ pid: 200, cmd: "npm test" }] }]])),
+    unresolved: [],
+    gone: [],
+  };
+  const verdictsBusy = Object.fromEntries(leads.map((l) => [l.leadId, { ok: false, ids: [`w-${l.leadId}`], unprobedOnly: false }]));
+  const req = makeReq();
+
+  // Tick 1 (T0): cap=1 -> rn-l1 asked, rn-l2 deferred at T0.
+  const a1 = stepRequest(req, { now: T0, leads, held: heldBusy, verdicts: verdictsBusy, autoDrainCap: 1, autoDrainStaggerMs: 60_000 });
+  assert.equal(a1.filter((a) => a.kind === "ask").length, 1);
+  assert.equal(req.asked["rn-l2"].askDeferred, iso(T0));
+
+  // Tick 2 (T0 + 40s): rn-l2 turns unprobedOnly -> enters holdoff keeping T0 (NOT resetting to T0 + 40s).
+  const verdictsUnprobed2 = {
+    "rn-l1": { ok: false, ids: ["w-rn-l1"], unprobedOnly: false },
+    "rn-l2": { ok: false, ids: ["w-rn-l2"], unprobedOnly: true },
+  };
+  stepRequest(req, { now: T0 + 40_000, leads, held: heldBusy, verdicts: verdictsUnprobed2, autoDrainCap: 1, autoDrainStaggerMs: 60_000 });
+  assert.equal(req.asked["rn-l2"].holdoff, iso(T0), "holdoff must keep the time already held (T0), not reset to T0+40s");
+
+  // Tick 3 (T0 + 60s): grace has elapsed since T0, wave is open -> rn-l2 is asked instead of waiting another 40s.
+  const a3 = stepRequest(req, { now: T0 + 60_000, leads, held: heldBusy, verdicts: verdictsUnprobed2, autoDrainCap: 1, autoDrainStaggerMs: 60_000 });
+  assert.deepEqual(a3.filter((a) => a.kind === "ask").map((a) => a.leadId), ["rn-l2"]);
+  assert.equal(req.drained["rn-l2"], undefined, "keeping holdoff time must not skip draining or auto-drain the lead");
+});
+
+test("w21-restart-lows (3): old-format brainstorm-restart lines use the last cause= while new-format and free-text reason stay safe", () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  // Old-format line with two cause= tokens: the LAST cause= must win.
+  const oldTwoCauses = "brainstorm-restart (manual) cause=restart_drain cause=cli_restart: 0 tok -> spawning fresh Feat Buddy";
+  assert.equal(lifecycleMetricOf({ t: nowMs - 1000, type: "metric", text: oldTwoCauses }), "buddyRestarts");
+  const spike1 = checkBuddyRestartSpike([{ t: nowMs - 1000, type: "metric", text: oldTwoCauses }], { nowMs, minCount: 1 });
+  assert.equal(spike1.causes.cli_restart, 1);
+  assert.equal(spike1.causes.restart_drain, undefined);
+
+  // Old-format line whose reason= token contains a closing paren (e.g. fix_(1)) must not lose cause=.
+  const oldReasonParen = "brainstorm-restart (buddy-restart-verb: fix (1)) cause=cli_restart reason=buddy-restart-verb:_fix_(1): 0 tok -> spawning fresh Feat Buddy";
+  const spike2 = checkBuddyRestartSpike([{ t: nowMs - 1000, type: "metric", text: oldReasonParen }], { nowMs, minCount: 1 });
+  assert.equal(spike2.causes.cli_restart, 1);
+
+  // New-format line keeps its behaviour and free text in reason cannot inject a cause.
+  const newFormat = "brainstorm-restart cause=cli_restart reason=buddy-restart-verb:_cause=restart_drain (buddy-restart-verb: cause=restart_drain): 0 tok -> spawning fresh Feat Buddy";
+  const spike3 = checkBuddyRestartSpike([{ t: nowMs - 1000, type: "metric", text: newFormat }], { nowMs, minCount: 1 });
+  assert.equal(spike3.causes.cli_restart, 1);
+  assert.equal(spike3.causes.restart_drain, undefined);
+});
+
+test("w21-restart-lows (4): dedupe allows ~1 minute of future clock skew and rejects entries beyond 1 minute", async () => {
+  resetBrainstormRestartState();
+  const vsHome = tmp();
+  const { dir, profilesPath } = makeBuddyRoot(vsHome);
+  const dedupeFile = path.join(vsHome, "buddy-restart-dedupe.json");
+  const now = Date.now();
+  writeFileSync(dedupeFile, JSON.stringify({
+    "vibesquad:feat:": { newAgentId: "bs-skew-ok", ts: now + 30_000 },
+    "vibesquad:too-far:": { newAgentId: "bs-skew-far", ts: now + 90_000 },
+  }), "utf8");
+
+  const agents = new Map([
+    ["bs-skew-old", { id: "bs-skew-old", title: "Feat Buddy", provider: "claude", model: "sonnet", cwd: dir, status: "idle", labels: { team: "vibesquad", lane: "feat", role: "brainstorm" } }],
+  ]);
+  const client = makeFakeClient(agents);
+  const r = await performBrainstormRestart({
+    agentId: "bs-skew-old",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "auto-token-limit",
+    usedTokens: 160_000,
+    oldAgent: agents.get("bs-skew-old"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, true, "entry 30s in the future must still enforce cooldown");
+  assert.equal(r.reason, "cooldown-active");
+  assert.equal(client.creates.length, 0);
+
+  // Entry 90s in the future (> 1 min skew) must NOT enforce cooldown.
+  writeFileSync(dedupeFile, JSON.stringify({
+    "vibesquad:feat:": { newAgentId: "bs-skew-far", ts: Date.now() + 90_000 },
+  }), "utf8");
+  const r2 = await performBrainstormRestart({
+    agentId: "bs-skew-old",
+    teamId: "vibesquad",
+    laneId: "feat",
+    reason: "auto-token-limit",
+    usedTokens: 160_000,
+    oldAgent: agents.get("bs-skew-old"),
+    agentClient: client,
+    profilesPath,
+    backstopDelayMs: 60_000,
+    baseHome: vsHome,
+  }, dir);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.skipped, undefined, "entry 90s in the future must be dropped");
+  assert.equal(client.creates.length, 1);
+});

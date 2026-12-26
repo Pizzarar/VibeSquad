@@ -513,7 +513,8 @@ function dedupeFileOf(baseHome) {
 }
 
 function isValidDedupeEntry(v, now) {
-  return Boolean(v && typeof v === "object" && typeof v.ts === "number" && Number.isFinite(v.ts) && v.ts <= now && now - v.ts < DEDUPE_KEEP_MS);
+  const maxSkewMs = 60_000;
+  return Boolean(v && typeof v === "object" && typeof v.ts === "number" && Number.isFinite(v.ts) && v.ts <= now + maxSkewMs && now - v.ts < DEDUPE_KEEP_MS);
 }
 
 function loadDedupeMap(baseHome, now = Date.now()) {
