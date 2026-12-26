@@ -1058,7 +1058,7 @@ test('K2b agy: a bare /compact ending in end_turn -> synthesized compacted befor
   assert.deepEqual(after.map((e) => [e.contextTokens, !!e.estimated]), [[41000, false]]);
 });
 
-test('K2b agy: no boundary for "/compact <focus>", a cancelled /compact, or a /compact behind the first-turn system text; the held usage_update is applied', async () => {
+test('K2b agy: no boundary for "/compact <focus>" or a cancelled /compact; the held usage_update is applied; first-turn /compact stays bare and defers system text', async () => {
   const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }),
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 9000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
@@ -1081,8 +1081,11 @@ test('K2b agy: no boundary for "/compact <focus>", a cancelled /compact, or a /c
   const r2 = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter(spawnImpl, 'antigravity-cli') } });
   const id2 = r2.create({ provider: 'antigravity-cli', cwd: '.', prompt: '/compact', systemPrompt: 'You are a Buddy.' });
   await settle();
-  assert.match(spawnImpl.last.written.find((m) => m.method === 'session/prompt').params.prompt[0].text, /^You are a Buddy\.\n\n\/compact$/);
-  assert.equal(r2.timeline(id2).filter((e) => e.type === 'compacted').length, 0);
+  assert.equal(spawnImpl.last.written.find((m) => m.method === 'session/prompt').params.prompt[0].text, '/compact');
+  r2.send(id2, 'hello');
+  await settle();
+  const sent = spawnImpl.last.written.filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text);
+  assert.deepEqual(sent, ['/compact', 'You are a Buddy.\n\nhello']);
 });
 
 test('K2b r1 (Review-Sonnet m1): agy /compact without PromptResponse.usage -> after = the summarizing call this turn wrote to the transcript; none -> unmeasured, no usage', async () => {
