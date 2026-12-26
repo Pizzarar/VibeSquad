@@ -418,3 +418,118 @@ test("idea-3470 B: the backlog pass caps compile caches with dryRun=!apply and f
   assert.ok(errLogs.includes("worktree-autosweep after-backlog error: boom"), errLogs.join("\n"));
   assert.equal(typeof AUTOSWEEP_HEAVY.compileCacheCap, "function");
 });
+
+test("idea-3482 L1: inUseProbe re-runs inside the runner lock after build-output delete, right before git worktree remove", async (t) => {
+  const { removeSweptWorktree, sweepMergedWorktrees } = await import("../server/team-worktrees.mjs");
+  const { acquireWorktreeRunLock } = await import("../runner/lock.mjs");
+  const { runnerHome } = await import("../server/backend/runner-client.mjs");
+  const { sanct, repo, elsewhere } = fixture(t, "vs-3482-l1-");
+
+  // 1. Direct removeSweptWorktree: folder becomes busy during build-output delete; probe runs inside the runner lock.
+  const wt1 = addWorktree(repo, sanct, "unit-busy-direct");
+  commitFile(wt1, "a.txt", "a");
+  merge(repo, "unit-busy-direct");
+  writeFile(wt1, "dist/out.js", "built");
+  let busy = false;
+  let lockHeldDuringProbe = false;
+  const r1 = removeSweptWorktree(repo, wt1, {
+    buildOutput: ["dist/"],
+    onListed: () => { busy = true; },
+    inUseProbe: () => {
+      const tryLock = acquireWorktreeRunLock(join(runnerHome(process.env), "agents"));
+      lockHeldDuringProbe = tryLock === null;
+      tryLock?.();
+      return busy ? "live-process" : null;
+    },
+  });
+  assert.deepEqual(r1, { removed: false, reason: "live-process" });
+  assert.equal(lockHeldDuringProbe, true, "inUseProbe must run while the runner lock is held");
+  assert.ok(existsSync(wt1), "worktree that became busy during build-output delete must be kept");
+
+  // Throwing inUseProbe fails closed ("in-use-unknown").
+  const rErr = removeSweptWorktree(repo, wt1, {
+    inUseProbe: () => { throw new Error("probe boom"); },
+  });
+  assert.deepEqual(rErr, { removed: false, reason: "in-use-unknown" });
+  assert.ok(existsSync(wt1));
+
+  // 2. sweepMergedWorktrees: first probe passes, second probe (inside runner lock after build-output delete) reports busy.
+  const wt2 = addWorktree(repo, sanct, "unit-busy-sweep");
+  commitFile(wt2, "b.txt", "b");
+  merge(repo, "unit-busy-sweep");
+  age(wt2);
+  writeFile(wt2, "dist/out.js", "built");
+  let calls = 0;
+  const sw = sweepMergedWorktrees(repo, {
+    apply: true,
+    liveCwds: elsewhere.map((a) => a.cwd),
+    sanctuaryRoot: sanct,
+    only: (wt) => wt.branch === "unit-busy-sweep",
+    inUseProbe: () => (++calls >= 2 ? "live-process" : null),
+  });
+  const item = sw.results.find((x) => x.branch === "unit-busy-sweep");
+  assert.equal(item.action, "kept", JSON.stringify(item));
+  assert.equal(item.reason, "live-process", JSON.stringify(item));
+  assert.equal(calls, 2, "inUseProbe must run both before removal and again inside the runner lock");
+  assert.ok(existsSync(wt2), "swept worktree that became busy must be kept");
+});
+
+test("idea-3482 L2: default 6h GIT_ACTIVITY_HOLD_MS holds recent merged worktrees on both merge tick and sweep --apply, then removes once older than 6h", async (t) => {
+  const { GIT_ACTIVITY_HOLD_MS, sweepAllRepos, worktreeInUse } = await import("../server/team-worktrees.mjs");
+  assert.equal(GIT_ACTIVITY_HOLD_MS, 6 * 60 * 60_000);
+  const { sanct, repo, elsewhere } = fixture(t, "vs-3482-l2-");
+
+  // 1. Merge tick with default gitActivityMs (omitted -> GIT_ACTIVITY_HOLD_MS = 6h).
+  const wtMerge = addWorktree(repo, sanct, "unit-hold-merge");
+  commitFile(wtMerge, "m.txt", "m");
+  age(wtMerge, 60 * 60_000); // 1h old: within the 6h hold
+  const sweep = createWorktreeAutoSweep({
+    root: sanct,
+    apply: true,
+    backlogEveryMs: Infinity,
+    listAgents: async () => elsewhere,
+    readRoster: () => elsewhere,
+    log: () => {},
+  });
+  await sweep.tick(); // baseline
+  merge(repo, "unit-hold-merge");
+  const mergeRes = byBranch(await sweep.tick())["unit-hold-merge"];
+  assert.equal(mergeRes.action, "kept", JSON.stringify(mergeRes));
+  assert.equal(mergeRes.reason, "recent-git-activity", JSON.stringify(mergeRes));
+  assert.ok(existsSync(wtMerge), "merge tick keeps a merged tree within the default 6h git-activity hold");
+
+  // Once aged past 6h, the default hold expires and the tree is removed (branch kept).
+  age(wtMerge, GIT_ACTIVITY_HOLD_MS + 60_000);
+  const afterHold = byBranch(await sweep.backlog())["unit-hold-merge"];
+  assert.equal(afterHold.action, "removed", JSON.stringify(afterHold));
+  assert.equal(existsSync(wtMerge), false);
+  assert.ok(branchExists(repo, "unit-hold-merge"));
+
+  // 2. CLI `vs worktree sweep --apply` path: sweepAllRepos with default worktreeInUse(p) (activityMs omitted -> 6h).
+  const wtCli = addWorktree(repo, sanct, "unit-hold-cli");
+  commitFile(wtCli, "c.txt", "c");
+  merge(repo, "unit-hold-cli");
+  age(wtCli, 60 * 60_000); // 1h old: within the 6h hold
+  const cliHeld = sweepAllRepos({
+    root: sanct,
+    apply: true,
+    liveCwds: elsewhere.map((a) => a.cwd),
+    inUseProbe: (p) => worktreeInUse(p),
+  });
+  const cliItem1 = cliHeld.repos[0].results.find((x) => x.branch === "unit-hold-cli");
+  assert.equal(cliItem1.action, "kept", JSON.stringify(cliItem1));
+  assert.equal(cliItem1.reason, "recent-git-activity", JSON.stringify(cliItem1));
+  assert.ok(existsSync(wtCli), "sweep --apply keeps a merged tree within the default 6h git-activity hold");
+
+  age(wtCli, GIT_ACTIVITY_HOLD_MS + 60_000);
+  const cliDone = sweepAllRepos({
+    root: sanct,
+    apply: true,
+    liveCwds: elsewhere.map((a) => a.cwd),
+    inUseProbe: (p) => worktreeInUse(p),
+  });
+  const cliItem2 = cliDone.repos[0].results.find((x) => x.branch === "unit-hold-cli");
+  assert.equal(cliItem2.action, "removed", JSON.stringify(cliItem2));
+  assert.equal(existsSync(wtCli), false);
+  assert.ok(branchExists(repo, "unit-hold-cli"));
+});

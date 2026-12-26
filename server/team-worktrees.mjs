@@ -1730,7 +1730,7 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null, livePick, inUseProbe = null } = {},
 ) {
   const guard = lockUnusedWorktree(wtPath, { env, ...(livePick ? { pick: livePick } : {}) });
   if (guard.reason) return { removed: false, reason: guard.reason };
@@ -1749,6 +1749,17 @@ export function removeSweptWorktree(
       detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
     } catch (e) {
       return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
+    }
+    if (typeof inUseProbe === "function") {
+      // idea-3482 L1: re-probe inside the runner lock right before `git worktree remove`, closing the window opened by
+      // deleting build output above. A throw fails closed ("in-use-unknown").
+      let busy = null;
+      try {
+        busy = inUseProbe(wtPath) || null;
+      } catch {
+        busy = "in-use-unknown";
+      }
+      if (busy) return { removed: false, reason: busy };
     }
     try {
       // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
@@ -2155,6 +2166,7 @@ export function sweepMergedWorktrees(
       const res = removeSweptWorktree(repoRoot, wt.path, {
         git, buildOutput: dirt.buildOutput, deadline: step.deadline, livePick: removalLivePick,
         approveRemoval: approveRemoval && (() => approveRemoval(wt)),
+        inUseProbe,
       });
       if (res.removed) {
         r.action = "removed";
@@ -3118,6 +3130,20 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
       links.skipped.push({ rel: l.rel, why: `link-failed (${e?.code ?? "error"})` });
     }
   }
+  out.links = links;
+  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
+  let verified = false;
+  try {
+    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
+    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
+    const sc = scanWorktreeNoFollow(dest);
+    const plan = planWip(dest, { git, links: sc.links });
+    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
+  } catch {}
+  out.verified = verified;
+  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
+  // idea-2468: attach deps / start background pnpmInstall only after verification passes, so a failed restore never
+  // triggers an install and the verification scan never races node_modules writes.
   if (isPnpmRepo(dest)) {
     // idea-1801: pnpm repos need a real install, never a junction; same background install as create
     try {
@@ -3136,18 +3162,6 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules
   } catch {}
-  out.links = links;
-  // Verify: the restored tree re-captures to the archived WIP tree, and the index to the archived index tree.
-  let verified = false;
-  try {
-    const wipTree = String(git(["rev-parse", `${commit}^{tree}`], repo)).trim();
-    const indexTree = String(git(["rev-parse", `${meta.index}^{tree}`], repo)).trim();
-    const sc = scanWorktreeNoFollow(dest);
-    const plan = planWip(dest, { git, links: sc.links });
-    verified = plan.ok && plan.head === meta.head && captureWipTree(dest, plan, git) === wipTree && String(git(["write-tree"], dest)).trim() === indexTree;
-  } catch {}
-  out.verified = verified;
-  if (!verified) return fail("verify-mismatch", out); // ref kept: the archive still holds the WIP
   const retired = `${RESTORED_REF_PREFIX}${unit}/${now}`;
   if (tryGit(git, ["update-ref", "-m", `vs-archive restored ${unit}`, retired, commit, ""], repo) !== null) {
     tryGit(git, ["update-ref", "-d", ref, commit], repo);

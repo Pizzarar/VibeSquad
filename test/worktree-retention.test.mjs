@@ -15,6 +15,7 @@ import {
   SWEEP_LOCK_FILE,
   acquireSweepLock,
   archiveWorktree,
+  defaultGit,
   planWip,
   restoreArchivedWorktree,
   retentionSweep,
@@ -513,4 +514,50 @@ test("idea-1801 restore: an npm repo never calls pnpm and keeps the junction", (
     assert.equal(calls(), 0);
     assert.ok(!String(back.nodeModules ?? "").startsWith("pnpm"));
     assert.ok(lstatSync(join(wt, "node_modules")).isSymbolicLink());
+  }));
+
+test("idea-2468 restore: pnpmInstall runs only after verification passes (never on verify-mismatch)", () =>
+  withTmp((root) => {
+    const { repo, sanctuary } = setup(root);
+    writeFile(repo, "pnpm-lock.yaml", "x\n");
+    git(["add", "."], repo);
+    git(["commit", "-q", "-m", "pnpm-lock"], repo);
+    const wt = addUnit(repo, sanctuary, "unit-2468");
+    writeFile(wt, "notes/todo.md", "untracked wip\n");
+    const res = retentionSweep({ root: sanctuary, agents: [archivedAgent("a1", wt)], apply: true, refreshAgents: () => [archivedAgent("a1", wt)], ...OPTS });
+    assert.equal(byUnit(res)["unit-2468"].action, "archived", JSON.stringify(byUnit(res)["unit-2468"]));
+
+    // 1. Failed verification: pnpmInstall must not be called.
+    let failCalls = 0;
+    const mismatchGit = (args, cwd, opts) => (args[0] === "write-tree" ? "0".repeat(40) : defaultGit(args, cwd, opts));
+    const failed = restoreArchivedWorktree("unit-2468", {
+      root: sanctuary,
+      env: { ...process.env, VIBESQUAD_WORKTREES_DIR: sanctuary },
+      git: mismatchGit,
+      pnpmInstall: () => (failCalls++, { started: true, note: "bg" }),
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.reason, "verify-mismatch");
+    assert.equal(failCalls, 0, "pnpmInstall must not start when restore verification fails");
+
+    // Clean up the unverified directory so the archive ref (still kept) can be restored cleanly.
+    rmSync(wt, { recursive: true, force: true });
+    git(["worktree", "prune"], repo);
+
+    // 2. Successful verification: write-tree (verification) completes before pnpmInstall starts.
+    const order = [];
+    const trackingGit = (args, cwd, opts) => {
+      if (args[0] === "write-tree") order.push("write-tree");
+      return defaultGit(args, cwd, opts);
+    };
+    const ok = restoreArchivedWorktree("unit-2468", {
+      root: sanctuary,
+      env: { ...process.env, VIBESQUAD_WORKTREES_DIR: sanctuary },
+      git: trackingGit,
+      pnpmInstall: () => (order.push("pnpmInstall"), { started: true, note: "bg" }),
+    });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(ok.nodeModules, "pnpm-installing");
+    assert.equal(order.at(-1), "pnpmInstall", `pnpmInstall must run after verification: ${JSON.stringify(order)}`);
+    assert.ok(order.filter((e) => e === "write-tree").length >= 2, `expected verification write-tree calls before pnpmInstall: ${JSON.stringify(order)}`);
   }));
