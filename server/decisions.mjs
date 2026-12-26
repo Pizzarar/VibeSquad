@@ -41,7 +41,6 @@ import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { isTokenFlagItem } from "./token-flag.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { GRANT_REF_PREFIX, markGrantDelivered, mintGrant, revokeCardGrants } from "./review-override-grants.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
 export const DECISION_REF_PREFIX = "decision:";
@@ -222,9 +221,6 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
-        // idea-3172: a tagged Review round-cap override ask shows the owner's "Grant review override" button. loggedAskerId
-        // is the agent that logged it (a handoff rewrites askerId below; a grant binds to the logged asker only).
-        ...(structured && e.reviewOverrideAsk === true ? { reviewOverrideAsk: true, loggedAskerId: String(e.agent ?? "") } : {}),
         structured,
         ...typedMetaOf(e),
         rawText: text,
@@ -1538,27 +1534,21 @@ function applyAssistCached(assistant, items) {
  * Closes and logs one source item after its bundle succeeded (or after a dismiss). Failed outcomes return untouched so every
  * item of a failed bundle stays open and unlogged.
  */
-async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = [], { grantDelivered = false } = {}) {
+async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, alsoCloses = []) {
   if (!outcome || outcome.status === "failed") {
     return outcome ?? { status: "failed", error: "answer failed before delivery; see the server log" };
   }
   const deliveredTo = outcome.target ?? null;
   const via = outcome.via ?? null;
-  // idea-3172 Sol r3 M1: the one Desk close write. Every close (answer, dismiss, superseded ask) revokes the card's live grant,
-  // except the grant handler's own successful delivery (the grant is the answer). A grant left live after a failed delivery
-  // thus never outlives its card.
   closedHere.set(item.id, Date.now());
-  if (!grantDelivered) revokeCardGrants(item.id);
-  for (const id of alsoCloses) { closedHere.set(id, Date.now()); revokeCardGrants(id); }
+  for (const id of alsoCloses) closedHere.set(id, Date.now());
   notifyAnswered(item, ans);
   const summary = choiceLabel(item, ans);
   const text = deliveryLogSummary(item, ans, { deliveredTo, via });
   let logged = true;
-  let closeRef = "";
   try {
     // G1: superseded older asks of the same asker close with this entry (first ref stays the answered item).
-    const appended = appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
-    closeRef = String(appended?.entry?.id ?? appended?.entry?.ts ?? "");
+    appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
   } catch (e) {
     logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
@@ -1586,7 +1576,6 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
     status: outcome.status,
     ...(deliveredTo ? { target: deliveredTo, via } : {}),
     logged,
-    ...(grantDelivered && closeRef ? { closeRef } : {}),
     summary,
     summaryFull: choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity }),
   };
@@ -1839,123 +1828,4 @@ export async function handleDecisionsAnswer(req, res, ctx) {
   }
   const ok = results.every((r) => r.status === "delivered" || r.status === "dismissed");
   return sendJson(res, 200, { ok, results });
-}
-
-/**
- * idea-3172: why a card cannot take a Review override grant, or "" when it can. Allowlist: only a still-open logged needs-you
- * its agent asker tagged `reviewOverrideAsk`, not handed off since, whose asker the Desk showed (`shownAsker`) and is live.
- */
-export function grantRefusal(item, { shownAsker, agents = [] } = {}) {
-  if (!item) return "unknown or closed decision id";
-  if (item.source !== "log" || item.reviewOverrideAsk !== true || item.action) return "this card is not a Review override ask";
-  const logged = String(item.loggedAskerId ?? "");
-  if (!logged.startsWith("rn-")) return "the ask has no agent asker to bind the grant to";
-  if (String(item.askerId ?? "") !== logged) return `this ask was handed off from ${logged}; have the lane ask again`;
-  if (shownAsker !== logged) return `the card showed ${shownAsker || "no asker"}, but the ask was logged by ${logged}; reload the Desk`;
-  const a = agents.find((x) => x?.id === logged);
-  if (!a || !isLiveAgent(a) || isRetiredAgent(a)) return `the asker ${logged} is not live; have the lane ask again`;
-  return "";
-}
-
-/** The reply the asker receives with its grant. */
-export function grantReplyText(grant) {
-  const ref = `${GRANT_REF_PREFIX}${grant.id}`;
-  return `Review override granted by the owner (Grant review override button). Pass overrideAuthRef ${ref} (CLI --override-auth-ref ${ref}) on your next Review spawn before ${grant.expiresAt}. Single use, bound to you (${grant.caller}) in lane ${grant.lane}; Review round cap only, not a provider/model pin.`;
-}
-
-/**
- * idea-3172: POST /__vibesquad/decisions/grant-override { id, asker }. Owner-only (gated read + not in AGENT_WRITE_ALLOWLIST,
- * then this check). Claims the card first (an Answer POST, log close or second click for it is refused while this runs), then
- * re-reads it, mints the card's one grant (a retry reuses its live grant; a used or expired one is refused) and delivers it
- * only to the verified grantee (the logged, live asker) as the card's answer, which closes the card. Only this handler mints;
- * answers (lean/option/reply) never do.
- */
-export async function handleDecisionsGrantOverride(req, res, ctx) {
-  const { owner, sendJson, readBody, backend, rootDir, appendLog } = ctx;
-  if (!owner) return sendJson(res, 403, { ok: false, error: "forbidden: review override grants are owner-only" });
-  if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
-  if (!isJsonRequest(req)) return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
-  if (!postLimiter.take()) return sendJson(res, 429, { ok: false, error: `too many answer batches: ${DECISIONS_POSTS_PER_MIN} per minute` });
-  let id;
-  let shownAsker;
-  try {
-    const body = await readBody(req);
-    id = typeof body?.id === "string" ? body.id.trim() : "";
-    shownAsker = typeof body?.asker === "string" ? body.asker.trim().slice(0, 128) : "";
-  } catch (e) {
-    return sendJson(res, e?.status === 413 ? 413 : 400, { ok: false, error: "body must be JSON" });
-  }
-  if (!DECISION_ID_RE.test(id)) return sendJson(res, 400, { ok: false, error: "id must be a Decision Desk id" });
-  const now = ctx.now?.() ?? Date.now();
-  pruneClosed(now);
-  // Sol r1 M1: claim the card (synchronously, before any await) so an Answer POST for it is rejected while this runs, and
-  // read the card only after the claim, so an answer, close or handoff that landed first shows up and nothing is minted.
-  if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
-  const release = claimDecision(id);
-  if (!release) return sendJson(res, 409, { ok: false, error: "an answer for this card is being sent; no grant was issued" });
-  try {
-    const teams = loadTeamsRegistry(rootDir);
-    const readCard = async () => {
-      const agents = await backend.listAgents();
-      const items = await collectOpenDecisions({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
-      return { agents, item: items.find((i) => i.id === id) };
-    };
-    let item;
-    let agents;
-    for (const pass of ["check", "recheck"]) {
-      try {
-        ({ agents, item } = await readCard());
-      } catch (e) {
-        console.warn(`[vibesquad] decisions grant: could not read agents / logs: ${e?.message ?? e}`);
-        if (pass === "recheck") revokeCardGrants(id);
-        return sendJson(res, 503, { ok: false, error: "could not read the agent list or the logs; nothing was granted", retryable: true });
-      }
-      if (closedHere.has(id)) return sendJson(res, 409, { ok: false, error: "this card is already answered; no grant was issued" });
-      const refusal = grantRefusal(item, { shownAsker, agents });
-      if (refusal) {
-        // Sol r2 M2: a handoff (or exit) that retired the asker after the first read: revoke any live grant of the card (a
-        // resend) and mint nothing; the card stays open for the lane's successor to re-ask.
-        if (pass === "recheck") revokeCardGrants(id);
-        return sendJson(res, 409, { ok: false, error: `${refusal}; no grant was issued` });
-      }
-      // Sol r2 M2: the second read is the last await before mint + delivery, so a retirement that lands during the first
-      // (log) read is seen. Only the send itself can still race a retirement; a retired agent fails verifyAgent
-      // (runner/runner.mjs), so it cannot redeem what it is sent.
-    }
-    const grantee = agents.find((a) => a?.id === item.loggedAskerId);
-    const ownerName = String(loadUserSettings().userName || "you");
-    let minted;
-    try {
-      minted = mintGrant({ team: item.squad, lane: item.lane, caller: item.loggedAskerId, cardId: item.id, issuer: ownerName, now });
-    } catch (e) {
-      console.warn(`[vibesquad] decisions grant: mint refused for ${id}: ${e?.message ?? e}`);
-      const spent = e?.code === "GRANT_CARD_SPENT";
-      return sendJson(res, spent ? 409 : 500, { ok: false, error: spent ? `${e.message}; no grant was issued` : "could not record the grant; nothing was issued" });
-    }
-    const { grant } = minted;
-    // Delivered only to the verified grantee (the card's logged, live agent asker), never the lead/Buddy fallback.
-    const ans = { id, choice: "reply", altIndex: null, text: grantReplyText(grant) };
-    let outcome;
-    try {
-      const prompt = buildAnswerPrompt(item, ans, { ownerName, target: String(grantee?.title || grantee?.id || grant.caller), via: "asker" });
-      await backend.sendAgentPrompt(grant.caller, prompt, { owner: true });
-      outcome = { status: "delivered", target: grant.caller, via: "asker" };
-    } catch (e) {
-      console.warn(`[vibesquad] decisions grant: delivery to ${grant.caller} failed for ${id}: ${e?.message ?? e}`);
-      outcome = { status: "failed", error: "delivery failed; the grant stays live until it expires, click again to resend it" };
-    }
-    const result = { id, choice: "reply", ...(await finalizeSourceOutcome(item, ans, outcome, { agents, backend, appendLog, ownerName }, [], { grantDelivered: outcome.status === "delivered" })) };
-    const delivered = result.status === "delivered";
-    // Sol r3 M1 / Bug57 (a): only this, the grant's own delivery closing its card, makes the grant redeemable.
-    if (delivered) markGrantDelivered(grant.id, { closeRef: result.closeRef, now });
-    delete result.closeRef;
-    const results = [result];
-    return sendJson(res, 200, {
-      ok: delivered,
-      grant: { ref: `${GRANT_REF_PREFIX}${grant.id}`, caller: grant.caller, lane: grant.lane, expiresAt: grant.expiresAt, reused: minted.reused },
-      results,
-    });
-  } finally {
-    release();
-  }
 }

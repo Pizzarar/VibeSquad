@@ -390,16 +390,12 @@ test("idea-2992: vs log decision --override-lanes/--override-until/--override-mo
   assert.equal(teamLog().length, before, "a refused standing emit writes nothing");
 });
 
-test("idea-3172 Sol r2 M1: a /vs-log close respects the Desk claim (grant mid-issuance) and revokes the card's live grant", async () => {
+test("Sol r2 M1: a /vs-log close respects the Desk claim while an answer is in flight", async () => {
   const { claimDecision } = await import("../server/decisions.mjs");
-  const { consumeGrant, liveGrant, mintGrant } = await import("../server/review-override-grants.mjs");
-  const id = await ask(ids.lead, "3172 M1: allow Review round 3?");
-  // The owner's Grant review override button holds the card's claim while it mints and delivers.
+  const id = await ask(ids.lead, "M1: close while Desk answer is in flight?");
   const release = claimDecision(id);
   assert.ok(release);
-  let grant;
   try {
-    grant = mintGrant({ team: "sq", lane: "art", caller: ids.lead, cardId: id }).grant;
     const mid = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", { type: "decision", text: "never mind", closes: id });
     assert.equal(mid.status, 409, mid.text);
     assert.match(mid.body.error, /answering .* on the Decision Desk/);
@@ -407,12 +403,8 @@ test("idea-3172 Sol r2 M1: a /vs-log close respects the Desk claim (grant mid-is
   } finally {
     release();
   }
-  // Delivery failed, so the card stays open with a live grant; the asker then withdraws the card: the grant dies with it.
-  assert.ok(liveGrant(`grant:${grant.id}`));
   const r = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", { type: "decision", text: "split instead", closes: id });
   assert.equal(r.status, 200, r.text);
   assert.equal(r.body.close.closed, true);
   assert.equal((await openIds()).has(id), false);
-  assert.equal(liveGrant(`grant:${grant.id}`), null, "no live grant for a closed card");
-  assert.match(consumeGrant({ team: "sq", ref: `grant:${grant.id}`, caller: ids.lead, lane: "art" }).reason, /revoked/);
 });
