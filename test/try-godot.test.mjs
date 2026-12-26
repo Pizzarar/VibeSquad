@@ -996,21 +996,24 @@ test("Hub764: scanSandboxDeletedBytes accounts for deleted /proc/<pid>/maps entr
     ["/proc/100/stat", makeStatLine(100, 1, "1000")],
     ["/proc/200/stat", makeStatLine(200, 100, "1010")],
   ]);
-  // PID 100 holds deleted mmap of inode 111 (closed fd, EPERM on map_files, offset + len = 256 KB)
-  // AND deleted mmap of inode 222 (also open fd in PID 200 with blocks > size = 512 KB -> must NOT double-count)
-  // AND two deleted mappings of inode 333 (keep max = 96 KB, not sum)
-  // AND deleted anonymous/otherDev/non-deleted mappings (ignored)
+  // PID 100 holds:
+  // - deleted mmap of inode 222 (also open fd in PID 200 with blocks > size = 512 KB,
+  //   EPERM on PID 100's map_files -> must NOT fail closed and must NOT double-count!)
+  // - deleted anonymous/otherDev/non-deleted mappings (ignored, no false unreadable)
+  // PID 200 holds:
+  // - two readable deleted mappings of inode 333 (keep max = 96 KB, not sum)
+  // - readable deleted mapping of inode 666 (unmapped tail + fallocate blocks = 300 KB)
+  // - still-linked file literally ending in " (deleted)" (nlink !== 0, skipped)
   const mapsByPid = new Map([
     [100, [
-      "7fff00000000-7fff00020000 rw-s 00020000 fc:00 111                        /work/a.bin (deleted)",
       "7fff00100000-7fff00140000 rw-s 00000000 fc:00 222                        /work/shared.bin (deleted)",
-      "7fff00200000-7fff00208000 r--p 00000000 fc:00 333                        /work/two.bin (deleted)",
-      "7fff00210000-7fff00218000 r--p 00010000 fc:00 333                        /work/two.bin (deleted)",
       "7fff00300000-7fff00310000 rw-p 00000000 00:00 0                          /dev/zero (deleted)",
       "7fff00400000-7fff00480000 rw-s 00000000 00:01 444                        /memfd:foo (deleted)",
       "7fff00500000-7fff00580000 r--p 00000000 fc:00 555                        /work/live.bin",
     ].join("\n")],
     [200, [
+      "7fff00200000-7fff00208000 r--p 00000000 fc:00 333                        /work/two.bin (deleted)",
+      "7fff00210000-7fff00218000 r--p 00010000 fc:00 333                        /work/two.bin (deleted)",
       "7fff00600000-7fff00620000 rw-s 00000000 fc:00 666                        /work/mapfiles.bin (deleted)",
       "7fff00700000-7fff00710000 r--p 00000000 fc:00 777                        /work/still-linked (deleted)",
     ].join("\n")],
@@ -1038,6 +1041,13 @@ test("Hub764: scanSandboxDeletedBytes accounts for deleted /proc/<pid>/maps entr
     stat: (p) => {
       // Open fd for inode 222: logical size 0, allocated blocks 1024 (= 512 KB)
       if (p === "/proc/200/fd/3") return { isFile: () => true, nlink: 0, dev: allowedDev, ino: 222, size: 0, blocks: 1024 };
+      // Two readable map_files entries for inode 333: max(32 KB, 96 KB) = 96 KB
+      if (p === "/proc/200/map_files/7fff00200000-7fff00208000") {
+        return { isFile: () => true, nlink: 0, dev: allowedDev, ino: 333, size: 32 * 1024, blocks: 64 };
+      }
+      if (p === "/proc/200/map_files/7fff00210000-7fff00218000") {
+        return { isFile: () => true, nlink: 0, dev: allowedDev, ino: 333, size: 96 * 1024, blocks: 192 };
+      }
       // Readable map_files for inode 666: unmapped tail + fallocate blocks -> 300 KB
       if (p === "/proc/200/map_files/7fff00600000-7fff00620000") {
         return { isFile: () => true, nlink: 0, dev: allowedDev, ino: 666, size: 100 * 1024, blocks: 600 };
@@ -1046,17 +1056,60 @@ test("Hub764: scanSandboxDeletedBytes accounts for deleted /proc/<pid>/maps entr
       if (p === "/proc/200/map_files/7fff00700000-7fff00710000") {
         return { isFile: () => true, nlink: 1, dev: allowedDev, ino: 777, size: 64 * 1024, blocks: 128 };
       }
-      // Simulate bwrap userns EPERM on map_files for PID 100
+      // Simulate unprivileged host EPERM on map_files for PID 100
       if (p.startsWith("/proc/100/map_files/")) throw procErr("EPERM");
       throw procErr("ENOENT");
     },
     lstat: () => ({ uid: 1000 }),
   });
 
-  // Expected: 256 KB (111 via maps fallback) + 512 KB (222 via fd blocks, deduped!) + 96 KB (333 max of two maps) + 300 KB (666 via map_files)
+  // Expected: 512 KB (222 via fd blocks in PID 200, deduped!) + 96 KB (333 max of two maps) + 300 KB (666 via map_files)
   assert.equal(res.unreadable, 0);
-  assert.equal(res.bytes, (256 + 512 + 96 + 300) * 1024);
+  assert.equal(res.bytes, (512 + 96 + 300) * 1024);
   assert.notEqual(allowedDev, otherDev);
+
+  // H1: EPERM on map_files for a deleted mapping on allowedDevs NOT in fdInodes must fail closed
+  // even when only a single 4096-byte page at offset 0 is mapped.
+  const closedFdRes = scanSandboxDeletedBytes(100, "1000", new Set([allowedDev]), {
+    platform: "linux",
+    procRoot: "/proc",
+    myUid: 1000,
+    readdir: (p) => (p === "/proc" ? ["100"] : p === "/proc/100/fd" ? [] : []),
+    readFile: (p) => {
+      if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000");
+      if (p === "/proc/100/maps") {
+        return "7fff00000000-7fff00001000 rw-s 00000000 fc:00 111                        /work/a.bin (deleted)";
+      }
+      throw procErr("ENOENT");
+    },
+    readlink: () => { throw procErr("ENOENT"); },
+    stat: (p) => {
+      if (p.startsWith("/proc/100/map_files/")) throw procErr("EPERM");
+      throw procErr("ENOENT");
+    },
+    lstat: () => ({ uid: 1000 }),
+  });
+  assert.equal(closedFdRes.unreadable >= 1, true);
+
+  // ENOENT/ESRCH on map_files (mapping/process gone) does not fail closed.
+  const goneRes = scanSandboxDeletedBytes(100, "1000", new Set([allowedDev]), {
+    platform: "linux",
+    procRoot: "/proc",
+    myUid: 1000,
+    readdir: (p) => (p === "/proc" ? ["100"] : p === "/proc/100/fd" ? [] : []),
+    readFile: (p) => {
+      if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000");
+      if (p === "/proc/100/maps") {
+        return "7fff00000000-7fff00001000 rw-s 00000000 fc:00 111                        /work/a.bin (deleted)";
+      }
+      throw procErr("ENOENT");
+    },
+    readlink: () => { throw procErr("ENOENT"); },
+    stat: () => { throw procErr("ENOENT"); },
+    lstat: () => ({ uid: 1000 }),
+  });
+  assert.equal(goneRes.unreadable, 0);
+  assert.equal(goneRes.bytes, 0);
 });
 
 test("Hub764: unreadable /proc stat, fd, and maps on live processes fail closed; ENOENT/zombie do not", () => {
@@ -1217,18 +1270,22 @@ test("Hub764: unlinked closed-fd mmap and PR_SET_DUMPABLE=0 inside bwrap trip GO
   writeFileSync(join(proj, "project.godot"), '[application]\nconfig/features=PackedStringArray("4.8")\n');
   writeTemplates(tplRoot, "4.8.dev7");
 
-  // Case 1: unlinked file kept alive only via mmap (fd closed)
+  // Case 1: unlinked file larger than cap kept alive only via a single 4096-byte page mmap at offset 0
+  // (using libc.mmap directly so no dup fd stays open, unlike Python's mmap.mmap())
   writeStubEngine(binDir, "Godot_v4.8-dev7_linux.x86_64", `
     const { spawn } = require("node:child_process");
     const args = process.argv.slice(2);
     if (args.includes("--export-release")) {
       const py = [
-        "import mmap, os, time",
-        "f = open('/work/mapped.bin', 'w+b')",
-        "f.write(b'm' * (512 * 1024))",
-        "f.flush()",
-        "m = mmap.mmap(f.fileno(), 512 * 1024)",
-        "f.close()",
+        "import ctypes, os, time",
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)",
+        "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]",
+        "libc.mmap.restype = ctypes.c_void_p",
+        "fd = os.open('/work/mapped.bin', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "os.write(fd, b'm' * (512 * 1024))",
+        "addr = libc.mmap(None, 4096, 1, 1, fd, 0)",
+        "assert addr != ctypes.c_void_p(-1).value",
+        "os.close(fd)",
         "os.unlink('/work/mapped.bin')",
         "time.sleep(5)",
       ].join("\\n");
@@ -1242,7 +1299,7 @@ test("Hub764: unlinked closed-fd mmap and PR_SET_DUMPABLE=0 inside bwrap trip GO
       engineDirs: [binDir],
       templatesRoot: tplRoot,
       maxScratchBytes: 128 * 1024,
-      diskCheckIntervalMs: 50,
+      diskCheckIntervalMs: 200,
       timeoutMs: 5000,
     }),
     { code: "GODOT_DISK_LIMIT", message: "The build used too much disk space and was stopped." },

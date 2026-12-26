@@ -1152,7 +1152,8 @@ function collectSandboxPids(rootPid, rootStartTime, opts = {}) {
  * AND unlinked file-backed memory mappings from `/proc/<pid>/maps` (even after closing the fd)
  * by the sandbox's own verified descendant processes on the writable host filesystems backing cwdReal/homeReal.
  * Counts `Math.max(st.size, st.blocks * 512)` for stat'd files and deduplicates by `(dev, ino)` across fds and mappings.
- * Returns `{ bytes, unreadable }`, treating unreadable `/proc/<pid>/stat`, `/proc/<pid>/fd`, or `/proc/<pid>/maps`
+ * Returns `{ bytes, unreadable }`, treating unreadable `/proc/<pid>/stat`, `/proc/<pid>/fd`, `/proc/<pid>/maps`,
+ * or `/proc/<pid>/map_files/<range>` (for deleted mappings on `allowedDevs` not already open via an fd)
  * on a live non-zombie process as a check failure (`unreadable > 0`).
  */
 export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opts = {}) {
@@ -1171,6 +1172,8 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
   const fdInodes = new Map();
   const mapInodes = new Map();
 
+  // Pass 1: collect all unlinked open fds across every sandbox PID first so Pass 2 does not
+  // falsely fail closed when a deleted mapping in one PID still has an open fd in another PID.
   for (const pid of pids) {
     const fdDir = `${procRoot}/${pid}/fd`;
     let fds = null;
@@ -1206,7 +1209,11 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
         }
       }
     }
+  }
 
+  // Pass 2: inspect /proc/<pid>/maps for deleted file-backed mappings on allowedDevs that
+  // are not already accounted for by fdInodes.
+  for (const pid of pids) {
     const mapsPath = `${procRoot}/${pid}/maps`;
     let mapsText = null;
     try {
@@ -1219,7 +1226,7 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
         if (!line.endsWith(" (deleted)")) continue;
         const match = MAPS_LINE_RE.exec(line);
         if (!match) continue;
-        const [, startHex, endHex, offsetHex, majHex, minHex, inodeStr, pathname] = match;
+        const [, startHex, endHex, , majHex, minHex, inodeStr, pathname] = match;
         if (!pathname.endsWith(" (deleted)")) continue;
         if (inodeStr === "0") continue;
         const dev = linuxMakeDev(parseInt(majHex, 16), parseInt(minHex, 16));
@@ -1237,23 +1244,14 @@ export function scanSandboxDeletedBytes(rootPid, rootStartTime, allowedDevs, opt
           entryBytes = fileDiskBytes(st);
         } catch (err) {
           if (isGoneProcError(err)) continue;
-          // Inside bwrap's user namespace, stat() on /proc/<pid>/map_files/<range> returns EPERM/EACCES.
-          // Fall back to offset + (end - start) from the readable /proc/<pid>/maps line.
-          if (err?.code === "EACCES" || err?.code === "EPERM") {
-            const start = BigInt(`0x${startHex}`);
-            const end = BigInt(`0x${endHex}`);
-            const offset = BigInt(`0x${offsetHex}`);
-            if (end <= start) continue;
-            const approxBig = offset + (end - start);
-            entryBytes = approxBig > BigInt(Number.MAX_SAFE_INTEGER)
-              ? Number.MAX_SAFE_INTEGER
-              : Number(approxBig);
-          } else if (isPidLiveNonZombie(pid, opts)) {
+          // On unprivileged Linux hosts, stat() on /proc/<pid>/map_files/<range> returns EPERM/EACCES
+          // due to the kernel capability check (proc_map_files_get_link requires CAP_CHECKPOINT_RESTORE
+          // or CAP_SYS_ADMIN), not only inside bwrap's user namespace. Do not trust offset + (end - start)
+          // from /proc/<pid>/maps (a single mapped page can hide a much larger unlinked file); fail closed.
+          if (isPidLiveNonZombie(pid, opts)) {
             unreadable += 1;
-            continue;
-          } else {
-            continue;
           }
+          continue;
         }
         const prev = mapInodes.get(key) ?? 0;
         if (entryBytes > prev) mapInodes.set(key, entryBytes);
