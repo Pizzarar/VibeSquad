@@ -232,6 +232,7 @@ test("Part A: real runner classifies withheld CLI stderr and parsed error events
     useDiskCaps: true,
     guestCliVersion: () => "codex-cli 0.177.3",
     usageProviders: [usageAt("codex", 98), usageAt("claude", 98), usageAt("antigravity-cli", 98)],
+    now: NOW,
   };
   try {
     await withFakeHome(dir, async () => {
@@ -418,7 +419,7 @@ test("Part A: real runner classifies withheld CLI stderr and parsed error events
         assert.equal(rate.errorCode, undefined, `${msg} must not set errorCode`);
         assert.equal(rate.error, "guest CLI exited with code 1", `${msg} must not leak stderr`);
       }
-      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW }), {});
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -435,6 +436,7 @@ test("Part A: mid-round quota refusal through real runner marks provider capped 
       useDiskCaps: true,
       guestCliVersion: () => "codex-cli 0.177.3",
       usageProviders: [usageAt("codex", 98), usageAt("claude", 40)],
+      now: NOW,
     };
     const allSeats = guestSeats(withLastQuota(capOpts));
     const codexSeat = find(allSeats, "gpt-6.2-sol");
@@ -463,7 +465,7 @@ test("Part A: mid-round quota refusal through real runner marks provider capped 
     assert.equal(r1.replies[1].status, "ok");
     assert.equal(done.slate, "Final outcome");
     assert.doesNotMatch(JSON.stringify(done), new RegExp(SECRET_SENTINEL));
-    const capsAfter = readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true });
+    const capsAfter = readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW });
     assert.ok(capsAfter.codex, "codex should be marked capped after mid-round quota refusal");
     assert.equal(find(guestSeats(withLastQuota(capOpts)), "gpt-6.2-sol").available, false, "codex now shows unavailable");
 
@@ -489,7 +491,7 @@ test("Part A: mid-round quota refusal through real runner marks provider capped 
     assert.equal(r2.replies[1].error, GUEST_QUOTA_EXHAUSTED_ERROR);
     assert.equal(done2.slateFlagged, true);
     assert.equal(r2.slateParseOk, false);
-    const capsAfter2 = readCappedProviders({ cappedProvidersPath: cappedPath2, useDiskCaps: true });
+    const capsAfter2 = readCappedProviders({ cappedProvidersPath: cappedPath2, useDiskCaps: true, now: NOW });
     assert.ok(capsAfter2.codex, "finalizer codex should be marked capped after quota refusal");
 
     // Verify raw error text is NOT leaked into capped-providers.json or room record.
@@ -514,7 +516,7 @@ test("Part A: mid-round quota refusal through real runner marks provider capped 
     assert.equal(r3.replies[0].status, "error");
     assert.equal(r3.replies[0].quotaExhausted, undefined);
     assert.equal(r3.replies[0].error, "guest CLI exited with code 1");
-    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath3, useDiskCaps: true }), {});
+    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath3, useDiskCaps: true, now: NOW }), {});
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -530,6 +532,7 @@ test("Part A: Council Ask through real runner records quotaExhausted and cap, an
       useDiskCaps: true,
       guestCliVersion: () => "codex-cli 0.177.3",
       usageProviders: [usageAt("codex", 99), usageAt("claude", 99)],
+      now: NOW,
     };
     const teams = [{ id: "alpha", name: "Alpha", lanes: [{ id: "alpha", name: "Alpha", hub: true }] }];
     const agents = [{ id: "rn-riffbot", role: "brainstorm", status: "running", cwd: dir, labels: { team: "alpha", lane: "alpha", role: "brainstorm" } }];
@@ -547,7 +550,7 @@ test("Part A: Council Ask through real runner records quotaExhausted and cap, an
     assert.equal(res.body.ask.quotaExhausted, true);
     assert.equal(res.body.ask.error, GUEST_QUOTA_EXHAUSTED_ERROR);
     assert.doesNotMatch(JSON.stringify(res.body.ask), new RegExp(SECRET_SENTINEL));
-    assert.ok(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }).claude);
+    assert.ok(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW }).claude);
     assert.doesNotMatch(readFileSync(cappedPath, "utf8"), /hit your limit|SK_LIVE_DO_NOT_LEAK_9911/);
 
     const cappedPath2 = join(dir, "capped-providers-429.json");
@@ -563,7 +566,7 @@ test("Part A: Council Ask through real runner records quotaExhausted and cap, an
     assert.equal(r429.body.ask.status, "error");
     assert.equal(r429.body.ask.quotaExhausted, undefined);
     assert.equal(r429.body.ask.error, "guest CLI exited with code 1");
-    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath2, useDiskCaps: true }), {});
+    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath2, useDiskCaps: true, now: NOW }), {});
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -599,6 +602,7 @@ test("M1: stderr is classified line-by-line newest-first, never as a joined bloc
     useDiskCaps: true,
     guestCliVersion: () => "codex-cli 0.177.3",
     usageProviders: [usageAt("codex", 98), usageAt("claude", 98), usageAt("antigravity-cli", 98)],
+    now: NOW,
   };
   const notExhaustedCases = [
     ["codex", "gpt-6.2-sol", "note: upgrade to 0.180\nerror: 429 Too Many Requests"],
@@ -666,7 +670,7 @@ test("M1: stderr is classified line-by-line newest-first, never as a joined bloc
       assert.equal(classifyGuestQuotaError("codex", CODEX_PLACEHOLDER)?.code, GUEST_QUOTA_EXHAUSTED_CODE);
       assert.equal(classifyGuestQuotaError("antigravity-cli", "TerminalQuotaError: exhausted")?.code, GUEST_QUOTA_EXHAUSTED_CODE);
       assert.equal(classifyGuestQuotaError("grok-sub", "You've hit the weekly limit")?.code, GUEST_QUOTA_EXHAUSTED_CODE);
-      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW }), {});
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -682,6 +686,7 @@ test("L1: CLI stderr keeps the last 4 KB (not the first) for classification", as
     useDiskCaps: true,
     guestCliVersion: () => "codex-cli 0.177.3",
     usageProviders: [usageAt("claude", 98)],
+    now: NOW,
   };
   try {
     await withFakeHome(dir, async () => {
@@ -739,7 +744,7 @@ test("L3: recordGuestQuotaRefusal keeps fault family scope and unconfirmed-balan
       }),
       false,
     );
-    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+    assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW }), {});
 
     // 2) Balance fault keeps unconfirmed-balance policy (10 min cap, unconfirmed reason), not 30-min quota cap.
     const hit = classifyGuestQuotaError("codex", `credit balance is too low ${SECRET_SENTINEL}`);
@@ -769,6 +774,7 @@ test("classifier stays conservative: skips JSON property lines, stops at connect
     useDiskCaps: true,
     guestCliVersion: () => "codex-cli 0.177.3",
     usageProviders: [usageAt("antigravity-cli", 98), usageAt("claude", 98), usageAt("codex", 98)],
+    now: NOW,
   };
   const prettyDailyQuota = [
     "{",
@@ -877,7 +883,7 @@ test("classifier stays conservative: skips JSON property lines, stops at connect
         );
         assert.equal(res.errorCode, undefined, `runGuestSeat drop must stay non-quota: ${provider}`);
       }
-      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true }), {});
+      assert.deepEqual(readCappedProviders({ cappedProvidersPath: cappedPath, useDiskCaps: true, now: NOW }), {});
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
