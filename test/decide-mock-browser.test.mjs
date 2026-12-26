@@ -1334,7 +1334,7 @@ test("Decide final-mock: a question that asks for a review skip reads in plain w
     await page.getByTestId("decide-mock-q-ny-action-5").click();
     const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
     await card.getByRole("button", { name: "See the details" }).click();
-    await card.getByText("Works once, and ends 1 day after you allow it").waitFor();
+    await card.getByText("Works once, and ends 24 hours after you allow it").waitFor();
     assert.match(await card.innerText(), /The check by a different AI/);
     await card.getByRole("button", { name: "Allow this skip" }).click();
     await card.getByText("Let this work go in without a check by a different AI?").waitFor();

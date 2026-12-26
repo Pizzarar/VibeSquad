@@ -383,7 +383,6 @@ export function ChatReviewWaiverCard({
             <div className="boring-decision-choices">
               <button
                 type="button"
-                className="tl-waiver-open-decide"
                 data-testid="tl-waiver-open-decide"
                 onClick={() => openInDecide(item.id, item.squad)}
               >
@@ -412,7 +411,6 @@ export function ChatReviewWaiverCard({
           </div>
           <button
             type="button"
-            className="tl-waiver-open-decide"
             data-testid="tl-waiver-open-decide"
             onClick={() => openInDecide(item.id, item.squad)}
           >
