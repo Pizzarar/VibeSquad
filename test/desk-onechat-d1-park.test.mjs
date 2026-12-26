@@ -16,7 +16,7 @@ registerHooks({
   },
 });
 const { draftIdeaInOneChat } = await import("../src/prefillOverlordChat.ts");
-const { focusAtEnd, IDEA_STUB, prefillOverlordChat, focusOneChat } = await import("../src/prefillOverlordChat.ts");
+const { focusAtEnd, IDEA_STUB, prefillOverlordChat, focusOneChat, oneChatFocusPending } = await import("../src/prefillOverlordChat.ts");
 const { getDraft, setDraft } = await import("../src/drafts.ts");
 
 // D1 (idea-3240): the duplicate "park an idea" box is gone from both agent headers; an empty Park drafts `/idea ` in One Chat, or is off with no One Chat.
@@ -216,13 +216,66 @@ test("focused once, user returns to where they started, draft commits before nex
   fakeDom({ withChat: true, value: "" });
   globalThis.document.activeElement = start;
   const box = globalThis.__box;
-  focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1 takes focus (box still empty)
-  assert.equal(globalThis.document.activeElement, box);
-  globalThis.document.activeElement = start; // user goes back to the element they started on
-  box.value = "/idea "; // commit lands before the next tick
+  const real = Date.now; let t = real();
+  Date.now = () => t;
+  try {
+    focusOneChat("ovl-1", { minLen: 6, atEnd: true }); // tick 1 takes focus (box still empty)
+    assert.equal(globalThis.document.activeElement, box);
+    globalThis.document.activeElement = start; // user goes back to the element they started on
+    box.value = "/idea "; // commit lands before the next tick
+    await sleep(100);
+    assert.equal(box.sel, null);
+    assert.equal(globalThis.document.activeElement, start);
+    assert.equal(oneChatFocusPending(), true, "still polling within deadline for Tab-return or remount");
+    t += 2000;
+    await sleep(40);
+    assert.equal(oneChatFocusPending(), false, "cleared once deadline expires");
+  } finally { Date.now = real; }
+});
+
+test("oneChatFocusPending stays true while waiting for target/commit and clears once done or cancelled", async () => {
+  const start = { name: "palette-input" };
+  fakeDom({ withChat: true, targetId: "ovl-other", value: "" });
+  globalThis.document.activeElement = start;
+  focusOneChat("ovl-target", { minLen: 5, atEnd: true });
+  assert.equal(oneChatFocusPending(), true, "pending while waiting for target project One Chat");
+  // Swap to target with committed text: next tick focuses and clears pending.
+  const box = globalThis.__box;
+  globalThis.document.querySelector = (sel) => {
+    if (sel === "#shell-v2-overlord-chat") {
+      return {
+        querySelector: (s) => (s === "[data-target-id]" ? { dataset: { targetId: "ovl-target" } } : box),
+      };
+    }
+    return null;
+  };
+  box.value = "hello";
+  globalThis.document.activeElement = globalThis.document.body;
   await sleep(100);
-  assert.equal(box.sel, null);
-  assert.equal(globalThis.document.activeElement, start);
+  assert.equal(globalThis.document.activeElement, box);
+  assert.deepEqual(box.sel, [5, 5]);
+  assert.equal(oneChatFocusPending(), false, "cleared after focus lands");
+
+  // If user moves focus elsewhere while waiting, pending clears on bail-out.
+  const other = { name: "other-field" };
+  fakeDom({ withChat: true, targetId: "ovl-other", value: "" });
+  globalThis.document.activeElement = start;
+  focusOneChat("ovl-target", { minLen: 5, atEnd: true });
+  assert.equal(oneChatFocusPending(), true);
+  globalThis.document.activeElement = other;
+  const box2 = globalThis.__box;
+  globalThis.document.querySelector = (sel) => {
+    if (sel === "#shell-v2-overlord-chat") {
+      return {
+        querySelector: (s) => (s === "[data-target-id]" ? { dataset: { targetId: "ovl-target" } } : box2),
+      };
+    }
+    return null;
+  };
+  box2.value = "hello";
+  await sleep(100);
+  assert.equal(globalThis.document.activeElement, other);
+  assert.equal(oneChatFocusPending(), false, "cleared after user moved focus away");
 });
 
 test("idea-3477: Tab-away then Tab-return after draft commits still places caret at end", async () => {
