@@ -2748,3 +2748,175 @@ test("round 8: N done · N left at every size, last-active labels on cards, and 
   assert.equal(askUb.kind, "needs-you");
   assert.equal(askUb.dismissId ?? null, null);
 });
+
+test("round 8 code review H1: truncated >1MB review turn never falls back to trailing PASS or Ready", () => {
+  const tmpDir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-r8-h1-"));
+  try {
+    const tip = "abc1234deadbeef";
+    const revAgent = makeAgent("rev-trunc", {
+      status: "idle",
+      agentType: "review",
+      updatedAt: new Date(NOW - 60_000).toISOString(),
+      lastMessage: `PASS 0/0/0 ${tip}`,
+      labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-h1", branch: "feat/u-h1", "vs.review-tip": tip, feature: "Truncated Review" },
+    });
+    const logDir = path.join(tmpDir, "agents");
+    fs.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, "rev-trunc.jsonl");
+    const pad = "x".repeat(1200 * 1024);
+    const lines = [
+      JSON.stringify({ type: "input", ts: new Date(NOW - 120_000).toISOString(), text: "Review tip" }),
+      JSON.stringify({ type: "output", ts: new Date(NOW - 110_000).toISOString(), text: `FAIL 1/0/0 ${tip}` }),
+      JSON.stringify({ type: "tool", ts: new Date(NOW - 100_000).toISOString(), name: "execute", output: pad }),
+      JSON.stringify({ type: "output", ts: new Date(NOW - 60_000).toISOString(), text: `PASS 0/0/0 ${tip}` }),
+      JSON.stringify({ type: "turn_done", ts: new Date(NOW - 59_000).toISOString() }),
+    ];
+    fs.writeFileSync(logPath, lines.join("\n") + "\n", "utf8");
+
+    const backend = new RunnerBackend({ client: { home: tmpDir }, buildPrefix: () => "" });
+    backend.live.known.set("rev-trunc", revAgent);
+    const decorated = backend._withReviewVerdict(revAgent);
+    assert.equal(decorated.reviewVerdict ?? null, null, "truncated turn must not emit a verdict");
+    assert.equal(decorated.reviewVerdictTruncated, true, "truncated turn must mark reviewVerdictTruncated");
+
+    const status = makeStatus({
+      work: [{
+        workId: "u-h1",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Truncated Review",
+        publish: { state: "unpublished", sha: tip },
+        dispatch: { branch: "feat/u-h1", attempts: [{ agentId: "w-h1", profile: "implement", ts: new Date(NOW - 200_000).toISOString() }] },
+      }],
+      laneNext: { [`${P}/core`]: [{ id: "u-h1", status: "done", branch: "feat/u-h1", goal: "Truncated Review", feature: "Truncated Review" }] },
+    });
+    const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(decorated, { agentType: "review" })] }])] });
+    assert.equal(m.readyStrip.some((r) => r.title.includes("Truncated Review")), false, "truncated review must never appear in Ready");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("round 8 code review M2/M3/M4/M5/L2/L3: raw dismiss detail, sibling failure, row-only Inspect, shared done/left count, tool prefix filter, real numbered list", () => {
+  resetAttentionLocal();
+  try {
+    // M2: DISPATCH_STALE detail change within the same attempt must resurface a dismissed row.
+    const mkStale = (detail) => makeStatus({
+      work: [{
+        workId: "w-m2",
+        project: P,
+        lane: "core",
+        state: "blocked",
+        nextAction: "Stale Unit",
+        blockReason: `DISPATCH_STALE · ${detail}`,
+        dispatch: { status: "blocked", reason: `DISPATCH_STALE · ${detail}`, attempts: [{ ts: new Date(NOW - 30_000).toISOString(), profile: "implement", outcome: "failed" }] },
+      }],
+      laneNext: { [`${P}/core`]: [{ id: "w-m2", status: "blocked", goal: "Stale Unit", feature: "Stale Feature" }] },
+    });
+    const m2a = build({ status: mkStale("branch was replaced"), views: [makeView([{ id: "core", members: [] }])] });
+    const ub2a = m2a.unblock.find((u) => u.title === "Stale Unit");
+    assert.ok(ub2a?.dismissId && ub2a?.dismissSignature);
+    dismissLocal(ub2a.dismissId, ub2a.dismissSignature);
+    const m2b = build({ status: mkStale("dependency was cancelled"), views: [makeView([{ id: "core", members: [] }])], isHidden: isLocallyHidden });
+    assert.equal(m2b.unblock.some((u) => u.title === "Stale Unit"), true, "changed raw DISPATCH_STALE detail must resurface dismissed row");
+    resetAttentionLocal();
+
+    // M3 & M4: shared named feature with stalled Alpha and failed Beta.
+    const alphaWorker = makeAgent("ag-alpha", {
+      status: "running",
+      lastActivityAt: new Date(NOW - 60 * 60_000).toISOString(),
+      updatedAt: new Date(NOW - 60 * 60_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, job: "Alpha piece", unit: "alpha-u", feature: "Shared Feature" },
+    });
+    const betaWorker = makeAgent("ag-beta", {
+      status: "error",
+      lastError: "Alpha sibling boom exited with code 1",
+      updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, job: "Beta piece", unit: "beta-u", feature: "Shared Feature" },
+    });
+    const m3Status = makeStatus({
+      work: [
+        { workId: "alpha-u", project: P, lane: "core", state: "active", nextAction: "Alpha piece", dispatch: { attempts: [{ agentId: "ag-alpha", ts: new Date(NOW - 60 * 60_000).toISOString() }] } },
+        { workId: "beta-u", project: P, lane: "core", state: "blocked", nextAction: "Beta piece", blockReason: "WORKTREE_CREATE_FAILED", dispatch: { attempts: [{ agentId: "ag-beta", ts: new Date(NOW - 5 * 60_000).toISOString(), outcome: "failed" }] } },
+      ],
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "alpha-u", status: "running", goal: "Alpha piece", feature: "Shared Feature" },
+          { id: "beta-u", status: "blocked", goal: "Beta piece", feature: "Shared Feature" },
+        ],
+      },
+    });
+    const m3Views = [makeView([{ id: "core", members: [makeMember(alphaWorker), makeMember(betaWorker, { attention: { tone: "error", reason: "Alpha sibling boom exited with code 1" } })] }])];
+    const m3a = build({ status: m3Status, views: m3Views });
+    const alphaUb = m3a.unblock.find((u) => u.title === "Alpha piece");
+    const betaUb = m3a.unblock.find((u) => u.title === "Beta piece");
+    assert.ok(alphaUb && betaUb, "both Alpha and Beta must appear in Unblock");
+    // M4: Inspecting Beta shows ONLY Beta's piece, never sibling Alpha.
+    assert.equal(m3a.inspectors[betaUb.key]?.pieces.length, 1, "M4: Beta Inspect must list only Beta's piece");
+    assert.equal(m3a.inspectors[alphaUb.key]?.pieces.length, 1, "M4: Alpha Inspect must list only Alpha's piece");
+    // M3: Dismissing Alpha stall must NOT conceal failed Beta on the Map tile.
+    dismissLocal(alphaUb.dismissId, alphaUb.dismissSignature);
+    const m3b = build({ status: m3Status, views: m3Views, isHidden: isLocallyHidden });
+    const sharedTile = m3b.mapTiles.find((t) => t.title === "Shared Feature");
+    assert.equal(sharedTile?.tileState, "blocked", "M3: dismissing stalled sibling must keep tile blocked when Beta is still failed");
+    assert.equal(sharedTile?.statusText, "Failed");
+    resetAttentionLocal();
+
+    // M5, L2, L3: 14-piece row with 5 live, 1 skipped (doneNoCode via laneNext codeState="missing"), 1 active (raw tool "execute: npm run typecheck"), 7 unfinished.
+    const workItems = [];
+    const laneNextItems = [];
+    const historyUnits = [];
+    for (let i = 0; i < 14; i++) {
+      const id = `m5-${String(i).padStart(2, "0")}`;
+      const isLive = i < 5;
+      const isSkipped = i === 5;
+      const isActive = i === 6;
+      const isBlocked = i === 7;
+      if (isSkipped) {
+        laneNextItems.push({ id, status: "done", codeState: "missing", goal: `Real piece ${i + 1}`, feature: "Count Parity" });
+      } else {
+        workItems.push({
+          workId: id,
+          project: P,
+          lane: "core",
+          promiseRef: "prom-m5",
+          state: isLive ? "done" : isActive ? "active" : isBlocked ? "blocked" : "queued",
+          nextAction: `Real piece ${i + 1}`,
+          ...(isActive ? { dispatch: { attempts: [{ agentId: "ag-m5", ts: new Date(NOW - 30_000).toISOString() }] } } : {}),
+          ...(isLive ? { publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } } : {}),
+        });
+      }
+      if (isLive) historyUnits.push({ unit: id, landedAt: NOW - 5_000, inRunningVersion: true });
+    }
+    const m5Worker = makeAgent("ag-m5", {
+      status: "running",
+      activeTurn: { turnId: "t1", startedAt: new Date(NOW - 30_000).toISOString() },
+      openToolName: "execute: npm run typecheck",
+      openToolSince: NOW - 10_000,
+      labels: { role: "worker", lane: "core", team: P, unit: "m5-06" },
+    });
+    const m5Status = makeStatus({
+      promises: [{ proposalId: "prom-m5", project: P, lane: "core", title: "Count Parity", state: "in-progress", workIds: [...workItems.map((w) => w.workId), "m5-05"] }],
+      work: workItems,
+      laneNext: { [`${P}/core`]: laneNextItems },
+      history: { generatedAt: NOW, runningVersionState: "checked", units: historyUnits },
+    });
+    const m5 = build({ status: m5Status, views: [makeView([{ id: "core", members: [makeMember(m5Worker)] }])] });
+    const m5Tile = m5.mapTiles.find((t) => t.title === "Count Parity");
+    const m5Card = m5.moving.find((c) => c.workIds.includes("m5-06"));
+    assert.ok(m5Tile && m5Card);
+    // M5: Map, Moving, and Inspect bar all agree on 5 done · 9 left (doneNoCode is NOT counted as done).
+    assert.equal(m5Tile.stepRatio, "5 done · 9 left", "M5: Map count");
+    assert.equal(m5Card.stepText, "5 done · 9 left", "M5/L2: Moving count omits raw tool title");
+    assert.equal(m5Card.chunks.find((ch) => ch.state === "done")?.weight, 5, "M5: Moving bar done weight matches 5");
+    assert.equal(m5.inspectors[m5Tile.key]?.chunks.find((ch) => ch.state === "done")?.weight, 5, "M5: Inspect bar done weight matches 5");
+    // L2: raw tool title "execute: npm run typecheck" never appears on Map or Moving.
+    assert.doesNotMatch(`${m5Tile.stepText ?? ""} ${m5Card.stepText ?? ""}`, /execute:|npm run typecheck/i);
+    // L3: numbered pieces list contains ONLY real piece names, never summary segments like "8 left" or "7 left".
+    assert.ok(m5Card.pieces.length > 0);
+    assert.equal(m5Card.pieces.some((p) => /^\d+\s+(?:left|done|active)$/i.test(p.title)), false, `L3: summary label leaked into numbered list: ${JSON.stringify(m5Card.pieces.map((p) => p.title))}`);
+  } finally {
+    resetAttentionLocal();
+  }
+});

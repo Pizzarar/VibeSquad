@@ -512,6 +512,7 @@ function verdictFromMember(m: Member, expectedTip: string, branch: string): "pas
     if (!rv.validForStamp || !tipsMatch(rv.sha, tip)) return null;
     return rv.verdict === "PASS" ? "pass" : "fail";
   }
+  if (m.agent.reviewVerdictTruncated) return null;
   if (typeof m.agent.lastMessage !== "string" || !m.agent.lastMessage.trim()) return null;
   const labels = (m.agent.labels ?? {}) as Record<string, string>;
   const res = evaluateVerdictGate({
@@ -534,6 +535,7 @@ function verdictFromMember(m: Member, expectedTip: string, branch: string): "pas
 function memberFailedReview(m: Member): boolean {
   if (m.agent.status === "error") return true;
   if (m.agent.reviewVerdict) return m.agent.reviewVerdict.verdict === "FAIL";
+  if (m.agent.reviewVerdictTruncated) return false;
   return reviewVerdict(m.agent.lastMessage)?.verdict === "FAIL";
 }
 
@@ -1197,14 +1199,31 @@ function lastMeaningfulLineForRow(
 
 const STEP_LIST_MAX_PIECES = 12;
 
+/** Single shared definition of a "done" piece across Map, Moving, and Inspect (matches featureGroups.builtCount). */
+function isDonePiece(p: Pick<FeaturePiece, "state">): boolean {
+  return p.state === "built" || p.state === "live";
+}
+
+function countDonePieces(pieces: readonly Pick<FeaturePiece, "state">[]): number {
+  let done = 0;
+  for (const p of pieces) {
+    if (isDonePiece(p)) done += 1;
+  }
+  return done;
+}
+
+const RAW_TOOL_PREFIX_RE = /^(?:execute|bash|shell|sh|zsh|cmd|powershell|run_command|read_file|write_file|edit_file|replace_file|grep|glob|ls|cat|curl|fetch|search|web_search|tool|mcp|invoke_subagent|send_message|manage_task|update_steps|find_by_name|grep_search|view_file|view_file_outline|view_code_item|command_status|send_command_input|write_to_file|replace_file_content|multi_replace_file_content|run_terminal|exec_command|terminal|patch|apply_patch)(?:\s*:|\s*\(|\s|$)/i;
+
 /**
  * Keep plain-language activity wording (e.g. "Running tests") and omit raw tool
- * identifiers (e.g. "execute", "read_file", "Bash").
+ * identifiers and tool-call titles (e.g. "execute", "execute: npm run typecheck", "read_file", "Bash").
  */
 function plainStepActivity(raw: string | null | undefined): string | null {
   const s = clean(raw);
   if (!s) return null;
   if (/^[a-z0-9_.:/-]+$/i.test(s) && !/\s/.test(s)) return null;
+  if (/^[a-z][a-z0-9_-]*:\s+/i.test(s) && RAW_TOOL_PREFIX_RE.test(s)) return null;
+  if (/^[a-z][a-z0-9_]*\s*\(/i.test(s)) return null;
   return s;
 }
 
@@ -1251,7 +1270,7 @@ function chunksForPieces(
   const sorted = [...pieces].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   for (const p of sorted) {
     const label = plainStepTitle(p.title);
-    if (p.state === "built" || p.state === "live" || p.state === "doneNoCode") {
+    if (isDonePiece(p)) {
       done.push({ key: p.key, label, state: "done" });
     } else if (p.state === "frozen" && rowState === "stalled") {
       active.push({ key: p.key, label, state: "stalled" });
@@ -1287,7 +1306,26 @@ function chunksForPieces(
     }
     return summary;
   }
-  // Order filled bars first, then active, then pending so bars always agree with "Step (done+1)/total".
+  // Order filled bars first, then active, then pending.
+  return [...done, ...active, ...pending];
+}
+
+/** Real piece entries ordered identically to the bar (never proportional summary segments like "7 left"). */
+function orderedOwnPiecesForList(
+  pieces: readonly FeaturePiece[],
+  rowState: "building" | "checking" | "rework" | "stalled",
+): { key: string; title: string; state: FloorChunkState }[] {
+  const done: { key: string; title: string; state: FloorChunkState }[] = [];
+  const active: { key: string; title: string; state: FloorChunkState }[] = [];
+  const pending: { key: string; title: string; state: FloorChunkState }[] = [];
+  const sorted = [...pieces].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  for (const p of sorted) {
+    const title = plainStepTitle(p.title);
+    if (isDonePiece(p)) done.push({ key: p.key, title, state: "done" });
+    else if (p.state === "frozen" && rowState === "stalled") active.push({ key: p.key, title, state: "stalled" });
+    else if (p.state === "building" || p.state === "checking") active.push({ key: p.key, title, state: rowState === "stalled" ? "stalled" : "now" });
+    else pending.push({ key: p.key, title, state: "pending" });
+  }
   return [...done, ...active, ...pending];
 }
 
@@ -1317,7 +1355,7 @@ function tileStatusText(
   flags: { hasErrored?: boolean; hasStalled?: boolean; stoppedLabel?: string | null } = {},
 ): string {
   const total = group.pieces.length;
-  const built = group.pieces.filter(p => p.state === "built" || p.state === "live").length;
+  const built = countDonePieces(group.pieces);
   if (tone === "live") return reworkCount ? `r${reworkCount} pass` : "";
   if (tone === "needs") return "Needs you";
   if (tone === "blocked") {
@@ -1775,18 +1813,33 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const isHidden = input.isHidden ?? (() => false);
   const dismissMetaForRow = (row: FeatureRow, kind: FloorUnblockKind, reason: string | null) => {
     const codes = extractReasonCodesForRow(row, worksById).sort();
+    const rawDetails = new Set<string>();
+    const addRaw = (v: unknown) => {
+      const s = clean(v);
+      if (s) rawDetails.add(s);
+    };
+    addRaw(row.reasonCode);
+    addRaw(row.reason);
+    for (const e of row.errors ?? []) addRaw(e?.reason);
+    addRaw(row.dismissAgent?.reason);
+    for (const id of row.agentIds ?? []) addRaw(agentsById.get(id)?.agent.lastError);
     let totalAttempts = 0;
     let latestAttemptTs = "";
     for (const wid of row.workIds ?? []) {
       const w = worksById.get(low(wid));
+      addRaw(w?.retired?.reasonCode);
+      addRaw(w?.retired?.reason);
+      addRaw(w?.blockReason);
+      addRaw(w?.dispatch?.reason);
       for (const att of w?.dispatch?.attempts ?? []) {
         totalAttempts++;
         const ts = clean(att?.ts);
         if (ts && ts > latestAttemptTs) latestAttemptTs = ts;
       }
     }
+    const sortedRaw = [...rawDetails].sort();
     const dismissId = `floor:ub:${low(projectId)}:${row.key}`;
-    const dismissSignature = JSON.stringify([kind, codes.join(","), reason ?? "", totalAttempts, latestAttemptTs]);
+    const dismissSignature = JSON.stringify([kind, codes.join(","), reason ?? "", sortedRaw, totalAttempts, latestAttemptTs]);
     return { dismissId, dismissSignature };
   };
   const dismissedRowKeys = new Set<string>();
@@ -1849,7 +1902,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
                 : "next";
     let statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled, stoppedLabel });
     const total = g.pieces.length;
-    const builtCount = g.builtCount;
+    const builtCount = countDonePieces(g.pieces);
 
     // Derive honest state strictly from evaluateUnitTruth.
     // A failed review on ANY unit must show on the tile (even when a planned sibling is present).
@@ -1912,8 +1965,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
             ? "Landed"
             : "Needs review";
       }
-    } else if ((allStoppedDismissed || allStalledDismissed) && tileState === "blocked" && failedUnits.length === 0) {
-      // Dismissed failure/stop/stall stays visible on the map without showing as failed.
+    } else if (!hasErrored && !hasStalled && (allStoppedDismissed || allStalledDismissed) && tileState === "blocked" && failedUnits.length === 0) {
+      // Dismissed failure/stop/stall stays visible on the map only when NO sibling failure/stop/stall remains active.
       tone = "planned";
       isTileLive = false;
       tileState = builtCount >= total && total > 0 ? "needs-review" : "next";
@@ -2168,7 +2221,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           pieces: (() => {
             const g = groupByRowKey.get(row.key);
             if (!g) return [];
-            const ownPieces = g.key === "unmapped" ? g.pieces.filter(p => p.rowKey === row.key) : g.pieces;
+            const ownPieces = g.pieces.filter(p => p.rowKey === row.key);
             return buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, goalByUnitId);
           })(),
           waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
@@ -2330,18 +2383,14 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
     const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true);
-    const ownDoneCount = hasStepList
-      ? ownPiecesRaw.filter(p => p.state === "built" || p.state === "live" || p.state === "doneNoCode").length
-      : 0;
+    const ownDoneCount = hasStepList ? countDonePieces(ownPiecesRaw) : 0;
     const stepText = stepTextForRow(row, { done: ownDoneCount, total: hasStepList ? ownPiecesRaw.length : 0 });
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;
     const waitsOn = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unblocks = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
-    const orderedOwnPieces = hasStepList
-      ? chunks.map(ch => ({ key: ch.key, title: ch.label, state: ch.state }))
-      : [];
+    const orderedOwnPieces = hasStepList ? orderedOwnPiecesForList(ownPiecesRaw, state) : [];
 
     moving.push({
       key,

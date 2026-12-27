@@ -16,6 +16,7 @@ import {
   type FloorMapTile,
   type FloorStripChip,
   type FloorTileTone,
+  type FloorUnblockItem,
 } from "./floorLogic";
 import {
   SESSION_ONLY_DISMISS_NOTICE,
@@ -815,10 +816,16 @@ export function FloorView({
     ? `Project map · ${linkedTileCount} ${linkedTileCount === 1 ? "feature" : "features"} + Unmapped`
     : `Project map · ${model.counts.total} ${model.counts.total === 1 ? "feature" : "features"}`;
 
-  // Unblock first: show all items when <= 5 or expanded; otherwise show 4 + "+N more".
-  const unblockCap = unblockExpanded || model.unblock.length <= 5 ? model.unblock.length : 4;
-  const visibleUnblock = model.unblock.slice(0, unblockCap);
-  const hiddenUnblockCount = Math.max(0, model.unblock.length - visibleUnblock.length);
+  // Unblock first: never hide real owner questions behind "+N more"; cap only non-question rows.
+  const isOwnerQuestion = (ub: FloorUnblockItem) => ub.kind === "needs-you" || ub.kind === "waiting";
+  const questionUnblock = model.unblock.filter(isOwnerQuestion);
+  const otherUnblock = model.unblock.filter(ub => !isOwnerQuestion(ub));
+  const otherCap = unblockExpanded || model.unblock.length <= 5
+    ? otherUnblock.length
+    : Math.max(0, 4 - questionUnblock.length);
+  const visibleOtherUnblock = otherUnblock.slice(0, otherCap);
+  const visibleUnblock = [...questionUnblock, ...visibleOtherUnblock];
+  const hiddenUnblockCount = Math.max(0, otherUnblock.length - visibleOtherUnblock.length);
 
   // Moving now fit calculation (never half-cut; overflowing cards collapse to 1 row).
   // Use the stable column container height (not the shrink-wrapped stations box) to prevent resize oscillation.

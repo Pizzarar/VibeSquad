@@ -1672,12 +1672,17 @@ function readTailReviewTurnEvents(file, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN
   }
 }
 
-export function scanReviewVerdict(file, agent, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN_BYTES } = {}) {
+export function scanReviewVerdictResult(file, agent, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN_BYTES } = {}) {
   const { events, reachedTurnStart } = readTailReviewTurnEvents(file, { maxBytes });
-  if (!reachedTurnStart || events.length === 0) return null;
-  const text = reviewTurnText({ entries: toTimeline(events), hasOlder: !reachedTurnStart });
-  if (!text) return null;
-  return buildReviewVerdictSummary(agent, text);
+  if (!reachedTurnStart) return { verdict: null, truncated: true };
+  if (events.length === 0) return { verdict: null, truncated: false };
+  const text = reviewTurnText({ entries: toTimeline(events), hasOlder: false });
+  if (!text) return { verdict: null, truncated: false };
+  return { verdict: buildReviewVerdictSummary(agent, text), truncated: false };
+}
+
+export function scanReviewVerdict(file, agent, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN_BYTES } = {}) {
+  return scanReviewVerdictResult(file, agent, { maxBytes }).verdict;
 }
 
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */
@@ -2682,29 +2687,34 @@ export class RunnerBackend {
   /** Attach a small pre-parsed reviewVerdict for completed reviewers (never raw message text; fail closed for seat transcripts). */
   _withReviewVerdict(agent) {
     const stripVerdict = (a) => {
-      if (!a?.reviewVerdict) return a;
-      const { reviewVerdict: _drop, ...rest } = a;
+      if (!a?.reviewVerdict && !a?.reviewVerdictTruncated) return a;
+      const { reviewVerdict: _drop, reviewVerdictTruncated: _dropTrunc, ...rest } = a;
       return rest;
     };
     const known = this.live?.known;
     if (!agent || typeof known?.get !== "function" || isSeatTranscript(agent) || isSeatTranscript(known.get(agent.id)) || !seatLabelsKnown(agent)) return stripVerdict(agent);
     if (agent.archivedAt || agent.status === "closed" || agent.status === "running" || agent.status === "initializing" || !isReviewerAgent(agent)) return stripVerdict(agent);
-    if (agent.reviewVerdict) return agent;
+    if (agent.reviewVerdict || agent.reviewVerdictTruncated) return agent;
     const labels = agent.labels ?? {};
     const key = `${agent.status ?? ""}|${agent.turns ?? ""}|${agent.lastPromptAt ?? ""}|${labels["vs.review-tip"] ?? ""}|${labels["vs.review-base"] ?? ""}|${labels["vs.review-branch"] ?? ""}|${labels.branch ?? ""}${this.live.stream ? "" : `|${agent.updatedAt ?? ""}`}`;
     let verdict;
+    let truncated = false;
     const hit = this.reviewVerdictCache.get(agent.id);
     if (hit && hit.key === key) {
       verdict = hit.verdict;
+      truncated = hit.truncated === true;
     } else {
       verdict = null;
       try {
         const file = path.join(this.rc.home, "agents", `${agent.id}.jsonl`);
-        verdict = scanReviewVerdict(file, agent);
+        const res = scanReviewVerdictResult(file, agent);
+        verdict = res.verdict;
+        truncated = res.truncated;
       } catch { /* missing/unreadable log: fall through */ }
       if (this.reviewVerdictCache.size >= AGENT_CACHE_MAX) this.reviewVerdictCache.clear();
-      this.reviewVerdictCache.set(agent.id, { key, verdict });
+      this.reviewVerdictCache.set(agent.id, { key, verdict, truncated });
     }
+    if (truncated) return { ...stripVerdict(agent), reviewVerdictTruncated: true };
     return verdict ? { ...agent, reviewVerdict: verdict } : agent;
   }
 

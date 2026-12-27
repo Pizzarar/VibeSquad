@@ -99,6 +99,8 @@ export type PaseoAgent = {
     kind: "code" | "plan";
     validForStamp: boolean;
   };
+  /** True when the bounded review-turn scan could not reach the start of the turn; UI must treat the verdict as unknown and never fall back to lastMessage. */
+  reviewVerdictTruncated?: boolean;
   /**
    * R4-1 (runner backend): the oldest tool call still in flight. Epoch ms it opened, or null when none; absent (undefined) is read as null.
    */

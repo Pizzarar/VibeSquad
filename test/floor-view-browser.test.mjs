@@ -2239,5 +2239,42 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       assert.deepEqual(phoneContrast, [], `phone ${theme}: contrast failures: ${JSON.stringify(phoneContrast)}`);
       await context.close();
     }
+
+    // L1: 6 real owner questions are NEVER tucked behind "+N more".
+    {
+      const qAgents = Array.from({ length: 6 }, (_, i) => ({
+        id: `rn-q-${i}`,
+        provider: "codex",
+        title: `Ask ${i + 1}`,
+        status: "idle",
+        updatedAt: min(i + 1),
+        cwd: `/workspace/${P}`,
+        requiresAttention: true,
+        attentionReason: "permission",
+        labels: { team: P, lane: "dock", role: "worker", "needs-you": "pick", "needs-you-reason": `Owner question ${i + 1}`, feature: `Question ${i + 1}` },
+      }));
+      const qFx = {
+        agents: [
+          { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+          ...qAgents,
+        ],
+        runnerUp: true,
+        schedulerFail: false,
+        limits: { providers: [] },
+        promisesPayload: { promises: [] },
+        status: { ok: true, projects: { [P]: { waveNumber: 4 } }, work: [], promises: [], laneNext: {}, laneBlocked: {}, history: { generatedAt: now, units: [] } },
+      };
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+        initScript: makeInitScript(qFx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(qFx)),
+        url,
+      });
+      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      const qCount = await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').count();
+      assert.equal(qCount, 6, "L1: all 6 real owner questions must be visible without expanding +N more");
+      assert.equal(await page.getByTestId("floor-unblock-more").count(), 0, "L1: no +N more button should hide real owner questions");
+      await context.close();
+    }
   });
 });
