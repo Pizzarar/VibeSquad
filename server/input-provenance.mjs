@@ -1,11 +1,16 @@
 // Single shared sender rule for runner input rows (timeline, handoff, recap, recovery, read hint).
 // Marks only, never wording: a server or agent sender mark means not the owner; otherwise owner:true means the owner.
 
-// Exact opening sentences of the two retired ~150k lead wrap-up notices.
+// Exact opening sentences of retired automatic context-limit notices (lead, worker, reviewer, Buddy).
 // Never matches the current 250k WRITE_HANDOFF_PROMPT ("Write handoff now: run ...").
 export const RETIRED_LEAD_NUDGE_PREFIXES = Object.freeze([
   "Wrap up: stop dispatching new blocks, let in-flight workers finish",
   "VibeSquad automatic context-limit notice (not from the owner): this chat is near its size limit.",
+  "Context check: you are past the worker WIP checkpoint. Commit WIP now",
+  "Context check: you are past the worker WIP checkpoint. Read-only role: do NOT commit or edit files",
+  "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP",
+  "Context check: you are past the worker soft limit. Wrap up now: start no new work, make NO commits",
+  "Context check: you are past the warn threshold.",
 ]);
 
 // Exact sentence shapes of the retired worker size notices sent to coordinators (removed in hub-worker-no-wrap).

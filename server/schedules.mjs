@@ -253,6 +253,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       const agent = await backend.createAgent({
         config,
         initialPrompt: s.prompt,
+        serverPing: true,
         ...(isSeededAudit ? { env: { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } } : {}),
         labels: {
           schedule: s.id,

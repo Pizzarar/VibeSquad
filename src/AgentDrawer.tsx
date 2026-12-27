@@ -874,6 +874,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 title: agent.title ?? agent.id,
               },
               initialPrompt: recentTurnsAndMessage,
+              serverPing: true,
               labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
               // Keep the staged model/mode/thinking against the plugin's profile enforcement.
               env: {

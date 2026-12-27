@@ -44,6 +44,7 @@ export function runnerSpawnRequest(req: {
       ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
     },
     initialPrompt: req.prompt || undefined,
+    ...(req.prompt ? { owner: true } : {}),
     labels: req.labels,
     env: spawnEnvFor(req.labels), // role/profile/stakes/route-override twins: the spawn hook may see only {config, env}
   };

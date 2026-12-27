@@ -83,9 +83,12 @@ export function neutralizeServerPingMarker(text) {
   if (typeof text !== 'string' || !text) return text;
   return text.replace(SERVER_PING_PREFIX_RE, '[quoted: VibeSquad automatic message, not from the owner]');
 }
-export function formatInputForModel(text, { serverPing = false, senderId = '' } = {}) {
+export function formatInputForModel(text, { serverPing = false, senderId = '', owner = false } = {}) {
   if (serverPing === true) return formatServerPingForModel(text);
   if (typeof senderId === 'string' && senderId) return neutralizeServerPingMarker(text);
+  if (owner === true && typeof text === 'string' && text.startsWith(SERVER_PING_PREFIX)) {
+    return `The owner wrote:\n${text}`;
+  }
   return text;
 }
 
@@ -1303,7 +1306,7 @@ export class Runner {
     return res;
   }
 
-  create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
+  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, owner, serverPing, senderId }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
@@ -1347,10 +1350,16 @@ export class Runner {
       this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
-    if (prompt) this.store.append(id, 'input', { text: prompt });
+    const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
+    if (serverPing === true) createProvenance.serverPing = true;
+    const isCreateServerPing = createProvenance.serverPing === true;
+    const isCreateOwner = !isCreateServerPing && owner === true;
+    const createInputSeq = prompt ? this._appendInput(id, prompt, [], { owner: isCreateOwner ? true : (!isCreateServerPing && owner === false ? false : undefined) }, createProvenance).seq : null;
+    const modelPrompt = prompt ? formatInputForModel(prompt, { serverPing: isCreateServerPing, senderId: createProvenance.senderId, owner: isCreateOwner }) : prompt;
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
-      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
+      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: modelPrompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
+      ...(Number.isSafeInteger(createInputSeq) ? { inputSeqs: [createInputSeq] } : {}),
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
         const launchModel = cur.model ?? model;
@@ -1368,7 +1377,7 @@ export class Runner {
         this._requireCwd(cwd); // idea-1198: before _makeRoom, so a doomed create never parks another agent for a slot it cannot use
         this._makeRoom(id, { owner: job.owner === true }); // a coalesced owner send makes the queued create an owner job
         const entry = this._start(id, { provider, model: launchModel, cwd, meta: cur, systemPrompt });
-        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
+        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? [], { inputSeqs: job.inputSeqs }); } // job.text: a send may have coalesced into the queued create
       },
     };
     this._admit(job);
@@ -1808,7 +1817,7 @@ export class Runner {
     const shouldResendPrimer = resume && resendPrimer === true ? true : undefined;
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), ...(shouldResendPrimer ? { resendPrimer: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), ...(shouldResendPrimer ? { resendPrimer: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id, 8000, { excludeSeqs: entry.triggerInputSeqs }),
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
@@ -1863,12 +1872,16 @@ export class Runner {
   // Short recap of the conversation so far (from the log) to prime a fresh session when a provider cannot resume the old one.
   // A steer-only input that was dropped (a `steer_dropped` after it) never reached the agent, so it is not part of the recap.
   // Async: a full read of a big log is seconds of JSON.parse, so it is read in yielding slices (readAsync, idea-307).
-  async _primer(id, maxChars = 8000) {
+  async _primer(id, maxChars = 8000, { excludeSeq = null, excludeSeqs = null } = {}) {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
+    const excluded = new Set();
+    if (Number.isSafeInteger(excludeSeq)) excluded.add(excludeSeq);
+    if (excludeSeqs) for (const s of excludeSeqs) if (Number.isSafeInteger(s)) excluded.add(s);
     const turns = [];
     for (const e of events) {
       if (e.type === 'input' && typeof e.text === 'string') {
+        if (excluded.has(e.seq)) continue;
         if (!dropped.has(e.seq) && !isRetiredLeadNudgeRow(e)) {
           const sender = inputSender(e);
           const isSys = sender === 'server' || sender === 'resume';
@@ -1883,7 +1896,6 @@ export class Runner {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
     }
-    if (turns.at(-1)?.who === 'User') turns.pop(); // the prompt that triggered this resume: it is sent right after the primer
     const kept = [];
     let size = 0;
     for (const t of turns.reverse()) {
@@ -2682,6 +2694,7 @@ export class Runner {
           own: e.own === true,
           ...(e.resume === true ? { resume: true } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
+          ...(e.owner === true ? { owner: true } : {}),
           ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
           ...(typeof e.origin === 'string' && e.origin ? { origin: e.origin } : {}),
         }))
@@ -2689,7 +2702,7 @@ export class Runner {
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
     return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)].map((it) => ({
       ...it,
-      text: formatInputForModel(it.text, { serverPing: it.serverPing === true, senderId: it.senderId }),
+      text: formatInputForModel(it.text, { serverPing: it.serverPing === true, senderId: it.senderId, owner: isOwnerInputRow({ ...it, type: 'input' }) }),
     }));
   }
 
@@ -2731,7 +2744,7 @@ export class Runner {
     if (!active.length) return { items: [], upTo, owner: false, deliverable: false };
     return {
       items: active.map((p) => ({
-        text: formatInputForModel(p.text, { serverPing: p.serverPing === true, senderId: p.senderId }),
+        text: formatInputForModel(p.text, { serverPing: p.serverPing === true, senderId: p.senderId, owner: isOwnerInputRow({ ...p, type: 'input' }) }),
         seq: p.seq,
         own: true,
       })),
@@ -3132,7 +3145,7 @@ export class Runner {
   }
 
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
-  _deliver(entry, text, images = []) {
+  _deliver(entry, text, images = [], { inputSeqs = null } = {}) {
     if (!entry?.handle) throw new Error('agent is not running');
     if (entry.killOnStart) return;
     clearTimeout(entry.parkTimer);
@@ -3144,6 +3157,7 @@ export class Runner {
       entry.inflight = 1;
       entry.limit = null;
       entry.cancelled = false;
+      entry.triggerInputSeqs = Array.isArray(inputSeqs) && inputSeqs.length ? [...inputSeqs] : null;
       if (!entry.sessionId) entry.setupText = text;
       entry.slashTurn = isSlashText(text); // idea-869: a slash-command turn takes no steer; later sends queue behind it (send)
       entry.lastEvent = Date.now();
@@ -3368,7 +3382,7 @@ export class Runner {
     if (canInterrupt) this.cancel(id);
     const isServerPing = provenance.serverPing === true;
     const owner = !isServerPing && opts.owner === true;
-    const modelText = formatInputForModel(text, { serverPing: isServerPing, senderId: provenance.senderId });
+    const modelText = formatInputForModel(text, { serverPing: isServerPing, senderId: provenance.senderId, owner });
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
@@ -3377,6 +3391,7 @@ export class Runner {
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
       const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
+      if (Number.isSafeInteger(seq)) (queued.inputSeqs ??= []).push(seq);
       queued.text = queued.text ? `${queued.text}\n\n${modelText}` : modelText;
       queued.needsTurn = true; // a create without a prompt now has one
       queued.images = [...(queued.images ?? []), ...images];
@@ -3410,6 +3425,7 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
+        ...(Number.isSafeInteger(g.inputs?.[0]?.seq) ? { inputSeqs: g.inputs.map((inp) => inp.seq).filter(Number.isSafeInteger) } : {}),
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
@@ -3455,7 +3471,7 @@ export class Runner {
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
     const input = this._appendInput(id, text, images, opts, provenance, { steerOnly: true }).seq;
-    const modelText = formatInputForModel(text, { serverPing: provenance.serverPing === true, senderId: provenance.senderId });
+    const modelText = formatInputForModel(text, { serverPing: provenance.serverPing === true, senderId: provenance.senderId, owner: provenance.serverPing !== true && opts.owner === true });
     let joined;
     try { joined = live.handle.send(modelText, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });
@@ -3474,7 +3490,7 @@ export class Runner {
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? []);
+    this._deliver(entry, job.text, job.images ?? [], { inputSeqs: job.inputSeqs });
   }
 
   // An owner/digest job that begins a fresh turn over the family cap is tracked against its over-cap budget

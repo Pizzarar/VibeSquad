@@ -48,7 +48,6 @@ import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS
 import { normalizeWfLabel } from "./wf-label.mjs";
 import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
 import { WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
-import { BRAINSTORM_WARN_NUDGE } from "./token-watch.mjs";
 import { DONE_TEXT } from "./restart-coord.mjs";
 
 const PROBE_TTL_MS = 10 * 60_000;
@@ -423,14 +422,17 @@ function bucketFor(st, day) {
   return b;
 }
 
+import { inputSender } from "./input-provenance.mjs";
+
 const COMPACT_INPUT_RE = /^\s*\/compact\b/i;
 // usa-38 EXP3: predecessor wrap-up prompts (lead-handoff.mjs) mark the note/handoff-writing turn. Derived from the exported
 // prompt strings (case-insensitive, leading words) so a wording change can't silently desync the metric.
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// Historical lead wrap-up nudge prefixes kept so old stored rows still classify as "wrap-up" in usage analytics (Hub80 removed the nudge).
+// Historical lead and Buddy wrap-up nudge prefixes kept so old stored rows still classify as "wrap-up" in usage analytics (Hub80 / r5 H3 removed them).
 const LEGACY_SOFT_FLAG_PREFIXES = [
   "VibeSquad automatic context-limit notice",
   "Wrap up: stop dispatching",
+  "Context check: you are past the warn threshold",
 ];
 const WRAP_UP_NUDGE_RES = [WRITE_HANDOFF_PROMPT, ...LEGACY_SOFT_FLAG_PREFIXES].map(
   (prompt) => new RegExp(escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+"), "i"),
@@ -445,7 +447,7 @@ const RESTART_DONE_RE = new RegExp(`^${escapeRe(DONE_TEXT)}:\\s+the\\s+VS\\s+res
 // "Restart request rr-<id> (tip ..." (drain ask) and "... was aborted" notices: server pings that drain leads before a restart.
 // Kept apart from restart-done (the lift-your-hold ping): they are the restart's cost on the way in, not on the way out.
 const RESTART_REQUEST_RE = /^Restart request rr-[0-9A-Za-z-]+ \(tip /;
-const WRAP_UP_TRIGGER_RES = [WRITE_HANDOFF_PROMPT, BRAINSTORM_WARN_NUDGE, ...LEGACY_SOFT_FLAG_PREFIXES].map(
+const WRAP_UP_TRIGGER_RES = [WRITE_HANDOFF_PROMPT, ...LEGACY_SOFT_FLAG_PREFIXES].map(
   (prompt) => new RegExp(`^${escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+")}`, "i"),
 );
 const IDLE_KICK_RE = /^(?:You are idle with open work: |Lane \S+ went idle again on ")/;
@@ -453,12 +455,15 @@ const IDLE_KICK_RE = /^(?:You are idle with open work: |Lane \S+ went idle again
 /** Classify why a turn started from runner input metadata + exact server protocol headers. Never infers from free-form text. */
 export function classifyTurnTrigger(ev, { isFirstInput = false } = {}) {
   if (!ev || typeof ev !== "object") return "none";
-  if (typeof ev.senderId === "string" && ev.senderId) return "send"; // an agent send is always `send`, whatever its text says
-  if (ev.resume === true || ev.origin) return "none";
-  if (isFirstInput) return ev.owner === true ? "send" : "none";
+  const sender = inputSender(ev);
+  if (sender === "resume" || ev.resume === true || ev.origin) return "none";
+  if (sender === "owner") {
+    // Only explicit owner:true rows are owner sends; unmarked rows are never counted as automatic.
+    return ev.owner === true ? "send" : "none";
+  }
+  if (sender !== "server") return "send"; // an agent send is always `send`, whatever its text says
+  if (isFirstInput) return "none";
   const text = typeof ev.text === "string" ? ev.text : "";
-  // Server-side pings (restart-done, restart request, /compact) reach the runner as owner:true, so the anchored headers are
-  // checked BEFORE the owner fallback (usa-63 R1 H1). An owner typing a header verbatim counts as it: the owner is trusted.
   if (text) {
     if (WATCH_PING_RE.test(text)) return "watch";
     if (LOG_EVENT_RE.test(text)) return "log-event";
@@ -468,7 +473,6 @@ export function classifyTurnTrigger(ev, { isFirstInput = false } = {}) {
     if (WRAP_UP_TRIGGER_RES.some((re) => re.test(text))) return "wrap-up";
     if (IDLE_KICK_RE.test(text)) return "idle-kick";
   }
-  if (ev.owner === true) return "send";
   return "none";
 }
 

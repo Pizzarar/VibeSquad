@@ -609,6 +609,7 @@ export function SessionActions({ agent, entries }: { agent: PaseoAgent; entries:
       const forked = await runnerSpawn({
         config: { provider: agent.provider, model: agent.model ?? undefined, cwd: agent.cwd, title: forkTitle(title) },
         initialPrompt: prompt,
+        serverPing: true,
         labels: { ...(lb.lane ? { lane: lb.lane } : {}), ...(lb.team ? { team: lb.team } : {}) },
       });
       const id = forked?.id;
