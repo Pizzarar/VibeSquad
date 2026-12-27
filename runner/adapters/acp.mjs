@@ -845,12 +845,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
             // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
             // target guard (edit/delete/move or execute under worker/reviewPolicy/sourceGuard/shell-gate/commandHook)
-            // is also capped at allow_once so a cached allow_always cannot bypass the guard on later calls.
+            // also requires a matching sessionId and is capped at allow_once so a foreign session cannot resolve relative
+            // paths against the wrong cwd and a cached allow_always cannot bypass the guard on later calls.
             const sessionBound = reviewPolicy || isExplicitLead;
             const toolKind = reviewToolKind(m.params?.toolCall);
             const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
             const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
             const onceOnly = sessionBound || editGuarded || execGuarded;
+            const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
             const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
             const emptyExecRefusal = execGuarded && !execCmd
               ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
@@ -865,8 +867,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : null);
             const why = isExplicitLead && !sessionReady
               ? 'Grok Lead refused a permission request before the session was ready'
-              : sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
+              : sessionBound && sessionMismatch
               ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
+              : (editGuarded || execGuarded) && sessionMismatch
+              ? 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
               : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
               : reviewPolicy && toolKind === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)

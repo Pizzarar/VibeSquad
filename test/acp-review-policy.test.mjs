@@ -1362,3 +1362,119 @@ test('Solid655 H3: ACP refuses delete and move on a symlink inside ~/.vibesquad 
   }
   assert.equal(byId.get(103)?.outcome?.optionId, 'ao', 'safe target delete stays allowed');
 });
+
+test('Solid676 M1: guarded ACP edit/write/delete/move and execute requests require a matching sessionId', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    sessionId: 'sess-own',
+    requests: [
+      // 100-103: guarded edit with relative safe path -> missing, null, empty, mismatched sessionId MUST refuse
+      { sessionId: undefined, toolCall: { toolCallId: 's0', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: null, toolCall: { toolCallId: 's1', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: '', toolCall: { toolCallId: 's2', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's3', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      // 104-106: guarded write, delete, move with mismatched/missing sessionId MUST refuse
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's4', kind: 'write', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: undefined, toolCall: { toolCallId: 's5', kind: 'delete', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's6', kind: 'move', rawInput: { source: 'src/a.txt', destination: 'src/b.txt' } } },
+      // 107-110: guarded execute (explicit kind and Bash tool_name) with missing/empty/mismatched sessionId MUST refuse
+      { sessionId: undefined, toolCall: { toolCallId: 's7', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: '', toolCall: { toolCallId: 's8', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's9', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's10', tool_name: 'Bash', tool_input: { command: 'echo ok' } } },
+      // 111-115: matching sessionId on safe relative paths / commands MUST allow_once
+      { toolCall: { toolCallId: 'ok0', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok1', kind: 'write', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok2', kind: 'delete', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok3', kind: 'move', rawInput: { source: 'src/a.txt', destination: 'src/b.txt' } } },
+      { toolCall: { toolCallId: 'ok4', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      // 116: unguarded read with mismatched sessionId stays unaffected
+      { sessionId: 'sess-other', toolCall: { toolCallId: 'r0', kind: 'read', rawInput: { path: 'README.md' } } },
+    ],
+  });
+
+  for (let id = 100; id <= 110; id++) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse missing/mismatched sessionId`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `request ${id}`);
+  }
+  for (let id = 111; id <= 115; id++) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ao', `request ${id} with matching sessionId must allow_once`);
+  }
+  assert.equal(byId.get(116)?.outcome?.optionId, 'ao', 'unguarded read stays unaffected');
+
+  // Non-worker with shell gate (lead with active drain) also requires matching sessionId for guarded execute
+  const dir = makeTempDir(t, 'vs-acp-sess-gate-');
+  const drainFile = path.join(dir, 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ state: 'draining', until: Date.now() + 60_000 }));
+  const gateRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'lead' },
+    env: { TMPDIR: '/tmp', VS_SHELL_GATE_DRAIN: drainFile },
+    sessionId: 'lead-sess',
+    requests: [
+      { sessionId: undefined, toolCall: { toolCallId: 'gs0', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'other-sess', toolCall: { toolCallId: 'gs1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { toolCall: { toolCallId: 'gs2', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+  for (const id of [100, 101]) {
+    assert.equal(gateRes.byId.get(id)?.outcome?.optionId, 'ro', `gated lead execute ${id} must refuse bad sessionId`);
+    assert.match(gateRes.byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `gated lead execute ${id}`);
+  }
+  assert.equal(gateRes.byId.get(102)?.outcome?.optionId, 'ao', 'gated lead execute with matching sessionId allows');
+
+  // Guarded worker requests arriving before session/new establishes a session MUST be refused
+  const home = path.join(dir, 'home');
+  mkdirSync(home, { recursive: true });
+  const preResponses = new Map();
+  let resolveDone;
+  const preDone = new Promise((r) => { resolveDone = r; });
+  const preSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit('exit', 0, null);
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const msg = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (msg.method === 'initialize') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+          const opts = [
+            { optionId: 'ao', kind: 'allow_once' },
+            { optionId: 'ro', kind: 'reject_once' },
+          ];
+          child.stdout.write(JSON.stringify({
+            jsonrpc: '2.0', id: 200, method: 'session/request_permission',
+            params: { sessionId: 'pre-sess', toolCall: { toolCallId: 'p0', kind: 'edit', rawInput: { path: 'src/ok.txt' } }, options: opts },
+          }) + '\n');
+          child.stdout.write(JSON.stringify({
+            jsonrpc: '2.0', id: 201, method: 'session/request_permission',
+            params: { toolCall: { toolCallId: 'p1', kind: 'execute', rawInput: { command: 'echo ok' } }, options: opts },
+          }) + '\n');
+        } else if (!msg.method) {
+          preResponses.set(msg.id, msg.result);
+          if (preResponses.size === 2) resolveDone();
+        }
+      }
+    });
+    return child;
+  };
+  const preAdapter = createAcpAdapter({ spawnImpl: preSpawn, provider: 'opencode', mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const preHandle = preAdapter.start({
+    id: 'rn-pre-sess', cwd: dir, meta: { role: 'worker', profile: 'Implement' },
+    systemPrompt: '', env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, TMPDIR: '/tmp' },
+    emit: () => {}, onExit: () => {},
+  });
+  t.after(() => preHandle.kill());
+  await preDone;
+  for (const id of [200, 201]) {
+    assert.equal(preResponses.get(id)?.outcome?.optionId, 'ro', `pre-session request ${id} must refuse`);
+    assert.match(preResponses.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `pre-session request ${id}`);
+  }
+});
