@@ -26,17 +26,51 @@ export type ApplyControls = { apply: boolean; revoke: boolean; review: boolean; 
 
 /** Which buttons may show. Non-owners and closed proposals get none; Apply needs a promise. */
 export function applyControls(
-  { owner, status, state, hasPromise, needsReview, plain = false }:
-  { owner: boolean; status: string; state: ApplyState; hasPromise: boolean; needsReview: boolean; /** Wording of `reason` only. */ plain?: boolean },
+  { owner, status, state, hasPromise, needsReview, readOnly = false, plain = false }:
+  { owner: boolean; status: string; state: ApplyState; hasPromise: boolean; needsReview: boolean; /** True when the viewer's device is read-only (vs a non-owner role). */ readOnly?: boolean; /** Wording of `reason` only. */ plain?: boolean },
 ): ApplyControls {
   const none = { apply: false, revoke: false, review: false };
-  if (!owner) return { ...none, reason: plain ? "Only the owner can say yes to this." : "Only the owner can apply." };
+  if (!owner) {
+    return {
+      ...none,
+      reason: readOnly
+        ? "This device is read-only."
+        : plain ? "Only the owner can say yes to this." : "Only the owner can apply.",
+    };
+  }
   if (status === "rejected" || status === "superseded") return { ...none, reason: plain ? "There is nothing to approve here any more." : `Proposal is ${status}. It cannot be applied.` };
   if (needsReview) return { ...none, review: true, reason: plain ? "You can go ahead once you have read the changes." : "Changed since you opened it. Review again." };
   if (state === "authorized") return { ...none, revoke: true, reason: "" };
   if (!hasPromise) return { ...none, reason: plain ? "It does not say yet what will be done, so there is nothing to approve." : "No promise terms yet. Ask the lane's Brainstorm to fill them in." };
   const revoked = plain ? "You can still go ahead with it as it is now." : "Revoked. Apply authorizes this revision again.";
   return { ...none, apply: true, reason: state === "revoked" ? revoked : "" };
+}
+
+/** Explanation shown when turning read-only cancels an in-progress slide-to-confirm or pre-send countdown. */
+export function readOnlyCancelReason(
+  state: ApplyState,
+  opts: { plainWords: boolean; revision?: number; authorizedRevision?: number },
+): string {
+  const { plainWords, revision, authorizedRevision } = opts;
+  if (state === "authorized") {
+    return plainWords
+      ? "Read-only turned on. This change was already approved."
+      : "Read-only turned on. This revision was already authorized.";
+  }
+  if (state === "stale") {
+    if (plainWords) {
+      return "Read-only turned on. This change was not approved; the earlier approval covers only the previous version.";
+    }
+    return authorizedRevision !== undefined && authorizedRevision !== revision
+      ? `Read-only turned on. This revision was not approved; r${authorizedRevision} is still authorized.`
+      : "Read-only turned on. This revision was not approved; an earlier version is still authorized.";
+  }
+  if (state === "revoked") {
+    return plainWords
+      ? "Read-only turned on. The earlier approval was taken back; this change was not approved."
+      : "Read-only turned on. Authorization was revoked; nothing is authorized.";
+  }
+  return "Read-only turned on. Nothing was approved.";
 }
 
 /** Where the proposal stands, in everyday words. An unfamiliar status is shown as stored rather than hidden. */

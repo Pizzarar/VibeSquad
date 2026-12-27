@@ -65,13 +65,14 @@ import {
 } from "./phoneProjectSort";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { refreshTeams, SLEEP_FOLDER_NAME, snapshotTeams, UNASSIGNED, brainstormUsedTokens, type FolderDef, type Member, type TeamDef, type TeamView } from "./teams";
-import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { getDeviceRole, getLocalReadOnly, useDeviceRole, useLocalReadOnly } from "./userName";
 import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
-import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
+import { PhoneProposalApprovalContext, type PhoneApprovalActivity } from "./ProposalApplyCard";
+import { readOnlyCancelReason } from "./proposalApplyLogic";
 import { countToTry, ShellV2PhoneHome, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab, type TryBadgeCount } from "./ShellV2PhoneTabs";
 import { PhoneTimeline } from "./ShellV2Timeline";
 import { fetchReturnDigest } from "./returnDigest";
@@ -389,7 +390,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const proposalBusyCountRef = useRef(0);
   const [proposalBusy, setProposalBusy] = useState(false);
   const [decisionUndo, setDecisionUndo] = useState<{ text: string; head: string; answer: string; join: string; ask: string; multi: boolean; canUndo: boolean } | null>(null);
+  const deviceRole = useDeviceRole();
+  const localReadOnly = useLocalReadOnly();
+  const isReadOnly = localReadOnly || deviceRole === "read-only";
+  const canEditFolders = deviceRole === "owner" && !localReadOnly;
   const [parkedApprovalError, setParkedApprovalError] = useState<{ label: string; error: string } | null>(null);
+  const activeApprovalsRef = useRef(new Map<string, PhoneApprovalActivity>());
+  const [readOnlyCancelNotice, setReadOnlyCancelNotice] = useState<string | null>(null);
   const activeTabRef = useRef<ShellV2PhoneTab>("Home");
   const onProposalBusyChange = useCallback((active: boolean) => {
     proposalBusyCountRef.current = Math.max(0, proposalBusyCountRef.current + (active ? 1 : -1));
@@ -398,13 +405,27 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const onProposalSendError = useCallback((label: string, error: string) => {
     if (activeTabRef.current !== "Needs") setParkedApprovalError({ label, error });
   }, []);
+  const onNeedsProposalActivityChange = useCallback((activity: PhoneApprovalActivity | null, key: string) => {
+    if (activity) {
+      activeApprovalsRef.current.set(key, activity);
+      return;
+    }
+    if (getLocalReadOnly() || getDeviceRole() === "read-only") return;
+    activeApprovalsRef.current.delete(key);
+  }, []);
   const phoneApprovalValue = useMemo(() => (shellV2 ? {
     undoHost,
-    renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
-      disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
+    renderConfirm: (label: string, onApply: () => void, onCancel: () => void, onSlideActiveChange?: (active: boolean) => void) => (
+      <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
+        disabled={localReadOnly || deviceRole === "read-only"} onConfirm={onApply} onCancel={onCancel} cancelRef={null} onSlideActiveChange={onSlideActiveChange} children={null} />
+    ),
     onBusyChange: onProposalBusyChange,
     onSendError: onProposalSendError,
-  } : null), [shellV2, undoHost, onProposalBusyChange, onProposalSendError]);
+  } : null), [shellV2, undoHost, localReadOnly, deviceRole, onProposalBusyChange, onProposalSendError]);
+  const needsPhoneApprovalValue = useMemo(() => (phoneApprovalValue ? {
+    ...phoneApprovalValue,
+    onActivityChange: onNeedsProposalActivityChange,
+  } : null), [phoneApprovalValue, onNeedsProposalActivityChange]);
   const [surface, setSurface] = useState<PhoneSurface>(() => {
     if (shellV2) return initialPhoneLocation(true).decide ? "decide" : "overlord";
     return defaultSurface(needsYou);
@@ -498,9 +519,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [folderError, setFolderError] = useState("");
   const [folderStatus, setFolderStatus] = useState("");
   const folderSaving = useRef(false);
-  const deviceRole = useDeviceRole();
-  const localReadOnly = useLocalReadOnly();
-  const canEditFolders = deviceRole === "owner" && !localReadOnly;
   const moveTargetTeam = moveTarget ? (views.find((v) => v.team.id === moveTarget)?.team ?? null) : null;
   usePhoneBackLayer(squadMenu, () => {
     if (folderSaving.current) return false;
@@ -1055,6 +1073,24 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         : (pickVisible('[data-testid="phone-squad-pill"]') ?? pickVisible('[role="tab"][aria-selected="true"]'));
     target?.focus({ preventScroll: true });
   }, [retrySettledSeq, teamsLoaded, teamsError, workerAgentId, activeTab]);
+  useEffect(() => {
+    if (attention.canDecide) {
+      activeApprovalsRef.current.clear();
+      setReadOnlyCancelNotice(null);
+      return;
+    }
+    if (isReadOnly && activeApprovalsRef.current.size > 0) {
+      const cancelled = [...activeApprovalsRef.current.values()];
+      activeApprovalsRef.current.clear();
+      const first = cancelled[0];
+      const reason = readOnlyCancelReason(first.state, { plainWords: true });
+      setReadOnlyCancelNotice(
+        cancelled.length === 1 && first.label && first.label !== "this proposal"
+          ? `${first.label}: ${reason}`
+          : reason,
+      );
+    }
+  }, [attention.canDecide, isReadOnly]);
   const needsTabActive = shellV2 && attention.canDecide && activeTab === "Needs";
   const schedulerFeed = useSchedulerStatus(needsTabActive || (shellV2 && activeTab === "Home"));
   const phoneBlockedViews = needsTabActive
@@ -1831,9 +1867,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 aria-hidden={needsHidden || undefined}
                 inert={needsHidden || undefined}
               >
-                {!attention.canDecide
-                  ? <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
-                  : <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} projectsError={teamsLoadError} slideConfirm={vibe === "boring"} parked={needsHidden} onParkedSendSettled={() => setDecisionUndo(null)}
+                {!attention.canDecide ? (
+                  <>
+                    {readOnlyCancelNotice && (
+                      <div className="phone-worker-finished-note" role="status" data-testid="phone-readonly-cancel-notice">
+                        <span>{readOnlyCancelNotice}</span>
+                        <button type="button" className="phone-worker-finished-dismiss" aria-label="Dismiss" onClick={() => setReadOnlyCancelNotice(null)}>×</button>
+                      </div>
+                    )}
+                    <p className="shell-v2-station-empty">Needs you is available to the owner with editing enabled.</p>
+                  </>
+                ) : (
+                  <PhoneProposalApprovalContext.Provider value={needsPhoneApprovalValue}>
+                    <BoringDecisionDesk views={views} folders={folders} scope={decideScope} now={attention.now} projectsError={teamsLoadError} slideConfirm={vibe === "boring"} parked={needsHidden} onParkedSendSettled={() => setDecisionUndo(null)}
                       doneSlot={<BoringInbox views={awakeViews} rows={phoneAllAttentionRows} now={attention.now} onOpen={(row) => openWorker(row.item.id, row.teamId, true)} refreshKey={doneLogRev} showEveryRow doneOnly />}
                       onLogChanged={() => setDoneLogRev((n) => n + 1)}
                       waitingInChat={phoneWaitingInChat}
@@ -1854,7 +1900,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                       blockedWork={phoneBlockedWork}
                       blockedWorkUnknown={phoneBlockedUnknown}
                       onOpenLane={(_laneId, projectId) => { if (projectId) onSquad(projectId); pick("overlord"); }}
-                      onOpenNeedsRow={(row) => openWorker(row.item.id, row.teamId, true)} />}
+                      onOpenNeedsRow={(row) => openWorker(row.item.id, row.teamId, true)} />
+                  </PhoneProposalApprovalContext.Provider>
+                )}
               </div>
             )) : (
               <div key="decide" style={{ display: activeTab === "Needs" ? "flex" : "none", flexDirection: "column" }}>
@@ -1976,6 +2024,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               Undo
             </button>
           )}
+        </div>,
+        undoHost,
+      )}
+      {shellV2 && undoHost && needsHidden && readOnlyCancelNotice && createPortal(
+        <div className="shell-v2-phone-undo" role="status" data-testid="phone-parked-readonly-cancel-notice">
+          <p>{readOnlyCancelNotice}</p>
+          <button type="button" className="btn ghost" onClick={() => setReadOnlyCancelNotice(null)}>Dismiss</button>
         </div>,
         undoHost,
       )}

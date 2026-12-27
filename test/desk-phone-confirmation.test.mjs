@@ -20,6 +20,8 @@ test("cancel, lost capture, and disabled gestures cannot confirm", () => {
   assert.equal(shouldConfirmSlide(1, true, true), false);
   assert.match(source, /onPointerCancel=\{finish\} onLostPointerCapture=\{finish\}/);
   assert.match(source, /event.type === "pointerup"/);
+  assert.match(source, /onSlideActiveChange\?: \(active: boolean\) => void/);
+  assert.match(source, /if \(disabled && drag\.current\)/);
 });
 
 test("phone Decide supplies a separate native keyboard confirmation after review", () => {

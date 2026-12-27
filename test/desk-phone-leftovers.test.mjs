@@ -794,3 +794,261 @@ test("idea-3668: Retry projects focus handoff waits for props when callback retu
   render({ teamsLoaded: true, teamsError: false });
   assert.deepEqual(focused, ["pill"], "focus must move to labelled target once props catch up");
 });
+
+test("idea-3667 m1: ProposalApplyCard shows read-only copy for owner read-only device", async (t) => {
+  const { load } = setup(t, { role: "owner", readOnly: true, authState: "authorized" });
+  const out = renderToStaticMarkup(await load());
+  assert.match(out, /This device is read-only\./);
+  assert.doesNotMatch(out, /Only the owner can apply/i);
+});
+
+test("idea-3667 m1: ProposalApplyCard shows read-only copy for read-only role device", async (t) => {
+  const { load } = setup(t, { role: "read-only", readOnly: false, authState: "authorized" });
+  const out = renderToStaticMarkup(await load());
+  assert.match(out, /This device is read-only\./);
+  assert.doesNotMatch(out, /Only the owner can apply/i);
+});
+
+test("idea-3667 m1: ProposalApplyCard keeps owner-only copy for bug-tester role", async (t) => {
+  const { load } = setup(t, { role: "bug-tester", readOnly: false, authState: "none" });
+  const out = renderToStaticMarkup(await load());
+  assert.match(out, /Only the owner can apply\./);
+  assert.doesNotMatch(out, /This device is read-only\./);
+});
+
+test("idea-3667 m2: turning read-only during slide-to-confirm cancels cleanly and shows nothing was approved", async (t) => {
+  const hooks = { cursor: 0, state: [], effects: [] };
+  const activities = [];
+  const phoneCtx = {
+    undoHost: null,
+    renderConfirm: (label, onApply, onCancel, onSlideActiveChange) => ({ label, onApply, onCancel, onSlideActiveChange }),
+    onActivityChange: (activity, key) => activities.push({ activity, key }),
+  };
+  globalThis.roHooks = hooks;
+  globalThis.roAccess = { role: "owner", readOnly: false };
+  t.after(() => {
+    for (const slot of hooks.state) slot?.cleanup?.();
+    delete globalThis.roHooks;
+    delete globalThis.roAccess;
+  });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"] });
+
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    const url = new URL(path, "http://fixture.invalid");
+    if (url.pathname === "/__vibesquad/proposals/find") {
+      return Response.json({ ok: true, laneId, proposal: structuredClone(sampleProposal), authorizationState: "none" });
+    }
+    writes.push({ path: url.pathname, body: JSON.parse(init.body) });
+    return Response.json({ ok: true });
+  });
+
+  const phoneCardCode = code.replace(/from "([^"]+)"/g, (_, specifier) => {
+    if (specifier === "react") {
+      return `from ${JSON.stringify(moduleUrl(`
+        export const createContext = (value) => ({ value });
+        export const useContext = () => globalThis.roPhoneCtx;
+        export const useState = (initial) => {
+          const hooks = globalThis.roHooks;
+          const slot = hooks.cursor++;
+          if (!(slot in hooks.state)) hooks.state[slot] = initial;
+          return [hooks.state[slot], (v) => { hooks.state[slot] = v; }];
+        };
+        export const useRef = (initial) => {
+          const [ref] = useState({ current: initial });
+          return ref;
+        };
+        export const useCallback = (fn, deps) => {
+          const [memo] = useState({});
+          if (!same(memo.deps, deps)) Object.assign(memo, { fn, deps });
+          return memo.fn;
+        };
+        export const useEffect = (fn, deps) => {
+          const [effect] = useState({});
+          if (same(effect.deps, deps)) return;
+          globalThis.roHooks.effects.push(() => { effect.cleanup?.(); Object.assign(effect, { deps, cleanup: fn() }); });
+        };
+        const same = (a, b) => a?.length === b?.length && a.every((v, i) => Object.is(v, b[i]));
+      `))}`;
+    }
+    return `from ${JSON.stringify(imports[specifier] ?? import.meta.resolve(specifier))}`;
+  });
+  globalThis.roPhoneCtx = phoneCtx;
+  t.after(() => { delete globalThis.roPhoneCtx; });
+  const { ProposalApplyCard: PhoneCard, ProposalApplyView: PhoneView } = await import(moduleUrl(phoneCardCode));
+
+  const render = () => {
+    hooks.cursor = 0;
+    const card = PhoneCard({ teamId, laneId, proposalId });
+    for (const effect of hooks.effects.splice(0)) effect();
+    return card;
+  };
+  render();
+  await setImmediate();
+  const initial = render();
+  assert.equal(initial.type, PhoneView);
+
+  // Start slide-to-confirm gesture.
+  initial.props.onSlideActiveChange(true);
+  assert.equal(activities.at(-1)?.activity?.phase, "sliding");
+
+  // Device turns read-only; simulate child unmount calling onSlideActiveChange(false) BEFORE parent effect runs.
+  globalThis.roAccess.readOnly = true;
+  initial.props.onSlideActiveChange(false);
+  render();
+  const after = render();
+  const out = renderToStaticMarkup(PhoneView(after.props));
+  assert.match(out, /Read-only turned on\. Nothing was approved\./);
+  assert.doesNotMatch(out, /Only the owner can apply/i);
+  assert.doesNotMatch(out, /<button/);
+
+  // Synchronous flip right before pointerup confirm also blocks send and explains cancellation.
+  globalThis.roAccess.readOnly = false;
+  render();
+  const ownerAgain = render();
+  ownerAgain.props.onSlideActiveChange(true);
+  globalThis.roAccess.readOnly = true;
+  ownerAgain.props.onApply();
+  const afterSync = render();
+  assert.match(renderToStaticMarkup(PhoneView(afterSync.props)), /Read-only turned on\. Nothing was approved\./);
+  t.mock.timers.tick(9000);
+  await setImmediate();
+  assert.deepEqual(writes, []);
+});
+
+test("idea-3667 m2: PhoneCockpit shows read-only cancel notice when Needs unmounts mid-slide and clears on re-enable", async (t) => {
+  const pcSource = readFileSync(new URL("../src/PhoneCockpit.tsx", import.meta.url), "utf8");
+  const { code: pcCode } = transformSync("PhoneCockpit.tsx", pcSource, { lang: "tsx", jsx: { runtime: "automatic" } });
+  const namedImports = new Map();
+  for (const m of pcCode.matchAll(/import\s+(?:[\w$]+,\s*)?\{([^}]+)\}\s+from\s+"([^"]+)"/g)) {
+    const spec = m[2];
+    const set = namedImports.get(spec) ?? new Set();
+    for (const part of m[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/)[0].trim();
+      if (name) set.add(name);
+    }
+    namedImports.set(spec, set);
+  }
+  const makeStubUrl = (spec) => {
+    const names = [...(namedImports.get(spec) ?? [])];
+    const exports = names.map((name) => {
+      if (name === "useCockpitAttention") return `export const ${name} = () => ({ canDecide: !globalThis.pcRO.readOnly, now: 0, counts: {}, total: 0, observers: null });`;
+      if (name === "useLocalReadOnly") return `export const ${name} = () => globalThis.pcRO.readOnly;`;
+      if (name === "getLocalReadOnly") return `export const ${name} = () => globalThis.pcRO.readOnly;`;
+      if (name === "useDeviceRole") return `export const ${name} = () => globalThis.pcRO.role;`;
+      if (name === "getDeviceRole") return `export const ${name} = () => globalThis.pcRO.role;`;
+      if (name === "useDecisionScope") return `export const ${name} = () => ({ visibleIds: new Set() });`;
+      if (name === "useProposalCounts") return `export const ${name} = () => ({});`;
+      if (name === "useProposalStatus") return `export const ${name} = () => "ok";`;
+      if (name === "useOwnerActionItems" || name === "useOpenDecisions" || name === "needsYouRows" || name === "blockedWorkNeeds" || name === "heldWorkNeeds" || name === "filterAwakeViews" || name === "orderViews" || name === "phoneLaneRows" || name === "coordinatorProviderRows" || name === "coordinatorSwitchChoices" || name === "providerSwitchOptions") return `export const ${name} = () => [];`;
+      if (name === "useSchedulerStatus") return `export const ${name} = () => ({ status: null, error: false, refresh: () => {} });`;
+      if (name === "useProfiles") return `export const ${name} = () => ({});`;
+      if (name === "usePref") return `export const ${name} = () => ["boring"];`;
+      if (name === "readShell") return `export const ${name} = () => "v2";`;
+      if (name === "defaultSurface") return `export const ${name} = () => "decide";`;
+      if (name === "effectiveSurface") return `export const ${name} = (s) => s;`;
+      if (name === "isPhoneShell") return `export const ${name} = () => true;`;
+      if (name === "phoneBugsSurface") return `export const ${name} = () => ({ laneId: null, member: null, pin: null, needsYou: 0 });`;
+      if (name === "skyZonesFor") return `export const ${name} = () => ({ hub: null, overlord: { member: null }, riffbot: { member: null } });`;
+      if (name === "hostHealthLine") return `export const ${name} = () => ({ text: "Fixture PC", tone: "ok" });`;
+      if (name === "UNASSIGNED") return `export const ${name} = { id: "unassigned" };`;
+      if (name === "NO_ACTIVE_PROVIDERS") return `export const ${name} = "none";`;
+      if (name === "OPEN_DECIDE_EVENT") return `export const ${name} = "open-decide";`;
+      if (name === "fetchReturnDigest") return `export const ${name} = () => Promise.resolve(null);`;
+      if (name === "PhoneProposalApprovalContext") return `export const ${name} = { Provider: ({ value, children }) => children };`;
+      if (name === "readOnlyCancelReason") return `export { readOnlyCancelReason } from ${JSON.stringify(new URL("../src/proposalApplyLogic.ts", import.meta.url).href)};`;
+      return `export const ${name} = (...args) => null;`;
+    });
+    return moduleUrl(exports.join("\n"));
+  };
+  const pcImports = {
+    react: moduleUrl(`
+      export const useState = (init) => {
+        const h = globalThis.pcHooks;
+        const slot = h.cursor++;
+        if (!(slot in h.state)) h.state[slot] = typeof init === "function" ? init() : init;
+        return [h.state[slot], (v) => { h.state[slot] = typeof v === "function" ? v(h.state[slot]) : v; }];
+      };
+      export const useRef = (init) => {
+        const [ref] = useState({ current: init });
+        return ref;
+      };
+      export const useCallback = (fn) => fn;
+      export const useMemo = (fn) => fn();
+      export const useSyncExternalStore = (_sub, snap) => snap();
+      export const useLayoutEffect = () => {};
+      export const useEffect = (fn, deps) => {
+        const [eff] = useState({});
+        const same = eff.deps?.length === deps?.length && eff.deps.every((v, i) => Object.is(v, deps[i]));
+        if (same) return;
+        globalThis.pcHooks.effects.push(() => {
+          eff.cleanup?.();
+          Object.assign(eff, { deps, cleanup: fn() });
+        });
+      };
+    `),
+  };
+  const { PhoneCockpit } = await import(moduleUrl(
+    pcCode.replace(/from\s+"([^"]+)"/g, (_, spec) => {
+      if (pcImports[spec]) return `from ${JSON.stringify(pcImports[spec])}`;
+      if (spec.startsWith("react/")) return `from ${JSON.stringify(import.meta.resolve(spec))}`;
+      return `from ${JSON.stringify(makeStubUrl(spec))}`;
+    }),
+  ));
+
+  const hooks = { cursor: 0, state: [], effects: [] };
+  const roState = { role: "owner", readOnly: false, needsCtx: null };
+  const prevWin = globalThis.window;
+  const prevLoc = globalThis.location;
+  globalThis.pcHooks = hooks;
+  globalThis.pcRO = roState;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, innerWidth: 390 };
+  globalThis.location = { search: "?view=decisions" };
+  t.after(() => {
+    delete globalThis.pcHooks;
+    delete globalThis.pcRO;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
+  });
+
+  const baseProps = {
+    views: [], view: undefined, onSquad: () => {}, runnerConn: "up",
+    onSuccessor: () => {}, onHandoffCreated: () => {}, onSpinUp: () => {}, onSpinUpOverlord: () => {},
+  };
+  const render = () => {
+    hooks.cursor = 0;
+    const tree = PhoneCockpit(baseProps);
+    for (const eff of hooks.effects.splice(0)) eff();
+    const walk = (node) => {
+      if (!isValidElement(node)) return;
+      if (node.props?.value?.onActivityChange) roState.needsCtx = node.props.value;
+      for (const child of Children.toArray(node.props?.children)) walk(child);
+    };
+    walk(tree);
+    return tree;
+  };
+
+  render();
+  assert.ok(roState.needsCtx?.onActivityChange, "Needs panel provides onActivityChange");
+  roState.needsCtx.onActivityChange({
+    key: "fixture:prop-1",
+    label: "“Preview build”",
+    state: "none",
+    phase: "sliding",
+  }, "fixture:prop-1");
+
+  // Flip to read-only; simulate child unmount clearing activity during the same commit.
+  roState.readOnly = true;
+  roState.needsCtx.onActivityChange(null, "fixture:prop-1");
+  render();
+  const withNotice = render();
+  const notices = findByTestId(withNotice, "phone-readonly-cancel-notice");
+  assert.equal(notices.length, 1, "PhoneCockpit must render cancellation notice");
+  assert.match(renderToStaticMarkup(notices[0]), /Preview build.*Read-only turned on\. Nothing was approved\./);
+
+  // Re-enable editing -> notice clears.
+  roState.readOnly = false;
+  render();
+  const restored = render();
+  assert.equal(findByTestId(restored, "phone-readonly-cancel-notice").length, 0);
+});
