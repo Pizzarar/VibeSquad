@@ -1042,7 +1042,7 @@ test("r14 M1: ok compaction measured below restartTokens drops queued rechecks u
     const c = await runCase({ refreshMode: "80k", emitSecondHighDuringCompact: true, emitSecondHighDuringRefresh: true, postSettleHigh: true });
     assert.deepEqual(c.afterSettle, [["manual", 150_000]], "ok after 80k with second 255k before settlement and 80k refresh: no restart");
     assert.deepEqual(c.final, [["manual", 150_000], ["restart", 255_000]], "new 255k after settlement restarts once");
-    assert.equal(c.refreshCalls, 1, "recheck refresh skipped; only post-settlement reading fetched");
+    assert.equal(c.refreshCalls, 3, "recheck fetch, refresh-window reading, and post-settlement reading each fetched");
   });
 
   await t.test("second 255k queued in microtask window before evaluation settles: still dropped", async () => {
@@ -1191,4 +1191,275 @@ test("r13 L2: legacy fallback row with fallbackPingSent and missing archive labe
   }));
   await runOnce(async () => { const e = new Error("agent not found"); e.status = 404; throw e; });
   assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "404 removes row like base");
+});
+
+test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is decided by one fresh fetchAgent read", async (t) => {
+  const { createCompactor } = await import("../server/compact-step.mjs");
+
+  await t.test("real createCompactor: 255k arrives after 80k sample and before settlement, fresh read says 255k: one restart", async () => {
+    const rootDir = mkTmp("r15-m1-real-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    const calls = [];
+    let currentTokens = 155_000;
+    let emittedDuringSpend = false;
+    let fetchCalls = 0;
+    const buddy = {
+      id: "rn-buddy-r15-real",
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: currentTokens },
+    };
+    const snapshot = (tok = currentTokens) => ({
+      ...buddy,
+      labels: { ...buddy.labels },
+      lastUsage: { contextWindowUsedTokens: tok },
+    });
+    const emit = (evObj) => { for (const fn of listeners) fn(evObj); };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      fetchAgent: async () => {
+        fetchCalls += 1;
+        return { agent: snapshot() };
+      },
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async (id, text) => {
+        calls.push(["send", text]);
+        // Simulate real /compact completing and shrinking the sampled meter to 80k.
+        setTimeout(() => {
+          currentTokens = 80_000;
+          emit({ kind: "timeline", type: "compacted", agentId: id, trigger: "manual" });
+          emit({ kind: "turn_ended", agentId: id, status: "ok", agent: snapshot(80_000) });
+        }, 10);
+        return { queued: false };
+      },
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = createCompactor({
+      runner,
+      settleMs: 500,
+      log: () => {},
+      readEvents: async () => {
+        if (!emittedDuringSpend) {
+          emittedDuringSpend = true;
+          // Reviewer's race: runner publishes idle 255k after usedNow() sampled 80k and before spendOf() finishes.
+          currentTokens = 255_000;
+          emit({ kind: "agent", agent: snapshot(255_000) });
+        }
+        return [
+          { type: "input", text: "/compact" },
+          { type: "compacted", trigger: "manual" },
+          { type: "turn_done", costUsd: 0.05 },
+        ];
+      },
+    });
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartBuddy: async (body) => { calls.push(["restart", body.usedTokens]); return { ok: true }; },
+    });
+    try {
+      emit({ kind: "agent", agent: snapshot(155_000) });
+      await tick(120);
+      assert.deepEqual(
+        calls.filter(([k]) => k === "restart"),
+        [["restart", 255_000]],
+        "genuine 255k arriving between compaction sample and settlement must trigger exactly one restart",
+      );
+      assert.ok(fetchCalls >= 3, "compactor + recheck performed fresh reads");
+    } finally {
+      w.stop();
+    }
+  });
+
+  const runControlled = async ({
+    fetchImpl,
+    omitFetchAgent = false,
+    emitDuringFreshRead = false,
+    postSettleHigh = false,
+    freshTokensAfterSettle = 255_000,
+    restartImpl,
+    concurrentEvalMode = false,
+  }) => {
+    const rootDir = mkTmp("r15-m1-ctrl-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    let releaseCompact;
+    let releaseFirstFetch;
+    let firstFetchStarted;
+    let firstFetchHit = false;
+    const firstFetchPromise = new Promise((r) => { firstFetchStarted = () => { firstFetchHit = true; r(); }; });
+    let fetchCount = 0;
+    let inPostSettle = false;
+    const calls = [];
+    const buddy = {
+      id: "rn-buddy-r15-ctrl",
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: 155_000 },
+    };
+    const emit = (tok, status = "idle") => {
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      buddy.status = status;
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    if (!omitFetchAgent) {
+      runner.fetchAgent = async () => {
+        fetchCount += 1;
+        const n = fetchCount;
+        if (inPostSettle) {
+          return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: freshTokensAfterSettle } } };
+        }
+        if (concurrentEvalMode && n === 1) {
+          firstFetchStarted();
+          await new Promise((r) => { releaseFirstFetch = r; });
+          return { agent: { ...buddy, labels: { ...buddy.labels }, status: "idle", lastUsage: { contextWindowUsedTokens: 255_000 } } };
+        }
+        return fetchImpl({ n, buddy, emit, firstFetchStarted });
+      };
+    }
+    const compactor = {
+      run: async (_a, opts) => {
+        calls.push(["manual", opts.cap]);
+        if (opts.labels) buddy.labels = { ...buddy.labels, ...opts.labels };
+        await new Promise((r) => { releaseCompact = r; });
+        return { outcome: "ok", after: 80_000 };
+      },
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartBuddy: async (body) => {
+        calls.push(["restart", body.usedTokens]);
+        if (restartImpl) return restartImpl(body, calls);
+        return { ok: true };
+      },
+    });
+    try {
+      emit(155_000);
+      await tick(20);
+      emit(255_000);
+      releaseCompact();
+      if (concurrentEvalMode) {
+        await Promise.race([firstFetchPromise, tick(50)]);
+        emit(255_000);
+        await tick(20);
+        releaseFirstFetch?.();
+      } else if (emitDuringFreshRead) {
+        await tick(20);
+        emit(255_000);
+      }
+      await tick(60);
+      const afterSettle = calls.slice();
+      if (postSettleHigh) {
+        inPostSettle = true;
+        emit(255_000);
+        await tick(60);
+      }
+      return { afterSettle, final: calls, fetchCount, firstFetchHit };
+    } finally {
+      w.stop();
+    }
+  };
+
+  await t.test("stale 255k with fresh read 80k: no restart", async () => {
+    const c = await runControlled({
+      fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 80_000 } } }),
+    });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]]);
+    assert.equal(c.fetchCount, 1);
+  });
+
+  await t.test("stale 255k with throwing fresh read (async and sync): no restart, post-settlement 255k still works", async () => {
+    const cAsync = await runControlled({
+      fetchImpl: async () => { throw new Error("runner down"); },
+      postSettleHigh: true,
+    });
+    assert.deepEqual(cAsync.afterSettle, [["manual", 150_000]]);
+    assert.deepEqual(cAsync.final, [["manual", 150_000], ["restart", 255_000]]);
+
+    const cSync = await runControlled({
+      fetchImpl: () => { throw new Error("sync boom"); },
+    });
+    assert.deepEqual(cSync.afterSettle, [["manual", 150_000]]);
+  });
+
+  await t.test("stale 255k when fetchAgent returns nothing (null / undefined / empty): no restart", async () => {
+    for (const val of [null, undefined, {}, { agent: null }]) {
+      const c = await runControlled({ fetchImpl: async () => val });
+      assert.deepEqual(c.afterSettle, [["manual", 150_000]]);
+      assert.equal(c.fetchCount, 1);
+    }
+  });
+
+  await t.test("fresh read 255k then evaluateBuddy's fetch says 80k: does not fall back to older 255k", async () => {
+    const c = await runControlled({
+      fetchImpl: async ({ n, buddy }) => ({
+        agent: {
+          ...buddy,
+          labels: { ...buddy.labels },
+          lastUsage: { contextWindowUsedTokens: n === 1 ? 255_000 : 80_000 },
+        },
+      }),
+    });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "must not fall back to older 255k when newer read is 80k");
+    assert.equal(c.fetchCount, 2);
+  });
+
+  await t.test("fresh read 255k then evaluateBuddy's fetch throws: restarts once using verified 255k", async () => {
+    const c = await runControlled({
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 255_000 } } };
+        throw new Error("second fetch down");
+      },
+    });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000], ["restart", 255_000]]);
+  });
+
+  await t.test("runner without fetchAgent: stops without restart", async () => {
+    const c = await runControlled({ omitFetchAgent: true });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]]);
+    assert.equal(c.fetchCount, 0);
+  });
+
+  await t.test("another evaluation starts during the fresh read: one restart at most", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const c = await runControlled({
+      concurrentEvalMode: true,
+      restartImpl: async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await tick(40);
+        inFlight -= 1;
+        return { ok: true };
+      },
+    });
+    assert.equal(c.firstFetchHit, true, "recheck fresh read started before concurrent evaluation");
+    assert.equal(c.afterSettle.filter(([k]) => k === "restart").length, 1, "at most one restart when another eval starts during fresh read");
+    assert.equal(maxInFlight, 1, "no overlapping restart evaluation");
+  });
+
+  await t.test("fresh read returns closed or retired Buddy over cap: no restart", async () => {
+    const cClosed = await runControlled({
+      fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, status: "closed", labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 255_000 } } }),
+    });
+    assert.deepEqual(cClosed.afterSettle, [["manual", 150_000]]);
+    const cRetired = await runControlled({
+      fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, labels: { ...buddy.labels, "vs.restarted-into": "rn-new" }, lastUsage: { contextWindowUsedTokens: 255_000 } } }),
+    });
+    assert.deepEqual(cRetired.afterSettle, [["manual", 150_000]]);
+  });
 });

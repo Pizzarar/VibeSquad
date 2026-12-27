@@ -323,6 +323,26 @@ export function startTokenWatcher({
     return { role };
   }
 
+  const isOverBuddyCap = (a) => Boolean(
+    a && isLiveBuddy(a) && !restarted.has(a.id) &&
+    !cooldownTimers.has(a.id) && !retryTimers.has(a.id) &&
+    leadUsedTokens(a) >= getBuddyThresholds(a).restartTokens,
+  );
+  // r15 M1: a queued >= restartTokens reading during an ok(<restartTokens) compaction may be newer than the sample.
+  // Decide with one fresh runner read without holding `busy`; if another evaluation starts meanwhile, queue the recheck.
+  function recheckCompactedBuddy(id, cur) {
+    if (typeof runner.fetchAgent !== "function") return;
+    Promise.resolve()
+      .then(() => runner.fetchAgent(id))
+      .then((res) => {
+        const fresh = res?.agent;
+        if (!fresh || fresh.id !== id || !isOverBuddyCap(fresh) || !live.has(id)) return;
+        if (busy.has(id)) { recheck.add(id); return; }
+        if (live.get(id) === cur) live.set(id, fresh);
+        runEvaluate(fresh, "agent");
+      })
+      .catch(() => {});
+  }
   const recheck = new Set(); // waiting Buddies (or Buddies at/over restartTokens) whose event landed while their evaluation was busy: re-run on the latest snapshot
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
   function runEvaluate(agent, source) {
@@ -335,14 +355,12 @@ export function startTokenWatcher({
         busy.delete(agent.id);
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (dropRecheck && !retry) return;
+        if (dropRecheck && !retry) {
+          if (isOverBuddyCap(cur)) recheckCompactedBuddy(agent.id, cur);
+          return;
+        }
         const waiting = restartWaiting.has(agent.id);
-        const overRestartCap = Boolean(
-          cur && !waiting && !retry &&
-          isLiveBuddy(cur) && !restarted.has(cur.id) &&
-          !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id) &&
-          leadUsedTokens(cur) >= getBuddyThresholds(cur).restartTokens,
-        );
+        const overRestartCap = Boolean(cur && !waiting && !retry && isOverBuddyCap(cur));
         const next = cur && (waiting || retry || overRestartCap) ? cur : null;
         if (next) runEvaluate(next, "agent");
       });
