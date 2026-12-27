@@ -524,3 +524,74 @@ for (const cfg of [
     } finally { await context.close(); }
   });
 }
+
+// idea-4032: a 110-char branch name (no spaces) must wrap inside the 390px waiver preview and receipt, never widen the page.
+test("phone Decide waiver preview and receipt wrap a 110-character branch name at 390x844", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const longBranch = `solid-w44-${"very-long-branch-segment-".repeat(4)}end`.slice(0, 110);
+  assert.equal(longBranch.length, 110);
+  const item = { ...waiverItem, id: "ny-00000000000000000904", ask: `Skip review for ${longBranch}`, action: { verb: "review-waiver", args: { ...waiverItem.action.args, branch: longBranch } } };
+  const { context, page, live } = await openPhone("dark", 390, 844, [item], async (p) => {
+    await p.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+    await p.route("**/api/teams*", (route) => route.fulfill({ json: { revision: "fixture", teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk" }] }] } }));
+    await p.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
+    await p.route("**/__vibesquad/runner/review-waiver", (route) => route.fulfill({ json: { grants: [] } }));
+  }, { demo: false, shell: "v2" });
+  try {
+    const target = item.action.args;
+    await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: item.id, verb: "review-waiver", previewHash: H3, targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } } }));
+    await page.route("**/__vibesquad/owner-actions/run", (route) => {
+      live.splice(0, live.length);
+      return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
+    });
+    await needsTab(page).click();
+    const qBtn = page.getByTestId(`decide-mock-q-${item.id}`);
+    if (await qBtn.count()) await qBtn.click();
+    const fold = page.getByTestId("decide-more-fold");
+    if (await fold.count() && (await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+    const card = page.getByTestId(`boring-decision-card-${item.id}`);
+    const widths = () => page.evaluate(() => ({ doc: document.documentElement.scrollWidth, vw: window.innerWidth, wide: [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > window.innerWidth + 1 && e.getBoundingClientRect().width > 0).slice(0, 5).map((e) => `${e.tagName}.${e.className}`) }));
+    await card.getByRole("button", { name: "Review waiver" }).waitFor();
+    const initial = await widths();
+    assert.ok(initial.doc <= 390, `card scrollWidth ${initial.doc} must be <= 390 (${JSON.stringify(initial.wide)})`);
+    await card.getByRole("button", { name: "Review waiver" }).click();
+    await card.getByRole("button", { name: "Approve", exact: true }).click();
+    const diff = card.getByRole("region", { name: "Review waiver grant" });
+    await diff.getByRole("button", { name: "Confirm waiver" }).waitFor();
+    const preview = await widths();
+    if (process.env.VS_TEST_POLISH_SHOTS) await page.screenshot({ path: path.join(process.env.VS_TEST_POLISH_SHOTS, "waiver-preview-390.png") });
+    assert.ok(preview.doc <= 390, `preview scrollWidth ${preview.doc} must be <= 390 (${JSON.stringify(preview.wide)})`);
+    await diff.getByRole("button", { name: "Confirm waiver" }).press("Enter");
+    await page.getByTestId("waiver-result").waitFor();
+    const receipt = await widths();
+    if (process.env.VS_TEST_POLISH_SHOTS) await page.screenshot({ path: path.join(process.env.VS_TEST_POLISH_SHOTS, "waiver-receipt-390.png") });
+    assert.ok(receipt.doc <= 390, `receipt scrollWidth ${receipt.doc} must be <= 390 (${JSON.stringify(receipt.wide)})`);
+  } finally { await context.close(); }
+});
+
+test("phone Standing waivers list wraps a 110-character branch name at 390x844 (idea-4032)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const longBranch = `solid-w44-${"very-long-branch-segment-".repeat(4)}end`.slice(0, 110);
+  for (const shell of ["v2", "classic"]) {
+    const grants = [{ id: "grant", team: "efi", lane: "desk", branch: longBranch, reason: "x".repeat(110), expires: Date.now() + 7200000 }];
+    const { context, page } = await openPhone("dark", 390, 844, [], async (p) => {
+      await p.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+      await p.route("**/api/teams", (route) => route.fulfill({ json: { revision: "fixture", teams: [{ id: "efi", name: "EFI", lanes: [{ id: "desk", name: "Desk" }] }] } }));
+      await p.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
+      await p.route("**/__vibesquad/runner/review-waiver", (route) => route.fulfill({ json: { grants } }));
+    }, { demo: false, shell });
+    try {
+      page.setDefaultTimeout(6000);
+      await (shell === "v2" ? needsTab(page) : page.getByTestId("phone-tab-decide")).click();
+      if (shell === "v2") {
+        const fold = page.getByTestId("decide-more-fold");
+        if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+      }
+      const panel = page.locator(".boring-waiver-panel");
+      await panel.getByRole("button", { name: /^Revoke waiver/ }).waitFor();
+      const w = await page.evaluate(() => ({ doc: document.documentElement.scrollWidth, wide: [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > window.innerWidth + 1 && e.getBoundingClientRect().width > 0).slice(0, 5).map((e) => `${e.tagName}.${e.className}`) }));
+      if (process.env.VS_TEST_POLISH_SHOTS) await page.screenshot({ path: path.join(process.env.VS_TEST_POLISH_SHOTS, `waiver-grants-${shell}-390.png`) });
+      assert.ok(w.doc <= 390, `${shell}: scrollWidth ${w.doc} must be <= 390 (${JSON.stringify(w.wide)})`);
+    } finally { await context.close(); }
+  }
+});

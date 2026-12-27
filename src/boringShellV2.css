@@ -503,9 +503,3 @@ html[data-vibe="boring"] .shell-v2-center .drawer-shell { position: relative; }
 /* Desk shellv2 r4 m2: the Direction/Needs-you column is scrollable, so the whole ask (e.g. a merge action) shows unclamped; no Show more is needed. */
 html[data-vibe="boring"] .shell-v2-center .boring-needs-reason:not(.expanded),
 html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-reason:not(.expanded) { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
-
-/* idea-3536: in a short window with an open decision, keep the Bugs hits collapsed header (with count) visible and hide its body only. */
-@media (min-width: 1091px) and (max-height: 860px) {
-  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build="true"]) .shell-v2-right-panels[data-decision-open] > section[aria-label="Bugs hits"] { display: flex; }
-  html[data-vibe="boring"] .shell-v2-cockpit-grid:not([data-build="true"]) .shell-v2-right-panels[data-decision-open] > section[aria-label="Bugs hits"]:has(.shell-v2-right-disclosure[aria-expanded="false"]) > .shell-v2-right-disclosure-body { display: none; }
-}
