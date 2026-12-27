@@ -19,7 +19,7 @@ test("L1: no successor at the compact flag; due after the nudge, handoff-ready, 
   assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5)), false, "at the flag VS compacts first");
   assert.equal(successorDue(lead(LEAD_AUTO_HANDOFF_DEFAULT - 1)), false);
   assert.equal(successorDue(lead(LEAD_AUTO_HANDOFF_DEFAULT)), true, "250k auto-handoff line");
-  assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-nudged": "1" })), true, "fallback nudge went out");
+  assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-nudged": "1" })), false, "r5 M3: retired handoff-nudged stamp never shows Spawn successor");
   assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-flagged": "1" })), true);
   assert.equal(successorDue(lead(10_000, { "handoff-ready": "1" })), true);
   assert.equal(successorDue(lead(200_000, {}, { id: "sq", leadAutoHandoffTokens: 180_000 })), true, "team auto line");
@@ -62,10 +62,10 @@ test("L3: lead pack renders the Squad's leadFlagTokens from the cwd; unknown cwd
       const alpha = join(dir, "AlphaRepo2880");
       assert.equal(leadThresholdsForCwd(alpha).flagTokens, 120_000);
       const pack = rolePack("lead", alpha);
-      assert.match(pack, /~120k, leadFlagTokens/, "team flag rendered");
+      assert.match(pack, /~120k \(leadFlagTokens\)/, "team flag rendered");
       assert.equal(pack, leadFallbackPack({ flagTokens: 120_000, autoHandoffTokens: undefined, hardCapTokens: undefined }));
-      assert.match(rolePack("lead", join(dir, "BetaRepo2880")), /~140k, leadFlagTokens/, "top-level flag when the team sets none");
-      assert.match(rolePack("lead", ""), /~140k, leadFlagTokens/, "no cwd: top level");
+      assert.match(rolePack("lead", join(dir, "BetaRepo2880")), /~140k \(leadFlagTokens\)/, "top-level flag when the team sets none");
+      assert.match(rolePack("lead", ""), /~140k \(leadFlagTokens\)/, "no cwd: top level");
     },
   );
   withTeams({ teams: [] }, (dir) => {

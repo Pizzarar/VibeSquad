@@ -340,7 +340,7 @@ test("live turn settling into history keeps the same turnOwner and backstage fol
 
 // ── 3. Non-owner provenance (`whoOf`, `owner: false`, coordinator audit) ─────
 
-test("whoOf respects explicit owner:true precedence (fail open) while non-owner origin/senderId/serverPing stay non-owner", () => {
+test("whoOf gives sender marks (origin/senderId/serverPing) precedence over owner:true", () => {
   const tl = toTimeline(ev([
     { type: "input", text: "bg wake standalone", origin: "bg-wake" },
     { type: "output", text: "wake handled" }, ...done,
@@ -348,14 +348,14 @@ test("whoOf respects explicit owner:true precedence (fail open) while non-owner 
     { type: "output", text: "peer handled" }, ...done,
     { type: "input", text: "server priority ping", owner: true, serverPing: true },
     { type: "output", text: "server handled" }, ...done,
-    { type: "input", text: "explicit owner override", owner: true, senderId: "rn-peer" },
+    { type: "input", text: "agent senderId beats owner:true", owner: true, senderId: "rn-peer" },
     { type: "output", text: "owner handled" }, ...done,
   ]));
   assert.deepEqual(replies(tl), [
     { text: "wake handled", turnOwner: "bg-wake" },
     { text: "peer handled", turnOwner: "rn-peer" },
     { text: "server handled", turnOwner: "server" },
-    { text: "owner handled", turnOwner: "owner" },
+    { text: "owner handled", turnOwner: "rn-peer" },
   ]);
 });
 
@@ -375,6 +375,8 @@ test("AgentDrawer enables backstage for One Chat fallback leads and Timeline lab
   assert.match(drawer, /backstageEnabled=\{isBs \|\| bustRoleForAgent\(agent\) === "overlord" \|\| \(Boolean\(compactOverlordChat\) && bustRoleForAgent\(agent\) !== "worker"\)\}/);
 
   const timeline = readFileSync(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
-  assert.match(timeline, /export function agentTrafficSender\([\s\S]*?if \(owner === false\) return "server";/);
+  assert.match(timeline, /export function agentTrafficSender\([\s\S]*?inputSender\(/);
+  const provenance = readFileSync(new URL("../server/input-provenance.mjs", import.meta.url), "utf8");
+  assert.match(provenance, /if \(row\.owner === false\) return "server";/);
   assert.match(timeline, /className="tl-agent-sender" data-testid="tl-agent-sender"/);
 });

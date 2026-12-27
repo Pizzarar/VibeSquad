@@ -48,11 +48,43 @@ test("G1 R2: an errored Claude turn (error, then a normal-looking turn_done) lea
   ];
   assert.equal(unansweredOwnerMessages(errored).text, "send it");
   assert.equal(unansweredOwnerMessages([ev(0, "input", { text: "go", owner: true }), ev(1, "turn_done", { stopReason: "error_during_execution" })]).text, "go");
-  // a VS-only turn after it (the brief nudge) answers nothing; the owner's next completed turn does
+  // a VS-only turn after it (the brief nudge) answers nothing; a newer owner turn clears only its own delivery id, not the older failed one
   const nudged = [...errored, ev(6, "input", { text: "Context check: update your brief" }), ev(7, "status", { status: "running" }), ev(8, "turn_done", { stopReason: "end_turn" })];
   assert.equal(unansweredOwnerMessages(nudged).text, "send it");
   const answered = [...nudged, ev(9, "input", { text: "retry", owner: true }), ev(10, "status", { status: "running" }), ev(11, "turn_done", { stopReason: "end_turn" })];
-  assert.equal(unansweredOwnerMessages(answered).text, "");
+  assert.equal(unansweredOwnerMessages(answered).text, "", "newer completed owner turn clears older failed seq 0 and seq 9");
+  // r12 M1: cancelled "Hold dispatch" followed by completed "Resume dispatch" -> ""
+  const holdThenResume = [
+    ev(0, "input", { text: "Hold dispatch", owner: true }),
+    ev(1, "status", { status: "running" }),
+    ev(2, "cancel"),
+    ev(3, "turn_done", { stopReason: "cancelled" }),
+    ev(4, "input", { text: "Resume dispatch", owner: true }),
+    ev(5, "status", { status: "running" }),
+    ev(6, "output", { text: "Dispatch resumed." }),
+    ev(7, "turn_done", { stopReason: "end_turn" }),
+  ];
+  assert.equal(unansweredOwnerMessages(holdThenResume).text, "", "r12 M1: completed Resume clears cancelled Hold");
+  // r12 M1: queued ownTurn message with a lower seq than a completed mid-turn message stays pending
+  const queuedBeforeMid = [
+    ev(0, "input", { text: "/compact", serverPing: true }),
+    ev(1, "input", { text: "queued earlier", owner: true, ownTurn: true }),
+    ev(2, "input", { text: "mid-turn owner", owner: true }),
+    ev(3, "turn_done", { stopReason: "end_turn" }),
+  ];
+  assert.equal(unansweredOwnerMessages(queuedBeforeMid).text, "queued earlier", "r12 M1: lower-seq queued message survives higher-seq completed mid-turn message");
+  // queued ownTurn owner messages are cleared only when their own delivery id (upTo) is consumed and that turn completes
+  const queued = [
+    ev(0, "input", { text: "/compact", serverPing: true }),
+    ev(1, "input", { text: "first", owner: true, ownTurn: true }),
+    ev(2, "input", { text: "second", owner: true, ownTurn: true }),
+    ev(3, "turn_done", { stopReason: "end_turn" }),
+  ];
+  assert.equal(unansweredOwnerMessages(queued).text, "first\n\nsecond", "compaction turn_done clears neither queued owner message");
+  const firstDone = [...queued, ev(4, "inputs-consumed", { upTo: 1 }), ev(5, "status", { status: "running" }), ev(6, "turn_done", { stopReason: "end_turn" })];
+  assert.equal(unansweredOwnerMessages(firstDone).text, "second", "upTo=1 clears seq 1 only, leaving seq 2");
+  const secondDone = [...firstDone, ev(7, "inputs-consumed", { upTo: 2 }), ev(8, "status", { status: "running" }), ev(9, "turn_done", { stopReason: "end_turn" })];
+  assert.equal(unansweredOwnerMessages(secondDone).text, "", "upTo=2 clears seq 2");
   // an error logged before a turn starts is not that turn's
   assert.equal(unansweredOwnerMessages([ev(0, "error", { message: "spawn" }), ev(1, "input", { text: "hi", owner: true }), ev(2, "status", { status: "running" }), ev(3, "turn_done", { stopReason: "end_turn" })]).text, "");
 });
@@ -71,6 +103,7 @@ test("G1 R2: auto restart after an errored Claude turn carries the owner message
     rootDir,
   );
   assert.match(creates[0].initialPrompt, /Pending message from the user to answer now:\nsend it\s*$/);
+  assert.equal(creates[0].serverPing, undefined, "boot prompt with carried owner text must not carry serverPing");
 });
 
 function setup() {
@@ -114,6 +147,7 @@ test("G1: an auto restart puts the owner's unanswered message in the successor's
   assert.equal(r.ok, true);
   assert.equal(creates.length, 1);
   assert.match(creates[0].initialPrompt, /Pending message from the user to answer now:\nsend it\s*$/);
+  assert.equal(creates[0].serverPing, undefined, "boot prompt with carried owner text must not carry serverPing");
   assert.doesNotMatch(creates[0].initialPrompt, /earlier, answered/);
   assert.equal(r.pendingPrompt, undefined, "the carried text is not handed back to the drawer as a draft");
   assert.equal(sends.length, 0, "nothing arrived late");
@@ -128,6 +162,7 @@ test("G1: nothing unanswered -> the auto-retire boot tail, unchanged", async () 
   );
   assert.doesNotMatch(creates[0].initialPrompt, /Pending message from the user/);
   assert.match(creates[0].initialPrompt, /Keep this first turn small/);
+  assert.equal(creates[0].serverPing, true, "boot prompt with no owner text must carry serverPing");
 });
 
 test("G1: a caller's pendingPrompt wins; a manual restart does not scan the old log", async () => {
@@ -159,5 +194,9 @@ test("G1: an owner message that reaches the old Buddy while the successor spawns
     rootDir,
   );
   assert.doesNotMatch(creates[0].initialPrompt, /Pending message/);
-  assert.deepEqual(sends, [{ id: r.newAgentId, text: "wait, also X", opts: { owner: true } }]);
+  assert.equal(creates[0].serverPing, true, "boot prompt with no owner text must carry serverPing");
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].id, r.newAgentId);
+  assert.equal(sends[0].text, "wait, also X");
+  assert.equal(sends[0].opts.owner, true);
 });

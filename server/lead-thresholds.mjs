@@ -6,8 +6,7 @@
 export const LEAD_FLAG_DEFAULT = 150_000;
 export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
 export const LEAD_HARD_CAP_DEFAULT = 300_000;
-// idea-3051 / idea-3850: turn-count lead rotation is off by default (0); set leadTurnHandoff (Squad or top level) or VS_LEAD_TURN_HANDOFF to a positive integer to opt in.
-export const LEAD_TURN_HANDOFF_DEFAULT = 0;
+// Turn-count lead rotation is retired.
 
 /** 150000 -> "150k" (whole thousands; 1500 -> "1.5k"). */
 export function kTokens(n) {
@@ -17,10 +16,10 @@ export function kTokens(n) {
 
 /**
  * The lead's context rule, rendered from the thresholds (default: the code defaults above, which the registry matches).
- * Compact-first (idea-2880 / idea-3849): at the flag VS compacts the lead in place with no life cap; a healthy lead keeps
- * working (self-handoff is refused) and hands off only when VS asks (failed/still-over compaction or no-compact provider)
- * or when wedged (--reason).
+ * Compact-first (idea-2880 / idea-3849 / Hub80): at the flag VS compacts the lead in place where supported with no life cap;
+ * if compaction fails or the provider cannot compact, the lead keeps working (no 150k wrap-up nudge; healthy self-handoff refused
+ * unless wedged with --reason). VS auto-hands off at autoHandoffTokens, hard cap hardCapTokens.
  */
 export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
-  return `Context management: at the lead flag (~${kTokens(flagTokens)}, leadFlagTokens) VS compacts you in place; keep working (healthy self-handoff refused). Hand off only when VS asks or wedged (--reason); VS auto-hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+  return `Context management: at ~${kTokens(flagTokens)} (leadFlagTokens) VS compacts you in place where supported; if compaction fails or your provider cannot compact, keep working (healthy self-handoff refused unless wedged with --reason). VS auto-hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
 }

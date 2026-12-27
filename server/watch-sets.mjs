@@ -1807,14 +1807,15 @@ export function createWatchEngine({
 
   /**
    * idea-1101: retarget open watch sets from a cut worker (`from`) to its respawned/resumed successor (`to`).
-   * Never rejects.
+   * Never rejects unless `throwOnError` is true (rejects when the watch registry cannot be read or written).
    */
-  async function retarget(from, to, reason = "quota resume") {
+  async function retarget(from, to, reason = "quota resume", { throwOnError = false } = {}) {
     let out = { retargeted: [] };
     try {
       out = await mutate(retargetSets({ from, to, reason }, now()));
     } catch (e) {
       log(`watch retarget ${from} -> ${to} failed: ${e?.message ?? e}`);
+      if (throwOnError) throw e;
     }
     cacheStamp = "";
     reload();

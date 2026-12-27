@@ -8,7 +8,6 @@ import {
   AUTO_250_AT_LABEL,
   HARD_300_AT_LABEL,
   TURN_ROTATION_AT_LABEL,
-  TURN_ROTATION_LABEL,
   createLeadHandoffCoordinator,
   getHandoffPacketPath,
   resetLeadHandoffState,
@@ -93,11 +92,10 @@ function makeHarness(env, { lead, extraAgents = [], nowRef = { ms: Date.parse("2
   return { coord, agents, getCreateCount: () => createCount };
 }
 
-test("handoff-stale-stamp: legacy stamp=1 with no successor (crash between stamp and spawn) retries and spawns for hard-300, auto-250, and turn-rotation", async (t) => {
+test("handoff-stale-stamp: legacy stamp=1 with no successor (crash between stamp and spawn) retries and spawns for hard-300 and auto-250", async (t) => {
   const cases = [
     { stage: "hard-300", stampKey: "handoff-hard-300", atKey: HARD_300_AT_LABEL, tokens: 310_000, turns: 5 },
     { stage: "auto-250", stampKey: "handoff-auto-250", atKey: AUTO_250_AT_LABEL, tokens: 260_000, turns: 5 },
-    { stage: "turn-rotation", stampKey: TURN_ROTATION_LABEL, atKey: TURN_ROTATION_AT_LABEL, tokens: 50_000, turns: 85, turnHandoff: "80" },
   ];
 
   for (const c of cases) {

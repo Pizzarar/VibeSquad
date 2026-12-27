@@ -3,11 +3,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
-import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
+import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "../server/lead-handoff.mjs";
 
 test("compact commands honor a new provider's registry capability", () => {
   const registry = { acme: { compact: { focus: true, aliases: ["acme-cli"] } }, other: {} };
@@ -81,7 +81,7 @@ function setup(mode) {
   return { dir, r, compactor, restarts, watch, laneLog };
 }
 
-const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } });
+const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const lead = (id, provider = "claude") => ({ id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 
@@ -99,40 +99,40 @@ test("buddy: compaction under the cap -> no restart, same id, outcome in its own
   w.stop();
 });
 
-test("buddy: still over the cap after compaction -> handoff proceeds", async () => {
+test("buddy: still over the cap after compaction -> does NOT restart below 250k", async () => {
   const { r, restarts, watch, laneLog } = setup("over");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
   r.usage("rn-b", 160_000);
   await tick(400);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   assert.match(laneLog(), /outcome=still-over/);
   w.stop();
 });
 
-test("buddy: compaction timeout -> handoff proceeds", async () => {
+test("buddy: compaction timeout -> does NOT restart below 250k", async () => {
   const { r, restarts, watch, laneLog } = setup("timeout");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
   r.usage("rn-b", 160_000);
   await tick(400);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   assert.match(laneLog(), /outcome=timeout/);
   w.stop();
 });
 
-test("buddy: a failed send -> handoff proceeds", async () => {
+test("buddy: a failed send -> does NOT restart below 250k", async () => {
   const { r, restarts, watch } = setup("fail");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
   r.usage("rn-b", 160_000);
   await tick(300);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   w.stop();
 });
 
-test("providers without a working /compact (codex / opencode): no /compact, old ladder untouched", async () => {
+test("providers without a working /compact (codex / opencode): no /compact, no restart below 250k", async () => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b", "codex"));
   r.agents.set("rn-l", lead("rn-l", "opencode"));
@@ -141,8 +141,8 @@ test("providers without a working /compact (codex / opencode): no /compact, old 
   r.usage("rn-l", LEAD_FLAG_DEFAULT + 5);
   await tick(200);
   assert.equal(compacts(r).length, 0);
-  assert.equal(restarts.length, 1);
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  assert.equal(restarts.length, 0, "r5 H3: no restart below 250k");
+  assert.deepEqual(r.sent.map((s) => s.text), [], "Hub80: no 150k wrap-up nudge for no-compact lead");
   w.stop();
 });
 
@@ -160,7 +160,7 @@ test("K2b agy Buddy over the cap: bare /compact (no focus), compacted -> no rest
   w.stop();
 });
 
-test("K2b agy Buddy: second crossing without a drop under the re-arm line -> no second compaction, the restart runs", async () => {
+test("K2b agy Buddy: second crossing without a drop under the re-arm line -> no immediate 2nd /compact, no restart below 250k", async () => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-ab", buddy("rn-ab", "agy")); // alias spelling
   const w = watch();
@@ -171,18 +171,18 @@ test("K2b agy Buddy: second crossing without a drop under the re-arm line -> no 
   r.usage("rn-ab", 152_000);
   await tick(150);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   w.stop();
 });
 
-test("K2b agy Buddy still over after /compact (meter not lowered) -> restart proceeds", async () => {
+test("K2b agy Buddy still over after /compact (meter not lowered) -> does NOT restart below 250k", async () => {
   const { r, restarts, watch } = setup("over");
   r.agents.set("rn-ab", buddy("rn-ab", "antigravity-cli"));
   const w = watch();
   r.usage("rn-ab", 160_000);
   await tick(300);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   w.stop();
 });
 
@@ -231,7 +231,7 @@ test("K2b agy lead past the hard cap: forced handoff at once, no compaction firs
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
 });
 
-test("second crossing without a drop under the re-arm line: no second compaction, the handoff runs", async () => {
+test("second crossing without a drop under the re-arm line: no immediate second compaction, no restart below 250k", async () => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
@@ -243,7 +243,7 @@ test("second crossing without a drop under the re-arm line: no second compaction
   r.usage("rn-b", 152_000); // grew back over the cap
   await tick(150);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   w.stop();
   // a restarted server (empty memory) still honours the label
   const c2 = createCompactor({ runner: r });
@@ -266,25 +266,16 @@ test("buddy mid-turn is not compacted; it waits for idle", async () => {
   w.stop();
 });
 
-test("buddy that jumped past the warn: no /compact until the brief turn ends, then compacted", async () => {
+test("buddy that jumped past 150k: compacts immediately without sending a warning nudge", async () => {
   const { r, restarts, watch } = setup("ok");
   const b = buddy("rn-b");
-  delete b.labels[WARN_LABEL];
   r.agents.set("rn-b", b);
   const w = watch();
   r.usage("rn-b", 160_000);
-  await tick(60);
-  assert.deepEqual(r.sent.map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
-  r.usage("rn-b", 160_001); // stale "idle" upsert before the brief turn starts: must NOT compact
-  r.usage("rn-b", 160_002);
-  await tick(100);
-  assert.equal(compacts(r).length, 0);
-  assert.equal(restarts.length, 0);
-  r.emit({ kind: "turn_ended", agentId: "rn-b", outcome: { kind: "completed" } });
-  r.usage("rn-b", 160_003);
   await tick(250);
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0);
+  assert.ok(!r.sent.some((s) => s.text.includes("warn threshold")), "no 80k warning nudge");
   w.stop();
 });
 
@@ -300,14 +291,14 @@ test("lead: compacted under the soft flag -> no nudge, no handoff, same id", asy
   w.stop();
 });
 
-test("lead: still over / timeout -> the unchanged ladder runs (soft nudge)", async () => {
+test("lead: still over / timeout -> no 150k soft nudge; lead keeps working", async () => {
   for (const mode of ["over", "timeout"]) {
     const { r, watch } = setup(mode);
     r.agents.set("rn-l", lead("rn-l"));
     const w = watch();
     r.usage("rn-l", LEAD_FLAG_DEFAULT + 5);
     await tick(500);
-    assert.deepEqual(r.sent.map((s) => s.text), [`/compact ${LEAD_COMPACT_FOCUS}`, SOFT_FLAG_NUDGE], mode);
+    assert.deepEqual(r.sent.map((s) => s.text), [`/compact ${LEAD_COMPACT_FOCUS}`], mode);
     assert.equal(r.created.length, 0, mode);
     w.stop();
   }
@@ -328,7 +319,7 @@ test("lead: past the hard cap -> forced handoff at once, no compaction attempt f
 });
 
 for (const [label, extra] of [["errored", { status: "error" }], ["lost", { status: "idle", lost: true }]]) {
-  test(`K2b lead ${label} past the soft flag: no /compact, no stamp, the pre-K2 ladder runs (nudge) instead of deferring forever`, async () => {
+  test(`K2b lead ${label} past the soft flag: no /compact, no stamp, no 150k nudge`, async () => {
     const { r, watch } = setup("ok");
     r.agents.set("rn-le", { ...lead("rn-le"), ...extra });
     const w = watch();
@@ -337,7 +328,7 @@ for (const [label, extra] of [["errored", { status: "error" }], ["lost", { statu
     assert.equal(compacts(r).length, 0);
     const l = r.agents.get("rn-le").labels;
     assert.equal(l["vs.compacted-at"], undefined);
-    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the flag soft stage ran");
+    assert.equal(l["handoff-nudged"], undefined);
     w.stop();
   });
 }

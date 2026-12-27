@@ -347,7 +347,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const isBs = isBrainstormAgent(agent);
   const isTopicBs = isTopicBrainstorm(agent);
   const { team, laneId: resolvedLaneId } = teamForAgent(agent);
-  const { warnTokens, restartTokens } = getBrainstormThresholds(team);
+  const { restartTokens } = getBrainstormThresholds(team);
   const bsUsedTokens = isBs ? brainstormUsedTokens(agent) : 0;
   const used = usedTokens(agent);
   const budget = budgetFor(agent);
@@ -381,11 +381,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const planHandedOff = isBs && PLAN_HANDOFF_RE.test(lastAssistantMsg);
 
   const usedK = Math.round(bsUsedTokens / 1000);
-  const warnK = Math.round(warnTokens / 1000);
   const restartK = Math.round(restartTokens / 1000);
   const bsPct = Math.min(100, Math.max(0, (bsUsedTokens / Math.max(1, restartTokens)) * 100));
-  const warnPct = Math.min(100, Math.max(0, (warnTokens / Math.max(1, restartTokens)) * 100));
-  const bsTone = bsUsedTokens >= restartTokens ? "red" : bsUsedTokens >= warnTokens ? "amber" : "ok";
+  const bsTone = bsUsedTokens >= restartTokens ? "red" : "ok";
 
   useEffect(() => {
     setFeedbackDismissed(localStorage.getItem(feedbackKey) === "1");
@@ -1106,7 +1104,6 @@ ${draft}`);
           budget={budget}
           isBs={isBs}
           bsPct={bsPct}
-          warnTokens={warnTokens}
           bsUsedTokens={bsUsedTokens}
           restarting={restarting}
           planHandedOff={planHandedOff}
@@ -1157,13 +1154,10 @@ ${draft}`);
         isBs={isBs}
         isTopicBs={isTopicBs}
         bsUsedTokens={bsUsedTokens}
-        warnTokens={warnTokens}
         restartTokens={restartTokens}
         bsTone={bsTone}
         bsPct={bsPct}
-        warnPct={warnPct}
         usedK={usedK}
-        warnK={warnK}
         restartK={restartK}
         restarting={restarting}
         planHandedOff={planHandedOff}

@@ -491,12 +491,6 @@ The handoff file is the key. It holds:
 The new session reads the handoff and the repo, and carries on. The state of the project
 lives on disk, so the session itself is replaceable.
 
-A warning from experience: a rule written in text only gets followed some of the time. One
-Lead sailed past the limit and handed off much later. Now a small **hook** (a script the
-tool runs automatically) warns at both marks. It's in
-[Setup/templates/hooks/](../Setup/templates/hooks/) if you want it. The exact numbers come from my
-setup. Pick your own by measuring.
-
 The template is [Setup/templates/LEAD_HANDOFF.md](../Setup/templates/LEAD_HANDOFF.md).
 
 > **Try this (10 min).** Continue your Lead session from section 3. Say: "Write a

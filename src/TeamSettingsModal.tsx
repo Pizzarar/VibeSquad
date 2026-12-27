@@ -18,7 +18,6 @@ import { getCurrentSquadId } from "./currentSquad";
 import { useSkin } from "./useSkin";
 import {
   BRAINSTORM_RESTART_DEFAULT,
-  BRAINSTORM_WARN_DEFAULT,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
@@ -1240,22 +1239,19 @@ export function TeamSettingsModal({
                       VibeSquad looks after these by itself. Chat size limits are in tokens (about ¾ of a word each).
                     </p>
                     <div className="ts-token-grid" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
-                      <Field label="Buddy (planning chat): warn at (tokens)">
-                        <input
-                          type="number"
-                          aria-label="Buddy (planning chat): warn at (tokens)"
-                          data-setting-focus={i === 0 ? "" : undefined}
-                          value={t.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT}
-                          onChange={(e) => patch(i, { brainstormWarnTokens: Number(e.target.value) || BRAINSTORM_WARN_DEFAULT })}
-                        />
-                      </Field>
                       <Field label="Buddy (planning chat): restart at (tokens)">
                         <input
                           type="number"
                           aria-label="Buddy (planning chat): restart at (tokens)"
+                          data-setting-focus={i === 0 ? "" : undefined}
                           value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
                           onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
                         />
+                        {(t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT) === 150_000 && (
+                          <div className="muted small" data-testid="buddy-restart-legacy-note">
+                            150000 is the old default, so VibeSquad uses 250000.
+                          </div>
+                        )}
                       </Field>
                       <Field label="Lead (work coordinator): shorten chat at (tokens)">
                         <input

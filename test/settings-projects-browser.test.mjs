@@ -115,7 +115,7 @@ test("Settings Projects: compact rows, add project, save round trip preserving h
     const openText = await section.innerText();
     assert.doesNotMatch(openText, /\b(lane|lanes|squad|squads|team|teams)\b/i);
 
-    // Open Advanced and verify note + 5 token limits + areas of work.
+    // Open Advanced and verify note + 4 token limits + areas of work.
     await page.locator('[data-testid="project-advanced-0"] > summary').click();
     await page.getByTestId("project-advanced-0").locator('[data-setting-id="token-thresholds"]').waitFor({ state: "visible" });
     const advText = await page.getByTestId("project-advanced-0").innerText();
@@ -199,7 +199,7 @@ test("Settings Projects: search Open jumps reveal and focus all 5 project target
       { query: "Project folders", hitText: "Project folders", check: () => document.activeElement?.getAttribute("aria-label") === "Folder 1" },
       { query: "Crunch mode", hitText: "Crunch mode (per project)", check: () => document.activeElement?.getAttribute("aria-label") === "Crunch mode" },
       { query: "Storybook Studio", hitText: "Storybook Studio (per project)", check: () => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for ") },
-      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy (planning chat): warn at (tokens)" },
+      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy (planning chat): restart at (tokens)" },
     ];
     for (const c of cases) {
       const { page } = await openPage({
@@ -333,5 +333,37 @@ test("Settings Projects: 390px narrow layout has no sideways scroll in dark and 
       await page.getByTestId("settings-nav-profiles").click();
       await checkNoOverflow("specialists");
     }
+  });
+});
+
+test("Settings Projects: Buddy restart legacy 150000 note shows only for exactly 150000", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const reg = seedRegistry();
+    reg.teams[0].brainstormRestartTokens = 150_000;
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      contextOptions: { viewport: { width: 1280, height: 800 } },
+      initScript: skinInit("dark"),
+      routeHandlers: routes(route => route.fulfill({ json: reg })),
+      defaultTimeout: 10_000,
+    });
+    await openPaletteSetting(page, "Settings: Chat size limits", "Settings: Chat size limits");
+    const adv = page.getByTestId("project-advanced-0");
+    const input = adv.getByLabel("Buddy (planning chat): restart at (tokens)");
+    await input.waitFor({ state: "visible" });
+    assert.equal(await input.inputValue(), "150000");
+    assert.equal(
+      (await adv.getByTestId("buddy-restart-legacy-note").innerText()).trim(),
+      "150000 is the old default, so VibeSquad uses 250000.",
+    );
+    await input.fill("200000");
+    assert.equal(await adv.getByTestId("buddy-restart-legacy-note").count(), 0, "custom value shows no legacy note");
+    await input.fill("250000");
+    assert.equal(await adv.getByTestId("buddy-restart-legacy-note").count(), 0, "default 250000 shows no legacy note");
+    await input.fill("150000");
+    assert.equal(
+      (await adv.getByTestId("buddy-restart-legacy-note").innerText()).trim(),
+      "150000 is the old default, so VibeSquad uses 250000.",
+    );
   });
 });

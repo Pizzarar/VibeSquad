@@ -1,7 +1,5 @@
 // The TeamDef a new Squad is created with: its first lane is the Squad's hub (RiffBot's lane).
 import {
-  BRAINSTORM_RESTART_DEFAULT,
-  BRAINSTORM_WARN_DEFAULT,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
@@ -48,8 +46,6 @@ export function buildNewSquadTeamDef(opts: {
     id: opts.id,
     name: opts.name.trim() || "New Squad",
     color: "#00f0ff",
-    brainstormWarnTokens: BRAINSTORM_WARN_DEFAULT,
-    brainstormRestartTokens: BRAINSTORM_RESTART_DEFAULT,
     leadFlagTokens: LEAD_FLAG_DEFAULT,
     leadAutoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
     leadHardCapTokens: LEAD_HARD_CAP_DEFAULT,

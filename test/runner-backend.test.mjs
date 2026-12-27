@@ -8,7 +8,7 @@ import { Runner } from '../runner/runner.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { killTree } from '../runner/spawn.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
-import { RunnerBackend, SPAWN_TIMING, isTurnProgressEvent, scanLogProgress, toTimeline, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
+import { RunnerBackend, SPAWN_TIMING, isAutoArchivedAgent, isAutoArchivedWorker, isTurnProgressEvent, scanLogProgress, toTimeline, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
 import { getBackend } from '../server/backend/index.mjs';
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'vs-rb-'));
@@ -545,7 +545,7 @@ const rev = (seq, type, o) => ({ seq, ts: 1000 + seq, type, ...o });
 const rsum = (e) => e.map((x) => `${x.item.type}:${x.item.text ?? ''}`);
 
 for (const [label, input, expected] of [
-  ['owner takes precedence', { owner: true, senderId: 'rn-lane', origin: 'relay' }, 'owner'],
+  ['sender mark overrides owner flag', { owner: true, senderId: 'rn-lane', origin: 'relay' }, 'rn-lane'],
   ['sender takes precedence over origin', { owner: false, senderId: 'rn-lane', origin: 'relay' }, 'rn-lane'],
   ['background wake', { origin: 'bg-wake' }, 'bg-wake'],
   ['unstamped input', {}, 'owner'],
@@ -704,4 +704,76 @@ test('K0: a compacted log event writes a `compacted agent=… before=… after=�
   assert.ok(errs.some((l) => l.includes('compacted agent=rn-k before=150000 after=30000 trigger=manual')), errs.join('\n'));
   const log = readFileSync(path.join(home, 'teams', '_unassigned', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(log.filter((e) => e.type === 'metric' && e.text.startsWith('compacted ')).length, 1);
+});
+
+test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarked archive closed, wakes auto-archived without successor', async () => {
+  const agents = new Map([
+    ['rn-sup-1', { id: 'rn-sup-1', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: 'rn-succ-99' } }],
+    ['rn-sup-2', { id: 'rn-sup-2', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', respawnedAs: 'rn-succ-100' } }],
+    ['rn-sup-race', { id: 'rn-sup-race', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
+    ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: 'rn-sup-race' } }],
+    ['rn-window', { id: 'rn-window', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker' } }],
+    ['rn-fallback', { id: 'rn-fallback', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
+  ]);
+  const toRec = (a) => ({
+    ...a,
+    archivedAt: a.archivedAt ? Date.parse(a.archivedAt) : null,
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    meta: { labels: a.labels },
+  });
+  const unarchived = [];
+  const rc = {
+    async request(method, reqPath, body) {
+      if (method === 'GET' && reqPath.startsWith('/agents') && !reqPath.startsWith('/agents/')) {
+        return { agents: [...agents.values()].map(toRec) };
+      }
+      const mGet = reqPath.match(/^\/agents\/([^/?]+)$/);
+      if (method === 'GET' && mGet) return toRec(agents.get(decodeURIComponent(mGet[1])));
+      const mInput = reqPath.match(/^\/agents\/([^/?]+)\/input$/);
+      if (method === 'POST' && mInput) {
+        const a = agents.get(decodeURIComponent(mInput[1]));
+        if (a.archivedAt) throw new Error('agent is not running');
+        return { ok: true, delivered: body?.text };
+      }
+      const mUnarch = reqPath.match(/^\/agents\/([^/?]+)\/unarchive$/);
+      if (method === 'POST' && mUnarch) {
+        const id = decodeURIComponent(mUnarch[1]);
+        unarchived.push(id);
+        agents.get(id).archivedAt = null;
+        agents.get(id).status = 'idle';
+        return { ok: true };
+      }
+      const mPatch = reqPath.match(/^\/agents\/([^/?]+)$/);
+      if (method === 'PATCH' && mPatch) {
+        const a = agents.get(decodeURIComponent(mPatch[1]));
+        if (body?.labels) a.labels = { ...a.labels, ...body.labels };
+        return { agent: a };
+      }
+      throw new Error(`unexpected ${method} ${reqPath}`);
+    },
+  };
+  const backend = new RunnerBackend({ client: rc, buildPrefix: async () => '' });
+
+  assert.equal(isAutoArchivedAgent(agents.get('rn-sup-1')), false, 'superseded worker is not auto-archived');
+  assert.equal(isAutoArchivedWorker(agents.get('rn-sup-1')), false, 'superseded worker is not auto-archived worker');
+
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-sup-1', 'hello'),
+    (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-99' && /rn-succ-99/.test(err.message),
+  );
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-sup-2', 'hello'),
+    (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-100' && /rn-succ-100/.test(err.message),
+  );
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-sup-race', 'hello'),
+    (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-race' && /rn-succ-race/.test(err.message),
+  );
+  await assert.rejects(() => backend.sendAgentPrompt('rn-window', 'hello'), /not running/);
+  assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
+
+  const res = await backend.sendAgentPrompt('rn-fallback', 'still reachable');
+  assert.equal(res.ok, true);
+  assert.deepEqual(unarchived, ['rn-fallback']);
 });

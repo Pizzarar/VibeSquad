@@ -137,7 +137,7 @@ Module files live at `Setup/modules/<group>/<id>.md`. Always include `core` exce
 | Q3 has Adobe, Affinity or Aseprite | Add `art/affinity-adobe` (Adobe or Affinity) or `pixel/aseprite` (Aseprite) as pointer-only: print the official page from the module and wait for "done". |
 | Q3 provider | If Phase 0 showed their provider's Verify passing (it is the one running you), list it as `already installed, Verify only` and plan nothing. Otherwise plan the matching `providers/` module: `claude-code` (Claude plan), `codex` (ChatGPT plan), `gemini` (Gemini key or Code Assist licence; read its warning about free access first), `opencode` (no plan yet: free models). One is enough; offer a second only if they ask. |
 | Q4 | Apply skips/reinstalls to the plan. |
-| Q5 Level 2 | Add `Setup/modules/level2/` (Phase 6): plan `level2/context-guard` only if their provider is Claude Code; list `level2/self-hosted-runners` as `read-only summary`. Level 1: leave `level2/` out entirely. |
+| Q5 Level 2 | Add `Setup/modules/level2/` (Phase 6): list `level2/self-hosted-runners` as `read-only summary`. Level 1: leave `level2/` out entirely. |
 
 Update the `level` header in `progress.md` now (1 or 2).
 
@@ -244,8 +244,7 @@ has no kit instructions. So:
 
 ## Phase 6 (only if Level 2): agent team tools
 
-Modules, in order: `level2/context-guard` (optional, Claude Code only: offer it only if their provider is Claude
-Code). `level2/self-hosted-runners` is a read-only explainer: summarise it, install nothing. A second provider from
+`level2/self-hosted-runners` is a read-only explainer: summarise it, install nothing. A second provider from
 `providers/` is optional, for a second opinion (see `Concepts/Cross-Family-Review.md`). Configure only the person's own accounts and providers.
 Show the batch you are about to install or change and **wait for "go"** first (rule 8).
 

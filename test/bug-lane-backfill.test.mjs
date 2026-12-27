@@ -48,7 +48,7 @@ test("G3 auto path: fills only missing template fields, never overwrites user va
   assert.equal(next.leadFlagTokens, 1234);
   assert.equal(next.brainstormWarnTokens, 0, "falsy user value kept");
   assert.equal(next.leadHardCapTokens, TEMPLATE_DEFAULTS.leadHardCapTokens, "missing field filled");
-  assert.deepEqual(auto.map((a) => a.rule).sort(), ["add-audit-lane", "add-brainstormRestartTokens", "add-bug-lane", "add-leadAutoHandoffTokens", "add-leadHardCapTokens"]);
+  assert.deepEqual(auto.map((a) => a.rule).sort(), ["add-audit-lane", "add-bug-lane", "add-leadAutoHandoffTokens", "add-leadHardCapTokens"]);
   assert.ok(next.lanes.every((l) => l.code));
 });
 

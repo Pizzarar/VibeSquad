@@ -553,13 +553,10 @@ export type DrawerHeaderProps = {
   isBs: boolean;
   isTopicBs: boolean;
   bsUsedTokens: number;
-  warnTokens: number;
   restartTokens: number;
   bsTone: string;
   bsPct: number;
-  warnPct: number;
   usedK: number;
-  warnK: number;
   restartK: number;
   restarting: boolean;
   planHandedOff: boolean;
@@ -609,6 +606,7 @@ export function SessionActions({ agent, entries }: { agent: PaseoAgent; entries:
       const forked = await runnerSpawn({
         config: { provider: agent.provider, model: agent.model ?? undefined, cwd: agent.cwd, title: forkTitle(title) },
         initialPrompt: prompt,
+        serverPing: true,
         labels: { ...(lb.lane ? { lane: lb.lane } : {}), ...(lb.team ? { team: lb.team } : {}) },
       });
       const id = forked?.id;
@@ -693,13 +691,10 @@ export function DrawerHeader({
   isBs,
   isTopicBs,
   bsUsedTokens,
-  warnTokens,
   restartTokens,
   bsTone,
   bsPct,
-  warnPct,
   usedK,
-  warnK,
   restartK,
   restarting,
   planHandedOff,
@@ -951,22 +946,15 @@ export function DrawerHeader({
             <span className="brainstorm-ctx-readout">
               {usedK}k / {restartK}k tok
             </span>
-            <div className="brainstorm-ctx-track" title={`Warn at ${warnK}k · Auto-restart at ${restartK}k`}>
+            <div className="brainstorm-ctx-track" title={`Auto-restart at ${restartK}k`}>
               <div className={`brainstorm-ctx-fill tone-${bsTone}`} style={{ width: `${bsPct}%` }} />
-              <div
-                className="brainstorm-ctx-marker"
-                style={{ left: `${warnPct}%` }}
-                title={`Warn threshold: ${warnK}k tok`}
-              />
             </div>
             <div className="brainstorm-ctx-actions" style={{ flexWrap: "wrap", gap: 4 }}>
               <button
                 className="btn small btn-brainstorm-restart"
                 style={{ padding: "2px 6px", fontSize: 10 }}
                 disabled={restarting}
-                onClick={() =>
-                  void doRestart(planHandedOff ? "handoff" : bsUsedTokens >= warnTokens ? "warn-80k" : "manual")
-                }
+                onClick={() => void doRestart(planHandedOff ? "handoff" : "manual")}
                 title="Hand off to a fresh Buddy from the brief"
               >
                 {restarting ? "⇄…" : <><span className="emoji-glyph">⇄ </span>Handoff</>}
@@ -1023,19 +1011,6 @@ export function DrawerHeader({
                   }}
                 />
               )}
-            </div>
-          )}
-
-          {moreOpen && bsUsedTokens >= warnTokens && (
-            <div className="brainstorm-warn-banner" role="status">
-              <span>Getting heavy (≥{warnK}k) — restart from summary?</span>
-              <button
-                className="btn warn small btn-brainstorm-restart"
-                disabled={restarting}
-                onClick={() => void doRestart("warn-80k")}
-              >
-                {restarting ? "↻ Restarting…" : "↻ Restart from summary"}
-              </button>
             </div>
           )}
 

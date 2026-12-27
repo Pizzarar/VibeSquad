@@ -1160,7 +1160,9 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   assert.equal(kTokens(150_000), "150k");
   assert.equal(kTokens(1500), "1.5k");
   const note = leadContextNote();
-  assert.match(note, /~150k, leadFlagTokens\) VS compacts you in place/);
+  assert.match(note, /~150k \(leadFlagTokens\) VS compacts you in place/);
+  assert.doesNotMatch(note, /when VS asks/i);
+  assert.match(note, /keep working/);
   assert.match(note, /250k, hard cap 300k\.$/);
   assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
   assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*at 260k, hard cap 300k/, "custom thresholds render");

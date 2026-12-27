@@ -5055,7 +5055,6 @@ test(
       ["w-int-perm", mk("w-int-perm", at49h, { pendingPermissions: [{ id: "p1", toolName: "bash" }] })],
       ["w-int-watch", mk("w-int-watch", at49h)],
       ["w-int-queued", mk("w-int-queued", at49h, { queued: { ahead: 1 } })],
-      ["w-int-cont", mk("w-int-cont", at49h)],
     ]);
     const timelineByAgent = new Map<string, any[]>([
       ["w-47-empty", []],
@@ -5069,7 +5068,6 @@ test(
       ["w-int-perm", []],
       ["w-int-watch", []],
       ["w-int-queued", []],
-      ["w-int-cont", []],
     ]);
     const logDir = join(vsHome, "teams", "vibesquad");
     mkdirSync(logDir, { recursive: true });
@@ -5106,7 +5104,7 @@ test(
       await h.onTurnEnded(agents.get("lead-1"));
       const rep = await h.sweepDoneWorkersReport({ apply: true, now });
       assert.deepEqual(rep.archive.map((x: any) => x.id).sort(), ["w-49-empty", "w-49-progress", "w-49-stopped"]);
-      for (const id of ["w-47-empty", "w-47-stopped", "w-47-progress", "w-int-dirty", "w-int-ask", "w-int-perm", "w-int-watch", "w-int-queued", "w-int-cont"]) {
+      for (const id of ["w-47-empty", "w-47-stopped", "w-47-progress", "w-int-dirty", "w-int-ask", "w-int-perm", "w-int-watch", "w-int-queued"]) {
         assert.equal(agents.get(id).archivedAt, undefined, `${id} must stay live`);
       }
       assert.equal(existsSync(join(wtKeep, "file.txt")), true, "archiving must never delete worktree files");
@@ -5116,7 +5114,6 @@ test(
       assert.ok(rep.kept["needs-attention"].some((x: any) => x.id === "w-int-perm"));
       assert.ok(rep.kept.watched.some((x: any) => x.id === "w-int-watch"));
       assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-queued"));
-      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-cont"));
     } finally {
       h.stop?.();
     }
@@ -5252,14 +5249,13 @@ test(
       assert.equal(h.sent.length, 0);
       assert.ok(dry.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"), "unreadable timeline fails closed");
 
-      // 2. Corrupt context-resume-pending.json + no live lead for recent report: everything kept safely.
+      // 2. Corrupt context-resume-pending.json is ignored (CONTINUE: handler removed); no live lead keeps recent report; unreadable timeline fails closed.
       writeFileSync(join(vsHome, "context-resume-pending.json"), "{not-json");
       const applied = await h.sweepDoneWorkersReport({ apply: true, now });
       await wait(100);
-      assert.equal(applied.archive.length, 0, "nothing archived when guards fail closed or lead missing");
+      assert.deepEqual(applied.archive.map((x: any) => x.id), ["w-49-corrupt-cont"], "stale context-resume-pending.json does nothing");
       assert.ok(applied.kept["no-done-report"].some((x: any) => x.id === "w-recent-nolead"));
       assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"));
-      assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-corrupt-cont"));
       assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 0);
       assert.equal(h.sent.length, 0);
     } finally {
@@ -5671,9 +5667,8 @@ test(
       assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-own-send")).length, 1);
       assert.equal(h.sent.filter((s) => s.text.includes("PASS: already sent myself")).length, 0);
 
-      // M2: CONTINUE + worker context mark keeps 49h interrupted worker in not-idle.
-      assert.equal(agents.get("w-cont-mark").archivedAt, undefined);
-      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-cont-mark"));
+      // hub-worker-no-wrap: old CONTINUE + worker context mark does nothing; 49h interrupted worker is swept normally.
+      assert.ok(rep.archive.some((x: any) => x.id === "w-cont-mark"));
 
       // M2: corrupt watches.json during Rule A fails closed (unverified-snapshot, 0 [done], 0 wakes).
       agents.set("w-bad-watch", {
@@ -5775,6 +5770,59 @@ test(
       assert.equal(agents.get("w-if-refuse").archivedAt, undefined);
       assert.ok(agents.get("w-if-ok").archivedAt);
       assert.equal(agents.get("w-if-ok").labels["vs.auto-archived"], "1");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "2067-14 & 2067-21(d): worker with respawnedAs still gets [done] digest (with or without legacy guard mark) and unmarked auto-closes",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const t0 = "2026-12-26T10:00:00.000Z";
+    const mk = (id: string, succId: string) => ({
+      id,
+      title: id,
+      cwd: briefRoot,
+      status: "idle",
+      lastPromptAt: t0,
+      turns: 1,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", job: "unit-2067-demo", respawnedAs: succId },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-revived", mk("w-revived", "w-old-succ")],
+      ["w-revived-guarded", mk("w-revived-guarded", "w-old-succ-2")],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-revived", [
+        { item: { type: "user_message", text: "do task" } },
+        { item: { type: "assistant_message", text: "PASS: revived worker finished cleanly." }, turnEnd: true },
+      ]],
+      ["w-revived-guarded", [
+        { item: { type: "user_message", text: "do task" } },
+        { item: { type: "assistant_message", text: "PASS: guarded worker with respawnedAs finished." }, turnEnd: true },
+      ]],
+    ]);
+    writeFileSync(join(vsHome, "worker-context-guard.json"), JSON.stringify({ "w-revived-guarded": { soft: t0 } }));
+    const h = harness(agents, { briefRoot, timelineByAgent, leadWakeCooldownMs: 10 });
+    try {
+      await h.onTurnEnded(agents.get("w-revived"), { kind: "completed" }, "t-rev-1");
+      await h.onTurnEnded(agents.get("w-revived-guarded"), { kind: "completed" }, "t-rev-g1");
+      await wait(120);
+      const entries = readLogEntries(vsHome);
+      const unmarkedDone = entries.filter((e) => e.type === "done" && (e.agent === "w-revived" || e.refs?.includes("w-revived")));
+      assert.equal(unmarkedDone.length, 1, "unmarked worker with respawnedAs gets [done] digest");
+      assert.match(unmarkedDone[0].text, /revived worker finished cleanly/);
+      const guardedDone = entries.filter((e) => e.type === "done" && (e.agent === "w-revived-guarded" || e.refs?.includes("w-revived-guarded")));
+      assert.equal(guardedDone.length, 1, "guarded worker with respawnedAs gets [done] digest");
+      assert.match(guardedDone[0].text, /guarded worker with respawnedAs finished/);
+
+      // Once scanLogs sees [done], another turn_ended auto-closes the unmarked revived worker.
+      h.scanLogs(false);
+      await h.onTurnEnded(agents.get("w-revived"), { kind: "completed" }, "t-rev-2");
+      await wait(120);
+      assert.ok(agents.get("w-revived").archivedAt, "unmarked revived worker auto-closes after [done]");
     } finally {
       h.stop?.();
     }

@@ -38,7 +38,6 @@ export type BoringAgentHeaderProps = {
   entriesCount?: number;
   isBs: boolean;
   bsPct: number;
-  warnTokens: number;
   bsUsedTokens: number;
   restarting: boolean;
   planHandedOff: boolean;
@@ -295,7 +294,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
                   title={p.isBs ? "Hand off to a fresh Buddy from the brief" : "Initiate Handoff / Spawn Successor"}
                   onClick={() => {
                     close();
-                    if (p.isBs) void p.doRestart(p.planHandedOff ? "handoff" : p.bsUsedTokens >= p.warnTokens ? "warn-80k" : "manual");
+                    if (p.isBs) void p.doRestart(p.planHandedOff ? "handoff" : "manual");
                     else p.onSuccessor?.();
                   }}
                 >
@@ -428,7 +427,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
                   data-testid="boring-strip-handoff"
                   disabled={p.restarting}
                   onClick={() => {
-                    if (p.isBs) void p.doRestart(p.planHandedOff ? "handoff" : p.bsUsedTokens >= p.warnTokens ? "warn-80k" : "manual");
+                    if (p.isBs) void p.doRestart(p.planHandedOff ? "handoff" : "manual");
                     else p.onSuccessor?.();
                   }}
                 >

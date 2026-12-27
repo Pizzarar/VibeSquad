@@ -8,8 +8,6 @@ import test from "node:test";
 import { resolvePin } from "../src/pins.ts";
 import { slugLaneId, uniqueLaneId, allLaneIds } from "../src/pins.ts";
 import {
-  BRAINSTORM_RESTART_DEFAULT,
-  BRAINSTORM_WARN_DEFAULT,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
@@ -63,8 +61,6 @@ function buildNewSquadTeamDef(opts) {
     id: opts.id,
     name: opts.name.trim() || "New Squad",
     color: "#00f0ff",
-    brainstormWarnTokens: BRAINSTORM_WARN_DEFAULT,
-    brainstormRestartTokens: BRAINSTORM_RESTART_DEFAULT,
     leadFlagTokens: LEAD_FLAG_DEFAULT,
     leadAutoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
     leadHardCapTokens: LEAD_HARD_CAP_DEFAULT,
@@ -157,8 +153,8 @@ test("buildNewSquadTeamDef – token defaults match TeamSettingsModal", () => {
     folderPath: "C:\\projects\\my-cool-app",
     existingTeams: [],
   });
-  assert.equal(team.brainstormWarnTokens, BRAINSTORM_WARN_DEFAULT);
-  assert.equal(team.brainstormRestartTokens, BRAINSTORM_RESTART_DEFAULT);
+  assert.equal("brainstormWarnTokens" in team, false);
+  assert.equal("brainstormRestartTokens" in team, false);
   assert.equal(team.leadFlagTokens, LEAD_FLAG_DEFAULT);
   assert.equal(team.leadAutoHandoffTokens, LEAD_AUTO_HANDOFF_DEFAULT);
   assert.equal(team.leadHardCapTokens, LEAD_HARD_CAP_DEFAULT);

@@ -2,7 +2,7 @@
 // (it was once per agent life: 65 of 70 long former-lead runs compacted once, then handed off later anyway; EXP7b).
 //
 // A crossing is the soft meter going over a stage threshold. Each stage gets one compaction attempt per crossing, before that
-// stage's handoff step (lead: the leadFlagTokens nudge and the 250k packet stage; Buddy: its restart cap). The attempt re-arms when the
+// stage's handoff step (lead: the 250k/300k handoff; Buddy: its restart cap). The attempt re-arms when the
 // meter is back under min(REARM_RATIO x the lowest stage, (1 - REARM_MIN_DROP) x the stage tried) (90% / 75%): a compaction
 // that lands just under the cap (150k -> 130k) does not re-arm and burn the life cap at the next turns (hysteresis). After COMPACT_LIFE_CAP attempts in one agent life the agent hands off instead (summaries of summaries
 // degrade). The caller falls through to its unchanged handoff on a failed / still-over attempt, and that crossing is not tried
@@ -22,6 +22,42 @@ export const COMPACTED_AT = "vs.compacted-at"; // = compact-step COMPACTED_AT_LA
 export const COMPACT_STAGE_LABEL = "vs.compact-stage";
 export const COMPACT_COUNT_LABEL = "vs.compact-count";
 export const COMPACT_OUTCOME_LABEL = "vs.compact-outcome";
+export const COMPACT_ATTEMPT_AT_LABEL = "vs.compact-attempt-at";
+
+/** Format `vs.compact-attempt-at` as `<iso>|<threshold>` (plain `<iso>` when no threshold is supplied). */
+export function formatCompactAttempt(iso, threshold) {
+  const s = String(iso ?? "").trim();
+  if (!s) return "";
+  const t = Number(threshold);
+  return Number.isFinite(t) && t > 0 ? `${s}|${t}` : s;
+}
+
+/** Parse `vs.compact-attempt-at` (or legacy plain ISO `vs.compacted-at`). Plain ISO defaults to `defaultThreshold`. */
+export function parseCompactAttempt(raw, defaultThreshold = 0) {
+  const s = String(raw ?? "").trim();
+  if (!s) return { ms: 0, threshold: 0 };
+  const bar = s.indexOf("|");
+  const ms = Date.parse((bar >= 0 ? s.slice(0, bar) : s).trim());
+  if (!Number.isFinite(ms) || ms <= 0) return { ms: 0, threshold: 0 };
+  const parsed = bar >= 0 ? Number(s.slice(bar + 1).trim()) : 0;
+  const fallback = Number(defaultThreshold);
+  return { ms, threshold: Number.isFinite(parsed) && parsed > 0 ? parsed : (Number.isFinite(fallback) && fallback > 0 ? fallback : 0) };
+}
+/** Return the newest recorded compaction attempt from `vs.compact-attempt-at` and `vs.compacted-at`.
+ *  On a timestamp tie, `vs.compact-attempt-at` wins because it names its threshold.
+ *  When `vs.compacted-at` wins, its threshold is `vs.compact-stage` if above 0, else `defaultThreshold`. */
+export function latestCompactAttempt(labels, defaultThreshold = 0) {
+  const l = labels ?? {};
+  const fromAttempt = parseCompactAttempt(l[COMPACT_ATTEMPT_AT_LABEL], defaultThreshold);
+  const stage = Number(l[COMPACT_STAGE_LABEL]);
+  const compactedThreshold = Number.isFinite(stage) && stage > 0 ? stage : defaultThreshold;
+  const fromCompacted = parseCompactAttempt(l[COMPACTED_AT], compactedThreshold);
+  if (fromAttempt.ms <= 0 && fromCompacted.ms <= 0) return { ms: 0, threshold: 0 };
+  if (fromAttempt.ms >= fromCompacted.ms) return fromAttempt;
+  return fromCompacted;
+}
+
+export const COMPACT_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 export const COMPACT_LIFE_CAP = 5;
 export const COMPACT_REARM_RATIO = 0.9;
 export const COMPACT_REARM_MIN_DROP = 0.25; // re-arm only once the meter is 25% of the tried stage under it
@@ -80,7 +116,7 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     const labels = agent?.labels ?? {};
     let stage = Number(labels[COMPACT_STAGE_LABEL]) || 0;
     let count = Number(labels[COMPACT_COUNT_LABEL]) || 0;
-    if (labels[COMPACTED_AT] && !stage) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
+    if (labels[COMPACTED_AT] && !stage && !labels[COMPACT_ATTEMPT_AT_LABEL]) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
     if (labels[COMPACTED_AT] && !count) count = 1;
     const m = mem.get(agent?.id);
     if (m) {
@@ -104,7 +140,12 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     }
     let cap = 0;
     for (const s of stages) if (used >= s) cap = Math.max(cap, s);
-    if (!cap || st.stage >= cap) return { action: "none", count: st.count };
+    if (!cap) return { action: "none", count: st.count };
+    // M1: ignore any saved stage once the 10-minute retry cooldown since the latest attempt has elapsed.
+    const attemptMs = latestCompactAttempt(agent?.labels, stages[0]).ms;
+    const now = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
+    const cooldownElapsed = attemptMs > 0 && now - attemptMs > COMPACT_RETRY_COOLDOWN_MS;
+    if (st.stage >= cap && !cooldownElapsed) return { action: "none", count: st.count };
     const effectiveLifeCap = opts?.lifeCap !== undefined ? opts.lifeCap : lifeCap;
     if (Number.isFinite(effectiveLifeCap) && st.count >= effectiveLifeCap) {
       return { action: "life-cap", cap, count: st.count, labels: { [COMPACT_STAGE_LABEL]: String(cap) } };

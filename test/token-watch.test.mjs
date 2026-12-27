@@ -5,8 +5,8 @@ import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
-import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
-import { SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
+import { WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
@@ -119,27 +119,25 @@ test("idea-2880: a lead at the flag compacts first (one attempt, no nudge); a fa
   assert.deepEqual(attempts, [LEAD_FLAG_DEFAULT]);
   assert.equal(r.sent.length, 0, "compact-first: no wrap-up nudge after an ok compaction");
   assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], undefined);
-  // Back under the re-arm line, then a second crossing whose compaction fails -> the unchanged nudge.
+  // Back under the re-arm line, then a second crossing whose compaction fails -> no 150k nudge, retries on a later idle.
   r.usage("rn-lead", 40_000);
   await tick();
   r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
   await tick();
   r.usage("rn-lead", LEAD_FLAG_DEFAULT + 20);
   await tick();
-  assert.deepEqual(attempts, [LEAD_FLAG_DEFAULT, LEAD_FLAG_DEFAULT], "one attempt per crossing");
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
-  assert.equal(r.sent[0].steerOnly, true, "idea-353: the wrap-up first tries a steer (joins an open turn, no new turn)");
-  assert.equal(r.agents.get("rn-lead").labels["handoff-flagged"], "1");
-  assert.equal(r.agents.get("rn-lead").labels["needs-you"], undefined, "idea-2821: the flag is a lead nudge, never an owner needs-you card");
-  assert.equal(r.agents.get("rn-lead").labels["needs-you-reason"], undefined);
+  assert.deepEqual(attempts, [LEAD_FLAG_DEFAULT, LEAD_FLAG_DEFAULT], "does not spin on the same idle");
+  assert.deepEqual(r.sent, [], "Hub80: no 150k wrap-up nudge after failed compaction");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], undefined);
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], undefined, "never raises an owner needs-you card");
   // server restart: new watcher over the same labels, roster replay + more usage
   w.stop();
   w = startTokenWatcher({ runner: r, rootDir, compactor });
   r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }] });
   r.usage("rn-lead", LEAD_FLAG_DEFAULT + 30);
   await tick();
-  assert.equal(r.sent.length, 1);
-  assert.equal(attempts.length, 2, "the tried crossing survives the restart (vs.compact-stage label)");
+  assert.equal(r.sent.length, 0);
+  assert.equal(attempts.length, 2, "does not spin on the same idle after restart");
   w.stop();
 });
 
@@ -184,7 +182,7 @@ test("idea-214: the hard-cap handoff re-points a busy worker with a steer-only n
   assert.equal(notice[0].steerOnly, true, "steerOnly reaches runner.sendAgentPrompt: a worker idle by now is never woken");
 });
 
-test("buddy: one warn at 80k, one restart at the hard limit, none after restart", async () => {
+test("buddy: no 80k warning, compacts at 150k, one restart at 250k, none after restart", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();
   r.agents.set("rn-bud", buddy("rn-bud"));
@@ -197,19 +195,15 @@ test("buddy: one warn at 80k, one restart at the hard limit, none after restart"
   r.usage("rn-bud", 85_000);
   r.usage("rn-bud", 90_000);
   await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
-  // idea-214: a plain send. It starts the brief-update turn that compaction/restart waits on, and fires once (WARN_LABEL).
-  assert.equal(r.sent[0].serverPing, true);
-  assert.equal(r.sent[0].steerOnly, undefined, "the Buddy warn nudge may wake an idle Buddy");
-  assert.equal(r.agents.get("rn-bud").labels[WARN_LABEL], "1");
+  assert.equal(r.sent.length, 0, "no 80k warning for Buddies (r5 H3)");
   assert.equal(restarts.length, 0);
   w.stop();
   w = startTokenWatcher(opts);
-  r.usage("rn-bud", 95_000);
-  await tick();
-  assert.equal(r.sent.length, 1);
   r.usage("rn-bud", 150_000);
-  r.usage("rn-bud", 151_000);
+  await tick();
+  assert.equal(restarts.length, 0, "no 150k restart for Buddies (r5 H3)");
+  r.usage("rn-bud", 250_000);
+  r.usage("rn-bud", 251_000);
   await tick();
   assert.equal(restarts.length, 1);
   assert.equal(restarts[0].agentId, "rn-bud");
@@ -218,21 +212,26 @@ test("buddy: one warn at 80k, one restart at the hard limit, none after restart"
   r.agents.get("rn-bud").labels["vs.restarted-into"] = "rn-new";
   w.stop();
   w = startTokenWatcher(opts);
-  r.usage("rn-bud", 200_000);
+  r.usage("rn-bud", 300_000);
   await tick();
   assert.equal(restarts.length, 1);
   w.stop();
 });
 
-test("buddy: team thresholds override defaults", async () => {
+test("buddy: team restart threshold overrides default (no 80k warning)", async () => {
   const rootDir = makeRoot();
   writeFileSync(join(rootDir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", brainstormWarnTokens: 10_000, brainstormRestartTokens: 20_000, lanes: [{ id: "l", name: "L" }] }] }));
   const r = makeRunner();
+  const restarts = [];
   r.agents.set("rn-bud", buddy("rn-bud"));
-  const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async () => {} });
+  const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (b) => { restarts.push(b); } });
   r.usage("rn-bud", 10_500);
   await tick();
-  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent.length, 0, "no warn nudge sent");
+  assert.equal(restarts.length, 0);
+  r.usage("rn-bud", 20_500);
+  await tick();
+  assert.equal(restarts.length, 1, "team brainstormRestartTokens override still triggers restart");
   w.stop();
 });
 
@@ -261,8 +260,8 @@ test("Root cause: a lead whose handoff-flagged/needs-you were pre-set by the bro
   r.usage("rn-lead", 160_000);
   r.usage("rn-lead", 161_000);
   await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+  assert.deepEqual(r.sent, [], "Hub80: no 150k wrap-up nudge even if old handoff-flagged/needs-you were pre-set");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], undefined);
   // idea-2821 rn-08e4ba642d0b: an unstamped flag (no needs-you-at) on a live lead is left for the retire / sweep clear (a
   // re-raise would look identical); the Desk never shows it meanwhile.
   assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 150k+ tokens: wrap up and hand off at a good stopping point");
@@ -279,7 +278,6 @@ test("buddy: the default performBrainstormRestart wiring restarts once (reason a
   resetBrainstormRestartState();
   const r = makeRunner();
   r.agents.set("rn-bud", buddy("rn-bud"));
-  r.agents.get("rn-bud").labels[WARN_LABEL] = "1"; // warned at 80k: this test is the restart wiring
   const creates = [];
   const updates = [];
   const agentClient = {
@@ -290,14 +288,14 @@ test("buddy: the default performBrainstormRestart wiring restarts once (reason a
     async cancelAgent() {},
   };
   const w = startTokenWatcher({ runner: r, rootDir, restartExtra: { agentClient, profilesPath, backstopDelayMs: 60_000 } });
-  r.usage("rn-bud", 150_000);
-  r.usage("rn-bud", 151_000);
+  r.usage("rn-bud", 250_000);
+  r.usage("rn-bud", 251_000);
   await new Promise((res) => setTimeout(res, 300));
   assert.equal(creates.length, 1, "exactly one replacement Buddy");
   assert.equal(creates[0].labels["vs.restart-reason"], "auto-token-limit");
   assert.equal(creates[0].labels["vs.restarted-from"], "rn-bud");
   // the restarted Buddy's next usage event (labels now carry vs.restarted-into) must not restart again
-  r.usage("rn-bud", 152_000);
+  r.usage("rn-bud", 252_000);
   await new Promise((res) => setTimeout(res, 300));
   assert.equal(creates.length, 1, "no restart loop");
   w.stop();
@@ -339,83 +337,10 @@ function idleAwareRunner(r, state) {
   return r;
 }
 
-test("idea-353: running lead gets the wrap-up as a steer (delivered, no wake)", async () => {
-  const rootDir = makeRoot();
-  const r = idleAwareRunner(makeRunner(), { running: true });
-  r.agents.set("rn-lead", { ...lead("rn-lead"), status: "running" });
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: makeRoot() });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
-  w.stop();
-});
-
-test("idea-353: idle lead, nothing armed, no wake coming: held one cycle, then woken exactly once", async () => {
-  const rootDir = makeRoot();
-  const r = idleAwareRunner(makeRunner(), { running: false });
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: makeRoot(), noticeRecheckMs: 30 });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  assert.equal(r.sent.length, 0, "not woken on the first idle attempt");
-  await new Promise((x) => setTimeout(x, 80));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, serverPing: true }]);
-  await new Promise((x) => setTimeout(x, 80));
-  assert.equal(r.sent.length, 1, "once");
-  w.stop();
-});
-
-test("idea-353: idle lead with nothing armed but a wake starting a turn meanwhile: the notice steers into it, no extra turn", async () => {
-  const rootDir = makeRoot();
-  const state = { running: false };
-  const r = idleAwareRunner(makeRunner(), state);
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: makeRoot(), noticeRecheckMs: 30 });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  state.running = true; // a pending log wake started a turn
-  await new Promise((x) => setTimeout(x, 80));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
-  w.stop();
-});
-
-test("idea-353: idle lead with an armed watch: notice held (no wake), then steered into the turn the watch ping starts; flushed once if the watch is cancelled", async () => {
-  const rootDir = makeRoot();
-  const home = makeRoot();
-  const state = { running: false };
-  const r = idleAwareRunner(makeRunner(), state);
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const { id } = addWatch({ owner: "rn-lead", team: "t", lane: "l", items: [{ kind: "agent", ref: "rn-w" }] }, { home });
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: home, noticeRecheckMs: 25 });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await new Promise((x) => setTimeout(x, 90));
-  assert.equal(r.sent.length, 0, "armed + idle: held, not woken");
-  state.running = true; // the watch ping started a turn
-  await new Promise((x) => setTimeout(x, 60));
-  assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
-  w.stop();
-
-  // cancel path: a held notice is flushed as one plain send once nothing is armed
-  const r2 = idleAwareRunner(makeRunner(), { running: false });
-  r2.agents.set("rn-lead", lead("rn-lead"));
-  const home2 = makeRoot();
-  const s2 = addWatch({ owner: "rn-lead", team: "t", lane: "l", items: [{ kind: "agent", ref: "rn-w" }] }, { home: home2 });
-  const w2 = startTokenWatcher({ runner: r2, rootDir, baseHome: home2, noticeRecheckMs: 25 });
-  r2.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await new Promise((x) => setTimeout(x, 60));
-  assert.equal(r2.sent.length, 0);
-  cancelWatch(s2.id, "rn-lead", { home: home2 });
-  await new Promise((x) => setTimeout(x, 100));
-  await new Promise((x) => setTimeout(x, 100)); // the flush path is the same idle+unarmed rule: one more cycle, then one plain send
-  assert.deepEqual(r2.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, serverPing: true }]);
-  w2.stop();
-  void id;
-});
-
 // G1 (unit-buddy-midturn-restart): Usage's agy Buddy went 21k->158k in ONE turn and was restarted mid-reply 3x in 26 min.
 // Warned at 80k already (the usual path); the jump-past-the-warn case is its own test below.
 // K2b: agy compacts now (compact-step COMPACT_PROVIDERS), so the no-compaction G1 path is pinned on codex; the errored case stays agy.
-const agyBuddy = (id, status = "running", provider = "codex") => { const b = { ...buddy(id), provider, status }; b.labels = { ...b.labels, [WARN_LABEL]: "1" }; return b; };
+const agyBuddy = (id, status = "running", provider = "codex") => ({ ...buddy(id), provider, status });
 
 test("G1: a non-Claude Buddy over the cap mid-turn is NOT restarted until its turn ends, then exactly once", async () => {
   const rootDir = makeRoot();
@@ -424,9 +349,9 @@ test("G1: a non-Claude Buddy over the cap mid-turn is NOT restarted until its tu
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (b) => { restarts.push(b); } });
   r.usage("rn-agy", 21_000);
-  r.usage("rn-agy", 158_000);
+  r.usage("rn-agy", 258_000);
   await tick();
-  r.usage("rn-agy", 170_000); // still the same turn
+  r.usage("rn-agy", 270_000); // still the same turn
   await tick();
   assert.equal(restarts.length, 0, "never restarted mid-turn");
   r.agents.get("rn-agy").status = "idle"; // the turn ends: the runner's idle upsert
@@ -435,7 +360,7 @@ test("G1: a non-Claude Buddy over the cap mid-turn is NOT restarted until its tu
   assert.equal(restarts.length, 1);
   assert.equal(restarts[0].agentId, "rn-agy");
   assert.equal(restarts[0].reason, "auto-token-limit");
-  r.usage("rn-agy", 171_000);
+  r.usage("rn-agy", 271_000);
   await tick();
   assert.equal(restarts.length, 1, "one restart per Buddy");
   w.stop();
@@ -448,7 +373,7 @@ test("G1: a stale idle snapshot does not restart a Buddy the runner reports runn
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (b) => { restarts.push(b); } });
   const a = r.agents.get("rn-agy");
-  a.lastUsage = { contextWindowUsedTokens: 160_000, inputTokens: 160_000 };
+  a.lastUsage = { contextWindowUsedTokens: 260_000, inputTokens: 260_000 };
   r.emit({ kind: "agent", agent: { ...a, status: "idle", labels: { ...a.labels } } }); // replayed / lagging snapshot
   await tick();
   assert.equal(restarts.length, 0, "the runner's status now (running) wins over the snapshot");
@@ -465,7 +390,7 @@ test("G1: an errored (not running) non-Claude Buddy over the cap still restarts"
   r.agents.set("rn-agy", agyBuddy("rn-agy", "error", "antigravity-cli")); // K2b: a compacting provider too (no turn to compact in)
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (b) => { restarts.push(b); } });
-  r.usage("rn-agy", 160_000);
+  r.usage("rn-agy", 260_000);
   await tick();
   assert.equal(restarts.length, 1);
   w.stop();
@@ -477,7 +402,7 @@ test("K2b: an errored Claude Buddy over the cap restarts too (no turn to compact
   r.agents.set("rn-cle", agyBuddy("rn-cle", "error", "claude"));
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (b) => { restarts.push(b); } });
-  r.usage("rn-cle", 160_000);
+  r.usage("rn-cle", 260_000);
   await tick();
   assert.equal(restarts.length, 1);
   assert.equal(r.sent.filter((x) => x.text.startsWith("/compact")).length, 0);
@@ -518,7 +443,7 @@ for (const provider of ["claude", "antigravity-cli"]) {
       const tries = [];
       const compactor = { run: async () => { tries.push(1); return { outcome: "ok" }; } };
       const w = startTokenWatcher({ runner: r, rootDir, compactor, restartBuddy: async (b) => { restarts.push(b); } });
-      r.usage("rn-b", 160_000);
+      r.usage("rn-b", 260_000);
       await tick();
       assert.equal(tries.length, 0, `a ${name} Buddy is not compacted`);
       assert.equal(r.sent.filter((x) => x.text.startsWith("/compact")).length, 0);
@@ -546,15 +471,15 @@ test("G1: a Claude Buddy already compacted once and still over the cap waits for
   const rootDir = makeRoot();
   const r = makeRunner();
   const b = { ...buddy("rn-cl"), provider: "claude", status: "running" };
-  b.labels = { ...b.labels, [WARN_LABEL]: "1", "vs.compacted-at": "2026-11-19T00:00:00Z" };
+  b.labels = { ...b.labels, "vs.compacted-at": "2026-11-19T00:00:00Z" };
   r.agents.set("rn-cl", b);
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (x) => { restarts.push(x); } });
-  r.usage("rn-cl", 160_000);
+  r.usage("rn-cl", 260_000);
   await tick();
   assert.equal(restarts.length, 0);
   r.agents.get("rn-cl").status = "idle";
-  r.usage("rn-cl", 160_500);
+  r.usage("rn-cl", 260_500);
   await tick();
   assert.equal(restarts.length, 1);
   assert.equal(r.sent.filter((s) => s.text.startsWith("/compact")).length, 0);
@@ -570,7 +495,7 @@ test("G1 R2: a non-compacting Buddy that jumps past the warn in ONE turn gets th
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (x) => { restarts.push(x); } });
   const snap = () => ({ ...r.agents.get("rn-agy"), labels: { ...r.agents.get("rn-agy").labels } });
   r.usage("rn-agy", 21_000);
-  r.usage("rn-agy", 158_000); // same turn: 21k -> 158k, past warn and cap
+  r.usage("rn-agy", 258_000); // same turn: 21k -> 258k, past auto-restart cap
   await tick();
   assert.equal(r.sent.length, 0, "no nudge into the running turn");
   assert.equal(restarts.length, 0);
@@ -578,32 +503,20 @@ test("G1 R2: a non-compacting Buddy that jumps past the warn in ONE turn gets th
   r.emit({ kind: "agent", agent: snap() });
   r.emit({ kind: "turn_ended", agentId: "rn-agy", turnId: "1", outcome: { kind: "completed" }, agent: snap() });
   await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
-  assert.equal(restarts.length, 0, "the brief update comes first");
-  r.agents.get("rn-agy").status = "running"; // the brief turn
-  r.emit({ kind: "agent", agent: snap() });
-  await tick();
-  assert.equal(restarts.length, 0);
-  r.agents.get("rn-agy").status = "idle"; // brief turn ends: idle upsert and turn_ended back to back (the busy gate must not drop it)
-  r.emit({ kind: "agent", agent: snap() });
-  r.emit({ kind: "turn_ended", agentId: "rn-agy", turnId: "2", outcome: { kind: "completed" }, agent: snap() });
-  await tick();
-  assert.equal(restarts.length, 1);
-  assert.equal(r.sent.length, 1, "one nudge");
+  assert.equal(restarts.length, 1, "restarts once idle at 250k+ with no 80k warning");
+  assert.equal(r.sent.length, 0, "no warning nudge");
   w.stop();
 });
 
-test("G1 R2: the brief turn never comes -> the restart still runs once briefWaitMs is up (idle)", async () => {
+test("G1 R2: idle Buddy jumping straight to 250k+ restarts immediately with no warning nudge", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();
   r.agents.set("rn-agy", { ...buddy("rn-agy"), provider: "codex", status: "idle" });
   const restarts = [];
-  const w = startTokenWatcher({ runner: r, rootDir, briefWaitMs: 60, restartBuddy: async (x) => { restarts.push(x); } });
-  r.usage("rn-agy", 160_000);
+  const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (x) => { restarts.push(x); } });
+  r.usage("rn-agy", 260_000);
   await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
-  assert.equal(restarts.length, 0);
-  await new Promise((res) => setTimeout(res, 200));
+  assert.equal(r.sent.length, 0, "no warning nudge");
   assert.equal(restarts.length, 1);
   w.stop();
 });
@@ -623,7 +536,7 @@ test("G2: an agy lead is measured in working tokens (meter minus the fixed pream
   r.usage("rn-agy-lead", LEAD_FLAG_DEFAULT + PROVIDER_PREAMBLE_TOKENS["antigravity-cli"] + 10);
   await tick();
   assert.deepEqual(tries, [LEAD_FLAG_DEFAULT]);
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE], "nudged once working tokens pass the flag");
+  assert.deepEqual(r.sent, [], "Hub80: no 150k nudge even after failed compaction");
   w.stop();
 });
 
@@ -660,143 +573,13 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
     try {
       agent.lastUsage = { contextWindowUsedTokens: LEAD_FLAG_DEFAULT, inputTokens: LEAD_FLAG_DEFAULT };
       await watcher.evaluate(agent);
-      assert.equal(runner.sent[0]?.text, SOFT_FLAG_NUDGE, state);
+      assert.deepEqual(runner.sent, [], `${state}: no 150k nudge`);
       const tokens = LEAD_HARD_CAP_DEFAULT + 1;
       agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
       await watcher.evaluate(agent);
       assert.equal(runner.created[0]?.labels["vs.handoff-trigger"], "hard-300", state);
     } finally { watcher.stop(); }
   }
-});
-
-// idea-2911 (rn-e294498aae33): the 12-13 steer-only flag nudge was accepted, then dropped when the lead's turn ended
-// (steer_dropped reason=turn-ended), but handoff-nudged=1 stuck and suppressed the 12-19 crossing. A dropped nudge is not a nudge.
-for (const [what, droppedText, renudged] of [["the flag nudge", SOFT_FLAG_NUDGE, true], ["some other steer", "Report to ★ L2 (rn-x).", false]]) {
-  test(`idea-2911: a steer_dropped of ${what} ${renudged ? "clears handoff-nudged and re-sends the nudge" : "leaves the nudge stamp"}`, async (t) => {
-    const rootDir = makeRoot();
-    const r = makeRunner();
-    r.agents.set("rn-lead", lead("rn-lead"));
-    const log = [];
-    const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
-    t.after(() => w.stop());
-    r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-    await tick();
-    assert.deepEqual(r.sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE, steerOnly: true, serverPing: true }]);
-    assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-    log.push({ seq: 5, type: "input", text: droppedText, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", chars: droppedText.length, input: 5 });
-    r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
-    await tick();
-    await tick();
-    if (renudged) {
-      assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE, SOFT_FLAG_NUDGE], "the dropped nudge goes out again");
-      assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1", "re-stamped by the re-sent nudge");
-    } else {
-      assert.equal(r.sent.length, 1);
-      assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-    }
-    // Later usage at the same crossing: no further nudge either way (the repeat guard holds once the nudge really went out).
-    r.usage("rn-lead", LEAD_FLAG_DEFAULT + 20);
-    await tick();
-    assert.equal(r.sent.length, renudged ? 2 : 1);
-  });
-}
-
-// idea-2911 r2 (M2 / L2): every drop since the nudge counts, not only the latest one.
-test("idea-2911 r2: a dropped nudge followed by an unrelated drop still clears handoff-nudged and re-nudges", async (t) => {
-  const rootDir = makeRoot();
-  const r = makeRunner();
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const log = [];
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
-  t.after(() => w.stop());
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  assert.equal(r.sent.length, 1);
-  const other = "Report to ★ L2 (rn-x).";
-  log.push(
-    { seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
-    { seq: 6, type: "steer_dropped", reason: "turn-ended", chars: SOFT_FLAG_NUDGE.length, input: 5 },
-    { seq: 7, type: "input", text: other, steerOnly: true },
-    { seq: 8, type: "steer_dropped", reason: "turn-ended", chars: other.length, input: 7 },
-  );
-  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
-  await tick();
-  await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE, SOFT_FLAG_NUDGE], "the earlier dropped nudge is not hidden by the later drop");
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-});
-
-test("idea-2911 r2: a drop of an older nudge before the latest (delivered) nudge leaves the stamp", async (t) => {
-  const rootDir = makeRoot();
-  const r = makeRunner();
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const log = [];
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
-  t.after(() => w.stop());
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  log.push(
-    { seq: 2, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
-    { seq: 3, type: "steer_dropped", reason: "turn-ended", input: 2 },
-    { seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
-    { seq: 7, type: "input", text: "other", steerOnly: true },
-    { seq: 8, type: "steer_dropped", reason: "turn-ended", input: 7 },
-  );
-  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
-  await tick();
-  await tick();
-  assert.equal(r.sent.length, 1, "the stamp's nudge (seq 5) was not dropped");
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-});
-
-test("idea-2911 r2: a nudge dropped while a /compact evaluation is in flight re-nudges once that evaluation ends", async (t) => {
-  const rootDir = makeRoot();
-  const r = makeRunner();
-  r.agents.set("rn-lead", { ...lead("rn-lead"), provider: "claude", labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1" } });
-  let release;
-  const gate = new Promise((res) => { release = res; });
-  const compactor = {
-    run: async (agent, opts) => {
-      await r.updateAgent(agent.id, { labels: { ...opts.labels, "vs.compacted-at": new Date().toISOString() } });
-      await gate;
-      return { outcome: "failed", reason: "no-boundary" };
-    },
-  };
-  const log = [];
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), compactor, readEvents: () => log });
-  t.after(() => w.stop());
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", input: 5 });
-  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
-  await tick();
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "", "the dropped nudge's stamp is cleared");
-  assert.equal(r.sent.length, 0, "nothing on top of the /compact in flight");
-  release();
-  await tick();
-  await tick();
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE], "re-nudged exactly once after the failed compaction");
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-});
-
-test("idea-2911 r2: a nudge dropped during a capped handoff (live successor) sends no nudge and no second successor", async (t) => {
-  const rootDir = makeRoot();
-  const r = makeRunner();
-  r.agents.set("rn-lead", { ...lead("rn-lead"), labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1", "handoff-capped": "1" } });
-  r.agents.set("rn-succ", { id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
-  const log = [];
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
-  t.after(() => w.stop());
-  r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
-  await tick();
-  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", input: 5 });
-  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  await tick();
-  assert.deepEqual(r.sent, [], "a lead handed to a live capped successor gets no wrap-up nudge");
-  assert.equal(r.created.length, 0);
-  assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "1");
 });
 
 // idea-2910 r2 (H1): a capped lead sends no upserts of its own; losing its successor re-evaluates it (orphaned stamp cleared).
@@ -880,26 +663,6 @@ test("idea-2910 r3: a fresh stamp claimed elsewhere is kept, then re-checked by 
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "capped");
 });
 
-// idea-2911 r3 (L3): the timeline event names the drop's log seq; a tail that does not hold that line yet is re-read once before
-// "no drop to read" counts as the nudge's. Here the line lands late and drops another steer: no duplicate nudge.
-test("idea-2911 r3: a steer_dropped whose log line lands late is re-read; a drop of another steer leaves the nudge stamp", async (t) => {
-  const rootDir = makeRoot();
-  const r = makeRunner();
-  r.agents.set("rn-lead", lead("rn-lead"));
-  const log = [];
-  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log, dropLogWaitMs: 60 });
-  t.after(() => w.stop());
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  await tick();
-  assert.equal(r.sent.length, 1);
-  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 7, type: "input", text: "other", steerOnly: true });
-  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
-  setTimeout(() => log.push({ seq: 8, type: "steer_dropped", reason: "turn-ended", input: 7 }), 20);
-  await new Promise((res) => setTimeout(res, 150));
-  assert.equal(r.sent.length, 1, "no duplicate nudge: the late line names another steer");
-  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
-});
-
 // idea-3040: Mod33 (Claude lead in a one-chat pilot lane) reached 317k with 0 compactions and no 300k hard cap because
 // token-watch passed role:"lead" to isWorkWakeBlocked, which treats one-chat leads as paused/asleep.
 test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps at 300k, while asleep Squad still skips", async (t) => {
@@ -968,114 +731,28 @@ test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps
 
 // idea-3051: 80-turn lead rotation works for both classic and one-chat pilot leads (respecting idle/packet guards and
 // never double-triggering), while workers and Buddies at >= 80 turns are untouched.
-test("idea-3051 / idea-3850: turn-rotation is off by default (0); when explicitly set to 80, classic leads rotate at >= 80 turns while one-chat leads never do", async (t) => {
+test("r5 M5: turn-count rotation is removed — classic and one-chat leads at 80+ turns never rotate", async (t) => {
   const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
-  delete process.env.VS_LEAD_TURN_HANDOFF;
+  process.env.VS_LEAD_TURN_HANDOFF = "80";
   t.after(() => {
     if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF;
     else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
   });
-
-  // 0) Default (leadTurnHandoff unset -> 0): classic lead at 120 turns does NOT rotate.
-  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 0);
-  const defRoot = makeRoot();
-  const defHome = join(defRoot, "home");
-  const rDef = makeRunner();
-  const defLead = {
-    ...lead("rn-default-off-lead"),
+  const root = makeRoot();
+  const r = makeRunner();
+  const lead1 = {
+    ...lead("rn-classic-lead"),
     status: "idle",
     turns: 120,
     lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 40_000 },
   };
-  rDef.agents.set(defLead.id, defLead);
-  const wDef = startTokenWatcher({ runner: rDef, rootDir: defRoot, baseHome: defHome });
-  t.after(() => wDef.stop());
-  const cDef = await wDef.evaluate(defLead);
-  assert.equal(cDef.result?.stage, "none");
-  assert.equal(rDef.sent.length, 0);
-  assert.equal(rDef.created.length, 0);
-
-  // 1) Classic lead with explicit VS_LEAD_TURN_HANDOFF=80: 79 turns -> no trigger; 80 turns (no packet) -> write prompt; idle + packet -> turn-rotation successor.
-  const TURN_CAP = 80;
-  process.env.VS_LEAD_TURN_HANDOFF = String(TURN_CAP);
-  const classicRoot = makeRoot();
-  const classicHome = join(classicRoot, "home");
-  const rClassic = makeRunner();
-  const classicLead = {
-    ...lead("rn-classic-lead"),
-    status: "idle",
-    turns: TURN_CAP - 1,
-    lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 40_000 },
-  };
-  rClassic.agents.set(classicLead.id, classicLead);
-  const wClassic = startTokenWatcher({ runner: rClassic, rootDir: classicRoot, baseHome: classicHome });
-  t.after(() => wClassic.stop());
-
-  const c79 = await wClassic.evaluate(classicLead);
-  assert.equal(c79.result?.stage, "none");
-  assert.equal(rClassic.sent.length, 0);
-  assert.equal(rClassic.created.length, 0);
-
-  classicLead.turns = TURN_CAP;
-  const c80Prompt = await wClassic.evaluate(classicLead);
-  assert.equal(c80Prompt.result?.stage, "turn-rotation-prompt");
-  assert.equal(c80Prompt.result?.triggered, true);
-  assert.equal(rClassic.sent[0]?.text, WRITE_HANDOFF_PROMPT);
-  assert.equal(rClassic.created.length, 0);
-
-  const packetPath = getHandoffPacketPath("t", "l", classicHome);
-  mkdirSync(join(classicHome, "teams", "t"), { recursive: true });
-  writeFileSync(packetPath, "# Handoff packet\n", "utf8");
-  const c80Spawn = await wClassic.evaluate(rClassic.agents.get(classicLead.id));
-  assert.equal(c80Spawn.result?.stage, "turn-rotation");
-  assert.equal(c80Spawn.result?.triggered, true);
-  assert.equal(rClassic.created.length, 1);
-  assert.equal(rClassic.created[0].labels["vs.handoff-trigger"], "turn-rotation");
-  assert.equal(rClassic.agents.get(classicLead.id).labels[TURN_ROTATION_LABEL], "1");
-
-  // Re-evaluate -> guarded, no duplicate successor.
-  const c80Dup = await wClassic.evaluate(rClassic.agents.get(classicLead.id));
-  assert.equal(c80Dup.result?.stage, "turn-rotation");
-  assert.equal(c80Dup.result?.triggered, false);
-  assert.equal(rClassic.created.length, 1);
-
-  // 2) One-chat pilot lead (One Chat M3 owner decision): turn count NEVER rotates the lead, whether running or idle.
-  const pilotRoot = mkTmp();
-  writeFileSync(join(pilotRoot, "teams.json"), JSON.stringify({
-    teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L", controller: "one-chat" }] }],
-  }));
-  const rPilot = makeRunner();
-  const pilotLead = {
-    id: "rn-pilot-lead",
-    title: "★ L1",
-    provider: "claude",
-    status: "idle",
-    cwd: "/x",
-    turns: TURN_CAP - 1,
-    labels: { role: "lead", team: "t", lane: "l", ord: "1" },
-    lastUsage: { contextWindowUsedTokens: 35_000, inputTokens: 35_000 },
-  };
-  rPilot.agents.set(pilotLead.id, pilotLead);
-  const wPilot = startTokenWatcher({ runner: rPilot, rootDir: pilotRoot, baseHome: pilotRoot });
-  t.after(() => wPilot.stop());
-
-  const p79 = await wPilot.evaluate(pilotLead);
-  assert.equal(p79.result?.stage, "none");
-  assert.equal(rPilot.created.length, 0);
-
-  pilotLead.status = "running";
-  pilotLead.turns = TURN_CAP;
-  const p80Running = await wPilot.evaluate(pilotLead);
-  assert.equal(p80Running.result?.stage, "none");
-  assert.equal(p80Running.result?.triggered, false);
-  assert.equal(rPilot.created.length, 0);
-
-  pilotLead.status = "idle";
-  const p80Idle = await wPilot.evaluate(pilotLead);
-  assert.equal(p80Idle.result?.stage, "none");
-  assert.equal(p80Idle.result?.triggered, false);
-  assert.equal(rPilot.created.length, 0, "one-chat lead must never be swapped for length (turn count)");
-  assert.equal(rPilot.agents.get(pilotLead.id).labels[TURN_ROTATION_LABEL], undefined);
+  r.agents.set(lead1.id, lead1);
+  const w = startTokenWatcher({ runner: r, rootDir: root, baseHome: join(root, "home") });
+  t.after(() => w.stop());
+  const out = await w.evaluate(lead1);
+  assert.equal(out.result?.stage, "none");
+  assert.equal(r.sent.length, 0);
+  assert.equal(r.created.length, 0);
 });
 
 test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rotated or restarted", async (t) => {
@@ -1133,17 +810,17 @@ test("w21-restart-retry: cooldown-active clears restarted mark, does not loop du
   });
   t.after(() => w.stop());
 
-  const b = { ...buddy("rn-buddy-cd"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+  const b = { ...buddy("rn-buddy-cd"), labels: { role: "brainstorm", team: "t", lane: "l" } };
   r.agents.set(b.id, b);
 
   // Over cap during cooldown -> skipped, mark cleared, timer armed.
-  r.usage(b.id, 160_000);
+  r.usage(b.id, 260_000);
   await tick();
   assert.equal(calls.length, 1);
 
   // Additional usage events during the cooldown must NOT loop restartBuddy.
-  r.usage(b.id, 165_000);
-  r.usage(b.id, 170_000);
+  r.usage(b.id, 265_000);
+  r.usage(b.id, 270_000);
   await tick();
   assert.equal(calls.length, 1, "must not loop restartBuddy while cooldown timer is armed");
 
@@ -1153,7 +830,7 @@ test("w21-restart-retry: cooldown-active clears restarted mark, does not loop du
   assert.equal(calls.length, 2, "timer must retry once cooldown ends even with no new usage event");
 
   // Extra usage after successful restart must NOT restart twice.
-  r.usage(b.id, 180_000);
+  r.usage(b.id, 280_000);
   await tick();
   assert.equal(calls.length, 2, "must not restart twice after retry succeeds");
 });
@@ -1175,9 +852,9 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-arch"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-arch"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     b.archivedAt = new Date().toISOString();
@@ -1200,9 +877,9 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-repl"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-repl"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     b.labels["vs.restarted-into"] = "rn-b-new";
@@ -1228,9 +905,9 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-sleep"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-sleep"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     asleep = true;
@@ -1254,9 +931,9 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-mt"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-mt"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     inCooldown = false;
@@ -1283,9 +960,9 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
         return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
       },
     });
-    const b = { ...buddy("rn-b-stop"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-stop"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     w.stop();
@@ -1313,14 +990,14 @@ test("w21-restart-lows (1): restartBuddy throw or ok:false retries once after ba
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-throw-ok"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-throw-ok"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     await new Promise((res) => setTimeout(res, 120));
     assert.equal(calls.length, 2, "must retry once after throw");
-    r.usage(b.id, 170_000);
+    r.usage(b.id, 270_000);
     await tick();
     assert.equal(calls.length, 2, "must not restart again after retry succeeds");
   }
@@ -1344,14 +1021,14 @@ test("w21-restart-lows (1): restartBuddy throw or ok:false retries once after ba
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-fail2"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-fail2"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     await new Promise((res) => setTimeout(res, 120));
     assert.equal(calls.length, 2, "must retry once after ok:false");
-    r.usage(b.id, 175_000);
+    r.usage(b.id, 275_000);
     await new Promise((res) => setTimeout(res, 100));
     assert.equal(calls.length, 2, "must stop after the single retry");
     const retryWarns = warns.filter((m) => m.includes("rn-b-fail2") && /failed after retry/i.test(m));
@@ -1377,9 +1054,9 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-partial"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-partial"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await new Promise((res) => setTimeout(res, 120));
     assert.equal(calls.length, 1, "partial restart with newAgentId must be treated as done (no retry)");
   }
@@ -1399,9 +1076,9 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-dup1"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-dup1"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
-    r.usage(b.id, 160_000);
+    r.usage(b.id, 260_000);
     await tick();
     assert.equal(calls.length, 1);
     const other = { ...buddy("rn-b-dup2"), labels: { role: "brainstorm", team: "t", lane: "l" } };

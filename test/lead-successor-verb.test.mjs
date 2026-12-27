@@ -817,8 +817,8 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
     } finally { t.cleanup(); }
   }
 
-  // 2. MCP allowed when VS asked (handoff-nudged) or latest compaction failed (vs.compact-outcome)
-  for (const labels of [{ "handoff-nudged": "1" }, { "vs.compact-outcome": "still-over" }]) {
+  // 2. MCP allowed when VS asked (handoff-write-prompted) or latest compaction failed (vs.compact-outcome)
+  for (const labels of [{ "handoff-write-prompted": "1" }, { "vs.compact-outcome": "still-over" }]) {
     const t = setup({ callerRole: "lead", callerId: "rn-lead" });
     try {
       Object.assign(t.agents.get("rn-lead").labels, labels);

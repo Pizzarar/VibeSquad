@@ -58,7 +58,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "turn_done" },
     { type: "input", text: "Resume interrupted work", resume: true },
     { type: "input", text: "Background work completed", owner: true, origin: "bg-wake" },
-    { type: "input", text: "Watch w-abcdef12 complete", owner: true, serverPing: true },
+    { type: "input", text: "Watch w-abcdef12 complete", serverPing: true },
     { type: "input", text: "Watch w-abcdef12 complete", owner: true },
     { type: "output", text: "```vs:decision\nsummary: Review these changes?\ndo: Approve\n```" },
   ].map((event, seq) => ({ ...event, seq, ts: 1700000000000 + seq }));
@@ -126,7 +126,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await work.press("Enter");
     assert.equal(await work.getAttribute("aria-expanded"), "false");
     const watchBubbles = chat.locator(".tl-user").filter({ hasText: "Watch w-abcdef12 complete" });
-    assert.equal(await watchBubbles.count(), 1);
+    assert.equal(await watchBubbles.count(), 1, "owner row quoting a Watch header stays visible (marks only, never wording)");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     assert.ok((await fold.boundingBox()).height >= 24);
 
@@ -142,7 +142,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     assert.ok(await chat.getByText("Resume interrupted work").isVisible());
     assert.ok(await chat.getByText("Background work completed").isVisible());
     assert.equal(await watchBubbles.count(), 2);
-    assert.ok(await watchBubbles.filter({ hasText: "server" }).isVisible());
+    assert.equal(await watchBubbles.filter({ hasText: "server" }).count(), 1, "only the serverPing row is labeled server");
     await page.screenshot({ path: join(shots, "overlord-expanded.png") });
     await fold.press("Space");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");

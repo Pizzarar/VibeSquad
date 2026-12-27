@@ -28,6 +28,7 @@ import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mj
 import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-override.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { checkBuddyRestartSpike } from "./usage-lifecycle.mjs";
+import { isOwnerInputRow } from "./input-provenance.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -363,23 +364,46 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
   const list = Array.isArray(events) ? events : [];
   let lastSeq = afterSeq;
   let pending = []; // { seq, text } owner inputs not yet answered
-  let turnHadOwner = false;
+  const queued = []; // seqs logged with ownTurn:true while a turn was open; delivered only by inputs-consumed
+  let turnOpen = false;
+  let activeOwnerSeqs = new Set(); // owner input seqs delivered in the currently open turn
   let turnErrored = false;
   for (const e of list) {
     if (!e || typeof e !== "object") continue;
     const seq = Number(e.seq);
     if (Number.isFinite(seq)) lastSeq = Math.max(lastSeq, seq);
-    if (e.type === "input" && e.owner === true && typeof e.text === "string" && e.text.trim()) {
-      pending.push({ seq, text: e.text.trim() });
-      turnHadOwner = true;
+    if (e.type === "status" && e.status === "running") {
+      turnOpen = true;
+      turnErrored = false; // a new turn starts: an error before it (e.g. a failed spawn) is not this turn's
+    } else if (e.type === "input") {
+      if (isOwnerInputRow(e) && typeof e.text === "string" && e.text.trim()) {
+        pending.push({ seq, text: e.text.trim() });
+        if (e.ownTurn === true && turnOpen) {
+          queued.push(seq);
+        } else {
+          turnOpen = true;
+          activeOwnerSeqs.add(seq);
+        }
+      } else if (e.ownTurn !== true) {
+        turnOpen = true;
+      }
+    } else if (e.type === "inputs-consumed") {
+      const done = queued.filter((qSeq) => !Number.isSafeInteger(e.upTo) || qSeq <= e.upTo);
+      for (const qSeq of done) {
+        queued.splice(queued.indexOf(qSeq), 1);
+        if (e.how !== "dropped" && e.how !== "failed") activeOwnerSeqs.add(qSeq);
+      }
     } else if (e.type === "error") {
       turnErrored = true;
-    } else if (e.type === "status" && e.status === "running") {
-      turnErrored = false; // a new turn starts: an error before it (e.g. a failed spawn) is not this turn's
     } else if (e.type === "turn_done") {
       const completed = !turnErrored && !/cancel|error/i.test(String(e.stopReason ?? ""));
-      if (completed && turnHadOwner) pending = [];
-      turnHadOwner = false;
+      if (completed && activeOwnerSeqs.size > 0) {
+        let upTo = -Infinity;
+        for (const s of activeOwnerSeqs) if (Number.isFinite(s) && s > upTo) upTo = s;
+        pending = pending.filter((p) => !activeOwnerSeqs.has(p.seq) && (queued.includes(p.seq) || !(p.seq <= upTo)));
+      }
+      activeOwnerSeqs = new Set();
+      turnOpen = false;
       turnErrored = false;
     }
   }
@@ -416,7 +440,7 @@ export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, sum
         ]),
     `- To find your current lead for handoff: run \`vs who lead\`.`,
     `- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (\`vs --help\`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section.`,
-    `- At >=80k context tokens, update the brief now. At the hard limit VibeSquad retires you; the next click on the pin starts a fresh Brainstorm from the brief.`,
+    `- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VibeSquad restarts you from the brief.`,
     ...(vibeMode ? [VIBE_HEARTBEAT_LINE] : []),
     ...(hubTeams ? HUB_BOOT_RULES : []),
     `- Latest plan file: \`${latestPlan}\``,
@@ -1191,6 +1215,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: owner message carried to the successor chars=${carry.text.length}` });
       } catch {}
     }
+    const effectivePendingPrompt = pendingPrompt.trim() ? pendingPrompt : carry.text;
     // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
     // briefs with any recorded decision keep the plain boot.
     const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
@@ -1205,7 +1230,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       buddyName: newTitle,
       summaryContent: summary.content,
       latestPlan,
-      pendingPrompt: pendingPrompt.trim() ? pendingPrompt : carry.text,
+      pendingPrompt: effectivePendingPrompt,
       vibeMode: effectiveCrunch(bootTeam, bootLane?.id || resolved.laneId || laneId),
       autoRetire: reason.startsWith("auto"),
     });
@@ -1244,6 +1269,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           },
           ...(oldAgent?.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
           initialPrompt,
+          ...(effectivePendingPrompt.trim() ? {} : { serverPing: true }),
           labels: newLabels,
           // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
           env: { VS_ROLE: "brainstorm", ...(newLabels.profile ? { VS_PROFILE: newLabels.profile } : {}), ...(hasCallerOverride ? { VS_PROFILE_OVERRIDE: "1" } : {}), VS_LANE: laneId, VS_TEAM: teamId, VS_BRIEF_INLINE: "1" },

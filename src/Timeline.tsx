@@ -2,6 +2,7 @@ import { ConferenceLaunchCard, ConferenceLaunchContext } from "./ConferenceLaunc
 import { parseConferenceLaunch } from "./conferenceLaunch";
 import { Component, createContext, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PaseoAgentTimelineEvent, TimelineInputProvenance } from "./agentTypes";
+import { inputSender } from "../server/input-provenance.mjs";
 import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
 import { fileActionItems, usePaneGuard } from "./ChatFileActions";
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
@@ -1087,12 +1088,9 @@ function onMessageClick(ev: React.MouseEvent<HTMLElement>, onSelect?: () => void
 
 export function agentTrafficSender({ item }: Entry): string | undefined {
   if (item?.type !== "user_message") return;
-  const { owner, senderId, origin, resume, serverPing }: TimelineInputProvenance = item;
-  if (typeof senderId === "string" && senderId) return senderId;
-  if (serverPing === true) return "server";
-  if (typeof origin === "string" && origin) return origin;
-  if (resume === true) return "Runner";
-  if (owner === false) return "server";
+  const s = inputSender(item as TimelineInputProvenance & { text?: string });
+  if (s === "owner") return;
+  return s === "resume" ? "Runner" : s;
 }
 
 type BackstagePromptInfo = { key: string; sender: string; text: string | null };

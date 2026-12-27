@@ -21,6 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
+import { isOwnerInputRow } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
@@ -1296,7 +1297,7 @@ export class Runner {
     return res;
   }
 
-  create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
+  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, serverPing, senderId }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
@@ -1340,7 +1341,9 @@ export class Runner {
       this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
     });
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
-    if (prompt) this.store.append(id, 'input', { text: prompt });
+    const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
+    if (serverPing === true) createProvenance.serverPing = true;
+    if (prompt) this._appendInput(id, prompt, [], {}, createProvenance);
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
       id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
@@ -2640,7 +2643,7 @@ export class Runner {
     return {
       spec: { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, ...(resumable ? { resume: sessionId } : {}) },
       text: inputs.map((e) => e.text).join('\n\n'),
-      owner: inputs.some((e) => e.owner === true),
+      owner: inputs.some((e) => isOwnerInputRow({ ...e, type: 'input' })),
       ts: inputs[0].ts ?? 0,
       supersededBy,
     };
@@ -2694,7 +2697,7 @@ export class Runner {
     return {
       items: own.map((p) => ({ text: p.text, seq: p.seq, own: true })),
       upTo: Math.max(...own.map((p) => p.seq)),
-      owner: own.some((p) => p.owner === true),
+      owner: own.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
     };
   }
@@ -3324,14 +3327,15 @@ export class Runner {
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id);
-    const owner = opts.owner === true;
+    const isServerPing = provenance.serverPing === true;
+    const owner = !isServerPing && opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
     if (queued) {
       // idea-869: a text joining a job that tracks its inputs (_turnJob) is owed to that job's turn: tagged, and the job's upTo moves.
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
-      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
+      const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
       queued.needsTurn = true; // a create without a prompt now has one
@@ -3357,7 +3361,7 @@ export class Runner {
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
-    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
+    const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -3385,6 +3389,20 @@ export class Runner {
   // 'idle' (no open turn), 'turn-ending' (the adapter has no turn left to join, e.g. after an interrupt). Joined -> { queued:
   // false, delivered: true, steer: true }. An ACP adapter cannot inject into a running prompt: the steer rides along with the
   // next real prompt if one is queued, else the adapter drops it when the turn ends (a `steer_dropped` event in the log).
+  // H3: single write rule for input rows — a row is either serverPing or owner, never both.
+  _appendInput(id, text, images, opts, provenance, extra = {}) {
+    const isServerPing = provenance.serverPing === true;
+    const isOwner = !isServerPing && opts.owner === true;
+    const ownerField = isOwner ? { owner: true } : !isServerPing && opts.owner === false ? { owner: false } : {};
+    return this.store.append(id, 'input', {
+      text,
+      ...(images.length ? { images: images.length } : {}),
+      ...ownerField,
+      ...extra,
+      ...provenance,
+    });
+  }
+
   _sendSteerOnly(id, text, opts, provenance) {
     const drop = (reason) => ({ queued: false, delivered: false, reason });
     const live = this.live.get(id);
@@ -3396,7 +3414,7 @@ export class Runner {
     if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return drop('turn-ending');
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
-    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(opts.owner === false ? { owner: false } : {}), steerOnly: true, ...provenance }).seq;
+    const input = this._appendInput(id, text, images, { owner: opts.owner === false ? false : undefined }, provenance, { steerOnly: true }).seq;
     let joined;
     try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });

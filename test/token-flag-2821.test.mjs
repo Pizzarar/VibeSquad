@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { TOKEN_FLAG_REASONS, tokenFlagClearOps, tokenFlagClearPatch } from "../server/token-flag.mjs";
 import { LogStore } from "../runner/log.mjs";
 import { Runner } from "../runner/runner.mjs";
-import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, scheduleTokenFlagSweep, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
+import { SOFT_FLAG_REASON, createLeadHandoffCoordinator, scheduleTokenFlagSweep, sweepStaleTokenFlags } from "../server/lead-handoff.mjs";
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings.mjs";
 
@@ -256,16 +256,16 @@ test("a live lead at 100k still gets its nudge, with no owner needs-you; an olde
     });
     const thresholds = { flagTokens: 100_000, autoHandoffTokens: 250_000, hardCapTokens: 300_000 };
     const r = await coord.evaluateLead(lead, { usedTokens: 120_000, thresholds });
-    assert.equal(r.stage, "flag-150");
-    assert.equal(r.triggered, true);
-    assert.deepEqual(sent, [{ id: "rn-lead", text: SOFT_FLAG_NUDGE }]);
-    assert.equal(lead.labels["handoff-nudged"], "1");
-    assert.equal(lead.labels["needs-you"], "", "the flag never sets an owner needs-you; the older build's one is cleared");
+    assert.equal(r.stage, "none");
+    assert.equal(r.triggered, false);
+    assert.deepEqual(sent, [], "Hub80: no 150k wrap-up nudge");
+    assert.equal(lead.labels["handoff-nudged"], undefined);
+    assert.equal(lead.labels["needs-you"], "", "the older build's token flag is cleared");
     assert.equal(lead.labels["needs-you-reason"], "");
     assert.equal(lead.labels["needs-you-at"], "");
     // Once only.
     assert.equal((await coord.evaluateLead(lead, { usedTokens: 130_000, thresholds })).triggered, false);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 0);
     // A live lead's owner ask is never touched.
     await coord.evaluateLead(owner, { usedTokens: 120_000, thresholds });
     assert.equal(owner.labels["needs-you"], "pick a schema");
@@ -428,16 +428,16 @@ function raceCoordinator(t, runner, extra = {}) {
 }
 const leadSnapshot = (labelsOf) => ({ id: "rn-lead", status: "idle", provider: "claude", model: "claude-opus-5-5", labels: { ...labelsOf("rn-lead") } });
 
-test("rn-a6a3155179e6 M: evaluateLead's leftover clear: an owner ask set after the snapshot survives the clear and the 100k nudge write", async (t) => {
+test("rn-a6a3155179e6 M: evaluateLead's leftover clear: an owner ask set after the snapshot survives the clear (no 100k nudge write)", async (t) => {
   const { runner, labelsOf } = realRunner(t, { "rn-lead": LEAD_LABELS });
   const { coord, sent } = raceCoordinator(t, runner);
   const snap = leadSnapshot(labelsOf); // read with the token flag ...
   runner.updateMeta("rn-lead", { labels: OWNER_ASK }); // ... then the owner asks before the evaluation writes
   const r = await coord.evaluateLead(snap, { usedTokens: 120_000, thresholds: THRESHOLDS });
-  assert.equal(r.stage, "flag-150");
-  assert.deepEqual(sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
-  assert.equal(labelsOf("rn-lead")["handoff-nudged"], "1");
-  assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(OWNER_ASK), "neither the clear nor the stage write (from the snapshot) touched the ask");
+  assert.equal(r.stage, "none");
+  assert.deepEqual(sent, []);
+  assert.equal(labelsOf("rn-lead")["handoff-nudged"], undefined);
+  assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(OWNER_ASK), "the clear never touched the ask");
   // No race: the same evaluation clears the flag.
   const { runner: r2, labelsOf: l2 } = realRunner(t, { "rn-lead": LEAD_LABELS });
   const { coord: c2 } = raceCoordinator(t, r2);
@@ -574,14 +574,14 @@ test("rn-cdfd29d5ddee M2: a snapshot label write never regresses an owner snooze
   const { runner, labelsOf } = realRunner(t, { "rn-lead": card });
   const { coord, sent } = raceCoordinator(t, runner);
   const snap = leadSnapshot(labelsOf);
-  // ... then the owner snoozes it before the 100k nudge write (which re-sends the snapshot's labels).
+  // ... then the owner snoozes it before the 250k prompt write (which re-sends the snapshot's labels).
   const until = "2026-12-20T15:00:00.000Z";
   runner.updateMeta("rn-lead", { labels: { "needs-you-until": until, [LEGACY_NEEDS_UNTIL]: until } });
-  const r = await coord.evaluateLead(snap, { usedTokens: 120_000, thresholds: THRESHOLDS });
-  assert.equal(r.stage, "flag-150");
-  assert.deepEqual(sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  const r = await coord.evaluateLead(snap, { usedTokens: 260_000, thresholds: THRESHOLDS });
+  assert.equal(r.stage, "prompt-250");
+  assert.equal(sent.length, 1);
   const l = labelsOf("rn-lead");
-  assert.equal(l["handoff-nudged"], "1", "the snapshot write landed");
+  assert.equal(l["handoff-write-prompted"], "1", "the snapshot write landed");
   assert.equal(l["needs-you-until"], until, "the newer snooze survived");
   assert.equal(l[LEGACY_NEEDS_UNTIL], until, "the newer legacy snooze survived");
   assert.deepEqual(askOf(l), askOf(OWNER_ASK));
@@ -862,7 +862,7 @@ test("rn-1a3f39c65dcf M: a lead retired during the leftover clear is never resur
 });
 
 test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own keys, pinned on role + archived + stamp", async (t) => {
-  for (const [used, stamp] of [[120_000, "handoff-nudged"], [260_000, "handoff-write-prompted"], [310_000, "handoff-hard-300"]]) {
+  for (const [used, stamp] of [[260_000, "handoff-write-prompted"], [310_000, "handoff-hard-300"]]) {
     const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
     const ops = [];
     const setCalls = [];
@@ -884,16 +884,20 @@ test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own ke
   }
 });
 
-test("rn-1a3f39c65dcf M: two coordinators racing the same 100k crossing nudge once (the stamp pin)", async (t) => {
-  const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+test("rn-1a3f39c65dcf M: 250k prompt stamps once; second stale-snapshot evaluation refuses via CAS", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const a = raceCoordinator(t, runner);
   const b = raceCoordinator(t, runner);
-  const lead = () => ({ id: "rn-lead", status: "idle", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+  const lead = () => ({ id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const s1 = lead();
-  const s2 = lead(); // both read before either writes
-  await a.coord.evaluateLead(s1, { usedTokens: 120_000, thresholds: THRESHOLDS });
-  await b.coord.evaluateLead(s2, { usedTokens: 120_000, thresholds: THRESHOLDS });
-  assert.equal(a.sent.length + b.sent.length, 1);
+  const s2 = lead(); // stale snapshot read before `a` writes
+  await a.coord.evaluateLead(s1, { usedTokens: 260_000, thresholds: THRESHOLDS });
+  assert.equal(labelsOf("rn-lead")["handoff-write-prompted"], "1", "stamp written on first 250k evaluation");
+  assert.equal(a.sent.length, 1);
+  // Stale-snapshot CAS refuses writing the stamp a second time.
+  const r2 = await b.coord.evaluateLead(s2, { usedTokens: 260_000, thresholds: THRESHOLDS });
+  assert.equal(r2.stage, "changed");
+  assert.equal(b.cas.at(-1), false);
 });
 
 test("rn-1a3f39c65dcf M: retire writes send only the retire keys (a stale snapshot never reverts a stamp set since)", async (t) => {

@@ -71,24 +71,21 @@ const needsYou = (m: Member) => m.attention && m.attention.tone !== "finished";
 export function BrainstormCtxPill({ agent, team }: { agent: PaseoAgent; team?: TeamDef }) {
   if (!isBrainstormAgent(agent)) return null;
   const used = brainstormUsedTokens(agent);
-  const { warnTokens, restartTokens } = getBrainstormThresholds(team ?? teamForAgent(agent).team);
+  const { restartTokens } = getBrainstormThresholds(team ?? teamForAgent(agent).team);
   const usedK = Math.round(used / 1000);
   const restartK = Math.round(restartTokens / 1000);
-  const warnK = Math.round(warnTokens / 1000);
   const pct = Math.min(100, Math.max(0, (used / Math.max(1, restartTokens)) * 100));
-  const warnPct = Math.min(100, Math.max(0, (warnTokens / Math.max(1, restartTokens)) * 100));
-  const tone = used >= restartTokens ? "red" : used >= warnTokens ? "amber" : "ok";
+  const tone = used >= restartTokens ? "red" : "ok";
   return (
     <div
       className={`brainstorm-ctx-pill tone-${tone}`}
-      title={`Brainstorm context: ${usedK}k / ${restartK}k tok (warn at ${warnK}k, auto-restart at ${restartK}k)`}
+      title={`Brainstorm context: ${usedK}k / ${restartK}k tok (auto-restart at ${restartK}k)`}
     >
       <span className="brainstorm-ctx-readout">
         {usedK}k / {restartK}k tok
       </span>
       <span className="brainstorm-ctx-track">
         <i className={`brainstorm-ctx-fill tone-${tone}`} style={{ width: `${pct}%` }} />
-        <span className="brainstorm-ctx-marker" style={{ left: `${warnPct}%` }} title={`Warn threshold (${warnK}k)`} />
       </span>
     </div>
   );

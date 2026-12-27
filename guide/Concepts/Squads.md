@@ -86,7 +86,7 @@ Cut the plan into pieces small enough that one Lead can finish a piece in about 
 This is for Leads and Buddies.
 
 - **Aim for 100k.** Plan the piece so you are done around here.
-- **Be out by 150k.** Past this, hand off. A fresh Lead or Buddy starts from a short note.
+- **Compact in place at 150k.** Leads and Buddies compact in place where supported; automatic handoff/restart only kicks in at 250k.
 - **Never past 200k.** This is the hard ceiling.
 
 Split up front, and hand off anyway if a chat runs long. The full steps are in [Handoff](Handoff.md).

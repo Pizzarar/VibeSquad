@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY, BRAINSTORM_NOTE_BODY, SHARED_NOTE_PREFIX } from "../server/profiles.mjs";
 import { STANDING_RULES } from "../server/lessons.mjs";
-import { SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT } from "../server/lead-handoff.mjs";
+import { WRITE_HANDOFF_PROMPT } from "../server/lead-handoff.mjs";
 import { validateJudgment, readJudgmentInput, MAX_JUDGMENT_LINES } from "../cli/vs.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -44,7 +44,7 @@ test("audit: no injected prompt/rule/steer source tells an agent to edit a packe
     "cli/vs.mjs": read("cli/vs.mjs"),
     "profiles-pack.json": read("docs/profiles/vibesquad-profiles-pack.json"),
     "profile notes": [flat(SHARED_NOTE_PREFIX), flat(LEAD_NOTE_BODY), flat(BRAINSTORM_NOTE_BODY), ...DEFAULT_PACK_PROFILES.map((p) => p.notes || "")].join("\n"),
-    steers: `${SOFT_FLAG_NUDGE}\n${WRITE_HANDOFF_PROMPT}`,
+    steers: WRITE_HANDOFF_PROMPT,
     "STANDING_RULES": STANDING_RULES.join("\n"),
   };
   for (const f of ["docs/LEAD_RULES.md", "docs/WORKFLOWS.md"]) if (existsSync(join(ROOT, f))) sources[f] = read(f);
@@ -77,7 +77,6 @@ test("audit positive control: catches planted bad phrases, allows the vs verb ph
 });
 
 test("rule text is reworded and the standing rule is present", () => {
-  assert.match(SOFT_FLAG_NUDGE, /vs handoff --judgment-file/);
   assert.match(WRITE_HANDOFF_PROMPT, /--judgment-file/);
   assert.match(read("server/hooks/agent-duties.ts"), /vs handoff --judgment-file <file>` \(or `--judgment -`\)/);
   const rule = "Never hand-edit files under ~/.vibesquad (handoff packets, teams, logs, marks); use the vs verb (vs handoff --judgment-file/--judgment -, vs log, vs inbox, vs task).";

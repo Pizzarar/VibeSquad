@@ -14,6 +14,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runne
 import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
+import { inputSender } from "../input-provenance.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE, formatStderrTail } from "../../runner/provider-errors.mjs";
 import { pidAlive, WORKTREE_CLEANUP_BUSY, worktreeLogDirs } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
@@ -741,7 +742,10 @@ export function toTimeline(events, opts = {}) {
   let errSinceInput = false;
   let lostOwner; // owner of a turn cut by status: "lost", inherited by a following resume: true Continue input
   const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
-  const whoOf = (e) => (e.serverPing === true ? "server" : e.resume === true ? (lostOwner ?? "resume") : e.owner === true ? "owner" : e.senderId || e.origin || (e.owner === false ? "server" : "owner"));
+  const whoOf = (e) => {
+    const s = inputSender(e);
+    return s === "resume" ? (lostOwner ?? "resume") : s;
+  };
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
@@ -1709,7 +1713,7 @@ export class RunnerBackend {
     return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
-  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal } = {}) {
+  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing } = {}) {
     // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
     // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
     // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
@@ -1892,6 +1896,7 @@ export class RunnerBackend {
           model: config.model,
           cwd: config.cwd,
           ...(seat ? { [SEAT_PROMPT_FIELD]: seatPrompt } : { prompt: initialPrompt || prompt || undefined }),
+          ...(!seat && serverPing === true && !caller ? { serverPing: true } : {}),
           systemPrompt,
           meta,
           }, as);

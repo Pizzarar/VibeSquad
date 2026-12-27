@@ -7,7 +7,7 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
-import { COMPACT_COUNT_LABEL, compactPending } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, compactPending, parseCompactAttempt } from "./compact-crossing.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
@@ -355,7 +355,10 @@ export function createCompactor({
       return { applied: r?.applied === true };
     };
     try {
-      const wrote = await writeLabels({ ...(patch ?? {}), [COMPACTED_AT_LABEL]: new Date().toISOString() });
+      const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
+      const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
+      const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
+      const wrote = await writeLabels({ ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt });
       if (!wrote.applied) {
         tried.delete(id);
         return { outcome: "skipped", reason: "role-changed" };

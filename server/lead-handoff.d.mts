@@ -61,11 +61,8 @@ export function checkCompactSummaryMisses(opts?: { summary?: string | null; reco
 export function compactMissMetric(opts: { id: string; provider?: string; count: number; result: any }): string;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
-export const LEAD_TURN_HANDOFF_DEFAULT: number;
-export const TURN_ROTATION_LABEL: string;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
-export const SOFT_FLAG_NUDGE: string;
 export const WRITE_HANDOFF_PROMPT: string;
 export const TAKEOVER_CONFIRM_INSTRUCTION: string;
 /** idea-1077: the profile a failed-over agent was meant to run (lead successor or quota respawn). */
@@ -88,6 +85,7 @@ export function resolveTeamAndLane(
 export function parseLeadOrd(lead: any): number;
 export function leadUsedTokens(lead: any, overrideTokens?: number): number;
 export function leadTurns(lead: any, overrideTurns?: number): number;
+export function isAgentNotFoundError(err: unknown): boolean;
 export function isStalePredecessor(
   lead: any,
   opts?: { now?: number; staleMs?: number },
@@ -133,6 +131,7 @@ export function buildSuccessorPrompt(opts: {
   oldLead: any;
   oldTitle: string;
   trigger: string;
+  reason?: string;
   packetPath: string;
   packetContent: string;
   summaryPath: string;
@@ -161,10 +160,8 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
   getPendingTakeover(successorId: string): any;
   deletedHeartbeats: string[];
   state: {
-    flagged150: Set<string>;
     writePrompted250: Set<string>;
     autoHandedOff250: Set<string>;
-    turnRotated: Set<string>;
     forced300: Set<string>;
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;

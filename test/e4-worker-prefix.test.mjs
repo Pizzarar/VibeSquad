@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "e295ceee125f3f9fff1ca52b75fd0f669e908025994bcffb7814e19ebbb803e6"); // content-rules + rules-next merge: combines content-rules B4 (d2bb35d8: CONTENT_GUARD_NOTE on 7 worker profiles) and rules-next (c6c6568c: LEAD_NOTE_BODY wording + VS/game rule gating). Before: d2bb35d80c65cee6c9efbd5f6099875c2eea6727c8dfedc10c6c87e1818392a7 (content-rules) / c6c6568c0fc17809a7a36b42e816a01492ebce8d13d04195878ee531e8a2a400 (rules-next)
+  assert.equal(hash.digest("hex"), "3e670dbc9a00e95b47d7591ed5732819e2bf04e107515e07956193884ae570a1"); // hub-false-hold r6: replaced >=80k tokens line in BRAINSTORM_PACK with compact-in-place line. Before: e295ceee125f3f9fff1ca52b75fd0f669e908025994bcffb7814e19ebbb803e6 (content-rules + rules-next merge)
 });
 
 const eligible = {

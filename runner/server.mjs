@@ -347,7 +347,15 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
             seat = true;
           }
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
-          if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
+          if (isAgent) {
+            b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
+            b.senderId = caller.id;
+            delete b.serverPing;
+            delete b.owner;
+          } else {
+            b.serverPing = b.serverPing === true;
+            delete b.owner;
+          }
           const model = b.meta?.model ?? b.model;
           const pool = budgetPool(b.provider, model);
           if (pool) await checkBudget(pool, runner.budgetHome, model);
