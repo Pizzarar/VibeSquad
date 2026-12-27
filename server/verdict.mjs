@@ -105,12 +105,15 @@ const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t
 // `-over`, `-back`) exempt a hyphenated Fail-* prose/heading from being a FAIL attempt, so `FAIL-high: ...`, `FAIL-H/M/L`,
 // and `FAIL-Closed: ...` still block. Consume 1–3 emphasis chars atomically (`{1,3}(?!...)`) so `**FAIL**-closed` and
 // `***FAIL***-closed` cannot backtrack and leave a trailing `*` as the word boundary.
+// idea-3906 (Solid506 M1): the fallback branch only refuses an emphasis marker when it is immediately followed by an exempt
+// lowercase compound (`***FAIL***-closed`); malformed/mixed runs (`FAIL*1`, `**FAIL**_x`, `FAIL****:`, `_**FAIL**_`) still block.
+const EMPH_RUN = `[${EMPHASIS_CHARS.map(reEsc).join("")}]+`;
 const EMPH_MARK_ATOMIC = `(?:${EMPHASIS_CHARS.map((c) => { const e = reEsc(c); return `${e}{1,3}(?!${e})`; }).join("|")})`;
 const FAIL_COMPOUND_RE = "-(?:closed|safe|open|fast|soft|over|back)(?![A-Za-z0-9_])";
 const NOT_WORD_OR_HYPHEN_COMPOUND = `(?![A-Za-z0-9_]|${FAIL_COMPOUND_RE})`;
-const FAIL_END = `(?:${EMPH_MARK_ATOMIC}${NOT_WORD_OR_HYPHEN_COMPOUND}|(?!${EMPH_MARK})${NOT_WORD_OR_HYPHEN_COMPOUND})`;
+const FAIL_END = `(?:${EMPH_MARK_ATOMIC}${NOT_WORD_OR_HYPHEN_COMPOUND}|(?!${EMPH_MARK_ATOMIC}${FAIL_COMPOUND_RE})${NOT_WORD_OR_HYPHEN_COMPOUND})`;
 const verdictPrefixCi = (mark) => `(?:${mark}[ \\t]*)?(?:${ci("verdict")}[ \\t]*:[ \\t]*(?:${mark}[ \\t]*)?)?`;
-const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefixCi(EMPH_MARK) + ci("fail") + FAIL_END);
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefixCi(EMPH_RUN) + ci("fail") + FAIL_END);
 // idea-3627/3558: behind a markdown lead (LEAD_SRC, non-empty) a FAIL is an attempt when it is verdict-shaped: after a
 // `VERDICT:` label, or followed by counts, a key=value count, a letter severity and sha, a sha, or nothing. A findings
 // bullet such as `- fail-closed when ...` stays prose.

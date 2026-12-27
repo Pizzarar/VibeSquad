@@ -109,13 +109,42 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "FAIL-Closed: missing check",
     "### Verdict: FAIL-high: auth bypass",
     "### Verdict: FAIL-Closed: missing check",
+    // idea-3906 (Solid506 M1): emphasis markers followed by non-compound chars or >3/mixed markers still block.
+    "FAIL*1",
+    "**FAIL**1",
+    "**FAIL**_x",
+    "FAIL****:",
+    "Verdict: FAIL*x",
+    "_**FAIL**_",
+    "__**FAIL**__",
+    "****FAIL****",
+    "FAIL****-closed",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
     assert.equal(untypedFailLine(mixed), line, line);
     assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line}`, line);
     assert.equal(reportsFailure(mixed), true, line);
+    assert.equal(reportsFailure(line), true, line);
   }
+});
+
+test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no ReDoS)", () => {
+  const starRun = "*".repeat(50_000);
+  const underRun = "_".repeat(50_000);
+  const inputs = [
+    `FAIL${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `${starRun}FAIL${starRun}-closed\nPASS 0/1/3 ${TIP}`,
+    `${underRun}FAIL${underRun}x\nPASS 0/1/3 ${TIP}`,
+    `VERDICT: ${"*_".repeat(25_000)}x\nPASS 0/1/3 ${TIP}`,
+  ];
+  const t0 = performance.now();
+  for (const s of inputs) {
+    reviewVerdict(s);
+    reportsFailure(s);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `expected linear runtime (<500ms), got ${elapsedMs.toFixed(1)}ms`);
 });
 
 test("no-verdict-label: authoritative item.final or empty item.verdictLine ignores a digest-synthesized FAIL in item.report", () => {

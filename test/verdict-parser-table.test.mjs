@@ -84,6 +84,15 @@ const TABLE = [
   ["untyped FAIL-high blocks a PASS", "FAIL-high: auth bypass\nPASS 0/1/3 abc1234", "none"],
   ["untyped FAIL-H/M/L blocks a PASS", "FAIL-H/M/L\nPASS 0/1/3 abc1234", "none"],
   ["untyped FAIL-Closed capitalized blocks a PASS", "FAIL-Closed: missing check\nPASS 0/1/3 abc1234", "none"],
+  // idea-3906 (Solid506 M1): malformed/mixed emphasis markers still block beside a typed PASS.
+  ["FAIL*1 blocks a PASS", "FAIL*1\nPASS 0/1/3 abc1234", "none"],
+  ["**FAIL**1 blocks a PASS", "**FAIL**1\nPASS 0/1/3 abc1234", "none"],
+  ["**FAIL**_x blocks a PASS", "**FAIL**_x\nPASS 0/1/3 abc1234", "none"],
+  ["FAIL****: blocks a PASS", "FAIL****:\nPASS 0/1/3 abc1234", "none"],
+  ["Verdict: FAIL*x blocks a PASS", "Verdict: FAIL*x\nPASS 0/1/3 abc1234", "none"],
+  ["_**FAIL**_ blocks a PASS", "_**FAIL**_\nPASS 0/1/3 abc1234", "none"],
+  ["__**FAIL**__ blocks a PASS", "__**FAIL**__\nPASS 0/1/3 abc1234", "none"],
+  ["****FAIL**** blocks a PASS", "****FAIL****\nPASS 0/1/3 abc1234", "none"],
   // 3220: glued to prose.
   ["glued PASS stays no verdict", "...the last assertion.PASS 0/1/1 abc1234", "none"],
   ["glued FAIL blocks a PASS", "PASS 0/0/0 abc1234\n...the last assertion.FAIL 0/1/1 abc1234", "none"],
