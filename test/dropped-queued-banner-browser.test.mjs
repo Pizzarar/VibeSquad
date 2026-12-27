@@ -52,7 +52,7 @@ function renderBannerMarkup(items) {
     .join("");
   return `
     <div class="dropped-queued-banner warning-banner" data-testid="dropped-queued-banner" role="alert">
-      <div class="dropped-queued-inner">
+      <div>
         <strong>${esc(heading)}</strong>
         <div class="dropped-queued-list">${rows}</div>
       </div>
