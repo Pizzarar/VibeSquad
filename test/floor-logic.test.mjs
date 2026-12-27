@@ -22,6 +22,7 @@ import {
   diffStateSignatures,
   evaluateUnitTruth,
   formatAccountFuelLine,
+  formatLastActiveLabel,
   formatStartedLabel,
   formatSyncAge,
   indexHistoryUnits,
@@ -807,7 +808,7 @@ test("multi-step own job orders filled bars before active so Step X/Y always agr
   assert.equal(doneCount, 2);
   // Done bars come FIRST, then active, then pending.
   assert.deepEqual(card.chunks.map((c) => c.state), ["done", "done", "now", "pending"]);
-  assert.equal(card.stepText, "Step 3/4");
+  assert.equal(card.stepText, "2 done · 2 left");
 });
 
 test("unblock rows use Waiting for you and Paused honestly instead of false FAILED", () => {
@@ -2460,15 +2461,15 @@ test("round 7 backlog counts: 176-piece row with 73 done shows counts, omits raw
   assert.ok(bigInspChunks.length <= 3, `tile inspector must not draw 176 slivers, got ${bigInspChunks.length}`);
   assert.equal(bigInspChunks.reduce((sum, ch) => sum + (ch.weight ?? 1), 0), 176);
 
-  // 12 pieces, 5 done, plain activity wording "Running tests" -> keeps "Step 6/12" and plain activity
+  // 12 pieces, 5 done, plain activity wording "Running tests" -> uses "5 done · 7 left" and plain activity
   const small = mkBacklog("Small Track", "prom-12", 12, 5, "Running tests");
   const smallTile = small.mapTiles.find((t) => t.title === "Small Track");
   assert.ok(smallTile, "12-piece tile must exist");
-  assert.equal(smallTile.stepRatio, "Step 6/12");
-  assert.equal(smallTile.statusText, "Step 6/12");
+  assert.equal(smallTile.stepRatio, "5 done · 7 left");
+  assert.equal(smallTile.statusText, "5 done · 7 left");
   const smallCard = small.moving.find((c) => c.workIds.includes("prom-12-p-005"));
   assert.ok(smallCard, `12-piece moving card must exist; got ${JSON.stringify(small.moving.map((c) => c.title))}`);
-  assert.equal(smallCard.stepText, "Step 6/12 · Running tests");
+  assert.equal(smallCard.stepText, "5 done · 7 left · Running tests");
   assert.equal(smallCard.chunks.length, 12, "12-piece row keeps individual chunks");
 });
 
@@ -2629,4 +2630,121 @@ test("round 7 live-data check: Feature-based Timeline says Stopped, hides raw ch
   assert.equal(insp.badge, "Stopped");
   assert.doesNotMatch(insp.lastLine ?? "", /PROMISE_UNAUTHORIZED|wave unit needs-owner/i);
   assert.equal(insp.pieces.length, 1, `expected only its own 1 piece, got ${insp.pieces.length}`);
+});
+
+test("round 8: N done · N left at every size, last-active labels on cards, and plain failure reasons (never invented)", () => {
+  const errAgent = (id, feat, msg, minsAgo) => makeAgent(`ag-${id}`, {
+    status: "error",
+    lastError: msg,
+    updatedAt: new Date(NOW - minsAgo * 60_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, job: feat, unit: id, feature: feat },
+  });
+  const activeFast = makeAgent("ag-fast", {
+    status: "running",
+    activeTurn: { turnId: "t-fast", startedAt: new Date(NOW - 552 * 60_000).toISOString() },
+    lastActivityAt: new Date(NOW - 12_000).toISOString(),
+    updatedAt: new Date(NOW - 12_000).toISOString(),
+    openToolName: "execute",
+    labels: { role: "worker", lane: "core", team: P, job: "Wire the dock lamp timer", unit: "small-0", feature: "Harbor Lights" },
+  });
+  const activeIdle = makeAgent("ag-4m", {
+    status: "running",
+    activeTurn: { turnId: "t-4m", startedAt: new Date(NOW - 566 * 60_000).toISOString() },
+    lastActivityAt: new Date(NOW - 4 * 60_000).toISOString(),
+    updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    openToolName: "execute",
+    labels: { role: "worker", lane: "core", team: P, job: "Port the tide tables", unit: "big-0", feature: "Full Harbor Rewrite" },
+  });
+  const askAgent = makeAgent("ag-ask", {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, "needs-you": "pick", "needs-you-reason": "Pick the harbor toll rule", feature: "Harbor Toll" },
+  });
+  const status = makeStatus({
+    work: [
+      { workId: "small-0", project: P, lane: "core", state: "active", nextAction: "Wire the dock lamp timer", dispatch: { attempts: [{ agentId: "ag-fast", ts: new Date(NOW - 552 * 60_000).toISOString() }] } },
+      { workId: "big-0", project: P, lane: "core", state: "active", nextAction: "Port the tide tables", dispatch: { attempts: [{ agentId: "ag-4m", ts: new Date(NOW - 566 * 60_000).toISOString() }] } },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "small-0", status: "running", goal: "Wire the dock lamp timer", feature: "Harbor Lights" },
+        { id: "small-1", status: "todo", goal: "Harbor Lights piece 2", feature: "Harbor Lights" },
+        { id: "small-2", status: "todo", goal: "Harbor Lights piece 3", feature: "Harbor Lights" },
+        { id: "big-0", status: "running", goal: "Port the tide tables", feature: "Full Harbor Rewrite" },
+        ...Array.from({ length: 175 }, (_, i) => ({ id: `big-${i + 1}`, status: "todo", goal: `Full Harbor Rewrite piece ${i + 2}`, feature: "Full Harbor Rewrite" })),
+      ],
+    },
+  });
+  const views = [
+    makeView([{
+      id: "core",
+      members: [
+        makeMember(activeFast),
+        makeMember(activeIdle),
+        makeMember(askAgent, { attention: { tone: "permission", reason: "Pick the harbor toll rule" } }),
+        makeMember(errAgent("winch", "Anchor Winch", "Anchor winch solver exited with code 1", 3), { attention: { tone: "error", reason: "Anchor winch solver exited with code 1" } }),
+        makeMember(errAgent("usage", "Chart Export", "Rate limit exceeded (429)", 5), { attention: { tone: "error", reason: "Rate limit exceeded (429)" } }),
+        makeMember(errAgent("tout", "Buoy Sync", "export timed out", 6), { attention: { tone: "error", reason: "export timed out" } }),
+        makeMember(errAgent("perm", "Flare Cap", "permission denied: bash", 7), { attention: { tone: "error", reason: "permission denied: bash" } }),
+        makeMember(errAgent("plain", "Cargo Chute", "latch check failed twice", 8), { attention: { tone: "error", reason: "latch check failed twice" } }),
+        makeMember(errAgent("kill", "Signal Rig", "Process exited (signal SIGKILL)", 9), { attention: { tone: "error", reason: "Process exited (signal SIGKILL)" } }),
+        makeMember(errAgent("noreason", "Mystery Rig", "", 10), { attention: { tone: "error", reason: "" } }),
+      ],
+    }]),
+  ];
+  const m = build({ status, views });
+
+  // 1. Progress wording: "N done · N left" at every size, never "Step N/M"
+  const smallTile = m.mapTiles.find((t) => t.title === "Harbor Lights");
+  const bigTile = m.mapTiles.find((t) => t.title === "Full Harbor Rewrite");
+  assert.ok(smallTile && bigTile);
+  assert.equal(smallTile.stepRatio, "0 done · 3 left");
+  assert.equal(smallTile.statusText, "0 done · 3 left");
+  assert.equal(m.inspectors[smallTile.key]?.stepRatio, "0 done · 3 left");
+  assert.equal(bigTile.stepRatio, "0 done · 176 left");
+  assert.equal(bigTile.statusText, "0 done · 176 left");
+  assert.equal(m.inspectors[bigTile.key]?.stepRatio, "0 done · 176 left");
+  for (const t of m.mapTiles) {
+    assert.doesNotMatch(`${t.stepRatio ?? ""} ${t.statusText} ${t.stepText ?? ""}`, /\bStep\s+\d+\/\d+\b/);
+  }
+
+  // 2. Last active wording on cards; total age / turn age preserved for Inspect
+  assert.equal(formatLastActiveLabel(NOW - 12_000, NOW, false), "active now");
+  assert.equal(formatLastActiveLabel(NOW - 4 * 60_000, NOW, false), "last active 4 min ago");
+  assert.equal(formatLastActiveLabel(NOW - 12_000, NOW, true), "last active < 1 min ago");
+  assert.equal(formatLastActiveLabel(null, NOW, false), null);
+  const fastCard = m.moving.find((c) => c.title.includes("Wire the dock lamp timer"));
+  const fourMinCard = m.moving.find((c) => c.title.includes("Port the tide tables"));
+  assert.ok(fastCard && fourMinCard);
+  assert.equal(fastCard.lastActiveText, "active now");
+  assert.equal(fourMinCard.lastActiveText, "last active 4 min ago");
+  assert.ok(fastCard.turnElapsedText, "turn age kept for Inspect");
+  assert.ok(fastCard.elapsedText, "total age kept for Inspect");
+
+  // 4. Plain failure reasons on row, map tile, and Inspect; never invent a reason
+  const expectFail = (feat, expectedReason) => {
+    const ub = m.unblock.find((u) => u.title === feat);
+    assert.ok(ub, `missing unblock row for ${feat}`);
+    assert.equal(ub.kind, "failed", `${feat} must be failed`);
+    assert.equal(ub.reason, expectedReason, `${feat} row reason`);
+    assert.equal(m.inspectors[ub.key]?.reason, expectedReason, `${feat} inspector reason`);
+    const tile = m.mapTiles.find((t) => t.title === feat);
+    assert.equal(tile?.stepText, expectedReason, `${feat} tile reason`);
+    assert.equal(m.inspectors[tile.key]?.reason, expectedReason, `${feat} tile inspector reason`);
+  };
+  expectFail("Anchor Winch", "The worker crashed");
+  expectFail("Chart Export", "Ran out of usage");
+  expectFail("Buoy Sync", "Timed out");
+  expectFail("Flare Cap", "Blocked by a permission check");
+  expectFail("Cargo Chute", "Latch check failed twice");
+  expectFail("Signal Rig", "The worker crashed");
+  expectFail("Mystery Rig", "No reason was recorded");
+
+  // Keep: real owner ask can never be dismissed
+  const askUb = m.unblock.find((u) => u.kind === "needs-you");
+  assert.ok(askUb, `expected needs-you unblock item; got ${JSON.stringify(m.unblock.map((u) => [u.kind, u.title]))}`);
+  assert.equal(askUb.kind, "needs-you");
+  assert.equal(askUb.dismissId ?? null, null);
 });

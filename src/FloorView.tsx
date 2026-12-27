@@ -8,6 +8,7 @@ import {
   buildFloorModel,
   diffStateSignatures,
   formatAccountFuelLine,
+  formatLastActiveLabel,
   formatSyncAge,
   mapColsCount,
   type FloorChunk,
@@ -548,9 +549,12 @@ export function FloorView({
   const belowNextRef = useRef<HTMLElement | null>(null);
   const belowDoneRef = useRef<HTMLElement | null>(null);
   const [showBelowCue, setShowBelowCue] = useState(false);
+  const [phoneMovingExpanded, setPhoneMovingExpanded] = useState(false);
+  const [phoneCapState, setPhoneCapState] = useState<{ key: string; cap: number } | null>(null);
   const isWide = rootSize.w >= 1750;
   const is4k = rootSize.w >= 2400;
   const isStackedWork = rootSize.w > 0 && rootSize.w <= 760;
+  const isPhone = rootSize.w > 0 && rootSize.w <= 480;
   const secHeadH = 26;
   const colGap = isWide ? 10 : 8;
 
@@ -724,7 +728,9 @@ export function FloorView({
       if (!root?.isConnected) return;
       const rows = root.querySelectorAll<HTMLElement>('.floor-unblock-row[data-testid^="floor-ub-"]');
       if (rows.length > 0) {
-        rows[Math.min(Math.max(0, rowIdx), rows.length - 1)]?.focus();
+        const nextRow = rows[Math.min(Math.max(0, rowIdx), rows.length - 1)];
+        const target = nextRow?.querySelector<HTMLElement>("button:not(:disabled)") ?? (nextRow?.getAttribute("tabindex") === "0" ? nextRow : null);
+        target?.focus();
         return;
       }
       const restoreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-restore"]');
@@ -795,7 +801,7 @@ export function FloorView({
     const viewBottom = el.getBoundingClientRect().bottom - barH;
     let hidden = 0;
     for (const tile of activeGrid.children) {
-      if (tile.getBoundingClientRect().top >= viewBottom - 2) hidden += 1;
+      if (tile.getBoundingClientRect().bottom > viewBottom + 2) hidden += 1;
     }
     setMapHiddenCount(prev => (prev === hidden ? prev : hidden));
   }, []);
@@ -820,8 +826,40 @@ export function FloorView({
     ? 0
     : Math.max(0, leftColSize.h - (showUnblock ? unblockSecSize.h + colGap : 0) - secHeadH);
   const movingFit = computeMovingFit(model.moving.length, movingAvailH, isWide, is4k);
-  const visibleMoving = model.moving.slice(0, movingFit.visibleCount);
+  const phoneCapKey = `${rootSize.w}x${rootSize.h}:${model.unblock.length}:${model.moving.length}:${dismissTick}:${Math.round(unblockSecSize.h)}`;
+  const activePhoneCap = isPhone && !phoneMovingExpanded && phoneCapState?.key === phoneCapKey ? phoneCapState.cap : null;
+  const visibleMoving = activePhoneCap !== null
+    ? model.moving.slice(0, activePhoneCap)
+    : model.moving.slice(0, movingFit.visibleCount);
   const hiddenMovingCount = Math.max(0, model.moving.length - visibleMoving.length);
+
+  useEffect(() => {
+    if (!isPhone || phoneMovingExpanded || model.moving.length === 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      const scroller = workScrollRef.current;
+      const movingBox = sectionRef.current?.querySelector<HTMLElement>(".floor-moving .floor-stations-box");
+      if (!scroller || !movingBox) return;
+      const wr = scroller.getBoundingClientRect();
+      const cards = [...movingBox.querySelectorAll<HTMLElement>(".floor-station")];
+      if (cards.length === 0) return;
+      const reserve = 52;
+      let cap = cards.length;
+      for (let i = 0; i < cards.length; i++) {
+        const cr = cards[i].getBoundingClientRect();
+        if (cr.bottom > wr.bottom - 2) {
+          cap = i;
+          while (cap > 0 && cards[cap - 1].getBoundingClientRect().bottom + reserve > wr.bottom - 2) {
+            cap -= 1;
+          }
+          break;
+        }
+      }
+      if (cap < cards.length) {
+        setPhoneCapState(prev => (prev?.key === phoneCapKey && prev.cap === cap ? prev : { key: phoneCapKey, cap }));
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isPhone, phoneMovingExpanded, phoneCapKey, model.moving.length]);
   const oneMovingFillLeft = model.moving.length === 1 && !showUnblock && model.nextUp.length > 0 && model.finished.length > 0;
   const soloHasDetails = model.moving.length === 1 && (model.moving[0].pieces.length >= 2 || model.moving[0].waitsOn.length > 0 || model.moving[0].unblocks.length > 0);
   const soloCompactBox = model.moving.length === 1 && !soloHasDetails;
@@ -1282,21 +1320,22 @@ export function FloorView({
                           const ageText = ub.kind === "stalled"
                             ? ub.ageText
                             : formatLiveDuration(ub.ageSinceAt, ub.ageText, activityNow);
+                          const rowNeedsOwnTabStop = ub.actionKind === "decide";
                           return (
                             <div
                               key={ub.key}
-                              role="button"
-                              tabIndex={0}
+                              role={rowNeedsOwnTabStop ? "button" : undefined}
+                              tabIndex={rowNeedsOwnTabStop ? 0 : undefined}
                               className={`floor-unblock-row kind-${ub.kind}${model.unblock.length >= 4 ? " is-compact" : ""}`}
                               data-testid={`floor-ub-${ub.key}`}
                               onClick={() => openInspector(ub.key)}
-                              onKeyDown={e => {
+                              onKeyDown={rowNeedsOwnTabStop ? (e => {
                                 if (e.target !== e.currentTarget) return;
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   openInspector(ub.key);
                                 }
-                              }}
+                              }) : undefined}
                             >
                               <div className="floor-unblock-left">
                                 <span className="floor-unblock-title">
@@ -1394,7 +1433,7 @@ export function FloorView({
                           const isCompact = idx >= movingFit.fullCount;
                           const isSolo = !isCompact && model.moving.length === 1;
                           const isSpacious = !isCompact && model.moving.length === 2;
-                          const turnElapsed = formatLiveDuration(card.turnStartedAt, card.turnElapsedText, activityNow);
+                          const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
 
                           if (isCompact) {
                             return (
@@ -1420,10 +1459,9 @@ export function FloorView({
                                   {[card.checkLoopLabel, card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}
                                 </span>
                                 <span className="floor-st-right">
-                                  {turnElapsed && (
-                                    <span className={`floor-st-elapsed is-compact state-${card.state}`} title="Current turn">
-                                      <span className="floor-st-elapsed-val">{turnElapsed}</span>
-                                      <span className="floor-st-elapsed-lbl">this turn</span>
+                                  {lastActiveText && (
+                                    <span className={`floor-st-last-active is-compact state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                      {lastActiveText}
                                     </span>
                                   )}
                                   <span
@@ -1472,10 +1510,9 @@ export function FloorView({
                                   )}
                                 </span>
                                 <span className="floor-st-right">
-                                  {turnElapsed && (
-                                    <span className={`floor-st-elapsed state-${card.state}`} title="Current turn">
-                                      <span className="floor-st-elapsed-val">{turnElapsed}</span>
-                                      <span className="floor-st-elapsed-lbl">this turn</span>
+                                  {lastActiveText && (
+                                    <span className={`floor-st-last-active state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                      {lastActiveText}
                                     </span>
                                   )}
                                   <span
@@ -1490,16 +1527,11 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText || card.startedLabel) && (
+                              {(card.workerLabel || card.stepText) && (
                                 <div className="floor-st-meta">
                                   <span className="floor-st-meta-left">
                                     {card.workerLabel && (
                                       <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
-                                    )}
-                                    {card.startedLabel && (
-                                      <span className="floor-st-started" data-testid="floor-st-started" title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
-                                        {card.startedLabel}
-                                      </span>
                                     )}
                                   </span>
                                   {card.stepText && <span className="floor-st-step" title={card.stepText}>{card.stepText}</span>}
@@ -1567,9 +1599,21 @@ export function FloorView({
                             type="button"
                             className="floor-more-btn"
                             data-testid="floor-moving-more"
-                            onClick={() => openListDrawer("moving")}
+                            onClick={() => (isPhone ? setPhoneMovingExpanded(true) : openListDrawer("moving"))}
                           >
-                            {`+${hiddenMovingCount} more moving`}
+                            {isPhone
+                              ? (visibleMoving.length === 0 ? `Show ${model.moving.length} active` : `+${hiddenMovingCount} more active`)
+                              : `+${hiddenMovingCount} more moving`}
+                          </button>
+                        )}
+                        {isPhone && phoneMovingExpanded && model.moving.length > 0 && (
+                          <button
+                            type="button"
+                            className="floor-more-btn"
+                            data-testid="floor-moving-collapse"
+                            onClick={() => setPhoneMovingExpanded(false)}
+                          >
+                            Collapse active list
                           </button>
                         )}
                       </div>
@@ -1915,16 +1959,23 @@ export function FloorView({
               <span className="floor-insp-lbl">Status</span>
               <span>{inspector.badge}</span>
               {inspector.workerLabel && <span>{inspector.workerLabel}</span>}
+              {inspector.stepRatio && inspector.stepRatio !== inspector.badge && inspector.stepRatio !== inspector.stepText && (
+                <span>{inspector.stepRatio}</span>
+              )}
               {inspector.stepText && inspector.stepText !== inspector.reason && <span>{inspector.stepText}</span>}
               {inspector.checkLoopLabel && <span>{inspector.checkLoopLabel}</span>}
               {(() => {
+                const lastActive = inspector.lastActiveAt !== undefined
+                  ? formatLastActiveLabel(inspector.lastActiveAt ?? null, activityNow, inspector.tone === "blocked")
+                  : null;
                 const liveTurn = inspector.turnStartedAt !== undefined
                   ? formatLiveDuration(inspector.turnStartedAt ?? null, inspector.turnElapsedText ?? null, activityNow)
                   : null;
                 const liveTotal = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
                 return (
                   <>
-                    {liveTurn && <span>{`Current turn: ${liveTurn}`}</span>}
+                    {lastActive && <span>{`Last active: ${lastActive === "active now" ? "now" : lastActive.replace(/^last active\s+/i, "")}`}</span>}
+                    {liveTurn && <span>{`Current turn age: ${liveTurn}`}</span>}
                     {liveTotal && (
                       <span>{`${inspector.startedLabel ? `${inspector.startedLabel} · ` : ""}Total age: ${liveTotal}`}</span>
                     )}
@@ -2121,7 +2172,7 @@ export function FloorView({
           </div>
           <div className="floor-feed-list">
             {listDrawer === "moving" && model.moving.map(m => {
-              const turn = formatLiveDuration(m.turnStartedAt, m.turnElapsedText, activityNow);
+              const lastActive = formatLastActiveLabel(m.lastActiveAt ?? null, activityNow, m.stalled);
               return (
                 <button
                   type="button"
@@ -2131,9 +2182,9 @@ export function FloorView({
                 >
                   <span className="floor-feed-top">
                     <span title={m.title}>{m.title}</span>
-                    <span className="floor-feed-time">{turn ? `${turn} this turn` : ""}</span>
+                    <span className="floor-feed-time">{lastActive ?? ""}</span>
                   </span>
-                  <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText, m.startedLabel].filter(Boolean).join(" · ")}</span>
+                  <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText].filter(Boolean).join(" · ")}</span>
                 </button>
               );
             })}

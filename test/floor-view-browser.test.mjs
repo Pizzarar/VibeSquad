@@ -1531,9 +1531,10 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
             "floor-fs-ready-more",
             "List drawer returns focus to opener button on close",
           );
-          // Design review check: turn clock displays a 'this turn' label
-          const turnLbl = await page.locator(".floor-st-elapsed-lbl").first().innerText();
-          assert.match(turnLbl, /this turn/i);
+          // Round 8 check: moving card shows last active label, never "this turn" or "Started yesterday"
+          const turnLbl = await page.locator(".floor-st-last-active").first().innerText();
+          assert.match(turnLbl, /^(?:active now|last active .+ ago)$/i);
+          assert.doesNotMatch(await page.getByTestId("floor-moving").innerText(), /\bthis turn\b|Started yesterday/i);
         }
         await context.close();
       }
@@ -1989,7 +1990,7 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists acro
 
     const focusedAfterDismiss = await page.evaluate(() => {
       const el = document.activeElement;
-      return Boolean(el && (el.classList.contains("floor-unblock-row") || el.getAttribute("data-testid") === "floor-unblock-restore"));
+      return Boolean(el && (el.closest(".floor-unblock-row") || el.getAttribute("data-testid") === "floor-unblock-restore"));
     });
     assert.equal(focusedAfterDismiss, true, "focus must move to the next row or restore control after Dismiss");
 
@@ -2003,5 +2004,240 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists acro
     await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Feature-based Timeline" }).waitFor({ state: "visible", timeout: 5_000 });
     assert.equal(await page.getByTestId("floor-unblock-restore").count(), 0);
     await context.close();
+  });
+});
+
+test("round 8 UX checks: done/left wording, last-active cards, touch targets, failure reasons, 720px cue, phone fit, contrast, tab stops", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const makeFx = () => {
+      const agents = [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "ag-small", provider: "claude", model: "claude-opus-4", title: "Builder", status: "running", cwd: `/home/u/.vibesquad/worktrees/${P}/small`, activeTurn: { turnId: "ts", startedAt: min(552) }, lastActivityAt: min(0.2), updatedAt: min(0.2), openToolName: "execute", openToolSince: now - 60_000, lastMessage: "Working through the next piece", labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Wire the dock lamp timer", unit: "small-0", feature: "Harbor Lights" } },
+        { id: "ag-big", provider: "claude", model: "claude-opus-4", title: "Builder", status: "running", cwd: `/home/u/.vibesquad/worktrees/${P}/big`, activeTurn: { turnId: "tb", startedAt: min(566) }, lastActivityAt: min(4), updatedAt: min(4), openToolName: "execute", openToolSince: now - 240_000, lastMessage: "Working through the next piece", labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Port the tide tables", unit: "big-0", feature: "Full Harbor Rewrite" } },
+        { id: "ag-winch", provider: "gemini", title: "Worker", status: "error", cwd: `/home/u/.vibesquad/worktrees/${P}/winch`, lastError: "Anchor winch solver exited with code 1", updatedAt: min(3), labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Anchor Winch", unit: "winch", feature: "Anchor Winch" } },
+        { id: "ag-blank", provider: "gemini", title: "Worker", status: "error", cwd: `/home/u/.vibesquad/worktrees/${P}/blank`, lastError: "", updatedAt: min(8), labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Blank Rig", unit: "blank", feature: "Blank Rig" } },
+        { id: "rn-ask", provider: "codex", title: "Worker Ask", status: "idle", updatedAt: min(4), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", "needs-you": "pick", "needs-you-reason": "Pick the harbor toll rule: flat fee or tonnage band", feature: "Harbor Toll" } },
+      ];
+      const work = [
+        { workId: "small-0", project: P, lane: "dock", state: "active", nextAction: "Wire the dock lamp timer", dispatch: { attempts: [{ agentId: "ag-small", ts: min(552) }] } },
+        { workId: "big-0", project: P, lane: "dock", state: "active", nextAction: "Port the tide tables", dispatch: { attempts: [{ agentId: "ag-big", ts: min(566) }] } },
+        { workId: "w-unauth", project: P, lane: "dock", state: "parked", nextAction: "Feature-based Timeline", blockReason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet", dispatch: { status: "needs-owner", reason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet", attempts: [{ ts: min(10), profile: "implement", outcome: "failed" }] } },
+      ];
+      const laneNext = [
+        { id: "small-0", status: "running", goal: "Wire the dock lamp timer", feature: "Harbor Lights" },
+        { id: "small-1", status: "todo", goal: "Harbor Lights piece 2", feature: "Harbor Lights" },
+        { id: "small-2", status: "todo", goal: "Harbor Lights piece 3", feature: "Harbor Lights" },
+        { id: "big-0", status: "running", goal: "Port the tide tables", feature: "Full Harbor Rewrite" },
+        ...Array.from({ length: 175 }, (_, i) => ({ id: `big-${i + 1}`, status: "todo", goal: `Full Harbor Rewrite piece ${i + 2}`, feature: "Full Harbor Rewrite" })),
+        { id: "winch", status: "blocked", goal: "Anchor Winch", feature: "Anchor Winch" },
+        { id: "blank", status: "blocked", goal: "Blank Rig", feature: "Blank Rig" },
+      ];
+      return {
+        agents,
+        runnerUp: true,
+        schedulerFail: false,
+        limits: { providers: [] },
+        promisesPayload: { promises: [] },
+        status: { ok: true, projects: { [P]: { waveNumber: 4 } }, work, promises: [], laneNext: { [`${P}/dock`]: laneNext }, laneBlocked: {}, history: { generatedAt: now, units: [] } },
+      };
+    };
+
+    const measureContrast = async (page) => page.evaluate(() => {
+      const parseRgba = (s) => {
+        const m = s && s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+        if (!m) return null;
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+      };
+      const blend = (fg, bg) => {
+        const a = fg[3];
+        return [Math.round(fg[0] * a + bg[0] * (1 - a)), Math.round(fg[1] * a + bg[1] * (1 - a)), Math.round(fg[2] * a + bg[2] * (1 - a)), 1];
+      };
+      const effectiveBg = (el) => {
+        const stack = [];
+        for (let cur = el; cur; cur = cur.parentElement) {
+          const c = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (c && c[3] > 0) stack.push(c);
+          if (c && c[3] >= 0.999) break;
+        }
+        let base = [255, 255, 255, 1];
+        for (let i = stack.length - 1; i >= 0; i--) base = blend(stack[i], base);
+        return base;
+      };
+      const lin = (c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      const lum = (rgb) => 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+      const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+      const selectors = [
+        ".floor-btn-primary",
+        ".floor-st-last-active",
+        ".floor-ub-age",
+        ".floor-ub-tag",
+        ".floor-ub-restore",
+        ".floor-tile-status",
+        ".floor-tile-step",
+        ".floor-ub-reason",
+        ".floor-cnt-live",
+        ".floor-cnt-moving",
+        ".floor-cnt-blocked",
+        ".floor-cnt-next",
+      ];
+      const fails = [];
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(`.floor-win ${sel}`)) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0 || !el.textContent?.trim()) continue;
+          const fg = parseRgba(getComputedStyle(el).color);
+          const bg = effectiveBg(el);
+          if (!fg) continue;
+          const cr = ratio(blend(fg, bg), bg);
+          if (cr < 4.5) fails.push({ sel, text: el.textContent.trim().slice(0, 32), cr: Number(cr.toFixed(2)), fg, bg });
+        }
+      }
+      return fails;
+    });
+
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeFx();
+
+    // Desktop dark & light
+    for (const theme of ["dark", "light"]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", ${JSON.stringify(theme)}); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
+      const floorText = await page.getByTestId("floor-view").innerText();
+      assert.doesNotMatch(floorText, /\bStep\s+\d+\/\d+\b/, `desk ${theme}: never show Step N/M`);
+      assert.match(floorText, /0 done · 3 left/, `desk ${theme}: 3-piece tile says 0 done · 3 left`);
+      assert.match(floorText, /0 done · 176 left/, `desk ${theme}: 176-piece tile says 0 done · 176 left`);
+      const movingText = await page.getByTestId("floor-moving").innerText();
+      assert.match(movingText, /active now/i, `desk ${theme}: shows active now`);
+      assert.match(movingText, /last active 4 min ago/i, `desk ${theme}: shows last active 4 min ago`);
+      assert.doesNotMatch(movingText, /\bthis turn\b|Started yesterday|\b9h \d+m\b/i, `desk ${theme}: no turn age / Started yesterday on cards`);
+      assert.match(floorText, /The worker crashed/, `desk ${theme}: crash failure reason`);
+      assert.match(floorText, /No reason was recorded/, `desk ${theme}: missing failure reason`);
+
+      // Inspect shows same done/left wording & clearly labelled total age
+      await page.locator('[data-testid^="floor-tile-"]').filter({ hasText: "Harbor Lights" }).click();
+      const tileInsp = await page.getByTestId("floor-inspector").innerText();
+      assert.match(tileInsp, /0 done · 3 left/, `desk ${theme}: tile Inspect matches done/left`);
+      await page.getByTestId("floor-inspector-close").click();
+
+      await page.locator('[data-testid^="floor-station-"]').first().click();
+      const mvInsp = await page.getByTestId("floor-inspector").innerText();
+      assert.match(mvInsp, /Total age:/i, `desk ${theme}: Inspect labels total age`);
+      assert.match(mvInsp, /Current turn age:/i, `desk ${theme}: Inspect labels current turn age`);
+      await page.getByTestId("floor-inspector-close").click();
+
+      // Dismiss one row so "N dismissed · Show" appears and check desktop min 24px
+      await page.locator(".floor-unblock-row").filter({ hasText: "Anchor Winch" }).getByRole("button", { name: /Dismiss/i }).click();
+      await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 5_000 });
+      const smallDesk = await page.evaluate(() => [...document.querySelectorAll(".floor-win button, .floor-win a, .floor-win [role=button]")]
+        .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.height < 23.5; })
+        .map((e) => `${(e.textContent || e.getAttribute("aria-label") || "").trim().slice(0, 24)}:${Math.round(e.getBoundingClientRect().width)}x${Math.round(e.getBoundingClientRect().height)}`));
+      assert.deepEqual(smallDesk, [], `desk ${theme}: clickable controls under 24px`);
+
+      const contrastFails = await measureContrast(page);
+      assert.deepEqual(contrastFails, [], `desk ${theme}: contrast failures: ${JSON.stringify(contrastFails)}`);
+
+      // Restore so tab-stop check sees FAILED/STOPPED rows cleanly
+      await page.getByTestId("floor-unblock-restore").click();
+      await page.waitForTimeout(100);
+      const extraStops = await page.evaluate(() => [...document.querySelectorAll(".floor-unblock-row")]
+        .filter((row) => row.querySelector("button")?.textContent?.trim() === "Inspect" && row.getAttribute("tabindex") === "0")
+        .map((row) => row.textContent?.slice(0, 30)));
+      assert.deepEqual(extraStops, [], `desk ${theme}: Inspect rows must not add a duplicate row tab stop`);
+      await context.close();
+    }
+
+    // 720x900: map either fits or shows visible +N more cue
+    {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 720, height: 900 }, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
+      const mapCheck = await page.evaluate(() => {
+        const scroller = document.querySelector(".floor-map-scroll");
+        const cue = document.querySelector('[data-testid="floor-map-more-cue"]');
+        if (!scroller) return { ok: false, reason: "no scroller" };
+        const overflows = scroller.scrollHeight > scroller.clientHeight + 2;
+        const cueVisible = Boolean(cue && cue.getBoundingClientRect().height > 0 && getComputedStyle(cue).display !== "none");
+        return { ok: !overflows || cueVisible, overflows, cueVisible, sh: scroller.scrollHeight, ch: scroller.clientHeight };
+      });
+      assert.equal(mapCheck.ok, true, `720px map must fit or show scroll cue: ${JSON.stringify(mapCheck)}`);
+      await context.close();
+    }
+
+    // Phone 390x844 dark & light: >=44px targets, space between Inspect & Dismiss, done/left unclipped, no mid-card cut, contrast >=4.5:1
+    for (const theme of ["dark", "light"]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: theme, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", ${JSON.stringify(theme)}); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url,
+      });
+      await page.getByRole("button", { name: /^Timeline$/ }).or(page.getByText("Timeline", { exact: true })).last().tap().catch(() => {});
+      await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
+      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      await page.waitForTimeout(300);
+
+      // Dismiss one row first? No, test initial targets + Inspect/Dismiss gap first
+      const phoneButtons = await page.evaluate(() => {
+        const small = [];
+        for (const el of document.querySelectorAll(".floor-win button, .floor-win a, .floor-win [role=button]")) {
+          if (el.classList.contains("floor-unblock-row") || el.classList.contains("floor-station")) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.height < 43.5) small.push(`${(el.textContent || el.getAttribute("aria-label") || "").trim().slice(0, 24)}:${Math.round(r.width)}x${Math.round(r.height)}`);
+        }
+        const gaps = [];
+        for (const row of document.querySelectorAll(".floor-unblock-row")) {
+          const btns = [...row.querySelectorAll("button")].map((b) => ({ t: b.textContent?.trim(), r: b.getBoundingClientRect() })).filter((x) => x.r.width > 0);
+          if (btns.length >= 2) {
+            const gap = btns[1].r.left - btns[0].r.right;
+            gaps.push({ a: btns[0].t, b: btns[1].t, gap: Math.round(gap) });
+          }
+        }
+        return { small, gaps };
+      });
+      assert.deepEqual(phoneButtons.small, [], `phone ${theme}: buttons under 44px`);
+      for (const g of phoneButtons.gaps) {
+        assert.ok(g.gap >= 8, `phone ${theme}: gap between ${g.a} and ${g.b} too small: ${g.gap}px`);
+      }
+
+      // Check tile done/left is never truncated
+      const tileTrunc = await page.evaluate(() => {
+        const bad = [];
+        for (const el of document.querySelectorAll(".floor-tile-status")) {
+          if (!/done\s*·\s*\d+\s*left/.test(el.textContent || "")) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (el.scrollWidth > el.clientWidth + 1) bad.push(`${el.textContent}: ${el.scrollWidth}>${el.clientWidth}`);
+        }
+        return bad;
+      });
+      assert.deepEqual(tileTrunc, [], `phone ${theme}: done/left truncated`);
+
+      // Check visible moving cards are NOT cut mid-card by .floor-work bottom
+      const cutCards = await page.evaluate(() => {
+        const work = document.querySelector(".floor-work");
+        if (!work) return [];
+        const wr = work.getBoundingClientRect();
+        return [...document.querySelectorAll(".floor-moving .floor-station")]
+          .filter((el) => { const r = el.getBoundingClientRect(); return r.height > 0 && r.top < wr.bottom - 2 && r.bottom > wr.bottom + 2; })
+          .map((el) => el.textContent?.slice(0, 30));
+      });
+      assert.deepEqual(cutCards, [], `phone ${theme}: moving card cut mid-card`);
+
+      const phoneContrast = await measureContrast(page);
+      assert.deepEqual(phoneContrast, [], `phone ${theme}: contrast failures: ${JSON.stringify(phoneContrast)}`);
+      await context.close();
+    }
   });
 });

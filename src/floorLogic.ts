@@ -132,6 +132,10 @@ export type FloorMovingCard = {
   turnStartedAt: number | null;
   /** Current turn elapsed label (e.g. "8 min"). */
   turnElapsedText: string | null;
+  /** Most recent recorded activity timestamp (epoch ms) for plain "active now" / "last active X ago" display. */
+  lastActiveAt: number | null;
+  /** Plain last-activity wording (e.g. "active now", "last active 4 min ago"). */
+  lastActiveText: string | null;
   /** Total row/job start timestamp (epoch ms) from timing.startedAt. */
   startedAt: number | null;
   /** Total row/job elapsed label. */
@@ -234,8 +238,11 @@ export type FloorInspectorTarget = {
   tone: FloorTileTone;
   workerLabel: string | null;
   stepText: string | null;
+  stepRatio?: string | null;
   turnStartedAt?: number | null;
   turnElapsedText?: string | null;
+  lastActiveAt?: number | null;
+  lastActiveText?: string | null;
   startedAt: number | null;
   elapsedText: string | null;
   startedLabel?: string | null;
@@ -441,6 +448,13 @@ function formatShortModel(raw: string): string {
   const family = lineageOfModel(s) || lineageOfModel(s.slice(s.lastIndexOf("/") + 1));
   if (family) return familyLabel(family);
   return s.length > 18 ? s.slice(0, 18) : s;
+}
+
+export function formatLastActiveLabel(lastActiveAt: number | null, now: number, stalled = false): string | null {
+  if (lastActiveAt === null || !Number.isFinite(lastActiveAt)) return null;
+  const ageMs = Math.max(0, now - lastActiveAt);
+  if (!stalled && ageMs < 60_000) return "active now";
+  return `last active ${formatDurationShort(ageMs)} ago`;
 }
 
 const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
@@ -681,6 +695,73 @@ const NON_PENDING_NEXT_STATE_SET = new Set([
   "errored",
 ]);
 const NO_PICKUP_REASON_RE = /^nobody has picked it up again\.?$/i;
+const NO_REASON_RECORDED_TEXT = "No reason was recorded";
+const USAGE_LIMIT_ERR_RE = /\b(?:rate[- ]?limit|usage[- ]?limit|quota|out of (?:usage|credits)|429|resource[_ ]exhausted|token limit)\b/i;
+const TIMEOUT_ERR_RE = /\b(?:timed?\s*out|timeout|deadline exceeded|etimedout)\b/i;
+const PERMISSION_ERR_RE = /\b(?:permission denied|eacces|eperm|not authorized|unauthorized)\b/i;
+const CRASH_ERR_RE = /\b(?:exited? (?:with )?(?:code|status)\s*[1-9]\d*|signal\s+sig(?:kill|term|segv|abrt|bus)|crashed?|segfault|oom|out of memory|panic)\b/i;
+
+function isPlaceholderReason(raw: string): boolean {
+  const s = clean(raw);
+  if (!s) return true;
+  if (/^(?:error|failed|no reason recorded|no reason was recorded)$/i.test(s)) return true;
+  if (NO_PICKUP_REASON_RE.test(s)) return true;
+  return false;
+}
+
+function classifyPlainFailureText(raw: string): string | null {
+  const s = clean(raw);
+  if (isPlaceholderReason(s)) return null;
+  const code = CODE_PREFIX_RE.exec(s)?.[1] || (/^[A-Z][A-Z0-9_]{2,}$/.test(s) ? s : "");
+  if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
+  if (USAGE_LIMIT_ERR_RE.test(s)) return "Ran out of usage";
+  if (TIMEOUT_ERR_RE.test(s)) return "Timed out";
+  if (PERMISSION_ERR_RE.test(s)) return "Blocked by a permission check";
+  if (CRASH_ERR_RE.test(s)) return "The worker crashed";
+  const mapped = floorOwnerReason(s, code || undefined);
+  if (!isPlaceholderReason(mapped)) {
+    const cleaned = isHumanText(mapped);
+    if (cleaned) return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  const human = isHumanText(s);
+  return human ? human.charAt(0).toUpperCase() + human.slice(1) : null;
+}
+
+function floorRowReason(
+  row: FeatureRow,
+  kind: FloorUnblockKind,
+  agentsById: ReadonlyMap<string, Member>,
+  worksById: ReadonlyMap<string, SchedulerWork>,
+): string | null {
+  if (kind !== "failed") {
+    return floorOwnerReason(row.reason, row.reasonCode) || null;
+  }
+  const code = clean(row.reasonCode).toUpperCase();
+  if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
+
+  const candidates: string[] = [];
+  if (clean(row.reason)) candidates.push(clean(row.reason));
+  for (const e of row.errors ?? []) {
+    if (clean(e?.reason)) candidates.push(clean(e.reason));
+  }
+  if (clean(row.dismissAgent?.reason)) candidates.push(clean(row.dismissAgent!.reason));
+  for (const id of row.agentIds ?? []) {
+    const msg = clean(agentsById.get(id)?.agent.lastError);
+    if (msg) candidates.push(msg);
+  }
+  for (const wid of row.workIds ?? []) {
+    const w = worksById.get(low(wid));
+    if (!w) continue;
+    for (const v of [w.retired?.reasonCode, w.retired?.reason, w.blockReason, w.dispatch?.reason]) {
+      if (clean(v)) candidates.push(clean(v));
+    }
+  }
+  for (const c of candidates) {
+    const plain = classifyPlainFailureText(c);
+    if (plain) return plain;
+  }
+  return NO_REASON_RECORDED_TEXT;
+}
 
 function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string, SchedulerWork>): string[] {
   const out: string[] = [];
@@ -1128,16 +1209,13 @@ function plainStepActivity(raw: string | null | undefined): string | null {
 }
 
 /**
- * Format piece progress: rows with <= 12 pieces keep "Step N/M" (or "M/M done"),
- * while larger backlogs (> 12 pieces) show "<done> done · <left> left".
+ * Format piece progress as "<done> done · <left> left" at every size (never "Step N/M").
  */
 function formatProgressRatio(done: number, total: number): string | null {
   if (total < 2) return null;
-  if (total > STEP_LIST_MAX_PIECES) {
-    const left = Math.max(0, total - done);
-    return `${done} done · ${left} left`;
-  }
-  return done >= total ? `${done}/${total} done` : `Step ${Math.min(total, done + 1)}/${total}`;
+  const safeDone = Math.max(0, Math.min(total, done));
+  const left = Math.max(0, total - safeDone);
+  return `${safeDone} done · ${left} left`;
 }
 
 function stepTextForRow(
@@ -1248,14 +1326,14 @@ function tileStatusText(
     if (flags.hasStalled) return "Stalled";
     return "Blocked";
   }
-  if (tone === "checking") return total >= 2 ? `Checking · ${built}/${total}` : "Checking";
+  if (tone === "checking") return total >= 2 ? `Checking · ${formatProgressRatio(built, total)}` : "Checking";
   if (tone === "rework") return reworkCount ? `Rework r${reworkCount}` : "Rework";
   if (tone === "building") return total >= 2 ? (formatProgressRatio(built, total) ?? "Building") : "Building";
-  if (tone === "built") return total >= 2 ? `${built}/${total} built` : "Built, not live";
+  if (tone === "built") return total >= 2 ? (formatProgressRatio(built, total) ?? "Built, not live") : "Built, not live";
   if (tone === "approved") return "Approved";
   const holdOnly = group.pieces.length > 0 && group.pieces.every(p => p.hold);
   if (holdOnly) return "On hold";
-  return total >= 2 ? `${built}/${total} built` : "Not started";
+  return total >= 2 ? (formatProgressRatio(built, total) ?? "Not started") : "Not started";
 }
 
 const REPORT_LINE_TITLE_RE = /^(?:landed on\b|merged\b|pushed\b|ready\s+[0-9a-f]{7}|hold\b|held\b|pass\s+\d+\/\d+|fail\s+\d+\/\d+|(?:solid|bug|hub|rif|dra|sb|perf|art|des|ops|doc)\d+[\s:·-]|read-only census\b|after\s+[a-z0-9-]+.*\blands\b|plan ready\b|batch\s+\d+\s+candidate\b|idea-\d+\s+[a-z]:)/i;
@@ -1721,7 +1799,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const isStoppedOrErrored = row.state === "errored" || row.stopped;
     if (!isStalled && !isStoppedOrErrored) continue;
     const kind: FloorUnblockKind = isStalled ? "stalled" : classifyStoppedRow(row, worksById).kind;
-    const reason = floorOwnerReason(row.reason, row.reasonCode) || null;
+    const reason = floorRowReason(row, kind, agentsById, worksById);
     const { dismissId, dismissSignature } = dismissMetaForRow(row, kind, reason);
     if (isHidden(dismissId, dismissSignature)) dismissedRowKeys.add(row.key);
   }
@@ -1866,8 +1944,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     }
 
     let stepText: string | null = null;
+    let blockedReason: string | null = null;
     if (tone === "live") {
-      stepText = finishTimeLabel ?? (total >= 2 ? `${builtCount}/${total} done` : null);
+      stepText = finishTimeLabel ?? (total >= 2 ? formatProgressRatio(builtCount, total) : null);
     } else if (tone === "building" || tone === "checking" || tone === "rework") {
       const activePiece = g.pieces.find(p => p.state === "checking" || p.state === "building");
       const activeRow = activePiece?.rowKey ? rowByKey.get(activePiece.rowKey) : undefined;
@@ -1877,7 +1956,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       stepText = isHumanText(actionableItems[0]?.text) ?? null;
     } else if (tone === "blocked") {
       const bRow = rowKeys.map(rk => rowByKey.get(rk)).find(r => r && (r.state === "errored" || r.stopped));
-      stepText = bRow ? floorOwnerReason(bRow.reason, bRow.reasonCode) || null : null;
+      blockedReason = bRow ? floorRowReason(bRow, classifyStoppedRow(bRow, worksById).kind, agentsById, worksById) : null;
+      stepText = blockedReason;
     } else if (isUnmapped) {
       stepText = `${total} ${total === 1 ? "item" : "items"} with no recorded feature`;
     }
@@ -1938,10 +2018,15 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone,
       workerLabel,
       stepText,
+      stepRatio,
       startedAt,
       elapsedText,
       lastLine,
-      reason: firstRow ? (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
+      reason: blockedReason ?? (firstRow
+        ? (firstRow.state === "errored" || firstRow.stopped
+            ? floorRowReason(firstRow, classifyStoppedRow(firstRow, worksById).kind, agentsById, worksById)
+            : (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null))
+        : null),
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
       pieces: buildInspectorPieces(g.pieces, unitTruths, rowByKey, worksById, goalByUnitId),
@@ -2034,7 +2119,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const tag = isStalled ? "STALLED" : stoppedCls!.tag;
       const badge = isStalled ? "Stalled" : stoppedCls!.badge;
       const tone: FloorTileTone = kind === "waiting" ? "needs" : kind === "paused" ? "planned" : "blocked";
-      const reason = floorOwnerReason(row.reason, row.reasonCode) || null;
+      const reason = floorRowReason(row, kind, agentsById, worksById);
       const ageSinceAt = isStalled ? null : (rt?.lastSignAt ?? null);
       const ageMs = isStalled
         ? rt!.frozenMs!
@@ -2214,6 +2299,22 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       : null;
     const turnStartedAt = rawTurnStart !== null && rawTurnStart <= activityNow ? rawTurnStart : null;
     const turnElapsedText = turnStartedAt !== null ? formatDurationShort(Math.max(0, activityNow - turnStartedAt)) : null;
+    const activityCandidates: number[] = [];
+    for (const id of row.agentIds) {
+      const m = agentsById.get(id);
+      if (!m) continue;
+      const a = m.agent as typeof m.agent & { lastActivityAt?: unknown };
+      for (const raw of [a.lastActivityAt, a.updatedAt, a.openToolSince]) {
+        const ms = parseMsOrNull(raw);
+        if (ms !== null && ms <= activityNow) activityCandidates.push(ms);
+      }
+    }
+    const lastActiveAt = activityCandidates.length
+      ? Math.max(...activityCandidates)
+      : (typeof rt?.lastSignAt === "number" && Number.isFinite(rt.lastSignAt) && rt.lastSignAt <= activityNow
+          ? rt.lastSignAt
+          : null);
+    const lastActiveText = formatLastActiveLabel(lastActiveAt, activityNow, stalled);
     // Total start time: timing.startedAt, else earliest dispatch/createdAt of linked work items.
     let startedAt = typeof rt?.startedAt === "number" && Number.isFinite(rt.startedAt) ? rt.startedAt : null;
     for (const wid of linkedWorkIds) {
@@ -2252,6 +2353,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       stepText,
       turnStartedAt,
       turnElapsedText,
+      lastActiveAt,
+      lastActiveText,
       startedAt,
       elapsedText,
       startedLabel,
@@ -2280,6 +2383,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       stepText,
       turnStartedAt,
       turnElapsedText,
+      lastActiveAt,
+      lastActiveText,
       startedAt,
       elapsedText,
       startedLabel,
