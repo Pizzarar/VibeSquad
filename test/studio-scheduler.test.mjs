@@ -636,12 +636,12 @@ test("round 13b / round 17 M1: incremental append reader, partial line, truncati
   assert.notEqual(incTie.reviewVerdictsRev, inc.result.reviewVerdictsRev);
   assert.deepEqual(incTie.reviewVerdicts["rv-app"], { line: `PASS 0/0/0 ${tip1}`, at: t3 });
 
-  // Failed read during append must not advance offset or lose cached verdicts.
+  // Failed read during append omits both verdict fields (never returns cached snapshot) and preserves offset for retry.
   const failAppend = lineOf({ ts: new Date(t4).toISOString(), type: "done", verdict: { reviewer: "rv-after-fail", line: `PASS 0/0/0 ${tip2}` } });
   appendFileSync(logFile, failAppend);
   const failed = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }), { failOnReadCall: 1 });
-  assert.deepEqual(failed.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
-  assert.equal(failed.result.reviewVerdicts["rv-after-fail"], undefined);
+  assert.equal("reviewVerdicts" in failed.result, false);
+  assert.equal("reviewVerdictsRev" in failed.result, false);
   const retried = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
   assert.equal(retried.bytes, Buffer.byteLength(failAppend), "retry reads from preserved offset");
   assert.deepEqual(retried.result.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
@@ -833,12 +833,16 @@ test("round 18 M1 & fields: attestedVerdict/entryVerdict/schedulerStatus carry a
     startedAt: Date.parse(startedIso),
   });
 
-  // Warm EACCES on site keeps last good snapshot; multi-Squad query with cold EACCES app is unavailable.
+  // Warm EACCES on site omits both reviewVerdicts and reviewVerdictsRev (never serves stale cached snapshot); multi-Squad query with EACCES is also unavailable.
   chmodSync(siteDir, 0o000);
   chmodSync(appDir, 0o000);
   try {
     const warmErr = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
-    assert.equal(warmErr.reviewVerdicts["rv-fields"].line, `FAIL 1/0/0 ${tip}`);
+    assert.equal("reviewVerdicts" in warmErr, false);
+    assert.equal("reviewVerdictsRev" in warmErr, false);
+    const warmErrWithRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: warm.reviewVerdictsRev });
+    assert.equal("reviewVerdicts" in warmErrWithRev, false);
+    assert.equal("reviewVerdictsRev" in warmErrWithRev, false);
     const multiErr = scheduler.schedulerStatus({ ...opts, verdictsRev: "" });
     assert.equal("reviewVerdicts" in multiErr, false);
     assert.equal("reviewVerdictsRev" in multiErr, false);

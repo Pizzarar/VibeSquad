@@ -613,7 +613,7 @@ test("H1: context-resume fallback never records PASS or files a Mediums card for
 test("round 16 M3: context-resume fallback stamps completedAt from entry.createdAt so earlier FAIL loses to later PASS", async () => {
   clearTeamLog();
   const { schedulerStatus } = await import("../server/studio-scheduler.mjs");
-  const { evaluateUnitTruth } = await import("../src/floorLogic.ts");
+  const { evaluateUnitTruth, indexReviewEvidence } = await import("../src/floorLogic.ts");
   const { parseSchedulerStatus } = await import("../src/shellV2Logic.ts");
   const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
   const tip = "6666aaaa7777bbbb8888cccc9999dddd0000eeee";
@@ -695,21 +695,23 @@ test("round 16 M3: context-resume fallback stamps completedAt from entry.created
 
   const parsed = parseSchedulerStatus(schedulerStatus({ homeDir: VS_HOME, project: "vibesquad", verdictsRev: "" }));
   assert.equal(parsed?.reviewVerdicts?.[failRevId]?.unit, "u-r16-m3");
+  const matchedWorks = [{
+    workId: "u-r16-m3",
+    project: "vibesquad",
+    lane: "bug-chaser",
+    state: "done",
+    writerProvenance: [{ sha: tip }],
+    dispatch: { branch: "feat/r16-m3", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(savedAt - 5 * 60_000).toISOString() }] },
+  }];
   const truth = evaluateUnitTruth({
     pieceKey: "next:bug-chaser:u-r16-m3",
     planUnit: { id: "u-r16-m3", status: "done", branch: "feat/r16-m3", inRunningVersion: false },
-    matchedWorks: [{
-      workId: "u-r16-m3",
-      project: "vibesquad",
-      lane: "bug-chaser",
-      state: "done",
-      writerProvenance: [{ sha: tip }],
-      dispatch: { branch: "feat/r16-m3", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(savedAt - 5 * 60_000).toISOString() }] },
-    }],
+    matchedWorks,
     historyUnits: [{ unit: "u-r16-m3", builtAt: savedAt - 5 * 60_000, landedAt: null, inRunningVersion: false }],
     allMembers: [],
     branchUnitCount: 1,
     reviewVerdicts: parsed?.reviewVerdicts,
+    evidenceIndex: indexReviewEvidence({ matchedWorks, allMembers: [], reviewVerdicts: parsed?.reviewVerdicts }),
   });
   assert.equal(truth.state, "ready", "earlier fallback FAIL logged after later PASS on a one-unit branch must stay ready");
   assert.equal(truth.isReady, true);

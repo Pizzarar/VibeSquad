@@ -218,6 +218,8 @@ export type SchedulerStatus = {
   reviewVerdicts?: Record<string, SchedulerReviewVerdict>;
   /** Content hash of the project's merged reviewVerdicts map when verdictsRev was requested. */
   reviewVerdictsRev?: string;
+  /** True on the client when the latest verdicts poll did not return a usable map or matching rev. */
+  reviewVerdictsStale?: boolean;
   history?: TimelineHistory | null;
   /** The Overlord ignored two nudges with recorded work open: when work stopped (ISO) and what is left. */
   workStopped?: { since: string; left: string[] };
@@ -288,19 +290,19 @@ export function applyReviewVerdictsResponse(
   prev: ReviewVerdictCache,
   projectId: string,
   status: Pick<SchedulerStatus, "reviewVerdicts" | "reviewVerdictsRev">,
-): { cache: ReviewVerdictCache; statusPatch: { reviewVerdicts?: Record<string, SchedulerReviewVerdict> } } {
+): { cache: ReviewVerdictCache; statusPatch: { reviewVerdicts?: Record<string, SchedulerReviewVerdict>; reviewVerdictsStale: boolean } } {
   const base = prev.projectId === projectId ? prev : emptyReviewVerdictCache(projectId);
   if (status.reviewVerdicts !== undefined) {
     const rev = typeof status.reviewVerdictsRev === "string" ? status.reviewVerdictsRev : "";
     const cache: ReviewVerdictCache = { projectId, rev, map: status.reviewVerdicts };
-    return { cache, statusPatch: { reviewVerdicts: cache.map } };
+    return { cache, statusPatch: { reviewVerdicts: cache.map, reviewVerdictsStale: false } };
   }
   if (base.rev && status.reviewVerdictsRev === base.rev && base.map !== undefined) {
-    return { cache: base, statusPatch: { reviewVerdicts: base.map } };
+    return { cache: base, statusPatch: { reviewVerdicts: base.map, reviewVerdictsStale: false } };
   }
-  // Missing map with missing or mismatched rev (e.g. older server or failed read): keep existing map (undefined if never received) and ask for full map next time.
+  // Missing map with missing or mismatched rev (e.g. older server or failed read): keep existing map (undefined if never received), mark stale, and ask for full map next time.
   const cache: ReviewVerdictCache = base.rev ? { projectId, rev: "", map: base.map } : base;
-  return { cache, statusPatch: { reviewVerdicts: cache.map } };
+  return { cache, statusPatch: { reviewVerdicts: cache.map, reviewVerdictsStale: true } };
 }
 
 /** Build the /scheduler/status URL; never sends verdictsRev without a scoped project. */

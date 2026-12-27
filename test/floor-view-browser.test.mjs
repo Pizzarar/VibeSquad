@@ -1463,9 +1463,9 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
           promises: [],
           laneNext: { [`${P}/dock`]: readyUnits },
           laneBlocked: {},
-          reviewVerdicts: Object.fromEntries(readyUnits.map((_, i) => [
+          reviewVerdicts: Object.fromEntries(readyUnits.map((u, i) => [
             `hw-pass-${String(i).padStart(2, "0")}`,
-            { line: `PASS 0/0/0 aaa00${String(i).padStart(2, "0")}`, at: msAgo(5) },
+            { line: `PASS 0/0/0 aaa00${String(i).padStart(2, "0")}`, at: msAgo(5), branch: u.branch, unit: u.id },
           ])),
           history: {
             generatedAt: now,

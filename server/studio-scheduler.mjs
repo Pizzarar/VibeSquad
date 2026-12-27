@@ -1083,7 +1083,7 @@ function readSquadReviewVerdicts(file) {
       reviewVerdictLogCache.delete(file);
       return EMPTY_VERDICTS;
     }
-    return hit ? hit.verdicts : null;
+    return null;
   }
   if (!stat || !stat.isFile()) {
     reviewVerdictLogCache.delete(file);
@@ -1145,7 +1145,7 @@ function readSquadReviewVerdicts(file) {
       reviewVerdictLogCache.delete(file);
       return EMPTY_VERDICTS;
     }
-    return hit ? hit.verdicts : null;
+    return null;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
