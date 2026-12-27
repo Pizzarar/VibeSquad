@@ -444,6 +444,7 @@ html[data-theme="light"] .floor-win .floor-st-pill.state-stalled {
   padding: var(--fl-gap);
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .floor-sec-head {
@@ -1147,7 +1148,6 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-done-box {
   overflow-y: auto;
   overflow-x: hidden;
-  overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--fl-line) transparent;
 }
@@ -1580,7 +1580,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-chunk.state-now::after {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: 0 -28px 0 -28px;
   background: repeating-linear-gradient(
     -45deg,
     color-mix(in srgb, var(--fl-cyan) 85%, transparent),
@@ -2738,8 +2738,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 @keyframes floorActiveChunk {
-  from { background-position: 0 0; }
-  to { background-position: 28px 0; }
+  from { transform: translateX(0); }
+  to { transform: translateX(28px); }
 }
 
 @keyframes floorReworkScan {

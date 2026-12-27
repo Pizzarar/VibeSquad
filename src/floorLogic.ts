@@ -1430,6 +1430,7 @@ function lastMeaningfulLineForRow(
   agentsById: ReadonlyMap<string, Member>,
   worksById: ReadonlyMap<string, SchedulerWork>,
 ): string | null {
+  const avoidTitles = [row.name];
   const workers = row.agentIds
     .map(id => agentsById.get(id))
     .filter((m): m is Member => !!m);
@@ -1437,51 +1438,28 @@ function lastMeaningfulLineForRow(
     .filter(m => m.agent.status === "running")
     .map((m, idx) => ({ m, idx, ts: workerRecencyMs(m) }))
     .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx))[0]?.m;
-  const minAt = newestRunning
-    ? (parseMsOrNull(newestRunning.agent.createdAt) ?? parseMsOrNull(newestRunning.agent.activeTurn?.startedAt) ?? -Infinity)
-    : -Infinity;
-
-  // 1. Pick the newer of worker messages and recorded checkpoint summaries by time;
-  //    never use text older than the newest running worker's start.
-  let bestAt = -Infinity;
-  let bestRunning = false;
-  let bestText: string | null = null;
-  const consider = (raw: unknown, at: number | null, isRunningWorker: boolean) => {
-    const text = isHumanText(raw);
-    if (!text || low(text) === low(row.name)) return;
-    if (at !== null ? at < minAt : minAt > -Infinity) return;
-    const scoreAt = at ?? -Infinity;
-    if (
-      scoreAt > bestAt
-      || (scoreAt === bestAt && (bestText === null || (isRunningWorker && !bestRunning)))
-    ) {
-      bestAt = scoreAt;
-      bestRunning = isRunningWorker;
-      bestText = text;
-    }
-  };
-
-  for (const m of workers) {
-    const a = m.agent as typeof m.agent & { lastActivityAt?: unknown; lastPromptAt?: unknown };
-    const at = parseMsOrNull(a.lastActivityAt)
-      ?? parseMsOrNull(a.updatedAt)
-      ?? parseMsOrNull(a.lastUserMessageAt)
-      ?? parseMsOrNull(a.activeTurn?.startedAt)
-      ?? parseMsOrNull(a.lastPromptAt)
-      ?? parseMsOrNull(a.createdAt);
-    consider(m.agent.lastMessage, at, m.agent.status === "running");
+  if (newestRunning) {
+    return cleanDoingText(newestRunning.agent.lastMessage, avoidTitles);
   }
+  let bestAt = -Infinity;
+  let bestSummary: unknown = null;
   for (const wid of row.workIds ?? []) {
     const w = worksById.get(low(wid));
     for (const cp of w?.checkpoints ?? []) {
-      consider(cp?.summary, parseMsOrNull(cp?.ts), false);
+      if (!clean(cp?.summary)) continue;
+      const at = parseMsOrNull(cp?.ts);
+      if (at !== null && at >= bestAt) {
+        bestAt = at;
+        bestSummary = cp?.summary;
+      } else if (at === null && bestSummary === null) {
+        bestSummary = cp?.summary;
+      }
     }
   }
-  if (bestText) return bestText;
-  // 2. Otherwise the row's recorded `next` sentence if meaningful.
-  const next = isHumanText(row.next);
-  if (next && low(next) !== low(row.name)) return next;
-  return null;
+  if (bestSummary !== null) {
+    return cleanDoingText(bestSummary, avoidTitles);
+  }
+  return cleanDoingText(row.next, avoidTitles);
 }
 
 const DOING_MAX_CHARS = 240;
