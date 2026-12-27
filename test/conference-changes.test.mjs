@@ -3,10 +3,12 @@ import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import crypto, { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { tryCreateLock } from "../runner/lock.mjs";
@@ -6637,4 +6639,162 @@ test("Conf132 M1: 40 baseline subsections + Refueling (<60-char allocation) + pr
 
   assert.equal(parsed.cards[0].today, refuelingFact, "sub-60-char Refueling excerpt must ground Today");
   assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf134 M1: 40 nested Slate subsections with long headings preserve body facts and quote grounding", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fact = "Fuel swaps every day.";
+  const proposal = "Install automated battery swaps.";
+  const slate = [
+    "## Existing material",
+    ...Array.from({ length: 40 }, (_, n) =>
+      "### Depot sector " + n + " existing equipment inventory and maintenance notes for operators\n"
+      + (n === 0 ? fact : "The access rail closes each evening.") + " "
+      + "Supporting text for this sector. ".repeat(5)),
+    "## Proposals\n" + proposal + " " + "Detailed rollout plan. ".repeat(220),
+  ].join("\n\n");
+  const room = {
+    title: "Depot",
+    lineup: [seat],
+    slate,
+    docs: [{ name: "notes.md", text: "Legacy tanks. ".repeat(240) }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat, status: "ok", text: "Detailed seat rationale. ".repeat(130) }],
+    }],
+  };
+
+  const packet = buildChangesPacketWithBaseline(room);
+  assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.equal(packet.packetText.includes(fact), true, "fact must be present in packet");
+  assert.equal(packet.baselineCorpus.includes(fact), true, "fact must be present in baseline corpus");
+  assert.equal(packet.packetText.includes(proposal), true, "proposal must remain present");
+
+  const { cards: [card] } = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Depot",
+      title: "Daily refueling",
+      today: fact,
+      todayQuote: fact,
+      change: proposal,
+      modelsFor: [seat.label],
+    }],
+  }), room, packet);
+  assert.equal(card.today, fact);
+  assert.equal(card.todayQuote, fact);
+
+  const subParts = packet.baselineParts.filter(p => p.startsWith("### "));
+  assert.ok(subParts.length > 0, "must emit baseline subsections");
+  assert.equal(subParts.filter(p => !p.includes("\n")).length, 0, "no body-bearing subsection may be heading-only");
+});
+
+test("Conf134 M1: no heading-only excerpt across heading lengths and subsection counts", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const proposal = "Install automated battery swaps.";
+  for (const hLen of [20, 60, 120, 250]) {
+    for (const count of [10, 40, 80]) {
+      const heading = ("### " + "H".repeat(hLen)).slice(0, hLen);
+      const slate = [
+        "## Existing material",
+        ...Array.from({ length: count }, (_, i) => `${heading} ${i}\nBody_${i}_fact: operational note. ` + "Detail. ".repeat(10)),
+        "## Proposals\n" + proposal + " " + "Rollout plan. ".repeat(220),
+      ].join("\n\n");
+      const room = {
+        title: "Matrix",
+        lineup: [seat],
+        slate,
+        docs: [{ name: "d.md", text: "Legacy. ".repeat(300) }],
+        rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+      };
+      const packet = buildChangesPacketWithBaseline(room);
+      assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `hLen=${hLen} count=${count}`);
+      const subParts = packet.baselineParts.filter(p => p.startsWith("### "));
+      const headingOnly = subParts.filter(p => !p.includes("\n"));
+      assert.ok(subParts.length > 0, `hLen=${hLen} count=${count}: must emit subsections`);
+      assert.equal(headingOnly.length, 0, `hLen=${hLen} count=${count}: emitted ${headingOnly.length} heading-only excerpts`);
+    }
+  }
+});
+
+test("Conf134 M1: long Slate and attachment baseline are both represented under tight pressure", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const proposal = "Install automated battery swaps.";
+  const slate = [
+    "## Existing material",
+    ...Array.from({ length: 60 }, (_, i) => `### Slate sector ${i} long inventory heading name for operators\nSlateFact_${i}: steady. ` + "Detail. ".repeat(10)),
+    "## Proposals\n" + proposal + " " + "Rollout plan. ".repeat(500),
+  ].join("\n\n");
+  const docText = [
+    "## Existing material",
+    ...Array.from({ length: 5 }, (_, i) => `### Attachment rule ${i} long safety heading name for operators\nDocFact_${i}: intact. ` + "Detail. ".repeat(10)),
+    "## Notes\n" + "Extra. ".repeat(600),
+  ].join("\n\n");
+  const room = {
+    title: "Fairness",
+    lineup: [seat],
+    slate,
+    docs: [{ name: "rules.md", text: docText }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }],
+  };
+
+  const packet = buildChangesPacketWithBaseline(room);
+  assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.equal(packet.packetText.includes("[Slate baseline]"), true);
+  assert.equal(packet.packetText.includes("[Doc baseline: rules.md]"), true);
+  assert.equal(packet.packetText.includes("SlateFact_0:"), true, "Slate baseline must carry body facts");
+  assert.equal(packet.packetText.includes("DocFact_0:"), true, "attachment baseline must carry body facts");
+  assert.equal(packet.packetText.includes(proposal), true, "proposal reserve must remain intact");
+  const headingOnly = packet.baselineParts.filter(p => p.startsWith("### ") && !p.includes("\n"));
+  assert.equal(headingOnly.length, 0, "no body-bearing subsection may be heading-only");
+});
+
+test("Conf134 M1: prior v2 packet variants 1 and 2 remain byte-for-byte identical to 153b08d67", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "conf134-parity-"));
+  const baseFile = join(dir, "conference-changes-base.mjs");
+  try {
+    const serverUrl = pathToFileURL(resolve("server")).href;
+    const src = execFileSync("git", ["show", "153b08d67:server/conference-changes.mjs"], { encoding: "utf8" })
+      .replaceAll('from "./', `from "${serverUrl}/`);
+    writeFileSync(baseFile, src);
+    const base = await import(pathToFileURL(baseFile).href);
+
+    const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+    const longSlate = [
+      "## Existing material",
+      ...Array.from({ length: 40 }, (_, i) => `### Depot sector ${i} long inventory heading\nFact_${i}: operational. ` + "Detail. ".repeat(6)),
+      "## Proposals\nSwitch to batteries. " + "Rollout. ".repeat(200),
+    ].join("\n\n");
+    const slates = [
+      "",
+      longSlate,
+      "## Existing material\r\n\r\n### Child\r\nFact.\r\n\r\n## Proposals\r\n### Fake baseline\r\nNope.",
+      "   Indented intro.\n\nExisting material\n===\nLine.\n\n    code block",
+      "## Existing material\n### 😀\n" + "🚀".repeat(8000),
+    ];
+    const docSets = [
+      [],
+      [{ name: "notes.md", text: "Legacy tanks. ".repeat(100) }],
+      [{ name: "base.md", text: "## Existing material\n### D1\nDoc fact.\n\n## Proposals\n### P\nNo." }],
+    ];
+    const roundSets = [
+      [],
+      [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Seat note. ".repeat(100) }] }],
+    ];
+
+    for (const slate of slates) {
+      for (const docs of docSets) {
+        for (const rounds of roundSets) {
+          const room = { title: "Parity", lineup: [seat], slate, docs, rounds };
+          const tipVariants = buildPriorV2PacketVariants(room);
+          const baseVariants = base.buildPriorV2PacketVariants(room);
+          assert.deepEqual(tipVariants[0], baseVariants[0], "variant 1 must stay byte-for-byte identical");
+          assert.deepEqual(tipVariants[1], baseVariants[1], "variant 2 must stay byte-for-byte identical");
+          assert.deepEqual(tipVariants[2], baseVariants[2], "variant 3 must stay byte-for-byte identical");
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

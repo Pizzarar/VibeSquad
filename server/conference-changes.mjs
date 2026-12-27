@@ -755,7 +755,7 @@ function scanMarkdownSections(rawText) {
   if (!cleaned.trim()) return [];
   const lines = cleaned.split("\n");
   const sections = [];
-  let current = { level: 0, title: "", lines: [] };
+  let current = { level: 0, title: "", lines: [], bodyStart: 0 };
   let bodyStart = 0;
   let fence = null;
   let canBeSetext = false;
@@ -785,7 +785,7 @@ function scanMarkdownSections(rawText) {
     const atx = parseAtxHeading(line);
     if (atx) {
       flush();
-      current = { level: atx.level, title: atx.title, lines: [line] };
+      current = { level: atx.level, title: atx.title, lines: [line], bodyStart: 1 };
       bodyStart = 1;
       canBeSetext = false;
       continue;
@@ -812,7 +812,7 @@ function scanMarkdownSections(rawText) {
           flush();
           const level = setextMatch[1][0] === "=" ? 1 : 2;
           const title = headingLines.map(l => l.trim()).join(" ");
-          current = { level, title, lines: [...headingLines, line] };
+          current = { level, title, lines: [...headingLines, line], bodyStart: headingLines.length + 1 };
           bodyStart = current.lines.length;
           canBeSetext = false;
           continue;
@@ -1444,8 +1444,12 @@ function splitBaselineSections(rawText, { groupNested = false } = {}) {
       if (kind === "baseline") {
         if (groupNested && parentKind === "baseline" && priority.length) {
           priority[priority.length - 1] += `\n\n${body}`;
-        } else {
+        } else if (groupNested) {
           priority.push(body);
+        } else {
+          const heading = trimMarkdownEdges(sec.lines.slice(0, sec.bodyStart).join("\n"));
+          const content = trimMarkdownEdges(sec.lines.slice(sec.bodyStart).join("\n"));
+          priority.push({ text: body, heading, body: content });
         }
       } else {
         restParts.push(body);
@@ -1486,6 +1490,54 @@ function splitBaselineSectionsLegacy(rawText) {
     restParts.push(body);
   }
   return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
+}
+
+const MIN_CLIPPED_BODY_BUDGET = 30;
+const HEADING_SHARE_RATIO = 0.4;
+
+function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
+  const picked = [];
+  let used = 0;
+  for (const item of [...items].sort((a, b) => prioOf(a) - prioOf(b) || a.order - b.order)) {
+    const add = (picked.length ? 2 : 0) + minOf(item);
+    if (used + add > budget) continue;
+    picked.push(item);
+    used += add;
+  }
+  if (!picked.length) return [];
+  picked.sort((a, b) => a.order - b.order);
+  const extra = new Array(picked.length).fill(0);
+  const order = picked.map((p, i) => ({ i, need: Math.max(0, maxOf(p) - minOf(p)) }))
+    .sort((a, b) => a.need - b.need || a.i - b.i);
+  let pool = Math.max(0, budget - used);
+  let left = order.length;
+  for (const o of order) {
+    const take = Math.min(o.need, Math.floor(pool / left--));
+    extra[o.i] = take;
+    pool -= take;
+  }
+  return picked.map((item, i) => ({ item, share: minOf(item) + extra[i] }));
+}
+
+function minUsablePieceShare(piece) {
+  if (!piece.hasBody) return piece.heading.length;
+  const bodyNeed = Math.min(piece.body.length, MIN_CLIPPED_BODY_BUDGET);
+  return Math.min(piece.text.length, piece.heading.length + 1 + bodyNeed, Math.ceil((bodyNeed + 1) / (1 - HEADING_SHARE_RATIO)));
+}
+
+function formatBaselinePiece(piece, share) {
+  if (piece.text.length <= share) return piece.text;
+  if (!piece.hasBody) return clipForPrompt(piece.heading, share, true);
+  if (!piece.heading) return clipForPrompt(piece.body, share, true);
+  const headingCap = Math.min(piece.heading.length, Math.floor(share * HEADING_SHARE_RATIO));
+  const bodyFits = piece.body.length <= share - headingCap - 1;
+  const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
+  const hPart = clipForPrompt(piece.heading, hLimit, true) || clipForPrompt(piece.heading, hLimit, false);
+  if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
+  const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
+  let bPart = clipForPrompt(piece.body, bodyBudget, true);
+  if (!bPart || !bPart.replace(/ …\(cut\)$/, "").trim()) bPart = clipForPrompt(piece.body, bodyBudget, false);
+  return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
 }
 
 function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, groupNestedBaseline = false, omitSlateWhenPriorityOrDocs = false } = {}) {
@@ -1563,14 +1615,15 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
 
   // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
   const priorityPieces = [];
-  for (const sec of slateSplit.priority) {
-    priorityPieces.push({ sourceKey: "slate", label: "[Slate baseline]", text: sec });
-  }
+  const pushPriority = (sourceKey, label, sec) => {
+    priorityPieces.push(typeof sec === "string"
+      ? { sourceKey, label, text: sec }
+      : { sourceKey, label, ...sec });
+  };
+  for (const sec of slateSplit.priority) pushPriority("slate", "[Slate baseline]", sec);
   for (let di = 0; di < docSplits.length; di++) {
     const d = docSplits[di];
-    for (const sec of d.priority) {
-      priorityPieces.push({ sourceKey: `doc:${di}`, label: `[Doc baseline: ${d.name}]`, text: sec });
-    }
+    for (const sec of d.priority) pushPriority(`doc:${di}`, `[Doc baseline: ${d.name}]`, sec);
   }
   if (priorityPieces.length && remaining > 80) {
     const header = "Baseline context (existing state — ground 'today' here):\n";
@@ -1591,14 +1644,31 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
         usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
       }
     } else {
-      // M2: deduplicate source label headers across consecutive pieces from the same source.
-      const overheads = priorityPieces.map((p, i) => {
-        const sameSource = i > 0 && p.sourceKey === priorityPieces[i - 1].sourceKey;
-        if (sameSource) return 2; // "\n\n" between subsections in the same source group
-        return (i > 0 ? 2 : 0) + p.label.length + 1;
-      });
-      const overheadSum = overheads.reduce((sum, n) => sum + n, 0);
-      const rawPriorityTotalLen = overheadSum + priorityPieces.reduce((sum, p) => sum + p.text.length, 0);
+      // Group consecutive pieces by source so each source label appears once and sources share budget fairly.
+      const groups = [];
+      let rawPriorityTotalLen = 0;
+      for (let i = 0; i < priorityPieces.length; i++) {
+        const p = priorityPieces[i];
+        const hasBody = Boolean(p.body && p.body.trim());
+        const item = { ...p, hasBody, order: i, minShare: minUsablePieceShare({ ...p, hasBody }) };
+        let g = groups.at(-1);
+        if (!g || g.sourceKey !== p.sourceKey) {
+          g = { sourceKey: p.sourceKey, label: p.label, pieces: [], rawLen: p.label.length + 1, order: groups.length };
+          groups.push(g);
+          rawPriorityTotalLen += (groups.length > 1 ? 2 : 0) + p.label.length + 1;
+        } else {
+          g.rawLen += 2;
+          rawPriorityTotalLen += 2;
+        }
+        g.pieces.push(item);
+        g.rawLen += p.text.length;
+        rawPriorityTotalLen += p.text.length;
+      }
+      for (const g of groups) {
+        const bodyPieces = g.pieces.filter(p => p.hasBody);
+        const pool = bodyPieces.length ? bodyPieces : g.pieces;
+        g.minCost = g.label.length + 1 + Math.min(...pool.map(p => p.minShare));
+      }
 
       // M3: reserve packet budget for non-priority sections (proposals/remaining Slate, docs, replies)
       // before allocating the priority-baseline pool, while preserving up to 2400 chars for baseline when needed.
@@ -1607,62 +1677,19 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       const effectiveReserve = Math.min(nonPriorityReserve, Math.max(0, maxAvailForPriority - priorityFloor));
       const availForPriority = Math.max(0, maxAvailForPriority - effectiveReserve);
 
-      // Allocate priority bodies fairly (max-min water-filling) so short subsections fit in full.
-      const bodyAvail = availForPriority - overheadSum;
-      const alloc = new Array(priorityPieces.length).fill(0);
-      if (bodyAvail >= 0) {
-        const order = priorityPieces.map((p, i) => ({ i, len: p.text.length }))
-          .sort((a, b) => a.len - b.len || a.i - b.i);
-        let remBody = bodyAvail;
-        let remCount = order.length;
-        for (const item of order) {
-          const share = Math.floor(remBody / remCount);
-          const take = Math.min(item.len, share);
-          alloc[item.i] = take;
-          remBody -= take;
-          remCount -= 1;
-        }
-      }
-      const suffixReserve = new Array(priorityPieces.length).fill(0);
-      for (let i = priorityPieces.length - 2; i >= 0; i--) {
-        suffixReserve[i] = suffixReserve[i + 1] + alloc[i + 1] + overheads[i + 1];
-      }
-
-      const maxPerPriorityFallback = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
-      let lastEmittedSource = null;
-      for (let i = 0; i < priorityPieces.length; i++) {
-        const piece = priorityPieces[i];
-        const sameSource = lastEmittedSource === piece.sourceKey;
-        const sep = kept.length ? 2 : 0;
-        const pieceOverhead = sameSource ? 2 : sep + piece.label.length + 1;
-        const pieceAvail = availForPriority - usedInPriority - pieceOverhead;
-        if (pieceAvail <= 0) {
-          if (bodyAvail >= 0) continue;
-          break;
-        }
-        let targetLimit;
-        if (bodyAvail >= 0) {
-          const pieceBudget = Math.max(0, pieceAvail - suffixReserve[i]);
-          targetLimit = Math.min(piece.text.length, Math.max(alloc[i], pieceBudget), pieceAvail);
-        } else {
-          targetLimit = piece.text.length <= pieceAvail
-            ? piece.text.length
-            : Math.min(piece.text.length, maxPerPriorityFallback, pieceAvail);
-        }
-        // Allow any usable positive allocation so short excerpts under budget pressure are never dropped.
-        if (targetLimit <= 0) continue;
-        const body = clipForPrompt(piece.text, targetLimit, true);
-        if (!body || !body.replace(/ …\(cut\)$/, "").trim()) continue;
-        if (sameSource) {
-          kept[kept.length - 1] += `\n\n${body}`;
-          usedInPriority += 2 + body.length;
-        } else {
-          const entry = `${piece.label}\n${body}`;
-          kept.push(entry);
-          usedInPriority += sep + entry.length;
-          lastEmittedSource = piece.sourceKey;
-        }
-        keptBodies.push(body);
+      for (const { item: g, share: gShare } of allocateFairly(groups, availForPriority, g => g.minCost, g => g.rawLen)) {
+        const contentBudget = gShare - g.label.length - 1;
+        const allocatedPieces = allocateFairly(
+          g.pieces,
+          contentBudget,
+          p => p.minShare,
+          p => p.text.length,
+          p => (p.hasBody ? 0 : 1e9) + p.minShare,
+        );
+        const formatted = allocatedPieces.map(({ item, share }) => formatBaselinePiece(item, share)).filter(Boolean);
+        if (!formatted.length) continue;
+        kept.push(`${g.label}\n${formatted.join("\n\n")}`);
+        keptBodies.push(...formatted);
       }
     }
     if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
