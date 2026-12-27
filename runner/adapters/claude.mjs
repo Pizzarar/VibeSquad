@@ -436,7 +436,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             });
           }
           for (const b of m.message?.content ?? []) {
-            if (b.type === 'text' && b.text) emit('output', { text: b.text, ...(typeof m.message?.id === 'string' && m.message.id ? { messageId: m.message.id } : {}) });
+            if (b.type === 'text' && typeof b.text === 'string') emit('output', { text: b.text, ...(typeof m.message?.id === 'string' && m.message.id ? { messageId: m.message.id } : {}) });
             else if (b.type === 'tool_use') emit('tool', { phase: 'call', id: b.id, name: b.name, input: maskToolInput(b.name, b.input) });
           }
         } else if (m.type === 'user') {

@@ -91,6 +91,15 @@ test("Solid806 M1: mid-turn PASS then a whitespace-only NEW message never digest
   assert.deepEqual(sweep, [], "recovery sweep fails closed");
 });
 
+test("Solid808 M1: mid-turn PASS then an EMPTY-string NEW message never digests as PASS (adapter -> toTimeline -> inline hook and sweep)", async () => {
+  const events = await adapterEvents([text("msg_a", "PASS: mid-turn claim that is not the final"), text("msg_b", ""), RESULT]);
+  const outs = events.filter((e) => e.type === "output");
+  assert.deepEqual(outs.map((e) => e.messageId), ["msg_a", "msg_b"], "adapter keeps the empty final's message id");
+  const { inline, sweep } = await digestBoth("rn-bf-empty", toTimeline(events));
+  assert.deepEqual(inline, [], "inline hook fails closed");
+  assert.deepEqual(sweep, [], "recovery sweep fails closed");
+});
+
 test("Solid806 M1 null path: chunks of the SAME message id still join, and a real new final still digests", async () => {
   const same = toTimeline(await adapterEvents([text("msg_a", "PASS: part one, "), text("msg_a", "part two"), RESULT])).filter((r) => r.item.type === "assistant_message");
   assert.equal(same.length, 1);
