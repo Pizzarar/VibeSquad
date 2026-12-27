@@ -37,6 +37,7 @@ import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
+import { GATE_EXIT, evaluateVerdictGate, isReviewerAgent, reviewVerdict } from "../verdict.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -1493,10 +1494,10 @@ export function needsLastMessage(agent) {
 }
 
 /**
- * Tail-scan a runner JSONL log for the latest assistant message (joining contiguous `output` chunks like toTimeline),
- * falling back to the latest `error`/`exit` message in the current turn. Bounded to 256 KB.
+ * Tail-scan a runner JSONL log for the latest contiguous assistant `output` chunks (like toTimeline),
+ * plus the latest `error`/`exit` message in the current turn. Bounded to 256 KB.
  */
-export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP, preferError = false } = {}) {
+function readTailAssistantOutput(file, { preferError = false } = {}) {
   const fd = fs.openSync(file, "r");
   try {
     const size = fs.fstatSync(fd).size;
@@ -1540,12 +1541,77 @@ export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP, preferErr
     }
     // If the tail window ended mid-message, drop the partial leading output so a secret split across the window start cannot leak unmasked.
     if (!done && len < size) outputChunks = [];
-    const raw = outputChunks.length ? outputChunks.reverse().join("") : failure;
-    const redacted = redactRosterText(raw);
-    return redacted ? clipRosterMessage(redacted, cap) : "";
+    return {
+      outputText: outputChunks.length ? outputChunks.reverse().join("") : "",
+      failureText: failure,
+      complete: done || len >= size,
+    };
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function scanLastMessage(file, { cap = ROSTER_LAST_MESSAGE_CAP, preferError = false } = {}) {
+  const { outputText, failureText } = readTailAssistantOutput(file, { preferError });
+  const raw = outputText || failureText;
+  const redacted = redactRosterText(raw);
+  return redacted ? clipRosterMessage(redacted, cap) : "";
+}
+
+/**
+ * Parse a small, browser-safe verdict summary for a reviewer agent using server/verdict.mjs rules.
+ * Never returns raw assistant text. `validForStamp` is true only when evaluateVerdictGate accepts
+ * the verdict for the agent's stamped commit/branch/range.
+ */
+export function buildReviewVerdictSummary(agent, text) {
+  if (!agent || !isReviewerAgent(agent) || typeof text !== "string" || !text.trim()) return null;
+  const labels = agent.labels ?? {};
+  const stampTip = String(labels["vs.review-tip"] ?? "").trim().toLowerCase();
+  const stampBranch = String(labels["vs.review-branch"] ?? labels.branch ?? "").trim();
+  if (stampTip) {
+    const res = evaluateVerdictGate({
+      agent: {
+        id: agent.id,
+        title: agent.title,
+        profile: labels.profile ?? null,
+        role: labels.role ?? null,
+        labels,
+      },
+      lastMessage: text,
+      tip: stampTip,
+      branch: stampBranch,
+    });
+    const rv = res.review;
+    if (!rv) return null;
+    return {
+      verdict: rv.verdict,
+      high: rv.high,
+      medium: rv.medium,
+      low: rv.low,
+      sha: rv.sha,
+      ...(rv.base ? { base: rv.base } : {}),
+      kind: rv.kind,
+      validForStamp: res.code === GATE_EXIT.pass || res.code === GATE_EXIT.fail,
+    };
+  }
+  const rv = reviewVerdict(text);
+  if (!rv) return null;
+  return {
+    verdict: rv.verdict,
+    high: rv.high,
+    medium: rv.medium,
+    low: rv.low,
+    sha: rv.sha,
+    ...(rv.base ? { base: rv.base } : {}),
+    kind: rv.kind,
+    validForStamp: false,
+  };
+}
+
+export function scanReviewVerdict(file, agent) {
+  const { outputText, complete } = readTailAssistantOutput(file, { preferError: false });
+  if (!complete || !outputText) return null;
+  return buildReviewVerdictSummary(agent, outputText);
 }
 
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */
@@ -1582,6 +1648,7 @@ export class RunnerBackend {
     Object.defineProperty(this, "rosterCacheState", { value: { gen: 0 } }); // bumped on every invalidation so an in-flight read cannot repopulate stale data
     Object.defineProperty(this, "agentCache", { value: new Map() }); // rec.id -> { key, entry }: memoized toAgent() entry keyed on lastSeq + volatile fields
     Object.defineProperty(this, "lastMessageCache", { value: new Map() }); // id -> { key, text }: clipped, redacted lastMessage for blocked/error agents only
+    Object.defineProperty(this, "reviewVerdictCache", { value: new Map() }); // id -> { key, verdict }: pre-parsed verdict summary for reviewers only
     Object.defineProperty(this, "rosterSeqOf", { value: new WeakMap() }); // roster recs / listAgents() result -> the runner { boot, seq } its read saw
     Object.defineProperty(this, "live", { value: { stream: null, chain: Promise.resolve(), turn: new Map(), gen: 0, retry: { timer: null, n: 0 }, seedTimers: new Map(), seeded: new Set(), hwm: null, known: new Map(), archived: new Set(), emitted: new WeakSet(), tools: new Map() } });
   }
@@ -2473,6 +2540,7 @@ export class RunnerBackend {
         this.live.turn.clear();
         this.live.tools.clear();
         this.lastMessageCache.clear();
+        this.reviewVerdictCache.clear();
       }
     };
   }
@@ -2545,11 +2613,35 @@ export class RunnerBackend {
     return text ? { ...agent, lastMessage: text } : agent;
   }
 
+  /** Attach a small pre-parsed reviewVerdict for completed reviewers (never raw message text; fail closed for seat transcripts). */
+  _withReviewVerdict(agent) {
+    const known = this.live?.known;
+    if (!agent || typeof known?.get !== "function" || isSeatTranscript(agent) || isSeatTranscript(known.get(agent.id)) || !seatLabelsKnown(agent)) return agent;
+    if (agent.archivedAt || agent.status === "closed" || agent.status === "running" || !isReviewerAgent(agent)) return agent;
+    if (agent.reviewVerdict) return agent;
+    const labels = agent.labels ?? {};
+    const key = `${agent.status ?? ""}|${agent.turns ?? ""}|${agent.lastPromptAt ?? ""}|${labels["vs.review-tip"] ?? ""}|${labels["vs.review-base"] ?? ""}|${labels["vs.review-branch"] ?? ""}|${labels.branch ?? ""}${this.live.stream ? "" : `|${agent.updatedAt ?? ""}`}`;
+    let verdict;
+    const hit = this.reviewVerdictCache.get(agent.id);
+    if (hit && hit.key === key) {
+      verdict = hit.verdict;
+    } else {
+      verdict = null;
+      try {
+        const file = path.join(this.rc.home, "agents", `${agent.id}.jsonl`);
+        verdict = scanReviewVerdict(file, agent);
+      } catch { /* missing/unreadable log: fall through */ }
+      if (this.reviewVerdictCache.size >= AGENT_CACHE_MAX) this.reviewVerdictCache.clear();
+      this.reviewVerdictCache.set(agent.id, { key, verdict });
+    }
+    return verdict ? { ...agent, reviewVerdict: verdict } : agent;
+  }
+
   /** A listed agent with the in-memory "error" overlay (the runner log itself only knows running/idle). */
   overlay(agent) {
     const t = this.live.turn.get(agent.id);
     const overlaid = t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
-    return this._withLastMessage(overlaid, t?.error);
+    return this._withReviewVerdict(this._withLastMessage(overlaid, t?.error));
   }
 
   /** Initial roster for one new listener (the stream's shared status map is seeded by seedRoster on open).
@@ -2752,6 +2844,7 @@ export class RunnerBackend {
     this.live.known = new Map();
     this.live.tools = new Map(); // history is never replayed: every agent's open-tool tracker starts unknown
     this.lastMessageCache.clear();
+    this.reviewVerdictCache.clear();
     const seen = typeof this.rc?.home === "string" ? readSeen(this.rc.home) : null;
     const cutoff = seen && seen.aliveAt <= now && now - seen.aliveAt <= maxGapMs ? seen.ts : null;
     this.live.seenTs = cutoff ?? 0;
@@ -2860,7 +2953,10 @@ export class RunnerBackend {
       this.noteSeen(e.ts, { sync: TURN_EDGE_EVENTS.has(e.type) });
     }
     this.emitTimeline({ id, event: e });
-    if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) this.lastMessageCache.delete(id);
+    if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) {
+      this.lastMessageCache.delete(id);
+      this.reviewVerdictCache.delete(id);
+    }
     if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);

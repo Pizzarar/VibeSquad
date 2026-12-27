@@ -88,6 +88,17 @@ export type PaseoAgent = {
   errorTurnId?: string;
   /** Optional: the agent's last assistant message, when the roster feed carries it. The Timeline uses it as a blocked reason. */
   lastMessage?: string;
+  /** Optional: small pre-parsed review verdict summary emitted for completed reviewers (never raw message text). */
+  reviewVerdict?: {
+    verdict: "PASS" | "FAIL";
+    high: number;
+    medium: number;
+    low: number;
+    sha: string;
+    base?: string;
+    kind: "code" | "plan";
+    validForStamp: boolean;
+  };
   /**
    * R4-1 (runner backend): the oldest tool call still in flight. Epoch ms it opened, or null when none; absent (undefined) is read as null.
    */
