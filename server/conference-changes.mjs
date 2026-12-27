@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import * as council from "./council-ask.mjs";
 import { cleanSlateItemText, formatSlateCardTitle, parseSlateItems } from "./conference-slate-items.mjs";
+import { INLINE_MODEL_RULES, matchFriendlyModelName } from "./conference-model-names.mjs";
 import { spawnFamily } from "./provider-failover.mjs";
 import { LOCAL_MODEL_ROUTES, localRouteOf } from "./provider-registry.mjs";
 
@@ -168,43 +169,10 @@ function collectRoomImages(room) {
   return list;
 }
 
-const FRIENDLY_MODEL_RULES = [
-  [/^(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?$/i, "Sol"],
-  [/^(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?$/i, "Astra"],
-  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?$/i, "Neon"],
-  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?$/i, "Carbon"],
-  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?$/i, "Hydrogen"],
-  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?$/i, "Helium"],
-  [/^(?:[\w-]+\/)?claude-opus[\w.-]*$/i, "Opus"],
-  [/^(?:[\w-]+\/)?claude-sonnet[\w.-]*$/i, "Sonnet"],
-  [/^(?:[\w-]+\/)?claude-haiku[\w.-]*$/i, "Haiku"],
-  [/^(?:[\w-]+\/)?claude-fable[\w.-]*$/i, "Fable"],
-  [/^(?:claude\s+)?opus(?:\s+\d+(?:\.\d+)*)?$/i, "Opus"],
-  [/^(?:claude\s+)?sonnet(?:\s+\d+(?:\.\d+)*)?$/i, "Sonnet"],
-  [/^(?:claude\s+)?haiku(?:\s+\d+(?:\.\d+)*)?$/i, "Haiku"],
-  [/^(?:claude\s+)?fable(?:\s+\d+(?:\.\d+)*)?$/i, "Fable"],
-  [/^(?:[\w-]+\/)?kimi[\w.-]*$/i, "Kimi"],
-  [/^(?:[\w-]+\/)?grok[\w.-]*$/i, "Grok"],
-  [/^sol$/i, "Sol"],
-  [/^astra$/i, "Astra"],
-  [/^neon$/i, "Neon"],
-  [/^carbon$/i, "Carbon"],
-  [/^hydrogen$/i, "Hydrogen"],
-  [/^helium$/i, "Helium"],
-];
-
 /** Map raw model IDs/labels to short friendly owner-facing names. */
 export function friendlyModelName(labelOrModel) {
   const raw = plainLine(labelOrModel, MAX_MODEL_NAME_LEN);
-  if (!raw) return "";
-  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
-    if (pattern.test(raw)) return friendly;
-  }
-  const leaf = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
-  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
-    if (pattern.test(leaf)) return friendly;
-  }
-  return raw;
+  return matchFriendlyModelName(raw);
 }
 
 function escapeRegExp(value) {
@@ -333,25 +301,6 @@ export function replaceSeatRefs(text, room) {
     .trim();
 }
 
-const KNOWN_RAW_MODEL_PATTERNS = [
-  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Sol"],
-  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Astra"],
-  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Neon"],
-  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Carbon"],
-  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Hydrogen"],
-  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Helium"],
-  [/(?<![\w/])(?:[\w-]+\/)?claude-opus[\w.-]*(?![\w-])/gi, "Opus"],
-  [/(?<![\w/])(?:[\w-]+\/)?claude-sonnet[\w.-]*(?![\w-])/gi, "Sonnet"],
-  [/(?<![\w/])(?:[\w-]+\/)?claude-haiku[\w.-]*(?![\w-])/gi, "Haiku"],
-  [/(?<![\w/])(?:[\w-]+\/)?claude-fable[\w.-]*(?![\w-])/gi, "Fable"],
-  [/(?<![\w/])grok-sub\/[\w.-]+(?![\w-])/gi, "Grok"],
-  [/(?<![\w/])(?:[\w-]+\/)?kimi-[\w.-]+(?![\w-])/gi, "Kimi"],
-  [/\b(?:Claude\s+)?Opus\s+\d+(?:\.\d+)*\b/gi, "Opus"],
-  [/\b(?:Claude\s+)?Sonnet\s+\d+(?:\.\d+)*\b/gi, "Sonnet"],
-  [/\b(?:Claude\s+)?Haiku\s+\d+(?:\.\d+)*\b/gi, "Haiku"],
-  [/\b(?:Claude\s+)?Fable\s+\d+(?:\.\d+)*\b/gi, "Fable"],
-];
-
 /** Replace raw model IDs/versioned labels inside text and picture strings with short friendly names. */
 export function replaceModelIds(text, room) {
   if (typeof text !== "string" || !text) return "";
@@ -363,7 +312,7 @@ export function replaceModelIds(text, room) {
     const pattern = new RegExp(`(?<![\\w/])${escapeRegExp(raw)}(?![\\w-])`, "gi");
     s = s.replace(pattern, friendly);
   }
-  for (const [pattern, friendly] of KNOWN_RAW_MODEL_PATTERNS) {
+  for (const [pattern, friendly] of INLINE_MODEL_RULES) {
     s = s.replace(pattern, friendly);
   }
   return s;
