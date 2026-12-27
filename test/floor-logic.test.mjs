@@ -6048,6 +6048,27 @@ test("Floor followup M1/M2: running worker uses only its own message; stopped ro
     }),
     "Check the layout. Then retry the scroll test.",
   );
+  // M1: newest checkpoint has a blank/whitespace/missing summary -> pick newest by time FIRST, then fall through to row.next.
+  for (const [label, summary, reverse] of [
+    ["blank-after", "", false],
+    ["blank-before", "", true],
+    ["spaces-after", "   \n  ", false],
+    ["missing-after", undefined, false],
+  ]) {
+    const older = { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Older readable checkpoint." };
+    const newest = summary === undefined
+      ? { ts: new Date(NOW - 1 * 60_000).toISOString() }
+      : { ts: new Date(NOW - 1 * 60_000).toISOString(), summary };
+    assert.equal(
+      runStoppedRow({
+        id: `newest-${label}`,
+        nextAction: "Check the layout. Then retry the scroll test.",
+        checkpoints: reverse ? [newest, older] : [older, newest],
+      }),
+      "Check the layout. Then retry the scroll test.",
+      `M1 ${label}: blank newest checkpoint must use row.next, never older checkpoint`,
+    );
+  }
   // No checkpoints -> falls back to sanitized row.next.
   // (Note: featureTimelineLogic.ts:305 flattens raw work.nextAction before it reaches row.next;
   // digits-bearing commit hashes and PASS/FAIL counters are still stripped by cleanDoingText.)

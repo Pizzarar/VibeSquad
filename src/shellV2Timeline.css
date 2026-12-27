@@ -3,6 +3,12 @@
   height: 100%;
   min-height: 420px;
 }
+/* Short windows (same cutoff as floor.css): let the Timeline station shrink to its shell container so nothing clips at the bottom. */
+@media (max-height: 519px) {
+  .shell-v2-station-body > .shell-v2-timeline {
+    min-height: 0;
+  }
+}
 .shell-v2-timeline {
   --p1: var(--surface-1);
   --p2: var(--surface-2);

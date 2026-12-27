@@ -1442,21 +1442,23 @@ function lastMeaningfulLineForRow(
     return cleanDoingText(newestRunning.agent.lastMessage, avoidTitles);
   }
   let bestAt = -Infinity;
+  let hasBest = false;
   let bestSummary: unknown = null;
   for (const wid of row.workIds ?? []) {
     const w = worksById.get(low(wid));
     for (const cp of w?.checkpoints ?? []) {
-      if (!clean(cp?.summary)) continue;
       const at = parseMsOrNull(cp?.ts);
       if (at !== null && at >= bestAt) {
         bestAt = at;
+        hasBest = true;
         bestSummary = cp?.summary;
-      } else if (at === null && bestSummary === null) {
+      } else if (at === null && !hasBest) {
+        hasBest = true;
         bestSummary = cp?.summary;
       }
     }
   }
-  if (bestSummary !== null) {
+  if (hasBest) {
     const cleaned = cleanDoingText(bestSummary, avoidTitles);
     if (cleaned) return cleaned;
   }
