@@ -1119,17 +1119,19 @@ export class Runner {
     const since = prev?.id === rid ? prev.since : now; // a refresh of the same request keeps its window
     this._reqDrain = { id: rid, tip: String(tip ?? '').slice(0, 64), since, until: now + ttl, reason: String(reason ?? '').slice(0, 200) };
     clearTimeout(this._reqDrainTimer);
-    this._reqDrainTimer = setTimeout(() => this.clearRequestDrain(), ttl);
+    this._reqDrainTimer = setTimeout(() => this.clearRequestDrain({ id: rid }), ttl);
     this._reqDrainTimer.unref?.();
     this._writeDrainFile();
     this._armDetachedScan();
     return this.drainState();
   }
 
-  /** Ends the restart request's drain; with `id`, only that request's. True when one was active and ended. */
+  /** Ends the restart request's drain; with `id`, only that request's; with no `id`, only an id-less legacy drain. True when one was active and ended. */
   clearRequestDrain({ id = null } = {}) {
     const cur = this._reqDrain;
-    if (!cur || (id && cur.id !== String(id))) return false;
+    if (!cur) return false;
+    const target = typeof id === 'string' && id.trim() ? id.trim() : null;
+    if (target ? cur.id !== target : Boolean(cur.id)) return false;
     const was = Date.now() < cur.until;
     clearTimeout(this._reqDrainTimer);
     this._reqDrainTimer = null;
@@ -1145,7 +1147,7 @@ export class Runner {
   }
 
   _requestDrainState() {
-    if (this._reqDrain && Date.now() >= this._reqDrain.until) this.clearRequestDrain();
+    if (this._reqDrain && Date.now() >= this._reqDrain.until) this.clearRequestDrain({ id: this._reqDrain.id || null });
     return this._reqDrain;
   }
 
@@ -4297,7 +4299,7 @@ export class Runner {
       clearTimeout(this._reqDrainTimer);
       this._reqDrainTimer = null;
       this._reqDrain = null;
-    } else { this.clearDrain(); this.clearRequestDrain(); } // the drains end with this runner (their timers and the hook's file)
+    } else { this.clearDrain(); if (this._reqDrain) this.clearRequestDrain({ id: this._reqDrain.id || null }); } // the drains end with this runner (their timers and the hook's file)
     const waiting = new Set(this.queue.map((j) => j.id)); // agents with a queued, unstarted input: their log must keep ending in `queued` so the next boot re-enqueues them
     this.queue.length = 0;
     for (const e of this.live.values()) {

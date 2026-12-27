@@ -2133,10 +2133,21 @@ export function createRestartRequestLoop({
       if (drainHeld !== undefined && drainHeld !== onlyId) return;
       const live = readLiveCurrent();
       if (live && live.id !== onlyId && !TERMINAL.has(live.state)) return;
+      if (live && live.id === onlyId && drainHeld === undefined && requestHoldsDrain(live, now())) return;
     }
     drainGatePending = null;
     if (!drain || drainHeld === null) return;
-    const id = drainHeld ?? null;
+    let id = drainHeld ?? null;
+    if (id === null) {
+      const live = readLiveCurrent();
+      if (onlyId) {
+        id = onlyId;
+      } else if (live && !TERMINAL.has(live.state)) {
+        return;
+      } else {
+        id = live?.id ?? null;
+      }
+    }
     try { await drain.clear(id); drainHeld = null; } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
   }
   let scanned = null; // { id, at }: the last drained-log scan for this request (in memory: a restarted server rescans once)
@@ -2235,7 +2246,7 @@ export function createRestartRequestLoop({
       await releaseDrain();
       return { state: null, actions: [], unreadable: true };
     }
-    if (!cur || TERMINAL.has(cur.state)) await releaseDrain();
+    if (!cur || TERMINAL.has(cur.state)) await releaseDrain(cur?.id ?? null);
     if (!cur || (TERMINAL.has(cur.state) && cur.notifiedAt)) return { state: cur?.state ?? null, actions: [] };
     if (drainGatePending && drainGatePending.id !== cur.id) drainGatePending = null;
     if (drainGatePending && drainGatePending.id === cur.id && !drainGatePending.exhausted && !activeGatePending(cur.id, now())) {
@@ -2677,7 +2688,7 @@ export function createRestartRequestLoop({
         if (adm.status === "deferred") drainDeferred = true;
         else if (adm.status === "cancelled") drainCancelled = true;
       }
-    } else await releaseDrain();
+    } else await releaseDrain(drainTarget?.id ?? null);
     if (drainCancelled && drainTarget?.id === startReqId) {
       return { state: null, actions: [], dropped: true };
     }

@@ -1901,3 +1901,88 @@ test("idea-4011 L1: direct (non-coordinated) pending restart points to pid, prog
   assert.doesNotMatch(stdout, /vs restart status/);
   assert.doesNotMatch(stdout, /restart launched/);
 });
+
+test("idea-4011 r3 M1: releaseDrain with drainHeld undefined never sends id:null when a current request exists", async () => {
+  // Case 1: fresh loop starts on a terminal request A -> clears A by id, never null.
+  const w1 = createCoordWorld({ deadlineMin: 15 });
+  const reqA = readRestartRequest(w1.home);
+  abortRestartRequest(w1.home, { by: "owner", reason: "aborted before restart", now: w1.nowMs });
+  const cleared1 = [];
+  const loop1 = createRestartRequestLoop({
+    home: w1.home,
+    env: w1.env,
+    platform: "linux",
+    now: () => w1.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared1.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop1.tick();
+  assert.deepEqual(cleared1, [reqA.id], "terminal request in fresh process clears by request id, not null");
+
+  // Case 2: fresh loop runs scoped abortOnSyncRefusal for A while drainHeld is undefined -> clears A by id, never null.
+  const w2 = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const req2 = readRestartRequest(w2.home);
+  const cleared2 = [];
+  const loop2 = createRestartRequestLoop({
+    home: w2.home,
+    env: w2.env,
+    platform: "linux",
+    now: () => w2.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    sync: async () => ({ ok: false, reason: "dirty checkout" }),
+    runtimeLag: async () => ({ sha: BOOT_SHA, behind: 1 }),
+    stampOf: () => ({ commit: BOOT_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared2.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop2.tick();
+  assert.equal(readRestartRequest(w2.home).state, "aborted");
+  assert.ok(cleared2.length >= 1, "scoped abort released drain");
+  assert.ok(cleared2.every((id) => id === req2.id), `must never send null/other id: ${JSON.stringify(cleared2)}`);
+
+  // Case 3: fresh loop starts with unreadable request file -> clears null (runner only clears id-less legacy drain).
+  const w3 = createCoordWorld({ deadlineMin: 15 });
+  writeFileSync(path.join(w3.home, "restart-request.json"), "{bad json");
+  const cleared3 = [];
+  const loop3 = createRestartRequestLoop({
+    home: w3.home,
+    env: w3.env,
+    platform: "linux",
+    now: () => w3.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared3.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const r3 = await loop3.tick();
+  assert.equal(r3.unreadable, true);
+  assert.deepEqual(cleared3, [null], "no readable current request sends null (legacy-only clear at runner)");
+});
