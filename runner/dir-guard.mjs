@@ -29,6 +29,7 @@ const WRAPPER_SPECS = {
     unset: ['-u', '--unset'],
     clear: ['-i', '--ignore-environment'],
     acceptsAssign: true,
+    gnuLongPrefix: true,
   },
   sudo: {
     short: 'ugCDhprtUTR',
@@ -59,22 +60,26 @@ const WRAPPER_SPECS = {
     noValShort: 'v',
     noValLong: ['preserve-status', 'foreground', 'verbose', 'help', 'version'],
     positional: 1,
+    gnuLongPrefix: true,
   },
   nice: {
     short: 'n',
     long: ['adjustment'],
     noValLong: ['help', 'version'],
     dashNumber: true,
+    gnuLongPrefix: true,
   },
   stdbuf: {
     short: 'ioe',
     long: ['input', 'output', 'error'],
     noValLong: ['help', 'version'],
+    gnuLongPrefix: true,
   },
   nohup: {
     short: '',
     long: [],
     noValLong: ['help', 'version'],
+    gnuLongPrefix: true,
   },
   time: {
     short: 'fo',
@@ -114,6 +119,18 @@ const WRAPPER_SPECS = {
   '{': { keyword: true },
   '!': { keyword: true },
 };
+function resolveWrapperLongOpt(spec, flagName) {
+  if (!spec || !flagName) return null;
+  const all = [
+    ...(spec.long ?? []),
+    ...(spec.noValLong ?? []),
+    ...(spec.optValLong ?? []),
+  ];
+  if (all.includes(flagName)) return flagName;
+  if (!spec.gnuLongPrefix) return null;
+  const matches = [...new Set(all)].filter((opt) => opt.startsWith(flagName));
+  return matches.length === 1 ? matches[0] : null;
+}
 const CD = new Set(['cd', 'pushd', 'set-location', 'push-location']);
 // Options whose value is the next word.
 const VALUE_OPTS = {
@@ -786,6 +803,8 @@ function hasUnquotedBrace(raw) {
   }
   return /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(unq);
 }
+const isSafeOptVal = (raw, t, { powershell = false } = {}) => !t.arith && !t.paramOp && !t.subs?.length && !t.glob
+  && !hasUnquotedExpansion(raw, { powershell }) && (powershell || !hasUnquotedBrace(raw));
 const GIT_GLOBAL_EXIT_OPTS_LONG = new Set([
   'version', 'help', 'html-path', 'man-path', 'info-path',
 ]);
@@ -827,8 +846,6 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
     return nr.done ? rawWords.length : nr.k + 1;
   };
   const tokenHasExp = (raw, t) => rawWordHasExpansion(raw, { powershell }) || Boolean(t.dynamic || t.arith || t.paramOp || t.subs?.length);
-  const isSafeOptVal = (raw, t) => !t.arith && !t.paramOp && !t.subs?.length && !t.glob
-    && !hasUnquotedExpansion(raw, { powershell }) && (powershell || !hasUnquotedBrace(raw));
   const gitArgsCanCreateDirs = (from) => {
     let k = from;
     while (true) {
@@ -846,7 +863,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
           const literalPrefix = flagName
             && (raw.startsWith(`--${flagName}=`) || raw.startsWith(`"--${flagName}=`));
           if (literalPrefix && GIT_GLOBAL_VAL_OPTS_LONG.has(flagName)
-            && !GIT_GLOBAL_CONFIG_VAL_OPTS_LONG.has(flagName) && isSafeOptVal(raw, first)) {
+            && !GIT_GLOBAL_CONFIG_VAL_OPTS_LONG.has(flagName) && isSafeOptVal(raw, first, { powershell })) {
             k = cur + 1;
             continue;
           }
@@ -857,7 +874,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
             if (GIT_GLOBAL_EXIT_OPTS_SHORT.has(ch)) break;
             if (GIT_GLOBAL_NOVAL_OPTS_SHORT.has(ch)) continue;
             if (GIT_GLOBAL_VAL_OPTS_SHORT.has(ch) && !GIT_GLOBAL_CONFIG_VAL_OPTS_SHORT.has(ch)
-              && j + 1 < raw.length && isSafeOptVal(raw.slice(j + 1), first)) {
+              && j + 1 < raw.length && isSafeOptVal(raw.slice(j + 1), first, { powershell })) {
               handled = true;
             }
             break;
@@ -885,7 +902,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
             if (val.done) return false;
             const valBad = GIT_GLOBAL_CONFIG_VAL_OPTS_LONG.has(flagName)
               ? tokenHasExp(val.raw, val.first)
-              : !isSafeOptVal(val.raw, val.first);
+              : !isSafeOptVal(val.raw, val.first, { powershell });
             if (valBad) return true;
             k = val.k + 1;
             continue;
@@ -904,7 +921,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
               if (val.done) return false;
               const valBad = GIT_GLOBAL_CONFIG_VAL_OPTS_SHORT.has(ch)
                 ? tokenHasExp(val.raw, val.first)
-                : !isSafeOptVal(val.raw, val.first);
+                : !isSafeOptVal(val.raw, val.first, { powershell });
               if (valBad) return true;
               nextK = val.k + 1;
             }
@@ -1021,7 +1038,8 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
       if (ft.startsWith('-') && ft !== '-') {
         if (ft.startsWith('--')) {
           const eq = ft.indexOf('=');
-          const flagName = eq >= 0 ? ft.slice(2, eq) : ft.slice(2);
+          const rawFlagName = eq >= 0 ? ft.slice(2, eq) : ft.slice(2);
+          const flagName = resolveWrapperLongOpt(spec, rawFlagName) ?? rawFlagName;
           const fullFlag = `--${flagName}`;
           if (spec.split?.includes(fullFlag)) return true;
           if (eq < 0 && (spec.clear?.includes(fullFlag) || spec.noValLong?.includes(flagName))) {
@@ -1478,6 +1496,18 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             continue;
           }
           if (ow.dynamic && (!spec.acceptsAssign || !/^[A-Za-z_]\w*=/.test(ot))) {
+            if (wname === 'timeout' && spec.positional === 1 && isSafeOptVal(rawWords[idx], ow, { powershell })) {
+              if (wrapperRestCanCreateDirs(rawWords, idx + 1, curEnv, { wname, spec, powershell })) {
+                markUncertain(wname, 'unresolved-context');
+                for (let k = idx + 1; k < rawWords.length; k++) {
+                  for (const rw of expandWord(rawWords[k], curEnv)) {
+                    if (scanSubs(rw, segDir, segPwd, curEnv)) hasSubs = true;
+                  }
+                }
+                handledBySplit = true;
+              }
+              break;
+            }
             markUncertain(wname, 'unresolved-context');
             handledBySplit = true;
             break;
@@ -1500,7 +1530,8 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
           idx++;
           if (ot.startsWith('--')) {
             const eq = ot.indexOf('=');
-            const flagName = eq >= 0 ? ot.slice(2, eq) : ot.slice(2);
+            const rawFlagName = eq >= 0 ? ot.slice(2, eq) : ot.slice(2);
+            const flagName = resolveWrapperLongOpt(spec, rawFlagName) ?? rawFlagName;
             const fullFlag = `--${flagName}`;
             if (eq < 0 && spec.clear?.includes(fullFlag)) {
               applyWrapperClear();

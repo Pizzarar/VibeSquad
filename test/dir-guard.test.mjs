@@ -1937,10 +1937,10 @@ test("Solid662 M1: unknown wrapper option only checks candidate command position
 
   // Plain data arguments naming dir-creating commands must NOT trigger false refusals.
   for (const cmd of [
-    "timeout --verb 1 printf '%s' git",
-    "timeout --verb=1 printf '%s' git",
-    "timeout --verb --signal KILL 1 printf '%s' git",
-    "timeout --verb 1 >/dev/null printf '%s' git",
+    "timeout --unknown-opt 1 printf '%s' git",
+    "timeout --unknown-opt=1 printf '%s' git",
+    "timeout --unknown-opt --signal KILL 1 printf '%s' git",
+    "timeout --unknown-opt 1 >/dev/null printf '%s' git",
     "env --unknown-opt printf '%s' mktemp",
     "env --unknown-opt=val printf '%s' mktemp",
     "env --unknown-opt=val echo mkdir",
@@ -1955,11 +1955,12 @@ test("Solid662 M1: unknown wrapper option only checks candidate command position
   // Real candidate dir-creating / shell / wrapper commands after an unknown option MUST fail closed
   // with an accurate context refusal (NOT a state-limit refusal).
   for (const cmd of [
-    "timeout --verb 1 mktemp -d",
-    "timeout --verb 1 sh -c 'mktemp -d'",
-    "timeout --verb 1 env mktemp -d",
+    "timeout --unknown-opt 1 mktemp -d",
+    "timeout --unknown-opt 1 sh -c 'mktemp -d'",
+    "timeout --unknown-opt 1 env mktemp -d",
     "timeout --verb=1 1 mktemp -d",
-    "timeout --verb --signal=KILL 1 mktemp -d",
+    "timeout --unknown-opt=1 1 mktemp -d",
+    "timeout --unknown-opt --signal=KILL 1 mktemp -d",
     "env --unknown-opt -S 'mktemp -d'",
     "env --unknown-opt --split-string='mktemp -d'",
     "env --unknown-opt -- mktemp -d",
@@ -1976,7 +1977,7 @@ test("Solid662 M1: unknown wrapper option only checks candidate command position
 
   // Command substitution in a trailing arg after an unknown option is still scanned for internal state.
   assert.match(
-    checkMktemp('timeout --verb 1 printf "%s" "$(mktemp -d "$HOME/.vibesquad/x.XXXXXX")"') ?? "",
+    checkMktemp('timeout --unknown-opt 1 printf "%s" "$(mktemp -d "$HOME/.vibesquad/x.XXXXXX")"') ?? "",
     /VibeSquad internal state/,
     "M1 trailing subshell targeting protected dir"
   );
@@ -1994,24 +1995,24 @@ test("Solid665 M1: unknown wrapper options inspect git, mktemp, and cp args befo
 
   // Read-only git, non-directory mktemp, and non-recursive cp must NOT be refused.
   for (const cmd of [
-    "timeout --verb 1 git --version",
-    "timeout --verb 1 git -v",
-    "timeout --verb 1 git status",
-    "timeout --verb 1 git log -n 1",
-    "timeout --verb 1 git diff",
-    "timeout --verb 1 git worktree list",
+    "timeout --unknown-opt 1 git --version",
+    "timeout --unknown-opt 1 git -v",
+    "timeout --unknown-opt 1 git status",
+    "timeout --unknown-opt 1 git log -n 1",
+    "timeout --unknown-opt 1 git diff",
+    "timeout --unknown-opt 1 git worktree list",
     "env --unknown-opt=1 git rev-parse HEAD",
-    "timeout --verb 1 git -C /some/repo status",
-    "timeout --verb 1 git -c color.ui=false diff",
-    "timeout --verb 1 git --git-dir=/tmp/x --work-tree=/tmp/y --no-pager status",
-    "timeout --verb 1 git --git-dir /tmp/x --work-tree /tmp/y status",
-    "timeout --verb 1 git --exec-path",
-    "timeout --verb 1 git -pC /some/repo status",
-    "timeout --verb 1 mktemp /tmp/foo.XXXXXX",
-    "timeout --verb 1 mktemp -u -d",
-    "timeout --verb 1 mktemp --suffix=-d",
-    "timeout --verb 1 cp a b",
-    "timeout --verb 1 cp -- -r b",
+    "timeout --unknown-opt 1 git -C /some/repo status",
+    "timeout --unknown-opt 1 git -c color.ui=false diff",
+    "timeout --unknown-opt 1 git --git-dir=/tmp/x --work-tree=/tmp/y --no-pager status",
+    "timeout --unknown-opt 1 git --git-dir /tmp/x --work-tree /tmp/y status",
+    "timeout --unknown-opt 1 git --exec-path",
+    "timeout --unknown-opt 1 git -pC /some/repo status",
+    "timeout --unknown-opt 1 mktemp /tmp/foo.XXXXXX",
+    "timeout --unknown-opt 1 mktemp -u -d",
+    "timeout --unknown-opt 1 mktemp --suffix=-d",
+    "timeout --unknown-opt 1 cp a b",
+    "timeout --unknown-opt 1 cp -- -r b",
   ]) {
     assert.equal(checkMktemp(cmd), null, `Solid665 M1 mktemp allow: ${cmd}`);
     assert.equal(checkHook(cmd), null, `Solid665 M1 hook allow: ${cmd}`);
@@ -2019,24 +2020,24 @@ test("Solid665 M1: unknown wrapper options inspect git, mktemp, and cp args befo
 
   // Genuine dir-creating, dynamic, or ambiguous invocations MUST fail closed.
   for (const cmd of [
-    "timeout --verb 1 git clone https://example.com/repo dest",
-    "timeout --verb 1 git worktree add /tmp/wt",
-    "timeout --verb 1 git -C /some/repo worktree add /tmp/wt",
-    "timeout --verb 1 git init /tmp/new",
-    "timeout --verb 1 git submodule add https://example.com/sub",
-    'timeout --verb 1 git "$SUBCMD"',
-    "timeout --verb 1 git $(echo status)",
-    'timeout --verb 1 git worktree "$ACT"',
-    "timeout --verb 1 git --unknown-flag status",
-    'timeout --verb 1 git --git-dir $DIR status',
-    "timeout --verb 1 git >/dev/null clone https://example.com/repo dest",
-    "timeout --verb 1 mktemp -d",
-    "timeout --verb 1 mktemp --directory",
-    'timeout --verb 1 mktemp "$FLAG" foo.XXXXXX',
-    "timeout --verb 1 cp -r src dst",
-    "timeout --verb 1 cp --parents a/b dst",
-    'timeout --verb 1 cp "$FLAG" a b',
-    "timeout --verb 1 sh -c 'mktemp -d'",
+    "timeout --unknown-opt 1 git clone https://example.com/repo dest",
+    "timeout --unknown-opt 1 git worktree add /tmp/wt",
+    "timeout --unknown-opt 1 git -C /some/repo worktree add /tmp/wt",
+    "timeout --unknown-opt 1 git init /tmp/new",
+    "timeout --unknown-opt 1 git submodule add https://example.com/sub",
+    'timeout --unknown-opt 1 git "$SUBCMD"',
+    "timeout --unknown-opt 1 git $(echo status)",
+    'timeout --unknown-opt 1 git worktree "$ACT"',
+    "timeout --unknown-opt 1 git --unknown-flag status",
+    'timeout --unknown-opt 1 git --git-dir $DIR status',
+    "timeout --unknown-opt 1 git >/dev/null clone https://example.com/repo dest",
+    "timeout --unknown-opt 1 mktemp -d",
+    "timeout --unknown-opt 1 mktemp --directory",
+    'timeout --unknown-opt 1 mktemp "$FLAG" foo.XXXXXX',
+    "timeout --unknown-opt 1 cp -r src dst",
+    "timeout --unknown-opt 1 cp --parents a/b dst",
+    'timeout --unknown-opt 1 cp "$FLAG" a b',
+    "timeout --unknown-opt 1 sh -c 'mktemp -d'",
   ]) {
     const refusal = checkMktemp(cmd) ?? "";
     assert.match(refusal, /could not be checked safely/, `Solid665 M1 refuse: ${cmd}`);
@@ -2056,24 +2057,24 @@ test("Solid668 M1: quoted git global option values and read-only submodule subco
 
   // Allowed: quoted non-config git global option values and read-only submodule actions.
   for (const cmd of [
-    'timeout --verb 1 git -C "$PWD" rev-parse --show-toplevel',
-    'timeout --verb 1 git -C"$PWD" rev-parse --show-toplevel',
-    'timeout --verb 1 git -pC "$PWD" status',
-    'timeout --verb 1 git -pC"$PWD" status',
-    'timeout --verb 1 git --git-dir "$DIR" status',
-    'timeout --verb 1 git --git-dir="$DIR" status',
-    'timeout --verb 1 git "--git-dir=$DIR" status',
-    'timeout --verb 1 git --work-tree="$WT" --git-dir="$DIR" diff',
-    'timeout --verb 1 git --namespace="$NS" log -n 1',
-    'timeout --verb 1 git submodule status',
-    'timeout --verb 1 git submodule summary',
-    'timeout --verb 1 git submodule --quiet status',
-    'timeout --verb 1 git submodule -q status',
-    'timeout --verb 1 git submodule --cached status',
-    'timeout --verb 1 git submodule',
-    'timeout --verb 1 git submodule --quiet',
-    'timeout --verb 1 git submodule -h',
-    'timeout --verb 1 git submodule --help',
+    'timeout --unknown-opt 1 git -C "$PWD" rev-parse --show-toplevel',
+    'timeout --unknown-opt 1 git -C"$PWD" rev-parse --show-toplevel',
+    'timeout --unknown-opt 1 git -pC "$PWD" status',
+    'timeout --unknown-opt 1 git -pC"$PWD" status',
+    'timeout --unknown-opt 1 git --git-dir "$DIR" status',
+    'timeout --unknown-opt 1 git --git-dir="$DIR" status',
+    'timeout --unknown-opt 1 git "--git-dir=$DIR" status',
+    'timeout --unknown-opt 1 git --work-tree="$WT" --git-dir="$DIR" diff',
+    'timeout --unknown-opt 1 git --namespace="$NS" log -n 1',
+    'timeout --unknown-opt 1 git submodule status',
+    'timeout --unknown-opt 1 git submodule summary',
+    'timeout --unknown-opt 1 git submodule --quiet status',
+    'timeout --unknown-opt 1 git submodule -q status',
+    'timeout --unknown-opt 1 git submodule --cached status',
+    'timeout --unknown-opt 1 git submodule',
+    'timeout --unknown-opt 1 git submodule --quiet',
+    'timeout --unknown-opt 1 git submodule -h',
+    'timeout --unknown-opt 1 git submodule --help',
   ]) {
     assert.equal(checkMktemp(cmd), null, `Solid668 M1 mktemp allow: ${cmd}`);
     assert.equal(checkHook(cmd), null, `Solid668 M1 hook allow: ${cmd}`);
@@ -2082,36 +2083,86 @@ test("Solid668 M1: quoted git global option values and read-only submodule subco
   // Refused (fail-closed): unsafe option value expansions, config-injecting expansions,
   // and mutating/arbitrary-exec/unknown submodule actions.
   for (const cmd of [
-    'timeout --verb 1 git -C $PWD rev-parse --show-toplevel',
-    'timeout --verb 1 git -C "$PWD" clone https://example.com/r dest',
-    'timeout --verb 1 git -C "$PWD" worktree add /tmp/wt',
-    'timeout --verb 1 git -C "$PWD" submodule add https://example.com/r sub',
-    'timeout --verb 1 git -C "$(echo /tmp)" rev-parse --show-toplevel',
-    'timeout --verb 1 git -C "`echo /tmp`" rev-parse --show-toplevel',
-    'timeout --verb 1 git -C "${PWD:-$(echo /tmp)}" status',
-    'timeout --verb 1 git -C "$((1+1))" status',
-    'timeout --verb 1 git -C {a,b} status',
-    'timeout --verb 1 git -C * status',
-    'timeout --verb 1 git --git-dir=$DIR status',
-    'timeout --verb 1 git --git-dir="$(echo /tmp)" status',
-    'timeout --verb 1 git --exec-path="$DIR" status',
-    'timeout --verb 1 git -c "$CFG" status',
-    'timeout --verb 1 git -c"$CFG" status',
-    'timeout --verb 1 git --config-env "$CFG" status',
-    'timeout --verb 1 git --config-env="$CFG" status',
-    'timeout --verb 1 git "$OPT=$DIR" status',
-    'timeout --verb 1 git submodule add https://example.com/r sub',
-    'timeout --verb 1 git submodule init',
-    'timeout --verb 1 git submodule update --init',
-    "timeout --verb 1 git submodule foreach 'mktemp -d'",
-    'timeout --verb 1 git submodule sync',
-    'timeout --verb 1 git submodule deinit sub',
-    'timeout --verb 1 git submodule --unknown status',
-    'timeout --verb 1 git submodule "$ACT"',
-    'timeout --verb 1 git submodule -- status',
+    'timeout --unknown-opt 1 git -C $PWD rev-parse --show-toplevel',
+    'timeout --unknown-opt 1 git -C "$PWD" clone https://example.com/r dest',
+    'timeout --unknown-opt 1 git -C "$PWD" worktree add /tmp/wt',
+    'timeout --unknown-opt 1 git -C "$PWD" submodule add https://example.com/r sub',
+    'timeout --unknown-opt 1 git -C "$(echo /tmp)" rev-parse --show-toplevel',
+    'timeout --unknown-opt 1 git -C "`echo /tmp`" rev-parse --show-toplevel',
+    'timeout --unknown-opt 1 git -C "${PWD:-$(echo /tmp)}" status',
+    'timeout --unknown-opt 1 git -C "$((1+1))" status',
+    'timeout --unknown-opt 1 git -C {a,b} status',
+    'timeout --unknown-opt 1 git -C * status',
+    'timeout --unknown-opt 1 git --git-dir=$DIR status',
+    'timeout --unknown-opt 1 git --git-dir="$(echo /tmp)" status',
+    'timeout --unknown-opt 1 git --exec-path="$DIR" status',
+    'timeout --unknown-opt 1 git -c "$CFG" status',
+    'timeout --unknown-opt 1 git -c"$CFG" status',
+    'timeout --unknown-opt 1 git --config-env "$CFG" status',
+    'timeout --unknown-opt 1 git --config-env="$CFG" status',
+    'timeout --unknown-opt 1 git "$OPT=$DIR" status',
+    'timeout --unknown-opt 1 git submodule add https://example.com/r sub',
+    'timeout --unknown-opt 1 git submodule init',
+    'timeout --unknown-opt 1 git submodule update --init',
+    "timeout --unknown-opt 1 git submodule foreach 'mktemp -d'",
+    'timeout --unknown-opt 1 git submodule sync',
+    'timeout --unknown-opt 1 git submodule deinit sub',
+    'timeout --unknown-opt 1 git submodule --unknown status',
+    'timeout --unknown-opt 1 git submodule "$ACT"',
+    'timeout --unknown-opt 1 git submodule -- status',
   ]) {
     const refusal = checkMktemp(cmd) ?? "";
     assert.match(refusal, /could not be checked safely/, `Solid668 M1 refuse: ${cmd}`);
     assert.doesNotMatch(refusal, /exceeded the state limit/, `Solid668 M1 must not report state limit: ${cmd}`);
+  }
+});
+
+test("Solid670 M1: timeout resolves unambiguous GNU long-option prefixes and quoted duration", () => {
+  const sHome = join(root, "h670-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-670-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-670-m1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+  const checkAcp = (cmd, cwd = repo) => acpGateRefusal(cmd, { cwd, env: hEnv });
+
+  // Allowed: unambiguous GNU timeout long-option prefixes with literal or quoted duration and read-only git.
+  for (const cmd of [
+    'DURATION=1; timeout --verb "$DURATION" git --no-optional-locks status --porcelain',
+    'timeout --fore --pres 1 git --no-optional-locks status --porcelain',
+    'timeout --fore --pres --sig=TERM "$DURATION" git --no-optional-locks status --porcelain',
+    'timeout --kill=2 "$DURATION" git --no-optional-locks status --porcelain',
+    'timeout --verb "$DURATION" 1 git --no-optional-locks status --porcelain',
+    'timeout "$DURATION" git --no-optional-locks status --porcelain',
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `Solid670 M1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `Solid670 M1 hook allow: ${cmd}`);
+    assert.equal(checkAcp(cmd), null, `Solid670 M1 acp allow: ${cmd}`);
+  }
+
+  // Refused: protected internal-state target under abbreviated timeout options and quoted duration.
+  for (const cmd of [
+    'timeout --verb "$DURATION" mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --kill=2 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --fore --pres "$DURATION" mktemp -d ~/.vibesquad/x.XXXXXX',
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /VibeSquad internal state/, `Solid670 M1 mktemp refuse: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /VibeSquad internal state/, `Solid670 M1 hook refuse: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /VibeSquad internal state/, `Solid670 M1 acp refuse: ${cmd}`);
+  }
+
+  // Refused (fail-closed): ambiguous prefix (--v matches --verbose and --version),
+  // invalid value on no-arg flag (--verb=1), unquoted expansion ($DURATION),
+  // command substitution in duration, and option-injection shift into protected mktemp.
+  for (const cmd of [
+    'timeout --v 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb=1 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb $DURATION git --no-optional-locks status --porcelain',
+    'timeout --verb "$(echo 1)" git --no-optional-locks status --porcelain',
+    'timeout --verb "$DURATION" 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /could not be checked safely|VibeSquad internal state/, `Solid670 M1 fail-closed: ${cmd}`);
   }
 });
