@@ -1905,3 +1905,103 @@ test("round 6 M1 & UX: Live group toggle precedes its tiles in forward Tab order
     await p.context.close();
   });
 });
+
+test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists across reload, restores, focuses next row, omits Dismiss on real ask", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "rn-ask-r7", provider: "codex", title: "Worker Ask", status: "idle", updatedAt: min(4), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", "needs-you": "pick", "needs-you-reason": "Real owner question", feature: "Real Ask R7" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        projects: {},
+        work: [
+          {
+            workId: "w-unauth-r7",
+            project: P,
+            lane: "dock",
+            state: "parked",
+            nextAction: "Feature-based Timeline",
+            blockReason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet",
+            checkpoints: [{ ts: min(10), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED" }],
+            dispatch: {
+              status: "needs-owner",
+              reason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet",
+              attempts: [{ ts: min(10), profile: "implement", outcome: "failed" }],
+            },
+          },
+          {
+            workId: "w-other-r7",
+            project: P,
+            lane: "ops",
+            state: "parked",
+            nextAction: "Usage on hold",
+            blockReason: "HOLD: waiting",
+            dispatch: { status: "held", reason: "HOLD: waiting" },
+          },
+        ],
+        promises: [],
+        laneNext: {},
+        laneBlocked: {},
+      },
+    };
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url,
+    });
+
+    await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+    const askRow = page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Real Ask R7" });
+    await askRow.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await askRow.getByRole("button", { name: /Dismiss/i }).count(), 0, "real owner ask must have no Dismiss button");
+
+    const stoppedRow = page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Feature-based Timeline" });
+    await stoppedRow.waitFor({ state: "visible", timeout: 10_000 });
+    assert.match((await stoppedRow.textContent()) ?? "", /STOPPED/);
+    assert.match((await stoppedRow.textContent()) ?? "", /Never started: its plan was not approved/);
+
+    // Check Inspect panel shows Dismiss, no raw lastLine, and no unrelated "Usage on hold" piece.
+    await stoppedRow.getByRole("button", { name: "Inspect" }).click();
+    const insp = page.getByTestId("floor-inspector");
+    await insp.waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await insp.getByTestId("floor-insp-dismiss").isVisible(), true);
+    const inspText = (await insp.textContent()) ?? "";
+    assert.doesNotMatch(inspText, /PROMISE_UNAUTHORIZED/);
+    assert.doesNotMatch(inspText, /Usage on hold/);
+    await insp.getByTestId("floor-inspector-close").click();
+
+    // Dismiss via keyboard on the row's Dismiss button; focus moves to a remaining unblock row.
+    const dismissBtn = stoppedRow.getByRole("button", { name: /Dismiss/i });
+    await dismissBtn.focus();
+    await page.keyboard.press("Enter");
+    await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 5_000 });
+    assert.match(((await page.getByTestId("floor-unblock-restore").textContent()) ?? "").trim(), /^1 dismissed · Show$/);
+    assert.equal(await stoppedRow.count(), 0, "dismissed row must leave Unblock first");
+
+    const focusedAfterDismiss = await page.evaluate(() => {
+      const el = document.activeElement;
+      return Boolean(el && (el.classList.contains("floor-unblock-row") || el.getAttribute("data-testid") === "floor-unblock-restore"));
+    });
+    assert.equal(focusedAfterDismiss, true, "focus must move to the next row or restore control after Dismiss");
+
+    // Persist across reload.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 20_000 });
+    assert.equal(await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Feature-based Timeline" }).count(), 0, "dismiss must persist across reload");
+
+    // Restore brings it back.
+    await page.getByTestId("floor-unblock-restore").click();
+    await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Feature-based Timeline" }).waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await page.getByTestId("floor-unblock-restore").count(), 0);
+    await context.close();
+  });
+});

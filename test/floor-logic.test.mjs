@@ -8,6 +8,14 @@ import { RunnerBackend, buildReviewVerdictSummary, scanReviewVerdict } from "../
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { reviewVerdict } from "../server/verdict.mjs";
 import { applyRunnerEventInPlace } from "../src/runnerBridge.ts";
+import {
+  dismissLocal,
+  isLocallyHidden,
+  loadAttentionLocal,
+  resetAttentionLocal,
+  snapshotAttentionLocal,
+  undismissLocal,
+} from "../src/attentionLocal.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
   buildFloorModel,
@@ -67,7 +75,7 @@ const makeStatus = (over = {}) => ({
   ...over,
 });
 
-function build({ status = makeStatus(), views = [], pending = [], promises = [], disconnected = false, lastSyncedMs = NOW - 2_000, now = NOW }) {
+function build({ status = makeStatus(), views = [], pending = [], promises = [], disconnected = false, lastSyncedMs = NOW - 2_000, now = NOW, isHidden = undefined }) {
   const timing = buildFeatureTimelineTiming({
     status,
     projectId: P,
@@ -86,6 +94,7 @@ function build({ status = makeStatus(), views = [], pending = [], promises = [],
     now,
     disconnected,
     lastSyncedMs,
+    ...(isHidden ? { isHidden } : {}),
   });
 }
 
@@ -835,8 +844,9 @@ test("unblock rows use Waiting for you and Paused honestly instead of false FAIL
   });
   const fbTl = m.unblock.find((u) => u.title === "Feature-based Timeline");
   assert.ok(fbTl);
-  assert.equal(fbTl.kind, "waiting");
-  assert.equal(fbTl.tag, "WAITING FOR YOU");
+  assert.equal(fbTl.kind, "paused");
+  assert.equal(fbTl.tag, "STOPPED");
+  assert.equal(fbTl.reason, "Never started: its plan was not approved");
 
   const android = m.unblock.find((u) => u.title === "The Android app works and matches the new look");
   assert.ok(android);
@@ -2460,4 +2470,163 @@ test("round 7 backlog counts: 176-piece row with 73 done shows counts, omits raw
   assert.ok(smallCard, `12-piece moving card must exist; got ${JSON.stringify(small.moving.map((c) => c.title))}`);
   assert.equal(smallCard.stepText, "Step 6/12 · Running tests");
   assert.equal(smallCard.chunks.length, 12, "12-piece row keeps individual chunks");
+});
+
+test("round 7 dismiss & PROMISE_UNAUTHORIZED: dismiss persists, returns on changed reason/attempt, restores, never on real asks, plain wording, own pieces only", () => {
+  resetAttentionLocal();
+  try {
+    const askAgent = makeAgent("u-real-ask", {
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
+      labels: { role: "worker", lane: "core", team: P, unit: "u-ask", feature: "Real Ask Feature" },
+    });
+    const baseStatus = makeStatus({
+      work: [
+        {
+          workId: "wrk-unauth",
+          project: P,
+          lane: "core",
+          state: "parked",
+          nextAction: "Feature-based Timeline",
+          blockReason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet",
+          checkpoints: [{ ts: new Date(NOW - 10_000).toISOString(), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED" }],
+          dispatch: {
+            status: "needs-owner",
+            reason: "PROMISE_UNAUTHORIZED · the Promise has no owner authorization yet",
+            attempts: [{ ts: new Date(NOW - 10_000).toISOString(), profile: "implement", outcome: "failed" }],
+          },
+        },
+        {
+          workId: "wrk-other-lane",
+          project: P,
+          lane: "ops",
+          state: "parked",
+          nextAction: "Model-Agnostic Ops on hold",
+          blockReason: "HOLD: waiting",
+          dispatch: { status: "held", reason: "HOLD: waiting" },
+        },
+        {
+          workId: "wrk-todo",
+          project: P,
+          lane: "core",
+          state: "queued",
+          nextAction: "Unstarted piece",
+        },
+      ],
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "wrk-todo", status: "todo", goal: "Unstarted piece", feature: "Plain Feature" },
+        ],
+      },
+    });
+    const views = [makeView([{ id: "core", members: [makeMember(askAgent, { attention: { tone: "permission", reason: "permission" } })] }])];
+
+    // 1. Initial wording: PROMISE_UNAUTHORIZED with no open ask says Stopped / Never started, omits raw checkpoint line, omits unrelated unmapped rows.
+    const m0 = build({ status: baseStatus, views });
+    const unauth = m0.unblock.find((u) => u.title === "Feature-based Timeline");
+    assert.ok(unauth, "PROMISE_UNAUTHORIZED row must appear in Unblock first");
+    assert.equal(unauth.tag, "STOPPED");
+    assert.equal(unauth.reason, "Never started: its plan was not approved");
+    assert.ok(unauth.dismissId && unauth.dismissSignature, "stopped row must be dismissible");
+    const unauthInsp = m0.inspectors[unauth.key];
+    assert.equal(unauthInsp.badge, "Stopped");
+    assert.equal(unauthInsp.lastLine, null, "raw 'wave unit needs-owner PROMISE_UNAUTHORIZED' must not show as lastLine");
+    assert.ok(unauthInsp.pieces.every((p) => !p.displayTitle.includes("Model-Agnostic Ops")), "unrelated unmapped rows must not leak into feature inspector");
+
+    // 2. Real open ask has NO Dismiss button metadata.
+    const realAsk = m0.unblock.find((u) => u.kind === "needs-you");
+    assert.ok(realAsk, "real owner ask must appear in Unblock first");
+    assert.equal(realAsk.dismissId ?? null, null, "real owner ask must not be dismissible");
+    assert.equal(m0.inspectors[realAsk.key]?.dismissId ?? null, null);
+
+    // 3. notStarted renders as plain "Not started"
+    const plainTile = m0.mapTiles.find((t) => t.title === "Plain Feature");
+    assert.ok(plainTile);
+    const plainPiece = m0.inspectors[plainTile.key]?.pieces?.[0];
+    assert.equal(plainPiece?.displayState, "Not started");
+
+    // 4. Dismiss persists via attentionLocal snapshot/reload, ignores elapsed time ticking, hides from unblock/top strip, softens map tile.
+    dismissLocal(unauth.dismissId, unauth.dismissSignature);
+    const saved = JSON.stringify(snapshotAttentionLocal(NOW));
+    resetAttentionLocal();
+    loadAttentionLocal(saved, NOW + 3600_000);
+    const mHidden = build({ status: baseStatus, views, now: NOW + 3600_000, isHidden: isLocallyHidden });
+    assert.equal(mHidden.unblock.some((u) => u.key === unauth.key), false, "dismissed row must leave Unblock first even after time ticks");
+    assert.equal(mHidden.dismissedUnblock.length, 1);
+    assert.doesNotMatch(mHidden.tickerText, /Feature-based Timeline/);
+
+    // 5. Changed reason brings the row back automatically.
+    const changedReasonStatus = {
+      ...baseStatus,
+      work: baseStatus.work.map((w) =>
+        w.workId === "wrk-unauth"
+          ? {
+              ...w,
+              blockReason: "DISPATCH_STALE",
+              dispatch: { ...w.dispatch, reason: "DISPATCH_STALE" },
+            }
+          : w,
+      ),
+    };
+    const mChanged = build({ status: changedReasonStatus, views, isHidden: isLocallyHidden });
+    assert.ok(mChanged.unblock.some((u) => u.title === "Feature-based Timeline"), "changed failure reason must resurface dismissed row");
+    assert.equal(mChanged.dismissedUnblock.length, 0);
+
+    // 6. New attempt brings the row back even with the same reason.
+    const newAttemptStatus = {
+      ...baseStatus,
+      work: baseStatus.work.map((w) =>
+        w.workId === "wrk-unauth"
+          ? {
+              ...w,
+              dispatch: {
+                ...w.dispatch,
+                attempts: [
+                  ...w.dispatch.attempts,
+                  { ts: new Date(NOW + 5_000).toISOString(), profile: "implement", outcome: "failed" },
+                ],
+              },
+            }
+          : w,
+      ),
+    };
+    const mRetry = build({ status: newAttemptStatus, views, isHidden: isLocallyHidden });
+    assert.ok(mRetry.unblock.some((u) => u.title === "Feature-based Timeline"), "new attempt must resurface dismissed row");
+
+    // 7. Restore brings back the original dismissed row.
+    undismissLocal([unauth.dismissId]);
+    const mRestored = build({ status: baseStatus, views, isHidden: isLocallyHidden });
+    assert.ok(mRestored.unblock.some((u) => u.key === unauth.key), "restore must return dismissed row");
+    assert.equal(mRestored.dismissedUnblock.length, 0);
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 7 live-data check: Feature-based Timeline says Stopped, hides raw checkpoint line, and shows only its own piece", { skip: !fs.existsSync(LIVE_DATA_DIR) ? "captured live-data not present" : false }, () => {
+  const teamsData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "teams.json"), "utf8"));
+  const agentsData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "agents.json"), "utf8"));
+  const promisesData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "promises.json"), "utf8"));
+  const scheduler = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "scheduler.json"), "utf8"));
+  const now = Date.parse("2026-12-27T04:25:00Z");
+  const team = teamsData.teams.find((t) => t.id === "vibesquad");
+  const byLane = new Map();
+  for (const a of agentsData.agents) {
+    const lane = a.labels?.lane ?? "_";
+    if (!byLane.has(lane)) byLane.set(lane, []);
+    byLane.get(lane).push({ agent: a, kind: a.labels?.role === "lead" ? "lead" : "worker", agentType: a.labels?.profile ?? null, attention: null });
+  }
+  const views = [{ team, lanes: (team.lanes ?? []).map((l) => ({ lane: l, members: byLane.get(l.id) ?? [] })) }];
+  const timing = buildFeatureTimelineTiming({ status: scheduler, projectId: "vibesquad", pending: [], views, now, history: scheduler.history ?? null });
+  const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
+  const ub = m.unblock.find((u) => u.title === "Feature-based Timeline");
+  assert.ok(ub);
+  assert.equal(ub.tag, "STOPPED");
+  assert.equal(ub.reason, "Never started: its plan was not approved");
+  assert.ok(ub.dismissId && ub.dismissSignature);
+  const insp = m.inspectors[ub.key];
+  assert.equal(insp.badge, "Stopped");
+  assert.doesNotMatch(insp.lastLine ?? "", /PROMISE_UNAUTHORIZED|wave unit needs-owner/i);
+  assert.equal(insp.pieces.length, 1, `expected only its own 1 piece, got ${insp.pieces.length}`);
 });

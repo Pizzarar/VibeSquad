@@ -16,6 +16,13 @@ import {
   type FloorStripChip,
   type FloorTileTone,
 } from "./floorLogic";
+import {
+  SESSION_ONLY_DISMISS_NOTICE,
+  dismissLocal,
+  isLocallyHidden,
+  subscribeAttentionLocal,
+  undismissLocal,
+} from "./attentionLocal";
 import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
@@ -510,6 +517,10 @@ export function FloorView({
   const [feedOpen, setFeedOpen] = useState(false);
   const [listDrawer, setListDrawer] = useState<ListDrawerKind>(null);
   const [unblockExpanded, setUnblockExpanded] = useState(false);
+  const [dismissTick, setDismissTick] = useState(0);
+  const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
+
+  useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
   const [liveGroupExpanded, setLiveGroupExpanded] = useState(false);
   const liveGridRef = useRef<HTMLDivElement | null>(null);
   const mapScrollRef = useRef<HTMLDivElement | null>(null);
@@ -556,8 +567,9 @@ export function FloorView({
         now: Date.now(),
         disconnected,
         lastSyncedMs,
+        isHidden: isLocallyHidden,
       }),
-    [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs],
+    [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs, dismissTick],
   );
 
   // Brief highlight on real state change ONLY — never on first load or project switch.
@@ -700,6 +712,40 @@ export function FloorView({
     setSelectedKey(null);
     setListDrawer(null);
     setFeedOpen(o => !o);
+  };
+
+  const handleDismissUnblock = (dismissId: string, dismissSignature: string, rowIdx: number, fromDrawer: boolean) => {
+    const res = dismissLocal(dismissId, dismissSignature);
+    if (!res.persisted) setSessionOnlyDismissNotice(true);
+    setDismissTick(t => t + 1);
+    if (fromDrawer) setSelectedKey(null);
+    const focusAfter = () => {
+      const root = sectionRef.current;
+      if (!root?.isConnected) return;
+      const rows = root.querySelectorAll<HTMLElement>('.floor-unblock-row[data-testid^="floor-ub-"]');
+      if (rows.length > 0) {
+        rows[Math.min(Math.max(0, rowIdx), rows.length - 1)]?.focus();
+        return;
+      }
+      const restoreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-restore"]');
+      if (restoreBtn) {
+        restoreBtn.focus();
+        return;
+      }
+      root.focus();
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(focusAfter));
+    } else {
+      focusAfter();
+    }
+  };
+
+  const handleRestoreDismissed = () => {
+    const ids = model.dismissedUnblock.map(u => u.dismissId).filter((x): x is string => !!x);
+    if (ids.length === 0) return;
+    undismissLocal(ids);
+    setDismissTick(t => t + 1);
   };
 
   const titleText = projectName ? `${projectName} · Floor` : "Floor";
@@ -1206,14 +1252,33 @@ export function FloorView({
               <>
                 <div ref={leftColRef} className="floor-work-col is-left">
                   {/* Unblock first — takes zero space when empty */}
-                  {showUnblock && (
+                  {(showUnblock || model.dismissedUnblock.length > 0 || sessionOnlyDismissNotice) && (
                     <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
                       <div className="floor-sec-head">
-                        <span className="floor-sec-label is-alert">Unblock first</span>
-                        <span className="floor-sec-meta">{`${model.unblock.length} open`}</span>
+                        <span className={`floor-sec-label${showUnblock ? " is-alert" : ""}`}>Unblock first</span>
+                        <span className="floor-sec-meta">
+                          {showUnblock && `${model.unblock.length} open`}
+                          {showUnblock && model.dismissedUnblock.length > 0 && " · "}
+                          {model.dismissedUnblock.length > 0 && (
+                            <button
+                              type="button"
+                              className="floor-ub-restore"
+                              data-testid="floor-unblock-restore"
+                              onClick={handleRestoreDismissed}
+                            >
+                              {`${model.dismissedUnblock.length} dismissed · Show`}
+                            </button>
+                          )}
+                        </span>
                       </div>
+                      {sessionOnlyDismissNotice && (
+                        <div className="floor-ub-dismiss-notice" role="status" data-testid="floor-dismiss-session-notice">
+                          {SESSION_ONLY_DISMISS_NOTICE}
+                        </div>
+                      )}
+                      {showUnblock && (
                       <div className="floor-unblock-box">
-                        {visibleUnblock.map(ub => {
+                        {visibleUnblock.map((ub, ubIdx) => {
                           const ageText = ub.kind === "stalled"
                             ? ub.ageText
                             : formatLiveDuration(ub.ageSinceAt, ub.ageText, activityNow);
@@ -1226,6 +1291,7 @@ export function FloorView({
                               data-testid={`floor-ub-${ub.key}`}
                               onClick={() => openInspector(ub.key)}
                               onKeyDown={e => {
+                                if (e.target !== e.currentTarget) return;
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   openInspector(ub.key);
@@ -1271,6 +1337,20 @@ export function FloorView({
                                     Inspect
                                   </button>
                                 )}
+                                {ub.dismissId && ub.dismissSignature && (
+                                  <button
+                                    type="button"
+                                    className="floor-btn floor-btn-dismiss"
+                                    data-testid={`floor-dismiss-${ub.key}`}
+                                    aria-label={`Dismiss ${ub.title}`}
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ubIdx, false);
+                                    }}
+                                  >
+                                    Dismiss
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -1287,6 +1367,7 @@ export function FloorView({
                           </button>
                         )}
                       </div>
+                      )}
                     </section>
                   )}
 
@@ -1958,6 +2039,19 @@ export function FloorView({
                   onClick={() => onOpenAgent(inspector.agentId!)}
                 >
                   Open worker chat
+                </button>
+              )}
+              {inspector.dismissId && inspector.dismissSignature && (
+                <button
+                  type="button"
+                  className="floor-btn floor-btn-dismiss"
+                  data-testid="floor-insp-dismiss"
+                  onClick={() => {
+                    const idx = model.unblock.findIndex(u => u.key === inspector.key);
+                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, idx >= 0 ? idx : 0, true);
+                  }}
+                >
+                  Dismiss
                 </button>
               )}
               {onAskOverlord && (

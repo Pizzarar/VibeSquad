@@ -119,6 +119,16 @@ export function dismissLocal(id: string, signature: string): PersistResult {
   return { persisted: save("hide") };
 }
 
+/** Restore one or more previously dismissed items (persisted). */
+export function undismissLocal(ids: readonly string[]): PersistResult {
+  let changed = false;
+  for (const id of ids) {
+    if (dismissed.delete(id)) changed = true;
+  }
+  if (!changed) return { persisted: !storageUnavailable };
+  return { persisted: save("update") };
+}
+
 export function markUnreadLocal(id: string) {
   unread.add(id);
   snoozed.delete(id);
