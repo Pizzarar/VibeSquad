@@ -67,11 +67,11 @@ function runChild(modeConfig) {
 
     // Optional pause right before writing or removing restart-runtime.lock.
     if (cfg.pauseBeforeLockFile || cfg.pauseBeforeRmLock) {
-      const target = cfg.pauseBeforeRmLock ? 'rmSync' : 'writeFileSync';
+      const target = cfg.pauseBeforeRmLock ? 'rmSync' : 'openSync';
       const orig = fs[target];
       let pausedOnce = false;
       fs[target] = function patched(file, ...rest) {
-        const match = cfg.pauseBeforeRmLock ? String(file) === cfg.lockFile : (String(file) === cfg.lockFile && rest[1]?.flag === 'wx');
+        const match = cfg.pauseBeforeRmLock ? String(file) === cfg.lockFile : (String(file) === cfg.lockFile && rest[0] === 'wx');
         if (!pausedOnce && match) {
           pausedOnce = true;
           fs.writeFileSync(cfg.pausedSignal, String(process.pid));
@@ -373,7 +373,9 @@ test("holder alive with lock `at` 44 minutes old is refused; 46 minutes old with
     const holderPid = holder.child.pid;
     const contender = await runChild({ ...dirs, entriesFile }).done;
     assert.equal(contender.result?.alreadyRunning, true, `${ageMin}m old lock with busy name must be refused`);
-    assert.ok(contender.result.logs.some((l) => l.includes(`pid ${holderPid}`)), `should name holder pid ${holderPid}`);
+    const fixedMsg = `another restart is already running; if it has been going for more than 45 minutes it may be stuck, and the lock file at ${dirs.lockFile} names its pid`;
+    assert.ok(contender.result.logs.some((l) => l.includes(fixedMsg)), `should emit fixed busy message naming ${dirs.lockFile}`);
+    assert.ok(!contender.result.logs.some((l) => l.includes(`pid ${holderPid}`)), `busy refusal must not name holder pid ${holderPid}`);
     assert.deepEqual(readEntries(entriesFile), [String(holderPid)], "contender must not enter");
     writeFileSync(holdInBodySignal, "go");
     await holder.done;
@@ -418,8 +420,11 @@ test("in-process sequential runs: name is free after success, exception under lo
     const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
     const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
     writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: Date.now() }));
-    const r1 = await restartRuntime(opts, { ...stubDeps(), pidAlive: (p) => p === 555555 }, env, () => {});
+    const logs = [];
+    const r1 = await restartRuntime(opts, { ...stubDeps(), pidAlive: (p) => p === 555555 }, env, (line) => logs.push(line));
     assert.equal(r1.alreadyRunning, true);
+    assert.ok(logs.some((l) => l.includes("pid 555555")), "live holder refusal after owning OS name must keep naming pid");
+    assert.equal(existsSync(dirs.lockFile), true, "EEXIST for live holder must leave lock file intact");
     assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after already-running early return");
     rmSync(dirs.lockFile, { force: true });
     let entered = 0;
@@ -432,19 +437,19 @@ test("in-process sequential runs: name is free after success, exception under lo
     const dirs = makeWorldDirs();
     const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
     const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
-    const origWrite = fs.default.writeFileSync;
-    fs.default.writeFileSync = function patched(file, data, o) {
-      if (String(file) === dirs.lockFile && o && o.flag === "wx") {
+    const origOpen = fs.default.openSync;
+    fs.default.openSync = function patched(file, flags) {
+      if (String(file) === dirs.lockFile && flags === "wx") {
         throw Object.assign(new Error("cannot create lock"), { code: "EACCES" });
       }
-      return origWrite.apply(this, arguments);
+      return origOpen.apply(this, arguments);
     };
     syncBuiltinESMExports();
     let r1;
     try {
       r1 = await restartRuntime(opts, stubDeps(), env, () => {});
     } finally {
-      fs.default.writeFileSync = origWrite;
+      fs.default.openSync = origOpen;
       syncBuiltinESMExports();
     }
     assert.equal(r1.ok, false);
@@ -572,10 +577,10 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
   const { syncBuiltinESMExports } = await import("node:module");
 
   const cases = [
-    { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0 } },
-    { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
-    { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
-    { name: "busy + recorded holder 46 min old refuses with age and stuck hint", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { reason: "already-running", msgParts: ["46 min", "pid 555555", "stuck", "by hand"], entered: 0, sleeps: 0, preserveFile: true } },
+    { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", fixedBusy: true, entered: 0, sleeps: 0 } },
+    { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", fixedBusy: true, entered: 0, sleeps: 0, preserveFile: true } },
+    { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", fixedBusy: true, entered: 0, sleeps: 0, preserveFile: true } },
+    { name: "busy + recorded holder 46 min old refuses with fixed message", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { reason: "already-running", fixedBusy: true, forbidParts: ["46 min", "pid 555555", "by hand"], entered: 0, sleeps: 0, preserveFile: true } },
     { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 0, preserveFile: true } },
   ];
 
@@ -590,6 +595,7 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
       let entered = 0;
       let sleeps = 0;
       let attempt = 0;
+      let lockReads = 0;
       let beforeContent = null;
       let beforeMtime = null;
 
@@ -603,13 +609,6 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
         writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
         beforeContent = origReadFileSync(dirs.lockFile, "utf8");
         beforeMtime = statSync(dirs.lockFile).mtimeMs;
-        fs.default.readFileSync = function patchedRead(file, enc) {
-          if (String(file) === dirs.lockFile) {
-            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-          }
-          return origReadFileSync.apply(this, arguments);
-        };
-        syncBuiltinESMExports();
       } else if (row.setup === "stale-46m") {
         beforeContent = JSON.stringify({ pid: 555555, at: clock - 46 * 60000 });
         writeFileSync(dirs.lockFile, beforeContent);
@@ -619,6 +618,15 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
         writeFileSync(dirs.lockFile, beforeContent);
         beforeMtime = statSync(dirs.lockFile).mtimeMs;
       }
+
+      fs.default.readFileSync = function patchedRead(file, enc) {
+        if (String(file) === dirs.lockFile) {
+          lockReads += 1;
+          if (row.setup === "unreadable") throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        }
+        return origReadFileSync.apply(this, arguments);
+      };
+      syncBuiltinESMExports();
 
       net.createServer = () => {
         const ee = new EventEmitter();
@@ -658,6 +666,7 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
 
       assert.equal(entered, row.expect.entered, "entered count");
       assert.equal(sleeps, row.expect.sleeps, "sleep count");
+      assert.equal(lockReads, 0, "busy/bind-error path must do zero reads of the lock file");
 
       if (row.expect.enter) {
         assert.equal(r.alreadyRunning, undefined, "stale 46m holder must go on");
@@ -675,8 +684,12 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
         if (row.expect.codeInMsg) {
           assert.ok(guardLine.includes(row.expect.codeInMsg), `expected ${row.expect.codeInMsg} in ${guardLine}`);
         }
-        for (const part of row.expect.msgParts ?? []) {
-          assert.ok(guardLine.includes(part), `expected ${part} in ${guardLine}`);
+        if (row.expect.fixedBusy) {
+          const expectedMsg = `vs restart: another restart is already running; if it has been going for more than 45 minutes it may be stuck, and the lock file at ${dirs.lockFile} names its pid`;
+          assert.ok(guardLine.includes(expectedMsg), `expected fixed busy message in ${guardLine}`);
+        }
+        for (const part of row.expect.forbidParts ?? []) {
+          assert.ok(!guardLine.includes(part), `did not expect ${part} in ${guardLine}`);
         }
         if (row.expect.preserveFile) {
           assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
@@ -1137,4 +1150,98 @@ test("M1: bind EACCES does zero reads of the lock file", async () => {
   assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
   assert.equal(readFileSync(dirs.lockFile, "utf8"), beforeContent, "lock file contents unchanged");
   assert.equal(statSync(dirs.lockFile).mtimeMs, beforeMtime, "lock file mtime unchanged");
+});
+
+test("H1: busy EADDRINUSE does zero reads of the lock file and leaves it untouched", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origCreateServer = net.createServer;
+  const origReadFileSync = fs.default.readFileSync;
+  const clock = Date.now();
+  const beforeContent = JSON.stringify({ pid: 555555, at: clock - 46 * 60000 });
+  writeFileSync(dirs.lockFile, beforeContent);
+  const beforeMtime = statSync(dirs.lockFile).mtimeMs;
+  let lockReads = 0;
+
+  fs.default.readFileSync = function patchedRead(file, ...rest) {
+    if (String(file) === dirs.lockFile) lockReads += 1;
+    return origReadFileSync.apply(this, arguments);
+  };
+  syncBuiltinESMExports();
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = () => {
+      setImmediate(() => ee.emit("error", Object.assign(new Error("err EADDRINUSE"), { code: "EADDRINUSE" })));
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+
+  const logs = [];
+  let r;
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    r = await restartRuntime(opts, { ...stubDeps({ now: () => clock }), platform: "linux" }, env, (line) => logs.push(line));
+  } finally {
+    net.createServer = origCreateServer;
+    fs.default.readFileSync = origReadFileSync;
+    syncBuiltinESMExports();
+  }
+
+  const fixedMsg = `another restart is already running; if it has been going for more than 45 minutes it may be stuck, and the lock file at ${dirs.lockFile} names its pid`;
+  assert.equal(r.alreadyRunning, true);
+  assert.equal(lockReads, 0, "busy EADDRINUSE must do zero reads of the lock file");
+  assert.ok(logs.some((l) => l.includes('"reason":"already-running"') && l.includes(fixedMsg)));
+  assert.ok(!logs.some((l) => l.includes("555555")), "busy refusal must not name the lock file pid");
+  assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
+  assert.equal(readFileSync(dirs.lockFile, "utf8"), beforeContent, "lock file contents unchanged");
+  assert.equal(statSync(dirs.lockFile).mtimeMs, beforeMtime, "lock file mtime unchanged");
+});
+
+test("M1: simulated ENOSPC on lock-file write removes the created file and frees OS name", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origOpen = fs.default.openSync;
+  const origWrite = fs.default.writeFileSync;
+  const lockFds = new Set();
+  let writeAttempts = 0;
+
+  fs.default.openSync = function patchedOpen(file, flags, ...rest) {
+    const fd = origOpen.apply(this, arguments);
+    if (String(file) === dirs.lockFile && flags === "wx") lockFds.add(fd);
+    return fd;
+  };
+  fs.default.writeFileSync = function patchedWrite(file, data, o) {
+    if (lockFds.has(file)) {
+      writeAttempts += 1;
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    }
+    return origWrite.apply(this, arguments);
+  };
+  syncBuiltinESMExports();
+
+  let r;
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    r = await restartRuntime(opts, stubDeps(), env, () => {});
+  } finally {
+    fs.default.openSync = origOpen;
+    fs.default.writeFileSync = origWrite;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.includes("could not take restart lock"));
+  assert.ok(writeAttempts >= 1, "simulated ENOSPC write must have run");
+  assert.equal(existsSync(dirs.lockFile), false, "failed lock write must not leave the lock file behind");
+  assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "OS name must be free after failed lock write");
 });

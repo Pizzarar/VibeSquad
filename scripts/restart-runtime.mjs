@@ -1213,7 +1213,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const lockFile = path.join(outDir, 'restart-runtime.lock');
   const markerFile = path.join(configDir, 'server.restarting');
   const takeLock = () => {
-    try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: d.now() }), { flag: 'wx' }); return true; } catch { return false; }
+    let fd;
+    try { fd = openSync(lockFile, 'wx'); } catch { return false; }
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: d.now() }));
+      const toClose = fd; fd = undefined;
+      closeSync(toClose);
+      return true;
+    } catch {
+      if (fd !== undefined) { try { closeSync(fd); } catch {} }
+      try { rmSync(lockFile, { force: true }); } catch {}
+      return false;
+    }
   };
   const emitGuardOutcome = (payload) => {
     log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
@@ -1221,17 +1232,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
 
   const LOCK_STALE_MS = 45 * 60000;
   let lastCode = null;
-  const refuseBusy = (holder, stale = false) => {
+  const refuseBusy = (holder) => {
     const who = holder?.pid ? ` (pid ${holder.pid})` : '';
-    const note = stale ? `; lock file is ${Math.floor((d.now() - holder.at) / 60000)} min old, ${holder?.pid ? `pid ${holder.pid}` : 'the holder'} may be stuck and can be stopped by hand` : '';
-    step('abort', { reason: `another restart is running${who}${note}` });
-    emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}${note}` });
+    step('abort', { reason: `another restart is running${who}` });
+    emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
     result.errors.push('already running'); result.alreadyRunning = true; return result;
   };
   const refuseName = () => {
     if (lastCode === 'EADDRINUSE') {
-      const holder = readJson(lockFile);
-      return refuseBusy(holder, Number.isFinite(holder?.at) && d.now() - holder.at > LOCK_STALE_MS);
+      const msg = `another restart is already running; if it has been going for more than 45 minutes it may be stuck, and the lock file at ${lockFile} names its pid`;
+      step('abort', { reason: msg });
+      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: ${msg}` });
+      result.errors.push('already running'); result.alreadyRunning = true; return result;
     }
     const suffix = lastCode ? ` (${lastCode})` : '';
     step('restart mutex unavailable', { code: lastCode });
