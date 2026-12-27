@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, isUiPhaseLabel, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { buildRolesFromProfiles } from "../server/profiles-v2.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
@@ -1041,7 +1042,7 @@ test("idea-3947 r4: lifted lead handing off to Codex carries no vs.profile-deriv
 });
 
 // ---- idea-3947 round 5 ----
-async function withRaceHandoff({ profiles = USER_PROFILES, oldLead = {}, onReviewCaller } = {}, fn) {
+async function withRaceHandoff({ profiles = USER_PROFILES, profilesFile, stakesLadder, oldLead = {}, onReviewCaller } = {}, fn) {
   resetLeadHandoffState();
   const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r5-"));
   const vsHome = join(dir, ".vibesquad");
@@ -1051,8 +1052,9 @@ async function withRaceHandoff({ profiles = USER_PROFILES, oldLead = {}, onRevie
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
   const profilesPath = join(vsHome, "profiles.json");
   const cappedProvidersPath = join(vsHome, "capped-providers.json");
-  writeFileSync(profilesPath, JSON.stringify({ profiles }));
+  writeFileSync(profilesPath, JSON.stringify(profilesFile ?? { profiles }));
   writeFileSync(cappedProvidersPath, JSON.stringify({}));
+  if (stakesLadder) writeFileSync(join(vsHome, "stakes-ladder.json"), JSON.stringify(stakesLadder));
   const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
   Object.assign(process.env, {
     VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
@@ -1191,9 +1193,14 @@ async function withRaceHandoff({ profiles = USER_PROFILES, oldLead = {}, onRevie
         trigger: "buddy", callerId: "buddy", force: true, ...opts,
       });
     };
+    const readMetricRows = () => {
+      const file = join(vsHome, "teams", "vibesquad", "log.jsonl");
+      if (!existsSync(file)) return [];
+      return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric");
+    };
     await fn({
       httpHandoff, tokenWatchHandoff, pluginHostHandoff, backend, posted, seenLabels, attempts,
-      profilesPath, agents, vsHome, dir, getReserveCalls: () => reserveCalls, dispatchSlots,
+      profilesPath, agents, vsHome, dir, getReserveCalls: () => reserveCalls, dispatchSlots, readMetricRows,
     });
   } finally {
     pluginHost?.dispose?.();
@@ -1215,7 +1222,7 @@ for (const adapter of ["http", "token-watch", "plugin-host"]) {
             writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
           }
         },
-      }, async ({ httpHandoff, tokenWatchHandoff, pluginHostHandoff, posted, seenLabels, attempts, agents, getReserveCalls }) => {
+      }, async ({ httpHandoff, tokenWatchHandoff, pluginHostHandoff, posted, seenLabels, attempts, agents, getReserveCalls, readMetricRows }) => {
         if (adapter === "http") {
           const res = await httpHandoff();
           assert.ok(res.successorId, `${adapter}/${mode}: successor created`);
@@ -1237,6 +1244,12 @@ for (const adapter of ["http", "token-watch", "plugin-host"]) {
         const succs = [...agents.values()].filter((a) => a.id.startsWith("succ-"));
         assert.equal(succs.length, 1, `${adapter}/${mode}: exactly one successor agent`);
         assert.equal(getReserveCalls(), 1, `${adapter}/${mode}: exactly one dispatch-slot lease reserved`);
+        const metrics = readMetricRows().map((m) => m.text);
+        const routeRows = metrics.filter((t) => t.startsWith("route: "));
+        const piRows = metrics.filter((t) => t.startsWith("prompt-injection "));
+        assert.equal(routeRows.length, 1, `${adapter}/${mode}: exactly one route metric row, got ${JSON.stringify(routeRows)}`);
+        assert.match(routeRows[0], new RegExp(`\\bmodel=${O55}\\b`), `${adapter}/${mode}: route metric records 5.5`);
+        assert.equal(piRows.length, 1, `${adapter}/${mode}: exactly one prompt-injection metric row, got ${JSON.stringify(piRows)}`);
       });
     });
   }
@@ -1299,7 +1312,7 @@ for (const mode of ["manual-only", "off"]) {
           writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
         }
       },
-    }, async ({ httpHandoff, posted, seenLabels, attempts, getReserveCalls }) => {
+    }, async ({ httpHandoff, posted, seenLabels, attempts, getReserveCalls, readMetricRows }) => {
       const res = await httpHandoff();
       assert.ok(res.successorId, `lead alias ${mode} race: successor created`);
       assert.equal(attempts.length, 2);
@@ -1309,6 +1322,11 @@ for (const mode of ["manual-only", "off"]) {
       assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
       assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
       assert.equal(getReserveCalls(), 1);
+      const metrics = readMetricRows().map((m) => m.text);
+      const routeRows = metrics.filter((t) => t.startsWith("route: "));
+      assert.equal(routeRows.length, 1, `lead alias ${mode}: expected 1 route row, got ${JSON.stringify(routeRows)}`);
+      assert.match(routeRows[0], new RegExp(`\\bmodel=${O55}\\b`));
+      assert.equal(metrics.filter((t) => t.startsWith("prompt-injection ")).length, 1, `lead alias ${mode}: expected 1 prompt-injection row`);
     });
   });
 }
@@ -1374,4 +1392,114 @@ test("idea-3947 r5 M1 (retry bounds): second refusal, other code, and unmarked h
     for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- idea-3947 round 6 ----
+for (const mode of ["manual-only", "off"]) {
+  test(`idea-3947 r6 M1 (lead alias, custom v2 role in plan mode, ${mode}): unmarked, returns MODEL_DISABLED, zero successors, no metric residue`, async () => {
+    const baseRoles = buildRolesFromProfiles(USER_PROFILES).roles;
+    const customV2 = {
+      schemaVersion: 2,
+      profiles: USER_PROFILES,
+      roles: {
+        ...baseRoles,
+        lead: {
+          ...baseRoles.lead,
+          modes: {
+            ...baseRoles.lead.modes,
+            claude: { ...baseRoles.lead.modes.claude, modeId: "plan" },
+          },
+        },
+      },
+    };
+    let flipped = false;
+    await withRaceHandoff({
+      profilesFile: customV2,
+      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
+      onReviewCaller({ profilesPath, call }) {
+        if (!flipped && call === 2) {
+          flipped = true;
+          writeFileSync(profilesPath, JSON.stringify({ ...customV2, providers: { modelModes: { [O56]: mode } } }));
+        }
+      },
+    }, async ({ httpHandoff, posted, seenLabels, attempts, agents, readMetricRows }) => {
+      await assert.rejects(() => httpHandoff(), (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true);
+      assert.equal(seenLabels.length, 1, "no retry for custom v2 role");
+      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "custom v2 role must not be marked profile-derived");
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0].code, "MODEL_DISABLED");
+      assert.equal(posted.length, 0);
+      assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
+      const metrics = readMetricRows().map((m) => m.text);
+      assert.equal(metrics.filter((t) => t.startsWith("route: ")).length, 0, "no route metric on refused attempt");
+      assert.equal(metrics.filter((t) => t.startsWith("prompt-injection ")).length, 0, "no prompt-injection metric on refused attempt");
+    });
+  });
+
+  test(`idea-3947 r6 M1 (lead alias, explicit 5.6 tier model, ${mode}): unmarked, returns MODEL_DISABLED, zero successors, no metric residue`, async () => {
+    const stakesLadder = { claude: { top: { model: O56 } } };
+    let flipped = false;
+    await withRaceHandoff({
+      stakesLadder,
+      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
+      onReviewCaller({ profilesPath, call }) {
+        if (!flipped && call === 2) {
+          flipped = true;
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+        }
+      },
+    }, async ({ httpHandoff, posted, seenLabels, attempts, agents, readMetricRows }) => {
+      await assert.rejects(() => httpHandoff(), (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true);
+      assert.equal(seenLabels.length, 1, "no retry for explicit 5.6 tier model");
+      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "explicit 5.6 tier model must not be marked profile-derived");
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0].code, "MODEL_DISABLED");
+      assert.equal(posted.length, 0);
+      assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
+      const metrics = readMetricRows().map((m) => m.text);
+      assert.equal(metrics.filter((t) => t.startsWith("route: ")).length, 0, "no route metric on refused attempt");
+      assert.equal(metrics.filter((t) => t.startsWith("prompt-injection ")).length, 0, "no prompt-injection metric on refused attempt");
+    });
+  });
+}
+
+test("idea-3947 r6 M2 (ordinary spawn): refused writes neither metric row; successful writes one of each", async () => {
+  let flipped = false;
+  await withRaceHandoff({
+    onReviewCaller({ profilesPath, call }) {
+      if (!flipped && call === 1) {
+        flipped = true;
+        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { "claude-sonnet-5-5": "off" } } }));
+      }
+    },
+  }, async ({ backend, profilesPath, readMetricRows }) => {
+    // 1. Refused ordinary spawn (model turned off during admission, refused at final mode check).
+    await assert.rejects(
+      () => backend.createAgent({
+        config: { provider: "claude", model: "claude-sonnet-5-5", cwd: HOOK_CWD, title: "impl-refused" },
+        initialPrompt: "hi",
+        labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Implement", "vs.route-override": "provider=claude model=claude-sonnet-5-5" },
+      }),
+      (e) => e.code === "MODEL_DISABLED",
+    );
+    const afterRefusal = readMetricRows().map((m) => m.text);
+    assert.equal(afterRefusal.filter((t) => t.startsWith("route: ")).length, 0, `refused ordinary spawn left route metric: ${JSON.stringify(afterRefusal)}`);
+    assert.equal(afterRefusal.filter((t) => t.startsWith("prompt-injection ")).length, 0, `refused ordinary spawn left prompt-injection metric: ${JSON.stringify(afterRefusal)}`);
+
+    // 2. Successful ordinary spawn writes exactly one of each.
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
+    const ok = await backend.createAgent({
+      config: { provider: "claude", model: "claude-sonnet-5-5", cwd: HOOK_CWD, title: "impl-ok" },
+      initialPrompt: "hi",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Implement", "vs.route-override": "provider=claude model=claude-sonnet-5-5" },
+    });
+    assert.equal(`${ok.provider}/${ok.model}`, "claude/claude-sonnet-5-5");
+    const afterOk = readMetricRows().map((m) => m.text);
+    const routeRows = afterOk.filter((t) => t.startsWith("route: "));
+    const piRows = afterOk.filter((t) => t.startsWith("prompt-injection "));
+    assert.equal(routeRows.length, 1, `successful ordinary spawn should write 1 route row, got ${JSON.stringify(routeRows)}`);
+    assert.equal(piRows.length, 1, `successful ordinary spawn should write 1 prompt-injection row, got ${JSON.stringify(piRows)}`);
+    assert.match(routeRows[0], /\bmodel=claude-sonnet-5-5\b/);
+    assert.match(piRows[0], /^prompt-injection role=worker provider=claude chars=\d+$/);
+  });
 });
