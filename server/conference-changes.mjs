@@ -830,7 +830,7 @@ export function hasStructuredSourceContent(room) {
     return true;
   }
   const completed = latestCompletedRound(room);
-  return Boolean(completed && completed.replies.some(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim()));
+  return Boolean(completed && completed.replies.some(isContributingReply));
 }
 
 /**
@@ -1208,14 +1208,19 @@ function latestRoundId(room) {
 
 export const TERMINAL_ROUND_STATUSES = new Set(["done", "stopped", "interrupted", "error"]);
 
-function latestCompletedRound(room) {
+/** Single predicate matching the exact replies that contribute material to extraction and revisioning. */
+export function isContributingReply(reply) {
+  return reply?.status === "ok" && typeof reply.text === "string" && reply.text.trim().length > 0;
+}
+
+export function latestCompletedRound(room) {
   const rounds = Array.isArray(room?.rounds) ? room.rounds : [];
   for (let i = rounds.length - 1; i >= 0; i--) {
     const r = rounds[i];
     if (
       TERMINAL_ROUND_STATUSES.has(r?.status)
       && Array.isArray(r?.replies)
-      && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim())
+      && r.replies.some(isContributingReply)
     ) {
       return r;
     }
@@ -1327,7 +1332,7 @@ export function buildFallbackChanges(room, error) {
     if (completed) {
       for (const reply of completed.replies) {
         if (cards.length >= MAX_CARDS) break;
-        if (reply?.status !== "ok" || typeof reply.text !== "string" || !reply.text.trim()) continue;
+        if (!isContributingReply(reply)) continue;
         const modelName = seatLabelForReply(reply, room);
         const body = plainText(stripSeatAttribution(cleanSlateItemText(reply.text), room), MAX_FIELD_LEN);
         if (!body) continue;
@@ -1455,7 +1460,7 @@ export function buildChangesPacketWithBaseline(room) {
     : "";
   const completed = latestCompletedRound(room);
   const okReplies = completed
-    ? completed.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
+    ? completed.replies.filter(isContributingReply)
     : [];
   const docs = (room?.docs ?? []).filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim());
 

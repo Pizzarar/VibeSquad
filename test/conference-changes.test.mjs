@@ -15,6 +15,9 @@ import {
   cardProposalFingerprint,
   extractRoomChanges,
   friendlyModelName,
+  hasStructuredSourceContent,
+  isContributingReply,
+  latestCompletedRound,
   makeCardId,
   MAX_EXTRACTOR_PACKET_CHARS,
   mergeChangeMarks,
@@ -3842,4 +3845,151 @@ test("Conf106 M1: generateChanges refuses to dispatch extractor while a round is
   assert.equal(afterDoneGen.final, true);
   assert.equal(afterDoneGen.sourceRoundId, "r-conf106-running-2");
   assert.equal(afterDoneGen.cards[0].title, "Conf106 extract #2");
+});
+
+test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevision, re-extract, or wipe marks/notes", async () => {
+  let extractCalls = 0;
+  let roundMode = "ok";
+  let extractorMode = "ok";
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf108-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundMode === "fail") return { ok: false, error: "provider unavailable" };
+      if (roundMode === "blank") return { ok: true, text: "   \n\t  " };
+      return { ok: true, text: `${seat.label} round 1 contribution` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      if (extractorMode === "fail") return { ok: false, error: "extractor offline" };
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf108 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  // Empty-room check: a done round with only whitespace-only "ok" replies has no contributing round and no extractable content.
+  const emptyCheckRoom = {
+    title: "Empty blank-ok room",
+    lineup,
+    slate: "",
+    docs: [],
+    rounds: [{
+      roundId: "r-blank-only",
+      status: "done",
+      completedAt: "2026-12-27T10:00:00.000Z",
+      replies: [
+        { seatIndex: 0, seat: seatA, status: "ok", text: "   " },
+        { seatIndex: 1, seat: seatB, status: "error", error: "boom" },
+      ],
+    }],
+  };
+  assert.equal(isContributingReply(emptyCheckRoom.rounds[0].replies[0]), false);
+  assert.equal(latestCompletedRound(emptyCheckRoom), null);
+  assert.equal(hasStructuredSourceContent(emptyCheckRoom), false);
+
+  // Round 1 succeeds and produces final cards + saved Keep mark + card note + room note.
+  const room = await m1Service.create({ title: "Conf108 Non-Contributing Round", squad: "efi", lineup });
+  await m1Service.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+
+  const r1State = m1Service.getChanges(room.id);
+  assert.equal(r1State.changes.final, true);
+  assert.notEqual(r1State.needsGenerate, true);
+  const r1RoundId = r1State.changes.sourceRoundId;
+  const r1Revision = r1State.changes.sourceRevision;
+  const r1Card = r1State.changes.cards[0];
+  const r1CardsRev = revOf(r1State.changes);
+
+  await m1Service.updateChangesMarks(room.id, {
+    cardId: r1Card.id,
+    fingerprint: r1Card.fingerprint,
+    cardsRevision: r1CardsRev,
+    mark: "keep",
+    note: "Preserve this card note",
+  });
+  await m1Service.updateChangesMarks(room.id, {
+    cardsRevision: r1CardsRev,
+    roomNote: "Preserve this room note",
+  });
+
+  const beforeR2Data = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  const savedCardsBefore = structuredClone(beforeR2Data.changes.cards);
+  const savedMarksBefore = structuredClone(beforeR2Data.changes.marks);
+  assert.equal(savedMarksBefore.cards[r1Card.id].mark, "keep");
+  assert.equal(savedMarksBefore.cards[r1Card.id].note, "Preserve this card note");
+  assert.equal(savedMarksBefore.roomNote, "Preserve this room note");
+
+  // Round 2 finishes (status: "done") with every seat failing (0 "ok" replies, Slate unchanged).
+  roundMode = "fail";
+  const r2Result = await m1Service.round(room.id, { message: "Round 2 all seats fail" });
+  assert.equal(r2Result.round.status, "done");
+  assert.equal(r2Result.round.replies.filter(isContributingReply).length, 0);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  assert.equal(extractCalls, 1, "all-failed round 2 must NOT auto-trigger extraction");
+  const afterR2 = m1Service.getChanges(room.id);
+  assert.equal(afterR2.changes.sourceRoundId, r1RoundId, "latestCompletedRound must still point to round 1");
+  assert.equal(afterR2.changes.sourceRevision, r1Revision, "roomSourceRevision must be unchanged");
+  assert.equal(Boolean(afterR2.needsGenerate), false, "getChanges must not request regeneration");
+  assert.equal(afterR2.changes.final, true);
+
+  const afterR2Stored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.equal(latestCompletedRound(afterR2Stored)?.roundId, r1RoundId);
+  assert.deepEqual(afterR2Stored.changes.cards, savedCardsBefore);
+  assert.deepEqual(afterR2Stored.changes.marks, savedMarksBefore);
+  assert.equal(afterR2Stored.changesHistory ?? undefined, undefined, "changesHistory must remain empty");
+
+  // Calling generateChanges when extractor fails on the unchanged revision still preserves active marks/notes.
+  extractorMode = "fail";
+  await m1Service.generateChanges(room.id);
+  const afterFallbackStored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.deepEqual(afterFallbackStored.changes.cards, savedCardsBefore);
+  assert.deepEqual(afterFallbackStored.changes.marks, savedMarksBefore);
+  assert.equal(afterFallbackStored.changesHistory ?? undefined, undefined);
+
+  // Round 3 finishes (status: "done") with only whitespace-only "ok" replies -> still no revision shift or extraction.
+  roundMode = "blank";
+  extractorMode = "ok";
+  const callsBeforeR3 = extractCalls;
+  const r3Result = await m1Service.round(room.id, { message: "Round 3 blank ok replies" });
+  assert.equal(r3Result.round.status, "done");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, callsBeforeR3, "blank-ok round 3 must NOT auto-trigger extraction");
+  const afterR3 = m1Service.getChanges(room.id);
+  assert.equal(afterR3.changes.sourceRoundId, r1RoundId);
+  assert.equal(afterR3.changes.sourceRevision, r1Revision);
+  assert.equal(Boolean(afterR3.needsGenerate), false);
+  const afterR3Stored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.deepEqual(afterR3Stored.changes.marks, savedMarksBefore);
+  assert.equal(afterR3Stored.changesHistory ?? undefined, undefined);
+
+  // Terminal status "error" with zero ok replies also keeps round 1 and sourceRevision intact.
+  const errData = JSON.parse(readFileSync(file, "utf8"));
+  const errRoom = errData.rooms.find(r => r.id === room.id);
+  errRoom.rounds.push({
+    roundId: "r-conf108-err-4",
+    ts: "2026-12-27T10:15:00.000Z",
+    completedAt: "2026-12-27T10:16:00.000Z",
+    owner: "Round 4 error status",
+    status: "error",
+    replies: [{ seatIndex: 0, seat: seatA, status: "error", error: "timeout" }],
+  });
+  writeFileSync(file, JSON.stringify(errData, null, 2));
+  const afterErr = m1Service.getChanges(room.id);
+  assert.equal(afterErr.changes.sourceRoundId, r1RoundId);
+  assert.equal(afterErr.changes.sourceRevision, r1Revision);
+  assert.equal(Boolean(afterErr.needsGenerate), false);
 });

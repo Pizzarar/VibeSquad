@@ -18,9 +18,10 @@ import {
   ChangesError,
   extractRoomChanges,
   hasStructuredSourceContent,
+  isContributingReply,
+  latestCompletedRound,
   mergeChangeMarks,
   normalizeMarks,
-  TERMINAL_ROUND_STATUSES,
   withCardFingerprints,
 } from "./conference-changes.mjs";
 import {
@@ -528,23 +529,8 @@ export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
-  const latestCompletedRoundForChanges = room => {
-    const rounds = Array.isArray(room?.rounds) ? room.rounds : [];
-    for (let i = rounds.length - 1; i >= 0; i--) {
-      const r = rounds[i];
-      if (
-        r?.status === "done"
-        || (TERMINAL_ROUND_STATUSES.has(r?.status)
-          && Array.isArray(r?.replies)
-          && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))
-      ) {
-        return r;
-      }
-    }
-    return null;
-  };
   const roomSourceRevision = room => {
-    const latest = latestCompletedRoundForChanges(room);
+    const latest = latestCompletedRound(room);
     const slateHash = hashSlate(room?.slate ?? "").slice(0, 12);
     const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
       .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
@@ -564,10 +550,22 @@ export function createConferenceRoom(opts = {}) {
     const attachmentsHash = hashSlate(`images:${imageIds.join(",")}`).slice(0, 12);
     if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}`;
     const stamp = latest.completedAt || latest.updatedAt || latest.ts || "";
-    const okCount = Array.isArray(latest.replies) ? latest.replies.filter(r => r?.status === "ok").length : 0;
+    const okCount = Array.isArray(latest.replies) ? latest.replies.filter(isContributingReply).length : 0;
     return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}:${docsHash}:${attachmentsHash}`;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
+  const shouldGenerateChangesForRoom = (id, room) => {
+    if (!hasStructuredSourceContent(room)) return false;
+    if (Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running")) return false;
+    const currentRevision = roomSourceRevision(room);
+    if (inFlightChanges.has(changesJobKey(id, currentRevision))) return false;
+    const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
+    if (room.changes) {
+      const savedRoundId = room.changes.sourceRoundId ?? room.changes.roundId ?? null;
+      if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) return false;
+    }
+    return true;
+  };
   const hasAnyMarks = marks => Boolean(
     marks && (
       Object.keys(marks.cards ?? {}).length > 0
@@ -881,7 +879,7 @@ export function createConferenceRoom(opts = {}) {
               }
               try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
               catch (e) { console.warn("conference update failed", e); }
-              if (shouldAutoGenerate && after.status === "done") {
+              if (shouldAutoGenerate && after.status === "done" && shouldGenerateChangesForRoom(id, room)) {
                 generateChanges(id).catch(e => console.warn("conference changes generation failed", e));
               }
             }
@@ -962,7 +960,7 @@ export function createConferenceRoom(opts = {}) {
         }
         try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
         catch (e) { console.warn("conference update failed", e); }
-        if (shouldAutoGenerate && latest.status === "done") {
+        if (shouldAutoGenerate && latest.status === "done" && shouldGenerateChangesForRoom(id, room)) {
           generateChanges(id).catch(e => console.warn("conference changes generation failed", e));
         }
       }
@@ -1031,7 +1029,7 @@ export function createConferenceRoom(opts = {}) {
   function getChanges(id) {
     const room = roomById(read(), id);
     const currentRevision = roomSourceRevision(room);
-    const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
+    const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
     const hasRunningRound = Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
     if (!hasStructuredSourceContent(room)) {
@@ -1070,7 +1068,7 @@ export function createConferenceRoom(opts = {}) {
       return Promise.resolve(getChanges(id).changes);
     }
     const targetRevision = roomSourceRevision(snapshot);
-    const targetRoundId = latestCompletedRoundForChanges(snapshot)?.roundId ?? null;
+    const targetRoundId = latestCompletedRound(snapshot)?.roundId ?? null;
     if (!hasStructuredSourceContent(snapshot)) {
       return Promise.resolve({
         ...buildFallbackChanges(snapshot),
@@ -1101,7 +1099,7 @@ export function createConferenceRoom(opts = {}) {
           const current = roomById(rooms, id);
           if (roomSourceRevision(current) !== targetRevision) {
             const currentRev = roomSourceRevision(current);
-            const currentRoundId = latestCompletedRoundForChanges(current)?.roundId ?? null;
+            const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
             const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
             const isCurrentFinal = Boolean(current.changes && current.changes.sourceRevision === currentRev && savedRoundId === currentRoundId);
             result = isCurrentFinal
@@ -1158,7 +1156,7 @@ export function createConferenceRoom(opts = {}) {
       const current = roomById(rooms, id);
       const currentRevision = roomSourceRevision(current);
       const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
-      const currentRoundId = latestCompletedRoundForChanges(current)?.roundId ?? null;
+      const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
       const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
       const isFinal = Boolean(current.changes && current.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);
       if (!isFinal || generating) {

@@ -505,18 +505,19 @@ function isRecoverableGenerateError(err: unknown): boolean {
 
 const TERMINAL_ROUND_STATUSES = new Set(["done", "stopped", "interrupted", "error"]);
 
+function isContributingReply(rep: Room["rounds"][number]["replies"][number] | null | undefined): boolean {
+  return rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim().length > 0;
+}
+
 function hasOkReplyText(round: Room["rounds"][number] | null | undefined): boolean {
-  return Boolean(
-    Array.isArray(round?.replies)
-    && round.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim().length > 0),
-  );
+  return Array.isArray(round?.replies) && round.replies.some(isContributingReply);
 }
 
 function latestCompletedRoundForChanges(roomRounds: Room["rounds"]) {
   const rounds = Array.isArray(roomRounds) ? roomRounds : [];
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     const r = rounds[i];
-    if (r?.status === "done" || (TERMINAL_ROUND_STATUSES.has(r?.status ?? "") && hasOkReplyText(r))) {
+    if (TERMINAL_ROUND_STATUSES.has(r?.status ?? "") && hasOkReplyText(r)) {
       return r;
     }
   }
@@ -548,7 +549,7 @@ function roomSourceInputsKey(
   }
   const imageIds = Array.from(imageIdSet).sort().join(",");
   const roundPart = latest
-    ? `${latest.roundId || "round"}:${latest.completedAt || latest.updatedAt || latest.ts || ""}:${Array.isArray(latest.replies) ? latest.replies.filter(rep => rep?.status === "ok").length : 0}`
+    ? `${latest.roundId || "round"}:${latest.completedAt || latest.updatedAt || latest.ts || ""}:${Array.isArray(latest.replies) ? latest.replies.filter(isContributingReply).length : 0}`
     : "none";
   return JSON.stringify([roundPart, slateText, activeDocs, imageIds]);
 }
@@ -558,9 +559,7 @@ function hasExtractableRoomContent(room: Room): boolean {
   if (Array.isArray(room.docs) && room.docs.some(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))) {
     return true;
   }
-  return Array.isArray(room.rounds) && room.rounds.some(r =>
-    TERMINAL_ROUND_STATUSES.has(r?.status ?? "") && hasOkReplyText(r),
-  );
+  return latestCompletedRoundForChanges(room.rounds) !== null;
 }
 
 function normalizeServerMarks(raw?: OwnerChangeMarks): OwnerChangeMarks {
