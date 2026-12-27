@@ -8,6 +8,7 @@ export const SUITE_STALE_MS = 2 * 60 * 60 * 1000; // a live holder older than th
 
 const LOCK_NAME = "vibesquad-npm-test.lock";
 const LAST_NAME = "vibesquad-npm-test-last.json";
+const LAST_FULL_NAME = "vibesquad-npm-test-last-full.json";
 
 /**
  * The slot's files in `dir`. With no `dir` (the real slot), `legacyLock`/`legacyLast` name the idea-1644 cutover mirror in
@@ -19,6 +20,7 @@ export function suitePaths(dir, { env = process.env, legacyDir = dir === undefin
     dir,
     lock: path.join(dir, LOCK_NAME),
     last: path.join(dir, LAST_NAME),
+    lastFull: path.join(dir, LAST_FULL_NAME), // idea-3088: the last FULL run's record; partial runs never touch it
     queue: path.join(dir, "vibesquad-npm-test.queue"),
     legacyLock: legacyDir ? path.join(legacyDir, LOCK_NAME) : null,
     legacyLast: legacyDir ? path.join(legacyDir, LAST_NAME) : null,

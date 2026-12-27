@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { callerAgentId, classifyTestRun, computeTestConcurrency, finishSlot, readLast, readQueue, SMALL_MAX_FILES, SMALL_SLOT_MAX, smallLockPath, smallQueuePaths, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "../scripts/suite-lock.mjs";
+import { callerAgentId, classifyTestRun, computeTestConcurrency, finishSlot, readLast, recordDied, readQueue, SMALL_MAX_FILES, SMALL_SLOT_MAX, smallLockPath, smallQueuePaths, smallSlotHolders, suitePaths, tryAcquireSlot, tryAcquireSmallSlot, waitForSlot, waitForSmallSlot } from "../scripts/suite-lock.mjs";
 import { acquireStartLock, readLock } from "../runner/lock.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -104,7 +104,7 @@ test("lock body is {pid, agentId, startedAt, full, files}; a live holder refuses
     { ...last, finishedAt: typeof last.finishedAt },
     { agentId: "agent-a", pid: process.pid, startedAt: slot.startedAt, finishedAt: "number", full: true, files: [], tests: 4, pass: 3, fail: 1, failingFiles: ["test/x.test.mjs"] },
   );
-  assert.deepEqual(readdirSync(paths.dir).sort(), ["vibesquad-npm-test-last.json"], "no tmp or guard files left behind");
+  assert.deepEqual(readdirSync(paths.dir).sort(), ["vibesquad-npm-test-last-full.json", "vibesquad-npm-test-last.json"], "no tmp or guard files left behind");
 });
 
 test("racing stealers of a dead holder never both hold the lock (steal guard)", { timeout: 60000 }, async (t) => {
@@ -212,7 +212,9 @@ test("a crashed holder is stolen and gets a died record", { timeout: 30000 }, as
   await k.exited;
   const slot = tryAcquireSlot(paths, { agentId: "agent-next" });
   assert.ok(slot, "dead holder's lock taken over");
-  assert.deepEqual(readLast(paths), { agentId: "agent-crash", pid: k.pid, startedAt, full: false, files: [], died: true });
+  const crashed = readLast(paths);
+  assert.equal(typeof crashed.diedAt, "number");
+  assert.deepEqual({ ...crashed, diedAt: undefined }, { agentId: "agent-crash", pid: k.pid, startedAt, diedAt: undefined, full: false, files: [], died: true });
   assert.equal(readLock(paths.lock).agentId, "agent-next");
   finishSlot(paths, slot, { tests: 1, pass: 1, fail: 0 });
   assert.equal(readLast(paths).agentId, "agent-next");
@@ -237,7 +239,7 @@ test("a live holder past the 2h stale age is taken over with a died record (reas
   utimesSync(paths.lock, old, old);
   const slot = tryAcquireSlot(paths, { alive: () => true });
   assert.ok(slot);
-  assert.deepEqual(readLast(paths), { agentId: "agent-stuck", pid: DEAD_PID, startedAt: 7, full: true, files: [], died: true, reason: "stale" }, "a died full run stays marked full");
+  assert.deepEqual({ ...readLast(paths), diedAt: undefined }, { agentId: "agent-stuck", pid: DEAD_PID, startedAt: 7, diedAt: undefined, full: true, files: [], died: true, reason: "stale" }, "a died full run stays marked full");
   finishSlot(paths, slot);
 });
 
@@ -536,7 +538,7 @@ test("M1 (idea-3534): a small-lane run finishing after a full-suite PASS does no
   const r = spawnSync(process.execPath, [RUN_TESTS, pass, fail], { cwd: root, env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "small-e2e" }), encoding: "utf8" });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.deepEqual(readLast(paths), expected, "small run-tests.mjs must preserve full-suite PASS record");
-  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("vibesquad-")), ["vibesquad-npm-test-last.json"]);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("vibesquad-")).sort(), ["vibesquad-npm-test-last-full.json", "vibesquad-npm-test-last.json"]);
 });
 
 // idea-309: a wedged file (test running, no events) is named, killed with its child process, and the run ends failed.
@@ -727,4 +729,46 @@ test("run-tests.mjs: runs .test.ts files with hermetic preload and summary repor
   const last = JSON.parse(readFileSync(path.join(dir, "vibesquad-npm-test-last.json"), "utf8"));
   assert.deepEqual([last.tests, last.pass, last.fail], [2, 1, 1]);
   assert.deepEqual(last.failingFiles, [path.relative(root, tsFail).split(path.sep).join("/")]);
+});
+
+// H2/M1/L1: the full run's record is written inside finishSlot / recordDied, atomically, before the lock is released.
+test("finishSlot: a full run writes last-full.json before releasing the lock; a partial run never touches it", (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  const full = tryAcquireSlot(paths, { agentId: "rn-full", full: true });
+  assert.ok(full);
+  finishSlot(paths, full, { tests: 3, pass: 3, fail: 0, failingFiles: [] });
+  assert.equal(existsSync(paths.lock), false);
+  const kept = JSON.parse(readFileSync(paths.lastFull, "utf8"));
+  assert.deepEqual([kept.pid, kept.startedAt, kept.full, kept.pass], [full.pid, full.startedAt, true, 3]);
+  assert.deepEqual(kept, readLast(paths), "same record as the shared last-run file");
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), [], "no temp file left behind");
+  const part = tryAcquireSlot(paths, { agentId: "rn-part", full: false, files: ["a", "b", "c", "d", "e"] });
+  finishSlot(paths, part, { tests: 5, pass: 4, fail: 1, failingFiles: ["a"] });
+  assert.equal(readLast(paths).full, false);
+  assert.equal(JSON.parse(readFileSync(paths.lastFull, "utf8")).pass, 3, "a partial run leaves the kept full record alone");
+});
+
+test("finishSlot: the kept record is written before the lock is released (a failed write leaves the lock held)", (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  mkdirSync(paths.lastFull); // the atomic rename onto a directory fails
+  const full = tryAcquireSlot(paths, { agentId: "rn-full", full: true });
+  assert.throws(() => finishSlot(paths, full, { tests: 1, pass: 1, fail: 0, failingFiles: [] }));
+  assert.equal(existsSync(paths.lock), true, "the lock is only released after last-full.json is written");
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), [], "the failed atomic write cleans its temp file");
+});
+
+test("recordDied: a dead full run's died record (with diedAt) goes to last and last-full; a dead partial run's only to last", (t) => {
+  const dir = tmp(t);
+  const paths = suitePaths(dir);
+  const old = { pid: DEAD_PID, agentId: "rn-x", startedAt: 1000, full: true, files: [] };
+  recordDied(paths, old);
+  const rec = readLast(paths);
+  assert.equal(rec.died, true);
+  assert.ok(rec.diedAt > 1000);
+  assert.deepEqual(JSON.parse(readFileSync(paths.lastFull, "utf8")), rec);
+  rmSync(paths.lastFull);
+  recordDied(paths, { ...old, pid: DEAD_PID - 1, full: false });
+  assert.equal(existsSync(paths.lastFull), false);
 });

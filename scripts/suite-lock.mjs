@@ -103,9 +103,11 @@ const sameRun = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
 export function recordDied(paths, old, reason = "dead") {
   if (!Number.isInteger(old?.pid)) return;
   if (sameRun(readLast(paths), old)) return;
-  const rec = { agentId: old.agentId ?? null, pid: old.pid, startedAt: old.startedAt ?? null, full: old.full === true, files: Array.isArray(old.files) ? old.files : [], died: true };
+  const rec = { agentId: old.agentId ?? null, pid: old.pid, startedAt: old.startedAt ?? null, diedAt: Date.now(), full: old.full === true, files: Array.isArray(old.files) ? old.files : [], died: true };
   if (reason !== "dead") rec.reason = reason; // "stale": alive but past SUITE_STALE_MS
   writeJsonAtomic(paths.last, rec);
+  // idea-3088: a dead FULL run is also the last full result, so a partial run overwriting `last` cannot hide the death.
+  if (rec.full && paths.lastFull) writeJsonAtomic(paths.lastFull, rec);
 }
 
 /**
@@ -186,7 +188,7 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
   // Small-lane runs never touch the shared last-run record (vibesquad-npm-test-last.json), so a small run
   // finishing right after a full suite cannot overwrite the full result before watch-sets reads it.
   if (!isSmall && (ours || !cur)) {
-    writeJsonAtomic(paths.last, {
+    const rec = {
       agentId: slot.agentId ?? null,
       pid: slot.pid,
       startedAt: slot.startedAt,
@@ -198,7 +200,10 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
       fail,
       failingFiles,
       ...extra,
-    });
+    };
+    writeJsonAtomic(paths.last, rec);
+    // idea-3088: a full run's record is also kept apart (partial runs never overwrite it), written before the lock is released.
+    if (rec.full && paths.lastFull) writeJsonAtomic(paths.lastFull, rec);
   }
   if (ours) rmSync(lockFile, { force: true });
   if (!isSmall) releaseMirror(slot.legacyLock, slot);

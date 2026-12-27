@@ -90,6 +90,7 @@ export const DEFAULT_ESCALATE_MIN: number;
 export const IDLE_NUDGE_TEXT: string;
 export const SUITE_RESULT_FILE: string;
 export const SUITE_LOCK_FILE: string;
+export const SUITE_FULL_RESULT_FILE: string;
 export const PRUNE_AFTER_MS: number;
 export const DIGEST_MERGE_MAX: number;
 export function watchesPath(opts?: { home?: string }): string;
@@ -108,12 +109,12 @@ export function deliveredWatchFinals(opts?: { home?: string }): Map<string, Deli
 
 export function addWatch(
   spec: { owner: string; team?: string; lane?: string; items: Array<{ kind: WatchKind; ref?: string }>; stallMin?: number; escalateMin?: number },
-  opts?: { home?: string; now?: number },
+  opts?: { home?: string; now?: number; tmpdir?: string; alive?: (pid: number) => boolean },
 ): { id: string };
 /** addWatch for the server process: waits for the lock without blocking the event loop. */
 export function addWatchAsync(
   spec: { owner: string; team?: string; lane?: string; items: Array<{ kind: WatchKind; ref?: string }>; stallMin?: number; escalateMin?: number },
-  opts?: { home?: string; now?: number },
+  opts?: { home?: string; now?: number; tmpdir?: string; alive?: (pid: number) => boolean },
 ): Promise<{ id: string }>;
 export function listWatches(filter?: { owner?: string; team?: string; all?: boolean }, opts?: { home?: string }): Array<WatchSet & { status: "armed" | "fired" | "cancelled" }>;
 export function cancelWatch(id: string, callerId: string, opts?: { home?: string; now?: number; allow?: (set: WatchSet) => boolean }): { ok: boolean; id: string; error?: string; already?: boolean; refused?: boolean };

@@ -7,7 +7,7 @@
 // A dead owner or a lock older than 2h is stale and taken over (a dead full-slot run gets a {died:true} record). On exit a
 // full/large run writes <lockdir>/vibesquad-npm-test-last.json with the counts and failing files; small-lane runs never touch it.
 // idea-3088: a completed full run also copies its record to <lockdir>/vibesquad-npm-test-last-full.json, which partial runs never
-// overwrite, so the last full-suite result stays queryable (server/watch-sets.mjs keepFullSuiteResult / SUITE_FULL_RESULT_FILE).
+// overwrite, so the last full-suite result stays queryable (scripts/suite-lock.mjs finishSlot / recordDied, written before the lock is released).
 // Files and fields: scripts/suite-lock.mjs.
 //   npm test                     refuse (exit 1) if another full/large suite holds the slot
 //   npm test -- --queue [files]  wait FIFO for the full or small-lane slot, printing the queue position
@@ -34,7 +34,6 @@ import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
 import { killTree, startOrphanGuard } from "./orphan-guard.mjs";
 import { dropGuardFindings } from "./test-drop-guard.mjs";
-import { keepFullSuiteResult } from "../server/watch-sets.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Forge 11-23: runner shells export TMPDIR=~/.vibesquad/tmp, and temp homes under ~/.vibesquad trip the real-home guard. Move it
@@ -230,7 +229,6 @@ function finish(exitCode, signal, extra = {}) {
   const incomplete = failedRun && !(summary.fail > 0);
   const fail = incomplete ? Math.max(Number(summary.fail) || 0, 1) : summary.fail;
   finishSlot(paths, slot, { ...summary, fail, failingFiles, exitCode: exitCode ?? null, signal: signal ?? null, ...(incomplete ? { incomplete: true } : {}), ...extra });
-  if (run.full) keepFullSuiteResult(paths.dir, slot);
   return exitCode;
 }
 child.on("exit", (code, sig) => { const eff = finish(code, sig); process.exit(eff ?? (sig ? 1 : 0)); });

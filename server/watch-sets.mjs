@@ -40,29 +40,9 @@ export const SUITE_LOCK_FILE = "vibesquad-npm-test.lock";
 /**
  * idea-3088: the last COMPLETED full-suite record, kept apart from SUITE_RESULT_FILE. A non-small partial run (5+ files, a glob)
  * still overwrites the shared last-run record; this copy keeps the full result queryable, so a watch that had not ticked yet
- * (or a server restart in between) still finds it. Written by scripts/run-tests.mjs (keepFullSuiteResult) after its own record.
+ * (or a server restart in between) still finds it. Written by scripts/suite-lock.mjs finishSlot / recordDied (before the lock is released).
  */
 export const SUITE_FULL_RESULT_FILE = "vibesquad-npm-test-last-full.json";
-/**
- * idea-1402: a full run that started at most this long before the watch was armed still counts (a lead starts
- * `npm test -- --queue` and arms `vs watch add --suite` seconds later). An older run tests code from before the watch.
- */
-export const SUITE_ARM_GRACE_MS = 3 * 60_000;
-
-/**
- * idea-3088: after finishSlot wrote this run's record to <dir>/SUITE_RESULT_FILE, copy it to SUITE_FULL_RESULT_FILE when it is
- * a completed full run of this slot (same pid + startedAt, not a died record). Returns true when written; never throws.
- */
-export function keepFullSuiteResult(dir, slot) {
-  try {
-    const rec = JSON.parse(fs.readFileSync(path.join(dir, SUITE_RESULT_FILE), "utf8"));
-    if (!rec || rec.full !== true || rec.died || slot?.full !== true || rec.pid !== slot.pid || rec.startedAt !== slot.startedAt) return false;
-    writeFileAtomic(path.join(dir, SUITE_FULL_RESULT_FILE), JSON.stringify(rec, null, 2) + "\n");
-    return true;
-  } catch {
-    return false;
-  }
-}
 /**
  * Fired / cancelled sets whose pings are all attempted are dropped from the file after this long (idea-575: was 24h, which kept
  * ~400 sets / 3MB that every locked mutation re-parsed). Readers of closed sets: onLogEntry's late-digest coverage reads firedAt
@@ -290,6 +270,25 @@ function normalizeItem(raw) {
 // ---------------------------------------------------------------------------
 
 const OPEN_REQUEST_STATES = new Set(["queued", "requested", "draining", "ready", "firing"]);
+const suiteMatches = (item, x) => Boolean(x) && (ANY_SUITE.has(String(item.ref ?? "").toLowerCase()) || String(x.agentId ?? "") === item.ref) && x.full === true;
+const needsSuiteBinding = (items) => Array.isArray(items) && items.some((r) => String(r?.kind ?? "").trim().toLowerCase() === "suite");
+/** The live full-suite lock at arm time (new dir, else the idea-1644 legacy dir), or null. An unsafe dir reads as none. */
+function readLiveSuiteLock({ tmpdir, alive = pidAlive } = {}) {
+  const dirs = tmpdir ? [tmpdir] : [testLockDir(), legacyTestLockDir()];
+  let best = null;
+  for (const dir of dirs) {
+    if (!dir) continue;
+    try {
+      if (checkTestLockDir(dir)) continue;
+      const lock = JSON.parse(fs.readFileSync(path.join(dir, SUITE_LOCK_FILE), "utf8").replace(/^\uFEFF/, ""));
+      if (!lock || lock.full !== true || !Number.isFinite(timeOf(lock.startedAt)) || !alive(Number(lock.pid))) continue;
+      if (!best || timeOf(lock.startedAt) > timeOf(best.startedAt)) best = lock;
+    } catch {
+      /* unreadable: no binding */
+    }
+  }
+  return best;
+}
 const needsRestartBinding = (items) => Array.isArray(items) && items.some((r) => String(r?.kind ?? "").trim().toLowerCase() === "restart" && !String(r?.ref ?? "").trim());
 
 /**
@@ -339,7 +338,7 @@ async function readOpenRestartRequestAsync(home) {
 }
 
 /** Validate and build a new set (shared by addWatch / addWatchAsync). `openRequest` (idea-2430): the restart request a no-ref restart item binds to. */
-function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, escalateMin } = {}, now, openRequest = null) {
+function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, escalateMin } = {}, now, openRequest = null, liveSuite = null) {
   const who = String(owner ?? "").trim();
   if (!who) throw new Error("addWatch: owner is required");
   if (!Array.isArray(items) || !items.length) throw new Error("addWatch: at least one item is required");
@@ -356,7 +355,9 @@ function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, e
     if (seen.has(k)) continue;
     seen.add(k);
     const bind = it.kind === "restart" && !it.ref && openRequest ? { request: openRequest.id, ...(openRequest.at ? { requestAt: openRequest.at } : {}) } : {};
-    norm.push({ ...it, ...bind, state: "waiting", phase: "pending", since: at, phaseSince: at });
+    // H1: a full run already holding the slot when the watch is armed is the watched run: bind to its startedAt.
+    const suiteBind = it.kind === "suite" && liveSuite && suiteMatches(it, liveSuite) ? { boundStartedAt: liveSuite.startedAt } : {};
+    norm.push({ ...it, ...bind, ...suiteBind, state: "waiting", phase: "pending", since: at, phaseSince: at });
   }
   return { id: `w-${randomBytes(4).toString("hex")}`, owner: who, team: String(team ?? "").trim(), lane: String(lane ?? "").trim(), createdAt: at, stallMin: sm, ...(em !== undefined ? { escalateMin: em } : {}), items: norm, pings: [] };
 }
@@ -366,15 +367,15 @@ const pushSet = (set) => (doc) => {
 };
 
 /** Register a watch set (sync; CLI / tests). `opts.home` / `opts.now` are for tests. Returns `{id}`. */
-export function addWatch(spec, { home, now = Date.now() } = {}) {
-  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? readOpenRestartRequest(home) : null);
+export function addWatch(spec, { home, now = Date.now(), tmpdir, alive } = {}) {
+  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? readOpenRestartRequest(home) : null, needsSuiteBinding(spec?.items) ? readLiveSuiteLock({ tmpdir, alive }) : null);
   mutateDoc(watchesPath({ home }), pushSet(set), now);
   return { id: set.id };
 }
 
 /** addWatch for the server process (MCP `watch`): never blocks the event loop on the lock. Resolves to `{id}`. */
-export async function addWatchAsync(spec, { home, now = Date.now() } = {}) {
-  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? await readOpenRestartRequestAsync(home) : null);
+export async function addWatchAsync(spec, { home, now = Date.now(), tmpdir, alive } = {}) {
+  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? await readOpenRestartRequestAsync(home) : null, needsSuiteBinding(spec?.items) ? readLiveSuiteLock({ tmpdir, alive }) : null);
   await mutateDocAsync(watchesPath({ home }), pushSet(set), now);
   return { id: set.id };
 }
@@ -622,15 +623,21 @@ export function classifyItem(item, set, ctx) {
   }
 
   if (item.kind === "suite") {
-    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that started after registration counts,
-    // or at most SUITE_ARM_GRACE_MS before it (idea-1402: the watch armed seconds after `npm test -- --queue` took the slot).
-    // A partial run (e.g. a queued 17-test run that overwrote the last-run record) is ignored: never done, never green.
+    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) counts, and only one that started after
+    // registration or is the run bound at arm time (addWatch: boundStartedAt = the live lock then, idea-1402). A run that
+    // finished or died before arming never matches. A partial run (e.g. a queued 17-test run that overwrote the last-run
+    // record) is ignored: never done, never green.
     const anyRun = ANY_SUITE.has(item.ref.toLowerCase());
-    const ours = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && timeOf(x.startedAt) >= created - SUITE_ARM_GRACE_MS;
+    const bound = item.boundStartedAt == null ? NaN : timeOf(item.boundStartedAt);
+    const ours = (x) =>
+      Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && (timeOf(x.startedAt) >= created || (Number.isFinite(bound) && timeOf(x.startedAt) === bound));
+    const liveLock = ours(ctx.suite?.lock) ? ctx.suite.lock : null;
+    // A newer live run of ours supersedes an older finished record: never fire on the old one while it holds the slot.
+    const superseded = (x) => Boolean(liveLock) && timeOf(liveLock.startedAt) > timeOf(x.startedAt);
     // idea-3088: the shared record wins when it is ours (newest, also a died record); else the kept full-suite copy, so a
     // partial run that overwrote the shared record before this tick does not hide the full result.
-    const rec = ours(ctx.suite?.result) ? ctx.suite.result : ctx.suite?.full;
-    if (ours(rec)) {
+    const rec = [ctx.suite?.result, ctx.suite?.full].find((x) => ours(x) && !superseded(x));
+    if (rec) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
@@ -640,8 +647,8 @@ export function classifyItem(item, set, ctx) {
     }
     // A full run's verdict already seen stays put when a later partial run overwrites the record (only a new full run replaces it).
     if (item.run) return { phase: item.phase, state: item.state, ...(item.reason ? { reason: item.reason } : {}), report: item.report };
-    const lock = ctx.suite?.lock;
-    if (ours(lock)) {
+    const lock = liveLock;
+    if (lock) {
       if (!ctx.alive(Number(lock.pid))) return { phase: "running", state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
       const lockAt = timeOf(lock.startedAt);
       return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, state: "waiting" };
