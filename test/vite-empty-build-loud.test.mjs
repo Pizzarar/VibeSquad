@@ -7,12 +7,13 @@
 // Hermetic: temp dirs and fake builds only, no real vite.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAst } from "vite";
+import { discardStage, makeStageDir, promoteStage } from "../server/build-dist.mjs";
 import { EMPTY_BUILD_ERROR as ENV_EMPTY, ensureDist } from "../scripts/ui-overlap/env.mjs";
 import { EMPTY_BUILD_ERROR as SYNC_EMPTY, distStatus, finishSync, runSync, syncRuntimeDir, viteBuild } from "../server/sync-runtime.mjs";
 
@@ -51,13 +52,16 @@ test("ensureDist throws loudly when the build exits 0 without dist/index.html", 
   await assert.rejects(ensureDist({ repoRoot: root, override: null, build: async () => {} }), (e) => e.message.includes(ENV_EMPTY) && /is missing/.test(e.message));
 });
 
-test("ensureDist throws when the build leaves an old dist/index.html untouched", async () => {
+test("Solid952 M2: the real ensureDist build path refuses a no-op vite build over an old dist/index.html and keeps the old dist", async () => {
   const root = tmp();
   put(root, "src/App.tsx", "x");
-  put(root, "dist/index.html", "old"); // no stamp: needs a build
-  await assert.rejects(ensureDist({ repoRoot: root, override: null, build: async () => {} }), (e) => e.message.includes(ENV_EMPTY) && /is missing/.test(e.message));
-  assert.equal(existsSync(join(root, "dist", "index.html")), false, "the old index.html is not left behind to be served");
+  put(root, "dist/index.html", "old");
+  // A real stage-dir build whose vite does nothing: runViteBuild is not exported, so drive the same helpers it uses.
+  const build = async (r) => { const stage = makeStageDir(r); try { promoteStage(r, stage); } finally { discardStage(stage); } };
+  await assert.rejects(ensureDist({ repoRoot: root, override: null, build }), (e) => e.message.includes(ENV_EMPTY));
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "old", "a failed build leaves the old dist alone");
   assert.equal(existsSync(join(root, "dist", ".build-stamp")), false, "no stamp for a no-op build");
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-")), [], "no stage dir left behind");
 });
 
 /** Rewrite dist/index.html with new content but the exact mtime it had before (a coarse-timestamp filesystem). */
@@ -90,34 +94,75 @@ test("ensureDist passes when the build rewrites dist/index.html", async () => {
   assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "built");
 });
 
+/** The --outDir a fake vite was asked to build into (viteBuild always passes a build-specific stage dir). */
+const outDirOf = (args) => args[args.indexOf("--outDir") + 1];
+
 test("sync-runtime viteBuild refuses an exit-0 build without dist/index.html", () => {
-  const r = viteBuild("/repo", { exec: () => "", exists: () => true, clearIndex: () => {}, indexExists: () => false });
+  const root = tmp();
+  const r = viteBuild(root, { exec: () => "", exists: () => true });
   assert.equal(r.ok, false);
   assert.ok(r.error.includes(SYNC_EMPTY), r.error);
   assert.match(r.error, /is missing/);
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-")), [], "stage dir cleaned up");
 });
 
-test("Solid922: sync-runtime viteBuild removes an old dist/index.html first, so a no-op build is refused", () => {
+test("Solid952 M2: a no-op viteBuild is refused over an old dist/index.html, which is left untouched", () => {
   const root = tmp();
   put(root, "dist/index.html", "old build");
   const r = viteBuild(root, { exec: () => "", exists: () => true });
   assert.equal(r.ok, false);
   assert.match(r.error, /is missing/);
-  assert.equal(existsSync(join(root, "dist", "index.html")), false);
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "old build");
 });
 
-test("Solid922 L1: sync-runtime viteBuild accepts a real rebuild that keeps the identical mtimeNs", () => {
+test("Solid952 M2: a concurrent writer creating dist/index.html mid-build cannot mask a no-op viteBuild", () => {
+  const root = tmp();
+  // The interleaving: another process (a second build, a test run) writes dist/index.html while ours does nothing.
+  const r = viteBuild(root, { exists: () => true, exec: () => { put(root, "dist/index.html", "someone else's build"); return ""; } });
+  assert.equal(r.ok, false, "our build wrote nothing, so it fails");
+  assert.ok(r.error.includes(SYNC_EMPTY), r.error);
+  // Same through runSync's build hook: never stamped as current.
+  const dir = tmp();
+  const g = (...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+  g("init", "-q", "--template=");
+  put(dir, "src/App.tsx", "x");
+  g("add", "-A");
+  g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed");
+  const res = runSync({ repoRoot: dir, env: { LOCALAPPDATA: tmp(), VIBESQUAD_HOME: tmp(), VIBESQUAD_RUNTIME_DIR: join(tmp(), "runtime") },
+    build: () => viteBuild(dir, { exists: () => true, exec: () => { put(dir, "dist/index.html", "racer"); return ""; } }), log: () => {} });
+  assert.equal(res.synced, false);
+  assert.ok(String(res.refused).includes(SYNC_EMPTY), JSON.stringify(res));
+  assert.equal(existsSync(join(dir, "dist", ".vs-build.json")), false, "dist never stamped current");
+  // ensureDist: same race, same refusal, no stamp.
+  return ensureDist({ repoRoot: dir, override: null, build: async (r2) => { const st = makeStageDir(r2); try { put(r2, "dist/index.html", "racer"); promoteStage(r2, st); } finally { discardStage(st); } } })
+    .then(() => assert.fail("must refuse"), (e) => { assert.ok(e.message.includes(ENV_EMPTY)); assert.equal(existsSync(join(dir, "dist", ".build-stamp")), false); });
+});
+
+test("Solid952 M2: an empty (0-byte) stage index.html is refused too", () => {
+  const root = tmp();
+  const r = viteBuild(root, { exists: () => true, exec: (_n, args) => { writeFileSync(join(outDirOf(args), "index.html"), ""); return ""; } });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /is empty/);
+});
+
+test("Solid952 M2: a real viteBuild replaces dist with the stage and leaves no stage dir", () => {
   const root = tmp();
   put(root, "dist/index.html", "old build");
-  const rewrite = rewriteSameMtime(root, "new build");
-  assert.deepEqual(viteBuild(root, { exec: () => { rewrite(); return ""; }, exists: () => true }), { ok: true });
+  put(root, "dist/stale.js", "old");
+  assert.deepEqual(viteBuild(root, { exists: () => true, exec: (_n, args) => { writeFileSync(join(outDirOf(args), "index.html"), "new build"); return ""; } }), { ok: true });
   assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "new build");
+  assert.equal(existsSync(join(root, "dist", "stale.js")), false, "dist is replaced, not merged");
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-")), []);
 });
 
-test("viteBuild refuses loudly when the old dist/index.html cannot be removed", () => {
-  const r = viteBuild("/repo", { exec: () => assert.fail("no build after a failed clear"), exists: () => true, clearIndex: () => { throw new Error("EBUSY"); } });
+test("Solid952 M2: a failing vite leaves the old dist and no stage dir", () => {
+  const root = tmp();
+  put(root, "dist/index.html", "old build");
+  const r = viteBuild(root, { exists: () => true, exec: () => { throw Object.assign(new Error("boom"), { stderr: "error: bad import" }); } });
   assert.equal(r.ok, false);
-  assert.match(r.error, /could not remove the old dist\/index.html.*EBUSY/);
+  assert.match(r.error, /vite build failed: error: bad import/);
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "old build");
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-")), []);
 });
 
 test("sync-runtime inside `npm run build` refuses (exit-worthy) when vite wrote no dist/index.html", () => {
@@ -135,28 +180,26 @@ test("sync-runtime inside `npm run build` refuses (exit-worthy) when vite wrote 
   assert.match(lines.join("\n"), /refused: vite build exited 0/);
 });
 
-test("Solid922 M1: `npm run build` clears dist/index.html right before vite build", () => {
+test("Solid952 M2: `npm run build` builds through the stage-dir helper right before sync", () => {
   const script = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts.build;
-  assert.match(script, /&& node server\/sync-runtime\.mjs --clear-dist-index && vite build && node server\/sync-runtime\.mjs$/);
+  assert.match(script, /&& node server\/build-dist\.mjs && node server\/sync-runtime\.mjs$/);
+  assert.doesNotMatch(script, /vite build|--clear-dist-index/);
 });
 
-test("Solid922 M1: a no-op `npm run build` over an old dist/index.html is refused and never stamped or synced", () => {
+test("Solid952 M2: server/build-dist.mjs exits non-zero for a no-op vite and keeps the old dist/index.html", () => {
   const dir = tmp();
-  const g = (...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
-  g("init", "-q", "--template=");
-  g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "seed");
-  put(dir, "dist/index.html", "old build");
-  // The build script's pre-vite step, run as npm runs it (cwd = package root); then vite exits 0 writing nothing.
-  execFileSync(process.execPath, [join(ROOT, "server", "sync-runtime.mjs"), "--clear-dist-index"], { cwd: dir, env: { ...process.env, npm_lifecycle_event: "build" } });
-  assert.equal(existsSync(join(dir, "dist", "index.html")), false);
-  const runtime = join(tmp(), "runtime");
-  const lines = [];
-  const res = runSync({ repoRoot: dir, env: { LOCALAPPDATA: tmp(), VIBESQUAD_HOME: tmp(), VIBESQUAD_RUNTIME_DIR: runtime, npm_lifecycle_event: "build" },
-    build: () => assert.fail("no recursive build"), log: (l) => lines.push(l) });
-  assert.equal(res.synced, false);
-  assert.ok(res.refused.includes(SYNC_EMPTY), res.refused);
-  assert.equal(existsSync(join(dir, "dist", ".vs-build.json")), false, "old build never stamped as HEAD");
-  assert.equal(existsSync(join(runtime, "dist", "index.html")), false, "old build never synced");
+  // A fake vite that exits 0 writing nothing, while "another writer" has just created dist/index.html.
+  put(dir, "node_modules/vite/bin/vite.js", 'require("node:fs").mkdirSync("dist", { recursive: true }); require("node:fs").writeFileSync("dist/index.html", "racer");\n');
+  put(dir, "package.json", '{"type":"commonjs"}');
+  const r = spawnSync(process.execPath, [join(ROOT, "server", "build-dist.mjs")], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /wrote no dist\/index\.html/);
+  assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith(".vs-dist-")), []);
+  // Null path: a vite that writes into its --outDir passes and dist/ becomes that build.
+  put(dir, "node_modules/vite/bin/vite.js", 'const a = process.argv; const o = a[a.indexOf("--outDir") + 1]; require("node:fs").writeFileSync(o + "/index.html", "real build");\n');
+  const ok = spawnSync(process.execPath, [join(ROOT, "server", "build-dist.mjs")], { cwd: dir, encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(readFileSync(join(dir, "dist", "index.html"), "utf8"), "real build");
 });
 
 test("Solid928 M1: a no-op `npm run build` without Git HEAD (not a repo / no commit) still refuses and exits non-zero", () => {

@@ -31,6 +31,8 @@ import {
   verifyDirIdentity,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
+import { discardStage, EMPTY_BUILD_ERROR, makeStageDir, promoteStage } from "../../server/build-dist.mjs";
+export { EMPTY_BUILD_ERROR };
 import { acquireBrowserSlot, BROWSER_SLOT_WAIT_MS, inTestContext, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
 
 export { findBrowser, isSnapBrowser, SNAP_RUN_MAX_AGE_MS, snapSafeTmpdir } from "../../runner/browser-env.mjs";
@@ -1441,8 +1443,18 @@ export function distNeedsBuild({ repoRoot = REPO_ROOT, override = process.env.UI
 export const VITE_BUILD_MS = 150 * 1000; // under the click tests' 180s timeout, so the build and its lock die before the test gives up; // a hung build would hold .dist-build.lock and its own caller forever
 async function runViteBuild(repoRoot) {
   const viteBin = path.join(repoRoot, "node_modules", "vite", "bin", "vite.js");
+  // Solid952 M2: build into a build-specific stage dir; only a stage with its own non-empty index.html replaces dist/.
+  const stage = makeStageDir(repoRoot);
+  try {
+    await runViteInto(repoRoot, viteBin, stage);
+    promoteStage(repoRoot, stage);
+  } finally {
+    discardStage(stage);
+  }
+}
+async function runViteInto(repoRoot, viteBin, stage) {
   await new Promise((res, rej) => {
-    const child = spawn(process.execPath, [viteBin, "build"], { cwd: repoRoot, stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(process.execPath, [viteBin, "build", "--outDir", stage], { cwd: repoRoot, stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
     child.stderr?.on("data", (d) => (err += String(d)));
     const killer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} child.stderr?.destroy(); rej(new Error(`vite build timed out after ${VITE_BUILD_MS}ms`)); }, VITE_BUILD_MS);
@@ -1460,8 +1472,6 @@ async function runViteBuild(repoRoot) {
  * UI_OVERLAP_REBUILD=1 forces at most one rebuild per run: it is honoured only when the existing
  * stamp is older than this process's start (PROCESS_START), so parallel test processes share one rebuild.
  */
-export const EMPTY_BUILD_ERROR = "vite build exited 0 but wrote no dist/index.html";
-
 export async function ensureDist({ repoRoot = REPO_ROOT, override = process.env.UI_OVERLAP_REBUILD, build = runViteBuild, runStart = PROCESS_START, lockWaitMs = LOCK_WAIT_MS, pollMs = LOCK_POLL_MS } = {}) {
   const deadline = Date.now() + lockWaitMs;
   for (;;) {
@@ -1471,13 +1481,11 @@ export async function ensureDist({ repoRoot = REPO_ROOT, override = process.env.
     try {
       if (!distNeedsBuild({ repoRoot, override, runStart })) return; // another process built while we waited
       const builtSrcMtime = sourceMtime(repoRoot);
-      // Solid922: remove the old index.html first, so its presence after the build proves this build wrote it (no mtime
-      // compare: a real rewrite on a coarse-timestamp filesystem keeps the same mtimeNs).
-      const distIndex = path.join(repoRoot, "dist", "index.html");
-      fs.rmSync(distIndex, { force: true });
+      // Solid952 M2: `build` (runViteBuild) promotes only a stage dir holding its own non-empty index.html and throws
+      // EMPTY_BUILD_ERROR otherwise, so a concurrent writer of dist/index.html cannot mask an empty build. Never stamp then.
       await build(repoRoot);
-      // Solid916: a vite.config.ts whose import graph has a top-level await made `vite build` exit 0 with no output and no
-      // dist/index.html; never stamp that and run browser tests on it.
+      // Backstop for an injected build that claims success: dist/index.html must exist.
+      const distIndex = path.join(repoRoot, "dist", "index.html");
       if (!fs.existsSync(distIndex)) throw new Error(`${EMPTY_BUILD_ERROR} (${distIndex} is missing); check vite.config.ts and the server modules it imports (a top-level await there makes vite exit silently)`);
       writeStamp(repoRoot, builtSrcMtime);
       return;
