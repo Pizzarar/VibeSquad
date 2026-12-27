@@ -1108,15 +1108,18 @@ export function applyLaunchEnv(opts, env = process.env) {
 }
 
 // idea-4002: OS-owned mutex name in front of restart-runtime.lock so one restart runs at a time and the OS frees it on exit.
+export function restartPipePath(outDir, platform = process.platform) {
+  const key = platform === 'win32' ? realpathSync.native(outDir).toLowerCase() : realpathSync(outDir);
+  const name = 'vs-restart-' + createHash('sha256').update(key).digest('hex').slice(0, 32);
+  return platform === 'linux' ? '\0' + name : '\\\\.\\pipe\\' + name;
+}
 export function takeRestartName(outDir, platform = process.platform, onError = null) {
   if (platform !== 'linux' && platform !== 'win32') return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
     const done = (v) => { if (!settled) { settled = true; resolve(v); } };
     try {
-      const key = platform === 'win32' ? realpathSync.native(outDir).toLowerCase() : realpathSync(outDir);
-      const name = 'vs-restart-' + createHash('sha256').update(key).digest('hex').slice(0, 32);
-      const sockPath = platform === 'linux' ? '\0' + name : '\\\\.\\pipe\\' + name;
+      const sockPath = restartPipePath(outDir, platform);
       const srv = net.createServer((sock) => sock.destroy());
       srv.once('error', (e) => { onError?.(e); done('busy'); });
       srv.listen({ path: sockPath, exclusive: true }, () => { srv.removeAllListeners('error'); srv.on('error', () => {}); srv.unref(); done(srv); });
@@ -1232,8 +1235,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     emitGuardOutcome({ ok: false, reason: 'lock-failed', message: `vs restart: could not take restart lock${suffix}` });
     result.errors.push(`could not take restart lock${suffix}`); return result;
   };
+  const liveHolder = (h) => h && d.pidAlive(h.pid) && h.pid !== process.pid && d.now() - h.at < LOCK_STALE_MS;
   let name = await takeRestartName(outDir, d.platform, onNameError);
-  for (let i = 0; name === 'busy' && i < 20; i++) { await d.sleep(100); name = await takeRestartName(outDir, d.platform, onNameError); }
+  for (let i = 0; name === 'busy' && i < 20; i++) {
+    const holder = lockSnapshot(lockFile);
+    if (liveHolder(holder)) return refuseName(holder);
+    await d.sleep(100);
+    name = await takeRestartName(outDir, d.platform, onNameError);
+  }
   const staleOk = (h) => typeof h?.at === 'number' && Number.isFinite(h.at) && d.now() - h.at >= LOCK_STALE_MS;
   if (name === 'busy') { const holder = lockSnapshot(lockFile); if (!staleOk(holder)) return refuseName(holder); }
   const nameServer = name && name !== 'busy' ? name : null;
@@ -1242,7 +1251,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     if (!takeLock()) {
       const holder = name === 'busy' ? lockSnapshot(lockFile) : readJson(lockFile);
       if (name === 'busy' && !staleOk(holder)) return refuseName(holder);
-      if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < LOCK_STALE_MS) return refuseBusy(holder);
+      if (liveHolder(holder)) return refuseBusy(holder);
       rmSync(lockFile, { force: true });
       if (!takeLock()) { emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' }); result.errors.push('could not take restart lock'); return result; }
     }

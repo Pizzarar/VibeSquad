@@ -10,7 +10,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { EventEmitter } from "node:events";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -214,16 +213,17 @@ function stubDeps({ onEnter, nowOffsetMs = 0, now, sleep, pidAlive } = {}) {
   };
 }
 
-function osSocketPath(outDir) {
-  const name = "vs-restart-" + createHash("sha256").update(realpathSync(outDir)).digest("hex").slice(0, 32);
-  return process.platform === "linux" ? "\0" + name : "\\\\.\\pipe\\" + name;
+async function osSocketPath(outDir, platform = process.platform) {
+  const { restartPipePath } = await import(SCRIPT_URL);
+  return restartPipePath(outDir, platform);
 }
 
-function tryBindSocket(outDir) {
+async function tryBindSocket(outDir, platform = process.platform) {
+  const sockPath = await osSocketPath(outDir, platform);
   return new Promise((resolve) => {
     const srv = net.createServer((s) => s.destroy());
     srv.once("error", (e) => resolve({ ok: false, code: e.code }));
-    srv.listen({ path: osSocketPath(outDir), exclusive: true }, () => {
+    srv.listen({ path: sockPath, exclusive: true }, () => {
       srv.close(() => resolve({ ok: true }));
     });
   });
@@ -486,9 +486,10 @@ test("hung holder keeps the name; 46-minute-old lock file is taken over; taker f
   const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
   const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
   const hungSrv = net.createServer((s) => s.destroy());
+  const hungPath = await osSocketPath(dirs.outDir);
   await new Promise((resolve, reject) => {
     hungSrv.once("error", reject);
-    hungSrv.listen({ path: osSocketPath(dirs.outDir), exclusive: true }, resolve);
+    hungSrv.listen({ path: hungPath, exclusive: true }, resolve);
   });
   try {
     let clock = Date.now();
@@ -547,9 +548,10 @@ test("H1: name busy, file exists at first and is removed right after; name freed
   const holdInBodySignal = path.join(dirs.root, "hold-release");
   const gateFile = path.join(dirs.root, "go");
   const srv = net.createServer((s) => s.destroy());
+  const sockPath = await osSocketPath(dirs.outDir);
   await new Promise((resolve, reject) => {
     srv.once("error", reject);
-    srv.listen({ path: osSocketPath(dirs.outDir), exclusive: true }, resolve);
+    srv.listen({ path: sockPath, exclusive: true }, resolve);
   });
   let closed = false;
   const closeSrv = () => (closed ? Promise.resolve() : new Promise((r) => { closed = true; srv.close(() => r()); }));
@@ -602,7 +604,7 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES, bu
     { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
     { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
     { name: "busy + recorded holder 46 min old goes on", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { enter: true, entered: 1, sleeps: 20 } },
-    { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 20, preserveFile: true } },
+    { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 0, preserveFile: true } },
     { name: "busy then EACCES refuses with lock-failed", setup: "missing", codes: ["EADDRINUSE", "EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 20 } },
   ];
 
@@ -839,5 +841,99 @@ test("busy, no file, and name is freed within 2 seconds: enters as owner", async
     assert.equal(r.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 0);
   } finally {
     net.createServer = origCreateServer;
+  }
+});
+
+test("R8 M2: live fresh holder + busy name refuses with 0 sleeps even if name would be freed on the next try", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const origCreateServer = net.createServer;
+  let clock = Date.now();
+  let listens = 0;
+  let sleeps = 0;
+  let entered = 0;
+  writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock }));
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = (_opts, cb) => {
+      listens += 1;
+      if (listens === 1) {
+        setImmediate(() => ee.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })));
+      } else {
+        setImmediate(() => cb?.());
+      }
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+  const logs = [];
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const r = await restartRuntime(
+      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
+      {
+        ...stubDeps({
+          onEnter: () => { entered += 1; },
+          now: () => clock,
+          sleep: (ms) => { clock += ms; sleeps += 1; rmSync(dirs.lockFile, { force: true }); return Promise.resolve(); },
+          pidAlive: (p) => p === 555555,
+        }),
+        platform: "linux",
+      },
+      env,
+      (line) => logs.push(line)
+    );
+    assert.equal(r.alreadyRunning, true, "must refuse when lock records a live fresh holder");
+    assert.equal(entered, 0, "must not enter restart body");
+    assert.equal(sleeps, 0, "must refuse with 0 sleeps");
+    assert.equal(listens, 1, "must not retry after seeing live fresh holder");
+    assert.ok(logs.some((l) => l.includes('"reason":"already-running"') && l.includes("pid 555555")), "must report holder pid");
+  } finally {
+    net.createServer = origCreateServer;
+  }
+});
+
+test("R8 M1: mixed-case Windows path gives helper and production the same name", async () => {
+  const { takeRestartName } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origCreateServer = net.createServer;
+  const origRealpath = fs.default.realpathSync;
+  const origNative = origRealpath.native;
+  const mixed = "C:\\Users\\Aub\\VSData";
+  const heard = [];
+
+  const patchedRealpath = Object.assign(
+    () => mixed,
+    { native: () => mixed }
+  );
+  fs.default.realpathSync = patchedRealpath;
+  syncBuiltinESMExports();
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = (o, cb) => {
+      heard.push(o.path);
+      setImmediate(() => cb?.());
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+  try {
+    const s = await takeRestartName(mixed, "win32");
+    assert.ok(s && s !== "busy");
+    assert.equal(await osSocketPath(mixed, "win32"), heard[0], "helper and production must compute the same Windows pipe path");
+    const expected = "\\\\.\\pipe\\vs-restart-" + createHash("sha256").update(mixed.toLowerCase()).digest("hex").slice(0, 32);
+    assert.equal(heard[0], expected);
+  } finally {
+    net.createServer = origCreateServer;
+    origRealpath.native = origNative;
+    fs.default.realpathSync = origRealpath;
+    syncBuiltinESMExports();
   }
 });
