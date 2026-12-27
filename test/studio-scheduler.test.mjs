@@ -10,6 +10,7 @@ import { getJudgingSession, getVersion, pinJudgingSession, registerVersion, upda
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { attestedVerdict, entryVerdict } from "../server/verdict.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
+import { applyReviewVerdictsResponse, emptyReviewVerdictCache } from "../src/shellV2Logic.ts";
 import { applyFolderOp } from "../server/teams-file.mjs";
 import { startRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
 
@@ -601,9 +602,10 @@ test("round 13b / round 17 M1: incremental append reader, partial line, truncati
   assert.deepEqual(first.result.reviewVerdicts["rv-tie"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
   assert.deepEqual(first.result.reviewVerdicts["rv-mb"], { line: `PASS 0/0/0 ${tip2}`, at: t2 });
 
-  // Unchanged file with matching rev: zero opens, zero bytes read, no map sent.
+  // Unchanged file with matching rev: opened for fstat, zero readSync calls, zero bytes read, no map sent.
   const warm = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
-  assert.equal(warm.opens, 0);
+  assert.equal(warm.opens, 1);
+  assert.equal(warm.readCalls, 0);
   assert.equal(warm.bytes, 0);
   assert.equal(warm.result.reviewVerdicts, undefined);
   assert.equal(warm.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
@@ -856,4 +858,74 @@ test("round 18 M1 & fields: attestedVerdict/entryVerdict/schedulerStatus carry a
   const recovered = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: warm.reviewVerdictsRev });
   assert.notEqual(recovered.reviewVerdictsRev, warm.reviewVerdictsRev);
   assert.equal(recovered.reviewVerdicts["rv-fields"].assignedTip, tip0);
+});
+
+test("round 20 M2: chmod 000 on warm log file itself returns unavailable and client stale; restore recovers; unchanged cache has zero readSync calls", {
+  skip: typeof process.getuid === "function" && process.getuid() === 0 ? "running as root ignores chmod 000" : false,
+}, () => {
+  const opts = setup();
+  const teamDir = join(opts.homeDir, "teams", "site");
+  const logFile = join(teamDir, "log.jsonl");
+  mkdirSync(teamDir, { recursive: true });
+  const tip = "2222aaaa3333bbbb4444cccc5555dddd6666eeee";
+  const t1 = Date.parse("2026-12-27T11:00:00.000Z");
+  writeFileSync(logFile, JSON.stringify({
+    ts: new Date(t1).toISOString(),
+    type: "done",
+    verdict: { reviewer: "rv-r20", profile: "Review", branch: "feat/r20", unit: "crane", line: `PASS 0/0/0 ${tip}` },
+  }) + "\n");
+
+  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.equal(warm.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
+  let applied = applyReviewVerdictsResponse(emptyReviewVerdictCache("site"), "site", warm);
+  assert.equal(applied.statusPatch.reviewVerdictsStale, false);
+  let clientCache = applied.cache;
+
+  // Unchanged file: must open to verify access via fstat, with zero readSync calls.
+  const origOpen = fs.openSync;
+  const origRead = fs.readSync;
+  let opens = 0;
+  let readCalls = 0;
+  fs.openSync = function (...a) {
+    if (a[0] === logFile) opens++;
+    return origOpen.apply(this, a);
+  };
+  fs.readSync = function (...a) {
+    readCalls++;
+    return origRead.apply(this, a);
+  };
+  let unchanged;
+  try {
+    unchanged = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+  } finally {
+    fs.openSync = origOpen;
+    fs.readSync = origRead;
+  }
+  assert.equal(opens, 1, "unchanged file must still be opened before confirming cache");
+  assert.equal(readCalls, 0, "unchanged file must perform zero readSync calls");
+  assert.equal(unchanged.reviewVerdicts, undefined);
+  assert.equal(unchanged.reviewVerdictsRev, clientCache.rev);
+
+  // chmod 000 on the log file itself while parent directory remains searchable/readable.
+  chmodSync(logFile, 0o000);
+  try {
+    const deniedRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+    assert.equal("reviewVerdicts" in deniedRev, false, "chmod 000 must omit reviewVerdicts");
+    assert.equal("reviewVerdictsRev" in deniedRev, false, "chmod 000 must omit reviewVerdictsRev");
+    const deniedFull = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+    assert.equal("reviewVerdicts" in deniedFull, false, "chmod 000 with empty rev must omit reviewVerdicts");
+    assert.equal("reviewVerdictsRev" in deniedFull, false, "chmod 000 with empty rev must omit reviewVerdictsRev");
+    applied = applyReviewVerdictsResponse(clientCache, "site", deniedRev);
+    assert.equal(applied.statusPatch.reviewVerdictsStale, true, "client must mark verdicts stale");
+    clientCache = applied.cache;
+  } finally {
+    chmodSync(logFile, 0o600);
+  }
+
+  // Restore permission: PASS is confirmed again and client clears stale flag.
+  const recovered = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+  assert.equal(recovered.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
+  applied = applyReviewVerdictsResponse(clientCache, "site", recovered);
+  assert.equal(applied.statusPatch.reviewVerdictsStale, false);
+  assert.equal(applied.statusPatch.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
 });

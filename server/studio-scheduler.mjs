@@ -1075,23 +1075,6 @@ function processVerdictLine(rawLine, getTarget) {
 
 function readSquadReviewVerdicts(file) {
   const hit = reviewVerdictLogCache.get(file);
-  let stat;
-  try {
-    stat = statSync(file, { throwIfNoEntry: false });
-  } catch (err) {
-    if (err?.code === "ENOENT") {
-      reviewVerdictLogCache.delete(file);
-      return EMPTY_VERDICTS;
-    }
-    return null;
-  }
-  if (!stat || !stat.isFile()) {
-    reviewVerdictLogCache.delete(file);
-    return EMPTY_VERDICTS;
-  }
-  if (hit && hit.ino === stat.ino && hit.offset === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.verdicts;
-  const sameSizeRewrite = Boolean(hit && hit.ino === stat.ino && hit.offset === stat.size && hit.mtimeMs !== stat.mtimeMs);
-  let isAppend = Boolean(hit && !sameSizeRewrite && hit.ino === stat.ino && stat.size >= hit.offset);
   let fd;
   try {
     fd = fs.openSync(file, "r");
@@ -1100,8 +1083,9 @@ function readSquadReviewVerdicts(file) {
       reviewVerdictLogCache.delete(file);
       return EMPTY_VERDICTS;
     }
+    if (hit && hit.ino === fstat.ino && hit.offset === fstat.size && hit.mtimeMs === fstat.mtimeMs) return hit.verdicts;
     const fSameSizeRewrite = Boolean(hit && hit.ino === fstat.ino && hit.offset === fstat.size && hit.mtimeMs !== fstat.mtimeMs);
-    isAppend = Boolean(hit && !fSameSizeRewrite && hit.ino === fstat.ino && fstat.size >= hit.offset);
+    const isAppend = Boolean(hit && !fSameSizeRewrite && hit.ino === fstat.ino && fstat.size >= hit.offset);
     const startOffset = isAppend ? hit.offset : 0;
     let verdicts = isAppend ? hit.verdicts : {};
     let cloned = !isAppend;

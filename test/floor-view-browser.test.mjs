@@ -2619,3 +2619,200 @@ test("round 16 M4 & L1: dismissing sole stopped row on quiet day keeps Restore a
     await context.close();
   });
 });
+
+test("round 20 M1: failed, unparsable, and timed-out scheduler polls mark verdicts stale, keep FAIL visible, and recover", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const msAgo = (m) => now - m * 60_000;
+    const tipPass = "1111aaaa2222bbbb3333cccc4444dddd55551111";
+    const tipFail = "2222aaaa2222bbbb3333cccc4444dddd55552222";
+    const tipPart = "3333aaaa2222bbbb3333cccc4444dddd55553333";
+    const fullRev = "rev-r20-ok";
+    const fullVerdicts = {
+      "r20-rv-pass": { line: `PASS 0/0/0 ${tipPass}`, at: msAgo(5), branch: "feat/r20-pass", unit: "r20-pass", profile: "Review" },
+      "r20-rv-fail": { line: `FAIL 0/1/0 ${tipFail}`, at: msAgo(5), branch: "feat/r20-fail", unit: "r20-fail", profile: "Review" },
+      "r20-rv-part": { line: `PASS 0/0/0 ${tipPart}`, at: msAgo(5), branch: "feat/r20-part-done", unit: "r20-part-done", profile: "Review" },
+    };
+    const fx = {
+      agents: [
+        { id: "r20-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        {
+          id: "r20-rv-pass", provider: "codex", model: "gpt-6.2-sol", status: "idle",
+          createdAt: min(20), lastPromptAt: min(5), updatedAt: min(5), lastMessage: `PASS 0/0/0 ${tipPass}`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: "r20-pass", "vs.review-branch": "feat/r20-pass", "vs.review-tip": tipPass, feature: "Ready Unit" },
+        },
+        {
+          id: "r20-rv-fail", provider: "codex", model: "gpt-6.2-sol", status: "idle",
+          createdAt: min(20), lastPromptAt: min(5), updatedAt: min(5), lastMessage: `FAIL 0/1/0 ${tipFail}`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: "r20-fail", "vs.review-branch": "feat/r20-fail", "vs.review-tip": tipFail, feature: "Fail Unit" },
+        },
+        {
+          id: "r20-rv-part", provider: "codex", model: "gpt-6.2-sol", status: "idle",
+          createdAt: min(20), lastPromptAt: min(5), updatedAt: min(5), lastMessage: `PASS 0/0/0 ${tipPart}`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: "r20-part-done", "vs.review-branch": "feat/r20-part-done", "vs.review-tip": tipPart, feature: "Partly Built" },
+        },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 4 } },
+        work: [
+          {
+            workId: "r20-pass", project: P, lane: "dock", state: "done", nextAction: "Ready Unit",
+            writerProvenance: [{ sha: tipPass, family: "gemini" }],
+            dispatch: { branch: "feat/r20-pass", attempts: [{ profile: "Implement", agentId: "b-pass", outcome: "written", ts: min(25) }] },
+          },
+          {
+            workId: "r20-fail", project: P, lane: "dock", state: "done", nextAction: "Fail Unit",
+            writerProvenance: [{ sha: tipFail, family: "gemini" }],
+            dispatch: { branch: "feat/r20-fail", attempts: [{ profile: "Implement", agentId: "b-fail", outcome: "written", ts: min(25) }] },
+          },
+          {
+            workId: "r20-part-done", project: P, lane: "dock", state: "done", nextAction: "Partly Built",
+            writerProvenance: [{ sha: tipPart, family: "gemini" }],
+            dispatch: { branch: "feat/r20-part-done", attempts: [{ profile: "Implement", agentId: "b-part", outcome: "written", ts: min(25) }] },
+          },
+        ],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            { id: "r20-pass", status: "done", goal: "Ready Unit", feature: "Ready Unit", branch: "feat/r20-pass", inRunningVersion: false },
+            { id: "r20-fail", status: "done", goal: "Fail Unit", feature: "Fail Unit", branch: "feat/r20-fail", inRunningVersion: false },
+            { id: "r20-part-done", status: "done", goal: "Built piece", feature: "Partly Built", branch: "feat/r20-part-done", inRunningVersion: false },
+            { id: "r20-part-todo", status: "todo", goal: "Remaining piece", feature: "Partly Built", branch: "feat/r20-part-todo" },
+          ],
+        },
+        laneBlocked: {},
+        reviewVerdicts: fullVerdicts,
+        reviewVerdictsRev: fullRev,
+        history: {
+          generatedAt: now,
+          runningVersionState: "checked",
+          units: [
+            { unit: "r20-pass", feature: "Ready Unit", kind: "feature", writerStartAt: msAgo(60), lastEventAt: msAgo(10), builtAt: msAgo(10), landedAt: null, inRunningVersion: false },
+            { unit: "r20-fail", feature: "Fail Unit", kind: "feature", writerStartAt: msAgo(60), lastEventAt: msAgo(10), builtAt: msAgo(10), landedAt: null, inRunningVersion: false },
+            { unit: "r20-part-done", feature: "Partly Built", kind: "feature", writerStartAt: msAgo(60), lastEventAt: msAgo(10), builtAt: msAgo(10), landedAt: null, inRunningVersion: false },
+          ],
+        },
+      },
+    };
+
+    let mode = "ok"; // "ok" | "match" | "503" | "badjson" | "hang"
+    const routeHandlers = routeListOnly(makeRoutes(fx)).map(([pattern, handle]) => [
+      pattern,
+      String(pattern).includes("scheduler")
+        ? async (route) => {
+          if (mode === "503") return route.fulfill({ status: 503, json: { error: "unavailable" } });
+          if (mode === "badjson") return route.fulfill({ status: 200, contentType: "application/json", body: "{not valid json" });
+          if (mode === "hang") return; // Never answers; fetch timeout must abort it.
+          if (mode === "match") {
+            const reqRev = new URL(route.request().url()).searchParams.get("verdictsRev");
+            if (reqRev === fullRev) {
+              const { reviewVerdicts, ...rest } = fx.status;
+              return route.fulfill({ json: { ...rest, reviewVerdictsRev: fullRev } });
+            }
+          }
+          return handle(route);
+        }
+        : handle,
+    ]);
+
+    // Shorten AbortSignal.timeout only during the hanging-request check so healthy loads use the real 25s timeout.
+    const timeoutShim = `
+      window.__abortTimeouts = [];
+      window.__shortenAbortTimeout = false;
+      const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = function(ms) {
+        window.__abortTimeouts.push(ms);
+        if (!window.__shortenAbortTimeout) return origTimeout(ms);
+        const ctrl = new AbortController();
+        setTimeout(() => ctrl.abort(new DOMException("signal timed out", "TimeoutError")), 150);
+        return ctrl.signal;
+      };
+    `;
+
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "floor"); ${timeoutShim}`),
+      routeHandlers,
+      url,
+    });
+
+    const floor = page.getByTestId("floor-view");
+    await floor.waitFor({ state: "visible", timeout: 20_000 });
+    const readyChip = floor.locator("button.floor-fs-chip.is-rdy").filter({ hasText: "Ready Unit" });
+    const partChip = floor.locator("button.floor-fs-chip.is-rdy").filter({ hasText: "Built piece" });
+    const banner = page.getByTestId("floor-disconnected-banner");
+    const poll = () => page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+
+    await readyChip.waitFor({ state: "visible", timeout: 10_000 });
+    await partChip.waitFor({ state: "visible", timeout: 10_000 });
+    assert.match(await floor.innerText(), /Review failed/);
+
+    const assertUnavailable = async (label) => {
+      assert.equal(await readyChip.count(), 0, `${label}: Ready Unit must not show Ready`);
+      assert.equal(await partChip.count(), 0, `${label}: Partly Built must not show Ready`);
+      assert.match(await floor.innerText(), /Review failed/, `${label}: known FAIL must stay Review failed`);
+      const readyTile = floor.locator(".floor-tile").filter({ hasText: "Ready Unit" }).first();
+      await readyTile.click();
+      const drawer = page.getByTestId("floor-inspector");
+      await drawer.waitFor({ state: "visible", timeout: 5_000 });
+      assert.match(await drawer.innerText(), /Review results unavailable right now/, `${label}: Ready Unit must explain review results unavailable`);
+      await page.keyboard.press("Escape");
+      const partTile = floor.locator(".floor-tile").filter({ hasText: "Partly Built" }).first();
+      await partTile.click();
+      await drawer.waitFor({ state: "visible", timeout: 5_000 });
+      assert.match(await drawer.innerText(), /Review results unavailable right now/, `${label}: Partly Built must explain review results unavailable`);
+      await page.keyboard.press("Escape");
+    };
+
+    // 1. HTTP 503 outage, then recovery via matching rev.
+    mode = "503";
+    await poll();
+    await banner.waitFor({ state: "visible", timeout: 10_000 });
+    await assertUnavailable("HTTP 503");
+
+    mode = "match";
+    await poll();
+    await banner.waitFor({ state: "hidden", timeout: 10_000 });
+    await readyChip.waitFor({ state: "visible", timeout: 5_000 });
+    await partChip.waitFor({ state: "visible", timeout: 5_000 });
+    assert.match(await floor.innerText(), /Review failed/);
+
+    // 2. Unparsable reply (bad JSON), then recovery via full map.
+    mode = "badjson";
+    await poll();
+    await banner.waitFor({ state: "visible", timeout: 10_000 });
+    await assertUnavailable("bad JSON");
+
+    mode = "ok";
+    await poll();
+    await banner.waitFor({ state: "hidden", timeout: 10_000 });
+    await readyChip.waitFor({ state: "visible", timeout: 5_000 });
+    await partChip.waitFor({ state: "visible", timeout: 5_000 });
+
+    // 3. Request that never answers (shortened 25s AbortSignal.timeout), then recovery.
+    mode = "hang";
+    await page.evaluate(() => { window.__shortenAbortTimeout = true; });
+    await poll();
+    await banner.waitFor({ state: "visible", timeout: 10_000 });
+    await page.evaluate(() => { window.__shortenAbortTimeout = false; });
+    const abortTimeouts = await page.evaluate(() => window.__abortTimeouts);
+    assert.ok(abortTimeouts.includes(25_000), `expected AbortSignal.timeout(25000), got ${JSON.stringify(abortTimeouts)}`);
+    await assertUnavailable("hanging request");
+
+    mode = "ok";
+    await poll();
+    await banner.waitFor({ state: "hidden", timeout: 10_000 });
+    await readyChip.waitFor({ state: "visible", timeout: 5_000 });
+    await partChip.waitFor({ state: "visible", timeout: 5_000 });
+    assert.match(await floor.innerText(), /Review failed/);
+
+    await context.close();
+  });
+});

@@ -390,7 +390,7 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean, i
           includeVerdicts,
           verdictsRev: currentRev,
         });
-        const response = await fetch(url, { cache: "no-store" });
+        const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(25_000) });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
         if (current && at === revision && verdictsRef.current.projectId === reqProjectId) {
@@ -404,7 +404,14 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean, i
         }
       } catch {
         if (current && at === revision && verdictsRef.current.projectId === reqProjectId) {
-          setState(previous => ({ ...previous, error: true, loading: false }));
+          setState(previous => ({
+            ...previous,
+            status: previous.status && includeVerdicts
+              ? { ...previous.status, reviewVerdictsStale: true }
+              : previous.status,
+            error: true,
+            loading: false,
+          }));
         }
       }
     };
