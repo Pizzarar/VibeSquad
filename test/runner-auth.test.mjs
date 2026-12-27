@@ -1482,18 +1482,29 @@ test("idea-2850: config source: an agent caller's body source is overwritten by 
 });
 
 // idea-3109 r16 H1 (Review r2 rn-1dbbe3048c31): Lead routing provenance labels are server/owner-set, never a Buddy's.
-test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-pin (hook-sanitized vs.profile-auto / vs.failover-from pass); the Overlord keeps them; no agent patches them", async () => {
+test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-pin / vs.lead-model-pick (hook-sanitized vs.profile-auto / vs.failover-from pass); the Overlord keeps them; no agent patches them", async () => {
   const { spawnMetaForAgent: spawnMeta, protectedMetaIn: protectedIn } = await import("../runner/runner.mjs");
-  const routing = { "vs.route-override": "provider=antigravity-cli model=gemini-4-hydrogen-medium", "vs.profile-auto": "1", "vs.failover-from": "Lead - Codex", "vs.lead-pin": "gemini-4-hydrogen-medium" };
+  const routing = { "vs.route-override": "provider=antigravity-cli model=gemini-4-hydrogen-medium", "vs.profile-auto": "1", "vs.failover-from": "Lead - Codex", "vs.lead-pin": "gemini-4-hydrogen-medium", "vs.lead-model-pick": "claude-opus-5-5" };
   const buddy = { id: "rn-buddy", role: "brainstorm", team: "sq", lane: "art" };
   const out = spawnMeta(buddy, { role: "lead", labels: { ...routing, keep: "x" }, env: { VS_ROUTE_OVERRIDE: routing["vs.route-override"] } });
   assert.equal(out.role, "lead");
-  for (const k of ["vs.route-override", "vs.lead-pin"]) assert.equal(out.labels[k], undefined, k);
+  for (const k of ["vs.route-override", "vs.lead-pin", "vs.lead-model-pick"]) assert.equal(out.labels[k], undefined, k);
   // r16 H3: provenance labels arrive from the spawn hook (which drops a Buddy's own values) and survive here.
   for (const k of ["vs.profile-auto", "vs.failover-from"]) assert.equal(out.labels[k], routing[k], k);
   assert.equal(out.labels.keep, "x");
   assert.equal(out.env?.VS_ROUTE_OVERRIDE, undefined);
   const overlord = spawnMeta({ id: "rn-ov", role: "lead", overlord: true, team: "sq", lane: "vibesquad" }, { role: "lead", lane: "art", labels: { ...routing } });
-  for (const k of ["vs.route-override", "vs.profile-auto", "vs.failover-from"]) assert.equal(overlord.labels[k], routing[k], k);
+  for (const k of ["vs.route-override", "vs.profile-auto", "vs.failover-from", "vs.lead-model-pick"]) assert.equal(overlord.labels[k], routing[k], k);
   for (const k of Object.keys(routing)) assert.ok(protectedIn({ labels: { [k]: "x" } }), k);
+  const s = await squad();
+  try {
+    const child = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "lead", labels: { "vs.parent": s.ids.overlord } } });
+    const ownerRes = await s.call(s.as(s.ids.overlord), "POST", `/agents/${child}/meta`, { labels: { "vs.profile-owner": "1" } });
+    const pickOn = await s.call(s.as(s.ids.overlord), "POST", `/agents/${child}/meta`, { labels: { "vs.lead-model-pick": "claude-opus-5-5" } });
+    const pickOff = await s.call(s.as(s.ids.overlord), "POST", `/agents/${child}/meta`, { labels: { "vs.lead-model-pick": "" } });
+    assert.equal(ownerRes.status, 403, "vs.profile-owner patch refused");
+    assert.equal(pickOn.status, ownerRes.status, "vs.lead-model-pick set refused");
+    assert.equal(pickOff.status, ownerRes.status, "vs.lead-model-pick clear refused");
+    assert.equal(s.runner.status(child).meta.labels?.["vs.lead-model-pick"], undefined);
+  } finally { await s.stop(); }
 });

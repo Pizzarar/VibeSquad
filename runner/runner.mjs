@@ -252,8 +252,8 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // fallback stood in for) and vs.route-override (an explicit provider/model pin) are written by the VS server (lead-handoff,
 // brainstorm, failover respawn, the spawn hook) and the owner UI. vs.route-override on a Lead may come only from the owner or the
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
-export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner'];
-const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
+export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner', LEAD_MODEL_PICK_LABEL];
+const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL, LEAD_MODEL_PICK_LABEL];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
