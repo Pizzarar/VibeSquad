@@ -13,6 +13,7 @@ import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
 import {
+  buildChangesPacketWithBaseline,
   buildFallbackChanges,
   cardProposalFingerprint,
   ChangesError,
@@ -534,15 +535,57 @@ export function createConferenceRoom(opts = {}) {
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
   const roomSourceRevision = room => {
     const latest = latestCompletedRound(room);
+    const { packetText, baselineParts } = buildChangesPacketWithBaseline(room);
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => [d.id ?? "", d.name ?? "", d.text]);
+    const contributingReplies = latest && Array.isArray(latest.replies)
+      ? latest.replies
+        .filter(isContributingReply)
+        .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text])
+      : [];
+    const payload = JSON.stringify([
+      latest?.roundId ?? null,
+      packetText,
+      baselineParts,
+      effectiveRoomTitle(room),
+      effectiveSeatLegendKey(room),
+      effectiveRoomImagesKey(room),
+      typeof room?.slate === "string" ? room.slate : "",
+      activeDocs,
+      contributingReplies,
+    ]);
+    return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
+  };
+  const legacyRoomSourceRevisions = room => {
+    const latest = latestCompletedRound(room);
     const slateHash = hashSlate(room?.slate ?? "").slice(0, 12);
     const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
       .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
       .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
       .join("\0");
     const docsHash = hashSlate(activeDocs).slice(0, 12);
-    const attachmentsHash = hashSlate(`images:${effectiveRoomImagesKey(room)}`).slice(0, 12);
+    // 5-part format (9c50dc229): image IDs only, no metaHash.
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const imageIds = Array.from(imageIdSet).sort();
+    const attachmentsHashV0 = hashSlate(`images:${imageIds.join(",")}`).slice(0, 12);
+    // 6-part format (a8e1fa560): effectiveRoomImagesKey + metaHash.
+    const attachmentsHashV1 = hashSlate(`images:${effectiveRoomImagesKey(room)}`).slice(0, 12);
     const metaHash = hashSlate(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`).slice(0, 12);
-    if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}:${metaHash}`;
+    if (!latest) {
+      return [
+        `none::${slateHash}:${docsHash}:${attachmentsHashV0}`,
+        `none::${slateHash}:${docsHash}:${attachmentsHashV1}:${metaHash}`,
+      ];
+    }
     const contributingReplies = Array.isArray(latest.replies)
       ? latest.replies
         .filter(isContributingReply)
@@ -550,7 +593,17 @@ export function createConferenceRoom(opts = {}) {
         .join("\0")
       : "";
     const repliesHash = hashSlate(contributingReplies).slice(0, 12);
-    return `${latest.roundId || "round"}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHash}:${metaHash}`;
+    const roundPart = latest.roundId || "round";
+    return [
+      `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHashV0}`,
+      `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHashV1}:${metaHash}`,
+    ];
+  };
+  const matchesRoomSourceRevision = (savedRevision, room, currentRev = roomSourceRevision(room)) => {
+    if (typeof savedRevision !== "string" || !savedRevision) return false;
+    if (savedRevision === currentRev) return true;
+    if (savedRevision.startsWith("v2:")) return false;
+    return legacyRoomSourceRevisions(room).includes(savedRevision);
   };
   const savedSourceRoundId = changes => (
     changes?.sourceRoundId !== undefined ? changes.sourceRoundId : (changes?.roundId ?? null)
@@ -564,7 +617,7 @@ export function createConferenceRoom(opts = {}) {
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     if (room.changes) {
       const savedRoundId = savedSourceRoundId(room.changes);
-      if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) return false;
+      if (matchesRoomSourceRevision(room.changes.sourceRevision, room, currentRevision) && savedRoundId === currentRoundId) return false;
     }
     return true;
   };
@@ -1045,7 +1098,7 @@ export function createConferenceRoom(opts = {}) {
     }
     if (room.changes) {
       const savedRoundId = savedSourceRoundId(room.changes);
-      if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) {
+      if (matchesRoomSourceRevision(room.changes.sourceRevision, room, currentRevision) && savedRoundId === currentRoundId) {
         return { changes: { ...withCardFingerprints(room.changes), final: !generating }, generating };
       }
     }
@@ -1103,7 +1156,7 @@ export function createConferenceRoom(opts = {}) {
             const currentRev = roomSourceRevision(current);
             const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
             const savedRoundId = savedSourceRoundId(current.changes);
-            const isCurrentFinal = Boolean(current.changes && current.changes.sourceRevision === currentRev && savedRoundId === currentRoundId);
+            const isCurrentFinal = Boolean(current.changes && matchesRoomSourceRevision(current.changes.sourceRevision, current, currentRev) && savedRoundId === currentRoundId);
             result = isCurrentFinal
               ? { ...withCardFingerprints(current.changes), final: true }
               : { ...buildFallbackChanges(current), sourceRevision: currentRev, sourceRoundId: currentRoundId, final: false };
@@ -1113,7 +1166,7 @@ export function createConferenceRoom(opts = {}) {
           const existingRoundId = savedSourceRoundId(existing);
           const existingIsSameRevision = Boolean(
             existing
-            && existing.sourceRevision === targetRevision
+            && matchesRoomSourceRevision(existing.sourceRevision, current, targetRevision)
             && existingRoundId === targetRoundId
             && existing.final === true,
           );
@@ -1130,7 +1183,7 @@ export function createConferenceRoom(opts = {}) {
             return current;
           }
           // Archive any previous card set (with its own marks) instead of carrying marks silently onto a new set.
-          if (existing && (existing.sourceRevision !== targetRevision || hasAnyMarks(existing.marks))) {
+          if (existing && (!matchesRoomSourceRevision(existing.sourceRevision, current, targetRevision) || hasAnyMarks(existing.marks))) {
             const history = Array.isArray(current.changesHistory) ? current.changesHistory : [];
             current.changesHistory = [...history, existing].slice(-10);
           }
@@ -1160,7 +1213,7 @@ export function createConferenceRoom(opts = {}) {
       const savedRoundId = savedSourceRoundId(current.changes);
       const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
       const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
-      const isFinal = Boolean(current.changes && current.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);
+      const isFinal = Boolean(current.changes && matchesRoomSourceRevision(current.changes.sourceRevision, current, currentRevision) && savedRoundId === currentRoundId);
       if (!isFinal || generating) {
         throw new ChangesError(409, "Cards are still being made. Wait until they finish before marking.", {
           changes: { ...(isFinal ? withCardFingerprints(current.changes) : buildFallbackChanges(current)), sourceRevision: currentRevision, sourceRoundId: currentRoundId, final: false },

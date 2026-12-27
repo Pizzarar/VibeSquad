@@ -607,20 +607,18 @@ function roomSourceInputsKey(
   const slateText = typeof slate === "string" ? slate : "";
   const activeDocs = (Array.isArray(docs) ? docs : [])
     .filter(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))
-    .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.chars ?? 0}:${typeof d.text === "string" ? d.text : ""}`)
-    .join("\0");
+    .map(d => [d.id ?? "", d.name ?? "", d.chars ?? 0, typeof d.text === "string" ? d.text : ""]);
   const imageKey = effectiveRoomImagesKey(rounds, pendingImages);
   const titleKey = plainLineForKey(title, 160) || "Conference";
   const legendKey = effectiveSeatLegendKey(lineup, rounds);
   const contributingReplies = latest && Array.isArray(latest.replies)
     ? latest.replies
       .filter(isContributingReply)
-      .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
-      .join("\0")
-    : "";
+      .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text])
+    : [];
   const roundPart = latest
-    ? `${latest.roundId || "round"}:${contributingReplies}`
-    : "none";
+    ? [latest.roundId || "round", contributingReplies]
+    : null;
   return JSON.stringify([roundPart, slateText, activeDocs, imageKey, titleKey, legendKey]);
 }
 

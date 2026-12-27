@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4287,4 +4288,206 @@ test("Conf112 M1: removing a seat mid-extraction changes roomSourceRevision via 
   assert.notEqual(afterTitleGet.changes.sourceRevision, revAfterRemove);
   assert.equal(afterTitleGet.changes.final, false);
   assert.equal(afterTitleGet.needsGenerate, true);
+});
+
+test("Conf114 M1: Slate Markdown indentation and doc name/text colon-prefix moves change roomSourceRevision and trigger regeneration", async () => {
+  let extractCalls = 0;
+  opts.runExtractor = async () => {
+    extractCalls += 1;
+    return JSON.stringify({
+      cards: [{
+        section: "Plan",
+        title: `Conf114 M1 extract #${extractCalls}`,
+        today: "Not stated",
+        todayQuote: "",
+        change: "Keep exact formatting boundaries",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  // Part A: Adding leading Markdown indentation to Slate (trimmed by old hashSlate) must advance v2 revision.
+  const slateRoom = await service.create({
+    title: "Conf114 M1 Slate Indent",
+    squad: "efi",
+    lineup,
+    slate: "- item",
+  });
+  const sGen1 = await call("POST", `rooms/${slateRoom.id}/changes/generate`);
+  assert.equal(sGen1.status, 200);
+  assert.equal(sGen1.changes.final, true);
+  assert.match(sGen1.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  const slateRev1 = sGen1.changes.sourceRevision;
+
+  const indentPatch = await call("PATCH", `rooms/${slateRoom.id}`, { slate: "    - item" });
+  assert.equal(indentPatch.status, 200);
+  const afterIndent = await call("GET", `rooms/${slateRoom.id}/changes`);
+  assert.equal(afterIndent.status, 200);
+  assert.match(afterIndent.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  assert.notEqual(afterIndent.changes.sourceRevision, slateRev1, "leading Markdown indentation must change sourceRevision");
+  assert.equal(afterIndent.changes.final, false);
+  assert.equal(afterIndent.needsGenerate, true);
+
+  // Part B: Moving a colon-delimited prefix between doc.text and doc.name must advance v2 revision.
+  const docRoom = await service.create({
+    title: "Conf114 M1 Doc Delimiter",
+    squad: "efi",
+    lineup,
+    slate: "",
+  });
+  const addedDoc = await service.changeDoc(docRoom.id, { input: { name: "a", text: "b:c", enabled: true } });
+  const docId = addedDoc.doc.id;
+
+  const dGen1 = await call("POST", `rooms/${docRoom.id}/changes/generate`);
+  assert.equal(dGen1.status, 200);
+  assert.equal(dGen1.changes.final, true);
+  assert.match(dGen1.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  const docRev1 = dGen1.changes.sourceRevision;
+
+  await service.changeDoc(docRoom.id, { docId, input: { name: "a:b", text: "c", enabled: true } });
+  const afterDocMove = await call("GET", `rooms/${docRoom.id}/changes`);
+  assert.equal(afterDocMove.status, 200);
+  assert.match(afterDocMove.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  assert.notEqual(afterDocMove.changes.sourceRevision, docRev1, "moving a colon-delimited prefix from doc text to name must change sourceRevision");
+  assert.equal(afterDocMove.changes.final, false);
+  assert.equal(afterDocMove.needsGenerate, true);
+});
+
+test("Conf114 M2: unchanged rooms persisted with 5-part or 6-part legacy sourceRevision preserve marks and roomNote without regenerating", async () => {
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeLegacyRevisions = room => {
+    const latest = latestCompletedRound(room);
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const attach5 = legacyHash(`images:${Array.from(imageIdSet).sort().join(",")}`);
+    const attach6 = legacyHash(`images:${effectiveRoomImagesKey(room)}`);
+    const metaHash = legacyHash(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`);
+    if (!latest) {
+      return {
+        fivePart: `none::${slateHash}:${docsHash}:${attach5}`,
+        sixPart: `none::${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+      };
+    }
+    const repliesHash = legacyHash(
+      latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0"),
+    );
+    const roundPart = latest.roundId || "round";
+    return {
+      fivePart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach5}`,
+      sixPart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+    };
+  };
+
+  for (const format of ["fivePart", "sixPart"]) {
+    let extractCalls = 0;
+    opts.baseHome = mkdtempSync(join(tmpdir(), `conf114-m2-${format}-`));
+    opts.runExtractor = async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "UI",
+          title: `Conf114 M2 ${format} card #${extractCalls}`,
+          today: "Not stated",
+          todayQuote: "",
+          change: "Keep saved marks intact across revision format upgrades",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    };
+    service = createConferenceRoom(opts);
+
+    const room = await service.create({
+      title: `Conf114 M2 ${format}`,
+      squad: "efi",
+      lineup,
+      slate: "## Plan\n- Preserve legacy saved marks",
+    });
+    await service.changeDoc(room.id, { input: { name: "notes.md", text: "Existing notes", enabled: true } });
+
+    const gen1 = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen1.status, 200);
+    assert.equal(gen1.changes.final, true);
+    assert.equal(extractCalls, 1);
+    const card = gen1.changes.cards[0];
+
+    const mark1 = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: revOf(gen1.changes),
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      mark: "keep",
+      roomNote: `Saved note (${format})`,
+    });
+    assert.equal(mark1.status, 200);
+
+    // Rewrite persisted sourceRevision to the previous 5-part or 6-part format.
+    const roomsFile = join(opts.baseHome, "conference-rooms.json");
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const targetRoom = disk.rooms.find(r => r.id === room.id);
+    const legacyRev = computeLegacyRevisions(targetRoom)[format];
+    assert.ok(!legacyRev.startsWith("v2:"), `${format} must be a legacy format`);
+    targetRoom.changes.sourceRevision = legacyRev;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    // Reload service and verify unchanged room stays final with marks/note preserved and 0 regenerations.
+    extractCalls = 0;
+    service = createConferenceRoom(opts);
+
+    const getRes = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, true, `${format} unchanged room must stay final`);
+    assert.ok(!getRes.needsGenerate, `${format} unchanged room must not request regeneration`);
+    assert.equal(getRes.changes.sourceRevision, legacyRev);
+    assert.equal(getRes.changes.marks.cards[card.id]?.mark, "keep");
+    assert.equal(getRes.changes.marks.roomNote, `Saved note (${format})`);
+    assert.equal(stored().find(r => r.id === room.id).changesHistory, undefined);
+    assert.equal(extractCalls, 0);
+
+    // PATCH /changes/marks succeeds against the unchanged legacy-revision room.
+    const patchMarks = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: revOf(getRes.changes),
+      roomNote: `Updated note (${format})`,
+    });
+    assert.equal(patchMarks.status, 200);
+    assert.equal(patchMarks.marks.cards[card.id]?.mark, "keep");
+    assert.equal(patchMarks.marks.roomNote, `Updated note (${format})`);
+    assert.equal(extractCalls, 0);
+
+    // Editing the room's Slate invalidates the legacy revision and regenerates cleanly to v2:...
+    const editRes = await call("PATCH", `rooms/${room.id}`, { slate: "## Plan\n- Actually edited Slate" });
+    assert.equal(editRes.status, 200);
+
+    const afterEditGet = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(afterEditGet.status, 200);
+    assert.equal(afterEditGet.changes.final, false);
+    assert.equal(afterEditGet.needsGenerate, true);
+    assert.match(afterEditGet.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+
+    const gen2 = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen2.status, 200);
+    assert.equal(gen2.changes.final, true);
+    assert.match(gen2.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.equal(extractCalls, 1);
+    const afterDisk = stored().find(r => r.id === room.id);
+    assert.equal(afterDisk.changesHistory?.length, 1);
+    assert.equal(afterDisk.changesHistory[0].sourceRevision, legacyRev);
+    assert.equal(afterDisk.changesHistory[0].marks.cards[card.id]?.mark, "keep");
+    assert.equal(afterDisk.changesHistory[0].marks.roomNote, `Updated note (${format})`);
+  }
 });
