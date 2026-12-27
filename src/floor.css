@@ -2695,6 +2695,18 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 /* Keep 520px height using nested scroll per floor-view-browser's 1280x520 contract. */
 @media (max-height: 519px) {
   @container floor-win (min-width: 761px) {
+    .floor-map {
+      flex: 0 0 auto;
+      max-height: none;
+      overflow: visible;
+    }
+    .floor-map-scroll {
+      flex: 0 0 auto;
+      overflow: visible;
+    }
+    .floor-live-group {
+      position: static;
+    }
     .floor-work,
     .floor-work.is-quiet,
     .floor-work.is-solo-work {
