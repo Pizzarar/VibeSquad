@@ -472,6 +472,24 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         throw new Error(`${name}: reasoning effort "${effort}" is not offered (one of ${levels.join(', ')})`);
       }
       let ctxNow = 0; // latest usage_update.used (context size)
+      let ctxMax = null; // { model: string | null, max: number } — live window reported for activeModel in this session
+      const normModel = (m) => { const s = typeof m === 'string' ? m.trim().toLowerCase() : ''; return s || null; };
+      const servingModel = () => (typeof activeModel === 'string' && activeModel.trim() ? activeModel.trim() : null);
+      const setActiveModel = (next) => {
+        if (ctxMax && normModel(next) !== normModel(activeModel)) ctxMax = null;
+        activeModel = next;
+      };
+      const readingFields = (used, size, extra) => {
+        const m = servingModel();
+        if (Number.isFinite(size) && size > 0) ctxMax = { model: m, max: size };
+        const max = ctxMax && normModel(ctxMax.model) === normModel(m) ? ctxMax.max : undefined;
+        return {
+          contextTokens: used,
+          ...(m ? { model: m } : {}),
+          ...(max !== undefined ? { contextMax: max } : {}),
+          ...extra,
+        };
+      };
       let ctxPrev = resume ? null : 0; // context size at the end of the previous turn; null = unknown (resumed session restored an unseen history)
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
@@ -581,7 +599,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompactHeld = null;
                   postCompact = false;
                   ctxNow = held.used;
-                  emit('usage', { contextTokens: held.used, contextMax: held.size });
+                  emit('usage', readingFields(held.used, held.size));
                 }
               }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
@@ -601,7 +619,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompactHeld = null;
                   postCompact = false;
                   ctxNow = u.used;
-                  emit('usage', { contextTokens: u.used, contextMax: u.size });
+                  emit('usage', readingFields(u.used, u.size));
                 } else {
                   postCompactHeld = u;
                   heldUsage = true;
@@ -612,7 +630,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompactHeld = null;
                 }
                 ctxNow = u.used;
-                emit('usage', { contextTokens: u.used, contextMax: u.size });
+                emit('usage', readingFields(u.used, u.size));
               }
               // some agents report a cumulative session cost here; it beats our price-table estimate
               if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
@@ -945,7 +963,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
-        activeModel = current ?? model;
+        setActiveModel(current ?? model);
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
@@ -985,7 +1003,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const [method, params] = effortRequest(effort);
               const response = await request(method, params);
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
-              if (params.modelId) activeModel = params.modelId;
+              if (params.modelId) setActiveModel(params.modelId);
               resolve();
             } catch (error) { reject(error); }
           }
@@ -1107,12 +1125,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
-            if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
+            if (compactHeld) { ctxNow = compactHeld.used; emit('usage', readingFields(compactHeld.used, compactHeld.size)); } // an ordinary turn after all
             else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
               // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
               postCompact = false;
               ctxNow = heldPostCompact.used;
-              emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
+              emit('usage', readingFields(heldPostCompact.used, heldPostCompact.size));
             }
             let estimated = false;
             if (!tok && ctxNow > 0 && ctxStart !== null) {
@@ -1137,7 +1155,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let turnCost = null;
           // A compacted turn with no measure at all emits no usage: the meter keeps its pre-compact value (compact-step: still-over).
           // `compacted: true` marks the estimate: the server's crossing tracker never re-arms on it (compact-crossing isCompactEstimate).
-          if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
+          if (usage) emit('usage', readingFields(usage.contextTokens, undefined, { ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) }));
           // Plan usage draws on a subscription allowance, even when a list price exists.
           if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
           const done = { stopReason: r?.stopReason };

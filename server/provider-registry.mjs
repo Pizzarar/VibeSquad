@@ -72,6 +72,7 @@ function deepFreeze(o) {
  *   lateFor    fallback order for roles without a score.
  *   spillLast  use this model only after other qualified models when spilling.
  *   modalities  allowed input types when the model has a restricted route.
+ *   contextWindow  optional positive integer: confirmed usable context window in tokens (adapter/probe verified; leave unset when unknown).
  *   source     one-line evidence / origin note.
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
  * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
@@ -494,10 +495,10 @@ const providerEntries = {
       { id: "claude-opus-5-6", key: "CLAUDE_OPUS_56_MODEL", label: "Opus 5.6", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, preferredFor: ["lead"], capScope: "model",
         ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L31", "2026-12-21", { implement: opusScores.implement, lead: opusScores.lead, "ux-review": opusScores["ux-review"], "art-director": opusScores["art-director"], "art-painter": opusScores["art-painter"] }), // 5.5 priors carried over until 5.6 has runs
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "idea-3138 owner: spatial-role first rung + tierA Implement/Lead trial line beside opus-5-5" },
-      { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
+      { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, contextWindow: 1_000_000,
         ...prior(83, "2026-09-28", sonnetScores, 22, { "implement|normal|mid": measured1216(82, 277) }),
         bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
-      { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
+      { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, contextWindow: 1_000_000,
         ...prior(84, "2026-10-07", {
           lead: 53, brainstorm: 52, planner: 53, implement: 54, "work-order": 53,
           review: 51, "ux-review": 51, "pre-check": 65, "art-director": 51, "art-painter": 51,
@@ -604,7 +605,7 @@ const providerEntries = {
     models: [
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
-      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, preferredFor: ["lead"], lateFor: [...CODEX_ADDED_ROLES, "cheap"],
+      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, contextWindow: 475_000, preferredFor: ["lead"], lateFor: [...CODEX_ADDED_ROLES, "cheap"],
         ...prior(86, "2026-12-14", {
           lead: 65, brainstorm: 63, planner: 66, implement: 70, "work-order": 66,
           review: 62, "ux-review": 55, "pre-check": 67, "art-director": 54, "art-painter": 51,
@@ -617,7 +618,7 @@ const providerEntries = {
         ["brainstorm", "top", "high"],
         ["pre-check", "cheap", "low"],
       ), source: "Routing conference 12-13 and ny-3828fe3dd0452e678f16: coordinator and worker fallback. Owner 12-18: Tier A Review. Owner idea-3109: Codex Lead rung." },
-      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, lateFor: CODEX_COORDINATORS,
+      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, contextWindow: 258_400, lateFor: CODEX_COORDINATORS,
         ...prior(87, "2026-12-11", { brainstorm: 76, implement: 86 }),
         bestRoles: roles(
         ...["implement", "brainstorm"].flatMap(role =>
@@ -711,36 +712,36 @@ const providerEntries = {
     // on agy is codex by lineage (`lineages`), so a run on it resolves to codex like one on the codex provider.
     lineages: ["codex"],
     models: [
-      { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null,
+      { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...prior(88, "2026-11-18", {
           lead: 79, brainstorm: 79, planner: 79, implement: 86, "work-order": 79,
           review: 73, "ux-review": 73, "pre-check": 69, "art-director": 67, "art-painter": 59,
         }, 21, { "implement|normal|mid": measured1216(87, 64) }),
         bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
-      { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null,
+      { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...prior(89, "2026-11-10", { implement: 68 }, 23, { "implement|normal|mid": measured1216(69, 40) }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
-      { id: "gemini-helium", routeId: "gemini-helium-medium", fallbackId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null,
+      { id: "gemini-helium", routeId: "gemini-helium-medium", fallbackId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32", "2026-12-18", { "pre-check": 70, implement: 71, planner: 67, review: 63 }),
         bestRoles: roles(["*", "cheap", "medium"], ["*", "mechanical", "medium"]), source: "Owner idea-2824: activate Helium as the Flash successor" },
-      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", preferredFor: ["pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
+      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", preferredFor: ["pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...prior(90, "2026-11-12", {
           lead: 66, brainstorm: 65, planner: 66, implement: 70, "work-order": 66,
           review: 62, "ux-review": 62, "pre-check": 67, "art-director": 59, "art-painter": 55,
         }),
         bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "Owner idea-3050 / LEAD_BAKEOFF_1219: default Gemini Pre-check rung (gemini-4-hydrogen-low); also first Helium fallback" },
-      { id: "gemini-helium-high", listed: false, fallbackId: "gemini-4-hydrogen-medium", preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null,
+      { id: "gemini-helium-high", listed: false, fallbackId: "gemini-4-hydrogen-medium", preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1222.md#L21", "2026-12-22", { implement: 71 }),
         bestRoles: roles(["implement", "mid", "high"]),
         source: "Owner 2026-12-22 ET: main builder for normal Implement on antigravity-cli (AA 2026-12-18: score 55 is for xhigh, not the high we run, vs Opus 5.5 max 55, $3.80 vs $11.99/task; see MODEL_RESEARCH_1222.md and LEAD_BAKEOFF_1219.md counter-evidence); falls back to gemini-4-hydrogen-medium" },
-      { id: "gemini-4-hydrogen-medium", listed: false, preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
+      { id: "gemini-4-hydrogen-medium", listed: false, preferredFor: ["implement"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...webPrior("docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L30", "2026-12-20", { implement: 70 }),
         bestRoles: roles(["implement", "mid", "medium"]),
         source: "Owner idea-3069: Gemini mid Implement rung (fallback behind gemini-helium-high per owner 2026-12-22 ET; Lead moved back to gemini-4-neon per owner idea-3109)" },
-      { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
+      { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, contextWindow: 1_000_000,
         ...prior(91, "2026-09-22", agyOpusScores),
         bestRoles: roles(["review", "top", "high"], ["ux-review", "top", "high"], ["planner", "top", "high"]), source: "idea-3039 agy-claude top rung (Review, UX Review, Planner only)" },
-      { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
+      { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, contextWindow: 1_000_000,
         ...prior(92, "2026-09-28", agySonnetScores),
         bestRoles: roles(["review", "mid", "medium"], ["ux-review", "mid", "medium"], ["planner", "mid", "medium"]), source: "idea-3039 agy-claude mid rung (Review, UX Review, Planner only)" },
       { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
@@ -798,7 +799,7 @@ const providerEntries = {
       { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription: DeepSeek Flash for cheap text; DeepSeek Pro is region-blocked.
       { id: "opencode-go/deepseek-v4-pro", regionGated: "china", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "China-hosted; account region gate off (owner call)" },
-      { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null,
+      { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, contextWindow: 1_000_000,
         ...prior(93, "2026-12-14", { implement: 69, "work-order": 62, "pre-check": 71 }),
         bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       goRow("deepseek-v4.1-flash-fast", "deepseek", "watch", { goMonthlyCap: 20, peakBands: weekdayPeak, modalities: ["text"], ...GO_PRIVATE, source: "MODEL_RESEARCH_1215: Go v1/models; speed tier, no VS evidence" }),
@@ -809,7 +810,7 @@ const providerEntries = {
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: [], source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off" },
       { id: "opencode-go/gemini-4-argon", goMonthlyCap: 15, family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
       goRow("kimi-k3.1-pro", "kimi", "active", {
-        goMonthlyCap: 60, ...GO_PRIVATE,
+        goMonthlyCap: 60, contextWindow: 1_048_576, ...GO_PRIVATE,
         // The normal Review fit reuses the mid rung and follows the existing Review providers.
         // idea-3116: opencode-go/kimi-k3.1-pro offers (low, high, max, default) — never "medium".
         ...prior(94, "2026-10-23", { implement: 83, review: 69, "pre-check": 65 }),
@@ -2028,6 +2029,13 @@ export function modelRowOf(id) {
   const row = rowsById.get(String(id ?? "").trim().toLowerCase());
   return row && row.status !== "watch" ? row : null; // watch rows are tracked, not routable
 }
+/** Confirmed usable context window (tokens) for a model id (accepts thinking suffixes via registryRow), or null when unknown. */
+export function modelContextWindow(id) {
+  const row = registryRow(id);
+  if (!row || row.status === "watch") return null;
+  const cw = row.contextWindow;
+  return Number.isSafeInteger(cw) && cw > 0 ? cw : null;
+}
 /** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
 export function modelRowByKey(key) {
   const r = modelRows().find((x) => x.key === key);
@@ -2458,6 +2466,7 @@ export function validateModelRegistry({
     }
     if (!MODEL_STATUSES.includes(r.status)) bad.push(`${at}: status ${JSON.stringify(r.status)} not one of ${MODEL_STATUSES.join("|")}`);
     if (Object.hasOwn(r, "goMonthlyCap") && !(Number.isFinite(r.goMonthlyCap) && r.goMonthlyCap > 0)) bad.push(at + ": invalid goMonthlyCap");
+    if (Object.hasOwn(r, "contextWindow") && !(Number.isSafeInteger(r.contextWindow) && r.contextWindow > 0)) bad.push(at + ": contextWindow must be a positive integer");
     if (Object.hasOwn(r, "peakBands") && (!Array.isArray(r.peakBands) || !r.peakBands.length || r.peakBands.some(b =>
       !Array.isArray(b?.days) || !b.days.length || b.days.some(d => !Number.isInteger(d) || d < 0 || d > 6)
       || !Number.isInteger(b.startUtcHour) || !Number.isInteger(b.endUtcHour)

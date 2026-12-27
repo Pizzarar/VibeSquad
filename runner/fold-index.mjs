@@ -126,7 +126,19 @@ export function foldEvent(st, e) {
     }
   }
   // K2b: `compacted` marks the ACP adapter's post-compact ESTIMATE (no real reading until the next turn); the crossing re-arm ignores it.
-  else if (e.type === 'usage') st.usage = { contextTokens: e.contextTokens, contextMax: e.contextMax, inputTokens: e.inputTokens, outputTokens: e.outputTokens, costUsd: e.costUsd, ...(e.compacted ? { compacted: true } : {}) };
+  // Take the latest usage reading wholesale — never inherit contextMax across readings and never key on sessionId.
+  else if (e.type === 'usage') {
+    const model = typeof e.model === 'string' && e.model.trim() ? e.model.trim() : null;
+    st.usage = {
+      contextTokens: e.contextTokens,
+      ...(model ? { model } : {}),
+      ...(e.contextMax !== undefined ? { contextMax: e.contextMax } : {}),
+      inputTokens: e.inputTokens,
+      outputTokens: e.outputTokens,
+      costUsd: e.costUsd,
+      ...(e.compacted === true ? { compacted: true } : {}),
+    };
+  }
   else if (e.type === 'turn_done') st.turns = (st.turns ?? 0) + 1;
   else if (e.type === 'permission') { if (e.phase === 'request') st.perms.set(e.id, { id: e.id, toolName: e.toolName }); else st.perms.delete(e.id); }
   else if (e.type === 'meta') {

@@ -281,6 +281,53 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
       let compact = null; // null | { sawBoundary: boolean, timer: Timeout } while an explicit /compact awaits its boundary + result
       let autoCompacting = false; // true while Claude CLI reports system/status status="compacting" mid-turn
+      let sessionModel = null;
+      let ctxMax = null; // { model: string, max: number } — window reported by result.modelUsage for the serving model
+      let lastTokens = null; // { contextTokens, inputTokens, outputTokens } — re-emitted with windowOnly: true on result window update
+      const nonEmptyModel = (m) => (typeof m === 'string' && m.trim() ? m.trim() : null);
+      const normModel = (m) => { const s = nonEmptyModel(m); return s ? s.toLowerCase() : null; };
+      const servingModel = () => nonEmptyModel(sessionModel) ?? nonEmptyModel(model);
+      const ctxMaxFields = () => {
+        const m = servingModel() ?? ctxMax?.model ?? null;
+        const max = ctxMax && m && normModel(ctxMax.model) === normModel(m) ? ctxMax.max : undefined;
+        return {
+          ...(m ? { model: m } : {}),
+          ...(max !== undefined ? { contextMax: max } : {}),
+        };
+      };
+      const extractModelContextWindow = (modelUsage, preferred) => {
+        if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return null;
+        const keys = Object.keys(modelUsage);
+        if (!keys.length) return null;
+        const want = nonEmptyModel(preferred);
+        const wantNorm = normModel(want);
+        let matchedKey = null;
+        let entry = null;
+        if (want && Object.hasOwn(modelUsage, want)) {
+          matchedKey = want;
+          entry = modelUsage[want];
+        } else if (wantNorm) {
+          for (const k of keys) {
+            if (normModel(k) === wantNorm) { matchedKey = k; entry = modelUsage[k]; break; }
+          }
+          if (!entry) {
+            for (const k of keys) {
+              const v = modelUsage[k];
+              if (v && typeof v === 'object' && normModel(v.canonicalModel) === wantNorm) {
+                matchedKey = k;
+                entry = v;
+                break;
+              }
+            }
+          }
+        } else if (keys.length === 1) {
+          // Only when no serving model is known yet (e.g. native Claude with no explicit --model and no system/init model).
+          matchedKey = keys[0];
+          entry = modelUsage[matchedKey];
+        }
+        const cw = Number(entry?.contextWindow);
+        return matchedKey && Number.isFinite(cw) && cw > 0 ? { model: matchedKey, max: cw } : null;
+      };
       const stderrTail = []; // last stderr lines for error_during_execution and unexpected exit diagnostics (redacted + bounded)
       const clearCompact = () => {
         if (!compact) return;
@@ -316,7 +363,15 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           pending = 1;
           emit('status', { status: 'running' });
         }
-        if (m.type === 'system' && m.subtype === 'init') emit('session', { sessionId: m.session_id, model: m.model });
+        if (m.type === 'system' && m.subtype === 'init') {
+          const nextModel = nonEmptyModel(m.model);
+          if (nextModel) {
+            if (ctxMax && normModel(nextModel) !== normModel(ctxMax.model)) ctxMax = null;
+            if (sessionModel && normModel(nextModel) !== normModel(sessionModel)) lastTokens = null;
+            sessionModel = nextModel;
+          }
+          emit('session', { sessionId: m.session_id, model: m.model });
+        }
         else if (m.type === 'system' && m.subtype === 'status') {
           if (m.status === 'compacting') {
             autoCompacting = true;
@@ -344,7 +399,10 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           const c = m.compact_metadata ?? {};
           const num = (v) => (Number.isFinite(v) ? v : undefined);
           emit('compacted', { before: num(c.pre_tokens), after: num(c.post_tokens), trigger: c.trigger, durationMs: num(c.duration_ms) });
-          if (Number.isFinite(c.post_tokens)) emit('usage', { contextTokens: c.post_tokens, inputTokens: c.post_tokens, outputTokens: 0 });
+          if (Number.isFinite(c.post_tokens)) {
+            lastTokens = { contextTokens: c.post_tokens, inputTokens: c.post_tokens, outputTokens: 0 };
+            emit('usage', { contextTokens: c.post_tokens, ...ctxMaxFields(), inputTokens: c.post_tokens, outputTokens: 0 });
+          }
         }
         else if (m.type === 'system' && m.subtype === 'task_notification') {
           emit('wake', parseClaudeTaskNotification(m));
@@ -356,9 +414,11 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (u) {
             // Context size = everything the last call read (fresh + cached input); outputs add on top for the next call.
             const input = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+            const contextTokens = input + (u.output_tokens ?? 0);
+            lastTokens = { contextTokens, inputTokens: input, outputTokens: u.output_tokens ?? 0 };
             // usa-31: inputTokens stays the sum; the split lets usage price cache reads/writes at their own tier rates.
             emit('usage', {
-              contextTokens: input + (u.output_tokens ?? 0), inputTokens: input, outputTokens: u.output_tokens ?? 0,
+              contextTokens, ...ctxMaxFields(), inputTokens: input, outputTokens: u.output_tokens ?? 0,
               freshInputTokens: u.input_tokens ?? 0, cacheReadTokens: u.cache_read_input_tokens ?? 0, cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
             });
           }
@@ -376,6 +436,21 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (wake) emit('wake', wake);
         } else if (m.type === 'result') {
           const isError = m.is_error || String(m.subtype ?? '').startsWith('error');
+          const resultCtxMax = extractModelContextWindow(m.modelUsage, servingModel());
+          if (resultCtxMax && (!ctxMax || ctxMax.max !== resultCtxMax.max || normModel(ctxMax.model) !== normModel(resultCtxMax.model))) {
+            ctxMax = resultCtxMax;
+            // Re-emit the latest token breakdown with its model and contextMax; windowOnly skips double-counting in token accounting.
+            if (lastTokens !== null) {
+              emit('usage', {
+                contextTokens: lastTokens.contextTokens,
+                model: resultCtxMax.model,
+                contextMax: resultCtxMax.max,
+                inputTokens: lastTokens.inputTokens,
+                outputTokens: lastTokens.outputTokens,
+                windowOnly: true,
+              });
+            }
+          }
           // A message steered into a prior turn can run as its own turn after /compact is sent, emitting a
           // non-error `result` before the CLI compacts (rn-84a14479329b, rn-138a276b6966). Keep /compact's turn
           // open (pending=1, status=running, slashTurn=true) until compact_boundary + its result, an explicit
