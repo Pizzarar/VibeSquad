@@ -217,6 +217,10 @@ test("C2 contracts: plain-text rendering only, aria-expanded disclosure, leans o
     assert.match(line, /^html\[data-vibe="boring"\] \.boring-decision-/, `scoped to .boring-decision-*: ${line}`);
   }
   assert.match(c2Css, /\.boring-decision-choice\s*\{[^}]*white-space:\s*normal;/, "option buttons wrap instead of truncating");
+  assert.match(c2Css, /\.boring-decision-choice\s*\{[^}]*flex-wrap:\s*wrap;/, "idea-3663: lean tag, label, and hint wrap onto separate lines instead of squeezing");
+  assert.match(c2Css, /\.boring-decision-choice\s*\{[^}]*overflow-wrap:\s*break-word;/, "idea-3663: wrap at word boundaries instead of overflow-wrap: anywhere");
+  assert.match(c2Css, /\.boring-decision-choice\s*\{[^}]*word-break:\s*normal;/, "idea-3663: normal word breaking");
+  assert.match(c2Css, /\.boring-decision-lean-hint\s*\{[^}]*margin-left:\s*0;/, "idea-3663: wrapped lean hint aligns flush left");
   assert.match(c2Css, /\.boring-decision-source-body\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-y:\s*auto;/s, "source excerpt is pre-wrap and scrollable");
 });
 

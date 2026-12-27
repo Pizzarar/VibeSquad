@@ -97,12 +97,12 @@ const blockedWork = (workId, nextAction, promiseRef) => ({
   updatedAt: iso(NOW - 4 * 60_000),
 });
 
-async function openFixture(t, { width, height, agents, work }, body) {
+async function openFixture(t, { width, height, agents, work, decisions = [], skin = "final-mock" }, body) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width, height } },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.skin",${JSON.stringify(skin)});localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark"}));localStorage.setItem("vs.firstRunDone","1");
         window.EventSource = class { constructor(){ setTimeout(()=>{ this.onopen?.(); this.onmessage?.({data: JSON.stringify({kind:"connected"})}); this.onmessage?.({data: JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})}); },0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", (r) => r.fulfill({ json: REGISTRY })],
@@ -121,7 +121,7 @@ async function openFixture(t, { width, height, agents, work }, body) {
           },
         })],
         ["**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
-        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+        ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: decisions } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
         [/\/runner\/agents\/[^/]+\/input$/, (r) => r.fulfill({ json: { ok: true } })],
       ],
@@ -254,3 +254,90 @@ for (const [width, height] of [[1440, 900], [390, 844]]) {
     });
   });
 }
+
+test("idea-3663: at 320px wide the Decide LEAN chip keeps 'Option A' on one line and wraps unbroken tokens without overflow", { skip, timeout: 120_000 }, async (t) => {
+  const longUrl = `https://example.com/${"unbroken_segment_".repeat(12)}report.json`;
+  const decisions = [
+    {
+      id: "ny-00000000000000003663",
+      source: "log",
+      squad: "alpha",
+      squadName: "Alpha",
+      lane: "main",
+      askerId: "lead-alpha",
+      ask: "Pick a layout direction?",
+      decides: "Which layout direction ships",
+      lean: "Option A",
+      alts: ["Option B"],
+      kind: "yesno",
+      ts: NOW - 60_000,
+    },
+    {
+      id: "ny-00000000000000003664",
+      source: "log",
+      squad: "alpha",
+      squadName: "Alpha",
+      lane: "main",
+      askerId: "lead-alpha",
+      ask: "Open this artifact?",
+      decides: "Verify unbroken URL wraps with no overflow",
+      lean: longUrl,
+      alts: ["Skip"],
+      kind: "yesno",
+      ts: NOW - 50_000,
+    },
+  ];
+  await openFixture(t, { width: 320, height: 740, skin: "off", agents: [lead()], work: [], decisions }, async (page) => {
+    await page.locator("#shell-v2-phone-tab-needs").click();
+    const leanBtn = page.getByTestId("boring-decision-lean-ny-00000000000000003663");
+    await leanBtn.waitFor({ timeout: 15_000 });
+    const urlBtn = page.getByTestId("boring-decision-lean-ny-00000000000000003664");
+    await urlBtn.waitFor({ timeout: 15_000 });
+
+    const metrics = await page.evaluate(() => {
+      const readLines = (el) => {
+        const lines = [];
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          const text = node.textContent ?? "";
+          for (let i = 0; i < text.length; i++) {
+            const range = document.createRange();
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            const rect = range.getClientRects()[0];
+            if (!rect) continue;
+            const y = Math.round(rect.top);
+            if (!lines.length || Math.abs(lines[lines.length - 1].y - y) > 4) {
+              lines.push({ y, text: text[i] });
+            } else {
+              lines[lines.length - 1].text += text[i];
+            }
+          }
+        }
+        return lines.map((l) => l.text);
+      };
+      const optBtn = document.querySelector('[data-testid="boring-decision-lean-ny-00000000000000003663"]');
+      const urlEl = document.querySelector('[data-testid="boring-decision-lean-ny-00000000000000003664"]');
+      const labelSpan = optBtn.querySelectorAll("span")[1];
+      const hintSpan = optBtn.querySelector(".boring-decision-lean-hint");
+      const optCs = getComputedStyle(optBtn);
+      return {
+        overflowWrap: optCs.overflowWrap,
+        wordBreak: optCs.wordBreak,
+        labelLines: readLines(labelSpan),
+        hintLines: readLines(hintSpan),
+        optOverflow: optBtn.scrollWidth > optBtn.clientWidth + 1,
+        urlOverflow: urlEl.scrollWidth > urlEl.clientWidth + 1,
+        docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      };
+    });
+
+    assert.equal(metrics.overflowWrap, "break-word");
+    assert.equal(metrics.wordBreak, "normal");
+    assert.deepEqual(metrics.labelLines, ["Option A"], "LEAN chip label must not wrap mid-word at 320px");
+    assert.equal(metrics.optOverflow, false, "Option A button must not overflow horizontally at 320px");
+    assert.equal(metrics.urlOverflow, false, "unbroken URL button must wrap without horizontal overflow at 320px");
+    assert.equal(metrics.docOverflow, false, "page must not scroll sideways at 320px");
+  });
+});
