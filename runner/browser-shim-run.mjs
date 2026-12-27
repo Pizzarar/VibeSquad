@@ -11,6 +11,7 @@ import {
   captureDirIdentity,
   createBoundDir,
   findRealBrowser,
+  hasExplicitUserDataDirArg,
   isSnapBrowser,
   isSnapHiddenPath,
   removeBoundDir,
@@ -198,13 +199,19 @@ if (!real) {
   process.exit(127);
 }
 
-const ISO_SUBDIRS = ["home", "config", "cache", "data"];
+const ISO_SUBDIRS = ["home", "config", "cache", "data", "user-data"];
 
-function applyIsolatedEnv(env, isoDir) {
+function applyIsolatedEnv(env, isoDir, args = []) {
   env.HOME = path.join(isoDir, "home");
   env.XDG_CONFIG_HOME = path.join(isoDir, "config");
   env.XDG_CACHE_HOME = path.join(isoDir, "cache");
   env.XDG_DATA_HOME = path.join(isoDir, "data");
+  env.CHROME_CONFIG_HOME = path.join(isoDir, "config");
+  if (hasExplicitUserDataDirArg(args)) {
+    delete env.CHROME_USER_DATA_DIR;
+  } else {
+    env.CHROME_USER_DATA_DIR = path.join(isoDir, "user-data");
+  }
   env.VS_BROWSER_ISOLATED = "1";
 }
 
@@ -250,8 +257,15 @@ const SNAP_ISOLATION_SHELL = [
   'export XDG_DATA_HOME="$VS_ISO_DIR/data"',
   'export XDG_CONFIG_HOME="$VS_ISO_DIR/config"',
   'export XDG_CACHE_HOME="$VS_ISO_DIR/cache"',
+  'export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"',
+  'if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then',
+  '  unset CHROME_USER_DATA_DIR',
+  'else',
+  '  export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"',
+  'fi',
+  'unset VS_CLEAR_CHROME_USER_DATA_DIR',
   'export VS_BROWSER_ISOLATED=1',
-  'mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"',
+  'mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"',
   'exec "$SNAP/bin/chromium.launcher" "$@"',
 ].join("\n");
 
@@ -269,7 +283,7 @@ if (!snap) {
     }
     const createdIso = createBoundDir(isoBaseId, "vs-b-", { ownerPid: process.pid, subdirs: ISO_SUBDIRS });
     isoDirId = createdIso.identity;
-    applyIsolatedEnv(runEnv, createdIso.path);
+    applyIsolatedEnv(runEnv, createdIso.path, argv);
   }
   let res;
   try {
@@ -284,13 +298,14 @@ if (!snap) {
 const curTmp = runEnv.TMPDIR || runEnv.TMP || runEnv.TEMP || os.tmpdir();
 const safeTmp = snapSafeTmpdir({ exe: real, tmpdir: curTmp, home, snap: true });
 const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }).rewritten;
+const common = snapCommonDir({ home });
+const commonId = common ? captureDirIdentity(common, { home }) : null;
 
 // Choose a snap-visible staging base independently of whether TMPDIR itself needs relocation.
 let stageBase = null;
 if (safeTmp && safeTmp !== "/tmp") {
   stageBase = safeTmp;
 } else if (needsArgStaging || !alreadyIsolated) {
-  const common = snapCommonDir({ home });
   if (common) {
     stageBase = common;
   } else if (curTmp && path.relative("/tmp", curTmp).startsWith("..")) {
@@ -314,7 +329,15 @@ if (stageBase) {
   if (!stageBaseId) {
     throw new Error(`[browser-env] Refusing to sweep or create snap stage dir outside home: ${stageBase}`);
   }
-  sweepStaleSnapRunDirs(stageBaseId, { home });
+  // Only sweep the verified snapCommonDir; never sweep a caller-selected visible TMPDIR.
+  if (
+    commonId &&
+    stageBaseId.realPath === commonId.realPath &&
+    stageBaseId.dev === commonId.dev &&
+    stageBaseId.ino === commonId.ino
+  ) {
+    sweepStaleSnapRunDirs(stageBaseId, { home });
+  }
   const createdStage = createBoundDir(stageBaseId, SNAP_RUN_PREFIX, {
     ownerPid: process.pid,
     home,
@@ -323,13 +346,13 @@ if (stageBase) {
   stageDir = createdStage.path;
   stageDirId = createdStage.identity;
   if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
-  if (!alreadyIsolated) {
-    applyIsolatedEnv(runEnv, stageDir);
-  }
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });
     runArgs = staged.args;
     outputs = staged.outputs.map((out) => ({ ...out, bound: bindDestDir(out.dest, { home }) }));
+  }
+  if (!alreadyIsolated) {
+    applyIsolatedEnv(runEnv, stageDir, runArgs);
   }
 } else if (safeTmp) {
   runEnv.TMPDIR = safeTmp;
@@ -356,10 +379,18 @@ const missingOutputs = [];
 const refusedOutputs = [];
 try {
   const sysSnapName = !alreadyIsolated && stageDir ? resolveSystemSnapName(real) : null;
+  const snapExecEnv = sysSnapName
+    ? {
+      ...runEnv,
+      VS_ISO_DIR: stageDir,
+      ...(hasExplicitUserDataDirArg(runArgs) ? { VS_CLEAR_CHROME_USER_DATA_DIR: "1" } : {}),
+    }
+    : runEnv;
+  if (sysSnapName && !hasExplicitUserDataDirArg(runArgs)) delete snapExecEnv.VS_CLEAR_CHROME_USER_DATA_DIR;
   const res = sysSnapName
     ? spawnSync("/usr/bin/snap", ["run", "--shell", sysSnapName, "-c", SNAP_ISOLATION_SHELL, "--", ...runArgs], {
       stdio: "inherit",
-      env: { ...runEnv, VS_ISO_DIR: stageDir },
+      env: snapExecEnv,
     })
     : spawnSync(real, runArgs, { stdio: "inherit", env: runEnv });
   status = res.status ?? 1;

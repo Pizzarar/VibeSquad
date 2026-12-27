@@ -154,7 +154,24 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   if (!exe) return false;
   if (exe.startsWith("/snap/")) return true;
   if (isSymlinkToSnap(exe)) return true;
-  try { return readHead(exe).includes("/snap/bin/"); } catch { return false; }
+  try {
+    const head = readHead(exe);
+    if (head.includes("/snap/bin/")) return true;
+    if (head.includes("/usr/bin/snap")) return true;
+    if (/(?:^|\s)snap\s+run\b/.test(head)) return true;
+    return false;
+  } catch { return false; }
+}
+
+/** True when `args` explicitly specifies `--user-data-dir` (before any `--` end-of-options marker). */
+export function hasExplicitUserDataDirArg(args) {
+  if (!Array.isArray(args)) return false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (a === "--") break;
+    if (a === "--user-data-dir" || a.startsWith("--user-data-dir=")) return true;
+  }
+  return false;
 }
 
 export const BOUND_DIR_SUFFIX_BYTES = 3;
@@ -374,28 +391,44 @@ function defaultPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
 
-/** True when `dir` carries a regular non-symlink `.vs-owner-pid` marker whose process is still alive. */
-export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
+/**
+ * Read and validate a stage directory's `.vs-owner-pid` marker. Returns the positive integer PID only when
+ * `.vs-owner-pid` is a non-symlink regular file with `nlink === 1`, owned by the current UID (when available),
+ * size in `(0, 32]`, and strictly decimal digits parsing to a positive integer. Otherwise returns `null`.
+ */
+export function readStageDirOwnerPid(dir) {
   const pidFile = path.join(dir, SNAP_OWNER_PID_FILE);
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
   let fd = null;
   try {
     const lst = fs.lstatSync(pidFile);
-    if (!lst.isFile()) return false;
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.nlink !== 1) return null;
+    if (currentUid !== null && lst.uid !== currentUid) return null;
+    if (lst.size <= 0 || lst.size > 32) return null;
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
     fd = fs.openSync(pidFile, flags);
-    if (!fs.fstatSync(fd).isFile()) return false;
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || fst.nlink !== 1) return null;
+    if (currentUid !== null && fst.uid !== currentUid) return null;
+    if (fst.size <= 0 || fst.size > 32) return null;
     const buf = Buffer.allocUnsafe(32);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (n <= 0) return false;
+    if (n <= 0) return null;
     const raw = buf.subarray(0, n).toString("utf8").trim();
-    if (!/^\d+$/.test(raw)) return false;
+    if (!/^\d+$/.test(raw)) return null;
     const pid = Number.parseInt(raw, 10);
-    return Number.isInteger(pid) && pid > 0 && pidAlive(pid);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
+}
+
+/** True when `dir` carries a valid regular non-symlink `.vs-owner-pid` marker whose process is still alive. */
+export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
+  const pid = readStageDirOwnerPid(dir);
+  return pid !== null && pidAlive(pid);
 }
 
 function openAndFstatDir(realPath, platform = process.platform) {
@@ -645,17 +678,20 @@ export function removeBoundDir(targetIdentity, parentIdentity = null, { home, pl
 }
 
 /**
- * Sweep stale `vs-pw-*` directories under a validated `baseIdentity` (skipping live owner PIDs and
- * non-matching identities, and never touching CDP `vs-c-*` dirs). On Linux, opens `baseIdentity` and
- * each `vs-pw-*` entry directly via `/proc/self/fd/${baseFd}/${name}` with `O_DIRECTORY | O_NOFOLLOW`
+ * Sweep stale stage directories matching `prefix` (default `vs-pw-`, never touching CDP `vs-c-*` dirs unless
+ * explicitly requested) under a validated `baseIdentity`. REQUIRES a valid `.vs-owner-pid` marker (regular file,
+ * `nlink === 1`, owned by current UID, positive integer PID) whose process is no longer alive; directories with
+ * missing, unreadable, non-regular, or unparseable markers are skipped and never deleted. On Linux, opens
+ * `baseIdentity` and each entry directly via `/proc/self/fd/${baseFd}/${name}` with `O_DIRECTORY | O_NOFOLLOW`
  * so prefix, age, owner, and recursive removal all bind to the same directory entry without following symlinks.
  */
 export function sweepStaleSnapRunDirs(
   baseIdentity,
-  { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, pidAlive = defaultPidAlive, home, platform = process.platform } = {},
+  { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, pidAlive = defaultPidAlive, home, platform = process.platform, prefix = SNAP_RUN_PREFIX } = {},
 ) {
   let removed = 0;
-  if (!verifyDirIdentity(baseIdentity, { home, platform })) return { removed };
+  if (!prefix || !verifyDirIdentity(baseIdentity, { home, platform })) return { removed };
+  const enforceAge = maxAgeMs !== null && maxAgeMs >= 0;
   if (platform === "linux" && process.platform === "linux") {
     const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
     const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
@@ -668,15 +704,16 @@ export function sweepStaleSnapRunDirs(
       }
       const baseProc = `/proc/self/fd/${baseFd}`;
       for (const e of fs.readdirSync(baseProc, { withFileTypes: true })) {
-        if (!e.name.startsWith(SNAP_RUN_PREFIX) || e.isSymbolicLink() || !e.isDirectory()) continue;
+        if (!e.name.startsWith(prefix) || e.isSymbolicLink() || !e.isDirectory()) continue;
         let entryFd = null;
         try {
           entryFd = fs.openSync(`${baseProc}/${e.name}`, dirFlags);
           const entryStat = fs.fstatSync(entryFd);
           if (!entryStat.isDirectory()) continue;
           if (currentUid !== null && entryStat.uid !== currentUid) continue;
-          if (now - entryStat.mtimeMs <= maxAgeMs) continue;
-          if (isStageDirOwnerAlive(`/proc/self/fd/${entryFd}`, { pidAlive })) continue;
+          if (enforceAge && now - entryStat.mtimeMs <= maxAgeMs) continue;
+          const ownerPid = readStageDirOwnerPid(`/proc/self/fd/${entryFd}`);
+          if (ownerPid === null || pidAlive(ownerPid)) continue;
           if (removeOpenBoundDirLinux(baseFd, entryFd, e.name, entryStat, baseIdentity, { home, platform })) {
             removed++;
           }
@@ -693,12 +730,15 @@ export function sweepStaleSnapRunDirs(
   }
   try {
     for (const e of fs.readdirSync(baseIdentity.realPath, { withFileTypes: true })) {
-      if (!e.isDirectory() || e.isSymbolicLink() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
+      if (!e.isDirectory() || e.isSymbolicLink() || !e.name.startsWith(prefix)) continue;
       const p = path.join(baseIdentity.realPath, e.name);
       const targetId = captureDirIdentity(p, { home, platform });
       if (!targetId) continue;
-      try { if (now - fs.lstatSync(targetId.realPath).mtimeMs <= maxAgeMs) continue; } catch { continue; }
-      if (isStageDirOwnerAlive(targetId.realPath, { pidAlive })) continue;
+      if (enforceAge) {
+        try { if (now - fs.lstatSync(targetId.realPath).mtimeMs <= maxAgeMs) continue; } catch { continue; }
+      }
+      const ownerPid = readStageDirOwnerPid(targetId.realPath);
+      if (ownerPid === null || pidAlive(ownerPid)) continue;
       if (removeBoundDir(targetId, baseIdentity, { home, platform })) removed++;
     }
   } catch {}

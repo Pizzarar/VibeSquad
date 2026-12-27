@@ -1126,6 +1126,7 @@ test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap com
   fs.mkdirSync(linkCommon);
   const validStale = path.join(linkCommon, "vs-pw-stale-ok");
   fs.mkdirSync(validStale);
+  fs.writeFileSync(path.join(validStale, SNAP_OWNER_PID_FILE), "99999999\n");
   fs.utimesSync(validStale, old, old);
   const validEnv = { TMPDIR: hiddenCache };
   const validRes = applySnapSafeTmpdir("/snap/bin/chromium", {
@@ -3437,5 +3438,126 @@ test("M1 (Solid564): closeBrowser captures, persists, and warns browser.log diag
     console.warn = origWarn;
     if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
     else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("M1 (Solid567): closeBrowser and persistentContext preserve browser.log when disconnected/close fires before close() rejects", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-s567-m1-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  const origWarn = console.warn;
+  try {
+    // (a) Regular browser emits `disconnected` before `close()` rejects.
+    const warnsA = [];
+    let isoDirA = null;
+    let isoExistedDuringWarnA = false;
+    console.warn = (...a) => {
+      if (isoDirA && fs.existsSync(isoDirA)) isoExistedDuringWarnA = true;
+      warnsA.push(a.join(" "));
+    };
+    const modA = {
+      chromium: {
+        launch: async (opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirA = path.dirname(logFile);
+          fs.writeFileSync(logFile, "disconnect-before-close-reject\n");
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => {
+            b.emit("disconnected");
+            throw new Error("close rejected after disconnect");
+          };
+          return b;
+        },
+      },
+    };
+    const wrappedA = withDefaultBrowserExecutable(modA, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const browserA = await wrappedA.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+    await closeBrowser(browserA);
+    assert.equal(fs.existsSync(isoDirA), false, "isoDir cleaned up after closeBrowser settles");
+    assert.equal(isoExistedDuringWarnA, true, "browser.log must still exist when warning fires");
+    const matchA = warnsA.find((w) => w.includes("disconnect-before-close-reject"));
+    assert.ok(matchA, `expected disconnect-before-close-reject in ${JSON.stringify(warnsA)}`);
+    const savedA = matchA.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedA && fs.readFileSync(savedA, "utf8").includes("disconnect-before-close-reject"));
+
+    // (b) Persistent context writes to browser.log, emits `close`, and `close()` rejects.
+    const warnsB = [];
+    let isoDirB = null;
+    let isoExistedDuringWarnB = false;
+    console.warn = (...a) => {
+      if (isoDirB && fs.existsSync(isoDirB)) isoExistedDuringWarnB = true;
+      warnsB.push(a.join(" "));
+    };
+    const modB = {
+      chromium: {
+        launch: async () => { throw new Error("unused"); },
+        launchPersistentContext: async (_dir, opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirB = path.dirname(logFile);
+          const ctx = new EventEmitter();
+          ctx.close = async () => {
+            fs.writeFileSync(logFile, "persistent-close-failure-log\n");
+            ctx.emit("close");
+            throw new Error("persistent close rejected");
+          };
+          return ctx;
+        },
+      },
+    };
+    const wrappedB = withDefaultBrowserExecutable(modB, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const pctx = await wrappedB.chromium.launchPersistentContext(path.join(isoRoot, "prof"), { args: [] });
+    await assert.rejects(() => pctx.close(), /persistent close rejected/);
+    assert.equal(fs.existsSync(isoDirB), false, "persistent isoDir cleaned up after close settles");
+    assert.equal(isoExistedDuringWarnB, true, "persistent browser.log must still exist when warning fires");
+    const matchB = warnsB.find((w) => w.includes("persistent-close-failure-log"));
+    assert.ok(matchB, `expected persistent-close-failure-log in ${JSON.stringify(warnsB)}`);
+    const savedB = matchB.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedB && fs.readFileSync(savedB, "utf8").includes("persistent-close-failure-log"));
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("M2 (Solid567): createBrowserIsolation overrides inherited CHROME_CONFIG_HOME and CHROME_USER_DATA_DIR for non-snap and snap", () => {
+  const base = mkTmp("vs-s567-m2-");
+  const inheritedConfig = path.join(base, "shared-config");
+  const inheritedUdd = path.join(base, "shared-udd");
+
+  for (const isSnap of [false, true]) {
+    const iso = createBrowserIsolation({
+      exe: isSnap ? "/snap/bin/chromium" : "/usr/bin/google-chrome",
+      baseDir: base,
+      isSnap,
+      readHead: () => "",
+    });
+    try {
+      const noUdd = iso.applyOptions({
+        args: ["--no-sandbox"],
+        env: { CHROME_CONFIG_HOME: inheritedConfig, CHROME_USER_DATA_DIR: inheritedUdd },
+      });
+      assert.equal(noUdd.env.CHROME_CONFIG_HOME, iso.subdirs.config);
+      assert.equal(noUdd.env.CHROME_USER_DATA_DIR, iso.subdirs.userData);
+      assert.ok(fs.statSync(iso.subdirs.userData).isDirectory());
+
+      const withUdd = iso.applyOptions({
+        args: ["--no-sandbox", "--user-data-dir=/custom/prof"],
+        env: { CHROME_CONFIG_HOME: inheritedConfig, CHROME_USER_DATA_DIR: inheritedUdd },
+      });
+      assert.equal(withUdd.env.CHROME_CONFIG_HOME, iso.subdirs.config);
+      assert.equal(withUdd.env.CHROME_USER_DATA_DIR, undefined);
+      if (isSnap) {
+        assert.equal(withUdd.env.VS_CLEAR_CHROME_USER_DATA_DIR, "1");
+        const script = fs.readFileSync(iso.wrapperPath, "utf8");
+        assert.ok(script.includes('export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"'));
+        assert.ok(script.includes("unset CHROME_USER_DATA_DIR"));
+        assert.ok(script.includes('export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"'));
+      }
+    } finally {
+      iso.cleanup();
+    }
   }
 });

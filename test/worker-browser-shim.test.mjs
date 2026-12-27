@@ -9,6 +9,7 @@ import {
   applyBrowserShim,
   BROWSER_SHIM_DIR,
   BROWSER_SHIM_MARKER,
+  captureDirIdentity,
   createSnapStageDir,
   findBrowser,
   findRealBrowser,
@@ -17,10 +18,14 @@ import {
   isSnapBrowser,
   isSnapHiddenPath,
   isStageDirOwnerAlive,
+  readStageDirOwnerPid,
   SNAP_CDP_PREFIX,
+  SNAP_COMMON_MAX_LEN,
   SNAP_OWNER_PID_FILE,
+  SNAP_RUN_MAX_AGE_MS,
   SNAP_RUN_PREFIX,
   stageSnapArgs,
+  sweepStaleSnapRunDirs,
   workerBrowserEnv,
 } from "../runner/browser-env.mjs";
 import { applyGitShim, GIT_SHIM_DIR } from "../runner/git-guard.mjs";
@@ -39,6 +44,20 @@ test.after(() => {
 });
 function mkTmp(prefix) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+
+function mkShortSnapHome(prefix) {
+  const preferred = process.env.VS_TEST_TMPDIR || os.tmpdir();
+  const fits = (dir) =>
+    Buffer.byteLength(path.join(dir, `${prefix}XXXXXX`, "snap", "chromium", "common"), "utf8") <= SNAP_COMMON_MAX_LEN;
+  let base = preferred;
+  if (!fits(base)) {
+    const fallback = os.tmpdir();
+    base = fits(fallback) ? fallback : "/tmp";
+  }
+  const d = fs.mkdtempSync(path.join(base, prefix));
   tmpDirs.push(d);
   return d;
 }
@@ -388,14 +407,15 @@ test("r2 M2: stage cleanup never blocks on a FIFO or symlink .vs-owner-pid marke
   assert.equal(isStageDirOwnerAlive(fifoStage), false);
   assert.equal(isStageDirOwnerAlive(symStage), false);
 
-  // Unexpired stage dirs are skipped without opening their markers; expired ones with FIFO/symlink markers are swept cleanly.
+  // Unexpired stage dirs are skipped without opening their markers; expired ones with FIFO/symlink markers are ALSO skipped (H2).
   createSnapStageDir(base, { now: Date.now() });
   assert.equal(fs.existsSync(fifoStage), true, "unexpired stage dir kept");
   assert.equal(fs.existsSync(symStage), true, "unexpired stage dir kept");
 
   createSnapStageDir(base, { now: Date.now() + 10 * 3_600_000 });
-  assert.equal(fs.existsSync(fifoStage), false, "expired FIFO-marker stage dir swept without hanging");
-  assert.equal(fs.existsSync(symStage), false, "expired symlink-marker stage dir swept without following symlink");
+  assert.equal(fs.existsSync(fifoStage), true, "expired FIFO-marker stage dir skipped without hanging or deleting");
+  assert.equal(fs.existsSync(symStage), true, "expired symlink-marker stage dir skipped without following symlink or deleting");
+  assert.equal(fs.readFileSync(symTarget, "utf8"), `${process.pid}\n`);
 });
 
 test("M5: browser shim CDP pipe mode uses separate vs-c- prefix + live owner PID so CLI sweeper never removes an active profile", { skip: process.platform !== "linux" }, () => {
@@ -434,6 +454,7 @@ done
     HOME: fakeHome,
     TMPDIR: path.join(fakeHome, ".cache", "vibesquad-tmp"),
     PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
   };
   delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 
@@ -666,8 +687,7 @@ printf 'VS_BROWSER_ISOLATED=%s\\n' "$VS_BROWSER_ISOLATED"
   assert.equal(preCdp.XDG_DATA_HOME, preIsoData);
 
   // 2. Snap CLI + CDP pipe: distinct HOME & XDG_DATA_HOME under snap common, never shared account HOME.
-  const snapHome = fs.mkdtempSync("/tmp/vsi-");
-  tmpDirs.push(snapHome);
+  const snapHome = mkShortSnapHome("vsi-");
   const common = path.join(snapHome, "snap", "chromium", "common");
   const snapBin = path.join(snapHome, "bin");
   fs.mkdirSync(common, { recursive: true });
@@ -716,4 +736,302 @@ printf 'VS_BROWSER_ISOLATED=%s\\n' "$VS_BROWSER_ISOLATED"
   assert.notEqual(sp1.HOME, sp2.HOME, "consecutive snap CDP launches must get distinct HOME");
   assert.notEqual(sp1.XDG_DATA_HOME, sp2.XDG_DATA_HOME, "consecutive snap CDP launches must get distinct XDG_DATA_HOME");
   assert.equal(sp1.VS_BROWSER_ISOLATED, "1");
+});
+
+test("H1 (Solid567): CDP shim detects symlinks to /usr/bin/snap and wrapper scripts invoking snap run", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const cdpHelper = path.join(path.dirname(BROWSER_SHIM_DIR), "browser-shim-cdp.mjs");
+  const fakeHome = mkShortSnapHome("vsh1-");
+  const common = path.join(fakeHome, "snap", "chromium", "common");
+  const realBin = path.join(fakeHome, "bin");
+  fs.mkdirSync(realBin, { recursive: true });
+
+  // 1. Symlink outside /snap/ resolving to /usr/bin/snap: must be detected as snap and fail closed when common dir is missing.
+  if (fs.existsSync("/usr/bin/snap")) {
+    const snapLink = path.join(realBin, "chromium-browser");
+    fs.symlinkSync("/usr/bin/snap", snapLink);
+    assert.equal(isSnapBrowser(snapLink), true);
+    const helperRes = spawnSync(process.execPath, [cdpHelper, "is-snap", snapLink], { encoding: "utf8" });
+    assert.equal(helperRes.status, 0);
+
+    const env = {
+      ...process.env,
+      HOME: fakeHome,
+      TMPDIR: path.join(fakeHome, ".cache", "tmp"),
+      PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+      VS_GIT_GUARD_NODE: process.execPath,
+    };
+    delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+    delete env.VS_BROWSER_ISOLATED;
+    const res = spawnSync(shimExe, ["--remote-debugging-pipe"], { env, encoding: "utf8" });
+    assert.equal(res.status, 1, `expected fail-closed snap path, stdout=${res.stdout} stderr=${res.stderr}`);
+    assert.match(res.stderr, /refusing unisolated snap Chromium launch/);
+    fs.unlinkSync(snapLink);
+  }
+
+  // 2. Wrapper script outside /snap/ invoking `snap run` (no `/snap/bin/` literal): CDP shim takes snap path.
+  fs.mkdirSync(common, { recursive: true });
+  const wrapper = path.join(realBin, "chromium-browser");
+  fs.writeFileSync(wrapper, `#!/bin/sh
+# wrapper invoking: snap run chromium
+printf 'HOME=%s\\n' "$HOME"
+printf 'TMPDIR=%s\\n' "$TMPDIR"
+`, { mode: 0o755 });
+  assert.equal(isSnapBrowser(wrapper), true);
+  const env2 = {
+    ...process.env,
+    HOME: fakeHome,
+    TMPDIR: path.join(fakeHome, ".cache", "tmp"),
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete env2.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete env2.VS_BROWSER_ISOLATED;
+  const res2 = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: env2, encoding: "utf8" });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.match(res2.stdout, new RegExp(`HOME=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${SNAP_CDP_PREFIX}`));
+  assert.match(res2.stdout, new RegExp(`TMPDIR=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${SNAP_CDP_PREFIX}`));
+});
+
+test("H2 (Solid567): sweepStaleSnapRunDirs requires valid .vs-owner-pid and CLI shim never sweeps caller-selected TMPDIR", { skip: process.platform !== "linux" }, () => {
+  const base = mkTmp("vs-s567-h2-");
+  const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+
+  const missingPid = path.join(base, `${SNAP_RUN_PREFIX}missing`);
+  const emptyPid = path.join(base, `${SNAP_RUN_PREFIX}empty`);
+  const badPid = path.join(base, `${SNAP_RUN_PREFIX}bad`);
+  const bigPid = path.join(base, `${SNAP_RUN_PREFIX}big`);
+  const hardlinkPid = path.join(base, `${SNAP_RUN_PREFIX}hard`);
+  const symPid = path.join(base, `${SNAP_RUN_PREFIX}sym`);
+  const fifoPid = path.join(base, `${SNAP_RUN_PREFIX}fifo`);
+  const validDead = path.join(base, `${SNAP_RUN_PREFIX}dead`);
+  const validLive = path.join(base, `${SNAP_RUN_PREFIX}live`);
+  for (const d of [missingPid, emptyPid, badPid, bigPid, hardlinkPid, symPid, fifoPid, validDead, validLive]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const externalPid = path.join(base, "external-pid.txt");
+  fs.writeFileSync(externalPid, "99999999\n");
+
+  fs.writeFileSync(path.join(emptyPid, SNAP_OWNER_PID_FILE), "   \n");
+  fs.writeFileSync(path.join(badPid, SNAP_OWNER_PID_FILE), "not-a-pid\n");
+  fs.writeFileSync(path.join(bigPid, SNAP_OWNER_PID_FILE), `99999999${" ".repeat(30)}\n`);
+  fs.linkSync(externalPid, path.join(hardlinkPid, SNAP_OWNER_PID_FILE));
+  fs.symlinkSync(externalPid, path.join(symPid, SNAP_OWNER_PID_FILE));
+  assert.equal(spawnSync("mkfifo", [path.join(fifoPid, SNAP_OWNER_PID_FILE)]).status, 0);
+  fs.writeFileSync(path.join(validDead, SNAP_OWNER_PID_FILE), "99999999\n");
+  fs.writeFileSync(path.join(validLive, SNAP_OWNER_PID_FILE), `${process.pid}\n`);
+
+  for (const d of [missingPid, emptyPid, badPid, bigPid, hardlinkPid, symPid, fifoPid, validDead, validLive]) {
+    fs.utimesSync(d, old, old);
+  }
+
+  assert.equal(readStageDirOwnerPid(missingPid), null);
+  assert.equal(readStageDirOwnerPid(emptyPid), null);
+  assert.equal(readStageDirOwnerPid(badPid), null);
+  assert.equal(readStageDirOwnerPid(bigPid), null);
+  assert.equal(readStageDirOwnerPid(hardlinkPid), null);
+  assert.equal(readStageDirOwnerPid(symPid), null);
+  assert.equal(readStageDirOwnerPid(fifoPid), null);
+  assert.equal(readStageDirOwnerPid(validDead), 99999999);
+  assert.equal(readStageDirOwnerPid(validLive), process.pid);
+
+  const baseId = captureDirIdentity(base);
+  const res = sweepStaleSnapRunDirs(baseId, { now: Date.now() });
+  assert.equal(res.removed, 1);
+  assert.equal(fs.existsSync(validDead), false, "only old dir with valid dead .vs-owner-pid is removed");
+  for (const kept of [missingPid, emptyPid, badPid, bigPid, hardlinkPid, symPid, fifoPid, validLive]) {
+    assert.equal(fs.existsSync(kept), true, `expected ${path.basename(kept)} to be skipped`);
+  }
+
+  // CLI shim must NEVER sweep a caller-selected visible TMPDIR when snapCommonDir is unavailable.
+  const fakeHome = mkTmp("vs-s567-h2-home-");
+  const visibleTmp = path.join(fakeHome, "caller-tmp");
+  const realBin = path.join(fakeHome, "bin");
+  fs.mkdirSync(visibleTmp, { recursive: true });
+  fs.mkdirSync(realBin, { recursive: true });
+  const callerStale = path.join(visibleTmp, `${SNAP_RUN_PREFIX}caller`);
+  fs.mkdirSync(callerStale, { recursive: true });
+  fs.writeFileSync(path.join(callerStale, SNAP_OWNER_PID_FILE), "99999999\n");
+  fs.utimesSync(callerStale, old, old);
+
+  fs.writeFileSync(path.join(realBin, "chromium-browser"), `#!/bin/sh
+# marker for isSnapBrowser: /snap/bin/chromium
+exit 0
+`, { mode: 0o755 });
+
+  const cliEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    TMPDIR: visibleTmp,
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete cliEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete cliEnv.VS_BROWSER_ISOLATED;
+
+  const cliRes = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  assert.equal(fs.existsSync(callerStale), true, "caller-selected TMPDIR must never be swept");
+});
+
+test("H3 (Solid567): CDP shim resists ancestor symlink snap sweep and replaced non-snap exit cleanup", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+
+  // 1. Ancestor symlink under HOME (`<home>/snap -> outsideDir`) must prevent snap sweep from deleting outside HOME.
+  const root = mkTmp("vs-s567-h3-");
+  const fakeHome = mkShortSnapHome("vsh3-");
+  const outsideSnap = path.join(root, "outside-snap");
+  const outsideCommon = path.join(outsideSnap, "chromium", "common");
+  const outsideDeadCdp = path.join(outsideCommon, `${SNAP_CDP_PREFIX}dead01`);
+  const realBin = path.join(fakeHome, "bin");
+  fs.mkdirSync(outsideDeadCdp, { recursive: true });
+  fs.writeFileSync(path.join(outsideDeadCdp, SNAP_OWNER_PID_FILE), "99999999\n");
+  fs.writeFileSync(path.join(outsideDeadCdp, "keep.txt"), "do-not-delete");
+  fs.symlinkSync(outsideSnap, path.join(fakeHome, "snap"));
+  fs.mkdirSync(realBin, { recursive: true });
+  fs.writeFileSync(path.join(realBin, "chromium-browser"), `#!/bin/sh
+# marker for isSnapBrowser: /snap/bin/chromium
+exit 0
+`, { mode: 0o755 });
+
+  const snapEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    TMPDIR: path.join(fakeHome, ".cache", "tmp"),
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete snapEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete snapEnv.VS_BROWSER_ISOLATED;
+
+  const snapRes = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: snapEnv, encoding: "utf8" });
+  assert.equal(snapRes.status, 1, `expected refusal for symlinked snap ancestor, stdout=${snapRes.stdout} stderr=${snapRes.stderr}`);
+  assert.equal(fs.existsSync(path.join(outsideDeadCdp, "keep.txt")), true, "outside dir must not be swept via ancestor symlink");
+
+  // 2. Replaced non-snap isolation dir (different inode) must NOT be deleted by exit trap.
+  const nsRoot = mkTmp("vs-s567-h3-ns-");
+  const nsHome = path.join(nsRoot, "home");
+  const nsTmp = path.join(nsRoot, "tmp");
+  const nsBin = path.join(nsRoot, "bin");
+  const movedOut = path.join(nsRoot, "moved-orig");
+  fs.mkdirSync(nsHome, { recursive: true });
+  fs.mkdirSync(nsTmp, { recursive: true });
+  fs.mkdirSync(nsBin, { recursive: true });
+  fs.writeFileSync(path.join(nsBin, "chromium-browser"), `#!/bin/sh
+iso="\${HOME%/home}"
+mv "$iso" "${movedOut}"
+mkdir -p "$iso"
+printf 'KEEP_REPLACED' > "$iso/sentinel.txt"
+exit 0
+`, { mode: 0o755 });
+
+  const nsEnv = {
+    ...process.env,
+    HOME: nsHome,
+    TMPDIR: nsTmp,
+    VS_TEST_TMPDIR: nsTmp,
+    PATH: `${BROWSER_SHIM_DIR}:${nsBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete nsEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete nsEnv.VS_BROWSER_ISOLATED;
+
+  const nsRes = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: nsEnv, encoding: "utf8" });
+  assert.equal(nsRes.status, 0, nsRes.stderr);
+  const entries = fs.readdirSync(nsTmp).filter((n) => n.startsWith(SNAP_CDP_PREFIX));
+  assert.equal(entries.length, 1, "replaced dir must not be removed by exit trap");
+  assert.equal(fs.readFileSync(path.join(nsTmp, entries[0], "sentinel.txt"), "utf8"), "KEEP_REPLACED");
+});
+
+test("M2 (Solid567): inherited CHROME_CONFIG_HOME and CHROME_USER_DATA_DIR are overridden on CLI and CDP launches", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const parseEnvOutput = (stdout) => Object.fromEntries(
+    stdout.trim().split("\n").filter(Boolean).map((line) => {
+      const idx = line.indexOf("=");
+      return [line.slice(0, idx), line.slice(idx + 1)];
+    }),
+  );
+
+  const printScript = (isSnap) => `#!/bin/sh
+${isSnap ? "# marker for isSnapBrowser: /snap/bin/chromium" : ""}
+printf 'HOME=%s\\n' "$HOME"
+printf 'CHROME_CONFIG_HOME=%s\\n' "$CHROME_CONFIG_HOME"
+if [ -n "\${CHROME_USER_DATA_DIR+x}" ]; then
+  printf 'CHROME_USER_DATA_DIR=%s\\n' "$CHROME_USER_DATA_DIR"
+else
+  printf 'CHROME_USER_DATA_DIR=<UNSET>\\n'
+fi
+`;
+
+  // Non-snap CLI & CDP
+  const nsRoot = mkTmp("vs-s567-m2-ns-");
+  const nsHome = path.join(nsRoot, "home");
+  const nsTmp = path.join(nsRoot, "tmp");
+  const nsBin = path.join(nsRoot, "bin");
+  fs.mkdirSync(nsHome, { recursive: true });
+  fs.mkdirSync(nsTmp, { recursive: true });
+  fs.mkdirSync(nsBin, { recursive: true });
+  fs.writeFileSync(path.join(nsBin, "chromium-browser"), printScript(false), { mode: 0o755 });
+
+  const sharedConfig = path.join(nsRoot, "shared-config");
+  const sharedUdd = path.join(nsRoot, "shared-udd");
+  const nsEnv = {
+    ...process.env,
+    HOME: nsHome,
+    TMPDIR: nsTmp,
+    VS_TEST_TMPDIR: nsTmp,
+    CHROME_CONFIG_HOME: sharedConfig,
+    CHROME_USER_DATA_DIR: sharedUdd,
+    PATH: `${BROWSER_SHIM_DIR}:${nsBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete nsEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete nsEnv.VS_BROWSER_ISOLATED;
+
+  for (const args of [["--version"], ["--remote-debugging-pipe"]]) {
+    const out = parseEnvOutput(spawnSync(shimExe, args, { env: nsEnv, encoding: "utf8" }).stdout);
+    const iso = path.dirname(out.HOME);
+    assert.equal(out.CHROME_CONFIG_HOME, path.join(iso, "config"));
+    assert.equal(out.CHROME_USER_DATA_DIR, path.join(iso, "user-data"));
+    assert.notEqual(out.CHROME_CONFIG_HOME, sharedConfig);
+    assert.notEqual(out.CHROME_USER_DATA_DIR, sharedUdd);
+
+    const outWithUdd = parseEnvOutput(spawnSync(shimExe, [...args, `--user-data-dir=${path.join(nsRoot, "explicit")}`], { env: nsEnv, encoding: "utf8" }).stdout);
+    const isoWithUdd = path.dirname(outWithUdd.HOME);
+    assert.equal(outWithUdd.CHROME_CONFIG_HOME, path.join(isoWithUdd, "config"));
+    assert.equal(outWithUdd.CHROME_USER_DATA_DIR, "<UNSET>");
+  }
+
+  // Snap CLI & CDP
+  const snapHome = mkShortSnapHome("vsm2-");
+  const common = path.join(snapHome, "snap", "chromium", "common");
+  const snapBin = path.join(snapHome, "bin");
+  fs.mkdirSync(common, { recursive: true });
+  fs.mkdirSync(snapBin, { recursive: true });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), printScript(true), { mode: 0o755 });
+
+  const snapEnv = {
+    ...process.env,
+    HOME: snapHome,
+    TMPDIR: path.join(snapHome, ".cache", "tmp"),
+    CHROME_CONFIG_HOME: sharedConfig,
+    CHROME_USER_DATA_DIR: sharedUdd,
+    PATH: `${BROWSER_SHIM_DIR}:${snapBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete snapEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete snapEnv.VS_BROWSER_ISOLATED;
+
+  for (const args of [["--version"], ["--remote-debugging-pipe"]]) {
+    const out = parseEnvOutput(spawnSync(shimExe, args, { env: snapEnv, encoding: "utf8" }).stdout);
+    const iso = path.dirname(out.HOME);
+    assert.ok(iso.startsWith(common + path.sep), iso);
+    assert.equal(out.CHROME_CONFIG_HOME, path.join(iso, "config"));
+    assert.equal(out.CHROME_USER_DATA_DIR, path.join(iso, "user-data"));
+
+    const outWithUdd = parseEnvOutput(spawnSync(shimExe, [...args, `--user-data-dir=${path.join(snapHome, "explicit")}`], { env: snapEnv, encoding: "utf8" }).stdout);
+    const isoWithUdd = path.dirname(outWithUdd.HOME);
+    assert.equal(outWithUdd.CHROME_CONFIG_HOME, path.join(isoWithUdd, "config"));
+    assert.equal(outWithUdd.CHROME_USER_DATA_DIR, "<UNSET>");
+  }
 });

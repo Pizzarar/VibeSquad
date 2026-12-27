@@ -58,11 +58,30 @@ if [ "$os_name" != "Linux" ]; then
   exec "$real" "$@"
 fi
 
+node_bin=${VS_GIT_GUARD_NODE:-node}
+cdp_helper="$self_dir/../browser-shim-cdp.mjs"
+nl='
+'
+
+has_explicit_udd() {
+  for a in "$@"; do
+    case $a in
+      --) return 1 ;;
+      --user-data-dir|--user-data-dir=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 is_snap=
-case $real in
-  /snap/*) is_snap=1 ;;
-  *) head -c 4096 "$real" 2>/dev/null | grep -q '/snap/bin/' && is_snap=1 ;;
-esac
+NODE_OPTIONS= "$node_bin" "$cdp_helper" is-snap "$real" 2>/dev/null
+snap_rc=$?
+if [ "$snap_rc" -eq 0 ]; then
+  is_snap=1
+elif [ "$snap_rc" -ne 1 ]; then
+  echo "vs browser-shim: snap detection helper failed (exit $snap_rc)" >&2
+  exit 127
+fi
 
 already_iso=
 [ "${VS_BROWSER_ISOLATED:-}" = "1" ] && already_iso=1
@@ -73,26 +92,27 @@ if [ -z "$is_snap" ]; then
   fi
   iso_base=${VS_TEST_TMPDIR:-${TMPDIR:-/tmp}}
   mkdir -p "$iso_base" 2>/dev/null || iso_base=/tmp
-  iso=$(mktemp -d "$iso_base/vs-c-XXXXXX" 2>/dev/null || true)
-  if [ -z "$iso" ]; then
-    echo "vs browser-shim: refusing unisolated browser launch (cannot create temp isolation dir)" >&2
+  created=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" create-bound "$iso_base" "vs-c-" "$$" "" "1" 2>/dev/null || true)
+  iso_json=${created%%"$nl"*}
+  iso=${created#*"$nl"}
+  if [ -z "$created" ] || [ -z "$iso_json" ] || [ -z "$iso" ] || [ "$iso" = "$created" ]; then
+    echo "vs browser-shim: refusing unisolated browser launch (cannot create bound temp isolation dir)" >&2
     exit 1
   fi
-  chmod 700 "$iso" 2>/dev/null || true
-  mkdir -p -m 700 "$iso/home" "$iso/config" "$iso/cache" "$iso/data" 2>/dev/null || {
-    rm -rf "$iso" 2>/dev/null || true
-    echo "vs browser-shim: refusing unisolated browser launch (cannot create isolation subdirs)" >&2
-    exit 1
-  }
-  printf '%s\n' "$$" > "$iso/.vs-owner-pid" 2>/dev/null || true
   export HOME="$iso/home"
   export XDG_CONFIG_HOME="$iso/config"
   export XDG_CACHE_HOME="$iso/cache"
   export XDG_DATA_HOME="$iso/data"
+  export CHROME_CONFIG_HOME="$iso/config"
+  if has_explicit_udd "$@"; then
+    unset CHROME_USER_DATA_DIR
+  else
+    export CHROME_USER_DATA_DIR="$iso/user-data"
+  fi
   export VS_BROWSER_ISOLATED=1
   child_pid=
   cleanup_iso() {
-    [ -n "$iso" ] && rm -rf "$iso" 2>/dev/null || true
+    [ -n "$iso_json" ] && NODE_OPTIONS= "$node_bin" "$cdp_helper" remove-bound "$iso_json" 2>/dev/null || true
   }
   trap cleanup_iso EXIT
   trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi' TERM INT HUP
@@ -108,27 +128,24 @@ if [ -z "$is_snap" ]; then
 fi
 
 home=${HOME%/}
-common="$home/snap/chromium/common"
+common=
 stage=
-if [ -n "$home" ] && [ -d "$common" ] && [ ! -L "$common" ] && [ "${#common}" -le 49 ]; then
-  # Sweep dead CDP stage dirs (separate vs-c- prefix; only remove dirs with a dead .vs-owner-pid).
-  for d in "$common"/vs-c-*; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
-    pid_file="$d/.vs-owner-pid"
-    [ -f "$pid_file" ] && [ ! -L "$pid_file" ] || continue
-    owner_pid=$(cat "$pid_file" 2>/dev/null || true)
-    case $owner_pid in
-      ''|*[!0-9]*) continue ;;
-    esac
-    if ! kill -0 "$owner_pid" 2>/dev/null; then
-      rm -rf "$d" 2>/dev/null || true
-    fi
-  done
-  stage=$(mktemp -d "$common/vs-c-XXXXXX" 2>/dev/null || true)
-  if [ -n "$stage" ]; then
-    chmod 700 "$stage" 2>/dev/null || true
-    # exec preserves $$, so this PID stays alive for the full lifetime of the Chromium process.
-    printf '%s\n' "$$" > "$stage/.vs-owner-pid" 2>/dev/null || true
+stage_json=
+if [ -n "$home" ]; then
+  common=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-common "$home" 2>/dev/null || true)
+fi
+if [ -n "$common" ]; then
+  # Sweep dead CDP stage dirs (separate vs-c- prefix; validates full ancestor chain inside HOME and requires valid dead .vs-owner-pid).
+  NODE_OPTIONS= "$node_bin" "$cdp_helper" sweep-cdp "$home" 2>/dev/null || true
+  create_subdirs=1
+  [ -n "$already_iso" ] && create_subdirs=0
+  # exec preserves $$, so .vs-owner-pid stays alive for the full lifetime of the Chromium process.
+  created=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" create-bound "$common" "vs-c-" "$$" "$home" "$create_subdirs" 2>/dev/null || true)
+  stage_json=${created%%"$nl"*}
+  stage=${created#*"$nl"}
+  if [ -z "$created" ] || [ -z "$stage_json" ] || [ -z "$stage" ] || [ "$stage" = "$created" ]; then
+    stage=
+    stage_json=
   fi
 fi
 
@@ -139,15 +156,16 @@ fi
 
 if [ -n "$stage" ]; then
   if [ -z "$already_iso" ]; then
-    mkdir -p -m 700 "$stage/home" "$stage/config" "$stage/cache" "$stage/data" 2>/dev/null || {
-      rm -rf "$stage" 2>/dev/null || true
-      echo "vs browser-shim: refusing unisolated snap Chromium launch (cannot create isolation subdirs)" >&2
-      exit 1
-    }
     export HOME="$stage/home"
     export XDG_CONFIG_HOME="$stage/config"
     export XDG_CACHE_HOME="$stage/cache"
     export XDG_DATA_HOME="$stage/data"
+    export CHROME_CONFIG_HOME="$stage/config"
+    if has_explicit_udd "$@"; then
+      unset CHROME_USER_DATA_DIR
+    else
+      export CHROME_USER_DATA_DIR="$stage/user-data"
+    fi
     export VS_BROWSER_ISOLATED=1
   fi
   case ${TMPDIR:-/tmp} in
@@ -222,13 +240,25 @@ if [ -z "$already_iso" ] && [ -n "$stage" ]; then
     fi
     if [ -n "$use_snap_shell" ]; then
       export VS_ISO_DIR="$stage"
+      if has_explicit_udd "$@"; then
+        export VS_CLEAR_CHROME_USER_DATA_DIR=1
+      else
+        unset VS_CLEAR_CHROME_USER_DATA_DIR
+      fi
       exec /usr/bin/snap run --shell "$snap_name" -c '
         export HOME="$VS_ISO_DIR/home"
         export XDG_DATA_HOME="$VS_ISO_DIR/data"
         export XDG_CONFIG_HOME="$VS_ISO_DIR/config"
         export XDG_CACHE_HOME="$VS_ISO_DIR/cache"
+        export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"
+        if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then
+          unset CHROME_USER_DATA_DIR
+        else
+          export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"
+        fi
+        unset VS_CLEAR_CHROME_USER_DATA_DIR
         export VS_BROWSER_ISOLATED=1
-        mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+        mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"
         exec "$SNAP/bin/chromium.launcher" "$@"
       ' -- "$@"
     fi

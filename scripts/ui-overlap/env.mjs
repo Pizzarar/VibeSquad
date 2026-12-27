@@ -11,6 +11,7 @@ import {
   createBoundDir,
   findBrowser,
   findRealBrowser,
+  hasExplicitUserDataDirArg,
   isBrowserShim,
   isSnapBrowser,
   isSnapHiddenPath,
@@ -470,8 +471,15 @@ export function buildSnapIsolationWrapper({ isoDir, snapName = "chromium", snapB
     '  export XDG_DATA_HOME="$VS_ISO_DIR/data"',
     '  export XDG_CONFIG_HOME="$VS_ISO_DIR/config"',
     '  export XDG_CACHE_HOME="$VS_ISO_DIR/cache"',
+    '  export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"',
+    '  if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then',
+    '    unset CHROME_USER_DATA_DIR',
+    '  else',
+    '    export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"',
+    '  fi',
+    '  unset VS_CLEAR_CHROME_USER_DATA_DIR',
     '  export VS_BROWSER_ISOLATED=1',
-    '  mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"',
+    '  mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"',
     '  exec "$SNAP/bin/chromium.launcher" "$@"',
     "' -- \"$@\"",
     "",
@@ -566,7 +574,7 @@ export function createBrowserIsolation({
   if (!parentId) {
     throw new Error(`[browser-env] Refusing to create isolation directory in invalid parent: ${parent}`);
   }
-  const isoSubdirNames = ["home", "data", "config", "cache"];
+  const isoSubdirNames = ["home", "data", "config", "cache", "user-data"];
   const snapName = snap ? resolveSnapName(exe, { platform, env, exists: has, readHead }) : null;
   const createdIso = createBoundDir(parentId, "vs-b-", {
     ...idOpts,
@@ -586,6 +594,7 @@ export function createBrowserIsolation({
     data: path.join(isoDir, "data"),
     config: path.join(isoDir, "config"),
     cache: path.join(isoDir, "cache"),
+    userData: path.join(isoDir, "user-data"),
   };
   const profileDir = path.join(isoDir, "profile");
   const ensureProfileDir = () => {
@@ -611,23 +620,38 @@ export function createBrowserIsolation({
   };
   const applyOptions = (options = {}) => {
     const opts = { ...options };
+    const explicitUdd = hasExplicitUserDataDirArg(wrapperPath
+      ? rewriteSnapUserDataDirArgs(opts.args, ensureProfileDir, { home, platform })
+      : opts.args);
+    const baseEnv = options.env ?? process.env;
+    const nextEnv = {
+      ...baseEnv,
+      CHROME_CONFIG_HOME: subdirs.config,
+    };
     if (wrapperPath) {
       opts.executablePath = wrapperPath;
       opts.args = rewriteSnapUserDataDirArgs(opts.args, ensureProfileDir, { home, platform });
-      if (overrideTmpdir && opts.env) {
-        opts.env = { ...opts.env, TMPDIR: overrideTmpdir };
+      if (overrideTmpdir) nextEnv.TMPDIR = overrideTmpdir;
+      if (explicitUdd) {
+        delete nextEnv.CHROME_USER_DATA_DIR;
+        nextEnv.VS_CLEAR_CHROME_USER_DATA_DIR = "1";
+      } else {
+        delete nextEnv.VS_CLEAR_CHROME_USER_DATA_DIR;
+        nextEnv.CHROME_USER_DATA_DIR = subdirs.userData;
       }
     } else {
-      const baseEnv = options.env ?? process.env;
-      opts.env = {
-        ...baseEnv,
-        HOME: subdirs.home,
-        XDG_DATA_HOME: subdirs.data,
-        XDG_CONFIG_HOME: subdirs.config,
-        XDG_CACHE_HOME: subdirs.cache,
-        VS_BROWSER_ISOLATED: "1",
-      };
+      nextEnv.HOME = subdirs.home;
+      nextEnv.XDG_DATA_HOME = subdirs.data;
+      nextEnv.XDG_CONFIG_HOME = subdirs.config;
+      nextEnv.XDG_CACHE_HOME = subdirs.cache;
+      nextEnv.VS_BROWSER_ISOLATED = "1";
+      if (explicitUdd) {
+        delete nextEnv.CHROME_USER_DATA_DIR;
+      } else {
+        nextEnv.CHROME_USER_DATA_DIR = subdirs.userData;
+      }
     }
+    opts.env = nextEnv;
     opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
     return opts;
   };
@@ -1000,12 +1024,21 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     let currentIso = initialIso;
     let currentCollector = capturePlaywrightLogsCollector(initial);
     let callerClosed = false;
+    let closing = false;
     let crashHandledForCurrent = false;
     let lastCrashInfo = null;
     let relaunches = 0;
     let relaunching = null;
     const handleDisconnect = (b, iso, collector) => {
-      if (callerClosed || b !== current) {
+      if (b !== current) {
+        iso?.cleanup();
+        return;
+      }
+      if (closing) {
+        // Defer cleanup until close()/closeBrowser() settles so browser.log stays intact on rejection/timeout.
+        return;
+      }
+      if (callerClosed) {
         iso?.cleanup();
         return;
       }
@@ -1059,8 +1092,8 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     const proxy = new Proxy(initial, {
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
-        if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
-        if (p === CLEANUP_BROWSER_ISOLATION) return () => { currentIso?.cleanup(); };
+        if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
+        if (p === CLEANUP_BROWSER_ISOLATION) return () => { closing = false; currentIso?.cleanup(); };
         if (p === CONSUME_BROWSER_CRASH_LOG) return ({ extraLogs = [], warn = false, reason = "" } = {}) => {
           if (lastCrashInfo) {
             const info = lastCrashInfo;
@@ -1101,6 +1134,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           if (typeof fn !== "function") return fn;
           return async (...a) => {
             callerClosed = true;
+            closing = true;
             try {
               return await fn.apply(current, a);
             } catch (err) {
@@ -1113,6 +1147,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               }
               throw err;
             } finally {
+              closing = false;
               currentIso?.cleanup();
             }
           };
@@ -1134,28 +1169,90 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       return res;
     }
     let callerClosed = false;
+    let closing = false;
     let crashHandled = false;
+    let lastCrashInfo = null;
     const collector = capturePlaywrightLogsCollector(res);
     const stderrCapture = attachStderrCapture(res);
+    const consumeCrashLog = ({ extraLogs = [], warn = false, reason = "" } = {}) => {
+      if (lastCrashInfo) {
+        const info = lastCrashInfo;
+        lastCrashInfo = null;
+        if (warn && info.full && !info.warned) {
+          info.warned = true;
+          console.warn(info.full);
+        }
+        return info;
+      }
+      if (!crashHandled) {
+        const mergedLogs = [...stderrCapture.getLines(), ...extraLogs];
+        if (warn) {
+          const info = surfaceCrash(iso, res, mergedLogs, collector, reason || "browser log");
+          if (info) {
+            crashHandled = true;
+            return info;
+          }
+          return null;
+        }
+        const recentLogs = [...getPlaywrightRecentLogs(res, collector), ...mergedLogs];
+        const text = formatBrowserCrashLog({
+          logFile: iso.logFile,
+          isoDir: iso.isoDir,
+          isoId: iso.isoId,
+          recentLogs,
+        });
+        if (text) {
+          crashHandled = true;
+          const saved = persistBrowserCrashLog(text);
+          const full = `${saved ? `[browser-env] ${reason || "browser log"} (${saved}):` : `[browser-env] ${reason || "browser log"}:`}\n${text}`;
+          return { text, saved, full, warned: false };
+        }
+      }
+      return null;
+    };
     res.on("close", () => {
       const captured = stderrCapture.getLines();
+      if (closing) {
+        // Defer detach/cleanup until close()/kill() settles so diagnostics remain intact on rejection/timeout.
+        return;
+      }
       stderrCapture.detach();
       if (!callerClosed && !crashHandled) {
         crashHandled = true;
-        surfaceCrash(iso, res, captured, collector);
+        lastCrashInfo = surfaceCrash(iso, res, captured, collector);
       }
       iso.cleanup();
     });
     return new Proxy(res, {
       get(t, p) {
+        if (p === RAW_BROWSER) return t;
+        if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
+        if (p === CLEANUP_BROWSER_ISOLATION) return () => {
+          closing = false;
+          stderrCapture.detach();
+          iso.cleanup();
+        };
+        if (p === CONSUME_BROWSER_CRASH_LOG) return consumeCrashLog;
         if (p === "close" || p === "kill" || p === Symbol.asyncDispose) {
           const fn = Reflect.get(t, p, t);
           if (typeof fn !== "function") return fn;
           return async (...a) => {
             callerClosed = true;
+            closing = true;
             try {
               return await fn.apply(t, a);
+            } catch (err) {
+              if (!crashHandled) {
+                const reason = p === "kill" ? "browser.kill failed" : "browser.close failed";
+                const info = surfaceCrash(iso, res, [...stderrCapture.getLines(), ...extractErrorLogLines(err)], collector, reason);
+                if (info) {
+                  crashHandled = true;
+                  lastCrashInfo = info;
+                }
+              }
+              throw err;
             } finally {
+              closing = false;
               stderrCapture.detach();
               iso.cleanup();
             }
