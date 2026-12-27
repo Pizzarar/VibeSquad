@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
@@ -651,4 +651,19 @@ test("idea-2871: an errored or finished worker does not hide an idle lane", asyn
   s.advance(30 * MIN);
   await s.kick.tick();
   assert.equal(s.sent.length, 1);
+});
+
+test("openPlanBlocks (idea-1233): 'not yet landed/merged/done' is no state word", () => {
+  const md = ["- N1 not yet landed, still running", "- N2 not yet merged todo", "- N3 not yet done; open"].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block N1", "plan block N2", "plan block N3"]);
+});
+
+test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label counts as no label", async () => {
+  const { safeSegment } = await import("../server/lead-handoff.mjs");
+  const mk = (labels) => ({ id: "w1", role: "worker", status: "running", labels });
+  const target = { id: "lead1" };
+  const blankTeam = safeSegment("   ");
+  assert.equal(runningLaneWorkers([mk({ team: "   ", lane: "solid" })], target, blankTeam, "solid").length, 0);
+  assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
+  assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
 });

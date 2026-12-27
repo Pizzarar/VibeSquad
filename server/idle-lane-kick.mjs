@@ -94,7 +94,7 @@ export function openPlanBlocks(briefText) {
     if (!m || /\bPASS\b/.test(line)) continue;
     // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
     // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
-    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);
+    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);
     if (!first?.[2]) continue;
     out.push(`plan block ${m[1]}`);
   }
@@ -112,8 +112,9 @@ export function runningLaneWorkers(agents, target, teamId, laneId) {
     if (effectiveAgentRole(a) !== "worker" || !BUSY.has(String(a.status ?? "").toLowerCase())) return false;
     const l = a.labels ?? {};
     if ((l["vs.parent"] || a.parentAgentId) === target.id) return true;
-    const aLane = l.lane || l.lead;
-    return !!aLane && !!l.team && norm(l.team) === norm(teamId) && norm(aLane) === norm(laneId);
+    const blank = (x) => !String(x ?? "").trim();
+    const aLane = blank(l.lane) ? l.lead : l.lane;
+    return !blank(aLane) && !blank(l.team) && norm(l.team) === norm(teamId) && norm(aLane) === norm(laneId);
   });
 }
 
