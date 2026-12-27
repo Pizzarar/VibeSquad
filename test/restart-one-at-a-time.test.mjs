@@ -911,7 +911,7 @@ test("H1 cleanup race: A paused in cleanup still holds OS name, B refuses until 
   const bEntered = path.join(dirs.root, "b-entered");
   const bRelease = path.join(dirs.root, "b-release");
 
-  // A holds an aged lock (>45m) and pauses right after verifying its own PID, before rmSync(lockFile).
+  // A holds an aged lock (>45m) and pauses in cleanup before rmSync(lockFile).
   const procA = runChild({
     ...dirs,
     entriesFile,
@@ -1054,4 +1054,87 @@ test("R8 M1: mixed-case Windows path gives helper and production the same name",
     fs.default.realpathSync = origRealpath;
     syncBuiltinESMExports();
   }
+});
+
+test("H1: EACCES on lock-file read during cleanup leaves no lock file and frees OS name", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origReadFileSync = fs.default.readFileSync;
+  let entered = false;
+  let cleanupReads = 0;
+
+  fs.default.readFileSync = function patchedRead(file, ...rest) {
+    if (entered && String(file) === dirs.lockFile) {
+      cleanupReads += 1;
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return origReadFileSync.apply(this, arguments);
+  };
+  syncBuiltinESMExports();
+
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered = true; } }), env, () => {});
+    assert.equal(entered, true, "run must enter body and own lock file");
+    assert.equal(cleanupReads, 0, "cleanup must not re-read the lock file");
+    assert.equal(existsSync(dirs.lockFile), false, "lock file must be removed even when reading it throws EACCES");
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "OS name must be free after cleanup");
+  } finally {
+    fs.default.readFileSync = origReadFileSync;
+    syncBuiltinESMExports();
+  }
+});
+
+test("M1: bind EACCES does zero reads of the lock file", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origCreateServer = net.createServer;
+  const origReadFileSync = fs.default.readFileSync;
+  const clock = Date.now();
+  const beforeContent = JSON.stringify({ pid: 555555, at: clock });
+  writeFileSync(dirs.lockFile, beforeContent);
+  const beforeMtime = statSync(dirs.lockFile).mtimeMs;
+  let lockReads = 0;
+
+  fs.default.readFileSync = function patchedRead(file, ...rest) {
+    if (String(file) === dirs.lockFile) lockReads += 1;
+    return origReadFileSync.apply(this, arguments);
+  };
+  syncBuiltinESMExports();
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = () => {
+      setImmediate(() => ee.emit("error", Object.assign(new Error("err EACCES"), { code: "EACCES" })));
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+
+  const logs = [];
+  let r;
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    r = await restartRuntime(opts, { ...stubDeps({ now: () => clock }), platform: "linux" }, env, (line) => logs.push(line));
+  } finally {
+    net.createServer = origCreateServer;
+    fs.default.readFileSync = origReadFileSync;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(r.ok, false);
+  assert.equal(r.alreadyRunning, undefined);
+  assert.equal(lockReads, 0, "bind EACCES must do zero reads of the lock file");
+  assert.ok(logs.some((l) => l.includes('"reason":"lock-failed"') && l.includes("EACCES")));
+  assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
+  assert.equal(readFileSync(dirs.lockFile, "utf8"), beforeContent, "lock file contents unchanged");
+  assert.equal(statSync(dirs.lockFile).mtimeMs, beforeMtime, "lock file mtime unchanged");
 });

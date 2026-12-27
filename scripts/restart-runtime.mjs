@@ -1228,15 +1228,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}${note}` });
     result.errors.push('already running'); result.alreadyRunning = true; return result;
   };
-  const refuseName = (holder) => {
-    if (lastCode === 'EADDRINUSE') return refuseBusy(holder, Number.isFinite(holder?.at) && d.now() - holder.at > LOCK_STALE_MS);
+  const refuseName = () => {
+    if (lastCode === 'EADDRINUSE') {
+      const holder = readJson(lockFile);
+      return refuseBusy(holder, Number.isFinite(holder?.at) && d.now() - holder.at > LOCK_STALE_MS);
+    }
     const suffix = lastCode ? ` (${lastCode})` : '';
     step('restart mutex unavailable', { code: lastCode });
     emitGuardOutcome({ ok: false, reason: 'lock-failed', message: `vs restart: could not take restart lock${suffix}` });
     result.errors.push(`could not take restart lock${suffix}`); return result;
   };
   const nameServer = await takeRestartName(outDir, d.platform, (e) => { lastCode = e?.code ?? null; });
-  if (nameServer === 'busy') return refuseName(readJson(lockFile));
+  if (nameServer === 'busy') return refuseName();
   let lockTaken = false;
   try {
     if (!takeLock()) {
@@ -2407,8 +2410,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
     } finally {
       try {
-        const holder = readJson(lockFile);
-        if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
+        rmSync(lockFile, { force: true });
       } finally {
         await releaseRestartName(nameServer);
       }
