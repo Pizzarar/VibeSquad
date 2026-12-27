@@ -1734,10 +1734,11 @@ test("Conf46 H1: preserved room note and conflict banner survive polling refresh
     await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Final camp proposal after poll."));
     assert.ok(getCount >= 2, `expected polling GET /changes after 409 final:false, got ${getCount}`);
 
-    // The preserved room note and conflict banner MUST remain intact after the poll refresh!
+    // Both the preserved room note and the rejected card note (Conf51 H1) MUST remain intact after the poll refresh!
     assert.equal(await roomNote.inputValue(), "preserved room note across poll");
+    assert.equal(await noteInput.inputValue(), "trigger 409");
     assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
-    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
     assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards updated — review and save your draft/);
   } finally {
     await ctx.close();
@@ -1943,7 +1944,7 @@ test("Conf49 H1: preserved card note and conflict banner survive intermediate fi
       }
       if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
         const body = JSON.parse(req.postData() || "{}");
-        if (body.roomNote === "trigger 409") {
+        if (body.roomNote === "trigger 409" && getCount === 1) {
           releaseRoomNote();
           await roomNoteGate;
           // 409 returns final:false omitting card-camp (which starts polling).
@@ -1979,7 +1980,7 @@ test("Conf49 H1: preserved card note and conflict banner survive intermediate fi
     await campNote.fill("preserved card note across gap");
     finishRoomNote();
 
-    // 409 returns final:false (card-camp absent) -> banner stays up with 1 pending change.
+    // 409 returns final:false (card-camp absent) -> banner stays up with 2 pending changes (rejected roomNote + card-camp note).
     await page.getByTestId("conf-changes-conflict-banner").waitFor();
     await page.getByTestId("conf-changes-updating").waitFor();
 
@@ -1987,18 +1988,20 @@ test("Conf49 H1: preserved card note and conflict banner survive intermediate fi
     await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Restored camp proposal after transient absence."));
     assert.ok(getCount >= 3, `expected initial GET + final:false poll + final:true poll, got ${getCount}`);
 
-    // Both the preserved card note AND the conflict banner must be restored intact!
+    // Both the preserved card note, the rejected room note (Conf51 H1), AND the conflict banner must be restored intact!
     const restoredCampNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
     assert.equal(await restoredCampNote.inputValue(), "preserved card note across gap");
+    assert.equal(await roomNote.inputValue(), "trigger 409");
     assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
-    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
     assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards updated — review and save your draft/);
 
-    // Saving preserved changes actually persists the restored card note.
+    // Saving preserved changes actually persists both the restored card note and the rejected room note.
     await page.getByTestId("conf-changes-save-preserved").click();
     await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
     assert.deepEqual(savedCardNotes, ["preserved card note across gap"]);
     assert.equal(serverMarks.cards["card-camp"].note, "preserved card note across gap");
+    assert.equal(serverMarks.roomNote, "trigger 409");
   } finally {
     await ctx.close();
   }
@@ -2061,6 +2064,171 @@ test("Conf49 M2: transient 502 on recovery GET /changes keeps polling until comp
     assert.equal(postCount, 1, "must not re-POST /changes/generate during recovery polling");
     assert.equal(getCount, 3, `expected initial GET + 502 GET + final GET, got ${getCount}`);
     assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf51 H1: card note whose own PATCH receives 409 final:false is restored with conflict banner on final:true", { timeout: 60_000 }, async () => {
+  let getCount = 0;
+  let serverMarks = { cards: {}, questions: {} };
+  const savedCardNotes = [];
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (getCount === 1) {
+          return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+        }
+        if (getCount === 2) {
+          return route.fulfill({ json: { ok: true, generating: true, changes: { ...makeFallbackChanges({ cards: {}, questions: {} }), final: false } } });
+        }
+        const done = makeModelChanges({ cards: {}, questions: {} });
+        done.generatedAt = "2026-12-27T06:30:00.000Z";
+        done.cards[0].change = "Restored camp proposal after own 409.";
+        done.cards[0].fingerprint = "fp-card-camp-own-409";
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...done, final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (body.cardId === "card-camp" && body.note === "rejected own note" && getCount === 1) {
+          // The note's OWN PATCH hits 409 with final:false omitting card-camp.
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards are still being made. Wait until they finish before marking.",
+              changes: { ...makeFallbackChanges({ cards: {}, questions: {} }), final: false },
+            },
+          });
+        }
+        if (body.cardId === "card-camp" && "note" in body) {
+          savedCardNotes.push(body.note);
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    // Edit card-camp note and blur so its OWN PATCH gets 409 with final:false.
+    await campNote.fill("rejected own note");
+    await campNote.blur();
+
+    await page.getByTestId("conf-changes-conflict-banner").waitFor();
+    await page.getByTestId("conf-changes-updating").waitFor();
+
+    // Wait until polling returns final:true and restores card-camp.
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Restored camp proposal after own 409."));
+    assert.ok(getCount >= 3, `expected initial GET + final:false poll + final:true poll, got ${getCount}`);
+
+    const restoredCampNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    assert.equal(await restoredCampNote.inputValue(), "rejected own note");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards updated — review and save your draft/);
+
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.deepEqual(savedCardNotes, ["rejected own note"]);
+    assert.equal(serverMarks.cards["card-camp"].note, "rejected own note");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf51 M2: terminal 500 during polling shows error banner and Retry even with existing final:false cards", { timeout: 60_000 }, async () => {
+  let getCount = 0;
+  let postCount = 0;
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (getCount === 1) {
+          return route.fulfill({
+            json: { ok: true, generating: true, changes: { ...makeFallbackChanges(), final: false } },
+          });
+        }
+        if (getCount === 2) {
+          return route.fulfill({
+            status: 500,
+            json: { ok: false, error: "Server exploded while checking cards" },
+          });
+        }
+        return route.fulfill({
+          json: { ok: true, generating: false, changes: { ...makeModelChanges(), final: true } },
+        });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && req.method() === "POST") {
+        postCount += 1;
+        return route.fulfill({ json: { ok: true, changes: { ...makeModelChanges(), final: true } } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-updating").waitFor();
+
+    // Terminal 500 stops polling, hides "Making cards", and shows error banner + single Retry button.
+    await page.getByTestId("conf-changes-error").waitFor();
+    assert.match(await page.getByTestId("conf-changes-error").textContent(), /Server exploded while checking cards/);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "must not claim Making cards after terminal polling error");
+    assert.equal(await page.getByTestId("conf-changes-retry").count(), 1, "must render a single Retry button");
+
+    // Clicking Retry fetches GET /changes (200, final: true), clears error, and shows model cards.
+    await page.getByTestId("conf-changes-retry").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-view"]')?.getAttribute("data-source") === "model");
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    assert.equal(getCount, 3, `expected initial GET + 500 GET + retry GET, got ${getCount}`);
+    assert.equal(postCount, 0, "Retry on loadError must fetch GET /changes instead of POST /changes/generate");
   } finally {
     await ctx.close();
   }

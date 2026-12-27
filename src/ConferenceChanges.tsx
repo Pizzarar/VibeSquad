@@ -384,6 +384,7 @@ export function ConferenceChanges({
   const conflictDraftKeysRef = useRef<Set<string>>(new Set());
   const preservedDraftPatchesRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
   const recoveryPollRef = useRef(false);
+  const retryAbortRef = useRef<AbortController | null>(null);
   const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
   const changesRef = useRef<RoomChangesState | null>(null);
@@ -445,7 +446,7 @@ export function ConferenceChanges({
 
   const applyServerState = (
     nextChanges: RoomChangesState,
-    conflict?: { message: string; fieldKey: string; seq: number },
+    conflict?: { message: string; fieldKey: string; seq: number; patch?: SaveChangeMarksInput },
     options?: { preserveConflictDrafts?: boolean },
   ) => {
     const prevMarks = marksRef.current;
@@ -464,16 +465,20 @@ export function ConferenceChanges({
     };
 
     if (conflict) {
+      const { fieldKey: conflictFieldKey, seq: conflictSeq, patch: conflictPatch } = conflict;
       for (const [key, entry] of dirtyPatchesRef.current.entries()) {
-        const isNewerSameField = key === conflict.fieldKey && entry.seq > conflict.seq;
-        const isOtherDirtyField = key !== conflict.fieldKey;
+        const isNewerSameField = key === conflictFieldKey && entry.seq > conflictSeq;
+        const isOtherDirtyField = key !== conflictFieldKey;
         const isPendingDebounced = debouncedPatchesRef.current.has(key);
         if (isNewerSameField || isOtherDirtyField || isPendingDebounced) {
           addCandidate(key, entry.patch);
         }
       }
+      if (isIntermediate && conflictPatch && !candidatePatches.has(conflictFieldKey)) {
+        addCandidate(conflictFieldKey, conflictPatch);
+      }
       for (const key of conflictDraftKeysRef.current) {
-        if (key !== conflict.fieldKey) addCandidate(key);
+        if (key !== conflictFieldKey) addCandidate(key);
       }
     } else if (options?.preserveConflictDrafts) {
       for (const key of conflictDraftKeysRef.current) {
@@ -652,7 +657,7 @@ export function ConferenceChanges({
           if (isStaleEdit && isSameCardsRevisionAndFingerprints(serverChanges, changesRef.current)) {
             return;
           }
-          applyServerState(serverChanges, { message: msg, fieldKey, seq });
+          applyServerState(serverChanges, { message: msg, fieldKey, seq, patch });
           return;
         }
         if (seqMap.get(fieldKey) !== seq) return;
@@ -663,8 +668,8 @@ export function ConferenceChanges({
     });
   }
 
-  const isGenerating = generating || changes?.final === false;
-  const editsAllowed = Boolean(changes && !isGenerating);
+  const isGenerating = generating || (changes?.final === false && !loadError);
+  const editsAllowed = Boolean(changes && !generating && changes.final !== false);
   const editsLocked = locked || !editsAllowed;
 
   function scheduleTextPatch(fieldKey: string, _value: string, patch: SaveChangeMarksInput) {
@@ -888,8 +893,59 @@ export function ConferenceChanges({
 
     return () => {
       abort.abort();
+      retryAbortRef.current?.abort();
+      retryAbortRef.current = null;
     };
   }, [room.id, latestRoundId, latestRoundStatus]);
+
+  function retryLoad() {
+    if (loading || generating) return;
+    retryAbortRef.current?.abort();
+    const abort = new AbortController();
+    retryAbortRef.current = abort;
+    const activeRoomId = roomIdRef.current;
+    setLoading(true);
+    setLoadError("");
+    void conference.getChanges(activeRoomId, abort.signal)
+      .then(res => {
+        if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        setLoading(false);
+        if (res.generating) {
+          setGenerating(true);
+          setPollActive(true);
+        } else if (res.needsGenerate) {
+          setGenerating(true);
+          void conference.generateChanges(activeRoomId, abort.signal)
+            .then(genRes => {
+              if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+              recoveryPollRef.current = false;
+              applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              setGenerating(false);
+            })
+            .catch(err => {
+              if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+              if (isRecoverableGenerateError(err)) {
+                recoveryPollRef.current = true;
+                setGenerating(true);
+                setPollActive(true);
+                return;
+              }
+              setLoadError(err instanceof Error ? err.message : String(err));
+              setGenerating(false);
+            });
+        } else {
+          recoveryPollRef.current = false;
+          setPollActive(false);
+          setGenerating(false);
+        }
+      })
+      .catch(err => {
+        if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        setLoadError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      });
+  }
 
   function retryGenerate() {
     if (generating) return;
@@ -979,9 +1035,11 @@ export function ConferenceChanges({
           <p className="cc-subtitle">
             {isGenerating
               ? "Making cards from the room’s outcome and docs. Read-only until they finish."
-              : isFallback
-                ? "Plain points from the room’s outcome or replies. Mark each item, add notes, or Retry."
-                : "Compare today with what the models propose, mark each idea, and add notes."}
+              : loadError && changes?.final === false
+                ? "Couldn’t check card status. Read-only until cards finish loading — click Retry."
+                : isFallback
+                  ? "Plain points from the room’s outcome or replies. Mark each item, add notes, or Retry."
+                  : "Compare today with what the models propose, mark each idea, and add notes."}
           </p>
         </div>
         <div className="cc-topbar-status">
@@ -1038,23 +1096,31 @@ export function ConferenceChanges({
             Showing plain points from the room’s outcome right now — visual summary cards aren’t ready yet.
             {changes.error ? ` (${changes.error})` : ""}
           </span>
+          {!loadError && (
+            <button
+              type="button"
+              className={secondaryBtn}
+              data-testid="conf-changes-retry"
+              disabled={generating}
+              onClick={retryGenerate}
+            >
+              {generating ? "Retrying…" : "Retry"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {loadError && (
+        <div className="cc-banner is-error" role="alert" data-testid="conf-changes-error">
+          <span className="cc-banner-text">Couldn’t load the changes view: {loadError}</span>
           <button
             type="button"
             className={secondaryBtn}
             data-testid="conf-changes-retry"
-            disabled={generating}
-            onClick={retryGenerate}
+            disabled={loading}
+            onClick={retryLoad}
           >
-            {generating ? "Retrying…" : "Retry"}
-          </button>
-        </div>
-      )}
-
-      {loadError && !changes && (
-        <div className="cc-banner is-error" role="alert" data-testid="conf-changes-error">
-          <span className="cc-banner-text">Couldn’t load the changes view: {loadError}</span>
-          <button type="button" className={secondaryBtn} data-testid="conf-changes-retry" onClick={retryGenerate}>
-            Retry
+            {loading ? "Retrying…" : "Retry"}
           </button>
         </div>
       )}
@@ -1106,7 +1172,7 @@ export function ConferenceChanges({
                   ? "No change cards yet. Run a round in the Room view or use Retry above to build cards from the current outcome."
                   : "No change cards yet. Run a round in the Room view or click Retry to build cards from the current outcome."}
               </p>
-              {!isFallback && (
+              {!isFallback && !loadError && (
                 <button
                   type="button"
                   className={secondaryBtn}

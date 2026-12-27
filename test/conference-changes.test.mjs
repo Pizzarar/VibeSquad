@@ -11,6 +11,7 @@ import {
   buildChangesPacket,
   buildChangesPrompt,
   buildFallbackChanges,
+  buildTodayBaselineCorpus,
   cardProposalFingerprint,
   extractRoomChanges,
   friendlyModelName,
@@ -1761,4 +1762,75 @@ test("Conf49 M1: baseline-like subheadings nested inside a proposal section are 
   }), proposalOnlyRoom, packetOnly);
   assert.equal(parsedOnly.cards[0].today, "Not stated");
   assert.equal(parsedOnly.cards[0].todayQuote, undefined);
+});
+
+test("Conf51 M1: attached doc proposal sections and nested baseline-like subheadings are stripped from Today baseline corpus", () => {
+  const room = {
+    title: "Attached Doc Proposal Filter",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "proposal.md",
+        enabled: true,
+        text: [
+          "## Proposed changes",
+          "### Current state after the patch",
+          "Enable fast travel from any camp.",
+        ].join("\n"),
+      },
+      {
+        name: "docs/PLAN_HOME_BASE.md",
+        enabled: true,
+        text: [
+          "Fast travel is disabled.",
+          "",
+          "## For the last seat only: today's game",
+          "- There is no hunter. No trader leads trapping, fishing or cooking.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.ok(!corpus.includes("Enable fast travel from any camp."));
+  assert.ok(corpus.includes("Fast travel is disabled."));
+  assert.ok(corpus.includes("There is no hunter."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Doc proposal nested heading rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Doc baseline kept across doc boundary",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Home base",
+        title: "Story Redux baseline kept",
+        today: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add a hunter role.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+  assert.equal(parsed.cards[2].today, "There is no hunter. No trader leads trapping, fishing or cooking.");
+  assert.equal(parsed.cards[2].todayQuote, "There is no hunter. No trader leads trapping, fishing or cooking.");
 });

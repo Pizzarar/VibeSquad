@@ -603,10 +603,35 @@ function stripProposalSlateSections(rawSlate) {
   return kept.join("\n").trim();
 }
 
+function stripProposalDocSections(rawDocs) {
+  const text = String(rawDocs ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return "";
+  const lines = text.split("\n");
+  const docs = [];
+  let current = { label: "", lines: [] };
+  for (const line of lines) {
+    if (/^\[Doc:[^\]]*\]\s*$/i.test(line)) {
+      if (current.label || current.lines.length) docs.push(current);
+      current = { label: line, lines: [] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  if (current.label || current.lines.length) docs.push(current);
+  const kept = [];
+  for (const doc of docs) {
+    const cleaned = stripProposalSlateSections(doc.lines.join("\n"));
+    if (!cleaned) continue;
+    kept.push(doc.label ? `${doc.label}\n${cleaned}` : cleaned);
+  }
+  return kept.join("\n\n").trim();
+}
+
 /**
  * Build the baseline-only corpus eligible to ground `Today` quotes.
- * Uses only Baseline context sections and enabled Attached docs from the packet;
- * if neither is present, falls back to non-proposal Slate text only.
+ * Uses only Baseline context sections and enabled Attached docs (with proposal
+ * sections stripped per doc) from the packet; if neither is present, falls back
+ * to non-proposal Slate text only.
  */
 export function buildTodayBaselineCorpus(room = {}, packetText = null) {
   const sourcePacket = packetText ?? buildChangesPacket(room);
@@ -616,7 +641,10 @@ export function buildTodayBaselineCorpus(room = {}, packetText = null) {
   }
   const parts = [];
   if (parsed.baseline) parts.push(parsed.baseline);
-  if (parsed.docs) parts.push(parsed.docs);
+  if (parsed.docs) {
+    const filteredDocs = stripProposalDocSections(parsed.docs);
+    if (filteredDocs) parts.push(filteredDocs);
+  }
   if (parts.length > 0) {
     return parts.join("\n\n");
   }
