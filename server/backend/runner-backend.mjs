@@ -2615,9 +2615,14 @@ export class RunnerBackend {
 
   /** Attach a small pre-parsed reviewVerdict for completed reviewers (never raw message text; fail closed for seat transcripts). */
   _withReviewVerdict(agent) {
+    const stripVerdict = (a) => {
+      if (!a?.reviewVerdict) return a;
+      const { reviewVerdict: _drop, ...rest } = a;
+      return rest;
+    };
     const known = this.live?.known;
-    if (!agent || typeof known?.get !== "function" || isSeatTranscript(agent) || isSeatTranscript(known.get(agent.id)) || !seatLabelsKnown(agent)) return agent;
-    if (agent.archivedAt || agent.status === "closed" || agent.status === "running" || !isReviewerAgent(agent)) return agent;
+    if (!agent || typeof known?.get !== "function" || isSeatTranscript(agent) || isSeatTranscript(known.get(agent.id)) || !seatLabelsKnown(agent)) return stripVerdict(agent);
+    if (agent.archivedAt || agent.status === "closed" || agent.status === "running" || agent.status === "initializing" || !isReviewerAgent(agent)) return stripVerdict(agent);
     if (agent.reviewVerdict) return agent;
     const labels = agent.labels ?? {};
     const key = `${agent.status ?? ""}|${agent.turns ?? ""}|${agent.lastPromptAt ?? ""}|${labels["vs.review-tip"] ?? ""}|${labels["vs.review-base"] ?? ""}|${labels["vs.review-branch"] ?? ""}|${labels.branch ?? ""}${this.live.stream ? "" : `|${agent.updatedAt ?? ""}`}`;
@@ -2637,11 +2642,16 @@ export class RunnerBackend {
     return verdict ? { ...agent, reviewVerdict: verdict } : agent;
   }
 
+  /** Shared decoration for every agent row sent to the browser (fresh roster, unarchive, and live upserts). */
+  _decorateRosterAgent(agent, fallbackError) {
+    return this._withReviewVerdict(this._withLastMessage(agent, fallbackError));
+  }
+
   /** A listed agent with the in-memory "error" overlay (the runner log itself only knows running/idle). */
   overlay(agent) {
     const t = this.live.turn.get(agent.id);
     const overlaid = t?.errored && agent.status !== "running" ? { ...agent, status: "error", ...(t.failedTurn ? { errorTurnId: t.failedTurn } : {}) } : agent;
-    return this._withReviewVerdict(this._withLastMessage(overlaid, t?.error));
+    return this._decorateRosterAgent(overlaid, t?.error);
   }
 
   /** Initial roster for one new listener (the stream's shared status map is seeded by seedRoster on open).
@@ -3036,7 +3046,7 @@ export class RunnerBackend {
     const tracked = this.live.tools.get(id);
     const toolFields = to !== "running" ? openToolFields(null) : tracked ? openToolFields(oldestOpenTool(tracked)) : null;
     const { errorTurnId: _fetchedErrTurn, ...agentNoErrTurn } = agentNoQueue; // the turn fold, never a fetch, names the failed turn
-    const shown = this._withLastMessage(
+    const shown = this._decorateRosterAgent(
       { ...agentNoErrTurn, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}), ...errorTurnFields(t) },
       t.error,
     );

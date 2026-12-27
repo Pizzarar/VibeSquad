@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { RunnerBackend, buildReviewVerdictSummary } from "../server/backend/runner-backend.mjs";
+import { applyRunnerEventInPlace } from "../src/runnerBridge.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
   buildFloorModel,
@@ -13,6 +14,7 @@ import {
   formatAccountFuelLine,
   formatStartedLabel,
   formatSyncAge,
+  indexHistoryUnits,
   mapColsCount,
 } from "../src/floorLogic.ts";
 import {
@@ -1867,4 +1869,245 @@ test("round 5 M1 & M2: doneNoCode uses plain label with report titles cleaned, a
   assert.ok(moving, `expected Check 9 on branch-only reviewers, got: ${JSON.stringify(m.moving.map(x => ({ title: x.title, checkRound: x.checkRound, checkLoopLabel: x.checkLoopLabel })))}`);
   assert.match(moving.checkLoopLabel ?? "", /^Check 9/);
   assert.equal(moving.failedChecks, 8, "8 prior reviewVerdict FAILs counted without lastMessage");
+});
+
+test("round 6 H1: live running->idle upsert attaches reviewVerdict through browser reducer, and running again clears it", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vs-floor-r6-h1-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "agents"), { recursive: true });
+    const revId = "rn-live-rev-1";
+    const tip = "e799235001122";
+    const branch = "solid-w39-calm-dead-runner";
+    const logFile = path.join(tmp, "agents", `${revId}.jsonl`);
+    fs.writeFileSync(logFile, [
+      JSON.stringify({ type: "input", text: "review this", ts: NOW - 5 * 60_000 }),
+    ].join("\n") + "\n");
+
+    const baseRev = {
+      id: revId,
+      status: "running",
+      provider: "claude",
+      model: "claude-opus-4",
+      title: "Solid510 · review dead-runner",
+      turns: 1,
+      createdAt: new Date(NOW - 5 * 60_000).toISOString(),
+      updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, profile: "Review", "vs.review-branch": branch, "vs.review-tip": tip },
+    };
+    const oldBuilder = makeAgent("rn-live-b1", {
+      status: "idle",
+      title: "Solid485 · fix dead-runner",
+      createdAt: new Date(NOW - 60 * 60_000).toISOString(),
+      updatedAt: new Date(NOW - 40 * 60_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, profile: "Implement", branch },
+    });
+    const status = makeStatus({
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "solid-w39-calm-dead-runner", status: "done", goal: "Solid584 · fix dead runner", feature: "Calm restarts dead-runner guard", branch, inRunningVersion: false },
+          { id: "m1-todo", status: "todo", goal: "Follow-up cleanup", feature: "Calm restarts dead-runner guard" },
+        ],
+      },
+      history: {
+        generatedAt: NOW,
+        runningVersionState: "checked",
+        units: [
+          { unit: "solid-w39-calm-dead-runner", feature: "Calm restarts dead-runner guard", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        ],
+      },
+    });
+
+    let currentAgent = { ...baseRev };
+    const backend = Object.create(RunnerBackend.prototype);
+    backend.rc = { home: tmp };
+    backend.listeners = new Set();
+    backend.lastMessageCache = new Map();
+    backend.reviewVerdictCache = new Map();
+    backend.live = {
+      gen: 1,
+      stream: {},
+      hwm: new Map([[revId, 0]]),
+      archived: new Set(),
+      known: new Map([[revId, currentAgent]]),
+      turn: new Map([[revId, { status: "running", errored: false }]]),
+      tools: new Map(),
+    };
+    backend.fetchAgent = async () => ({ agent: { ...currentAgent } });
+    backend.trackTools = async () => {};
+    backend.refreshLaneWhosHere = async () => {};
+    backend.noteSeen = () => {};
+    backend.emitTimeline = () => {};
+    backend.invalidateRosterCache = () => {};
+    const emitted = [];
+    backend.emitEvent = (ev) => emitted.push(ev);
+
+    const browserRoster = new Map([[oldBuilder.id, oldBuilder], [revId, { ...currentAgent }]]);
+    const floorForRoster = () => build({
+      status,
+      views: [makeView([{ id: "core", members: [...browserRoster.values()].map(a => makeMember(a)) }])],
+    });
+
+    // While running: no reviewVerdict, not Review failed.
+    assert.notEqual(floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText, "Review failed");
+
+    // Reviewer emits FAIL verdict and finishes turn (running -> idle).
+    fs.appendFileSync(logFile, [
+      JSON.stringify({ type: "output", text: `FAIL 6/4/0 ${tip}\n\nH1 blocker`, ts: NOW - 60_000 }),
+      JSON.stringify({ type: "turn_done", ts: NOW - 59_000 }),
+      JSON.stringify({ type: "status", status: "idle", ts: NOW - 58_000 }),
+    ].join("\n") + "\n");
+    currentAgent = { ...baseRev, status: "idle", turns: 1, updatedAt: new Date(NOW - 58_000).toISOString() };
+    await backend.handleLogEvent({ id: revId, event: { seq: 1, type: "output", text: `FAIL 6/4/0 ${tip}`, ts: NOW - 60_000 } }, 1);
+    await backend.handleLogEvent({ id: revId, event: { seq: 2, type: "turn_done", ts: NOW - 59_000 } }, 1);
+    await backend.handleLogEvent({ id: revId, event: { seq: 3, type: "status", status: "idle", ts: NOW - 58_000 } }, 1);
+
+    const idleUpsert = emitted.filter(e => e.kind === "agent").at(-1);
+    assert.ok(idleUpsert, "expected live agent upsert on idle");
+    assert.equal(idleUpsert.agent.reviewVerdict?.verdict, "FAIL");
+    assert.equal(idleUpsert.agent.lastMessage, undefined, "no raw message on live upsert");
+    applyRunnerEventInPlace(browserRoster, idleUpsert);
+    assert.equal(
+      floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText,
+      "Review failed",
+      "Floor must immediately show Review failed after live running->idle upsert",
+    );
+
+    // Reviewer starts running again: old verdict MUST be cleared on both upsert and browser reducer.
+    currentAgent = { ...baseRev, status: "running", turns: 2, updatedAt: new Date(NOW - 30_000).toISOString() };
+    await backend.handleLogEvent({ id: revId, event: { seq: 4, type: "input", text: "re-review", ts: NOW - 31_000 } }, 1);
+    await backend.handleLogEvent({ id: revId, event: { seq: 5, type: "status", status: "running", ts: NOW - 30_000 } }, 1);
+
+    const rerunUpsert = emitted.filter(e => e.kind === "agent").at(-1);
+    assert.ok(rerunUpsert);
+    assert.equal(rerunUpsert.agent.status, "running");
+    assert.equal(rerunUpsert.agent.reviewVerdict, undefined, "running upsert must omit old reviewVerdict");
+    applyRunnerEventInPlace(browserRoster, rerunUpsert);
+    assert.equal(browserRoster.get(revId)?.reviewVerdict, undefined, "browser reducer must clear old reviewVerdict");
+    assert.notEqual(
+      floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText,
+      "Review failed",
+      "Floor leaves Review failed when reviewer runs again",
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round 6 H2: not-applicable runningVersionState counts landed work as Live across all surfaces, while unknown stays Landed", () => {
+  const mkPayload = (runningVersionState, unitInRunning = undefined) => makeStatus({
+    laneFeatureUnits: {
+      [`${P}/other`]: [
+        { id: "other-u1", status: "done", goal: "External squad feature", feature: "External Feature", codeState: "found" },
+      ],
+    },
+    work: [
+      {
+        workId: "other-u1",
+        project: P,
+        lane: "other",
+        state: "done",
+        nextAction: "External Feature",
+        publish: { state: "published", finishedAt: new Date(NOW - 20 * 60_000).toISOString() },
+      },
+    ],
+    history: {
+      generatedAt: NOW,
+      runningVersionState,
+      units: [
+        {
+          unit: "other-u1",
+          workId: "other-u1",
+          feature: "External Feature",
+          writerStartAt: NOW - 40 * 60_000,
+          lastEventAt: NOW - 20 * 60_000,
+          landedAt: NOW - 20 * 60_000,
+          landedSha: "def5678",
+          ...(unitInRunning !== undefined ? { inRunningVersion: unitInRunning } : {}),
+        },
+      ],
+    },
+  });
+
+  // Other Squad outside running build scope: scheduler sends not-applicable and omits inRunningVersion.
+  const na = build({ status: mkPayload("not-applicable"), views: [makeView([{ id: "other", members: [] }])] });
+  assert.equal(na.counts.live, 1, "not-applicable landed feature must count as 1 Live");
+  assert.equal(na.mapTiles[0]?.tone, "live");
+  assert.equal(na.finished.length, 1);
+  assert.equal(na.finished[0]?.isLive, true, "What finished must show Live for not-applicable");
+  assert.equal(na.inspectors[na.mapTiles[0].key]?.pieces[0]?.displayState, "Live");
+
+  // Unknown running version must still show Landed (not Live).
+  const unk = build({ status: mkPayload("unknown"), views: [makeView([{ id: "other", members: [] }])] });
+  assert.equal(unk.counts.live, 0, "unknown must not count as Live");
+  assert.equal(unk.mapTiles[0]?.statusText, "Landed");
+  assert.equal(unk.finished[0]?.isLive, false);
+  assert.equal(unk.finished[0]?.subLabel.startsWith("Landed"), true);
+
+  // Explicit per-unit unknown must also stay Landed even if project is not-applicable.
+  const expUnk = build({ status: mkPayload("not-applicable", "unknown"), views: [makeView([{ id: "other", members: [] }])] });
+  assert.equal(expUnk.counts.live, 0);
+  assert.equal(expUnk.mapTiles[0]?.statusText, "Landed");
+});
+
+test("round 6 M2 & UX: indexHistoryUnits matches full scan and Blocked/Paused inspector pieces show first goal clause", () => {
+  const historyUnits = [
+    { unit: "u-exact", workId: "w-exact", landedAt: NOW - 10_000, landedSha: "abc1234567890", inRunningVersion: true },
+    { unit: "u-sha", landedAt: NOW - 20_000, landedSha: "99887766554433", inRunningVersion: true },
+  ];
+  const historyIndex = indexHistoryUnits(historyUnits);
+  const shaRes = evaluateUnitTruth({
+    pieceKey: "sha:9988776",
+    matchedWorks: [],
+    historyUnits,
+    historyIndex,
+    allMembers: [],
+  });
+  const shaFull = evaluateUnitTruth({
+    pieceKey: "sha:9988776",
+    matchedWorks: [],
+    historyUnits,
+    allMembers: [],
+  });
+  assert.deepEqual(shaRes, shaFull, "indexed lookup must match full-scan result");
+  assert.equal(shaRes.state, "live");
+
+  const status = makeStatus({
+    laneBlocked: {
+      [`${P}/core`]: [
+        { id: "pzd-1", goal: "HELD until 0.5 publishes; scope and details in scratch", reason: "HOLD: wrap-up hold", feature: "Blocked Feature" },
+      ],
+    },
+    work: [
+      { workId: "blk-1", project: P, lane: "core", state: "cancelled", nextAction: "Wait for API contract" },
+    ],
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "blk-1", feature: "Blocked Feature", builtAt: NOW - 10_000, landedAt: null, inRunningVersion: false },
+      ],
+    },
+    laneFeatureUnits: {
+      [`${P}/core`]: [
+        { id: "pzd-1", status: "blocked", goal: "HELD until 0.5 publishes; scope and details in scratch", feature: "Blocked Feature" },
+        { id: "blk-1", status: "done", codeState: "found", goal: "Wait for API contract; second clause ignored", feature: "Blocked Feature" },
+        { id: "ok-1", status: "done", codeState: "found", inRunningVersion: true, goal: "Already live goal; ignore second line", feature: "Blocked Feature" },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
+  const tile = m.mapTiles.find(t => t.title === "Blocked Feature");
+  assert.ok(tile);
+  const pieces = m.inspectors[tile.key].pieces;
+  const pzdPiece = pieces.find(p => p.key.includes("pzd-1"));
+  assert.ok(pzdPiece);
+  assert.equal(pzdPiece.displayState, "Paused");
+  assert.equal(pzdPiece.displayGoal, "HELD until 0.5 publishes");
+  const blkPiece = pieces.find(p => p.key.includes("blk-1"));
+  assert.ok(blkPiece);
+  assert.equal(blkPiece.displayState, "Blocked");
+  assert.equal(blkPiece.displayGoal, "Wait for API contract");
+  const okPiece = pieces.find(p => p.key.includes("ok-1"));
+  assert.ok(okPiece);
+  assert.equal(okPiece.displayGoal, null, "Live pieces must not show goal second line");
 });

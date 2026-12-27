@@ -507,6 +507,8 @@ export function FloorView({
   const [unblockExpanded, setUnblockExpanded] = useState(false);
   const [liveGroupExpanded, setLiveGroupExpanded] = useState(false);
   const liveGridRef = useRef<HTMLDivElement | null>(null);
+  const mapScrollRef = useRef<HTMLDivElement | null>(null);
+  const [mapHiddenCount, setMapHiddenCount] = useState(0);
   useEffect(() => {
     if (liveGroupExpanded) {
       liveGridRef.current?.scrollIntoView({ block: "nearest" });
@@ -732,6 +734,23 @@ export function FloorView({
   const liveCols = mapColsCount(Math.max(1, liveMapTiles.length));
   const isDenseLiveMap = liveMapTiles.length > 12;
   const isUltraDenseLiveMap = liveMapTiles.length > 24;
+  const updateMapHidden = useCallback(() => {
+    const el = mapScrollRef.current;
+    if (!el) { setMapHiddenCount(0); return; }
+    const activeGrid = el.querySelector<HTMLElement>("[data-testid='floor-active-map-grid']");
+    if (!activeGrid) { setMapHiddenCount(0); return; }
+    const bar = el.querySelector<HTMLElement>("[data-testid='floor-live-group']");
+    const barH = bar ? bar.getBoundingClientRect().height : 0;
+    const viewBottom = el.getBoundingClientRect().bottom - barH;
+    let hidden = 0;
+    for (const tile of activeGrid.children) {
+      if (tile.getBoundingClientRect().top >= viewBottom - 2) hidden += 1;
+    }
+    setMapHiddenCount(prev => (prev === hidden ? prev : hidden));
+  }, []);
+  useEffect(() => {
+    updateMapHidden();
+  }, [activeMapTiles.length, liveMapTiles.length, liveGroupExpanded, rootSize.w, rootSize.h, updateMapHidden]);
   const showUnblock = model.unblock.length > 0;
   const showApprovedBand = model.approved.length > 0;
   const linkedTileCount = model.counts.total - (model.counts.unmapped > 0 ? 1 : 0);
@@ -1000,7 +1019,11 @@ export function FloorView({
               </div>
             </div>
 
-            <div className="floor-map-scroll">
+            <div
+              ref={mapScrollRef}
+              className="floor-map-scroll"
+              onScroll={updateMapHidden}
+            >
               {(() => {
                 const renderMapTile = (tile: FloorMapTile, ultra: boolean) => {
                   const isSelected = selectedKey === tile.key;
@@ -1044,8 +1067,43 @@ export function FloorView({
                 return (
                   <>
                     {activeMapTiles.length > 0 && (
-                      <div className={`floor-map-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}>
+                      <div
+                        data-testid="floor-active-map-grid"
+                        className={`floor-map-grid is-active-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}
+                      >
                         {activeMapTiles.map(tile => renderMapTile(tile, isUltraDenseMap))}
+                      </div>
+                    )}
+
+                    {(liveMapTiles.length > 0 || mapHiddenCount > 0) && (
+                      <div className={`floor-live-group${liveMapTiles.length === 0 ? " is-cue-only" : ""}`} data-testid="floor-live-group">
+                        {liveMapTiles.length > 0 && (
+                          <button
+                            type="button"
+                            className={`floor-live-group-toggle${liveGroupExpanded ? " is-open" : ""}`}
+                            data-testid="floor-live-group-toggle"
+                            aria-expanded={liveGroupExpanded}
+                            aria-controls="floor-live-group-grid"
+                            onClick={() => setLiveGroupExpanded(open => !open)}
+                          >
+                            <span className="floor-live-group-caret" aria-hidden="true">{liveGroupExpanded ? "▾" : "▸"}</span>
+                            <span>{`${liveMapTiles.length} live`}</span>
+                            <span className="floor-live-group-hint">{liveGroupExpanded ? "Hide" : "Show"}</span>
+                          </button>
+                        )}
+                        {mapHiddenCount > 0 && (
+                          <button
+                            type="button"
+                            className="floor-map-more-cue"
+                            data-testid="floor-map-more-cue"
+                            onClick={() => {
+                              const el = mapScrollRef.current;
+                              if (el) el.scrollBy({ top: Math.max(48, el.clientHeight - 36), behavior: "smooth" });
+                            }}
+                          >
+                            {`+${mapHiddenCount} more`}
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -1054,7 +1112,7 @@ export function FloorView({
                         ref={liveGridRef}
                         id="floor-live-group-grid"
                         data-testid="floor-live-group-grid"
-                        className={`floor-map-grid cols-${liveCols}${isDenseLiveMap ? " is-dense" : ""}${isUltraDenseLiveMap ? " is-ultra" : ""}`}
+                        className={`floor-map-grid is-live-grid cols-${liveCols}${isDenseLiveMap ? " is-dense" : ""}${isUltraDenseLiveMap ? " is-ultra" : ""}`}
                       >
                         {liveMapTiles.map(tile => renderMapTile(tile, isUltraDenseLiveMap))}
                       </div>
@@ -1063,23 +1121,6 @@ export function FloorView({
                 );
               })()}
             </div>
-
-            {liveMapTiles.length > 0 && (
-              <div className="floor-live-group" data-testid="floor-live-group">
-                <button
-                  type="button"
-                  className={`floor-live-group-toggle${liveGroupExpanded ? " is-open" : ""}`}
-                  data-testid="floor-live-group-toggle"
-                  aria-expanded={liveGroupExpanded}
-                  aria-controls="floor-live-group-grid"
-                  onClick={() => setLiveGroupExpanded(open => !open)}
-                >
-                  <span className="floor-live-group-caret" aria-hidden="true">{liveGroupExpanded ? "▾" : "▸"}</span>
-                  <span>{`${liveMapTiles.length} live`}</span>
-                  <span className="floor-live-group-hint">{liveGroupExpanded ? "Hide" : "Show"}</span>
-                </button>
-              </div>
-            )}
           </section>
         )}
 
@@ -1836,6 +1877,11 @@ export function FloorView({
                   {inspector.pieces.slice(0, 12).map(p => (
                     <div key={p.key} className="floor-insp-piece" data-piece-tone={p.displayTone}>
                       <span className="floor-insp-piece-title" title={p.title}>{p.displayTitle}</span>
+                      {p.displayGoal && (
+                        <span className="floor-insp-piece-goal" data-testid="floor-insp-piece-goal" title={p.title}>
+                          {p.displayGoal}
+                        </span>
+                      )}
                       <span className={`floor-insp-piece-state tone-${p.displayTone}`}>{p.displayState}</span>
                     </div>
                   ))}

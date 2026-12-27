@@ -205,6 +205,7 @@ export type FloorInspectorPiece = FeaturePiece & {
   displayTitle: string;
   displayState: string;
   displayTone: FloorTileTone;
+  displayGoal?: string | null;
   urgency: number;
 };
 
@@ -696,6 +697,83 @@ function classifyStoppedRow(
   return { kind: "paused", tag: "PAUSED", badge: "Paused" };
 }
 
+export type HistoryUnitRecord = NonNullable<NonNullable<FeatureGroupsExtra["history"]>["units"]>[number];
+export type HistoryUnitIndex = {
+  byUnit: Map<string, HistoryUnitRecord[]>;
+  byWorkId: Map<string, HistoryUnitRecord[]>;
+  bySha: Map<string, HistoryUnitRecord[]>;
+  shortSha: HistoryUnitRecord[];
+};
+
+export function indexHistoryUnits(historyUnits: readonly HistoryUnitRecord[]): HistoryUnitIndex {
+  const byUnit = new Map<string, HistoryUnitRecord[]>();
+  const byWorkId = new Map<string, HistoryUnitRecord[]>();
+  const bySha = new Map<string, HistoryUnitRecord[]>();
+  const shortSha: HistoryUnitRecord[] = [];
+  const push = (map: Map<string, HistoryUnitRecord[]>, key: string, rec: HistoryUnitRecord) => {
+    let arr = map.get(key);
+    if (!arr) { arr = []; map.set(key, arr); }
+    arr.push(rec);
+  };
+  for (const u of historyUnits) {
+    const unit = low(u.unit);
+    if (unit) push(byUnit, unit, u);
+    const workId = low(u.workId);
+    if (workId) push(byWorkId, workId, u);
+    const sha = low(u.landedSha);
+    if (sha.length >= 7) push(bySha, sha.slice(0, 7), u);
+    else if (sha) shortSha.push(u);
+  }
+  return { byUnit, byWorkId, bySha, shortSha };
+}
+
+function lookupHistoryUnits(
+  index: HistoryUnitIndex | undefined,
+  historyUnits: readonly HistoryUnitRecord[],
+  exactIds: ReadonlySet<string>,
+  shaLow: string,
+): HistoryUnitRecord[] {
+  if (!index) {
+    return historyUnits.filter(u =>
+      (low(u.unit) !== "" && exactIds.has(low(u.unit)))
+      || (low(u.workId) !== "" && exactIds.has(low(u.workId)))
+      || (shaLow !== "" && low(u.landedSha) !== "" && tipsMatch(u.landedSha, shaLow)),
+    );
+  }
+  const seen = new Set<HistoryUnitRecord>();
+  const out: HistoryUnitRecord[] = [];
+  const addAll = (list: readonly HistoryUnitRecord[] | undefined) => {
+    if (!list) return;
+    for (const rec of list) {
+      if (seen.has(rec)) continue;
+      seen.add(rec);
+      out.push(rec);
+    }
+  };
+  for (const id of exactIds) {
+    addAll(index.byUnit.get(id));
+    addAll(index.byWorkId.get(id));
+  }
+  if (shaLow) {
+    if (shaLow.length >= 7) {
+      for (const rec of index.bySha.get(shaLow.slice(0, 7)) ?? []) {
+        if (!seen.has(rec) && tipsMatch(rec.landedSha, shaLow)) { seen.add(rec); out.push(rec); }
+      }
+    } else {
+      for (const [prefix, list] of index.bySha) {
+        if (!prefix.startsWith(shaLow)) continue;
+        for (const rec of list) {
+          if (!seen.has(rec) && tipsMatch(rec.landedSha, shaLow)) { seen.add(rec); out.push(rec); }
+        }
+      }
+    }
+    for (const rec of index.shortSha) {
+      if (!seen.has(rec) && tipsMatch(rec.landedSha, shaLow)) { seen.add(rec); out.push(rec); }
+    }
+  }
+  return out;
+}
+
 export type UnitTruthState = "live" | "landed" | "waiting-restart" | "ready" | "review-failed" | "needs-review" | "blocked";
 export type UnitTruth = {
   unitKey: string; branch: string; writerTip: string;
@@ -708,8 +786,11 @@ export type UnitTruthInput = {
   row?: FeatureRow;
   planUnit?: { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" };
   matchedWorks: readonly SchedulerWork[];
-  historyUnits: readonly NonNullable<NonNullable<FeatureGroupsExtra["history"]>["units"]>[number][];
+  historyUnits: readonly HistoryUnitRecord[];
+  historyIndex?: HistoryUnitIndex;
+  runningVersionState?: "checked" | "unknown" | "not-applicable";
   workRunning?: Readonly<Record<string, boolean | "unknown">>;
+  workRunningByKey?: ReadonlyMap<string, boolean | "unknown">;
   allMembers: readonly Member[];
   worksById?: ReadonlyMap<string, SchedulerWork>;
   branchUnitCount?: number;
@@ -750,17 +831,13 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, workRunning, allMembers, worksById, branchUnitCount, pieceAgentIds } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, worksById, branchUnitCount, pieceAgentIds } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
   const shaKey = /^sha:([0-9a-f]{7,40})$/i.exec(pieceKey)?.[1];
   const shaLow = shaKey ? low(shaKey) : "";
-  const matchingHistory = historyUnits.filter(u =>
-    (low(u.unit) !== "" && exactIds.has(low(u.unit)))
-    || (low(u.workId) !== "" && exactIds.has(low(u.workId)))
-    || (shaLow !== "" && low(u.landedSha) !== "" && tipsMatch(u.landedSha, shaLow)),
-  );
+  const matchingHistory = lookupHistoryUnits(historyIndex, historyUnits, exactIds, shaLow);
   const maxLandedAt = Math.max(0, ...matchingHistory.map(u => u.landedAt ?? 0));
   const maxBuiltAt = Math.max(0, ...matchingHistory.map(u => u.builtAt ?? 0));
   const hasUnmergedCommit = maxBuiltAt > maxLandedAt;
@@ -768,7 +845,12 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   const workMerged = matchedWorks.length > 0 && matchedWorks.every(w => w.publish?.state === "published" || w.retired?.outcome === "merged");
   const isLanded = !hasUnmergedCommit && (maxLandedAt > 0 || workMerged || pieceState === "live");
   const workRunValues: (boolean | "unknown")[] = [];
-  if (workRunning) {
+  if (workRunningByKey) {
+    for (const id of exactIds) {
+      const v = workRunningByKey.get(id);
+      if (v === true || v === false || v === "unknown") workRunValues.push(v);
+    }
+  } else if (workRunning) {
     for (const [k, v] of Object.entries(workRunning)) {
       if (exactIds.has(low(k)) && (v === true || v === false || v === "unknown")) workRunValues.push(v);
     }
@@ -777,11 +859,16 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   if (typeof planUnit?.inRunningVersion === "boolean") knownRunBools.push(planUnit.inRunningVersion);
   for (const v of workRunValues) if (typeof v === "boolean") knownRunBools.push(v);
   for (const u of landingRecs) if (typeof u.inRunningVersion === "boolean") knownRunBools.push(u.inRunningVersion);
+  const hasExplicitUnknown = planUnit?.inRunningVersion === "unknown"
+    || workRunValues.includes("unknown")
+    || landingRecs.some(u => u.inRunningVersion === "unknown");
   const runningState: true | false | "unknown" = knownRunBools.includes(false)
     ? false
     : knownRunBools.includes(true)
       ? true
-      : "unknown";
+      : runningVersionState === "not-applicable" && !hasExplicitUnknown
+        ? true
+        : "unknown";
   const isLive = isLanded && runningState === true;
   const isWaitingRestart = isLanded && runningState === false;
   const inRunningUnknown = isLanded && runningState === "unknown";
@@ -1113,11 +1200,22 @@ function inspectorPieceTitle(p: FeaturePiece, work: SchedulerWork | undefined): 
   return raw || humanizeUnitId(unitKey);
 }
 
+function firstGoalClause(raw: string | undefined | null, displayTitle: string): string | null {
+  const s = clean(raw);
+  if (!s) return null;
+  const cut = s.split(/(?:;|\.\s+|\s+[—–]\s+|\s+\|\s+)/)[0]?.trim().replace(/[.,;:—–\s]+$/, "") ?? "";
+  if (!cut) return null;
+  const clipped = cut.length <= 96 ? cut : `${cut.slice(0, 95).replace(/\s+\S*$/, "").trim() || cut.slice(0, 95).trim()}…`;
+  if (low(clipped) === low(displayTitle)) return null;
+  return clipped;
+}
+
 function describeInspectorPiece(
   p: FeaturePiece,
   truth: UnitTruth,
   row: FeatureRow | undefined,
   worksById: ReadonlyMap<string, SchedulerWork>,
+  goalByUnitId?: ReadonlyMap<string, string>,
 ): FloorInspectorPiece {
   const unitKey = extractUnitKey(p.key);
   const displayTitle = inspectorPieceTitle(p, worksById.get(unitKey));
@@ -1164,7 +1262,10 @@ function describeInspectorPiece(
   } else {
     displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 12;
   }
-  return { ...p, displayTitle, displayState, displayTone, urgency };
+  const displayGoal = displayState === "Blocked" || displayState === "Paused"
+    ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle)
+    : null;
+  return { ...p, displayTitle, displayState, displayTone, displayGoal, urgency };
 }
 
 function buildInspectorPieces(
@@ -1172,9 +1273,10 @@ function buildInspectorPieces(
   truths: readonly UnitTruth[],
   rowByKey: ReadonlyMap<string, FeatureRow>,
   worksById: ReadonlyMap<string, SchedulerWork>,
+  goalByUnitId?: ReadonlyMap<string, string>,
 ): FloorInspectorPiece[] {
   return pieces
-    .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById))
+    .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById, goalByUnitId))
     .sort((a, b) => a.urgency - b.urgency || a.displayTitle.localeCompare(b.displayTitle));
 }
 
@@ -1268,12 +1370,14 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
   }
   const planUnitsById = new Map<string, { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" }>();
+  const goalByUnitId = new Map<string, string>();
   for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
     for (const [k, list] of Object.entries(src ?? {})) {
       if (projectLow && !low(k).startsWith(`${projectLow}/`)) continue;
       for (const u of list ?? []) {
         const uid = low(u?.id);
         if (!uid) continue;
+        if (!goalByUnitId.has(uid) && clean(u?.goal)) goalByUnitId.set(uid, clean(u.goal));
         if (!planUnitsById.has(uid)) {
           planUnitsById.set(uid, {
             id: uid,
@@ -1283,6 +1387,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           });
         }
       }
+    }
+  }
+  for (const [k, list] of Object.entries(status?.laneBlocked ?? {})) {
+    if (projectLow && !low(k).startsWith(`${projectLow}/`)) continue;
+    for (const u of list ?? []) {
+      const uid = low(u?.id);
+      if (uid && !goalByUnitId.has(uid) && clean(u?.goal)) goalByUnitId.set(uid, clean(u.goal));
     }
   }
   const promisesByKey = new Map<string, TimelinePromise>();
@@ -1406,7 +1517,16 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const stateSignatures: Record<string, string> = {};
 
   const historyUnits = Array.isArray(groupsExtra.history?.units) ? groupsExtra.history!.units : [];
+  const historyIndex = indexHistoryUnits(historyUnits);
+  const runningVersionState = groupsExtra.history?.runningVersionState;
   const workRunning = groupsExtra.history?.workRunning;
+  const workRunningByKey = new Map<string, boolean | "unknown">();
+  if (workRunning) {
+    for (const [k, v] of Object.entries(workRunning)) {
+      const lk = low(k);
+      if (lk && (v === true || v === false || v === "unknown")) workRunningByKey.set(lk, v);
+    }
+  }
 
   const pieceBranchOf = (p: FeaturePiece): string => {
     const unitKey = extractUnitKey(p.key);
@@ -1468,7 +1588,10 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       planUnit,
       matchedWorks,
       historyUnits,
+      historyIndex,
+      runningVersionState,
       workRunning,
+      workRunningByKey,
       allMembers,
       worksById,
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
@@ -1653,7 +1776,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: firstRow ? (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
-      pieces: buildInspectorPieces(g.pieces, unitTruths, rowByKey, worksById),
+      pieces: buildInspectorPieces(g.pieces, unitTruths, rowByKey, worksById, goalByUnitId),
       waitsOn,
       unblocks,
       featureKey,
@@ -1786,7 +1909,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           pieces: (() => {
             const g = groupByRowKey.get(row.key);
             if (!g) return [];
-            return buildInspectorPieces(g.pieces, unitTruthsByGroup.get(g.key) ?? g.pieces.map(truthForPiece), rowByKey, worksById);
+            return buildInspectorPieces(g.pieces, unitTruthsByGroup.get(g.key) ?? g.pieces.map(truthForPiece), rowByKey, worksById, goalByUnitId);
           })(),
           waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
           unblocks: (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x),
@@ -1985,7 +2108,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: stalled ? (floorOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
       detail: null,
       chunks: hasStepList ? chunks : [],
-      pieces: hasStepList ? buildInspectorPieces(ownPiecesRaw, ownPiecesRaw.map(truthForPiece), rowByKey, worksById) : [],
+      pieces: hasStepList ? buildInspectorPieces(ownPiecesRaw, ownPiecesRaw.map(truthForPiece), rowByKey, worksById, goalByUnitId) : [],
       waitsOn,
       unblocks,
       featureKey,
@@ -2045,7 +2168,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         const wst = low(w.state);
         if (wst && NON_PENDING_NEXT_STATE_SET.has(wst)) return false;
       }
-      if (historyUnits.some(u => (low(u.unit) === unitId || low(u.workId) === unitId) && ((u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0))) {
+      const histHit = (historyIndex.byUnit.get(unitId) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0)
+        || (historyIndex.byWorkId.get(unitId) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0);
+      if (histHit) {
         return false;
       }
     }
@@ -2231,7 +2356,10 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         planUnit,
         matchedWorks,
         historyUnits,
+        historyIndex,
+        runningVersionState,
         workRunning,
+        workRunningByKey,
         allMembers,
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,

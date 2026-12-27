@@ -1827,3 +1827,81 @@ test("Paused inspector keeps Ask what happened visible without scrolling at 1280
     }
   });
 });
+
+test("round 6 M1 & UX: Live group toggle precedes its tiles in forward Tab order, and phone map shows +N more cue", { skip }, async (t) => {
+  await withBrowserSession({ chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const base = makeFixtures("normal");
+    const activeDefs = Array.from({ length: 12 }, (_, i) => ({
+      id: `act-${i}`,
+      status: "todo",
+      goal: `Active feature goal ${i}; extra clause`,
+      feature: `Active Feature ${String(i).padStart(2, "0")}`,
+    }));
+    const liveDefs = Array.from({ length: 8 }, (_, i) => ({
+      id: `liv-${i}`,
+      status: "done",
+      goal: `Live feature ${i}`,
+      feature: `Live Feature ${String(i).padStart(2, "0")}`,
+    }));
+    const fx = {
+      ...base,
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 7 } },
+        work: [],
+        promises: [],
+        laneNext: { [`${P}/dock`]: [...activeDefs, ...liveDefs] },
+        history: {
+          generatedAt: now,
+          runningVersionState: "checked",
+          units: liveDefs.map((d, i) => ({
+            unit: d.id,
+            feature: d.feature,
+            landedAt: now - (10 + i) * 60_000,
+            landedSha: `bbb000${i}`,
+            inRunningVersion: true,
+          })),
+        },
+      },
+    };
+
+    // Desktop 1280x800: forward Tab from opened "8 live" toggle moves directly into the first Live tile.
+    const d = await openPage({
+      contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url: `${baseUrl}/?team=${P}&agent=station%3Atimeline`,
+    });
+    const toggle = d.page.getByTestId("floor-live-group-toggle");
+    await toggle.waitFor({ state: "visible", timeout: 20_000 });
+    await toggle.focus();
+    await d.page.keyboard.press("Enter");
+    await d.page.getByTestId("floor-live-group-grid").waitFor({ state: "visible", timeout: 5_000 });
+    await d.page.keyboard.press("Tab");
+    const focusedInsideLive = await d.page.evaluate(() => {
+      const grid = document.querySelector('[data-testid="floor-live-group-grid"]');
+      return !!(grid && document.activeElement && grid.contains(document.activeElement));
+    });
+    assert.equal(focusedInsideLive, true, "forward Tab after expanding Live group must focus the first Live tile");
+    const toggleVisibleAfterOpen = await toggle.isVisible();
+    assert.equal(toggleVisibleAfterOpen, true, "Live group toggle must stay visible when expanded");
+    await d.context.close();
+
+    // Phone 390x844: "+N more" cue visible on Project Map when active tiles scroll below the fold.
+    const p = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark", isMobile: true, hasTouch: true },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url: `${baseUrl}/?team=${P}`,
+    });
+    const tab = p.page.getByRole("tab", { name: "Timeline" });
+    await tab.waitFor({ state: "visible", timeout: 15_000 });
+    await tab.click();
+    const cue = p.page.getByTestId("floor-map-more-cue");
+    await cue.waitFor({ state: "visible", timeout: 20_000 });
+    const cueText = (await cue.textContent())?.trim() ?? "";
+    assert.match(cueText, /^\+\d+ more$/, `expected "+N more" cue on phone map, got: ${cueText}`);
+    await p.context.close();
+  });
+});
