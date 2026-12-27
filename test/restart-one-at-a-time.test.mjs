@@ -84,6 +84,24 @@ function runChild(modeConfig) {
       syncBuiltinESMExports();
     }
 
+    // Optional signal right when net.createServer().listen hits EADDRINUSE.
+    if (cfg.signalOnBusy) {
+      const netMod = (await import('node:net')).default;
+      const origCreate = netMod.createServer;
+      let signaled = false;
+      netMod.createServer = function patchedCreate(...args) {
+        const srv = origCreate.apply(this, args);
+        srv.once('error', (e) => {
+          if (!signaled && e?.code === 'EADDRINUSE') {
+            signaled = true;
+            fs.writeFileSync(cfg.signalOnBusy, String(process.pid));
+          }
+        });
+        return srv;
+      };
+      syncBuiltinESMExports();
+    }
+
     const { restartRuntime } = await import(${JSON.stringify(SCRIPT_URL)});
 
     // Optional barrier so all children reach restartRuntime at nearly the same instant.
@@ -106,7 +124,7 @@ function runChild(modeConfig) {
     const deps = {
       systemd: null,
       now: () => Date.now() + nowOffsetMs,
-      sleep: (ms) => delay(Math.min(ms, 20)),
+      sleep: (ms) => delay(cfg.realSleep ? ms : Math.min(ms, 20)),
       coord: async () => ({}),
       listenerPid: () => {
         if (cfg.entriesFile) {
@@ -247,7 +265,7 @@ test("dead holder lock file + 8 children together: exactly one enters, 7 say alr
 
     await waitForFile(enteredSignal);
     const holderPid = Number(readFileSync(enteredSignal, "utf8").trim());
-    // Wait until all 7 losers finish (refusing past the 2 s name wait), then release the winner.
+    // Wait until all 7 losers finish (refusing at once with no wait), then release the winner.
     await Promise.all(children.filter((c) => c.child.pid !== holderPid).map((c) => c.done));
     writeFileSync(holdInBodySignal, "go");
 
@@ -507,7 +525,7 @@ test("hung holder keeps the name; 46-minute-old lock file is taken over; taker f
     assert.equal(taker.alreadyRunning, undefined, "46-minute-old lock file must be taken over");
     assert.equal(entered, 1, "taker entered");
     assert.equal(existsSync(dirs.lockFile), false, "taker removed lock file");
-    assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s before snapshotting stale lock file");
+    assert.equal(sleepCalls, 0, "must not wait when name is busy");
 
     // Hung holder still holds the OS name, and there is no lock file now -> must refuse (round 7 H2).
     sleepCalls = 0;
@@ -515,7 +533,7 @@ test("hung holder keeps the name; 46-minute-old lock file is taken over; taker f
     assert.equal(next.alreadyRunning, true, "next run with missing lock file must refuse");
     assert.equal(entered, 1, "next run must not enter");
     assert.equal(existsSync(dirs.lockFile), false, "next run must not create lock file");
-    assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s");
+    assert.equal(sleepCalls, 0, "must not wait when name is busy");
   } finally {
     await new Promise((r) => hungSrv.close(() => r()));
   }
@@ -541,71 +559,23 @@ test("directory at lock-file path: first call throws as on base; after removing 
   assert.equal(entered, 1, "retry entered");
 });
 
-test("H1: name busy, file exists at first and is removed right after; name freed 300 ms later; two contenders: exactly one enters", { skip: skipWithoutOsName }, async () => {
-  const dirs = makeWorldDirs();
-  const entriesFile = path.join(dirs.root, "entries.log");
-  const enteredSignal = path.join(dirs.root, "entered");
-  const holdInBodySignal = path.join(dirs.root, "hold-release");
-  const gateFile = path.join(dirs.root, "go");
-  const srv = net.createServer((s) => s.destroy());
-  const sockPath = await osSocketPath(dirs.outDir);
-  await new Promise((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen({ path: sockPath, exclusive: true }, resolve);
-  });
-  let closed = false;
-  const closeSrv = () => (closed ? Promise.resolve() : new Promise((r) => { closed = true; srv.close(() => r()); }));
-  try {
-    writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: Date.now() }));
-    const readyFiles = [path.join(dirs.root, "ready-0"), path.join(dirs.root, "ready-1")];
-    const contenders = readyFiles.map((readyFile) =>
-      runChild({ ...dirs, entriesFile, startGateFile: gateFile, readyFile, enteredSignal, holdInBodySignal })
-    );
-    await Promise.all(readyFiles.map((f) => waitForFile(f)));
-    writeFileSync(gateFile, "go");
-
-    const rmTimer = setTimeout(() => rmSync(dirs.lockFile, { force: true }), 40);
-    const freeTimer = setTimeout(() => { closeSrv(); }, 300);
-
-    const allDone = Promise.all(contenders.map((c) => c.done));
-    const race = await Promise.race([
-      waitForFile(enteredSignal).then(() => "entered"),
-      allDone.then(() => "both-done"),
-    ]);
-    if (race === "entered") {
-      // Wait for the losing contender to exit (past the 2 s name wait), then release the winner.
-      const holderPid = Number(readFileSync(enteredSignal, "utf8").trim());
-      await Promise.all(contenders.filter((c) => c.child.pid !== holderPid).map((c) => c.done));
-      writeFileSync(holdInBodySignal, "go");
-    }
-    const outcomes = await allDone;
-    clearTimeout(rmTimer);
-    clearTimeout(freeTimer);
-
-    const entries = readEntries(entriesFile);
-    assert.equal(entries.length, 1, `expected exactly 1 entry, got ${entries.length}; outcomes=${JSON.stringify(outcomes.map((o) => ({ alreadyRunning: o.result?.alreadyRunning, errors: o.result?.errors })))}`);
-    assert.equal(outcomes.filter((o) => o.result?.alreadyRunning === true).length, 1, "expected 1 contender refused");
-  } finally {
-    writeFileSync(holdInBodySignal, "go");
-    await closeSrv();
-  }
-});
+// Deleted: H1 ("name busy, file exists at first and is removed right after; name freed 300 ms later") pinned the deleted 20 x 100 ms wait.
 
 // Replaced in round 7 by R7 table cases:
 // - "busy + empty file with 24h old mtime refuses"
 // - "busy + missing file refuses"
-test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES, busy-then-EACCES", async (t) => {
+// Deleted row: "busy then EACCES refuses with lock-failed" pinned retrying after EADDRINUSE.
+test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", async (t) => {
   const { restartRuntime } = await import(SCRIPT_URL);
   const fs = await import("node:fs");
   const { syncBuiltinESMExports } = await import("node:module");
 
   const cases = [
-    { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20 } },
-    { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
-    { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
-    { name: "busy + recorded holder 46 min old goes on", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { enter: true, entered: 1, sleeps: 20 } },
+    { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0 } },
+    { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
+    { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
+    { name: "busy + recorded holder 46 min old goes on", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { enter: true, entered: 1, sleeps: 0 } },
     { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 0, preserveFile: true } },
-    { name: "busy then EACCES refuses with lock-failed", setup: "missing", codes: ["EADDRINUSE", "EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 20 } },
   ];
 
   for (const row of cases) {
@@ -772,7 +742,7 @@ test("R7 M2: a non-string configDir throws before taking the OS name and leaves 
   assert.equal(existsSync(dirs.lockFile), false, "lock file must not be created when configDir is non-string");
 });
 
-test("M1: cleanup throws (directory at marker path): rejects as on base and name can be taken again at once in same process", { skip: skipWithoutOsName }, async () => {
+test("M1: cleanup throws (directory at marker path): rejects as on base and releases both name and lock file", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime, takeRestartName } = await import(SCRIPT_URL);
   const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
@@ -785,6 +755,7 @@ test("M1: cleanup throws (directory at marker path): rejects as on base and name
     (err) => err && (err.code === "ERR_FS_EISDIR" || err.code === "EISDIR")
   );
 
+  assert.equal(existsSync(dirs.lockFile), false, "lock file must be removed when cleanup throws");
   const srv = await takeRestartName(dirs.outDir);
   try {
     assert.ok(srv && srv !== "busy", `expected name released after cleanup throw, got ${srv}`);
@@ -793,7 +764,8 @@ test("M1: cleanup throws (directory at marker path): rejects as on base and name
   }
 });
 
-test("busy, no file, and name is freed within 2 seconds: enters as owner", async () => {
+// Replaced deleted test "busy, no file, and name is freed within 2 seconds: enters as owner" (pinned the deleted 20 x 100 ms wait).
+test("busy name with no lock file refuses at once with 0 sleeps even if name would be freed on next try", async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
   const origCreateServer = net.createServer;
@@ -807,7 +779,7 @@ test("busy, no file, and name is freed within 2 seconds: enters as owner", async
     const ee = new EventEmitter();
     ee.listen = (_opts, cb) => {
       listens += 1;
-      if (listens <= 3) {
+      if (listens === 1) {
         setImmediate(() => ee.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })));
       } else {
         setImmediate(() => cb?.());
@@ -818,6 +790,7 @@ test("busy, no file, and name is freed within 2 seconds: enters as owner", async
     ee.close = (cb) => { closed += 1; cb?.(); };
     return ee;
   };
+  const logs = [];
   try {
     const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
     const r = await restartRuntime(
@@ -831,17 +804,98 @@ test("busy, no file, and name is freed within 2 seconds: enters as owner", async
         platform: "linux",
       },
       env,
-      () => {}
+      (line) => logs.push(line)
     );
-    assert.equal(r.alreadyRunning, undefined, "must enter once name is freed");
-    assert.equal(entered, 1, "entered restart body");
-    assert.equal(sleeps, 3, "stopped polling when name was taken");
-    assert.equal(listens, 4, "acquired name on 4th attempt");
-    assert.equal(closed, 1, "released owned name on exit");
-    assert.equal(r.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 0);
+    assert.equal(r.alreadyRunning, true, "must refuse immediately when name is busy and no lock file exists");
+    assert.equal(entered, 0, "must not enter restart body");
+    assert.equal(sleeps, 0, "must refuse with 0 sleeps");
+    assert.equal(listens, 1, "must make only one attempt");
+    assert.equal(closed, 0, "must not close a name it never owned");
+    assert.equal(existsSync(dirs.lockFile), false, "must not create lock file");
+    assert.ok(logs.some((l) => l.includes('"reason":"already-running"')));
   } finally {
     net.createServer = origCreateServer;
   }
+});
+
+test("two processes: B gets EADDRINUSE before A writes lock file and A finishes at once -> B refuses", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const pausedSignal = path.join(dirs.root, "a-paused");
+  const releaseSignal = path.join(dirs.root, "a-release");
+  const bBusySignal = path.join(dirs.root, "b-busy");
+
+  const procA = runChild({
+    ...dirs,
+    entriesFile,
+    pauseBeforeLockFile: true,
+    pausedSignal,
+    releaseSignal,
+  });
+  await waitForFile(pausedSignal);
+  assert.equal(existsSync(dirs.lockFile), false, "A holds OS name but has not written lock file yet");
+
+  const procB = runChild({
+    ...dirs,
+    entriesFile,
+    signalOnBusy: bBusySignal,
+    realSleep: true,
+  });
+  await waitForFile(bBusySignal);
+  assert.equal(existsSync(dirs.lockFile), false, "B hit EADDRINUSE before A wrote its lock file");
+
+  // Release A so it writes its lock file, runs, finishes, and frees both name and lock file immediately.
+  writeFileSync(releaseSignal, "go");
+  const [outA, outB] = await Promise.all([procA.done, procB.done]);
+
+  assert.equal(outA.result?.alreadyRunning, false, `A stderr=${outA.stderr}`);
+  assert.equal(outB.result?.alreadyRunning, true, `B must refuse after EADDRINUSE; entered=${readEntries(entriesFile).length}, B=${JSON.stringify(outB.result)}`);
+  assert.ok(outB.result.logs.some((l) => l.includes('"reason":"already-running"')));
+  assert.deepEqual(readEntries(entriesFile), [String(procA.child.pid)], "only A may enter restart body");
+  assert.equal(existsSync(dirs.lockFile), false, "lock file cleaned up");
+});
+
+test("release order releases OS name before removing lock file, and restart started right after another finished succeeds", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const origCreateServer = net.createServer;
+  let lockExistsAtNameRelease = null;
+
+  net.createServer = function patchedCreateServer(...args) {
+    const srv = origCreateServer.apply(this, args);
+    const origClose = srv.close.bind(srv);
+    srv.close = (cb) => {
+      lockExistsAtNameRelease = existsSync(dirs.lockFile);
+      return origClose(cb);
+    };
+    return srv;
+  };
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    let entered = 0;
+    let sleeps = 0;
+    const r1 = await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; }, sleep: () => { sleeps += 1; return Promise.resolve(); } }), env, () => {});
+    assert.equal(r1.alreadyRunning, undefined);
+    assert.equal(lockExistsAtNameRelease, true, "OS name must be released while lock file still exists");
+    assert.equal(existsSync(dirs.lockFile), false, "lock file removed after name release");
+
+    const r2 = await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; }, sleep: () => { sleeps += 1; return Promise.resolve(); } }), env, () => {});
+    assert.equal(r2.alreadyRunning, undefined, "restart started right after previous finished must succeed");
+    assert.equal(entered, 2);
+    assert.equal(sleeps, 0);
+  } finally {
+    net.createServer = origCreateServer;
+  }
+
+  // Also verify across two sequential child processes.
+  const childDirs = makeWorldDirs();
+  const entriesFile = path.join(childDirs.root, "entries.log");
+  const first = await runChild({ ...childDirs, entriesFile }).done;
+  const second = await runChild({ ...childDirs, entriesFile }).done;
+  assert.equal(first.result?.alreadyRunning, false, `first stderr=${first.stderr}`);
+  assert.equal(second.result?.alreadyRunning, false, `second stderr=${second.stderr}`);
+  assert.equal(readEntries(entriesFile).length, 2, "both sequential child restarts entered");
 });
 
 test("R8 M2: live fresh holder + busy name refuses with 0 sleeps even if name would be freed on the next try", async () => {
