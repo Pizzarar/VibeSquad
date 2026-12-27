@@ -4323,3 +4323,88 @@ test("Conf100 M1: delayed Retry and poll-triggered generate responses are discar
     }
   }
 });
+
+test("Conf104 M2: 503 on POST /changes/generate followed by recovery GET with no running job clears Making cards, shows error, and allows Retry", { timeout: 60_000 }, async () => {
+  const room = makeRoom();
+  let serverMarks = { cards: {}, questions: {} };
+  let getCount = 0;
+  let postCount = 0;
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const method = req.method();
+      if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+        const { rounds, ...rest } = room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+        return route.fulfill({ json: { ok: true, room } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+        getCount += 1;
+        return route.fulfill({
+          json: { ok: true, generating: false, needsGenerate: true, changes: { ...makeFallbackChanges(), final: false } },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return route.fulfill({
+            status: 503,
+            json: { ok: false, error: "Changes generator temporarily unavailable" },
+          });
+        }
+        return route.fulfill({
+          json: { ok: true, changes: { ...makeModelChanges(serverMarks), final: true } },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+        serverMarks = applyServerPatch(serverMarks, JSON.parse(req.postData() || "{}"));
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+
+    // After POST /changes/generate returns 503 and recovery GET confirms no running job,
+    // Making cards must clear, the error banner must show, and Retry must be enabled.
+    await page.getByTestId("conf-changes-error").waitFor();
+    assert.match(await page.getByTestId("conf-changes-error").innerText(), /Changes generator temporarily unavailable/);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "Making cards pill must disappear when recovery GET confirms no running job");
+    assert.doesNotMatch(await page.getByTestId("conf-changes-view").innerText(), /Making cards/);
+    assert.ok(getCount >= 2, `expected initial GET + recovery GET, got ${getCount}`);
+    assert.equal(postCount, 1, "must not auto-re-POST after recovery GET confirms no running job");
+
+    const retryBtn = page.getByTestId("conf-changes-retry");
+    assert.equal(await retryBtn.isDisabled(), false, "Retry button must be enabled");
+
+    // Clicking Retry succeeds cleanly and renders final cards with no error or Making cards pill.
+    await retryBtn.click();
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.waitFor();
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    assert.equal(postCount, 2, "clicking Retry must send one fresh POST /changes/generate");
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+  } finally {
+    await ctx.close();
+  }
+});

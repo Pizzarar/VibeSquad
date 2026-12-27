@@ -591,6 +591,7 @@ export function ConferenceChanges({
   const debouncedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const recoveryPollRef = useRef(false);
+  const recoveryErrorRef = useRef<string | null>(null);
   const retryAbortRef = useRef<AbortController | null>(null);
   const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
@@ -836,6 +837,7 @@ export function ConferenceChanges({
     failedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
     recoveryPollRef.current = false;
+    recoveryErrorRef.current = null;
     setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
     inFlightSavesRef.current.clear();
     setInFlightCount(0);
@@ -1139,6 +1141,9 @@ export function ConferenceChanges({
   const latestRound = room.rounds.at(-1);
   const latestRoundId = latestRound?.roundId ?? null;
   const latestRoundStatus = latestRound?.status ?? null;
+  const hasRunningRound = Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
+  const hasRunningRoundRef = useRef(hasRunningRound);
+  hasRunningRoundRef.current = hasRunningRound;
 
   useEffect(() => {
     if (!pollActive) return;
@@ -1157,6 +1162,12 @@ export function ConferenceChanges({
     const schedulePoll = () => {
       if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
       if (pollAttempts >= POLL_MAX_ATTEMPTS) {
+        if (recoveryPollRef.current) {
+          const msg = recoveryErrorRef.current || "Couldn't build cards right now. Try again.";
+          recoveryPollRef.current = false;
+          recoveryErrorRef.current = null;
+          setLoadError(msg);
+        }
         setPollActive(false);
         setGenerating(false);
         return;
@@ -1172,41 +1183,57 @@ export function ConferenceChanges({
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
-            } else if (pollRes.needsGenerate && pollRes.changes.final === false) {
+            } else if (pollRes.needsGenerate || pollRes.changes.final === false) {
               if (recoveryPollRef.current) {
+                const msg = recoveryErrorRef.current || "Couldn't build cards right now. Try again.";
                 recoveryPollRef.current = false;
+                recoveryErrorRef.current = null;
                 setPollActive(false);
                 setGenerating(false);
+                setLoadError(msg);
                 return;
               }
-              setPollActive(false);
-              setGenerating(true);
-              void conference.generateChanges(reqRoomId)
-                .then(genRes => {
-                  if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-                  recoveryPollRef.current = false;
-                  applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
-                  markSourceLoaded(reqRoomId, reqSourceKey);
-                  if (genRes.changes.final === false) {
-                    setGenerating(true);
-                    setPollActive(true);
-                    return;
-                  }
-                  setGenerating(false);
-                })
-                .catch(err => {
-                  if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-                  if (isRecoverableGenerateError(err)) {
-                    recoveryPollRef.current = true;
-                    setGenerating(true);
-                    setPollActive(true);
-                    return;
-                  }
-                  setLoadError(err instanceof Error ? err.message : String(err));
-                  setGenerating(false);
-                });
+              if (pollRes.needsGenerate && pollRes.changes.final === false && !hasRunningRoundRef.current) {
+                setPollActive(false);
+                setGenerating(true);
+                void conference.generateChanges(reqRoomId)
+                  .then(genRes => {
+                    if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+                    recoveryPollRef.current = false;
+                    recoveryErrorRef.current = null;
+                    setLoadError("");
+                    applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+                    markSourceLoaded(reqRoomId, reqSourceKey);
+                    if (genRes.changes.final === false) {
+                      setGenerating(true);
+                      setPollActive(true);
+                      return;
+                    }
+                    setGenerating(false);
+                  })
+                  .catch(err => {
+                    if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+                    const msg = (err instanceof Error ? err.message : String(err)).trim() || "Couldn't build cards right now. Try again.";
+                    if (isRecoverableGenerateError(err)) {
+                      recoveryPollRef.current = true;
+                      recoveryErrorRef.current = msg;
+                      setGenerating(true);
+                      setPollActive(true);
+                      return;
+                    }
+                    recoveryPollRef.current = false;
+                    recoveryErrorRef.current = null;
+                    setLoadError(msg);
+                    setGenerating(false);
+                  });
+              } else {
+                setPollActive(false);
+                setGenerating(false);
+              }
             } else {
               recoveryPollRef.current = false;
+              recoveryErrorRef.current = null;
+              setLoadError("");
               setPollActive(false);
               setGenerating(false);
             }
@@ -1219,6 +1246,7 @@ export function ConferenceChanges({
               return;
             }
             recoveryPollRef.current = false;
+            recoveryErrorRef.current = null;
             setPollActive(false);
             setGenerating(false);
             setLoadError(err instanceof Error ? err.message : String(err));
@@ -1244,6 +1272,7 @@ export function ConferenceChanges({
     prevSourceInputsKeyRef.current = sourceInputsKey;
 
     recoveryPollRef.current = false;
+    recoveryErrorRef.current = null;
     setLoading(true);
     setLoadError("");
     setGenerating(isSourceReload);
@@ -1265,12 +1294,14 @@ export function ConferenceChanges({
         if (res.generating) {
           setGenerating(true);
           setPollActive(true);
-        } else if (res.needsGenerate) {
+        } else if (res.needsGenerate && !hasRunningRoundRef.current) {
           setGenerating(true);
           void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               recoveryPollRef.current = false;
+              recoveryErrorRef.current = null;
+              setLoadError("");
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
               setLoadedSourceRoomId(reqRoomId);
               setLoadedSourceInputsKey(reqSourceKey);
@@ -1283,17 +1314,22 @@ export function ConferenceChanges({
             })
             .catch(err => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+              const msg = (err instanceof Error ? err.message : String(err)).trim() || "Couldn't build cards right now. Try again.";
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
+                recoveryErrorRef.current = msg;
                 setGenerating(true);
                 setPollActive(true);
                 return;
               }
-              setLoadError(err instanceof Error ? err.message : String(err));
+              recoveryPollRef.current = false;
+              recoveryErrorRef.current = null;
+              setLoadError(msg);
               setGenerating(false);
             });
         } else {
           recoveryPollRef.current = false;
+          recoveryErrorRef.current = null;
           setGenerating(false);
         }
       })
@@ -1309,7 +1345,7 @@ export function ConferenceChanges({
       retryAbortRef.current?.abort();
       retryAbortRef.current = null;
     };
-  }, [room.id, latestRoundId, latestRoundStatus, sourceInputsKey]);
+  }, [room.id, latestRoundId, latestRoundStatus, hasRunningRound, sourceInputsKey]);
 
   function retryLoad() {
     if (loading || generating) return;
@@ -1319,6 +1355,8 @@ export function ConferenceChanges({
     const reqRoomId = roomIdRef.current;
     const reqSourceKey = sourceInputsKeyRef.current;
     const reqEpoch = sourceEpochRef.current;
+    recoveryPollRef.current = false;
+    recoveryErrorRef.current = null;
     setLoading(true);
     setLoadError("");
     void conference.getChanges(reqRoomId, abort.signal)
@@ -1331,12 +1369,14 @@ export function ConferenceChanges({
         if (res.generating) {
           setGenerating(true);
           setPollActive(true);
-        } else if (res.needsGenerate) {
+        } else if (res.needsGenerate && !hasRunningRoundRef.current) {
           setGenerating(true);
           void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               recoveryPollRef.current = false;
+              recoveryErrorRef.current = null;
+              setLoadError("");
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
               setLoadedSourceRoomId(reqRoomId);
               setLoadedSourceInputsKey(reqSourceKey);
@@ -1349,17 +1389,22 @@ export function ConferenceChanges({
             })
             .catch(err => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+              const msg = (err instanceof Error ? err.message : String(err)).trim() || "Couldn't build cards right now. Try again.";
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
+                recoveryErrorRef.current = msg;
                 setGenerating(true);
                 setPollActive(true);
                 return;
               }
-              setLoadError(err instanceof Error ? err.message : String(err));
+              recoveryPollRef.current = false;
+              recoveryErrorRef.current = null;
+              setLoadError(msg);
               setGenerating(false);
             });
         } else {
           recoveryPollRef.current = false;
+          recoveryErrorRef.current = null;
           setPollActive(false);
           setGenerating(false);
         }
@@ -1380,12 +1425,16 @@ export function ConferenceChanges({
     const reqRoomId = roomIdRef.current;
     const reqSourceKey = sourceInputsKeyRef.current;
     const reqEpoch = sourceEpochRef.current;
+    recoveryPollRef.current = false;
+    recoveryErrorRef.current = null;
     setGenerating(true);
     setLoadError("");
     void conference.generateChanges(reqRoomId, abort.signal)
       .then(res => {
         if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         recoveryPollRef.current = false;
+        recoveryErrorRef.current = null;
+        setLoadError("");
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
         setLoadedSourceRoomId(reqRoomId);
         setLoadedSourceInputsKey(reqSourceKey);
@@ -1398,13 +1447,17 @@ export function ConferenceChanges({
       })
       .catch(err => {
         if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+        const msg = (err instanceof Error ? err.message : String(err)).trim() || "Couldn't build cards right now. Try again.";
         if (isRecoverableGenerateError(err)) {
           recoveryPollRef.current = true;
+          recoveryErrorRef.current = msg;
           setGenerating(true);
           setPollActive(true);
           return;
         }
-        setLoadError(err instanceof Error ? err.message : String(err));
+        recoveryPollRef.current = false;
+        recoveryErrorRef.current = null;
+        setLoadError(msg);
         setGenerating(false);
       });
   }

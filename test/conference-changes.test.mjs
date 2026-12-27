@@ -3592,3 +3592,139 @@ test("Conf100 M2: moving a staged image into a running round keeps sourceRevisio
   assert.notEqual(afterRound2.changes.sourceRevision, revWithStagedImage, "completed round 2 must advance sourceRevision");
   assert.equal(afterRound2.changes.final, true);
 });
+
+test("Conf104 M1: staging an image without pre-generating cards and starting round 2 defers needsGenerate until round 2 completes", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 7),
+  ]);
+
+  // Part A: Live relay — round 1 done -> stage image (NO pre-generate) -> start round 2 ("running")
+  // -> GET /changes returns needsGenerate: false and NO extraction runs while round 2 is running
+  // -> finish round 2 -> extraction runs exactly once for round 2.
+  let extractCalls = 0;
+  let releaseRound2Guest;
+  let round2GuestStarted;
+  let roundNumber = 0;
+  let round2Blocked = false;
+  const round2StartedPromise = new Promise(resolve => { round2GuestStarted = resolve; });
+
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-conf104-m1-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundNumber === 2 && !round2Blocked) {
+        round2Blocked = true;
+        round2GuestStarted();
+        await new Promise(resolve => { releaseRound2Guest = resolve; });
+      }
+      return { ok: true, text: `${seat.label} reply for round ${roundNumber}` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf104 round ${roundNumber} card`,
+          today: "Not stated",
+          change: `Apply round ${roundNumber} changes.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const room = await liveService.create({ title: "Conf104 Unextracted Image Round 2", squad: "efi", lineup });
+
+  roundNumber = 1;
+  await liveService.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const afterRound1 = liveService.getChanges(room.id);
+  assert.equal(afterRound1.changes.final, true);
+
+  // Stage a new image WITHOUT pre-generating cards for it.
+  const { image } = await liveService.addImage(room.id, {
+    mime: "image/png",
+    name: "unextracted-round2.png",
+    bytes: pngBytes,
+  });
+  const revWithImage = liveService.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revWithImage, afterRound1.changes.sourceRevision);
+
+  // Start round 2 (status: "running") with that staged image.
+  roundNumber = 2;
+  const started = await liveService.startRound(room.id, { message: "Round 2 pitch with unextracted image" });
+  await round2StartedPromise;
+
+  const runningRoom = liveService.get(room.id);
+  assert.equal(runningRoom.rounds.at(-1).status, "running");
+  assert.deepEqual(runningRoom.rounds.at(-1).images.map(img => img.id), [image.id]);
+
+  const duringRound2 = liveService.getChanges(room.id);
+  assert.equal(duringRound2.generating, false);
+  assert.equal(duringRound2.needsGenerate, false, "must NOT signal needsGenerate while round 2 is running");
+  assert.equal(duringRound2.changes.final, false);
+  assert.equal(extractCalls, 1, "NO extraction may run while round 2 is running");
+
+  // Finish round 2 and confirm extraction runs exactly once after it becomes terminal.
+  releaseRound2Guest();
+  await started.done;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 2, "round 2 must trigger extraction exactly once after finishing");
+  const afterRound2 = liveService.getChanges(room.id);
+  assert.equal(afterRound2.changes.final, true);
+  assert.equal(afterRound2.changes.sourceRoundId, liveService.get(room.id).rounds.at(-1).roundId);
+
+  // Part B: Deterministic HTTP GET /changes check — running -> done transitions needsGenerate false -> true -> generate once.
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const httpRoom = await service.create({
+    title: "Conf104 HTTP Running Gate",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Baseline",
+  });
+  await service.generateChanges(httpRoom.id);
+  const { image: httpImage } = await service.addImage(httpRoom.id, {
+    mime: "image/png",
+    name: "http-round2.png",
+    bytes: pngBytes,
+  });
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const storedRoom = data.rooms.find(r => r.id === httpRoom.id);
+  storedRoom.pendingImages = [];
+  storedRoom.rounds.push({
+    roundId: "r-conf104-running-2",
+    ts: "2026-12-27T09:50:00.000Z",
+    owner: "Round 2 with staged image",
+    status: "running",
+    images: [httpImage],
+    replies: [],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+
+  const whileRunning = await call("GET", `rooms/${httpRoom.id}/changes`);
+  assert.equal(whileRunning.status, 200);
+  assert.equal(whileRunning.generating, false);
+  assert.equal(whileRunning.needsGenerate, false, "HTTP GET /changes must return needsGenerate: false while round 2 is running");
+  assert.equal(whileRunning.changes.final, false);
+
+  const afterDoneData = JSON.parse(readFileSync(file, "utf8"));
+  const afterDoneRoom = afterDoneData.rooms.find(r => r.id === httpRoom.id);
+  afterDoneRoom.rounds[0].status = "done";
+  afterDoneRoom.rounds[0].completedAt = "2026-12-27T09:51:00.000Z";
+  afterDoneRoom.rounds[0].replies = [{ seatIndex: 0, seat: seatA, status: "ok", text: "Completed round 2 reply" }];
+  writeFileSync(file, JSON.stringify(afterDoneData, null, 2));
+
+  const afterDone = await call("GET", `rooms/${httpRoom.id}/changes`);
+  assert.equal(afterDone.status, 200);
+  assert.equal(afterDone.generating, false);
+  assert.equal(afterDone.needsGenerate, true, "HTTP GET /changes must return needsGenerate: true once round 2 finishes");
+  const genRes = await call("POST", `rooms/${httpRoom.id}/changes/generate`, {});
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.sourceRoundId, "r-conf104-running-2");
+});

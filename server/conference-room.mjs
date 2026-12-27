@@ -1033,6 +1033,7 @@ export function createConferenceRoom(opts = {}) {
     const currentRevision = roomSourceRevision(room);
     const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
+    const hasRunningRound = Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
     if (!hasStructuredSourceContent(room)) {
       const empty = {
         ...buildFallbackChanges(room),
@@ -1054,7 +1055,7 @@ export function createConferenceRoom(opts = {}) {
       sourceRoundId: currentRoundId,
       final: false,
     };
-    return { changes: plain, generating, needsGenerate: !generating };
+    return { changes: plain, generating, needsGenerate: !generating && !hasRunningRound };
   }
 
   function generateChanges(id) {
