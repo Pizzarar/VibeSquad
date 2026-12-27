@@ -2269,3 +2269,171 @@ test("Conf61 M1: multi-line Setext heading paragraphs classify full paragraph ti
   assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
   assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
 });
+
+test("Conf64 M1: 4-space-indented continuation lines in Setext headings are preserved while indented code blocks are not Setext headings", () => {
+  // CommonMark paragraph continuation with 4-space (and tab) indent before Setext underline.
+  for (const indent of ["    ", "\t"]) {
+    const room = {
+      title: "Indented Continuation Setext Proposal",
+      lineup,
+      slate: [
+        "Existing material",
+        "===",
+        "The camp is closed on night one.",
+        "",
+        "Proposed changes for",
+        `${indent}the interface`,
+        "---",
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("camp is closed on night one"));
+    assert.ok(!corpus.includes("camp opens on the first night"));
+    assert.ok(!corpus.includes("Proposed changes for"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Camp",
+          title: "Indented continuation Setext proposal rejected",
+          today: "The camp opens on the first night.",
+          todayQuote: "The camp opens on the first night.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Camp",
+          title: "Preceding baseline preserved",
+          today: "The camp is closed on night one.",
+          todayQuote: "The camp is closed on night one.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+    assert.equal(parsed.cards[1].today, "The camp is closed on night one.");
+    assert.equal(parsed.cards[1].todayQuote, "The camp is closed on night one.");
+  }
+
+  // An actual indented code block immediately before `---` must NOT be misclassified as a Setext heading.
+  const codeBlockRoom = {
+    title: "Indented Code Block Not Setext",
+    lineup,
+    slate: [
+      "The bunker currently has one exit.",
+      "",
+      "    Proposed changes",
+      "    the interface",
+      "---",
+      "The guard post stays open overnight.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const codePacket = buildChangesPacket(codeBlockRoom);
+  const codeCorpus = buildTodayBaselineCorpus(codeBlockRoom, codePacket);
+  assert.ok(codeCorpus.includes("bunker currently has one exit"));
+  assert.ok(codeCorpus.includes("guard post stays open overnight"), "indented code block before --- must not start a proposal section");
+});
+
+test("Conf64 M2: exclude finalizer standard synthesis sections from Today baseline", () => {
+  const room = {
+    title: "Bunker Exit Synthesis",
+    lineup,
+    slate: [
+      "## Where the seats agree",
+      "- The new plan adds a second exit to the bunker.",
+      "",
+      "## Where the seats disagree",
+      "- Add a skylight above the mess hall.",
+      "",
+      "## Where the models agree",
+      "- Replace the wooden hatch with steel.",
+      "",
+      "## Where the models disagree",
+      "- Lock the south gate at dusk.",
+      "",
+      "## Open questions",
+      "- Should the backup generator run continuously?",
+      "",
+      "## Recommendation",
+      "- Build the east tunnel first.",
+      "",
+      "## Slate",
+      "- Combine storage bays two and three.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.equal(corpus.trim(), "", "standard finalizer synthesis sections must not enter baseline corpus");
+
+  const quotes = [
+    "The new plan adds a second exit to the bunker.",
+    "Add a skylight above the mess hall.",
+    "Replace the wooden hatch with steel.",
+    "Lock the south gate at dusk.",
+    "Should the backup generator run continuously?",
+    "Build the east tunnel first.",
+    "Combine storage bays two and three.",
+  ];
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: quotes.map((quote, idx) => ({
+      section: "Bunker",
+      title: `Synthesis quote ${idx + 1}`,
+      today: quote,
+      todayQuote: quote,
+      change: "Apply change.",
+      modelsFor: [seatA.label],
+    })),
+  }), room, packet);
+  for (const card of parsed.cards) {
+    assert.equal(card.today, "Not stated", `expected Not stated for: ${card.title}`);
+    assert.equal(card.todayQuote, undefined);
+  }
+
+  // Verify explicit baseline headings mentioning Slate are still preserved.
+  const withBaselineRoom = {
+    title: "Bunker With Explicit Baseline",
+    lineup,
+    slate: [
+      "## Existing material in Slate",
+      "- The bunker currently has one exit.",
+      "",
+      "## Where the seats agree",
+      "- The new plan adds a second exit to the bunker.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const withBaselinePacket = buildChangesPacket(withBaselineRoom);
+  const withBaselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Bunker",
+        title: "Real baseline",
+        today: "The bunker currently has one exit.",
+        todayQuote: "The bunker currently has one exit.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Agreement rejected",
+        today: "The new plan adds a second exit to the bunker.",
+        todayQuote: "The new plan adds a second exit to the bunker.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), withBaselineRoom, withBaselinePacket);
+  assert.equal(withBaselineParsed.cards[0].today, "The bunker currently has one exit.");
+  assert.equal(withBaselineParsed.cards[1].today, "Not stated");
+});

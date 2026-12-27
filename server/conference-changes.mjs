@@ -536,10 +536,11 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   return { today: quote, todayQuote: quote };
 }
 
-const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions|recommendations|plan|next steps/i;
+const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions?|recommendations?|plan|next steps|where (?:the )?(?:seats|models) (?:agree|disagree)|open questions?|^\s*(?:final\s+)?slate\s*(?:\([^)]*\))?\s*$/i;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
-const NON_PARAGRAPH_START_RE = /^(?:[ ]{4}|\t|[ ]{0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$))/;
+const INDENTED_CODE_LINE_RE = /^(?:[ ]{4}|\t)/;
+const NON_PARAGRAPH_BOUNDARY_RE = /^[ ]{0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)/;
 
 function parseAtxHeading(line) {
   const m = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
@@ -610,10 +611,15 @@ function scanMarkdownSections(rawText) {
         let startIdx = current.lines.length;
         while (startIdx > bodyStart) {
           const prevLine = current.lines[startIdx - 1];
-          if (!prevLine.trim() || parseAtxHeading(prevLine) || isFenceBoundary(prevLine) || NON_PARAGRAPH_START_RE.test(prevLine)) {
+          if (!prevLine.trim() || parseAtxHeading(prevLine) || isFenceBoundary(prevLine) || NON_PARAGRAPH_BOUNDARY_RE.test(prevLine)) {
             break;
           }
           startIdx -= 1;
+        }
+        // Leading 4-space/tab-indented lines right after a blank line or block boundary
+        // are an indented code block, not part of the paragraph.
+        while (startIdx < current.lines.length && INDENTED_CODE_LINE_RE.test(current.lines[startIdx])) {
+          startIdx += 1;
         }
         if (startIdx < current.lines.length) {
           const headingLines = current.lines.splice(startIdx);
@@ -629,7 +635,11 @@ function scanMarkdownSections(rawText) {
     }
 
     current.lines.push(line);
-    canBeSetext = Boolean(line.trim()) && !NON_PARAGRAPH_START_RE.test(line);
+    if (!line.trim() || NON_PARAGRAPH_BOUNDARY_RE.test(line)) {
+      canBeSetext = false;
+    } else if (!INDENTED_CODE_LINE_RE.test(line)) {
+      canBeSetext = true;
+    }
   }
 
   flush();

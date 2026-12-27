@@ -2964,3 +2964,163 @@ test("Conf61 M2: removed question choice is orphaned in conflict banner and neve
     await ctx.close();
   }
 });
+
+test("Conf64 H1: preserve unsaved note on transient 503 save failure after switching to Room (in-flight and unmount-drained)", { timeout: 60_000 }, async () => {
+  // Variant A: type note -> blur (PATCH pending in-flight) -> switch to Room -> server returns 503
+  // -> reopen What's changing -> note preserved, recovery banner visible, blur sends no PATCH,
+  // Save preserved changes persists it on subsequent 200.
+  let releaseInFlight;
+  const inFlightStarted = new Promise(resolve => { releaseInFlight = resolve; });
+  let finishInFlight;
+  const inFlightGate = new Promise(resolve => { finishInFlight = resolve; });
+  let serverMarksA = { cards: {}, questions: {} };
+  const patchesA = [];
+
+  const ctxA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxA.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxA.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarksA), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchesA.push(body);
+        if (patchesA.length === 1) {
+          releaseInFlight();
+          await inFlightGate;
+          return route.fulfill({ status: 503, json: { ok: false, error: "Temporarily unavailable" } });
+        }
+        serverMarksA = applyServerPatch(serverMarksA, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarksA } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    await campNote.fill("in-flight note surviving 503");
+    await campNote.blur();
+    await inFlightStarted;
+
+    // Switch to Room while the PATCH is still pending, then let it fail with 503.
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    finishInFlight();
+    await page.waitForTimeout(100);
+
+    // Reopen What's changing -> note and recovery banner must be restored.
+    await page.getByTestId("conf-view-changes").click();
+    const restoredNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await restoredNote.waitFor();
+    assert.equal(patchesA.length, 1);
+    assert.equal(await restoredNote.inputValue(), "in-flight note surviving 503");
+    const banner = page.getByTestId("conf-changes-conflict-banner");
+    assert.ok(await banner.isVisible());
+    assert.match(await banner.textContent(), /1 pending change/);
+    assert.ok(await page.getByTestId("conf-changes-save-preserved").isVisible());
+    assert.ok(await page.getByTestId("conf-changes-discard-preserved").isVisible());
+
+    // Blur-autosave stays off for unreviewed preserved drafts.
+    await restoredNote.focus();
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(550);
+    assert.equal(patchesA.length, 1, "tabbing out of preserved 503 draft must NOT auto-PATCH");
+
+    // Clicking Save preserved changes persists it on subsequent 200.
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(serverMarksA.cards["card-camp"]?.note, "in-flight note surviving 503");
+    assert.equal(patchesA.length, 2);
+  } finally {
+    await ctxA.close();
+  }
+
+  // Variant B: type note (do NOT blur) -> switch to Room before 400ms debounce -> drained PATCH returns 503
+  // -> reopen What's changing -> note preserved, recovery banner visible, Save preserved changes persists on 200.
+  let serverMarksB = { cards: {}, questions: {} };
+  const patchesB = [];
+
+  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxB.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxB.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarksB), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchesB.push(body);
+        if (patchesB.length === 1) {
+          return route.fulfill({ status: 503, json: { ok: false, error: "Temporarily unavailable" } });
+        }
+        serverMarksB = applyServerPatch(serverMarksB, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarksB } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    await campNote.fill("drained note surviving 503");
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+
+    await page.getByTestId("conf-view-changes").click();
+    const restoredNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await restoredNote.waitFor();
+    assert.equal(patchesB.length, 1, "expected unmount cleanup to drain debounced PATCH");
+    assert.equal(await restoredNote.inputValue(), "drained note surviving 503");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(serverMarksB.cards["card-camp"]?.note, "drained note surviving 503");
+    assert.equal(patchesB.length, 2);
+  } finally {
+    await ctxB.close();
+  }
+});

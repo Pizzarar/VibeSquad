@@ -359,6 +359,17 @@ function saveUnmountedConflictDraft(
   }
 }
 
+function saveUnmountedTransientDraft(
+  roomId: string,
+  fieldKey: string,
+  patch: SaveChangeMarksInput,
+  seq: number,
+  seqMap: Map<string, number>,
+): void {
+  if (seqMap.get(fieldKey) !== seq) return;
+  getRoomConflictDrafts(roomId).set(fieldKey, patch);
+}
+
 function buildPatchForFieldKey(fieldKey: string, currentMarks: OwnerChangeMarks): SaveChangeMarksInput | null {
   if (fieldKey === "room-note") {
     return { roomNote: currentMarks.roomNote ?? "" };
@@ -691,6 +702,8 @@ export function ConferenceChanges({
                   err.data.changes as RoomChangesState,
                   snapshotChanges,
                 );
+              } else {
+                saveUnmountedTransientDraft(activeRoomId, fieldKey, patch, seq, seqMap);
               }
             }
           });
@@ -784,7 +797,10 @@ export function ConferenceChanges({
           applyServerState(serverChanges, { message: msg, fieldKey, seq, patch });
           return;
         }
-        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (!mountedRef.current || roomIdRef.current !== activeRoomId) {
+          saveUnmountedTransientDraft(activeRoomId, fieldKey, patch, seq, seqMap);
+          return;
+        }
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         if (seqMap.get(fieldKey) !== seq) return;
         failedKeysRef.current.set(fieldKey, msg);
