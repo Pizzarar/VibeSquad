@@ -201,3 +201,117 @@ test('idea-4003 r6: real Runner passes currentMeta and it follows a label change
   assert.equal(capturedCurrentMeta()?.role, 'lead');
   assert.equal(capturedCurrentMeta()?.labels?.role, 'lead');
 });
+
+function agyListPermFrame(id, sessionId = 'S1') {
+  const input = { Arguments: {}, ServerName: 'vibesquad', ToolName: 'list' };
+  return {
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_mcp_${id}`,
+        name: 'call_mcp_tool',
+        args: input,
+        status: 'pending',
+        kind: 'execute',
+        title: 'MCP Tool list',
+        rawInput: input,
+      },
+      options: [
+        { optionId: 'aa', kind: 'allow_always' },
+        { optionId: 'ao', kind: 'allow_once' },
+        { optionId: 'ro', kind: 'reject_once' },
+      ],
+    },
+  };
+}
+
+test('idea-4003 r8 M3: archiving a coordinator with a turn in flight refuses a list frame arriving before exit', async () => {
+  let promptMsg;
+  const replies = new Map();
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S1' } });
+    if (m.method === 'session/prompt') promptMsg = m;
+    if (!m.method) replies.set(m.id, m.result);
+  });
+  const runner = new Runner({
+    dir: tmp(),
+    archiveKillMs: 60_000,
+    adapters: {
+      'antigravity-cli': createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved }),
+    },
+  });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: tmp(),
+    prompt: 'hi',
+    meta: { role: 'lead', profile: 'Lead - Gemini', labels: { role: 'lead' } },
+  });
+  const child = spawnImpl.last;
+  child.kill = () => {}; // keep fake app open until we inspect the late frame
+  for (let i = 0; i < 20 && !promptMsg; i++) await tick();
+  assert.ok(promptMsg, 'prompt should be in flight');
+
+  // Before archive: valid list frame allowed once.
+  child.push(agyListPermFrame(100));
+  await tick();
+  assert.equal(replies.get(100)?.outcome?.optionId, 'ao', 'before archive: list frame must allow_once');
+
+  // Archive while turn is in flight; fake app has not exited yet.
+  runner.archive(id);
+  child.push(agyListPermFrame(101));
+  await tick();
+  assert.equal(replies.get(101)?.outcome?.optionId, 'ro', 'after in-flight archive before exit: list frame must be refused');
+  assert.match(replies.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  child.emit('exit', 0, null);
+  await tick();
+});
+
+test('idea-4003 r8 M3: archiving an idle coordinator refuses a list frame arriving before its app exits', async () => {
+  let promptMsg;
+  const replies = new Map();
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S1' } });
+    if (m.method === 'session/prompt') {
+      promptMsg = m;
+      child.push(agyListPermFrame(100));
+      child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+    if (!m.method) replies.set(m.id, m.result);
+  });
+  const runner = new Runner({
+    dir: tmp(),
+    archiveKillMs: 60_000,
+    adapters: {
+      'antigravity-cli': createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved }),
+    },
+  });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: tmp(),
+    prompt: 'hi',
+    meta: { role: 'lead', profile: 'Lead - Gemini', labels: { role: 'lead' } },
+  });
+  const child = spawnImpl.last;
+  child.kill = () => {}; // keep fake app open after archive so a late frame can arrive before exit
+  for (let i = 0; i < 20 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.ok(promptMsg, 'turn should have run');
+  assert.equal(runner.status(id).status, 'idle', 'coordinator should be idle before archive');
+  assert.equal(replies.get(100)?.outcome?.optionId, 'ao', 'before idle archive: list frame must allow_once');
+
+  // Archive on the normal idle path; fake app has not exited yet.
+  runner.archive(id);
+  child.push(agyListPermFrame(101));
+  await tick();
+  assert.equal(replies.get(101)?.outcome?.optionId, 'ro', 'after idle archive before exit: list frame must be refused');
+  assert.match(replies.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  child.emit('exit', 0, null);
+  await tick();
+});

@@ -19,7 +19,7 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isAgyVibesquadPermission, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { mktempStateRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, isLeadAgent, msysToWin, repoKind } from '../git-guard.mjs';
@@ -841,88 +841,66 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let result = null;
           if (m.method === 'session/request_permission') {
             // Logged as request + resolved so pendingPermissions (derived from the log) is accurate for any future non-auto policy.
-            let permId;
-            let requestEmitted = false;
-            let resolvedEmitted = false;
-            try {
-              permId = String(m.params?.toolCall?.toolCallId ?? m.id);
-              const rawTitle = m.params?.toolCall?.title;
-              const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
-              emit('permission', { phase: 'request', id: permId, toolName });
-              requestEmitted = true;
-              // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
-              // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
-              // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
-              // target guard (edit/delete/move or execute under worker/reviewPolicy/sourceGuard/shell-gate/commandHook)
-              // also requires a matching sessionId and is capped at allow_once so a foreign session cannot resolve relative
-              // paths against the wrong cwd and a cached allow_always cannot bypass the guard on later calls.
-              const sessionBound = reviewPolicy || isExplicitLead;
-              const toolKind = reviewToolKind(m.params?.toolCall);
-              const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
-              const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
-              const onceOnly = sessionBound || editGuarded || execGuarded;
-              const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
-              const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
-              const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
-                && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
-                && m.jsonrpc === '2.0'
-                && Array.isArray(m.params?.options) && m.params.options.length > 0
-                && m.params.options.every((o) => {
-                  const p = o !== null && typeof o === 'object' ? Object.getPrototypeOf(o) : false;
-                  return (p === Object.prototype || p === null)
-                    && typeof o.optionId === 'string' && o.optionId.trim().length > 0
-                    && typeof o.kind === 'string';
-                })
-                && typeof m.params?.toolCall?.toolCallId === 'string' && m.params.toolCall.toolCallId.trim().length > 0
-                && isVibesquadMcpToolCall(m.params?.toolCall)
-                && (() => {
-                  try {
-                    const cur = typeof currentMeta === 'function' ? currentMeta() : undefined;
-                    return isLeadAgent(cur, {}) && !isRetiredRole(cur?.role) && !isRetiredRole(cur?.labels?.role);
-                  } catch { return false; }
-                })();
-              const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
-                ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
-                  '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
-                : null;
-              const execMktempRefusal = () => (toolKind === 'execute'
-                ? (emptyExecRefusal ?? mktempStateRefusal(execCmd ?? '', {
-                  cwd,
-                  env,
-                  powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
-                }))
-                : null);
-              const why = isExplicitLead && !sessionReady
-                ? 'Grok Lead refused a permission request before the session was ready'
-                : sessionBound && sessionMismatch
-                ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
-                : (editGuarded || execGuarded) && sessionMismatch
-                ? 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
-                  '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
-                : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
-                : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
-                : reviewPolicy && toolKind === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
-                : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
-                : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
-                  ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
-                  ?? execMktempRefusal())
-                : sourceGuard ? (emptyExecRefusal ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
-                : emptyExecRefusal;
-              if (why) emit('warning', { message: why });
-              result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly, why });
-              const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
-              emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
-              resolvedEmitted = true;
-              if (rejected && why && reviewPolicy) {
-                const kind = toolKind ?? 'other';
-                turnRefusal = { cmd: kind === 'execute' ? refusedCommandName(toolName) : refusedToolName(toolName, kind), why: String(why), kind };
-              }
-            } catch {
-              result = { outcome: { outcome: 'cancelled' } };
-              try { emit('warning', { message: 'Permission request handler threw; failing closed (cancelled)' }); } catch {}
-              if (requestEmitted && !resolvedEmitted) {
-                try { emit('permission', { phase: 'resolved', id: permId, outcome: 'cancelled' }); } catch {}
-              }
+            const permId = String(m.params?.toolCall?.toolCallId ?? m.id);
+            const rawTitle = m.params?.toolCall?.title;
+            const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
+            emit('permission', { phase: 'request', id: permId, toolName });
+            // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
+            // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
+            // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
+            // target guard (edit/delete/move or execute under worker/reviewPolicy/sourceGuard/shell-gate/commandHook)
+            // also requires a matching sessionId and is capped at allow_once so a foreign session cannot resolve relative
+            // paths against the wrong cwd and a cached allow_always cannot bypass the guard on later calls.
+            const sessionBound = reviewPolicy || isExplicitLead;
+            const toolKind = reviewToolKind(m.params?.toolCall);
+            const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
+            const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
+            const onceOnly = sessionBound || editGuarded || execGuarded;
+            const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
+            const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
+            const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
+              && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
+              && isAgyVibesquadPermission(m)
+              && (() => {
+                try {
+                  const cur = typeof currentMeta === 'function' ? currentMeta() : undefined;
+                  return isLeadAgent(cur, {}) && !isRetiredRole(cur?.role) && !isRetiredRole(cur?.labels?.role);
+                } catch { return false; }
+              })();
+            const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
+              ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
+              : null;
+            const execMktempRefusal = () => (toolKind === 'execute'
+              ? (emptyExecRefusal ?? mktempStateRefusal(execCmd ?? '', {
+                cwd,
+                env,
+                powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
+              }))
+              : null);
+            const why = isExplicitLead && !sessionReady
+              ? 'Grok Lead refused a permission request before the session was ready'
+              : sessionBound && sessionMismatch
+              ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
+              : (editGuarded || execGuarded) && sessionMismatch
+              ? 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
+              : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
+              : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
+              : reviewPolicy && toolKind === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
+              : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
+              : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
+                ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
+                ?? execMktempRefusal())
+              : sourceGuard ? (emptyExecRefusal ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
+              : emptyExecRefusal;
+            if (why) emit('warning', { message: why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly, why });
+            const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
+            emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
+            if (rejected && why && reviewPolicy) {
+              const kind = toolKind ?? 'other';
+              turnRefusal = { cmd: kind === 'execute' ? refusedCommandName(toolName) : refusedToolName(toolName, kind), why: String(why), kind };
             }
           }
           write({ id: m.id, result });
@@ -1518,16 +1496,8 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // idea-2916 L2: the picked reject_once must name that option alone: a non-empty string optionId no other option carries (an
 // id shared with an allow option could be read as the allow). Only `kind` counts, never the option's name; no such option:
 // cancelled.
-const isUniqueOptionId = (options, o) => {
-  if (typeof o?.optionId !== 'string' || o.optionId.trim() === '') return false;
-  let count = 0;
-  for (const x of options) {
-    if (x == null || x.optionId == null) continue;
-    if (typeof x.optionId !== 'string' && typeof x.optionId !== 'number') return false;
-    if (String(x.optionId) === o.optionId) count++;
-  }
-  return count === 1;
-};
+const isUniqueOptionId = (options, o) => typeof o?.optionId === 'string' && o.optionId.trim() !== ''
+  && options.filter((x) => x != null && x.optionId != null && String(x.optionId) === o.optionId).length === 1;
 function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
   const options = Array.isArray(params?.options) ? params.options : [];
   const refuse = (reason = why) => {

@@ -961,6 +961,37 @@ export function isVibesquadMcpToolCall(tool) {
   });
 }
 
+const AGY_PERMISSION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
+
+// Exact agy ACP session/request_permission frame for a VibeSquad MCP call (idea-4003 r8):
+// every frame-level check lives here so acp.mjs only combines session checks, this predicate, and live currentMeta.
+export function isAgyVibesquadPermission(m) {
+  try {
+    if (!isPlainObj(m) || m.jsonrpc !== '2.0') return false;
+    if (!((typeof m.id === 'string' && m.id.length > 0) || (typeof m.id === 'number' && Number.isFinite(m.id)))) return false;
+    const params = m.params;
+    if (!isPlainObj(params)) return false;
+    const toolCall = params.toolCall;
+    if (!isPlainObj(toolCall) || typeof toolCall.toolCallId !== 'string' || !toolCall.toolCallId.trim()) return false;
+    const options = params.options;
+    if (!Array.isArray(options) || options.length === 0) return false;
+    const seen = new Set();
+    let allowOnce = 0;
+    for (const o of options) {
+      if (!isPlainObj(o)) return false;
+      if (typeof o.optionId !== 'string' || !o.optionId.trim()) return false;
+      if (seen.has(o.optionId)) return false;
+      seen.add(o.optionId);
+      if (!AGY_PERMISSION_KINDS.has(o.kind)) return false;
+      if (o.kind === 'allow_once') allowOnce++;
+    }
+    if (allowOnce !== 1) return false;
+    return isVibesquadMcpToolCall(toolCall);
+  } catch {
+    return false;
+  }
+}
+
 export const MOVE_SOURCE_FIELDS = Object.freeze([
   'source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
 ]);

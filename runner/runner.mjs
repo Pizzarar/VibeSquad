@@ -1801,7 +1801,7 @@ export class Runner {
     const shouldResendPrimer = resume && resendPrimer === true ? true : undefined;
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), ...(shouldResendPrimer ? { resendPrimer: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id), currentMeta: () => this._fold(id)?.meta,
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir, workerTmpDir: entry.workerTmpDir }), model, cwd, meta, systemPrompt, emit, resume, ...(afterCompact ? { afterCompact: true } : {}), ...(typeof shouldResendRules === 'boolean' ? { resendRules: shouldResendRules } : {}), ...(shouldResendPrimer ? { resendPrimer: true } : {}), budgetHome: this.budgetHome, history: () => this._primer(id), currentMeta: () => { if (entry.stopKilling) return undefined; const fold = this._fold(id); return fold?.archivedAt ? undefined : fold?.meta; },
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
