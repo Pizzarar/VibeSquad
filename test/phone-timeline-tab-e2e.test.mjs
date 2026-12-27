@@ -189,7 +189,7 @@ async function openRealPhone(openPage, baseUrl, opts = {}) {
 
 test("real PhoneCockpit mounts PhoneTimeline tab in order Home, Chat, Timeline, Try, Needs you; Back closes one layer at a time", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openRealPhone(openPage, baseUrl, { viewport: { width: 360, height: 640 } });
+    const { page } = await openRealPhone(openPage, baseUrl, { viewport: { width: 360, height: 640 }, initScript: `localStorage.setItem("vs.timeline.promiseView.v2", "donut");` });
     await page.getByTestId("phone-home").waitFor();
 
     // Seed a prior entry so we can verify leaving Timeline doesn't leave a dead Back entry.
@@ -270,7 +270,7 @@ test("real PhoneCockpit mounts PhoneTimeline tab in order Home, Chat, Timeline, 
 
 test("real PhoneCockpit Timeline Ask Overlord switches to Overlord chat", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openRealPhone(openPage, baseUrl);
+    const { page } = await openRealPhone(openPage, baseUrl, { initScript: `localStorage.setItem("vs.timeline.promiseView.v2", "donut");` });
     await page.locator("#shell-v2-phone-tab-timeline").tap();
     const pv = page.getByTestId("promise-view");
     await pv.waitFor();
@@ -310,7 +310,7 @@ test("idea-3743: Stop/Send now spacing, spoken names, >=44px Retry/Dismiss, no d
         path: "/?team=alpha",
         viewport: { width, height: 640 },
         status: "running",
-        initScript: SPEECH_INIT,
+        initScript: `${SPEECH_INIT}\nlocalStorage.setItem("vs.timeline.promiseView.v2", "donut");`,
       });
       await page.locator("#shell-v2-phone-tab-chat").tap();
       const stopBtn = page.getByTestId("composer-stop-btn");
@@ -390,7 +390,7 @@ test("idea-3743: Stop/Send now spacing, spoken names, >=44px Retry/Dismiss, no d
   });
 });
 
-test("Donut is default Timeline view at 390px and 320px, status text is unclipped, pick persists, and Home clears bottom tabs at 320px", { skip, timeout: 120_000 }, async (t) => {
+test("Floor is default Timeline view at 390px and 320px, Donut/Map reachable, status text unclipped, pick persists, and Home clears bottom tabs at 320px", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
       const { page } = await openRealPhone(openPage, baseUrl, {
@@ -445,11 +445,16 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
         );
       }
 
-      // Open Timeline with no saved preference -> Donut is default
+      // Open Timeline with no saved preference -> Floor is default on phone, Other views reaches Donut
       await page.locator("#shell-v2-phone-tab-timeline").tap();
+      await page.getByTestId("phone-floor-shell").waitFor();
+      assert.equal(await page.getByTestId("floor-view").isVisible(), true, `width=${vp.width}: Floor should be default`);
+      await page.getByTestId("pv-other-views-btn").tap();
+      await page.getByTestId("pv-other-views-menu").waitFor();
+      await page.getByTestId("pv-switch-donut").tap();
       const pv = page.getByTestId("promise-view");
       await pv.waitFor();
-      assert.equal(await pv.getAttribute("data-mode"), "donut", `width=${vp.width}: Donut should be default`);
+      assert.equal(await pv.getAttribute("data-mode"), "donut");
       await pv.getByTestId("pv-donut-view").waitFor();
 
       // Verify Donut status text is NOT clipped (no nowrap/ellipsis overflow)
@@ -473,11 +478,13 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
       assert.equal(statusCheck.rightInCard, true, `width=${vp.width}: Donut status overflows card: ${JSON.stringify(statusCheck)}`);
       assert.equal(statusCheck.docOverflow, 0, `width=${vp.width}: doc overflow on Donut`);
 
-      // Switch to Map -> one tap away, Full view button hidden, and pick persists across reload
-      await pv.getByTestId("pv-switch-map").tap();
+      // Switch to Map via Other views -> Full view button hidden, and pick persists across reload in v2
+      await page.getByTestId("pv-other-views-btn").tap();
+      await page.getByTestId("pv-other-views-menu").waitFor();
+      await page.getByTestId("pv-switch-map").tap();
       assert.equal(await pv.getAttribute("data-mode"), "map");
       assert.equal(await pv.getByTestId("pv-map-fit").count(), 0, "Full view button hidden on phone");
-      assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v1")), "map");
+      assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v2")), "map");
 
       // Measure every visible row's status text with getBoundingClientRect() on Map's FIRST view
       await page.evaluate(() => document.fonts?.ready);
@@ -515,6 +522,7 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
       );
 
       await page.reload();
+      // Ensure waitFor in test 305 checks promise-view (now seeded with v2 donut)
       await page.getByTestId("phone-cockpit").waitFor();
       await page.waitForFunction(() => window.__esList?.length > 0);
       await page.evaluate((a) => window.__emitRoster(a), makeAgents());
@@ -530,7 +538,7 @@ test("Donut is default Timeline view at 390px and 320px, status text is unclippe
 
 test("popstate guard blocks Decide navigation while __vsPvPartSheet is still set (PhoneCockpit.tsx:346)", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openRealPhone(openPage, baseUrl, { viewport: { width: 390, height: 844 } });
+    const { page } = await openRealPhone(openPage, baseUrl, { viewport: { width: 390, height: 844 }, initScript: `localStorage.setItem("vs.timeline.promiseView.v2", "donut");` });
     await page.locator("#shell-v2-phone-tab-timeline").tap();
     const pv = page.getByTestId("promise-view");
     await pv.waitFor();
@@ -719,6 +727,7 @@ test("Ask a second model keeps Timeline sheet and phoneTryViewer intact as a sin
     const { page } = await openRealPhone(openPage, baseUrl, {
       viewport: { width: 360, height: 640 },
       agentsPayload: agents,
+      initScript: `localStorage.setItem("vs.timeline.promiseView.v2", "donut");`,
     });
     await page.route("**/__vibesquad/council/seats*", r => r.fulfill({
       json: {

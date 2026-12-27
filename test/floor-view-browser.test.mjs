@@ -1113,25 +1113,32 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
 
         if (mode === "busy" && vp.width === 1920) {
           const moreBtn = page.locator('[data-testid="floor-moving-more"], [data-testid="floor-done-more"], [data-testid="floor-next-more"]').first();
-          const moreId = await moreBtn.getAttribute("data-testid");
-          await moreBtn.click();
-          await page.getByTestId("floor-list-drawer").waitFor({ state: "visible" });
-          assert.equal(await page.getByTestId("floor-list-drawer").getAttribute("aria-modal"), null, "List drawer is non-modal");
-          assert.equal(
-            await page.evaluate(() => {
-              const d = document.querySelector('[data-testid="floor-list-drawer"]');
-              return Boolean(d && d.contains(document.activeElement));
-            }),
-            true,
-            "List drawer takes focus on open",
-          );
-          await page.keyboard.press("Escape");
-          assert.equal(await page.getByTestId("floor-list-drawer").count(), 0);
-          assert.equal(
-            await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
-            moreId,
-            "List drawer returns focus to opener button on close",
-          );
+          if ((await moreBtn.count()) > 0) {
+            const moreId = await moreBtn.getAttribute("data-testid");
+            await moreBtn.click();
+            await page.getByTestId("floor-list-drawer").waitFor({ state: "visible" });
+            assert.equal(await page.getByTestId("floor-list-drawer").getAttribute("aria-modal"), null, "List drawer is non-modal");
+            assert.equal(
+              await page.evaluate(() => {
+                const d = document.querySelector('[data-testid="floor-list-drawer"]');
+                return Boolean(d && d.contains(document.activeElement));
+              }),
+              true,
+              "List drawer takes focus on open",
+            );
+            await page.keyboard.press("Escape");
+            assert.equal(await page.getByTestId("floor-list-drawer").count(), 0);
+            assert.equal(
+              await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+              moreId,
+              "List drawer returns focus to opener button on close",
+            );
+          } else {
+            // When content-sized panels fit every busy item without overflow, verify all 6 moving, 9 queued, and 17 finished render cleanly.
+            assert.equal(await page.locator('[data-testid^="floor-station-"]').count(), 6, "all 6 moving items shown when no +N more");
+            assert.equal(await page.locator('[data-testid^="floor-next-"]').count(), 9, "all 9 queued items shown when no +N more");
+            assert.equal(await page.locator('[data-testid^="floor-fin-"]').count(), 17, "all 17 finished items shown when no +N more");
+          }
         }
 
         if (vp.width === 1920 || vp.width === 3200) {
@@ -1346,6 +1353,16 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
             cwd: `/home/u/.vibesquad/worktrees/${P}/hw-rev`,
             labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: "w-rev", feature: "Review Loop" },
           },
+          ...readyUnits.map((u, i) => ({
+            id: `hw-pass-${String(i).padStart(2, "0")}`,
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            status: "idle",
+            createdAt: min(20),
+            updatedAt: min(5),
+            lastMessage: "PASS 0/0/0 — verified",
+            labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: u.id, feature: u.feature },
+          })),
         ],
         runnerUp: true,
         schedulerFail: false,
@@ -1439,10 +1456,58 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
           assert.equal(check.hasMore, true, "20 chips at 1280x800 shows +N more button");
           await page.getByTestId("floor-fs-ready-more").click();
           await page.getByTestId("floor-list-drawer").waitFor({ state: "visible", timeout: 5_000 });
+          assert.equal(await page.getByTestId("floor-list-drawer").getAttribute("aria-modal"), null, "List drawer is non-modal");
+          assert.equal(
+            await page.evaluate(() => Boolean(document.querySelector('[data-testid="floor-list-drawer"]')?.contains(document.activeElement))),
+            true,
+            "List drawer takes focus on open",
+          );
           assert.equal(await page.locator('[data-testid="floor-list-drawer"] .floor-feed-row').count(), 20, "drawer lists all 20 ready items");
+          await page.keyboard.press("Escape");
+          assert.equal(await page.getByTestId("floor-list-drawer").count(), 0, "Escape closes list drawer");
+          assert.equal(
+            await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+            "floor-fs-ready-more",
+            "List drawer returns focus to opener button on close",
+          );
+          // Design review check: turn clock displays a 'this turn' label
+          const turnLbl = await page.locator(".floor-st-elapsed-lbl").first().innerText();
+          assert.match(turnLbl, /this turn/i);
         }
         await context.close();
       }
     }
+  });
+});
+
+test("M3: with new look off, choosing Board then Timeline switches to Features instead of staying on Board", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: { projects: {}, work: [], promises: [], laneNext: {}, laneBlocked: {} },
+    };
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.skin", "off"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)});`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url,
+    });
+    await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-board").click();
+    await page.getByTestId("timeline-board").waitFor({ state: "visible", timeout: 10_000 });
+
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-timeline").click();
+    await page.getByTestId("feature-timeline").waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await page.getByTestId("timeline-board").count(), 0, "Board must not stay on screen after choosing Timeline");
+    await context.close();
   });
 });

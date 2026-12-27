@@ -410,15 +410,16 @@ function computeMovingFit(
   total: number,
   containerH: number,
   isWide: boolean,
+  is4k = false,
 ): { fullCount: number; visibleCount: number; allFull: boolean } {
   if (total === 0) return { fullCount: 0, visibleCount: 0, allFull: true };
   if (total === 1) return { fullCount: 1, visibleCount: 1, allFull: true };
   if (containerH <= 0) return { fullCount: total, visibleCount: total, allFull: true };
 
-  const pad = isWide ? 18 : 14;
+  const pad = is4k ? 22 : isWide ? 18 : 14;
   const gap = isWide ? 10 : 6;
-  const fullMin = total === 1 ? 180 : isWide ? 168 : 124;
-  const compactRow = isWide ? 44 : 36;
+  const fullMin = total === 1 ? 180 : is4k ? 220 : isWide ? 176 : 132;
+  const compactRow = is4k ? 48 : isWide ? 44 : 36;
   const moreBtnReserve = isWide ? 36 : 30;
   const usable = Math.max(0, containerH - pad);
 
@@ -505,9 +506,14 @@ export function FloorView({
   const drawerOpenerRef = useRef<unknown>(null);
   const prevDrawerKeyRef = useRef<string | null>(null);
   const [movingBoxRef, movingSize] = useElementSize<HTMLDivElement>();
-  const [nextBoxRef, nextSize] = useElementSize<HTMLDivElement>();
-  const [doneBoxRef, doneSize] = useElementSize<HTMLDivElement>();
+  const [rightColRef, rightColSize] = useElementSize<HTMLDivElement>();
+  const [leftColRef, leftColSize] = useElementSize<HTMLDivElement>();
+  const [unblockSecRef, unblockSecSize] = useElementSize<HTMLElement>();
   const isWide = rootSize.w >= 1750;
+  const is4k = rootSize.w >= 2400;
+  const isStackedWork = rootSize.w > 0 && rootSize.w <= 760;
+  const secHeadH = 26;
+  const colGap = isWide ? 10 : 8;
 
   // Build model ONLY when data changes (NOT on every 1s clock tick).
   const model = useMemo(
@@ -685,7 +691,11 @@ export function FloorView({
   const hiddenUnblockCount = Math.max(0, model.unblock.length - visibleUnblock.length);
 
   // Moving now fit calculation (never half-cut; overflowing cards collapse to 1 row).
-  const movingFit = computeMovingFit(model.moving.length, movingSize.h, isWide);
+  // Use the stable column container height (not the shrink-wrapped stations box) to prevent resize oscillation.
+  const movingAvailH = isStackedWork
+    ? 0
+    : Math.max(0, leftColSize.h - (showUnblock ? unblockSecSize.h + colGap : 0) - secHeadH);
+  const movingFit = computeMovingFit(model.moving.length, movingAvailH, isWide, is4k);
   const visibleMoving = model.moving.slice(0, movingFit.visibleCount);
   const hiddenMovingCount = Math.max(0, model.moving.length - visibleMoving.length);
   const oneMovingFillLeft = model.moving.length === 1 && !showUnblock && model.nextUp.length > 0 && model.finished.length > 0;
@@ -708,43 +718,58 @@ export function FloorView({
   const nextGap = isWide ? 8 : 6;
   const nextPad = isWide ? 18 : 14;
   const nextRowMin = nextDensity === "is-compact" ? (isWide ? 48 : 42) : (isWide ? 62 : 50);
-  const nextVisibleCount = computeGridFit(
-    model.nextUp.length,
-    nextCols,
-    nextSize.h,
-    nextRowMin,
-    nextGap,
-    nextPad,
-    30,
-  );
-  const visibleNext = model.nextUp.slice(0, nextVisibleCount);
-  const hiddenNextCount = Math.max(0, model.nextUp.length - visibleNext.length);
-
   const doneGap = isWide ? 8 : 5;
   const donePad = isWide ? 18 : 14;
   const doneRowMin = model.finished.length >= 12 ? (isWide ? 48 : 42) : (isWide ? 56 : 44);
-  const doneVisibleCount = computeGridFit(
-    model.finished.length,
-    doneCols,
-    doneSize.h,
-    doneRowMin,
-    doneGap,
-    donePad,
-    30,
-  );
+
+  // Derive available heights from the STABLE column containers (never from shrink-wrapped boxes) to avoid resize feedback loops.
+  const nextRowsTotal = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
+  const doneRowsTotal = Math.max(1, Math.ceil(model.finished.length / doneCols));
+  const nextNeedH = model.nextUp.length > 0 ? secHeadH + nextPad + nextRowsTotal * nextRowMin + Math.max(0, nextRowsTotal - 1) * nextGap : 0;
+  const doneNeedH = model.finished.length > 0 ? secHeadH + donePad + doneRowsTotal * doneRowMin + Math.max(0, doneRowsTotal - 1) * doneGap : 0;
+
+  let nextAvailH = 0;
+  let doneAvailH = 0;
+  if (!isStackedWork) {
+    if (model.isQuiet) {
+      nextAvailH = Math.max(0, leftColSize.h - secHeadH);
+      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
+    } else if (oneMovingFillLeft) {
+      nextAvailH = Math.max(0, leftColSize.h - unblockSecSize.h - movingSize.h - secHeadH * 2 - colGap);
+      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
+    } else if (rightColSize.h > 0) {
+      const avail = Math.max(0, rightColSize.h - (model.nextUp.length > 0 && model.finished.length > 0 ? colGap : 0));
+      if (model.nextUp.length === 0) {
+        doneAvailH = Math.max(0, avail - secHeadH);
+      } else if (model.finished.length === 0) {
+        nextAvailH = Math.max(0, avail - secHeadH);
+      } else if (nextNeedH + doneNeedH <= avail) {
+        nextAvailH = nextNeedH - secHeadH;
+        doneAvailH = doneNeedH - secHeadH;
+      } else if (doneNeedH <= avail / 2) {
+        doneAvailH = Math.max(0, doneNeedH - secHeadH);
+        nextAvailH = Math.max(0, avail - doneNeedH - secHeadH);
+      } else if (nextNeedH <= avail / 2) {
+        nextAvailH = Math.max(0, nextNeedH - secHeadH);
+        doneAvailH = Math.max(0, avail - nextNeedH - secHeadH);
+      } else {
+        nextAvailH = Math.max(0, Math.floor(avail / 2) - secHeadH);
+        doneAvailH = Math.max(0, Math.floor(avail / 2) - secHeadH);
+      }
+    }
+  }
+
+  const nextVisibleCount = isStackedWork
+    ? Math.min(model.nextUp.length, 6)
+    : computeGridFit(model.nextUp.length, nextCols, nextAvailH, nextRowMin, nextGap, nextPad, 30);
+  const visibleNext = model.nextUp.slice(0, nextVisibleCount);
+  const hiddenNextCount = Math.max(0, model.nextUp.length - visibleNext.length);
+
+  const doneVisibleCount = isStackedWork
+    ? Math.min(model.finished.length, 6)
+    : computeGridFit(model.finished.length, doneCols, doneAvailH, doneRowMin, doneGap, donePad, 30);
   const visibleDone = model.finished.slice(0, doneVisibleCount);
   const hiddenDoneCount = Math.max(0, model.finished.length - visibleDone.length);
-
-  // Proportional column shares so sparse regions donate space to busy neighbors.
-  const nextRows = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
-  const doneRows = Math.max(1, Math.ceil(model.finished.length / doneCols));
-  const rightTotalRows = nextRows + doneRows;
-  const nextGrow = model.nextUp.length > 0 && model.finished.length > 0
-    ? Math.max(1, Math.min(4, nextRows / Math.max(1, rightTotalRows) * 4))
-    : 1;
-  const doneGrow = model.nextUp.length > 0 && model.finished.length > 0
-    ? Math.max(1, Math.min(4, doneRows / Math.max(1, rightTotalRows) * 4))
-    : 1;
 
   // Quiet-day band weighting: give Approved more height than Next up since Approved carries detail/chips.
   const approvedGrow = model.approved.length > 0 ? Math.min(1.25, 0.72 + model.approved.length * 0.14) : 0;
@@ -987,10 +1012,10 @@ export function FloorView({
           <div className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}`}>
             {!model.isQuiet ? (
               <>
-                <div className="floor-work-col is-left">
+                <div ref={leftColRef} className="floor-work-col is-left">
                   {/* Unblock first — takes zero space when empty */}
                   {showUnblock && (
-                    <section className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
+                    <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
                       <div className="floor-sec-head">
                         <span className="floor-sec-label is-alert">Unblock first</span>
                         <span className="floor-sec-meta">{`${model.unblock.length} open`}</span>
@@ -1117,7 +1142,10 @@ export function FloorView({
                                 </span>
                                 <span className="floor-st-right">
                                   {turnElapsed && (
-                                    <span className={`floor-st-elapsed state-${card.state}`} title="Current turn">{turnElapsed}</span>
+                                    <span className={`floor-st-elapsed is-compact state-${card.state}`} title="Current turn">
+                                      <span className="floor-st-elapsed-val">{turnElapsed}</span>
+                                      <span className="floor-st-elapsed-lbl">this turn</span>
+                                    </span>
                                   )}
                                   <span
                                     className={`floor-hb is-sm state-${card.state}${card.stalled ? " is-flat" : ""}`}
@@ -1167,7 +1195,8 @@ export function FloorView({
                                 <span className="floor-st-right">
                                   {turnElapsed && (
                                     <span className={`floor-st-elapsed state-${card.state}`} title="Current turn">
-                                      {turnElapsed}
+                                      <span className="floor-st-elapsed-val">{turnElapsed}</span>
+                                      <span className="floor-st-elapsed-lbl">this turn</span>
                                     </span>
                                   )}
                                   <span
@@ -1202,7 +1231,7 @@ export function FloorView({
 
                               {showPieces && (
                                 <div className="floor-st-pieces">
-                                  {card.pieces.slice(0, isSolo ? 6 : 4).map((p, i) => (
+                                  {card.pieces.slice(0, isSolo ? 9 : 4).map((p, i) => (
                                     <span key={p.key} className={`floor-st-piece state-${p.state}`} title={p.title}>
                                       {`${i + 1}. ${p.title}`}
                                     </span>
@@ -1275,7 +1304,6 @@ export function FloorView({
                   {oneMovingFillLeft && (
                     <section
                       className="floor-next is-under-solo"
-                      style={{ flexGrow: 1 }}
                       aria-label="Next up"
                       data-testid="floor-next"
                     >
@@ -1284,7 +1312,6 @@ export function FloorView({
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
                       <div
-                        ref={nextBoxRef}
                         className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
@@ -1325,11 +1352,10 @@ export function FloorView({
                 </div>
 
                 {/* Right column: Next up (unless stacked under solo moving card) + What finished */}
-                <div className="floor-work-col is-right">
+                <div ref={rightColRef} className="floor-work-col is-right">
                   {!oneMovingFillLeft && model.nextUp.length > 0 && (
                     <section
                       className="floor-next"
-                      style={{ flexGrow: nextGrow }}
                       aria-label="Next up"
                       data-testid="floor-next"
                     >
@@ -1338,7 +1364,6 @@ export function FloorView({
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
                       <div
-                        ref={nextBoxRef}
                         className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
@@ -1379,7 +1404,6 @@ export function FloorView({
 
                   <section
                     className="floor-done"
-                    style={{ flexGrow: doneGrow }}
                     aria-label="What finished"
                     data-testid="floor-done"
                   >
@@ -1389,7 +1413,6 @@ export function FloorView({
                     </div>
                     {model.finished.length > 0 ? (
                       <div
-                        ref={doneBoxRef}
                         className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
@@ -1449,7 +1472,7 @@ export function FloorView({
             ) : (
               /* Quiet layout: balanced full-height Next up | What finished */
               <>
-                <div className="floor-work-col">
+                <div ref={leftColRef} className="floor-work-col">
                   {model.nextUp.length > 0 ? (
                     <section className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
                       <div className="floor-sec-head">
@@ -1457,7 +1480,6 @@ export function FloorView({
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
                       <div
-                        ref={nextBoxRef}
                         className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
@@ -1509,7 +1531,7 @@ export function FloorView({
                   )}
                 </div>
 
-                <div className="floor-work-col">
+                <div ref={rightColRef} className="floor-work-col">
                   <section className="floor-done" aria-label="What finished" data-testid="floor-done">
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
@@ -1517,7 +1539,6 @@ export function FloorView({
                     </div>
                     {model.finished.length > 0 ? (
                       <div
-                        ref={doneBoxRef}
                         className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
@@ -1761,20 +1782,23 @@ export function FloorView({
             </button>
           </div>
           <div className="floor-feed-list">
-            {listDrawer === "moving" && model.moving.map(m => (
-              <button
-                type="button"
-                key={m.key}
-                className="floor-feed-row"
-                onClick={() => openInspector(m.key)}
-              >
-                <span className="floor-feed-top">
-                  <span title={m.title}>{m.title}</span>
-                  <span className="floor-feed-time">{formatLiveDuration(m.turnStartedAt, m.turnElapsedText, activityNow) ?? ""}</span>
-                </span>
-                <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText, m.startedLabel].filter(Boolean).join(" · ")}</span>
-              </button>
-            ))}
+            {listDrawer === "moving" && model.moving.map(m => {
+              const turn = formatLiveDuration(m.turnStartedAt, m.turnElapsedText, activityNow);
+              return (
+                <button
+                  type="button"
+                  key={m.key}
+                  className="floor-feed-row"
+                  onClick={() => openInspector(m.key)}
+                >
+                  <span className="floor-feed-top">
+                    <span title={m.title}>{m.title}</span>
+                    <span className="floor-feed-time">{turn ? `${turn} this turn` : ""}</span>
+                  </span>
+                  <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText, m.startedLabel].filter(Boolean).join(" · ")}</span>
+                </button>
+              );
+            })}
             {listDrawer === "next" && model.nextUp.map(item => (
               <button
                 type="button"

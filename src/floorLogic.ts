@@ -297,11 +297,55 @@ function pluralizePermissionRequests(text: string): string {
   );
 }
 
+const FLOOR_PLAIN_CODE_REASON: Record<string, string> = {
+  DISPATCH_STALE: "The work changed before this run could start",
+  CONTROLLER_STALE: "The wave run was replaced before this step finished",
+  CONTROLLER_CHANGED: "The wave lane changed mode",
+  LANE_NOT_OPEN: "The wave lane was not opened yet",
+  SPEND_CAP: "Paused because the spending limit was reached",
+  AUTHORITY_REQUIRED: "Waiting for your OK before it can start",
+  OWNER_OK_STALE: "The plan changed after your OK and needs a fresh OK",
+  INTEGRATION_BRANCH_CHECKED_OUT: "The shared branch is open in another folder",
+  INTEGRATION_REF_UNREADABLE: "Could not read the shared branch",
+  MERGE_AUTHORITY_MOVED: "The shared branch moved during merge",
+  MERGE_GUARD_COLLISION: "Merge check collided with another run",
+  MERGE_TXN_ABORTED: "The merge was aborted before finishing",
+  MERGE_TIMEOUT: "Git timed out while merging",
+  MERGE_GIT_ERROR: "Git failed while merging",
+  MERGE_IN_PROGRESS: "A merge is still in progress",
+  STALE_VERDICT: "The review verdict was for an older commit",
+  VERDICT_CHANGED: "The review verdict changed before merging",
+  INVALID_BRANCH: "Its branch name could not be used",
+  INVALID_WORKER: "The assigned worker record was invalid",
+  UNKNOWN_FAMILY: "Could not tell which model family wrote this",
+  NO_UNIT_COMMIT: "No commit was found on the branch",
+  OUTSIDE_REPO: "Its folder is outside the repository",
+  WORKTREE_ROOT_REQUIRED: "Needs a managed worktree folder",
+  WAVE_EPOCH_MISSING: "Missing wave binding metadata",
+  WAVE_EPOCH_STALE: "Its wave binding is out of date",
+  WAVE_WORK_SUPERSEDED: "Replaced by a newer run",
+  WAVE_SPAWN_UNSETTLED: "Waiting for an earlier agent launch to settle",
+  WAVE_MIGRATION_FAILED: "Wave state upgrade failed",
+  WAVE_STORE_CONFLICT: "Wave state files disagree",
+  WAVE_MIGRATION_REQUIRED: "Needs a server restart to upgrade wave state",
+  WORKTREE_CREATE_FAILED: "Could not create its worktree folder",
+  CREATE_WORK_FAILED: "Could not create the work record",
+  RELEASE_PENDING: "Waiting for a pending release",
+  DISPATCH_BUSY: "Another step is already running on this unit",
+  BOOT_ID_REQUIRED: "Missing server boot identity",
+};
+
+const CODE_PREFIX_RE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?::\s*|\s*·\s*|\s|$)/;
+
 function floorOwnerReason(
   reason: unknown,
   reasonCode: unknown,
   opts?: { askOpen?: boolean },
 ): string {
+  const code = clean(reasonCode).toUpperCase() || CODE_PREFIX_RE.exec(clean(reason))?.[1] || "";
+  if (code && FLOOR_PLAIN_CODE_REASON[code]) {
+    return FLOOR_PLAIN_CODE_REASON[code];
+  }
   return pluralizePermissionRequests(plainOwnerReason(reason as string | null | undefined, reasonCode as string | null | undefined, opts));
 }
 
@@ -384,6 +428,22 @@ function verdictFromMessage(raw: unknown): "pass" | "fail" | null {
   return null;
 }
 
+function shaFromVerdictMessage(raw: unknown): string | null {
+  const s = clean(raw);
+  if (!s) return null;
+  // Match explicit short/full hex SHA mentioned on the verdict headline (e.g. "FAIL 6/4/0 35a4e790e — ...").
+  const firstLine = s.split(/\r?\n/, 1)[0] ?? s;
+  const m = /\b([0-9a-f]{7,40})\b/i.exec(firstLine);
+  return m ? low(m[1]) : null;
+}
+
+function tipsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  const sa = low(a);
+  const sb = low(b);
+  if (!sa || !sb) return false;
+  return sa.startsWith(sb) || sb.startsWith(sa);
+}
+
 const BOOKKEEPING_STEP_RE = /^(?:landed on origin\/|owner answered\b|merged\b|pushed\b|superseded\b|closed\b|retired\b)/i;
 
 function isOwnJobPiece(
@@ -409,18 +469,61 @@ function plainStepTitle(raw: string): string {
   return cleaned.replace(/\s+/g, " ").trim();
 }
 
-const WAITING_REASON_CODES = new Set(["PROMISE_UNAUTHORIZED", "PROMISE_STALE"]);
+const WAITING_REASON_CODES = new Set([
+  "PROMISE_UNAUTHORIZED",
+  "PROMISE_STALE",
+  "AUTHORITY_REQUIRED",
+  "OWNER_OK_STALE",
+  "WAITING_OK",
+]);
+const PAUSED_REASON_CODES = new Set([
+  "ORPHANED",
+  "INTEGRATION_BRANCH_CHECKED_OUT",
+  "LANE_NOT_OPEN",
+  "SPEND_CAP",
+  "CONTROLLER_CHANGED",
+  "RELEASE_PENDING",
+  "WAVE_SPAWN_UNSETTLED",
+  "MERGE_IN_PROGRESS",
+  "DISPATCH_BUSY",
+]);
 const REAL_FAILURE_CODES = new Set([
   "RETRY_CAP",
   "SPAWN_UNCONFIRMED",
+  "DISPATCH_STALE",
+  "CONTROLLER_STALE",
   "INTEGRATION_FOREIGN",
+  "INTEGRATION_REF_UNREADABLE",
+  "MERGE_AUTHORITY_MOVED",
+  "MERGE_GUARD_COLLISION",
+  "MERGE_TXN_ABORTED",
+  "MERGE_TIMEOUT",
+  "MERGE_GIT_ERROR",
   "DIRTY_CHECKOUT",
   "NON_FF",
   "RECEIPT_MISMATCH",
   "STALE_BRANCH",
+  "STALE_VERDICT",
+  "VERDICT_CHANGED",
   "OPEN_FINDINGS",
   "REVIEW_NOT_INDEPENDENT",
+  "INVALID_BRANCH",
+  "INVALID_WORKER",
+  "UNKNOWN_FAMILY",
+  "NO_UNIT_COMMIT",
+  "OUTSIDE_REPO",
+  "WORKTREE_ROOT_REQUIRED",
+  "WAVE_EPOCH_MISSING",
+  "WAVE_EPOCH_STALE",
+  "WAVE_WORK_SUPERSEDED",
+  "WAVE_MIGRATION_FAILED",
+  "WAVE_STORE_CONFLICT",
+  "WAVE_MIGRATION_REQUIRED",
+  "WORKTREE_CREATE_FAILED",
+  "CREATE_WORK_FAILED",
+  "BOOT_ID_REQUIRED",
 ]);
+const UNKNOWN_FAILURE_CODE_RE = /(?:_FAILED|_ERROR|_TIMEOUT|_MISMATCH|_ABORTED|_COLLISION|_FOREIGN|_INVALID|_UNCONFIRMED|_STALE)$/;
 const FAILED_WORK_STATE_SET = new Set(["failed", "error", "errored"]);
 const NON_READY_WORK_STATE_SET = new Set([
   "failed",
@@ -433,23 +536,81 @@ const NON_READY_WORK_STATE_SET = new Set([
   "canceled",
   "retired",
 ]);
+const NON_PENDING_NEXT_STATE_SET = new Set([
+  "done",
+  "live",
+  "landed",
+  "merged",
+  "published",
+  "running",
+  "active",
+  "review",
+  "in-review",
+  "in-progress",
+  "started",
+  "evidence-ready",
+  "built",
+  "cancelled",
+  "canceled",
+  "retired",
+  "closed",
+  "superseded",
+  "parked",
+  "blocked",
+  "held",
+  "failed",
+  "error",
+  "errored",
+]);
 const NO_PICKUP_REASON_RE = /^nobody has picked it up again\.?$/i;
+
+function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string, SchedulerWork>): string[] {
+  const out: string[] = [];
+  const pushCode = (raw: unknown) => {
+    const s = clean(raw);
+    if (!s) return;
+    if (s.toLowerCase() === "waiting-ok") {
+      out.push("WAITING_OK");
+      return;
+    }
+    const m = CODE_PREFIX_RE.exec(s);
+    if (m) out.push(m[1]);
+    else if (/^[A-Z][A-Z0-9_]{2,}$/.test(s)) out.push(s);
+  };
+  pushCode(row.reasonCode);
+  pushCode(row.reason);
+  for (const id of row.workIds ?? []) {
+    const w = worksById.get(low(id));
+    if (!w) continue;
+    pushCode(w.retired?.reasonCode);
+    pushCode(w.retired?.reason);
+    pushCode(w.dispatch?.reason);
+    pushCode(w.blockReason);
+  }
+  return [...new Set(out)];
+}
 
 function classifyStoppedRow(
   row: FeatureRow,
   worksById: ReadonlyMap<string, SchedulerWork>,
   agentsById: ReadonlyMap<string, Member>,
 ): { kind: "waiting" | "paused" | "failed"; tag: "WAITING FOR YOU" | "PAUSED" | "FAILED"; badge: "Waiting for you" | "Paused" | "Failed" } {
-  const code = clean(row.reasonCode).toUpperCase();
-  if (WAITING_REASON_CODES.has(code)) {
+  const codes = extractReasonCodesForRow(row, worksById);
+  if (codes.some(c => REAL_FAILURE_CODES.has(c))) {
+    return { kind: "failed", tag: "FAILED", badge: "Failed" };
+  }
+  if (codes.some(c => WAITING_REASON_CODES.has(c))) {
     return { kind: "waiting", tag: "WAITING FOR YOU", badge: "Waiting for you" };
   }
   const reasonText = floorOwnerReason(row.reason, row.reasonCode);
   if (/^waiting for your ok\b/i.test(reasonText) || /needs a fresh ok\b/i.test(reasonText)) {
     return { kind: "waiting", tag: "WAITING FOR YOU", badge: "Waiting for you" };
   }
-  if (code === "ORPHANED" || row.hold) {
+  if (codes.some(c => PAUSED_REASON_CODES.has(c)) || row.hold) {
     return { kind: "paused", tag: "PAUSED", badge: "Paused" };
+  }
+  if (codes.some(c => UNKNOWN_FAILURE_CODE_RE.test(c))) {
+    return { kind: "failed", tag: "FAILED", badge: "Failed" };
   }
 
   const hasAgentError =
@@ -463,11 +624,10 @@ function classifyStoppedRow(
     const lastAttempt = w.dispatch?.attempts?.filter(Boolean).at(-1);
     return low(lastAttempt?.outcome) === "failed" || low(lastAttempt?.outcome) === "unparseable";
   });
-  const hasFailureCode = REAL_FAILURE_CODES.has(code);
   const rawLow = low(reasonText);
   const isNoPickup = !reasonText || NO_PICKUP_REASON_RE.test(reasonText) || /^(?:paused|parked|stopped without a plain explanation yet)\.?$/i.test(rawLow);
 
-  if (hasAgentError || hasWorkError || hasFailureCode || (!row.stopped && !isNoPickup)) {
+  if (hasAgentError || hasWorkError || (!row.stopped && !isNoPickup)) {
     return { kind: "failed", tag: "FAILED", badge: "Failed" };
   }
   return { kind: "paused", tag: "PAUSED", badge: "Paused" };
@@ -605,9 +765,9 @@ function chunksForPieces(
     const label = plainStepTitle(p.title);
     if (p.state === "built" || p.state === "live" || p.state === "doneNoCode") {
       done.push({ key: p.key, label, state: "done" });
-    } else if (p.state === "frozen" && rowState === "stalled" && active.length === 0) {
+    } else if (p.state === "frozen" && rowState === "stalled") {
       active.push({ key: p.key, label, state: "stalled" });
-    } else if ((p.state === "building" || p.state === "checking") && active.length === 0) {
+    } else if (p.state === "building" || p.state === "checking") {
       active.push({
         key: p.key,
         label,
@@ -756,6 +916,24 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
   }
+  const planUnitsById = new Map<string, { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" }>();
+  for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
+    for (const [k, list] of Object.entries(src ?? {})) {
+      if (projectLow && !low(k).startsWith(`${projectLow}/`)) continue;
+      for (const u of list ?? []) {
+        const uid = low(u?.id);
+        if (!uid) continue;
+        if (!planUnitsById.has(uid)) {
+          planUnitsById.set(uid, {
+            id: uid,
+            status: low(u.status),
+            branch: low(u.branch),
+            ...(u.inRunningVersion !== undefined ? { inRunningVersion: u.inRunningVersion } : {}),
+          });
+        }
+      }
+    }
+  }
   const promisesByKey = new Map<string, TimelinePromise>();
   for (const p of promises) promisesByKey.set(low(p.id), p);
   const finishedEndedAtByKey = new Map<string, number>();
@@ -876,6 +1054,177 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const inspectors: Record<string, FloorInspectorTarget> = {};
   const stateSignatures: Record<string, string> = {};
 
+  // Per-unit truth evaluation (strictly tied to exact unit + branch/tip; NEVER shares verdict across siblings or feature title).
+  const historyUnits = Array.isArray(groupsExtra.history?.units) ? groupsExtra.history!.units : [];
+  type UnitTruth = {
+    piece: FeaturePiece;
+    unitKey: string;
+    isLive: boolean;
+    inRunningUnknown: boolean;
+    isWaitingRestart: boolean;
+    isClosedOrBlocked: boolean;
+    verdict: "pass" | "fail" | "none";
+    isReady: boolean;
+  };
+  const extractPieceUnitKey = (p: FeaturePiece): string => {
+    const m = /(?:#|unit:|work:|next:[^:]*:|wt:[^/]+\/)([^#/]+)$/i.exec(p.key);
+    return m ? low(m[1]) : low(p.key);
+  };
+  const evaluateUnitTruth = (p: FeaturePiece): UnitTruth => {
+    const unitKey = extractPieceUnitKey(p);
+    const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
+    const candidateIds = new Set<string>();
+    if (unitKey) candidateIds.add(unitKey);
+    if (p.rowKey) {
+      const rm = /^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)([^#/]+)$/i.exec(p.rowKey);
+      if (rm) candidateIds.add(low(rm[1]));
+    }
+    if (row && (row.workIds?.length ?? 0) <= 1) {
+      for (const wid of row.workIds ?? []) candidateIds.add(low(wid));
+    }
+
+    const planUnit = [...candidateIds].map(id => planUnitsById.get(id)).find(Boolean);
+    const matchedWorks: SchedulerWork[] = [];
+    for (const id of candidateIds) {
+      const w = worksById.get(id);
+      if (w && !matchedWorks.includes(w)) matchedWorks.push(w);
+    }
+    const unitBranch = planUnit?.branch
+      || low((matchedWorks.find(w => clean((w.dispatch as { branch?: string } | undefined)?.branch))?.dispatch as { branch?: string } | undefined)?.branch)
+      || "";
+
+    const matchingHistory = historyUnits.filter(u => {
+      const uu = low(u.unit);
+      const uw = low(u.workId);
+      return (uu && candidateIds.has(uu))
+        || (uw && candidateIds.has(uw))
+        || (unitBranch && uu === unitBranch);
+    });
+
+    const maxLandedAt = Math.max(0, ...matchingHistory.map(u => u.landedAt ?? 0));
+    const maxBuiltAt = Math.max(0, ...matchingHistory.map(u => u.builtAt ?? 0));
+    const hasUnmergedCommit = maxBuiltAt > maxLandedAt;
+    const landingRecs = maxLandedAt > 0 ? matchingHistory.filter(u => (u.landedAt ?? 0) === maxLandedAt) : [];
+    const workMerged = matchedWorks.length > 0 && matchedWorks.every(w => w.publish?.state === "published" || w.retired?.outcome === "merged");
+    const planInRunning = planUnit?.inRunningVersion;
+    const explicitNotRunning = planInRunning === false || landingRecs.some(u => u.inRunningVersion === false);
+    const explicitUnknownRunning = planInRunning === "unknown" || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === "unknown"));
+    const explicitTrueRunning = planInRunning === true || landingRecs.some(u => u.inRunningVersion === true);
+
+    const isWaitingRestart = !hasUnmergedCommit && (maxLandedAt > 0 || workMerged) && explicitNotRunning;
+    const isLive = p.state === "live"
+      || (!hasUnmergedCommit && !isWaitingRestart && (maxLandedAt > 0 || workMerged));
+    const inRunningUnknown = isLive && !explicitTrueRunning && explicitUnknownRunning;
+
+    // Closed, superseded, failed, paused, held, errored, or stopped state blocks readiness.
+    const rowBlocked = !!row && (row.state === "errored" || row.state === "needs-owner" || row.stopped || row.hold || row.errors.length > 0);
+    const workBlocked = matchedWorks.some(w => {
+      const wm = w as SchedulerWork & { superseded?: boolean };
+      return wm.superseded === true
+        || isClosedWork(w)
+        || NON_READY_WORK_STATE_SET.has(low(w.state))
+        || low(w.dispatch?.status) === "needs-owner";
+    });
+    const isClosedOrBlocked = rowBlocked || workBlocked;
+
+    // Determine unit's known build tip (for matching review verdicts strictly to this build).
+    let unitTip = "";
+    if (!hasUnmergedCommit && maxLandedAt > 0) {
+      unitTip = low(landingRecs.find(u => clean(u.landedSha))?.landedSha);
+    }
+    if (!unitTip) {
+      for (const w of matchedWorks) {
+        const atts = Array.isArray(w.dispatch?.attempts) ? w.dispatch!.attempts!.filter(Boolean) : [];
+        const lastTip = [...atts].reverse().map(a => low((a as { tip?: string }).tip)).find(Boolean);
+        if (lastTip) { unitTip = lastTip; break; }
+        const provSha = [...(w.writerProvenance ?? [])].reverse().map(v => low(v.sha)).find(Boolean);
+        if (provSha) { unitTip = provSha; break; }
+      }
+    }
+
+    // Collect review verdicts tied strictly to THIS unit (and branch/tip when recorded).
+    // NEVER match by labels.feature.
+    const verdicts: { verdict: "pass" | "fail"; at: number }[] = [];
+    let latestWriterAt = hasUnmergedCommit ? maxBuiltAt : 0;
+
+    for (const w of matchedWorks) {
+      const atts = Array.isArray(w.dispatch?.attempts) ? w.dispatch!.attempts!.filter(Boolean) : [];
+      for (const att of atts) {
+        const prof = low(att.profile);
+        const attTs = parseMsOrNull(att.ts) ?? 0;
+        const attOutcome = low(att.outcome);
+        if (prof === "implement" || prof === "write") {
+          if (attTs > latestWriterAt) latestWriterAt = attTs;
+          continue;
+        }
+        if (prof !== "review") continue;
+        const attTip = low((att as { tip?: string }).tip);
+        if (unitTip && attTip && !tipsMatch(attTip, unitTip)) continue;
+        if (attOutcome === "passed") verdicts.push({ verdict: "pass", at: attTs });
+        else if (attOutcome === "failed" || attOutcome === "unparseable") verdicts.push({ verdict: "fail", at: attTs });
+      }
+    }
+
+    const pieceAgentSet = new Set(p.agentIds);
+    for (const m of allMembers) {
+      if (!isReviewerMember(m)) continue;
+      const labels = (m.agent.labels ?? {}) as Record<string, string>;
+      const lblUnit = low(labels.unit);
+      const lblBranch = low(labels.branch);
+      const matchesUnit = pieceAgentSet.has(m.agent.id)
+        || (lblUnit && candidateIds.has(lblUnit))
+        || (unitBranch && lblBranch === unitBranch);
+      if (!matchesUnit) continue;
+
+      const revTip = low(labels["vs.review-tip"]);
+      const msgSha = shaFromVerdictMessage(m.agent.lastMessage);
+      if (unitTip && revTip && !tipsMatch(revTip, unitTip)) continue;
+      if (unitTip && !revTip && msgSha && !tipsMatch(msgSha, unitTip)) continue;
+
+      const at = parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull(m.agent.createdAt) ?? 0;
+      if (m.agent.status === "error") {
+        verdicts.push({ verdict: "fail", at });
+        continue;
+      }
+      const v = verdictFromMessage(m.agent.lastMessage);
+      if (v) verdicts.push({ verdict: v, at });
+    }
+
+    verdicts.sort((a, b) => b.at - a.at);
+    let verdict: "pass" | "fail" | "none" = "none";
+    if (verdicts.length > 0) {
+      const latest = verdicts[0];
+      if (latest.verdict === "fail") {
+        verdict = "fail";
+      } else if (latest.at > 0 && latestWriterAt > latest.at) {
+        // Newer build/commit arrived after the passing review: stale pass does not count.
+        verdict = "none";
+      } else {
+        verdict = "pass";
+      }
+    }
+
+    const isReady = !isClosedOrBlocked
+      && !isLive
+      && (isWaitingRestart ? verdict !== "fail" : verdict === "pass");
+
+    return {
+      piece: p,
+      unitKey,
+      isLive,
+      inRunningUnknown,
+      isWaitingRestart,
+      isClosedOrBlocked,
+      verdict,
+      isReady,
+    };
+  };
+
+  const unitTruthsByGroup = new Map<string, UnitTruth[]>();
+  for (const g of orderedGroups) {
+    unitTruthsByGroup.set(g.key, g.pieces.map(evaluateUnitTruth));
+  }
+
   const mapTiles: FloorMapTile[] = orderedGroups.map((g): FloorMapTile => {
     const isUnmapped = g.key === "unmapped";
     const rowKeys = [...new Set(g.pieces.map(p => p.rowKey).filter((k): k is string => !!k))];
@@ -896,16 +1245,57 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           ? "Paused"
           : null;
     const hasStalled = !disconnected && rowKeys.some(rk => typeof timing.rows[rk]?.frozenMs === "number");
-    const tone = tileToneOf(g, reworkCount, hasApproved);
-    const statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled, stoppedLabel });
+    const unitTruths = unitTruthsByGroup.get(g.key) ?? [];
+    let tone = tileToneOf(g, reworkCount, hasApproved);
+    let isTileLive = g.live;
+    let statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled, stoppedLabel });
     const total = g.pieces.length;
     const builtCount = g.builtCount;
-    const stepRatio = total >= 2 && !g.live ? `Step ${Math.min(total, builtCount + 1)}/${total}` : null;
-    const progress = total >= 2 ? Math.max(0, Math.min(1, builtCount / total)) : g.live ? 1 : null;
+
+    // Derive honest state on builtNotLive groups so Map never labels live/failing/unreviewed work as "Built, not live" / Ready.
+    if (tone === "built" && unitTruths.length > 0) {
+      const allLive = unitTruths.every(u => u.isLive);
+      const anyFailedReview = unitTruths.some(u => u.verdict === "fail");
+      const anyClosedOrBlocked = unitTruths.some(u => u.isClosedOrBlocked);
+      const nonLiveUnits = unitTruths.filter(u => !u.isLive);
+      const readyUnits = nonLiveUnits.filter(u => u.isReady);
+      if (allLive) {
+        tone = "live";
+        isTileLive = true;
+        statusText = unitTruths.some(u => u.inRunningUnknown)
+          ? "Landed"
+          : (reworkCount ? `r${reworkCount} pass` : "");
+      } else if (anyFailedReview) {
+        tone = "blocked";
+        statusText = readyUnits.length > 0
+          ? `${readyUnits.length} ready, ${nonLiveUnits.filter(u => u.verdict === "fail").length} failed`
+          : "Review failed";
+      } else if (anyClosedOrBlocked) {
+        tone = "blocked";
+        statusText = stoppedLabel || "Blocked";
+      } else if (isUnmapped) {
+        tone = "planned";
+        statusText = `${total} unmapped`;
+      } else if (readyUnits.length === nonLiveUnits.length && nonLiveUnits.length > 0) {
+        tone = "built";
+        statusText = nonLiveUnits.every(u => u.isWaitingRestart)
+          ? "Waiting for restart"
+          : (total >= 2 ? `${builtCount}/${total} built` : "Built, not live");
+      } else if (readyUnits.length > 0) {
+        tone = "planned";
+        statusText = `${readyUnits.length}/${nonLiveUnits.length} ready`;
+      } else {
+        tone = "planned";
+        statusText = "Needs review";
+      }
+    }
+
+    const stepRatio = total >= 2 && !isTileLive ? `Step ${Math.min(total, builtCount + 1)}/${total}` : null;
+    const progress = total >= 2 ? Math.max(0, Math.min(1, builtCount / total)) : isTileLive ? 1 : null;
 
     // Optional step line only when backed by real tool/active piece name or recorded finish time.
     let finishTimeLabel: string | null = null;
-    if (g.live) {
+    if (isTileLive) {
       let latestEnded = -Infinity;
       for (const rk of rowKeys) {
         const end = finishedEndedAtByKey.get(rk);
@@ -960,7 +1350,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       key: g.key,
       title: g.title,
       tone,
-      isLive: g.live,
+      isLive: isTileLive,
       isUnmapped,
       statusText,
       stepText,
@@ -1267,7 +1657,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     }
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
-    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking");
+    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true);
     const stepText = stepTextForRow(row, chunks);
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
@@ -1358,9 +1748,41 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return { detail, scopeChips };
   };
 
+  // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
+  const isActionableNextItem = (c: ComingRow): boolean => {
+    if (isFinishedPromiseNoOpenWork(c.key)) return false;
+    if (seenUnblockKeys.has(`ub:${c.key}`)) return false;
+    if (BOOKKEEPING_STEP_RE.test(clean(c.name))) return false;
+    const st = low(c.state);
+    if (st && NON_PENDING_NEXT_STATE_SET.has(st)) return false;
+
+    const nextMatch = /^next:[^:]*:(.+)$/i.exec(c.key);
+    const workMatch = /^work:(.+)$/i.exec(c.key);
+    const unitId = nextMatch ? low(nextMatch[1]) : workMatch ? low(workMatch[1]) : "";
+    if (unitId) {
+      const pu = planUnitsById.get(unitId);
+      if (pu) {
+        if (pu.status && NON_PENDING_NEXT_STATE_SET.has(pu.status)) return false;
+        if (pu.inRunningVersion === true) return false;
+      }
+      const w = worksById.get(unitId);
+      if (w) {
+        const wm = w as SchedulerWork & { superseded?: boolean };
+        if (wm.superseded === true || isClosedWork(w)) return false;
+        if (w.publish?.state === "published" || w.retired?.outcome === "merged") return false;
+        const wst = low(w.state);
+        if (wst && NON_PENDING_NEXT_STATE_SET.has(wst)) return false;
+      }
+      if (historyUnits.some(u => (low(u.unit) === unitId || low(u.workId) === unitId) && ((u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   // Approved awaiting lead band (shown prominently on quiet day when 0 moving & 0 unblock).
   const isQuietDay = moving.length === 0 && unblock.length === 0;
-  const approvedRaw = timing.timeline.approved.filter(c => !isFinishedPromiseNoOpenWork(c.key));
+  const approvedRaw = timing.timeline.approved.filter(isActionableNextItem);
   const approved: FloorApprovedCard[] = isQuietDay
     ? approvedRaw.map((c): FloorApprovedCard => {
         const meta = promiseMetaFor(c);
@@ -1414,7 +1836,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   // Next up: queued / planned / approved items (proposals awaiting OK live in Unblock first so they are not duplicated).
   const nextCandidates: ComingRow[] = [
     ...(isQuietDay ? [] : approvedRaw),
-    ...timing.timeline.coming.filter(c => !c.awaitingOwnerOk && !isFinishedPromiseNoOpenWork(c.key)),
+    ...timing.timeline.coming.filter(c => !c.awaitingOwnerOk && isActionableNextItem(c)),
   ];
   const seenNextKeys = new Set<string>();
   const nextUp: FloorNextItem[] = [];
@@ -1556,93 +1978,29 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   });
 
   // Slim finish strip: Checking -> Ready (Live lives in What finished & map tiles).
-  // Ready means genuinely ready now: never finished/live, failed review, errored, stopped, or superseded work.
-  const historyUnits = Array.isArray(groupsExtra.history?.units) ? groupsExtra.history!.units : [];
-  const finishedLiveTitles = new Set(
-    finished.filter(f => f.isLive).map(f => low(f.title)).filter(Boolean),
-  );
-  const groupIsReadyNow = (g: FeatureGroup): boolean => {
-    if (g.live || g.key === "unmapped" || groupCategory(g) !== "builtNotLive") return false;
-    const rowKeys = [...new Set(g.pieces.map(p => p.rowKey).filter((k): k is string => !!k))];
-    const workIds = [...new Set(rowKeys.flatMap(rk => rowByKey.get(rk)?.workIds ?? []))];
-    const unitKeys = new Set<string>();
-    for (const wid of workIds) unitKeys.add(low(wid));
-    for (const p of g.pieces) {
-      const m = /(?:#|unit:|work:|next:[^:]*:)([^#/]+)$/i.exec(p.key);
-      if (m) unitKeys.add(low(m[1]));
-    }
-    const pieceAgentIds = new Set(g.pieces.flatMap(p => p.agentIds));
-    const groupTitleLow = low(g.title);
-
-    // Exclude errored, stopped, held, or needs-owner rows.
-    for (const rk of rowKeys) {
-      const r = rowByKey.get(rk);
-      if (!r) continue;
-      if (r.state === "errored" || r.state === "needs-owner" || r.stopped || r.hold || r.errors.length > 0) return false;
-    }
-
-    // Exclude closed, superseded, failed, paused, blocked, or failed-review work items.
-    const matchedWorks: SchedulerWork[] = [];
-    for (const id of new Set([...unitKeys, ...workIds.map(low)])) {
-      const w = worksById.get(id);
-      if (w) matchedWorks.push(w);
-    }
-    for (const w of matchedWorks) {
-      const wm = w as SchedulerWork & { superseded?: boolean };
-      if (wm.superseded === true || isClosedWork(w) || NON_READY_WORK_STATE_SET.has(low(w.state))) return false;
-      if (low(w.dispatch?.status) === "needs-owner") return false;
-      const attempts = Array.isArray(w.dispatch?.attempts) ? w.dispatch!.attempts!.filter(Boolean) : [];
-      const lastReview = [...attempts].reverse().find(a => low(a.profile) === "review");
-      if (lastReview && (low(lastReview.outcome) === "failed" || low(lastReview.outcome) === "unparseable")) return false;
-      const lastOutcomeAttempt = [...attempts].reverse().find(a => clean(a.outcome));
-      if (lastOutcomeAttempt && (low(lastOutcomeAttempt.outcome) === "failed" || low(lastOutcomeAttempt.outcome) === "unparseable")) return false;
-    }
-
-    // Exclude any group whose linked/matching reviewer's latest verdict is FAIL (e.g. archived/unworked branch).
-    const linkedReviewers = allMembers.filter(m => {
-      if (!isReviewerMember(m)) return false;
-      if (pieceAgentIds.has(m.agent.id)) return true;
-      const labels = (m.agent.labels ?? {}) as Record<string, string>;
-      if (unitKeys.has(low(labels.unit)) || unitKeys.has(low(labels.branch))) return true;
-      if (groupTitleLow && low(labels.feature) === groupTitleLow) return true;
-      return false;
-    });
-    if (linkedReviewers.some(m => m.agent.status === "error")) return false;
-    const verdictedReviewers = linkedReviewers
-      .map(m => ({
-        verdict: verdictFromMessage(m.agent.lastMessage),
-        at: parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull(m.agent.createdAt) ?? 0,
-      }))
-      .filter(v => v.verdict !== null)
-      .sort((a, b) => b.at - a.at);
-    if (verdictedReviewers.length > 0 && verdictedReviewers[0].verdict === "fail") return false;
-
-    // Exclude already landed/finished work unless explicitly verified NOT in running version (inRunningVersion === false) or newer unmerged commits exist.
-    const matchingHistory = historyUnits.filter(u => {
-      const uUnit = low(u.unit);
-      const uWork = low(u.workId);
-      const uFeat = low(u.feature);
-      return (uUnit && unitKeys.has(uUnit))
-        || (uWork && unitKeys.has(uWork))
-        || (groupTitleLow && uFeat === groupTitleLow);
-    });
-    const hasUnmergedCommit = matchingHistory.some(u => (u.builtAt ?? 0) > (u.landedAt ?? 0));
-    const explicitlyWaitingRestart = matchingHistory.some(u => u.inRunningVersion === false && (u.landedAt ?? 0) > 0);
-    if (!hasUnmergedCommit && !explicitlyWaitingRestart) {
-      if (finishedLiveTitles.has(groupTitleLow)) return false;
-      if (matchingHistory.length > 0 && matchingHistory.every(u => (u.landedAt ?? 0) > 0 && u.inRunningVersion !== false)) return false;
-      if (matchedWorks.length > 0 && matchedWorks.every(w => w.publish?.state === "published" || w.retired?.outcome === "merged")) return false;
-    }
-
-    return true;
-  };
-
+  // Ready means genuinely ready now: per-unit matching PASS verdict tied to exact unit & build (branch/tip).
+  // No matching PASS verdict means not Ready.
   const checkingStrip: FloorStripChip[] = moving
     .filter(m => m.state === "checking")
     .map(m => ({ key: `chk:${m.key}`, title: m.title, kind: "checking" as const, targetKey: m.key }));
-  const readyStrip: FloorStripChip[] = orderedGroups
-    .filter(groupIsReadyNow)
-    .map(g => ({ key: `rdy:${g.key}`, title: g.title, kind: "ready" as const, targetKey: g.key }));
+  const readyStrip: FloorStripChip[] = [];
+  for (const g of orderedGroups) {
+    if (g.key === "unmapped" || g.live) continue;
+    const truths = unitTruthsByGroup.get(g.key) ?? [];
+    const builtTruths = truths.filter(t => t.piece.state === "built");
+    const readyBuilt = builtTruths.filter(t => t.isReady);
+    if (!readyBuilt.length) continue;
+    const nonLiveTruths = truths.filter(t => !t.isLive);
+    if (nonLiveTruths.length === readyBuilt.length && truths.length === nonLiveTruths.length) {
+      readyStrip.push({ key: `rdy:${g.key}`, title: g.title, kind: "ready", targetKey: g.key });
+    } else if (truths.length === 1 && readyBuilt.length === 1) {
+      readyStrip.push({ key: `rdy:${g.key}`, title: g.title, kind: "ready", targetKey: g.key });
+    } else {
+      for (const u of readyBuilt) {
+        readyStrip.push({ key: `rdy:${g.key}:${u.piece.key}`, title: u.piece.title, kind: "ready", targetKey: g.key });
+      }
+    }
+  }
 
   // Build feed entries from real timestamped data (no invented events).
   const feed: FloorFeedEntry[] = [];

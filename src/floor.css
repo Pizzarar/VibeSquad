@@ -32,8 +32,8 @@
   --fl-font-px: var(--font-px, "Silkscreen", "JetBrains Mono", monospace);
 
   --fl-gap: clamp(6px, 0.52vw, 12px);
-  --fl-fs-xs: clamp(10px, 0.58vw, 14px);
-  --fl-fs-sm: clamp(11px, 0.66vw, 17px);
+  --fl-fs-xs: clamp(11px, 0.62vw, 14px);
+  --fl-fs-sm: clamp(11.5px, 0.68vw, 17px);
   --fl-fs-base: clamp(12.5px, 0.76vw, 19px);
   --fl-fs-lg: clamp(15px, 1vw, 26px);
 
@@ -446,7 +446,7 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
-  max-height: clamp(160px, 24vh, 290px);
+  max-height: clamp(180px, 28vh, 320px);
   min-width: 0;
   overflow: hidden;
 }
@@ -497,6 +497,8 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
 .floor-map-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-auto-rows: max-content;
+  align-content: start;
   gap: 5px;
   min-height: 0;
   overflow-y: auto;
@@ -522,6 +524,7 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
   gap: 3px;
   text-align: left;
   min-width: 0;
+  min-height: 52px;
   overflow: hidden;
   transition: border-color 180ms ease, background-color 180ms ease, opacity 220ms ease;
 }
@@ -537,25 +540,23 @@ html[data-theme="light"] .floor-head-right .pv-switch-btn[aria-pressed="true"] {
   background: var(--fl-panel-hi);
 }
 
-/* Finished features dim in place */
+/* Finished features dim subtly via surface/border rather than opacity so text keeps WCAG AA contrast */
 .floor-tile.tone-live {
-  opacity: 0.72;
-  background: var(--fl-well);
-  border-color: color-mix(in srgb, var(--fl-emerald) 45%, transparent);
+  background: color-mix(in srgb, var(--fl-emerald) 6%, var(--fl-well));
+  border-color: color-mix(in srgb, var(--fl-emerald) 48%, transparent);
 }
 .floor-tile.tone-live:hover,
 .floor-tile.tone-live.is-selected {
-  opacity: 1;
+  background: color-mix(in srgb, var(--fl-emerald) 12%, var(--fl-panel));
+  border-color: var(--fl-emerald);
 }
 
 html[data-theme="light"] .floor-win .floor-tile.tone-live {
-  opacity: 0.9;
   background: color-mix(in srgb, #137a49 8%, var(--fl-panel));
   border-color: color-mix(in srgb, #137a49 58%, var(--fl-line));
 }
 html[data-theme="light"] .floor-win .floor-tile.tone-live:hover,
 html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
-  opacity: 1;
   background: color-mix(in srgb, #137a49 13%, var(--fl-panel));
 }
 
@@ -613,17 +614,19 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   gap: 6px;
   min-width: 0;
   border-top: 1px solid color-mix(in srgb, var(--fl-muted) 22%, transparent);
-  padding-top: 2px;
+  padding: 2px 0 1px;
+  flex-shrink: 0;
 }
 
 .floor-tile-status {
   font-family: var(--fl-font-mono);
   font-size: var(--fl-fs-xs);
+  line-height: 1.25;
   color: var(--fl-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-height: 1em;
+  min-height: 1.25em;
 }
 .floor-tile-status.tone-live { color: var(--fl-word-emerald); }
 .floor-tile-status.tone-building { color: var(--fl-word-emerald); }
@@ -656,15 +659,16 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-mini-fill.tone-approved { background: var(--fl-violet); }
 
 .floor-map-grid.is-dense .floor-tile {
-  padding: 4px 6px;
-  gap: 1px;
+  padding: 5px 7px;
+  gap: 2px;
+  min-height: 44px;
 }
 .floor-map-grid.is-dense .floor-tile-name {
   font-size: var(--fl-fs-sm);
 }
 .floor-map-grid.is-ultra .floor-tile {
-  padding: 3px 6px;
-  min-height: 26px;
+  padding: 4px 6px;
+  min-height: 30px;
   justify-content: center;
 }
 .floor-map-grid.is-ultra .floor-tile-name {
@@ -682,12 +686,12 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
   gap: var(--fl-gap);
   overflow: hidden;
-  align-items: stretch;
+  align-items: start;
 }
 
 .floor-work.is-quiet {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  align-items: stretch;
+  align-items: start;
 }
 
 .floor-work.is-solo-work {
@@ -697,7 +701,9 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-work-col {
   display: flex;
   flex-direction: column;
+  justify-content: flex-start;
   gap: var(--fl-gap);
+  height: 100%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -872,14 +878,14 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   grid-column: 1 / -1;
 }
 
-/* Moving now */
+/* Moving now — sizes cleanly to its active cards (no giant empty well) */
 .floor-moving {
   display: flex;
   flex-direction: column;
   gap: 5px;
   min-height: 0;
   min-width: 0;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   overflow: hidden;
 }
 
@@ -890,29 +896,29 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
   overflow: hidden;
 }
 
 .floor-station {
-  padding: clamp(10px, 1.1vh, 26px) clamp(14px, 1.2vw, 34px);
+  padding: clamp(10px, 1.1vh, 22px) clamp(14px, 1.2vw, 28px);
   background: var(--fl-panel);
   border: 2px solid var(--fl-line);
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: clamp(6px, 0.7vh, 14px);
   text-align: left;
   position: relative;
   overflow: hidden;
   min-height: 0;
-  flex: 1 1 0;
+  flex: 0 0 auto;
   cursor: pointer;
 }
 
 .floor-station:not(.is-compact) {
-  container-type: size;
+  container-type: inline-size;
 }
 
 .floor-station:hover {
@@ -1012,7 +1018,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-st-name {
   font-weight: 700;
-  font-size: clamp(15px, min(11cqh, 3.2cqw), 40px);
+  font-size: clamp(15px, 3cqw, 30px);
   line-height: 1.15;
   white-space: nowrap;
   overflow: hidden;
@@ -1020,15 +1026,15 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-station.is-solo .floor-st-name {
-  font-size: clamp(18px, min(8cqh, 3.8cqw), 36px);
+  font-size: clamp(18px, 3.2cqw, 30px);
 }
 
 .floor-station.is-solo.is-sparse .floor-st-name {
-  font-size: clamp(18px, 2.8cqw, 30px);
+  font-size: clamp(18px, 2.8cqw, 28px);
 }
 
 .floor-station.is-spacious .floor-st-name {
-  font-size: clamp(17px, min(9.5cqh, 3.4cqw), 34px);
+  font-size: clamp(17px, 3cqw, 28px);
 }
 
 .floor-st-checkloop {
@@ -1045,9 +1051,9 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-st-pill {
   font-family: var(--fl-font-mono);
-  font-size: clamp(10px, min(5.5cqh, 1.4cqw), 22px);
+  font-size: var(--fl-fs-xs);
   font-weight: 700;
-  padding: clamp(2px, 1.2cqh, 6px) clamp(7px, 0.8cqw, 14px);
+  padding: 2px 8px;
   border: 1px solid var(--fl-line);
   background: var(--fl-well);
   color: var(--fl-text);
@@ -1067,10 +1073,31 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-st-elapsed {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
   font-family: var(--fl-font-mono);
-  font-size: clamp(11px, min(7cqh, 1.8cqw), 30px);
+  line-height: 1.05;
   color: var(--fl-word-emerald);
   white-space: nowrap;
+}
+.floor-st-elapsed.is-compact {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 4px;
+}
+.floor-st-elapsed-val {
+  font-size: clamp(12px, 1.8cqw, 20px);
+  font-weight: 700;
+}
+.floor-st-elapsed.is-compact .floor-st-elapsed-val {
+  font-size: var(--fl-fs-xs);
+}
+.floor-st-elapsed-lbl {
+  font-size: var(--fl-fs-xs);
+  font-weight: 500;
+  color: var(--fl-muted);
 }
 .floor-st-elapsed.state-checking { color: var(--fl-word-cyan); }
 .floor-st-elapsed.state-rework { color: var(--fl-word-amber); }
@@ -1117,11 +1144,11 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-station:not(.is-compact) .floor-hb {
-  height: clamp(16px, 8cqh, 36px);
-  gap: clamp(2px, 0.3cqw, 5px);
+  height: clamp(18px, 2.6cqw, 30px);
+  gap: clamp(2px, 0.3cqw, 4px);
 }
 .floor-station:not(.is-compact) .floor-hb span {
-  width: clamp(4px, 0.5cqw, 8px);
+  width: clamp(4px, 0.5cqw, 7px);
   height: 85%;
 }
 .floor-station:not(.is-compact) .floor-hb span:nth-child(2) { height: 68%; }
@@ -1189,16 +1216,16 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-chunks {
   display: flex;
   gap: 4px;
-  height: clamp(14px, 12cqh, 52px);
+  height: 18px;
   flex-shrink: 0;
 }
 
 .floor-station.is-solo .floor-chunks {
-  height: clamp(24px, 8cqh, 64px);
+  height: 22px;
 }
 
 .floor-station.is-spacious .floor-chunks {
-  height: clamp(18px, 9cqh, 56px);
+  height: 18px;
 }
 
 .floor-chunk {
@@ -1294,9 +1321,9 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-st-piece {
   background: var(--fl-well);
   border: 1px solid var(--fl-line);
-  padding: clamp(6px, 2.2cqh, 18px) clamp(8px, 1cqw, 18px);
+  padding: 6px 10px;
   font-family: var(--fl-font-mono);
-  font-size: clamp(11px, min(3.5cqh, 1.5cqw), 26px);
+  font-size: var(--fl-fs-xs);
   color: var(--fl-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1325,7 +1352,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-st-dep-box strong { color: var(--fl-text); }
 
 .floor-st-last {
-  font-size: clamp(11.5px, min(6.8cqh, 1.65cqw), 28px);
+  font-size: var(--fl-fs-sm);
   color: var(--fl-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1335,8 +1362,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-station.is-solo .floor-st-last {
   background: var(--fl-well);
   border: 1px solid var(--fl-line);
-  padding: clamp(10px, 2.5cqh, 24px) clamp(14px, 1.5cqw, 26px);
-  font-size: clamp(14px, min(4cqh, 2.1cqw), 32px);
+  padding: 9px 12px;
+  font-size: var(--fl-fs-sm);
   white-space: normal;
   display: -webkit-box;
   -webkit-line-clamp: 4;
@@ -1345,8 +1372,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-station:not(.is-compact) .floor-st-foot .floor-btn {
-  font-size: clamp(10px, min(5.5cqh, 1.4cqw), 24px);
-  padding: clamp(3px, 1.5cqh, 10px) clamp(8px, 1.1cqw, 20px);
+  font-size: var(--fl-fs-xs);
+  padding: 4px 10px;
   line-height: 1.2;
 }
 
@@ -1492,20 +1519,20 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 /* =========================
-   NEXT UP (grows to share height cleanly, scaled content!)
+   NEXT UP (sizes to content; caps cleanly without stretching single items)
    ========================= */
 .floor-next {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
   overflow: hidden;
 }
 
 .floor-next.is-quiet-full {
-  flex: 1 1 0;
-  max-height: none;
+  flex: 0 1 auto;
+  max-height: 100%;
 }
 
 .floor-next-box {
@@ -1515,9 +1542,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
-  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
   overflow: hidden;
 }
 
@@ -1527,21 +1555,19 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-next-box.has-more,
 .floor-done-box.has-more {
-  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-rows: max-content;
 }
 
 .floor-next-item {
-  container-type: size;
-  padding: clamp(6px, 0.7vh, 18px) clamp(10px, 0.85vw, 24px);
+  padding: 8px 12px;
   background: var(--fl-panel);
   border: 1px solid var(--fl-line);
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: clamp(3px, 0.45vh, 10px);
+  gap: 3px;
   text-align: left;
   min-width: 0;
-  min-height: 0;
   overflow: hidden;
   cursor: pointer;
 }
@@ -1565,8 +1591,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-next-name {
   font-weight: 700;
-  font-size: clamp(13px, min(22cqh, 6cqw), 38px);
-  line-height: 1.18;
+  font-size: var(--fl-fs-base);
+  line-height: 1.22;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1574,17 +1600,17 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-next-box.is-spacious .floor-next-name,
 .floor-next-box.is-roomy .floor-next-name {
-  font-size: clamp(15px, min(18cqh, 6.8cqw), 40px);
+  font-size: var(--fl-fs-base);
   white-space: normal;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 
 .floor-next-detail {
-  font-size: clamp(11px, min(13cqh, 3cqw), 26px);
+  font-size: var(--fl-fs-xs);
   color: var(--fl-muted);
-  line-height: 1.28;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1592,10 +1618,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-next-box.is-spacious .floor-next-detail,
 .floor-next-box.is-roomy .floor-next-detail {
-  font-size: clamp(12px, min(10cqh, 3.6cqw), 28px);
+  font-size: var(--fl-fs-xs);
   white-space: normal;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 
@@ -1610,7 +1636,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-next-foot {
   font-family: var(--fl-font-mono);
-  font-size: clamp(10px, min(11cqh, 2.5cqw), 22px);
+  font-size: var(--fl-fs-xs);
   color: var(--fl-word-cyan);
   border-top: 1px solid color-mix(in srgb, var(--fl-muted) 16%, transparent);
   padding-top: 4px;
@@ -1620,8 +1646,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-next-item .floor-wait-tag {
-  font-size: clamp(10px, min(11cqh, 2.8cqw), 22px);
-  padding: clamp(1px, 1.5cqh, 5px) clamp(6px, 1.2cqw, 14px);
+  font-size: var(--fl-fs-xs);
+  padding: 1px 6px;
 }
 
 .floor-wait-tag {
@@ -1640,13 +1666,13 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-wait-tag.kind-after { border-color: var(--fl-amber); color: var(--fl-word-amber); }
 
 /* =========================
-   WHAT FINISHED (grows to share height cleanly, scaled content!)
+   WHAT FINISHED (sizes to content; caps cleanly without stretching single items)
    ========================= */
 .floor-done {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
   overflow: hidden;
 }
@@ -1658,9 +1684,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 5px;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
-  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
   overflow: hidden;
 }
 
@@ -1673,17 +1700,15 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-fin-item {
-  container-type: size;
-  padding: clamp(5px, 0.55vh, 14px) clamp(9px, 0.75vw, 20px);
+  padding: 7px 11px;
   background: var(--fl-panel);
   border: 1px solid color-mix(in srgb, var(--fl-emerald) 38%, transparent);
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: clamp(2px, 0.35vh, 10px);
+  gap: 3px;
   text-align: left;
   min-width: 0;
-  min-height: 0;
   overflow: hidden;
   cursor: pointer;
 }
@@ -1718,8 +1743,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-fin-pip {
-  width: clamp(7px, 7.5cqh, 14px);
-  height: clamp(7px, 7.5cqh, 14px);
+  width: 9px;
+  height: 9px;
   background: var(--fl-emerald);
   flex-shrink: 0;
 }
@@ -1727,8 +1752,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-fin-name {
   font-weight: 700;
-  font-size: clamp(12.5px, min(23cqh, 6.5cqw), 36px);
-  line-height: 1.18;
+  font-size: var(--fl-fs-base);
+  line-height: 1.22;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1736,7 +1761,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-fin-time {
   font-family: var(--fl-font-mono);
-  font-size: clamp(10px, min(14cqh, 4.2cqw), 24px);
+  font-size: var(--fl-fs-xs);
   color: var(--fl-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -1751,7 +1776,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 .floor-fin-sub {
-  font-size: clamp(10px, min(14cqh, 4.2cqw), 24px);
+  font-size: var(--fl-fs-xs);
   color: var(--fl-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1819,6 +1844,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
    ========================= */
 .floor-finish-strip {
   position: relative;
+  margin-top: auto;
   min-height: 36px;
   padding: 4px 10px;
   background: var(--fl-well);
@@ -2079,33 +2105,52 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   }
 }
 
-@container (max-width: 680px) {
+@container (max-width: 760px) {
+  .floor-map {
+    max-height: 210px;
+  }
   .floor-work,
   .floor-work.is-quiet,
   .floor-work.is-solo-work {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     overflow-y: auto;
+    overflow-x: hidden;
     gap: var(--fl-gap);
   }
   .floor-work-col {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
     overflow: visible;
     flex: 0 0 auto;
+    min-width: 0;
   }
+  .floor-unblock,
   .floor-next,
   .floor-done,
   .floor-moving {
+    width: 100%;
+    min-width: 0;
     flex: 0 0 auto;
     min-height: 0;
     overflow: visible;
   }
+  .floor-unblock-box,
   .floor-stations-box,
   .floor-next-box,
   .floor-done-box {
+    width: 100%;
+    min-width: 0;
     flex: 0 0 auto;
     min-height: 0;
     overflow: visible;
-    grid-auto-rows: auto;
+    grid-auto-rows: max-content;
+  }
+  .floor-station {
+    width: 100%;
+    min-width: 0;
   }
   .floor-map-grid.cols-5,
   .floor-map-grid.cols-6,
@@ -2120,8 +2165,15 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
     flex-wrap: wrap;
     gap: 4px 8px;
   }
+  .floor-ub-reason {
+    white-space: normal;
+    word-break: break-word;
+  }
+  .floor-map {
+    max-height: 195px;
+  }
   .floor-map-grid {
-    grid-auto-rows: auto;
+    grid-auto-rows: max-content;
   }
   .floor-map-grid.cols-3,
   .floor-map-grid.cols-4,
@@ -2130,6 +2182,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-map-grid.cols-7,
   .floor-map-grid.cols-8 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .floor-tile {
+    min-height: 48px;
+    padding: 5px 6px;
   }
   .floor-next-box.cols-2,
   .floor-done-box.cols-2,
@@ -2149,6 +2205,17 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-mini-bar { width: 58px; height: 7px; }
   .floor-station:not(.is-compact) { padding: 14px 20px; gap: 9px; }
   .floor-station.is-compact { flex: 0 0 44px; height: 44px; }
+  .floor-st-name,
+  .floor-station.is-solo .floor-st-name,
+  .floor-station.is-solo.is-sparse .floor-st-name,
+  .floor-station.is-spacious .floor-st-name { font-size: clamp(28px, 1.3vw, 40px); }
+  .floor-next-name,
+  .floor-next-box.is-spacious .floor-next-name,
+  .floor-next-box.is-roomy .floor-next-name { font-size: clamp(22px, 0.92vw, 30px); }
+  .floor-fin-name { font-size: clamp(22px, 0.92vw, 30px); }
+  .floor-chunks,
+  .floor-station.is-solo .floor-chunks,
+  .floor-station.is-spacious .floor-chunks { height: 34px; }
   .floor-done-box.cols-3 .floor-fin-item { padding: 8px 12px; }
   .floor-next-box,
   .floor-done-box { gap: 10px; padding: 10px; }

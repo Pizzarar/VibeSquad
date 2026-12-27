@@ -14,7 +14,7 @@ import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } fr
 import {
   parseTimelinePromisesResponse,
   PROMISE_REFRESH_MS,
-  PROMISE_VIEW_KEY,
+  readPromiseViewMode,
   readTimelineViewSelection,
   TIMELINE_PROMISES_PATH,
   writePromiseViewMode,
@@ -872,17 +872,7 @@ export function resolveTimelineDecideTarget(
   return undefined;
 }
 
-function readPhonePromiseViewMode(store: Pick<Storage, "getItem"> | null): "map" | "donut" {
-  try {
-    const raw = store?.getItem(PROMISE_VIEW_KEY);
-    if (raw === "map" || raw === "donut") return raw;
-  } catch {
-    // storage may be unavailable
-  }
-  return typeof window !== "undefined" && window.innerWidth <= 400 ? "donut" : "map";
-}
-
-/** Phone tab Timeline wrapper: reuses TimelinePromiseView + useTimelinePromises inside PhoneCockpit (or any bounded flex parent). */
+/** Phone tab Timeline wrapper: defaults to Floor on first open (ignoring legacy v1), keeps Map/Donut reachable via Other views, and persists to v2. */
 export function PhoneTimeline({
   project,
   projectName = "",
@@ -894,25 +884,35 @@ export function PhoneTimeline({
 }) {
   const projectId = project ?? "";
   const feed = useTimelinePromises(projectId);
+  const view = useStationProject(projectId);
+  const runnerLink = useRunnerLink();
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const canEdit = role === "owner" && !readOnly;
   const [savedMode, setSavedMode] = useState<TimelinePromiseViewMode>(() =>
-    readPhonePromiseViewMode(localStorageOrNull()),
+    readPromiseViewMode(localStorageOrNull()),
   );
-  const mode: "map" | "donut" = savedMode === "donut" ? "donut" : "map";
+  const effectiveMode: "floor" | "map" | "donut" =
+    savedMode === "map" || savedMode === "donut" ? savedMode : "floor";
+  const floorActive = effectiveMode === "floor";
+  const scheduler = useTimelineScheduler(projectId, floorActive);
+  const pending = usePendingPromises(projectId && floorActive ? [projectId] : []);
+  const openDecisions = useOpenDecisions();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!floorActive) return;
+    const tick = () => setNow(Date.now());
+    const timer = window.setInterval(tick, 30_000);
+    const stopListening = listenTabReturn(tick);
+    return () => { window.clearInterval(timer); stopListening(); };
+  }, [floorActive]);
+
   const handleModeChange = (next: TimelinePromiseViewMode) => {
-    const phoneNext: "map" | "donut" = next === "donut" ? "donut" : "map";
+    const phoneNext: "floor" | "map" | "donut" =
+      next === "map" || next === "donut" ? next : "floor";
     setSavedMode(phoneNext);
     writePromiseViewMode(localStorageOrNull(), phoneNext);
   };
-
-  if (!projectId) {
-    return (
-      <section className="pv-win pv-phone" data-testid="promise-view" data-phone="true" aria-label="Timeline promises">
-        <div className="pv-state-box" role="status" data-testid="pv-empty">
-          <p>Pick a project to see its Timeline.</p>
-        </div>
-      </section>
-    );
-  }
 
   const promises = feed.state.kind === "ok" ? feed.state.promises : [];
   const loading = feed.state.kind === "loading";
@@ -925,13 +925,87 @@ export function PhoneTimeline({
   const gitStatus = feed.state.kind === "ok" ? feed.state.gitStatus : null;
   const updatedAtMs = feed.state.kind === "ok" ? feed.state.lastUpdatedAt : null;
 
+  const timing = useMemo(() => floorActive && projectId ? buildFeatureTimelineTiming({
+    status: scheduler.status,
+    projectId,
+    pending: pending.rows,
+    views: view ? [view] : [],
+    now,
+    history: scheduler.status?.history ?? null,
+  }) : null, [floorActive, scheduler.status, projectId, pending.rows, view, now]);
+  const groupsExtra = useMemo(() => ({
+    status: scheduler.status,
+    projectId,
+    views: view ? [view] : [],
+    history: scheduler.status?.history ?? null,
+  }), [scheduler.status, projectId, view]);
+
+  if (!projectId) {
+    return (
+      <section className="pv-win pv-phone" data-testid="promise-view" data-phone="true" aria-label="Timeline promises">
+        <div className="pv-state-box" role="status" data-testid="pv-empty">
+          <p>Pick a project to see its Timeline.</p>
+        </div>
+      </section>
+    );
+  }
+
+  const phoneSwitchModes: readonly TimelinePromiseViewMode[] = ["map", "donut", "floor"];
+  const phoneSwitchNode = (
+    <PromiseViewSwitch
+      mode={effectiveMode}
+      onChange={handleModeChange}
+      modes={phoneSwitchModes}
+      activeSelection={effectiveMode}
+    />
+  );
+
+  if (floorActive && timing) {
+    const gate = liveness(runnerLink, !!scheduler.status && !scheduler.error);
+    const openDecide = (target?: TimelineDecideTarget) => {
+      const id = resolveTimelineDecideTarget(target, {
+        project: projectId,
+        openDecisions,
+        pending: pending.rows,
+        work: scheduler.status?.work ?? [],
+        view,
+        now,
+      });
+      if (id) openDecideAt(id);
+      else openDecideAt();
+    };
+    return (
+      <section className="pv-win pv-phone" data-testid="phone-floor-shell" data-phone="true" aria-label="Timeline">
+        <FloorView
+          timing={timing}
+          groupsExtra={groupsExtra}
+          status={scheduler.status}
+          projectId={projectId}
+          projectName={projectName || view?.team.name || ""}
+          views={view ? [view] : []}
+          promises={promises}
+          disconnected={!gate.known || scheduler.error}
+          lastSyncedMs={scheduler.loadedAt}
+          canEdit={canEdit}
+          promiseSwitch={phoneSwitchNode}
+          onRetry={() => { scheduler.refresh(); pending.refresh(); feed.refresh(); }}
+          onOpenFeature={key => openAgent(featureTabId(key))}
+          onOpenAgent={id => openAgent(id)}
+          onOpenDecide={openDecide}
+          onAskOverlord={onAskOverlord ? () => onAskOverlord() : undefined}
+        />
+      </section>
+    );
+  }
+
   return (
     <TimelinePromiseView
       key={projectId}
       phone
       promises={promises}
-      mode={mode}
+      mode={effectiveMode === "donut" ? "donut" : "map"}
       onModeChange={handleModeChange}
+      promiseSwitch={phoneSwitchNode}
       projectName={projectName}
       onAskOverlord={onAskOverlord}
       loading={loading}
@@ -1040,29 +1114,30 @@ export function ShellV2Timeline({ project }: { project: string }) {
 
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
-  // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode).
+  // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode; Timeline with finalMock off shows features).
   const ganttActive = finalMock && !!timing && !explicitOtherView;
+  const effectiveClassicViewMode: TimelineViewMode = explicitOtherView ?? "features";
   const pickedFeatureRow = useMemo(
-    () => (ganttActive || viewMode === "features") && featurePick
+    () => (ganttActive || effectiveClassicViewMode === "features") && featurePick
       ? [...features.shown, ...features.quiet].find(r => r.key === featurePick) ?? null
       : null,
-    [ganttActive, viewMode, featurePick, features.shown, features.quiet],
+    [ganttActive, effectiveClassicViewMode, featurePick, features.shown, features.quiet],
   );
   const pickedPart = ganttActive && featurePick ? featurePart : null;
   const featureWorkId = pickedPart
     ? pickedFeatureRow?.workIds?.find(id => same(id, pickedPart.unit)) ?? null
     : resolveFeatureWorkId(pickedFeatureRow);
-  const boardPickWorkId = !ganttActive && viewMode === "board" && boardPick
+  const boardPickWorkId = !ganttActive && effectiveClassicViewMode === "board" && boardPick
     ? board.lanes.flatMap(l => [...l.active, ...l.blocked, ...l.coming]).find(item => item.key === boardPick)?.workId ?? null
     : null;
-  const wavesWorkId = !ganttActive && viewMode === "waves" && selectedCard && selectedCard.slot.state !== "proposed"
+  const wavesWorkId = !ganttActive && effectiveClassicViewMode === "waves" && selectedCard && selectedCard.slot.state !== "proposed"
     ? selectedCard.slot.work.workId
     : null;
   const candidateWorkId = featureWorkId ?? boardPickWorkId ?? wavesWorkId;
   const selectedWorkId = candidateWorkId && scheduler.status?.work.some(w => w.workId === candidateWorkId && (!project || same(w.project, project)))
     ? candidateWorkId : null;
-  const hasActivePick = (ganttActive || viewMode === "features") ? featurePick !== null
-    : viewMode === "board" ? boardPick !== null
+  const hasActivePick = (ganttActive || effectiveClassicViewMode === "features") ? featurePick !== null
+    : effectiveClassicViewMode === "board" ? boardPick !== null
     : selection.kind !== "project";
   const pickedFeatureName = pickedPart?.title ?? pickedFeatureRow?.name;
   const lastPublishedWorkId = useRef<string | null | undefined>(undefined);
@@ -1172,6 +1247,10 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const choosePromiseView = (mode: TimelinePromiseViewMode) => {
     setViewSelection(mode);
     writeTimelineViewSelection(localStorageOrNull(), mode);
+    if (mode === "timeline" && !finalMock) {
+      setViewMode("features");
+      writeViewMode(localStorageOrNull(), "features");
+    }
   };
   const promiseList = promisesFeed.state.kind === "ok" ? promisesFeed.state.promises : [];
   const hasPromises = promiseList.length > 0;
@@ -1400,7 +1479,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station"
     onDragEnd={() => setDragId(null)}
     style={{ "--cols": columnTemplates[focus], "--tl-undo-duration": `${TIMELINE_UNDO_MS}ms` } as CSSProperties}>
-    {viewMode === "features" && <>
+    {effectiveClassicViewMode === "features" && <>
       <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
         onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
@@ -1408,7 +1487,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onRetry={retryAll} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
-    {viewMode === "board" && <>
+    {effectiveClassicViewMode === "board" && <>
       {promiseError && <div className="tb-notice" role="alert"><span>{promiseError}</span><button type="button" onClick={retryAll}>Retry</button></div>}
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} projectId={project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
@@ -1417,7 +1496,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} statusUnknown={!scheduler.status || !!scheduler.error} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
-    {viewMode === "waves" && <>
+    {effectiveClassicViewMode === "waves" && <>
     <header className="tl-top">
       <strong>Timeline</strong>
       <span className="tl-build-pulse" data-active={gate.known && (building > 0 || working > 0)} data-link={!gate.known || undefined} role="status" aria-live="polite"

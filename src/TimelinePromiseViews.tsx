@@ -2715,7 +2715,7 @@ export function TimelinePromiseView({
         aria-label="Timeline promises"
       >
         <div className="pv-phone-bar">
-          <PromiseViewSwitch mode={mode} onChange={onModeChange} modes={["map", "donut"]} />
+          {promiseSwitch ?? <PromiseViewSwitch mode={mode} onChange={onModeChange} modes={["map", "donut"]} />}
           {promises.length > 1 && activePromise ? (
             <label className="pv-phone-promise-picker">
               <span className="pv-sr-only">Choose promise</span>

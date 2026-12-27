@@ -560,6 +560,15 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     lastMessage: "FAIL 6/4/0 35a4e790e — stop paths still open",
     labels: { profile: "Review", unit: "calm-rev-fail", feature: "Calm restarts dead-runner guard" },
   });
+  const revPassAgent = makeAgent("rev-pass-ready", {
+    status: "idle",
+    agentType: "review",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    lastMessage: "PASS 0/0/0 — looks good",
+    labels: { profile: "Review", unit: "truly-ready", feature: "Harbor Bell Ready" },
+  });
   const status = makeStatus({
     work: [
       {
@@ -605,10 +614,27 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
   });
   const m = build({
     status,
-    views: [makeView([{ id: "core", members: [makeMember(revFailAgent, { agentType: "review" })] }])],
+    views: [makeView([{ id: "core", members: [makeMember(revFailAgent, { agentType: "review" }), makeMember(revPassAgent, { agentType: "review" })] }])],
   });
   const titles = m.readyStrip.map((c) => c.title);
   assert.deepEqual(titles, ["Harbor Bell Ready"]);
+
+  // Hub finding #1: Map must reflect true state (never "Built, not live" / Ready on live or failing work)
+  const liveTile = m.mapTiles.find((t) => t.title === "Batch 20 goes live");
+  assert.ok(liveTile);
+  assert.equal(liveTile.tone, "live");
+  assert.equal(liveTile.isLive, true);
+  assert.equal(liveTile.statusText, "Landed");
+
+  const failTile = m.mapTiles.find((t) => t.title === "Calm restarts dead-runner guard");
+  assert.ok(failTile);
+  assert.equal(failTile.tone, "blocked");
+  assert.equal(failTile.statusText, "Review failed");
+
+  const readyTile = m.mapTiles.find((t) => t.title === "Harbor Bell Ready");
+  assert.ok(readyTile);
+  assert.equal(readyTile.tone, "built");
+  assert.equal(m.counts.builtNotLive, 1);
 });
 
 test("moving card separates current turn clock from total age, shows check loop, and filters unrelated steps", () => {
@@ -789,4 +815,253 @@ test("unblock rows use Waiting for you and Paused honestly instead of false FAIL
   assert.ok(realFail);
   assert.equal(realFail.kind, "failed");
   assert.equal(realFail.tag, "FAILED");
+});
+
+test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no matching PASS means not Ready", () => {
+  const failOldSibling = makeAgent("rev-sib-fail", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 10 * 60_000).toISOString(),
+    lastMessage: "FAIL 1/0/0 — broken check",
+    labels: { profile: "Review", unit: "u-fail", branch: "feat/u-fail", "vs.review-tip": "aaa1111", feature: "Twin Feature" },
+  });
+  const passNewSibling = makeAgent("rev-sib-pass", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 2 * 60_000).toISOString(),
+    lastMessage: "PASS 0/0/0 — verified",
+    labels: { profile: "Review", unit: "u-pass", branch: "feat/u-pass", "vs.review-tip": "bbb2222", feature: "Twin Feature" },
+  });
+  const failNewerOther = makeAgent("rev-other-fail", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 1 * 60_000).toISOString(),
+    lastMessage: "FAIL 2/0/0 — regression",
+    labels: { profile: "Review", unit: "o-fail", branch: "feat/o-fail", "vs.review-tip": "ddd4444", feature: "Other Twin" },
+  });
+  const passOlderOther = makeAgent("rev-other-pass", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 8 * 60_000).toISOString(),
+    lastMessage: "PASS 0/0/0 — clean",
+    labels: { profile: "Review", unit: "o-pass", branch: "feat/o-pass", "vs.review-tip": "ccc3333", feature: "Other Twin" },
+  });
+  const staleTipRev = makeAgent("rev-stale-tip", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+    lastMessage: "PASS 0/0/0 — old tip",
+    labels: { profile: "Review", unit: "u-stale-tip", branch: "feat/stale", "vs.review-tip": "1111111", feature: "Stale Tip Feature" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "u-stale-tip",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Stale Tip Unit",
+        writerProvenance: [{ sha: "9999999", family: "gemini" }],
+        dispatch: { branch: "feat/stale", attempts: [{ profile: "Implement", tip: "9999999", ts: new Date(NOW - 12 * 60_000).toISOString() }] },
+      },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-fail", status: "done", goal: "Fail Sibling", feature: "Twin Feature", branch: "feat/u-fail", inRunningVersion: false },
+        { id: "u-pass", status: "done", goal: "Pass Sibling", feature: "Twin Feature", branch: "feat/u-pass", inRunningVersion: false },
+        { id: "o-fail", status: "done", goal: "Newer Fail Sibling", feature: "Other Twin", branch: "feat/o-fail", inRunningVersion: false },
+        { id: "o-pass", status: "done", goal: "Older Pass Sibling", feature: "Other Twin", branch: "feat/o-pass", inRunningVersion: false },
+        { id: "u-no-rev", status: "done", goal: "Orphan Built Branch", feature: "No Reviewer Feature", branch: "feat/orphan", inRunningVersion: false },
+        { id: "u-stale-tip", status: "done", goal: "Stale Tip Unit", feature: "Stale Tip Feature", branch: "feat/stale", inRunningVersion: false },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "u-fail", feature: "Twin Feature", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 20 * 60_000, builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "u-pass", feature: "Twin Feature", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 20 * 60_000, builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "o-fail", feature: "Other Twin", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 20 * 60_000, builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "o-pass", feature: "Other Twin", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 20 * 60_000, builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "u-no-rev", feature: "No Reviewer Feature", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 20 * 60_000, builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "u-stale-tip", feature: "Stale Tip Feature", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 12 * 60_000, builtAt: NOW - 12 * 60_000, landedAt: null, inRunningVersion: false },
+      ],
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{
+      id: "core",
+      members: [
+        makeMember(failOldSibling, { agentType: "review" }),
+        makeMember(passNewSibling, { agentType: "review" }),
+        makeMember(failNewerOther, { agentType: "review" }),
+        makeMember(passOlderOther, { agentType: "review" }),
+        makeMember(staleTipRev, { agentType: "review" }),
+      ],
+    }])],
+  });
+  const readyTitles = m.readyStrip.map((c) => c.title).sort();
+  assert.deepEqual(readyTitles, ["Older Pass Sibling", "Pass Sibling"]);
+  // Built branch with no reviewer must NOT be counted as Ready or labeled "Built, not live".
+  const orphanTile = m.mapTiles.find((t) => t.title === "No Reviewer Feature");
+  assert.ok(orphanTile);
+  assert.notEqual(orphanTile.tone, "built");
+  assert.equal(orphanTile.statusText, "Needs review");
+  const staleTile = m.mapTiles.find((t) => t.title.toLowerCase().includes("stale tip"));
+  assert.ok(staleTile);
+  assert.notEqual(staleTile.tone, "built");
+});
+
+test("M1: parked work with scheduler failure codes renders as FAILED, waiting codes as WAITING FOR YOU, pause codes as PAUSED", () => {
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-disp-stale",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Dispatch stale work",
+        retired: { outcome: "parked", reason: "DISPATCH_STALE", ts: new Date(NOW - 30 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-merge-moved",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Merge moved work",
+        retired: { outcome: "parked", reason: "MERGE_AUTHORITY_MOVED", ts: new Date(NOW - 25 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-ctrl-stale",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Controller stale work",
+        retired: { outcome: "parked", reason: "CONTROLLER_STALE", ts: new Date(NOW - 20 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-auth-req",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Auth required work",
+        retired: { outcome: "needs-owner", reason: "AUTHORITY_REQUIRED", ts: new Date(NOW - 15 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-int-checked",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Checked out branch work",
+        retired: { outcome: "parked", reason: "INTEGRATION_BRANCH_CHECKED_OUT", ts: new Date(NOW - 10 * 60_000).toISOString() },
+      },
+    ],
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
+  const tagOf = (title) => m.unblock.find((u) => u.title === title)?.tag;
+  assert.equal(tagOf("Dispatch stale work"), "FAILED");
+  assert.equal(tagOf("Merge moved work"), "FAILED");
+  assert.equal(tagOf("Controller stale work"), "FAILED");
+  assert.equal(tagOf("Auth required work"), "WAITING FOR YOU");
+  assert.equal(tagOf("Checked out branch work"), "PAUSED");
+});
+
+test("M2: two pieces running under one promise both get active bars", () => {
+  const a1 = makeAgent("ag-1", {
+    status: "running",
+    activeTurn: { turnId: "t1", startedAt: new Date(NOW - 4 * 60_000).toISOString() },
+    labels: { job: "Piece one", unit: "p-one", "vs.promise-ref": "prop-two" },
+  });
+  const a2 = makeAgent("ag-2", {
+    status: "running",
+    activeTurn: { turnId: "t2", startedAt: new Date(NOW - 2 * 60_000).toISOString() },
+    labels: { job: "Piece two", unit: "p-two", "vs.promise-ref": "prop-two" },
+  });
+  const status = makeStatus({
+    work: [
+      { workId: "p-one", project: P, lane: "core", state: "active", promiseRef: "prop-two", nextAction: "Piece one", dispatch: { attempts: [{ agentId: "ag-1", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      { workId: "p-two", project: P, lane: "core", state: "active", promiseRef: "prop-two", nextAction: "Piece two", dispatch: { attempts: [{ agentId: "ag-2", ts: new Date(NOW - 2 * 60_000).toISOString() }] } },
+      { workId: "p-done", project: P, lane: "core", state: "done", promiseRef: "prop-two", nextAction: "Piece done" },
+    ],
+    promises: [
+      { proposalId: "prop-two", project: P, lane: "core", title: "Parallel Promise", state: "in-progress", workIds: ["p-one", "p-two", "p-done"] },
+    ],
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(a1), makeMember(a2)] }])],
+  });
+  const card = m.moving.find((c) => c.workIds.includes("p-one") && c.workIds.includes("p-two"));
+  assert.ok(card);
+  assert.equal(card.chunks.filter((ch) => ch.state === "now").length, 2);
+  assert.deepEqual(card.chunks.map((ch) => ch.state), ["done", "now", "now"]);
+});
+
+test("L1: stalled check 9 after 8 failures keeps 'Check 9' in the card label", () => {
+  const totalStart = NOW - 24 * 60 * 60_000;
+  const staleRev = makeAgent("rev-stalled-9", {
+    status: "running",
+    agentType: "review",
+    provider: "codex",
+    updatedAt: new Date(NOW - 30 * 60_000).toISOString(),
+    lastActivityAt: new Date(NOW - 30 * 60_000).toISOString(),
+    labels: { profile: "Review", unit: "w-stall-9", feature: "Stalled Check Feature" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-stall-9",
+        project: P,
+        lane: "core",
+        state: "review",
+        nextAction: "Stalled check 9 unit",
+        createdAt: new Date(totalStart).toISOString(),
+        dispatch: {
+          attempts: [
+            ...Array.from({ length: 8 }, (_, i) => ({
+              profile: "Review",
+              agentId: `old-s-${i}`,
+              outcome: "failed",
+              ts: new Date(totalStart + i * 60 * 60_000).toISOString(),
+            })),
+            { profile: "Review", agentId: "rev-stalled-9", ts: new Date(NOW - 35 * 60_000).toISOString() },
+          ],
+        },
+      },
+    ],
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(staleRev, { agentType: "review" })] }])],
+  });
+  const card = m.moving.find((c) => c.agentId === "rev-stalled-9");
+  assert.ok(card);
+  assert.equal(card.state, "stalled");
+  assert.equal(card.checkLoopLabel, "Check 9 · failed 8 times");
+});
+
+test("Hub finding #2: Next up excludes finished work, landed notes, running and cancelled units", () => {
+  const status = makeStatus({
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "n-done-1", status: "done", goal: "Landed on origin/master", feature: "Saved ideas", inRunningVersion: true },
+        { id: "n-done-2", status: "done", goal: "Owner answered (batch scope)", feature: "Saved ideas", inRunningVersion: true },
+        { id: "n-done-3", status: "done", goal: "Completed saved idea 3", feature: "Saved ideas", inRunningVersion: true },
+        { id: "n-note-todo", status: "todo", goal: "Landed on origin/master", feature: "Saved ideas" },
+        { id: "n-cancelled", status: "cancelled", goal: "Cancelled plan", feature: "Saved ideas" },
+        { id: "n-landed-hist", status: "todo", goal: "Already landed in history", feature: "Saved ideas" },
+        { id: "n-real-todo", status: "todo", goal: "Build real next feature", feature: "Saved ideas" },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "n-landed-hist", feature: "Saved ideas", writerStartAt: NOW - 120 * 60_000, lastEventAt: NOW - 60 * 60_000, landedAt: NOW - 60 * 60_000, landedSha: "eee5555", inRunningVersion: true },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
+  assert.deepEqual(m.nextUp.map((n) => n.title), ["Build real next feature"]);
 });
