@@ -116,7 +116,11 @@
 }
 .home-folder summary .home-badge { margin-inline-start: 4px; }
 /* A closed folder's content takes no box: otherwise it keeps a layout box below the summary, outside the folder. */
-.home-folder details:not([open]) > :not(summary) { display: none; }
+/* idea-3415: where ::details-content exists the browser hides a closed folder with content-visibility, which keeps find-in-page able to match and open it; display: none would block that. */
+@supports not selector(::details-content) {
+  .home-folder details:not([open]) > :not(summary) { display: none; }
+}
+.home-folder details:not([open])::details-content { content-visibility: hidden; block-size: 0; }
 .home-folder-action { margin-block: 8px; }
 .home-project-card {
   display: grid;

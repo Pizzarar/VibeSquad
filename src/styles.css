@@ -4175,12 +4175,12 @@ html, body, #root { overflow-x: hidden; }
 .pin-profile-chips button:disabled small { font-weight: 600; }
 .idea-box-profile-chip {
   background: var(--panel-alt);
-  border: 1px solid var(--line);
-  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 55%, var(--line));
+  color: var(--text);
   padding: 4px 10px;
   font-size: 11px;
   cursor: pointer;
-  border-radius: 3px;
+  border-radius: 999px;
   transition: border-color 0.12s, background 0.12s, color 0.12s;
 }
 .idea-box-profile-chip:hover {
@@ -4189,9 +4189,10 @@ html, body, #root { overflow-x: hidden; }
 }
 .idea-box-profile-chip.is-active {
   border-color: var(--cyan);
-  background: color-mix(in srgb, var(--cyan) 9%, transparent);
+  background: color-mix(in srgb, var(--cyan) 24%, transparent);
+  box-shadow: inset 0 0 0 1px var(--cyan);
   color: var(--cyan-t);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 /* ── Sidebar + New squad button ────────────────────────────────────────────── */
@@ -8720,4 +8721,22 @@ html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-
 html[data-skin="final-mock"] .phone-bug-sheet:not(.tester-bug-sheet) .phone-bug-textarea:focus-visible {
   outline: 2px solid var(--cyan);
   outline-offset: -2px;
+}
+
+/* ======================================================================
+   solid-w44 pin-chip pass (idea-2459): Pin rail profile chips and New Idea .tchip toggles.
+   The shared chip/button rules above (pastel fill + sprite border + forced text colour) made unselected chips read as plain
+   text and selected ones differ only by weight. Last-in-file, :root:root:root so it wins in fun + boring, dark + light.
+   Unselected: panel-alt surface + visible muted border + text. Selected: violet fill + ink label + cyan border + ring.
+   ====================================================================== */
+:root:root:root :is(.idea-box-profile-chip, .tchip) {
+  border: 1px solid var(--muted); border-image: none; border-radius: 999px;
+  background: var(--panel-alt); background-image: none; box-shadow: none; text-shadow: none;
+  color: var(--text) !important; font-weight: 500;
+}
+:root:root:root :is(.idea-box-profile-chip, .tchip):hover:not(.is-active):not(.on) { border-color: var(--text); }
+:root:root:root :is(.idea-box-profile-chip.is-active, .tchip.on) {
+  border: 2px solid var(--cyan); border-image: none;
+  background: var(--violet); background-image: none; box-shadow: 0 0 0 1px var(--cyan);
+  color: var(--on-pastel) !important; font-weight: 700;
 }
