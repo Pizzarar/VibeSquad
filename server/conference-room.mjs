@@ -19,7 +19,7 @@ import {
   formatGraduateFromChangesMessage,
   hasKeptChangeCards,
   mergeChangeMarks,
-  normalizeMarks,
+  reconcileMarks,
 } from "./conference-changes.mjs";
 import {
   CONFERENCE_SEAT_TIMEOUT_MS as SEAT_TIMEOUT_MS,
@@ -480,6 +480,7 @@ const running = room => room.rounds.at(-1)?.status === "running";
 const withRelay = room => running(room) ? { ...room, relayActive: controllers.has(room.rounds.at(-1).roundId) } : room;
 export const INTERRUPTED_LABEL = "interrupted by restart";
 const controllers = new Map(); // keyed by server-generated round UUID
+const inFlightChanges = new Map(); // keyed by `${file}:${roomId}` so per-request services share state
 
 function graduateLabel(value) {
   return clean(value, 200).replace(/[\p{Cc}\p{Zl}\p{Zp}`]+/gu, " ").trim().slice(0, 120);
@@ -525,7 +526,7 @@ export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
-  const generatingChanges = new Map();
+  const changesKey = id => `${file}:${id}`;
   // Auto-generate after a round finishes in production or when an extractor is explicitly injected.
   const shouldAutoGenerate = opts.autoGenerateChanges ?? (typeof opts.runExtractor === "function" || typeof opts.runGuest !== "function");
   function read() {
@@ -975,35 +976,38 @@ export function createConferenceRoom(opts = {}) {
 
   function getChanges(id) {
     const room = roomById(read(), id);
-    const generating = generatingChanges.has(id);
+    const generating = inFlightChanges.has(changesKey(id));
     if (room.changes) return { changes: room.changes, generating };
     return { changes: buildFallbackChanges(room), generating, needsGenerate: true };
   }
 
   function generateChanges(id) {
-    const inFlight = generatingChanges.get(id);
+    const key = changesKey(id);
+    const inFlight = inFlightChanges.get(key);
     if (inFlight) return inFlight;
     const job = (async () => {
-      const snapshot = roomById(read(), id);
-      const extracted = await extractRoomChanges(snapshot, {
-        runExtractor: opts.runExtractor,
-        timeoutMs: opts.changesTimeoutMs,
-        baseHome: opts.baseHome,
-        capOpts: council.withLastQuota(opts.capOpts),
-      });
-      const saved = await write(rooms => {
-        const current = roomById(rooms, id);
-        // Preserve marks saved before or while extraction was in flight.
-        extracted.marks = normalizeMarks(current.changes?.marks);
-        current.changes = extracted;
-        return current;
-      });
-      return saved.changes;
+      try {
+        const snapshot = roomById(read(), id);
+        const extracted = await extractRoomChanges(snapshot, {
+          runExtractor: opts.runExtractor,
+          timeoutMs: opts.changesTimeoutMs,
+          baseHome: opts.baseHome,
+          capOpts: council.withLastQuota(opts.capOpts),
+        });
+        const saved = await write(rooms => {
+          const current = roomById(rooms, id);
+          // Preserve marks saved before or while extraction was in flight, matching fallback -> model cards.
+          const prevCards = current.changes?.cards ?? snapshot.changes?.cards ?? [];
+          extracted.marks = reconcileMarks(prevCards, extracted.cards, current.changes?.marks);
+          current.changes = extracted;
+          return current;
+        });
+        return saved.changes;
+      } finally {
+        if (inFlightChanges.get(key) === job) inFlightChanges.delete(key);
+      }
     })();
-    generatingChanges.set(id, job);
-    job.finally(() => {
-      if (generatingChanges.get(id) === job) generatingChanges.delete(id);
-    });
+    inFlightChanges.set(key, job);
     return job;
   }
 
@@ -1020,7 +1024,13 @@ export function createConferenceRoom(opts = {}) {
   function graduationRoom(id, { fromChanges = false } = {}) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
-    if (!room.slate.trim() && !(fromChanges && hasKeptChangeCards(room))) {
+    if (fromChanges) {
+      if (!hasKeptChangeCards(room)) {
+        throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
+      }
+      return room;
+    }
+    if (!room.slate.trim()) {
       throw new RoomError(400, "room slate is empty");
     }
     return room;
@@ -1036,8 +1046,10 @@ export function createConferenceRoom(opts = {}) {
     if (!riffBot) throw new RoomError(404, "no live RiffBot found for this Squad");
     const docNames = (room.docs ?? []).map(doc => graduateLabel(stripDocTags(doc.name)));
     const imageNamesSent = (room.rounds ?? []).flatMap(r => r.images ?? []).map(image => graduateLabel(stripDocTags(String(image.name ?? ""))) || "image");
-    const message = (fromChanges && formatGraduateFromChangesMessage(room, { docNames, imageNames: imageNamesSent }))
-      || formatGraduateMessage(room);
+    const message = fromChanges
+      ? formatGraduateFromChangesMessage(room, { docNames, imageNames: imageNamesSent })
+      : formatGraduateMessage(room);
+    if (!message) throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
     const sendToAgent = opts.sendToAgent ?? ((id, text) => backend.sendAgentPrompt(id, text, { serverPing: true }));
     const result = await sendToAgent(riffBot.id, message);
     if (result?.ok === false) throw new RoomError(502, "RiffBot delivery failed");

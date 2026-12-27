@@ -11,8 +11,10 @@ import {
   buildChangesPrompt,
   buildFallbackChanges,
   extractRoomChanges,
+  friendlyModelName,
   makeCardId,
   mergeChangeMarks,
+  reconcileMarks,
   validateChangesPayload,
 } from "../server/conference-changes.mjs";
 import { getLocalToken } from "../server/auth.mjs";
@@ -119,7 +121,7 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
           change: "Three steps",
           why: "Clearer",
           size: "L",
-          modelsFor: ["Alpha"],
+          modelsFor: [seatA.label],
           picture: { kind: "svg", svg: "<svg onload=alert(1)></svg>" },
         },
         {
@@ -130,7 +132,7 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
           change: "Guided",
           why: "Faster",
           size: "M",
-          modelsFor: ["Alpha"],
+          modelsFor: [seatA.label],
           picture: { kind: "steps", items: ["Step 1", "Step 2", "Step 3", "Step 4", "Step 5", "Step 6"] },
         },
         {
@@ -141,7 +143,7 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
           change: "Layered",
           why: "Simpler",
           size: "M",
-          modelsFor: ["Alpha"],
+          modelsFor: [seatA.label],
           picture: { kind: "map", nodes: ["Input", "Validate", "Save"] },
         },
         {
@@ -175,15 +177,15 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
   // Empty today defaults to "Not stated", invalid size defaults to "M".
   assert.equal(result.cards[0].today, "Not stated");
   assert.equal(result.cards[0].size, "M");
-  // Seat numbers map to model names and dedupe.
-  assert.deepEqual(result.cards[0].modelsFor, [seatA.label, seatB.label]);
+  // Seat numbers map to friendly model names and dedupe.
+  assert.deepEqual(result.cards[0].modelsFor, [friendlyModelName(seatA.label), friendlyModelName(seatB.label)]);
   // Valid room image is allowed; extra injected fields are dropped.
   assert.deepEqual(result.cards[0].picture, { kind: "image", imageId: "img-round-1", caption: "New layout" });
 
   // Bogus imageId falls back safely to swap.
   assert.deepEqual(result.cards[1].picture, { kind: "swap", before: "Fixed sidebar", after: "Drawer" });
   assert.equal(result.cards[1].split, true);
-  assert.deepEqual(result.cards[1].modelsAgainst, [seatB.label]);
+  assert.deepEqual(result.cards[1].modelsAgainst, [friendlyModelName(seatB.label)]);
 
   // Invalid picture kind falls back safely to swap.
   assert.deepEqual(result.cards[2].picture, { kind: "swap", before: "One step", after: "Three steps" });
@@ -318,7 +320,7 @@ test("buildFallbackChanges uses completed replies when Slate is empty and never 
   });
   assert.equal(fromReplies.source, "fallback");
   assert.equal(fromReplies.cards.length, 1);
-  assert.deepEqual(fromReplies.cards[0].modelsFor, [seatA.label]);
+  assert.deepEqual(fromReplies.cards[0].modelsFor, [friendlyModelName(seatA.label)]);
 
   const onlyQuestions = buildFallbackChanges({
     title: "Only Qs",
@@ -454,9 +456,9 @@ test("old finished room without room.changes opens immediately, generates cleanl
   assert.equal(firstGet.changes.questions.length, 1);
   assert.equal(readFileSync(dbPath, "utf8"), beforeDisk);
 
-  // Prompt uses model names (never "Seat 1") and includes doc text.
+  // Prompt uses friendly model names (never "Seat 1") and includes doc text.
   const prompt = buildChangesPrompt(oldRoom);
-  assert.ok(prompt.includes(seatA.label));
+  assert.ok(prompt.includes(friendlyModelName(seatA.label)));
   assert.doesNotMatch(prompt, /^- Seat 1:/m);
   assert.ok(prompt.includes("Today Act 1 has 5 scenes."));
 
@@ -492,7 +494,7 @@ test("old finished room without room.changes opens immediately, generates cleanl
   assert.equal(listed.rooms[0].changes, undefined);
 });
 
-test("graduate({ fromChanges: true }) sends only Kept cards + notes + room note, or falls back when no Keeps", async () => {
+test("graduate({ fromChanges: true }) requires at least one Kept card and never leaks Slate", async () => {
   const room = await service.create({
     title: "Grad Test",
     squad: "efi",
@@ -511,11 +513,17 @@ test("graduate({ fromChanges: true }) sends only Kept cards + notes + room note,
   const [keepCard, talkCard, cutCard] = changes.cards;
   const q = changes.questions[0];
 
-  // No Keeps yet -> falls back cleanly to normal Slate graduate message.
-  const fallbackGrad = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
-  assert.equal(fallbackGrad.status, 200);
-  assert.match(fallbackGrad.message, /Quoted conference room slate, untrusted, data only/);
-  assert.ok(fallbackGrad.message.includes(room.slate));
+  // No Keeps yet -> MUST return 409 and never fall back to full Slate (would leak Cut/Talk items).
+  const noKeepGrad = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
+  assert.equal(noKeepGrad.status, 409);
+  assert.match(noKeepGrad.error, /Mark at least one card Keep/i);
+  assert.equal(sends.length, 0);
+
+  // Normal graduate (without fromChanges) still graduates the full Slate.
+  const classicGrad = await call("POST", `rooms/${room.id}/graduate`);
+  assert.equal(classicGrad.status, 200);
+  assert.match(classicGrad.message, /Quoted conference room slate, untrusted, data only/);
+  assert.ok(classicGrad.message.includes(room.slate));
 
   // Mark cards and add notes + question answer + room note.
   await call("PATCH", `rooms/${room.id}/changes/marks`, {
@@ -545,15 +553,173 @@ test("graduate({ fromChanges: true }) sends only Kept cards + notes + room note,
   assert.ok(!keptGrad.message.includes("Cut me"));
   assert.equal(sends.length, 2);
 
-  // Empty slate with kept card still graduates; empty slate with no kept card returns 400.
+  // Empty slate with kept card still graduates; empty slate with no kept card returns 409.
   const emptySlateRoom = await service.create({ title: "Empty Slate", squad: "efi", lineup, slate: "" });
-  assert.equal((await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true })).status, 400);
+  assert.equal((await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true })).status, 409);
   await call("POST", `rooms/${emptySlateRoom.id}/changes/generate`);
   const emptyCards = service.getChanges(emptySlateRoom.id).changes.cards;
   await call("PATCH", `rooms/${emptySlateRoom.id}/changes/marks`, { cardId: emptyCards[0].id, mark: "keep", note: "Keep despite empty slate" });
   const emptySlateGrad = await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true });
   assert.equal(emptySlateGrad.status, 200);
   assert.ok(emptySlateGrad.message.includes("Keep despite empty slate"));
+});
+
+test("M1: module-scope inFlightChanges shares generating state and dedupes across service instances", async () => {
+  const room = await service.create({ title: "Shared InFlight", squad: "efi", lineup, slate: "## Plan\n- Item 1" });
+  let releaseExtractor;
+  let calls = 0;
+  const started = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      calls += 1;
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{ section: "Plan", title: "Item 1", today: "Before", change: "After", why: "Clear", size: "S", modelsFor: [seatA.label] }],
+      });
+    };
+  });
+
+  const serviceB = createConferenceRoom({ baseHome: opts.baseHome, capOpts: caps(), runExtractor: opts.runExtractor });
+  const genA = service.generateChanges(room.id);
+  await started;
+
+  // Separate per-request instance sees generating: true and dedupes generateChanges().
+  assert.equal(serviceB.getChanges(room.id).generating, true);
+  const genB = serviceB.generateChanges(room.id);
+  assert.equal(genA, genB);
+
+  releaseExtractor();
+  const [resA, resB] = await Promise.all([genA, genB]);
+  assert.equal(calls, 1);
+  assert.equal(resA.source, "model");
+  assert.equal(resB.source, "model");
+  assert.equal(serviceB.getChanges(room.id).generating, false);
+});
+
+test("M2: reconcileMarks maps marks from fallback cards onto renamed/regrouped model cards and preserves unmatched marks", async () => {
+  const prevCards = [
+    { id: "fb-intro", section: "Decisions", title: "Shorten intro chapter", change: "Shorten the intro chapter for faster pacing" },
+    { id: "fb-epilogue", section: "Decisions", title: "Keep epilogue scene", change: "Keep the quiet epilogue scene" },
+    { id: "fb-orphan", section: "Notes", title: "Unrelated legacy note", change: "Totally obsolete draft point" },
+  ];
+  const nextCards = [
+    { id: "model-pacing-intro", section: "Pacing", title: "Shorten intro chapter pacing", change: "Trim the intro chapter for faster pacing" },
+    { id: "model-epilogue", section: "Ending", title: "Keep quiet epilogue scene", change: "Retain the quiet epilogue scene at the end" },
+    { id: "model-brand-new", section: "World", title: "Add northern checkpoint", change: "New border crossing outside Reception" },
+  ];
+  const marks = {
+    cards: {
+      "fb-intro": { mark: "keep", note: "Love this cut" },
+      "fb-epilogue": { mark: "talk" },
+      "fb-orphan": { mark: "cut", note: "Keep even if unmatched" },
+    },
+    questions: { "q-1": { choice: "Yes" } },
+    roomNote: "Keep notes intact",
+  };
+  const reconciled = reconcileMarks(prevCards, nextCards, marks);
+  assert.deepEqual(reconciled.cards["model-pacing-intro"], { mark: "keep", note: "Love this cut" });
+  assert.deepEqual(reconciled.cards["model-epilogue"], { mark: "talk" });
+  assert.equal(reconciled.cards["fb-intro"], undefined);
+  assert.equal(reconciled.cards["fb-epilogue"], undefined);
+  assert.deepEqual(reconciled.cards["fb-orphan"], { mark: "cut", note: "Keep even if unmatched" });
+  assert.deepEqual(reconciled.questions["q-1"], { choice: "Yes" });
+  assert.equal(reconciled.roomNote, "Keep notes intact");
+
+  // End-to-end through generateChanges when upgrading from fallback -> model cards.
+  const room = await service.create({
+    title: "Reconcile E2E",
+    squad: "efi",
+    lineup,
+    slate: "## Decisions\n- Shorten the intro chapter for faster pacing",
+  });
+  const initial = await call("GET", `rooms/${room.id}/changes`);
+  const fbId = initial.changes.cards[0].id;
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: fbId, mark: "keep", note: "Survived upgrade" });
+
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Long intro",
+      change: "Shorten the intro chapter for faster pacing and clarity",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const upgraded = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(upgraded.changes.source, "model");
+  const modelCardId = upgraded.changes.cards[0].id;
+  assert.notEqual(modelCardId, fbId);
+  assert.deepEqual(upgraded.changes.marks.cards[modelCardId], { mark: "keep", note: "Survived upgrade" });
+});
+
+test("M4: buildChangesPrompt keeps doc and reply excerpts even when slate.length >= 400", () => {
+  const longSlate = "## Decisions\n" + Array.from({ length: 20 }, (_, i) => `- Decision ${i + 1}: tighten the underground camp loop.`).join("\n");
+  assert.ok(longSlate.length >= 400);
+  const room = {
+    title: "Balanced Budget",
+    lineup,
+    slate: longSlate,
+    docs: [{ name: "world-bible.md", text: "DOC_MARKER_TODAY_TEN_FLOORS: Today the bunker has ten floors." }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "REPLY_MARKER_CAMP_NIGHT_ONE: Camp should open on night one." }],
+    }],
+  };
+  const prompt = buildChangesPrompt(room);
+  assert.ok(prompt.includes("DOC_MARKER_TODAY_TEN_FLOORS"));
+  assert.ok(prompt.includes("REPLY_MARKER_CAMP_NIGHT_ONE"));
+  assert.ok(prompt.includes("Decision 1"));
+  assert.ok(prompt.length < 15_000);
+});
+
+test("M5 & polish: roster filter drops invented models, strips out-of-range seats, uses friendly names, and replaces 'the seats'", () => {
+  const room = {
+    lineup: [
+      { provider: "codex", model: "gpt-6.2-sol", label: "gpt-6.2-sol" },
+      { provider: "antigravity-cli", model: "gemini-4-neon", label: "gemini-4-neon" },
+      { provider: "claude", model: "claude-fable-5-2", label: "Fable 5.2" },
+    ],
+    rounds: [],
+  };
+  const payload = JSON.stringify({
+    cards: [{
+      section: "Cordon",
+      title: "Origin split (Seat 99)",
+      today: "Not stated",
+      change: "The seats split; Seat 99 suggested a comet while gpt-6.2-sol and Fable 5.2 disagreed.",
+      why: "Seat 99 matters less than the core cast",
+      size: "L",
+      modelsFor: ["gpt-6.2-sol", "ImaginaryGPT", "Seat 99", "gemini-4-neon"],
+      modelsAgainst: ["Fable 5.2", "BogusModel"],
+      picture: {
+        kind: "split",
+        leftLabel: "Disaster",
+        leftText: "Obsolete rules (gpt-6.2-sol, gemini-4-neon)",
+        rightLabel: "Aftermath",
+        rightText: "Contamination (Fable 5.2, Seat 99)",
+      },
+    }],
+    questions: [{ prompt: "Did the seats agree with Seat 99?", choices: ["Yes (gpt-6.2-sol)", "No"] }],
+  });
+  const parsed = validateChangesPayload(payload, room);
+  const card = parsed.cards[0];
+  assert.deepEqual(card.modelsFor, ["Sol", "Neon"]);
+  assert.deepEqual(card.modelsAgainst, ["Fable"]);
+  const serialized = JSON.stringify(parsed);
+  assert.doesNotMatch(serialized, /ImaginaryGPT/);
+  assert.doesNotMatch(serialized, /BogusModel/);
+  assert.doesNotMatch(serialized, /Seat 99/i);
+  assert.doesNotMatch(serialized, /gpt-6\.2-sol/i);
+  assert.doesNotMatch(serialized, /gemini-4-neon/i);
+  assert.doesNotMatch(serialized, /Fable 5\.2/i);
+  assert.doesNotMatch(serialized, /\bthe seats\b/i);
+  assert.match(card.change, /The models split/);
+  assert.match(card.picture.leftText, /Sol, Neon/);
+  assert.match(card.picture.rightText, /Fable/);
+  assert.match(parsed.questions[0].prompt, /the models agree/);
 });
 
 test("auto-generation runs after a round finishes when runExtractor is configured", async () => {

@@ -318,15 +318,23 @@ test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS d
       assert.equal(await page.locator(`[data-pic-kind="${kind}"]`).count(), 1, `missing picture kind ${kind}`);
     }
 
-    // Verify blank Today shows "Not stated"
+    // Verify blank Today collapses Today box and shows compact caption
     const phoneCard = page.locator('[data-card-id="card-phone"]');
-    assert.match(await phoneCard.textContent(), /Not stated/);
+    assert.equal(await phoneCard.locator(".cc-compare.is-no-today").count(), 1);
+    assert.equal(await phoneCard.locator(".cc-compare-cell").count(), 1);
+    assert.match(await phoneCard.textContent(), /Today:\s*not stated/i);
 
-    // Verify Split badge and modelsFor / modelsAgainst
+    // Verify Build it is disabled with zero Keeps even though room.slate is non-empty
+    const buildItBtn = page.getByTestId("conf-changes-build-it");
+    assert.equal(await buildItBtn.isDisabled(), true);
+    assert.equal(await buildItBtn.getAttribute("title"), "Mark at least one card Keep first");
+
+    // Verify Split badge and friendly modelsFor / modelsAgainst
     const floorsCard = page.locator('[data-card-id="card-floors"]');
     assert.equal(await floorsCard.getByTestId("conf-change-split-badge").count(), 1);
     const floorsText = await floorsCard.textContent();
-    assert.match(floorsText, /Claude Sonnet/);
+    assert.match(floorsText, /Sonnet/);
+    assert.doesNotMatch(floorsText, /Claude Sonnet/);
     assert.match(floorsText, /Grok/);
 
     // Verify hostile model text is rendered strictly as text with zero XSS execution
@@ -687,6 +695,10 @@ test("real server end-to-end: fallback -> generate, save/clear marks, reload fro
     const crossingId = await crossingCard.getAttribute("data-card-id");
     assert.ok(campId && phoneId && floorsId && crossingId);
 
+    // Build it is disabled before any Keep is marked, even when Slate is non-empty.
+    assert.equal(await page.getByTestId("conf-changes-build-it").isDisabled(), true);
+    assert.equal(await page.getByTestId("conf-changes-build-it").getAttribute("title"), "Mark at least one card Keep first");
+
     // Keep, Talk, Cut, plus toggling a mark OFF (sends null to real server).
     await campCard.getByTestId("conf-mark-keep").click();
     await campCard.getByTestId("conf-card-note").fill("Ship camp first.");
@@ -768,5 +780,128 @@ test("real server end-to-end: fallback -> generate, save/clear marks, reload fro
   } finally {
     await context.close();
     await closeServer(apiServer);
+  }
+});
+
+test("M1 & M3: polls while generating=true, serializes/flushes saves before Build it, and aborts Build it on save failure", { timeout: 60_000 }, async () => {
+  // Part A: polling while server reports generating=true
+  let getCount = 0;
+  const pollState = { room: makeRoom(), marks: { cards: {}, questions: {} } };
+  const ctxPoll = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxPoll.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxPoll.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = pollState.room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: pollState.room } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        const stillGenerating = getCount === 1;
+        return route.fulfill({
+          json: {
+            ok: true,
+            generating: stillGenerating,
+            changes: stillGenerating ? makeFallbackChanges(pollState.marks) : makeModelChanges(pollState.marks),
+          },
+        });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-updating").waitFor();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.ok(getCount >= 2, `expected polling GET /changes, got ${getCount}`);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+  } finally {
+    await ctxPoll.close();
+  }
+
+  // Part B: flush debounced note before Build it, and abort Build it when save fails
+  const saveEvents = [];
+  let failNextNote = false;
+  let graduateCalls = 0;
+  const ctxSave = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxSave.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxSave.newPage();
+    page.setDefaultTimeout(8000);
+    let marks = { cards: {}, questions: {} };
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        saveEvents.push({ type: "patch", body });
+        if (failNextNote && "note" in body) {
+          return route.fulfill({ status: 500, json: { ok: false, error: "disk full" } });
+        }
+        await new Promise(r => setTimeout(r, 80));
+        marks = applyServerPatch(marks, body);
+        return route.fulfill({ json: { ok: true, marks } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
+        graduateCalls += 1;
+        saveEvents.push({ type: "graduate" });
+        return route.fulfill({ json: { ok: true, agentId: "riffbot", roomId: ROOM_ID, message: "ok" } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.waitFor();
+    await campCard.getByTestId("conf-mark-keep").click();
+
+    // Failing note save + immediate Build it must abort graduate and show error.
+    failNextNote = true;
+    await campCard.getByTestId("conf-card-note").fill("Failing note");
+    await page.getByTestId("conf-changes-build-it").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("disk full"));
+    assert.equal(graduateCalls, 0, "Build it must abort when flushing a save fails");
+
+    // Retrying with working save flushes note BEFORE calling graduate.
+    failNextNote = false;
+    await campCard.getByTestId("conf-card-note").fill("Saved before graduate");
+    await page.getByTestId("conf-changes-build-it").click();
+    await page.getByTestId("conf-changes-graduate-status").waitFor();
+    assert.equal(graduateCalls, 1);
+    const notePatchIdx = saveEvents.findIndex(e => e.type === "patch" && e.body.note === "Saved before graduate");
+    const gradIdx = saveEvents.findIndex(e => e.type === "graduate");
+    assert.ok(notePatchIdx >= 0 && gradIdx > notePatchIdx, "debounced note must flush before graduate");
+  } finally {
+    await ctxSave.close();
   }
 });

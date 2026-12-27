@@ -1081,7 +1081,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   }
 
   async function graduate(options?: { fromChanges?: boolean }) {
-    if (!canGraduate || lock.current) return;
+    if ((options?.fromChanges ? locked : !canGraduate) || lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");

@@ -16,6 +16,67 @@ export type ConferenceViewMode = "classic" | "changes";
 export const CONF_VIEW_MODE_KEY = "vs.conf.viewMode";
 
 const EMPTY_MARKS: OwnerChangeMarks = { cards: {}, questions: {} };
+const POLL_INTERVAL_MS = 1500;
+const POLL_MAX_ATTEMPTS = 120;
+
+const FRIENDLY_MODEL_RULES: Array<[RegExp, string]> = [
+  [/^(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?$/i, "Sol"],
+  [/^(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?$/i, "Astra"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?$/i, "Neon"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?$/i, "Carbon"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?$/i, "Hydrogen"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?$/i, "Helium"],
+  [/^(?:[\w-]+\/)?claude-opus[\w.-]*$/i, "Opus"],
+  [/^(?:[\w-]+\/)?claude-sonnet[\w.-]*$/i, "Sonnet"],
+  [/^(?:[\w-]+\/)?claude-haiku[\w.-]*$/i, "Haiku"],
+  [/^(?:[\w-]+\/)?claude-fable[\w.-]*$/i, "Fable"],
+  [/^(?:claude\s+)?opus(?:\s+\d+(?:\.\d+)*)?$/i, "Opus"],
+  [/^(?:claude\s+)?sonnet(?:\s+\d+(?:\.\d+)*)?$/i, "Sonnet"],
+  [/^(?:claude\s+)?haiku(?:\s+\d+(?:\.\d+)*)?$/i, "Haiku"],
+  [/^(?:claude\s+)?fable(?:\s+\d+(?:\.\d+)*)?$/i, "Fable"],
+  [/^(?:[\w-]+\/)?kimi[\w.-]*$/i, "Kimi"],
+  [/^(?:[\w-]+\/)?grok[\w.-]*$/i, "Grok"],
+];
+
+const INLINE_MODEL_RULES: Array<[RegExp, string]> = [
+  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Sol"],
+  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Astra"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Neon"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Carbon"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Hydrogen"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Helium"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-opus[\w.-]*(?![\w-])/gi, "Opus"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-sonnet[\w.-]*(?![\w-])/gi, "Sonnet"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-haiku[\w.-]*(?![\w-])/gi, "Haiku"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-fable[\w.-]*(?![\w-])/gi, "Fable"],
+  [/(?<![\w/])grok-sub\/[\w.-]+(?![\w-])/gi, "Grok"],
+  [/(?<![\w/])(?:[\w-]+\/)?kimi-[\w.-]+(?![\w-])/gi, "Kimi"],
+  [/\b(?:Claude\s+)?Opus\s+\d+(?:\.\d+)*\b/gi, "Opus"],
+  [/\b(?:Claude\s+)?Sonnet\s+\d+(?:\.\d+)*\b/gi, "Sonnet"],
+  [/\b(?:Claude\s+)?Haiku\s+\d+(?:\.\d+)*\b/gi, "Haiku"],
+  [/\b(?:Claude\s+)?Fable\s+\d+(?:\.\d+)*\b/gi, "Fable"],
+];
+
+function friendlyModelName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
+    if (pattern.test(trimmed)) return friendly;
+  }
+  const leaf = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
+  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
+    if (pattern.test(leaf)) return friendly;
+  }
+  return trimmed;
+}
+
+function cleanDisplayText(text: string): string {
+  let s = text;
+  for (const [pattern, friendly] of INLINE_MODEL_RULES) {
+    s = s.replace(pattern, friendly);
+  }
+  return s.replace(/\b(the)\s+seats\b/gi, (_full, article: string) => (article[0] === "T" ? "The models" : "the models"));
+}
 
 export function readConferenceViewMode(): ConferenceViewMode {
   try {
@@ -197,12 +258,12 @@ function ChangePictureView({ roomId, cardTitle, picture }: {
         <div className="cc-pic cc-pic-swap" data-pic-kind="swap">
           <div className="cc-swap-box is-before">
             <span className="cc-swap-label">Today</span>
-            <span className="cc-swap-text">{picture.before}</span>
+            <span className="cc-swap-text">{cleanDisplayText(picture.before)}</span>
           </div>
           <span className="cc-swap-arrow" aria-hidden="true">→</span>
           <div className="cc-swap-box is-after">
             <span className="cc-swap-label">After</span>
-            <span className="cc-swap-text">{picture.after}</span>
+            <span className="cc-swap-text">{cleanDisplayText(picture.after)}</span>
           </div>
         </div>
       );
@@ -212,7 +273,7 @@ function ChangePictureView({ roomId, cardTitle, picture }: {
           {picture.items.map((item, idx) => (
             <li key={idx} className="cc-step-item">
               <span className="cc-step-num" aria-hidden="true">{idx + 1}</span>
-              <span className="cc-step-text">{item}</span>
+              <span className="cc-step-text">{cleanDisplayText(item)}</span>
               {idx < picture.items.length - 1 && <span className="cc-step-arrow" aria-hidden="true">→</span>}
             </li>
           ))}
@@ -222,13 +283,13 @@ function ChangePictureView({ roomId, cardTitle, picture }: {
       return (
         <div className="cc-pic cc-pic-split" data-pic-kind="split">
           <div className="cc-split-col">
-            <span className="cc-split-label">{picture.leftLabel}</span>
-            <span className="cc-split-text">{picture.leftText}</span>
+            <span className="cc-split-label">{cleanDisplayText(picture.leftLabel)}</span>
+            <span className="cc-split-text">{cleanDisplayText(picture.leftText)}</span>
           </div>
           <div className="cc-split-vs" aria-hidden="true">vs</div>
           <div className="cc-split-col is-right">
-            <span className="cc-split-label">{picture.rightLabel}</span>
-            <span className="cc-split-text">{picture.rightText}</span>
+            <span className="cc-split-label">{cleanDisplayText(picture.rightLabel)}</span>
+            <span className="cc-split-text">{cleanDisplayText(picture.rightText)}</span>
           </div>
         </div>
       );
@@ -237,7 +298,7 @@ function ChangePictureView({ roomId, cardTitle, picture }: {
         <div className="cc-pic cc-pic-map" data-pic-kind="map">
           {picture.nodes.map((node, idx) => (
             <span key={idx} className="cc-map-entry">
-              <span className="cc-map-node">{node}</span>
+              <span className="cc-map-node">{cleanDisplayText(node)}</span>
               {idx < picture.nodes.length - 1 && <span className="cc-map-link" aria-hidden="true">─</span>}
             </span>
           ))}
@@ -249,10 +310,10 @@ function ChangePictureView({ roomId, cardTitle, picture }: {
         <figure className="cc-pic cc-pic-image" data-pic-kind="image">
           <img
             src={roomImageUrl(roomId, picture.imageId)}
-            alt={picture.caption || cardTitle}
+            alt={cleanDisplayText(picture.caption || cardTitle)}
             loading="lazy"
           />
-          {picture.caption && <figcaption>{picture.caption}</figcaption>}
+          {picture.caption && <figcaption>{cleanDisplayText(picture.caption)}</figcaption>}
         </figure>
       );
     default:
@@ -277,7 +338,7 @@ const SPLITS_FILTER = "__splits__";
 export function ConferenceChanges({
   room,
   locked,
-  canGraduate,
+  canGraduate: _canGraduate,
   graduated,
   busy,
   mock,
@@ -292,6 +353,7 @@ export function ConferenceChanges({
   const [loadError, setLoadError] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState("");
+  const [flushing, setFlushing] = useState(false);
   const [filter, setFilter] = useState<string>(ALL_FILTER);
   const [pageIndex, setPageIndex] = useState(0);
 
@@ -301,9 +363,17 @@ export function ConferenceChanges({
   const dirtyDuringLoadRef = useRef(false);
   const mountedRef = useRef(true);
   const inFlightSaveCountRef = useRef(0);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const failedKeysRef = useRef<Map<string, string>>(new Map());
+  const roomIdRef = useRef(room.id);
+  roomIdRef.current = room.id;
 
   useEffect(() => {
     mountedRef.current = true;
+    const activeRoomId = room.id;
+    saveQueueRef.current = Promise.resolve();
+    failedKeysRef.current.clear();
+    inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
       for (const timer of timersRef.current.values()) clearTimeout(timer);
@@ -311,12 +381,14 @@ export function ConferenceChanges({
       const pending = Array.from(pendingPatchesRef.current.values());
       pendingPatchesRef.current.clear();
       for (const patch of pending) {
-        void conference.saveChangeMarks(room.id, patch).catch(() => {});
+        saveQueueRef.current = saveQueueRef.current
+          .then(() => conference.saveChangeMarks(activeRoomId, patch).then(() => undefined))
+          .catch(() => {});
       }
     };
   }, [room.id]);
 
-  function sendPatchNow(fieldKey: string, patch: SaveChangeMarksInput) {
+  function sendPatchNow(fieldKey: string, patch: SaveChangeMarksInput): Promise<void> {
     const existingTimer = timersRef.current.get(fieldKey);
     if (existingTimer) {
       clearTimeout(existingTimer);
@@ -327,20 +399,49 @@ export function ConferenceChanges({
     inFlightSaveCountRef.current += 1;
     setSaveState("saving");
     setSaveError("");
-    void conference.saveChangeMarks(room.id, patch)
-      .then(() => {
-        if (!mountedRef.current) return;
+    const activeRoomId = roomIdRef.current;
+    const task = saveQueueRef.current.then(async () => {
+      try {
+        await conference.saveChangeMarks(activeRoomId, patch);
+        failedKeysRef.current.delete(fieldKey);
+        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
-        if (inFlightSaveCountRef.current === 0 && timersRef.current.size === 0) {
+        if (failedKeysRef.current.size > 0) {
+          setSaveState("error");
+          setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
+        } else if (inFlightSaveCountRef.current === 0 && timersRef.current.size === 0) {
           setSaveState("saved");
         }
-      })
-      .catch(err => {
-        if (!mountedRef.current) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failedKeysRef.current.set(fieldKey, msg);
+        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         setSaveState("error");
-        setSaveError(err instanceof Error ? err.message : String(err));
-      });
+        setSaveError(msg);
+      }
+    });
+    saveQueueRef.current = task;
+    return task;
+  }
+
+  async function flushPendingSaves(): Promise<{ ok: boolean; error: string }> {
+    const pendingEntries = Array.from(pendingPatchesRef.current.entries());
+    for (const timer of timersRef.current.values()) clearTimeout(timer);
+    timersRef.current.clear();
+    pendingPatchesRef.current.clear();
+    for (const [fieldKey, patch] of pendingEntries) {
+      if ("note" in patch && typeof patch.note === "string") lastSentValuesRef.current.set(fieldKey, patch.note);
+      if ("answer" in patch && typeof patch.answer === "string") lastSentValuesRef.current.set(fieldKey, patch.answer);
+      if ("roomNote" in patch && typeof patch.roomNote === "string") lastSentValuesRef.current.set(fieldKey, patch.roomNote);
+      void sendPatchNow(fieldKey, patch);
+    }
+    await saveQueueRef.current;
+    if (failedKeysRef.current.size > 0) {
+      const firstError = Array.from(failedKeysRef.current.values())[0] || "Could not save your changes.";
+      return { ok: false, error: firstError };
+    }
+    return { ok: true, error: "" };
   }
 
   function scheduleTextPatch(fieldKey: string, value: string, patch: SaveChangeMarksInput) {
@@ -353,7 +454,7 @@ export function ConferenceChanges({
     timersRef.current.set(fieldKey, setTimeout(() => {
       timersRef.current.delete(fieldKey);
       lastSentValuesRef.current.set(fieldKey, value);
-      sendPatchNow(fieldKey, patch);
+      void sendPatchNow(fieldKey, patch);
     }, 400));
   }
 
@@ -362,7 +463,7 @@ export function ConferenceChanges({
     const lastSent = lastSentValuesRef.current.get(fieldKey);
     if (!hadTimer && lastSent === value) return;
     lastSentValuesRef.current.set(fieldKey, value);
-    sendPatchNow(fieldKey, patch);
+    void sendPatchNow(fieldKey, patch);
   }
 
   function toggleCardMark(cardId: string, nextMark: ChangeMark) {
@@ -370,7 +471,7 @@ export function ConferenceChanges({
     const resolved: ChangeMark | null = current === nextMark ? null : nextMark;
     const patch: SaveChangeMarksInput = { cardId, mark: resolved };
     setMarks(prev => applyMarkPatch(prev, patch));
-    sendPatchNow(`card-mark:${cardId}`, patch);
+    void sendPatchNow(`card-mark:${cardId}`, patch);
   }
 
   function toggleQuestionChoice(questionId: string, choice: string) {
@@ -378,7 +479,7 @@ export function ConferenceChanges({
     const resolved: string | null = current === choice ? null : choice;
     const patch: SaveChangeMarksInput = { questionId, choice: resolved };
     setMarks(prev => applyMarkPatch(prev, patch));
-    sendPatchNow(`q-choice:${questionId}`, patch);
+    void sendPatchNow(`q-choice:${questionId}`, patch);
   }
 
   function seedSentValues(loadedMarks: OwnerChangeMarks) {
@@ -392,10 +493,53 @@ export function ConferenceChanges({
     lastSentValuesRef.current.set("room-note", loadedMarks.roomNote ?? "");
   }
 
-  const latestRoundId = room.rounds.at(-1)?.roundId ?? null;
+  const latestRound = room.rounds.at(-1);
+  const latestRoundId = latestRound?.roundId ?? null;
+  const latestRoundStatus = latestRound?.status ?? null;
 
   useEffect(() => {
     const abort = new AbortController();
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollAttempts = 0;
+
+    const hydrateMarks = (raw?: OwnerChangeMarks) => {
+      if (!raw || dirtyDuringLoadRef.current) return;
+      const serverMarks: OwnerChangeMarks = {
+        cards: raw.cards ?? {},
+        questions: raw.questions ?? {},
+        ...(raw.roomNote ? { roomNote: raw.roomNote } : {}),
+        ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+      };
+      setMarks(serverMarks);
+      seedSentValues(serverMarks);
+    };
+
+    const schedulePoll = () => {
+      if (abort.signal.aborted || pollAttempts >= POLL_MAX_ATTEMPTS) {
+        if (!abort.signal.aborted) setGenerating(false);
+        return;
+      }
+      pollAttempts += 1;
+      pollTimer = setTimeout(() => {
+        if (abort.signal.aborted) return;
+        void conference.getChanges(room.id, abort.signal)
+          .then(pollRes => {
+            if (abort.signal.aborted) return;
+            setChanges(pollRes.changes);
+            hydrateMarks(pollRes.changes.marks);
+            if (pollRes.generating) {
+              setGenerating(true);
+              schedulePoll();
+            } else {
+              setGenerating(false);
+            }
+          })
+          .catch(() => {
+            if (!abort.signal.aborted) setGenerating(false);
+          });
+      }, POLL_INTERVAL_MS);
+    };
+
     setLoading(true);
     setLoadError("");
     setGenerating(false);
@@ -405,37 +549,19 @@ export function ConferenceChanges({
       .then(res => {
         if (abort.signal.aborted) return;
         setChanges(res.changes);
-        const serverMarks: OwnerChangeMarks = {
-          cards: res.changes.marks?.cards ?? {},
-          questions: res.changes.marks?.questions ?? {},
-          ...(res.changes.marks?.roomNote ? { roomNote: res.changes.marks.roomNote } : {}),
-          ...(res.changes.marks?.updatedAt ? { updatedAt: res.changes.marks.updatedAt } : {}),
-        };
-        if (!dirtyDuringLoadRef.current) {
-          setMarks(serverMarks);
-          seedSentValues(serverMarks);
-        }
+        hydrateMarks(res.changes.marks);
         setLoading(false);
 
         if (res.generating) {
           setGenerating(true);
-        }
-        if (res.needsGenerate && !res.generating) {
+          schedulePoll();
+        } else if (res.needsGenerate) {
           setGenerating(true);
           void conference.generateChanges(room.id, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted) return;
               setChanges(genRes.changes);
-              if (!dirtyDuringLoadRef.current && genRes.changes.marks) {
-                const nextMarks: OwnerChangeMarks = {
-                  cards: genRes.changes.marks.cards ?? {},
-                  questions: genRes.changes.marks.questions ?? {},
-                  ...(genRes.changes.marks.roomNote ? { roomNote: genRes.changes.marks.roomNote } : {}),
-                  ...(genRes.changes.marks.updatedAt ? { updatedAt: genRes.changes.marks.updatedAt } : {}),
-                };
-                setMarks(nextMarks);
-                seedSentValues(nextMarks);
-              }
+              hydrateMarks(genRes.changes.marks);
             })
             .catch(() => {
               /* Fallback cards are already displayed; Retry stays available. */
@@ -451,8 +577,11 @@ export function ConferenceChanges({
         setLoading(false);
       });
 
-    return () => abort.abort();
-  }, [room.id, latestRoundId]);
+    return () => {
+      abort.abort();
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [room.id, latestRoundId, latestRoundStatus]);
 
   function retryGenerate() {
     if (generating) return;
@@ -527,6 +656,42 @@ export function ConferenceChanges({
     return { keep, talk, cut };
   }, [cards, marks]);
 
+  const canBuildIt = !locked && !busy && !flushing && markCounts.keep > 0;
+
+  async function handleBuildItClick() {
+    if (!canBuildIt) return;
+    setFlushing(true);
+    try {
+      const flushed = await flushPendingSaves();
+      if (!mountedRef.current) return;
+      if (!flushed.ok) {
+        setSaveState("error");
+        setSaveError(flushed.error);
+        return;
+      }
+      onBuildIt();
+    } finally {
+      if (mountedRef.current) setFlushing(false);
+    }
+  }
+
+  async function handleAnotherRoundClick() {
+    if (locked || flushing || !changes) return;
+    setFlushing(true);
+    try {
+      const flushed = await flushPendingSaves();
+      if (!mountedRef.current) return;
+      if (!flushed.ok) {
+        setSaveState("error");
+        setSaveError(flushed.error);
+        return;
+      }
+      onAnotherRound(buildAnotherRoundPitch(changes, marks));
+    } finally {
+      if (mountedRef.current) setFlushing(false);
+    }
+  }
+
   const primaryBtn = mock ? "mock-b1" : "cc-btn-primary";
   const secondaryBtn = mock ? "mock-b2" : "cc-btn-secondary";
 
@@ -545,7 +710,7 @@ export function ConferenceChanges({
           <h2 className={mock ? "mock-px cc-heading" : "cc-heading"}>What’s changing</h2>
           <p className="cc-subtitle">
             {isFallback
-              ? "Plain points from the room’s Slate or replies while visual cards aren’t ready. Mark each item, add notes, or Retry."
+              ? "Plain points from the room’s outcome or replies while visual cards aren’t ready. Mark each item, add notes, or Retry."
               : "Compare today with what the models propose, mark each idea, then start another round or build the Keeps."}
           </p>
         </div>
@@ -572,7 +737,7 @@ export function ConferenceChanges({
       {changes?.source === "fallback" && (
         <div className="cc-banner is-fallback" role="status" data-testid="conf-changes-fallback">
           <span className="cc-banner-text">
-            Showing plain Slate points right now — visual summary cards aren’t ready yet.
+            Showing plain points from the room’s outcome right now — visual summary cards aren’t ready yet.
             {changes.error ? ` (${changes.error})` : ""}
           </span>
           <button
@@ -686,8 +851,16 @@ export function ConferenceChanges({
                   const cardMark = marks.cards[card.id]?.mark;
                   const cardNote = marks.cards[card.id]?.note ?? "";
                   const noteFieldKey = `card-note:${card.id}`;
-                  const visibleModelsFor = card.modelsFor.filter(name => !/^seats?\s*\d/i.test(name));
-                  const visibleModelsAgainst = (card.modelsAgainst ?? []).filter(name => !/^seats?\s*\d/i.test(name));
+                  const visibleModelsFor = Array.from(new Set(
+                    card.modelsFor.filter(name => !/^seats?\s*\d/i.test(name)).map(friendlyModelName).filter(Boolean),
+                  ));
+                  const visibleModelsAgainst = Array.from(new Set(
+                    (card.modelsAgainst ?? []).filter(name => !/^seats?\s*\d/i.test(name)).map(friendlyModelName).filter(Boolean),
+                  ));
+                  const todayText = cleanDisplayText(card.today?.trim() ?? "");
+                  const hasToday = todayText.length > 0 && todayText.toLowerCase() !== "not stated";
+                  const changeText = cleanDisplayText(card.change);
+                  const whyText = card.why ? cleanDisplayText(card.why) : "";
                   const showPicture = !isFallback && card.picture && !(
                     card.picture.kind === "swap"
                     && card.picture.before.trim() === (card.today?.trim() || "Not stated")
@@ -710,7 +883,7 @@ export function ConferenceChanges({
                     >
                       <header className="cc-card-head">
                         <div className="cc-card-tags">
-                          <span className="cc-tag-section">{card.section || "Ideas"}</span>
+                          <span className="cc-tag-section">{cleanDisplayText(card.section || "Ideas")}</span>
                           {card.split && (
                             <span className="cc-tag-split" data-testid="conf-change-split-badge">Split</span>
                           )}
@@ -722,33 +895,41 @@ export function ConferenceChanges({
                         )}
                       </header>
 
-                      <h3 className="cc-card-title">{card.title}</h3>
+                      <h3 className="cc-card-title">{cleanDisplayText(card.title)}</h3>
 
                       {showPicture && card.picture && (
                         <ChangePictureView roomId={room.id} cardTitle={card.title} picture={card.picture} />
                       )}
 
                       {isFallback ? (
-                        card.change.trim() && card.change.trim().toLowerCase() !== card.title.trim().toLowerCase() && (
-                          <p className="cc-fallback-text">{card.change}</p>
+                        changeText.trim() && changeText.trim().toLowerCase() !== cleanDisplayText(card.title).trim().toLowerCase() && (
+                          <p className="cc-fallback-text">{changeText}</p>
                         )
-                      ) : (
+                      ) : hasToday ? (
                         <div className="cc-compare">
                           <div className="cc-compare-cell">
                             <span className="cc-label">Today</span>
-                            <p className="cc-compare-text">{card.today?.trim() ? card.today : "Not stated"}</p>
+                            <p className="cc-compare-text">{todayText}</p>
                           </div>
                           <div className="cc-compare-cell is-change">
                             <span className="cc-label">What would change</span>
-                            <p className="cc-compare-text">{card.change}</p>
+                            <p className="cc-compare-text">{changeText}</p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="cc-compare is-no-today">
+                          <div className="cc-compare-cell is-change">
+                            <span className="cc-label">What would change</span>
+                            <p className="cc-compare-text">{changeText}</p>
+                            <span className="cc-today-unstated">Today: not stated</span>
                           </div>
                         </div>
                       )}
 
-                      {!isFallback && card.why && (
+                      {!isFallback && whyText && (
                         <p className="cc-why">
                           <span className="cc-why-label">Why: </span>
-                          {card.why}
+                          {whyText}
                         </p>
                       )}
 
@@ -898,8 +1079,8 @@ export function ConferenceChanges({
                 type="button"
                 className={secondaryBtn}
                 data-testid="conf-changes-another-round"
-                disabled={locked}
-                onClick={() => onAnotherRound(buildAnotherRoundPitch(changes, marks))}
+                disabled={locked || flushing}
+                onClick={() => void handleAnotherRoundClick()}
               >
                 Another round
               </button>
@@ -907,9 +1088,15 @@ export function ConferenceChanges({
                 type="button"
                 className={primaryBtn}
                 data-testid="conf-changes-build-it"
-                disabled={!canGraduate || busy}
-                title={!room.slate.trim() ? "No outcome yet" : "Hand the Keeps and their notes to RiffBot"}
-                onClick={onBuildIt}
+                disabled={!canBuildIt}
+                title={
+                  locked
+                    ? "Round in progress"
+                    : markCounts.keep === 0
+                      ? "Mark at least one card Keep first"
+                      : "Hand the Keeps and their notes to RiffBot"
+                }
+                onClick={() => void handleBuildItClick()}
               >
                 Build it{markCounts.keep > 0 ? ` (${markCounts.keep} Keep${markCounts.keep === 1 ? "" : "s"})` : ""}
               </button>

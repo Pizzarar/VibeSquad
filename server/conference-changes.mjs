@@ -146,28 +146,94 @@ function collectRoomImages(room) {
   return list;
 }
 
-function seatNameMap(room) {
-  const map = new Map();
+const FRIENDLY_MODEL_RULES = [
+  [/^(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?$/i, "Sol"],
+  [/^(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?$/i, "Astra"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?$/i, "Neon"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?$/i, "Carbon"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?$/i, "Hydrogen"],
+  [/^(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?$/i, "Helium"],
+  [/^(?:[\w-]+\/)?claude-opus[\w.-]*$/i, "Opus"],
+  [/^(?:[\w-]+\/)?claude-sonnet[\w.-]*$/i, "Sonnet"],
+  [/^(?:[\w-]+\/)?claude-haiku[\w.-]*$/i, "Haiku"],
+  [/^(?:[\w-]+\/)?claude-fable[\w.-]*$/i, "Fable"],
+  [/^(?:claude\s+)?opus(?:\s+\d+(?:\.\d+)*)?$/i, "Opus"],
+  [/^(?:claude\s+)?sonnet(?:\s+\d+(?:\.\d+)*)?$/i, "Sonnet"],
+  [/^(?:claude\s+)?haiku(?:\s+\d+(?:\.\d+)*)?$/i, "Haiku"],
+  [/^(?:claude\s+)?fable(?:\s+\d+(?:\.\d+)*)?$/i, "Fable"],
+  [/^(?:[\w-]+\/)?kimi[\w.-]*$/i, "Kimi"],
+  [/^(?:[\w-]+\/)?grok[\w.-]*$/i, "Grok"],
+  [/^sol$/i, "Sol"],
+  [/^astra$/i, "Astra"],
+  [/^neon$/i, "Neon"],
+  [/^carbon$/i, "Carbon"],
+  [/^hydrogen$/i, "Hydrogen"],
+  [/^helium$/i, "Helium"],
+];
+
+/** Map raw model IDs/labels to short friendly owner-facing names. */
+export function friendlyModelName(labelOrModel) {
+  const raw = plainLine(labelOrModel, MAX_MODEL_NAME_LEN);
+  if (!raw) return "";
+  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
+    if (pattern.test(raw)) return friendly;
+  }
+  const leaf = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+  for (const [pattern, friendly] of FRIENDLY_MODEL_RULES) {
+    if (pattern.test(leaf)) return friendly;
+  }
+  return raw;
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildRoomRoster(room) {
+  const seatMap = new Map();
+  const canonicalByAlias = new Map();
+  const rawAliases = new Map();
+
+  const registerSeat = (seat, oneBasedIndex = 0) => {
+    if (!seat || typeof seat !== "object") return "";
+    const label = plainLine(seat.label, MAX_MODEL_NAME_LEN);
+    const model = plainLine(seat.model, MAX_MODEL_NAME_LEN);
+    const friendly = friendlyModelName(label || model);
+    if (!friendly) return "";
+    if (oneBasedIndex > 0 && !seatMap.has(oneBasedIndex)) {
+      seatMap.set(oneBasedIndex, friendly);
+    }
+    const candidates = [friendly, label, model];
+    if (model.includes("/")) candidates.push(model.slice(model.lastIndexOf("/") + 1));
+    for (const c of candidates) {
+      const clean = plainLine(c, MAX_MODEL_NAME_LEN);
+      if (!clean) continue;
+      canonicalByAlias.set(clean.toLowerCase(), friendly);
+      if (clean !== friendly) rawAliases.set(clean.toLowerCase(), { raw: clean, friendly });
+    }
+    return friendly;
+  };
+
   const lineup = Array.isArray(room?.lineup) ? room.lineup : [];
   for (let i = 0; i < lineup.length; i++) {
-    const name = plainLine(lineup[i]?.label || lineup[i]?.model, MAX_MODEL_NAME_LEN);
-    if (name) map.set(i + 1, name);
+    registerSeat(lineup[i], i + 1);
   }
-  // Fill any missing seat indices from the latest round's replies.
   for (const round of room?.rounds ?? []) {
     for (const reply of round?.replies ?? []) {
       const idx = Number.isInteger(reply?.seatIndex) ? reply.seatIndex + 1 : 0;
-      if (idx > 0 && !map.has(idx)) {
-        const name = plainLine(reply?.seat?.label || reply?.seat?.model, MAX_MODEL_NAME_LEN);
-        if (name) map.set(idx, name);
-      }
+      registerSeat(reply?.seat, idx);
     }
   }
-  return map;
+
+  return { seatMap, canonicalByAlias, rawAliases };
+}
+
+function seatNameMap(room) {
+  return buildRoomRoster(room).seatMap;
 }
 
 function seatLabelForReply(reply, room) {
-  const direct = plainLine(reply?.seat?.label || reply?.seat?.model, MAX_MODEL_NAME_LEN);
+  const direct = friendlyModelName(reply?.seat?.label || reply?.seat?.model);
   if (direct) return direct;
   const idx = Number.isInteger(reply?.seatIndex) ? reply.seatIndex + 1 : 0;
   return seatNameMap(room).get(idx) || "Model";
@@ -191,18 +257,71 @@ function expandSeatNumbers(spec) {
   return [...new Set(nums)];
 }
 
-/** Replace inline "Seat N" / "Seats 1-3, 5" references with real model labels from room lineup/replies. */
+/** Replace inline "Seat N" / "Seats 1-3, 5" references with friendly model names, stripping unresolved seat numbers. */
 export function replaceSeatRefs(text, room) {
   if (typeof text !== "string" || !text) return "";
   if (!/\bseats?\s*\d/i.test(text)) return text;
   const seats = seatNameMap(room);
   return text
-    .replace(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (full, spec) => {
+    .replace(/\(\s*seats?\s+(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
+      const nums = expandSeatNumbers(String(spec).replace(/\band\b/gi, ","));
+      const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
+      return names.length ? `(${names.join(", ")})` : "";
+    })
+    .replace(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
       const nums = expandSeatNumbers(spec);
-      const names = nums.map(n => seats.get(n)).filter(Boolean);
-      if (names.length) return [...new Set(names)].join(", ");
-      return full;
-    });
+      const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
+      if (names.length) return names.join(", ");
+      return "the models";
+    })
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .trim();
+}
+
+const KNOWN_RAW_MODEL_PATTERNS = [
+  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.2-sol(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Sol"],
+  [/(?<![\w/])(?:[\w-]+\/)?gpt-6\.3-astra(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Astra"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?neon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Neon"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?carbon(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Carbon"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?hydrogen(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Hydrogen"],
+  [/(?<![\w/])(?:[\w-]+\/)?gemini(?:[\w.-]*-)?helium(?:-(?:low|medium|high|xhigh))?(?![\w-])/gi, "Helium"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-opus[\w.-]*(?![\w-])/gi, "Opus"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-sonnet[\w.-]*(?![\w-])/gi, "Sonnet"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-haiku[\w.-]*(?![\w-])/gi, "Haiku"],
+  [/(?<![\w/])(?:[\w-]+\/)?claude-fable[\w.-]*(?![\w-])/gi, "Fable"],
+  [/(?<![\w/])grok-sub\/[\w.-]+(?![\w-])/gi, "Grok"],
+  [/(?<![\w/])(?:[\w-]+\/)?kimi-[\w.-]+(?![\w-])/gi, "Kimi"],
+  [/\b(?:Claude\s+)?Opus\s+\d+(?:\.\d+)*\b/gi, "Opus"],
+  [/\b(?:Claude\s+)?Sonnet\s+\d+(?:\.\d+)*\b/gi, "Sonnet"],
+  [/\b(?:Claude\s+)?Haiku\s+\d+(?:\.\d+)*\b/gi, "Haiku"],
+  [/\b(?:Claude\s+)?Fable\s+\d+(?:\.\d+)*\b/gi, "Fable"],
+];
+
+/** Replace raw model IDs/versioned labels inside text and picture strings with short friendly names. */
+export function replaceModelIds(text, room) {
+  if (typeof text !== "string" || !text) return "";
+  let s = text;
+  const { rawAliases } = buildRoomRoster(room);
+  const sortedAliases = Array.from(rawAliases.values()).sort((a, b) => b.raw.length - a.raw.length);
+  for (const { raw, friendly } of sortedAliases) {
+    if (!raw || raw.toLowerCase() === friendly.toLowerCase()) continue;
+    const pattern = new RegExp(`(?<![\\w/])${escapeRegExp(raw)}(?![\\w-])`, "gi");
+    s = s.replace(pattern, friendly);
+  }
+  for (const [pattern, friendly] of KNOWN_RAW_MODEL_PATTERNS) {
+    s = s.replace(pattern, friendly);
+  }
+  return s;
+}
+
+function replaceSeatsWithModels(text) {
+  if (typeof text !== "string" || !text) return "";
+  return text.replace(/\b(the)\s+seats\b/gi, (_full, article) => (article[0] === "T" ? "The models" : "the models"));
+}
+
+function sanitizeCardText(text, room) {
+  return replaceSeatsWithModels(replaceModelIds(replaceSeatRefs(text, room), room));
 }
 
 /** Strip leading/trailing "Seat N" / "Seats 1–5:" speaker attributions for honest fallback display. */
@@ -215,13 +334,23 @@ export function stripSeatAttribution(text, room) {
   s = s.replace(new RegExp(`^${sideGroup}\\s*:\\s*`, "i"), "");
   // Strip trailing "(Seat 1 vs Seat 2)" or "(Seats 1–5)"
   s = s.replace(new RegExp(`\\s*\\(${sideGroup}\\)\\s*$`, "i"), "");
-  // Replace any remaining inline "Seat N" with the real model name, or strip bare unmapped mentions
-  s = replaceSeatRefs(s, room)
-    .replace(/\s*\(\s*seats?\s+\d+[^)]*\)/gi, "")
-    .replace(/\bseats?\s+\d+(?:\s*(?:[–\-—,&]\s*\d+))*\b/gi, "")
+  // Replace any remaining inline "Seat N" with the real friendly model name, or strip bare unmapped mentions
+  const seats = seatNameMap(room);
+  s = s
+    .replace(/\(\s*seats?\s+(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
+      const nums = expandSeatNumbers(String(spec).replace(/\band\b/gi, ","));
+      const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
+      return names.length ? `(${names.join(", ")})` : "";
+    })
+    .replace(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
+      const nums = expandSeatNumbers(spec);
+      const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
+      return names.join(", ");
+    })
     .replace(/\s{2,}/g, " ")
     .replace(/^\s*[,;:\-–—]\s*/, "")
     .trim();
+  s = replaceSeatsWithModels(replaceModelIds(s, room));
   if (s && /^[a-z]/.test(s)) {
     s = s[0].toUpperCase() + s.slice(1);
   }
@@ -230,23 +359,27 @@ export function stripSeatAttribution(text, room) {
 
 function normalizeModelList(rawList, room) {
   if (!Array.isArray(rawList)) return [];
-  const seats = seatNameMap(room);
+  const { seatMap, canonicalByAlias } = buildRoomRoster(room);
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    let rawName = plainLine(item, MAX_MODEL_NAME_LEN);
+    const rawName = plainLine(item, MAX_MODEL_NAME_LEN);
     if (!rawName) continue;
     const seatMatch = /^seats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)$/i.exec(rawName);
     const expanded = seatMatch
-      ? expandSeatNumbers(seatMatch[1]).map(n => seats.get(n)).filter(Boolean)
+      ? expandSeatNumbers(seatMatch[1]).map(n => seatMap.get(n)).filter(Boolean)
       : [rawName];
     for (const candidate of expanded) {
-      const name = plainLine(candidate, MAX_MODEL_NAME_LEN);
-      if (!name || /^seats?\s*\d/i.test(name)) continue;
-      const key = name.toLowerCase();
+      const clean = plainLine(candidate, MAX_MODEL_NAME_LEN);
+      if (!clean || /^seats?\s*\d/i.test(clean)) continue;
+      // Only allow models actually present in the room roster.
+      const canonical = canonicalByAlias.get(clean.toLowerCase())
+        ?? canonicalByAlias.get(friendlyModelName(clean).toLowerCase());
+      if (!canonical) continue;
+      const key = canonical.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(name);
+      out.push(canonical);
       if (out.length >= MAX_MODELS_LIST) return out;
     }
   }
@@ -267,34 +400,34 @@ function sanitizePicture(raw, card, validImageIds, room) {
   }
   switch (kind) {
     case "swap": {
-      const before = plainText(replaceSeatRefs(raw.before, room), MAX_FIELD_LEN) || card.today;
-      const after = plainText(replaceSeatRefs(raw.after, room), MAX_FIELD_LEN) || card.change;
+      const before = plainText(sanitizeCardText(raw.before, room), MAX_FIELD_LEN) || card.today;
+      const after = plainText(sanitizeCardText(raw.after, room), MAX_FIELD_LEN) || card.change;
       return { kind: "swap", before, after };
     }
     case "steps": {
       const items = Array.isArray(raw.items)
-        ? raw.items.map(item => plainLine(replaceSeatRefs(item, room), MAX_STEP_LEN)).filter(Boolean).slice(0, 5)
+        ? raw.items.map(item => plainLine(sanitizeCardText(item, room), MAX_STEP_LEN)).filter(Boolean).slice(0, 5)
         : [];
       return items.length >= 2 ? { kind: "steps", items } : fallbackSwapPicture(card);
     }
     case "split": {
-      const leftText = plainText(replaceSeatRefs(raw.leftText, room), MAX_FIELD_LEN);
-      const rightText = plainText(replaceSeatRefs(raw.rightText, room), MAX_FIELD_LEN);
+      const leftText = plainText(sanitizeCardText(raw.leftText, room), MAX_FIELD_LEN);
+      const rightText = plainText(sanitizeCardText(raw.rightText, room), MAX_FIELD_LEN);
       if (!leftText || !rightText) return fallbackSwapPicture(card);
-      const leftLabel = plainLine(replaceSeatRefs(raw.leftLabel, room), MAX_LABEL_LEN) || "Option A";
-      const rightLabel = plainLine(replaceSeatRefs(raw.rightLabel, room), MAX_LABEL_LEN) || "Option B";
+      const leftLabel = plainLine(sanitizeCardText(raw.leftLabel, room), MAX_LABEL_LEN) || "Option A";
+      const rightLabel = plainLine(sanitizeCardText(raw.rightLabel, room), MAX_LABEL_LEN) || "Option B";
       return { kind: "split", leftLabel, leftText, rightLabel, rightText };
     }
     case "map": {
       const nodes = Array.isArray(raw.nodes)
-        ? raw.nodes.map(node => plainLine(replaceSeatRefs(node, room), MAX_STEP_LEN)).filter(Boolean).slice(0, 6)
+        ? raw.nodes.map(node => plainLine(sanitizeCardText(node, room), MAX_STEP_LEN)).filter(Boolean).slice(0, 6)
         : [];
       return nodes.length >= 2 ? { kind: "map", nodes } : fallbackSwapPicture(card);
     }
     case "image": {
       const imageId = typeof raw.imageId === "string" ? raw.imageId.trim() : "";
       if (!imageId || !validImageIds.has(imageId)) return fallbackSwapPicture(card);
-      const caption = plainLine(replaceSeatRefs(raw.caption, room), MAX_CAPTION_LEN);
+      const caption = plainLine(sanitizeCardText(raw.caption, room), MAX_CAPTION_LEN);
       return caption ? { kind: "image", imageId, caption } : { kind: "image", imageId };
     }
     default:
@@ -344,15 +477,15 @@ export function validateChangesPayload(raw, room = {}) {
   for (const item of parsed.cards) {
     if (cards.length >= MAX_CARDS) break;
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const title = plainLine(replaceSeatRefs(item.title, room), MAX_TITLE_LEN);
-    const change = plainText(replaceSeatRefs(item.change, room), MAX_FIELD_LEN);
+    const title = plainLine(sanitizeCardText(item.title, room), MAX_TITLE_LEN);
+    const change = plainText(sanitizeCardText(item.change, room), MAX_FIELD_LEN);
     if (!title && !change) continue;
 
-    const section = plainLine(replaceSeatRefs(item.section, room), MAX_SECTION_LEN) || "Summary";
+    const section = plainLine(sanitizeCardText(item.section, room), MAX_SECTION_LEN) || "Summary";
     const resolvedTitle = title || plainLine(change, 84) || "Change";
     const resolvedChange = change || resolvedTitle;
-    const today = plainText(replaceSeatRefs(item.today, room), MAX_FIELD_LEN) || "Not stated";
-    const why = plainText(replaceSeatRefs(item.why, room), MAX_WHY_LEN) || "";
+    const today = plainText(sanitizeCardText(item.today, room), MAX_FIELD_LEN) || "Not stated";
+    const why = plainText(sanitizeCardText(item.why, room), MAX_WHY_LEN) || "";
     const rawSize = typeof item.size === "string" ? item.size.trim().toUpperCase() : "";
     const size = ALLOWED_SIZES.has(rawSize) ? rawSize : "M";
     const modelsFor = normalizeModelList(item.modelsFor, room);
@@ -391,10 +524,10 @@ export function validateChangesPayload(raw, room = {}) {
   for (const item of rawQuestions) {
     if (questions.length >= MAX_QUESTIONS) break;
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const prompt = plainText(replaceSeatRefs(item.prompt, room), MAX_FIELD_LEN);
+    const prompt = plainText(sanitizeCardText(item.prompt, room), MAX_FIELD_LEN);
     if (!prompt) continue;
     const choices = Array.isArray(item.choices)
-      ? item.choices.map(c => plainLine(replaceSeatRefs(c, room), MAX_CHOICE_LEN)).filter(Boolean).slice(0, MAX_CHOICES)
+      ? item.choices.map(c => plainLine(sanitizeCardText(c, room), MAX_CHOICE_LEN)).filter(Boolean).slice(0, MAX_CHOICES)
       : [];
     const dedupedChoices = [...new Set(choices)];
     const id = makeQuestionId(prompt, usedQuestionIds);
@@ -408,6 +541,89 @@ export function validateChangesPayload(raw, room = {}) {
   }
 
   return { cards, questions };
+}
+
+const MARK_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in",
+  "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "with",
+]);
+
+function cardMatchTokens(card) {
+  const raw = `${card?.title ?? ""} ${card?.change ?? ""}`.toLowerCase();
+  const tokens = new Set();
+  for (const word of raw.split(/[^a-z0-9]+/)) {
+    if (!word || MARK_STOPWORDS.has(word)) continue;
+    if (word.length >= 2 || /^\d+$/.test(word)) tokens.add(word);
+  }
+  return tokens;
+}
+
+function jaccardSimilarity(setA, setB) {
+  if (!setA.size || !setB.size) return 0;
+  let intersection = 0;
+  for (const token of setA) {
+    if (setB.has(token)) intersection += 1;
+  }
+  if (!intersection) return 0;
+  return intersection / (setA.size + setB.size - intersection);
+}
+
+/**
+ * Reconcile saved card marks when upgrading from previous cards to new cards (e.g. fallback -> model).
+ * Exact ID matches stay put first; remaining marks match one-to-one by best normalized Jaccard word overlap
+ * (>= 0.4 over title + change tokens). Unmatched marks remain preserved on `marks.cards`.
+ */
+export function reconcileMarks(prevCards, nextCards, marks) {
+  const out = normalizeMarks(marks);
+  if (!Array.isArray(prevCards) || !prevCards.length || !Array.isArray(nextCards) || !nextCards.length) {
+    return out;
+  }
+  const markEntries = Object.entries(out.cards);
+  if (!markEntries.length) return out;
+
+  const nextIdSet = new Set(nextCards.map(c => c?.id).filter(Boolean));
+  const prevById = new Map();
+  for (const card of prevCards) {
+    if (card?.id) prevById.set(card.id, card);
+  }
+
+  const claimedNextIds = new Set();
+  const unmatchedOldIds = [];
+  for (const [oldId] of markEntries) {
+    if (nextIdSet.has(oldId)) {
+      claimedNextIds.add(oldId);
+    } else if (prevById.has(oldId)) {
+      unmatchedOldIds.push(oldId);
+    }
+  }
+  if (!unmatchedOldIds.length) return out;
+
+  const nextTokens = nextCards
+    .map((card, index) => ({ card, index, tokens: cardMatchTokens(card) }))
+    .filter(({ card }) => card?.id && !claimedNextIds.has(card.id));
+
+  const candidates = [];
+  for (let oldIdx = 0; oldIdx < unmatchedOldIds.length; oldIdx++) {
+    const oldId = unmatchedOldIds[oldIdx];
+    const oldTokens = cardMatchTokens(prevById.get(oldId));
+    for (const candidate of nextTokens) {
+      const score = jaccardSimilarity(oldTokens, candidate.tokens);
+      if (score >= 0.4) {
+        candidates.push({ oldId, nextId: candidate.card.id, score, oldIdx, nextIdx: candidate.index });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => (b.score - a.score) || (a.oldIdx - b.oldIdx) || (a.nextIdx - b.nextIdx));
+  const reassignedOldIds = new Set();
+  for (const pair of candidates) {
+    if (reassignedOldIds.has(pair.oldId) || claimedNextIds.has(pair.nextId)) continue;
+    reassignedOldIds.add(pair.oldId);
+    claimedNextIds.add(pair.nextId);
+    out.cards[pair.nextId] = out.cards[pair.oldId];
+    delete out.cards[pair.oldId];
+  }
+  return out;
 }
 
 function emptyMarks() {
@@ -636,27 +852,28 @@ function isSplitSection(section) {
 }
 
 function extractModelNamesFromText(text, room) {
-  const seats = seatNameMap(room);
+  const { seatMap, canonicalByAlias } = buildRoomRoster(room);
   const found = [];
   const seen = new Set();
   const add = name => {
-    const clean = plainLine(name, MAX_MODEL_NAME_LEN);
+    const clean = friendlyModelName(name);
     if (!clean || /^seats?\s*\d/i.test(clean)) return;
     const key = clean.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
     found.push(clean);
   };
-  for (const match of String(text ?? "").matchAll(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi)) {
+  const source = String(text ?? "");
+  for (const match of source.matchAll(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi)) {
     for (const n of expandSeatNumbers(match[1])) {
-      const mapped = seats.get(n);
+      const mapped = seatMap.get(n);
       if (mapped) add(mapped);
     }
   }
-  for (const name of seats.values()) {
-    if (name && String(text ?? "").toLowerCase().includes(name.toLowerCase())) {
-      add(name);
-    }
+  for (const [alias, friendly] of canonicalByAlias.entries()) {
+    if (!alias) continue;
+    const pattern = new RegExp(`(?<![\\w/])${escapeRegExp(alias)}(?![\\w-])`, "i");
+    if (pattern.test(source)) add(friendly);
   }
   return found.slice(0, MAX_MODELS_LIST);
 }
@@ -835,34 +1052,63 @@ export function buildChangesPrompt(room) {
   }
 
   const slate = typeof room?.slate === "string" ? room.slate.trim() : "";
-  const hasRichSlate = slate.length >= 400;
-  if (slate) {
-    const slateBudget = hasRichSlate ? Math.min(10_500, Math.floor(budget * 0.9)) : Math.min(10_500, Math.floor(budget * 0.6));
-    const slateBlock = "Slate:\n" + clipForPrompt(slate, slateBudget);
-    parts.push(slateBlock);
-    budget -= slateBlock.length;
+  const completed = latestCompletedRound(room);
+  const okReplies = completed
+    ? completed.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
+    : [];
+  const docs = (room?.docs ?? []).filter(d => d && typeof d.text === "string" && d.text.trim());
+
+  // Always keep a balanced budget across Slate, docs, and replies so `Today` stays grounded even with a rich Slate.
+  const sections = [];
+  if (slate) sections.push({ key: "slate", cap: 5500, rawLen: slate.length });
+  if (docs.length) {
+    const rawDocsLen = docs.reduce((sum, d) => sum + d.text.length + (d.name?.length ?? 0) + 12, 0);
+    sections.push({ key: "docs", cap: 3500, rawLen: rawDocsLen });
+  }
+  if (okReplies.length) {
+    const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length + 24, 0);
+    sections.push({ key: "replies", cap: 3000, rawLen: rawRepliesLen });
   }
 
-  // When a rich Slate already synthesizes the round, keep the prompt compact so the extractor stays fast.
-  // Include full reply/doc excerpts only when Slate is absent or short.
-  const completed = latestCompletedRound(room);
-  if (!hasRichSlate && completed && budget > 1000) {
-    const okReplies = completed.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim());
-    if (okReplies.length) {
-      const replyBudget = Math.min(6_000, Math.floor(budget * 0.55));
-      const perReply = Math.max(400, Math.floor(replyBudget / okReplies.length));
-      const lines = okReplies.map(r => `- ${seatLabelForReply(r, room)}: ${clipForPrompt(r.text, perReply)}`);
-      const block = "Completed round replies (excerpts):\n" + lines.join("\n");
-      parts.push(block);
-      budget -= block.length;
+  const usableBudget = Math.max(0, budget - sections.length * 48);
+  const allocated = new Map();
+  let used = 0;
+  for (const sec of sections) {
+    const share = Math.min(sec.rawLen, sec.cap, Math.max(0, usableBudget - used));
+    allocated.set(sec.key, share);
+    used += share;
+  }
+  // If any section used less than its cap, redistribute spare room within the packet budget.
+  let spare = Math.max(0, usableBudget - used);
+  if (spare > 0) {
+    for (const sec of sections) {
+      if (spare <= 0) break;
+      const cur = allocated.get(sec.key) ?? 0;
+      const need = Math.max(0, sec.rawLen - cur);
+      if (need > 0) {
+        const extra = Math.min(need, spare);
+        allocated.set(sec.key, cur + extra);
+        spare -= extra;
+      }
     }
   }
 
-  const docs = (room?.docs ?? []).filter(d => d && typeof d.text === "string" && d.text.trim());
-  if (!hasRichSlate && docs.length && budget > 600) {
-    const perDoc = Math.max(300, Math.floor(budget / docs.length));
+  if (slate && (allocated.get("slate") ?? 0) > 0) {
+    parts.push("Slate:\n" + clipForPrompt(slate, allocated.get("slate")));
+  }
+
+  if (docs.length && (allocated.get("docs") ?? 0) > 0) {
+    const docsBudget = allocated.get("docs");
+    const perDoc = Math.max(120, Math.floor(docsBudget / docs.length));
     const docLines = docs.map(d => `[Doc: ${plainLine(d.name, 120) || "doc"}]\n${clipForPrompt(d.text, perDoc)}`);
     parts.push("Attached docs (excerpts):\n" + docLines.join("\n\n"));
+  }
+
+  if (okReplies.length && (allocated.get("replies") ?? 0) > 0) {
+    const replyBudget = allocated.get("replies");
+    const perReply = Math.max(120, Math.floor(replyBudget / okReplies.length));
+    const lines = okReplies.map(r => `- ${seatLabelForReply(r, room)}: ${clipForPrompt(r.text, perReply)}`);
+    parts.push("Completed round replies (excerpts):\n" + lines.join("\n"));
   }
 
   return `${instructions}\n${parts.join("\n\n")}\n</packet>`;
@@ -979,7 +1225,7 @@ export async function extractRoomChanges(room, opts = {}) {
       marks: normalizeMarks(room?.changes?.marks),
     };
     if (seat?.label || seat?.model) {
-      out.extractorModel = seat.label || seat.model;
+      out.extractorModel = friendlyModelName(seat.label || seat.model);
     }
     return out;
   } catch (e) {
