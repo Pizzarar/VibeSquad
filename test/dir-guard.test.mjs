@@ -696,3 +696,149 @@ test("Solid624 H2: short-circuited export/unset/bare assignments keep reachable 
   assert.ok(manyDirs.includes(join(vsDir, "tmp.XXXXXX")), "initial TMPDIR must be preserved");
   assert.match(check(many, vsEnv) ?? "", /VibeSquad internal state/);
 });
+
+test("Solid627 H1: redirections are stripped before mktemp and other option-parsing loops consume operands", () => {
+  const sHome = join(root, "h627-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-627-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-627-h1" };
+  const checkSafe = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv });
+
+  // -p and --suffix with intervening redirections must still consume the real operand, not '>' or '/dev/null'
+  assert.deepEqual(
+    dirsCreatedBy('mktemp -d -p >/dev/null "$HOME/.vibesquad/x"', { cwd: repo, env: safeEnv }),
+    [join(vsDir, "x", "tmp.XXXXXX")],
+  );
+  assert.match(checkSafe('mktemp -d -p >/dev/null "$HOME/.vibesquad/x"') ?? "", /VibeSquad internal state/);
+
+  assert.deepEqual(
+    dirsCreatedBy('mktemp -d -p 2>/dev/null "$HOME/.vibesquad" foo.XXXXXX', { cwd: repo, env: safeEnv }),
+    [join(vsDir, "foo.XXXXXX")],
+  );
+  assert.match(checkSafe('mktemp -d -p 2>/dev/null "$HOME/.vibesquad" foo.XXXXXX') ?? "", /VibeSquad internal state/);
+
+  assert.deepEqual(
+    dirsCreatedBy('mktemp -d --suffix >/dev/null .tmp "$HOME/.vibesquad/x"', { cwd: repo, env: safeEnv }),
+    [join(vsDir, "x.tmp")],
+  );
+  assert.match(checkSafe('mktemp -d --suffix >/dev/null .tmp "$HOME/.vibesquad/x"') ?? "", /VibeSquad internal state/);
+
+  assert.deepEqual(
+    dirsCreatedBy('mktemp -d --suffix >/dev/null .tmp -p "$HOME/.vibesquad" foo', { cwd: repo, env: safeEnv }),
+    [join(vsDir, "foo.tmp")],
+  );
+  assert.match(checkSafe('mktemp -d --suffix >/dev/null .tmp -p "$HOME/.vibesquad" foo') ?? "", /VibeSquad internal state/);
+
+  // Other option-parsing loops (mkdir -m, git -C, git clone -b, cp -r -t, bash -c) also ignore intervening redirections
+  assert.deepEqual(
+    dirsCreatedBy(`mkdir -m >/dev/null 755 ${fw(safeTmp)}/m1`, { cwd: repo, env: safeEnv }),
+    [join(safeTmp, "m1")],
+  );
+  assert.deepEqual(
+    dirsCreatedBy(`git -C >/dev/null ${fw(safeTmp)} clone -b >/dev/null main https://x.test/o/proj.git dest`, { cwd: repo, env: safeEnv }),
+    [join(safeTmp, "dest")],
+  );
+  assert.deepEqual(
+    dirsCreatedBy(`cp -r -t >/dev/null ${fw(safeTmp)}/dest src`, { cwd: repo, env: safeEnv }),
+    [join(safeTmp, "dest")],
+  );
+  assert.deepEqual(
+    dirsCreatedBy('bash -c >/dev/null \'mktemp -d "$HOME/.vibesquad/in-sh"\'', { cwd: repo, env: safeEnv }),
+    [join(vsDir, "in-sh")],
+  );
+  assert.match(checkSafe('bash -c >/dev/null \'mktemp -d "$HOME/.vibesquad/in-sh"\'') ?? "", /VibeSquad internal state/);
+
+  // Safe targets with intervening redirections remain allowed
+  assert.equal(checkSafe(`mktemp -d -p >/dev/null ${fw(safeTmp)} foo.XXXXXX`), null);
+  assert.equal(checkSafe(`mktemp -d --suffix >/dev/null .tmp ${fw(safeTmp)}/ok`), null);
+  // Quoted '>' stays literal (not treated as redirection)
+  assert.deepEqual(
+    dirsCreatedBy(`mktemp -d --suffix ">.tmp" ${fw(safeTmp)}/ok`, { cwd: repo, env: safeEnv }),
+    [join(safeTmp, "ok>.tmp")],
+  );
+});
+
+test("Solid627 H2: cwd is tracked per reachable state across conditional and subshell cd branches", () => {
+  const sHome = join(root, "h627-h2");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeDir = join(root, "safe-627-h2");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeDir, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeDir, VS_AGENT_ID: "rn-627-h2" };
+  const check = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: hEnv });
+
+  // Subshell containing skipped cd must not overwrite outer cwd
+  assert.match(check(`cd "$HOME/.vibesquad" && (false && cd ${fw(safeDir)}); mktemp -d foo`, repo) ?? "", /VibeSquad internal state/);
+  assert.ok(dirsCreatedBy(`cd "$HOME/.vibesquad" && (false && cd ${fw(safeDir)}); mktemp -d foo`, { cwd: repo, env: hEnv }).includes(join(vsDir, "foo")));
+
+  // Failed subshell cd with || fallback keeps starting cwd (~/.vibesquad)
+  assert.match(check(`(cd ${fw(safeDir)} && false) || mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+  assert.deepEqual(
+    dirsCreatedBy(`(cd ${fw(safeDir)} && false) || mktemp -d foo`, { cwd: vsDir, env: hEnv }),
+    [join(vsDir, "foo")],
+  );
+
+  // Short-circuited cd keeps both starting cwd and proposed cwd
+  assert.match(check(`false && cd ${fw(safeDir)}; mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+  const branched = dirsCreatedBy(`false && cd ${fw(safeDir)}; mktemp -d foo`, { cwd: vsDir, env: hEnv });
+  assert.ok(branched.includes(join(vsDir, "foo")), `expected ${vsDir}/foo in ${JSON.stringify(branched)}`);
+  assert.ok(branched.includes(join(safeDir, "foo")), `expected ${safeDir}/foo in ${JSON.stringify(branched)}`);
+
+  // Failed cd in an && chain feeds || fallback with the pre-cd cwd
+  assert.match(check(`cd ${fw(safeDir)} && false || mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(safeDir)} && export TMPDIR=${fw(safeDir)} || mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+
+  // Non-&& cd may fail, keeping the previous cwd alongside the proposed cwd
+  assert.match(check(`cd ${fw(safeDir)}; mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(safeDir)} || cd ${fw(repo)}; mktemp -d foo`, vsDir) ?? "", /VibeSquad internal state/);
+
+  // Successful cd followed by && still evaluates only the new cwd (no false positive on starting cwd)
+  assert.equal(check(`cd ${fw(safeDir)} && mktemp -d foo`, vsDir), null);
+  assert.deepEqual(dirsCreatedBy(`cd ${fw(safeDir)} && mktemp -d foo`, { cwd: vsDir, env: hEnv }), [join(safeDir, "foo")]);
+  assert.deepEqual(dirsCreatedBy(`cd ${fw(safeDir)} && cd ${fw(repo)} && mktemp -d foo`, { cwd: vsDir, env: hEnv }), [join(repo, "foo")]);
+});
+
+test("Solid627 H3: state overflow fails closed on subsequent mktemp -d and dir creations", () => {
+  const sHome = join(root, "h627-h3");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-627-h3");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-627-h3" };
+  const checkSafe = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv });
+
+  // 17th branch carries protected TMPDIR=~/.vibesquad and gets dropped by the 16-state cap -> MUST fail closed
+  const envOverflow = Array.from({ length: 16 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ")
+    + "; false && export TMPDIR=~/.vibesquad; mktemp -d";
+  assert.match(checkSafe(envOverflow) ?? "", /VibeSquad internal state/);
+
+  // 17th branch carries protected cwd=~/.vibesquad and gets dropped -> MUST fail closed
+  const cwdOverflow = Array.from({ length: 16 }, (_, i) => `false && cd /unused/${i}`).join("; ")
+    + "; false && cd ~/.vibesquad; mktemp -d foo";
+  assert.match(checkSafe(cwdOverflow) ?? "", /VibeSquad internal state/);
+
+  // Overflow propagating into nested bash -c and command substitution
+  const prefixOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+  assert.match(checkSafe(`${prefixOverflow}; bash -c 'mktemp -d'`) ?? "", /VibeSquad internal state/);
+  assert.match(checkSafe(`${prefixOverflow}; echo $(mktemp -d)`) ?? "", /VibeSquad internal state/);
+
+  // Overflow followed by mkdir / git clone / cp -r inside repo also fails closed (cannot prove VIBESQUAD_HOME wasn't dropped)
+  assert.match(checkSafe(`${prefixOverflow}; mkdir sub`) ?? "", /VibeSquad internal state/);
+
+  // Ordinary commands after overflow that do NOT create dirs (echo, non-d mktemp, dry-run, help) remain allowed
+  assert.equal(checkSafe(`${prefixOverflow}; echo ok`), null);
+  assert.equal(checkSafe(`${prefixOverflow}; mktemp`), null);
+  assert.equal(checkSafe(`${prefixOverflow}; mktemp -du`), null);
+  assert.equal(checkSafe(`${prefixOverflow}; mktemp -d --help`), null);
+
+  // Subshell overflow does not poison the outer shell when no dir is created inside the subshell
+  assert.equal(checkSafe(`(${prefixOverflow}; echo ok); mktemp -d ${fw(safeTmp)}/ok`), null);
+  // But mktemp -d inside the overflowed subshell IS refused
+  assert.match(checkSafe(`(${prefixOverflow}; mktemp -d ${fw(safeTmp)}/ok); echo done`) ?? "", /VibeSquad internal state/);
+
+  // Exactly 16 reachable states (no overflow!) stays allowed when none target internal state
+  const exact16 = Array.from({ length: 15 }, (_, i) => `false && export TMPDIR=${fw(safeTmp)}/u${i}`).join("; ") + "; mktemp -d";
+  assert.equal(checkSafe(exact16), null);
+});

@@ -14,7 +14,7 @@
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import path from 'node:path';
 import { depsArgvRefusal } from './deps-guard.mjs';
-import { dirGuardRefusal, dirsCreatedBy, isVibesquadInternalPath, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
+import { analyzeDirsCreatedBy, dirGuardRefusal, dirsCreatedBy, isVibesquadInternalPath, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
@@ -122,8 +122,10 @@ export function mktempStateRefusal(command, { cwd = process.cwd(), env = process
   if (!/\bmktemp\b/i.test(src)) return null;
   // Check the resolved parent directory rather than the literal template path: mktemp randomizes the basename inside that parent
   // and does not follow a symlink at the literal template basename.
-  const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(path.dirname(p), { env }));
-  return badState ? dirGuardRefusal(badState, { reason: 'vibesquad-state' }) : null;
+  const { dirs, uncertain } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' });
+  const badState = dirs.find((p) => isVibesquadInternalPath(path.dirname(p), { env }));
+  if (badState) return dirGuardRefusal(badState, { reason: 'vibesquad-state' });
+  return uncertain ? dirGuardRefusal(uncertain, { reason: 'state-overflow' }) : null;
 }
 
 /** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and R0 hard gate for mktemp -d targeting ~/.vibesquad internal state (protects secrets and Tier A security review independence). */
@@ -132,8 +134,10 @@ export function scratchCommandRefusal(command, { cwd = process.cwd(), env = proc
   if (badState) return badState;
   const src = String(command ?? '');
   if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(src)) return null;
-  const bad = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' }).find((p) => !isWorkerAllowedDir(p, { env }));
-  return bad ? dirGuardRefusal(bad) : null;
+  const { dirs, uncertain } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' });
+  const bad = dirs.find((p) => !isWorkerAllowedDir(p, { env }));
+  if (bad) return dirGuardRefusal(bad);
+  return uncertain ? dirGuardRefusal(uncertain, { reason: 'state-overflow' }) : null;
 }
 
 /** The PreToolUse hook's worker-only checks for protected writes, R19 and R6. */
