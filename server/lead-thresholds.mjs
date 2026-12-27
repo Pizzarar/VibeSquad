@@ -6,8 +6,7 @@
 export const LEAD_FLAG_DEFAULT = 150_000;
 export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
 export const LEAD_HARD_CAP_DEFAULT = 300_000;
-// idea-3051 / idea-3850: turn-count lead rotation is off by default (0); set leadTurnHandoff (Squad or top level) or VS_LEAD_TURN_HANDOFF to a positive integer to opt in.
-export const LEAD_TURN_HANDOFF_DEFAULT = 0;
+// Turn-count lead rotation is retired.
 
 /** 150000 -> "150k" (whole thousands; 1500 -> "1.5k"). */
 export function kTokens(n) {

@@ -61,7 +61,6 @@ export function checkCompactSummaryMisses(opts?: { summary?: string | null; reco
 export function compactMissMetric(opts: { id: string; provider?: string; count: number; result: any }): string;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
-export const LEAD_TURN_HANDOFF_DEFAULT: number;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
 export const WRITE_HANDOFF_PROMPT: string;

@@ -256,7 +256,7 @@ test("H1 + M1: keyword check helpers are deleted and successor prompt carries si
     assert.ok(prompt.includes(`- **Trigger (server record):** ${handoffTriggerFact(trigger)}`));
     assert.ok(prompt.includes("- **Lead reason:** context limit"));
     assert.ok(
-      prompt.includes("- **This handoff is automatic. It is not a hold and not a request to stop:** carry on from the packet. If the packet quotes the owner's own words asking for a hold, keep that hold and quote it again in your own packet."),
+      prompt.includes("- **This handoff is automatic. It is not a hold and not a request to stop:** carry on from the packet."),
       `missing automatic no-hold line for trigger=${trigger}`,
     );
     assert.ok(!prompt.includes("BEGIN SERVER RECORD"));
@@ -279,10 +279,35 @@ test("H1 + M1: keyword check helpers are deleted and successor prompt carries si
     latestPlan: "docs/PLAN.md",
   });
   assert.ok(
-    ownerPrompt.includes("- **This handoff is not a hold and not a request to stop:** carry on from the packet. If the packet quotes the owner's own words asking for a hold, keep that hold and quote it again in your own packet."),
+    ownerPrompt.includes("- **This handoff is not a hold and not a request to stop:** carry on from the packet."),
   );
   assert.ok(!ownerPrompt.includes("This handoff is automatic."));
   assert.ok(ownerPrompt.includes(quotedHold));
+});
+
+test("r11 M3: packet with Hold dispatch then Resume dispatch renders both quotes and no instruction to keep a hold", () => {
+  const holdQuote = 'Owner at 9:00 AM ET: "Hold dispatch."';
+  const resumeQuote = 'Owner at 9:15 AM ET: "Resume dispatch."';
+  for (const trigger of ["auto-250", "owner"]) {
+    const prompt = buildSuccessorPrompt({
+      laneId: "vibesquad",
+      laneName: "VibeSquad",
+      nextOrd: 81,
+      newTitle: "★ Hub81",
+      oldLead: { id: "rn-old", title: "★ Hub80" },
+      oldTitle: "(old) Hub80",
+      trigger,
+      packetPath: "/p.md",
+      packetContent: `# Packet\n- ${holdQuote}\n- ${resumeQuote}`,
+      summaryPath: "/s.md",
+      summaryContent: "summary",
+      latestPlan: "docs/PLAN.md",
+    });
+    assert.ok(prompt.includes(holdQuote), `hold quote must render for trigger=${trigger}`);
+    assert.ok(prompt.includes(resumeQuote), `resume quote must render for trigger=${trigger}`);
+    assert.ok(!/keep that hold|quote it again/i.test(prompt), `must not instruct successor to keep/re-quote a hold for trigger=${trigger}`);
+    assert.ok(prompt.includes("not a hold and not a request to stop:** carry on from the packet."));
+  }
 });
 
 test("H2 + H1: legacy rows with both owner:true and serverPing:true are treated as server for display and unansweredOwnerMessages; coordinator replay", async () => {

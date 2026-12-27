@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs, { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -359,6 +359,137 @@ test("r10 M1: newer idle below-cap snapshot cancels stale 260k Buddy restart and
   assert.deepEqual(restarts, ["rn-b-shrink", "rn-b-nousage"], "no-usage snapshot must not suppress restart");
 });
 
+// r11 M1: fetched 100k resolving after newer 265k upsert gives exactly 1 restart.
+test("r11 M1: fetched 100k resolving after newer 265k upsert still restarts once", async (t) => {
+  const rootDir = mkTmp("r11-m1-root-");
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const r = makeFakeRunner();
+  let releaseFetch = null;
+  const fetchStarted = new Promise((resolve) => {
+    r.fetchAgent = async (id) => {
+      const snap = { ...r.agents.get(id), status: "idle", queued: false, lastUsage: { contextWindowUsedTokens: 100_000 }, labels: { ...(r.agents.get(id)?.labels ?? {}) } };
+      resolve();
+      await new Promise((res) => { releaseFetch = res; });
+      return { agent: snap };
+    };
+  });
+  const restarts = [];
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    restartBuddy: async (b) => { restarts.push(b.agentId); },
+  });
+  t.after(() => w.stop());
+
+  r.agents.set("rn-b-grow", {
+    id: "rn-b-grow",
+    provider: "claude",
+    status: "idle",
+    queued: false,
+    labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+  });
+  r.usage("rn-b-grow", 260_000, "idle");
+  await fetchStarted;
+
+  // Newer idle 265k upsert arrives before the 100k fetch resolves.
+  r.agents.set("rn-b-grow", { ...r.agents.get("rn-b-grow"), status: "idle", queued: false, lastUsage: { contextWindowUsedTokens: 265_000 } });
+  r.emit({ kind: "agent", agent: { ...r.agents.get("rn-b-grow") } });
+  await tick();
+
+  releaseFetch();
+  await tick(40);
+  assert.deepEqual(restarts, ["rn-b-grow"], "stale 100k fetch must not suppress newer 265k upsert");
+});
+
+// r11 M2: pending entry with live or archived respawnOf agent gives 0 blockers and empty file; list failure logs 1 blocker.
+test("r11 M2: handOverLegacyPendingContextResumes skips existing live/archived respawnOf agents, logs on roster failure, and does not overlap", async (t) => {
+  const rootDir = mkTmp("r11-m2-root-");
+  const homeDir = mkTmp("r11-m2-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  const runStart = async (listFn, waitMs = 30) => {
+    const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+    dispose.setPaseo({
+      agents: {
+        list: listFn,
+        ref: () => ({ refresh: async () => ({ agent: null }), send: async () => {} }),
+      },
+    });
+    await tick(waitMs);
+    return dispose;
+  };
+
+  // Case 1: live and archived respawnOf agents -> 0 blockers, empty file.
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-live-dead": { deadId: "rn-live-dead", where: { team: "alpha", lane: "feat" }, nextStep: "already handed to live" },
+    "rn-arch-dead": { deadId: "rn-arch-dead", where: { team: "alpha", lane: "feat" }, nextStep: "already handed to archived" },
+  }));
+  let gotFilter = null;
+  const d1 = await runStart(async (opts) => {
+    gotFilter = opts;
+    return {
+      entries: [
+        { agent: { id: "rn-succ-live", labels: { respawnOf: "rn-live-dead" } } },
+        { id: "rn-succ-arch", archivedAt: "2026-12-27T00:00:00Z", labels: { respawnOf: "rn-arch-dead" } },
+      ],
+    };
+  });
+  d1();
+  assert.deepEqual(gotFilter, { filter: { includeArchived: true } }, "must request archived agents too");
+  assert.equal(existsSync(logFile), false, "existing live/archived respawnOf agents must produce 0 blockers");
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "pending file must be emptied");
+
+  // Case 2: roster read failure -> 1 blocker, empty file (duplicate better than lost work).
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-list-fail": { deadId: "rn-list-fail", where: { team: "alpha", lane: "feat" }, nextStep: "must not be lost" },
+  }));
+  const d2 = await runStart(async () => { throw new Error("roster unavailable"); });
+  d2();
+  const rows = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 1, "roster read failure must log 1 blocker");
+  assert.ok(rows[0].text.includes("rn-list-fail"));
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "pending file must be emptied after logging");
+
+  // Case 3: concurrent setPaseo calls do not overlap.
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-overlap": { deadId: "rn-overlap", where: { team: "alpha", lane: "feat" }, nextStep: "no overlap" },
+  }));
+  let calls = 0;
+  let releaseList = null;
+  const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+  const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+  const api = {
+    agents: {
+      list: async () => {
+        calls += 1;
+        await new Promise((res) => { releaseList = res; });
+        return { entries: [{ id: "rn-succ-ov", labels: { respawnOf: "rn-overlap" } }] };
+      },
+      ref: () => ({ refresh: async () => ({ agent: null }), send: async () => {} }),
+    },
+  };
+  dispose.setPaseo(api);
+  dispose.setPaseo(api);
+  await tick(15);
+  assert.equal(calls, 1, "second setPaseo while first handover is in flight must not overlap");
+  releaseList();
+  await tick(30);
+  dispose();
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {});
+});
+
 // r10 M2: append succeeds + first rename fails + second start gives one blocker and empty file.
 test("r10 M2: handOverLegacyPendingContextResumes deduplicates blocker on retry after failed rename", async (t) => {
   const rootDir = mkTmp("r10-m2-root-");
@@ -439,7 +570,7 @@ test("r9 H1: legacy context-resume-pending.json writes blocker log once per unde
   console.log = (...args) => logs.push(args.map(String).join(" "));
   t.after(() => { console.log = origConsoleLog; });
 
-  const startOnce = async () => {
+  const startOnce = async (expectedListCalls = 1) => {
     let listCalls = 0;
     let sends = 0;
     const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
@@ -452,7 +583,7 @@ test("r9 H1: legacy context-resume-pending.json writes blocker log once per unde
     });
     await tick(30);
     dispose();
-    assert.equal(listCalls, 0, "must not list agents");
+    assert.equal(listCalls, expectedListCalls, "list agents only once when eligible entries exist");
     assert.equal(sends, 0, "must not send any message");
   };
 
@@ -517,14 +648,14 @@ test("r9 H1: legacy context-resume-pending.json writes blocker log once per unde
   // Corrupt file is left untouched and named in one log line.
   logs.length = 0;
   writeFileSync(pendingFile, "{not-json");
-  await startOnce();
+  await startOnce(0);
   assert.equal(readFileSync(pendingFile, "utf8"), "{not-json", "corrupt file untouched");
   assert.equal(logs.filter((l) => l.includes("context-resume-pending.json")).length, 1, "corrupt file named in one log line");
 
   // Empty file does nothing.
   logs.length = 0;
   writeFileSync(pendingFile, "");
-  await startOnce();
+  await startOnce(0);
   assert.equal(logs.filter((l) => l.includes("context-resume-pending.json")).length, 0, "empty file does nothing");
 });
 

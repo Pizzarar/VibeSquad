@@ -238,7 +238,8 @@ export function startTokenWatcher({
       restartWaiting.add(agent.id);
       return;
     }
-    if (belowRestartCap(nowSnap) || belowRestartCap(live.get(agent.id))) { restartWaiting.delete(agent.id); return; }
+    const latestSnap = () => { const cur = live.get(agent.id); return cur && cur !== agent ? cur : (nowSnap ?? agent); };
+    if (belowRestartCap(latestSnap())) { restartWaiting.delete(agent.id); return; }
     if (restartRetried.has(agent.id)) {
       if (typeof runner.fetchAgent === "function" && !nowSnap) {
         restartWaiting.delete(agent.id);
@@ -261,7 +262,7 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
-      if (belowRestartCap(live.get(agent.id))) { restartWaiting.delete(agent.id); return; }
+      if (belowRestartCap(latestSnap())) { restartWaiting.delete(agent.id); return; }
     }
     restartWaiting.delete(agent.id);
     restarted.add(agent.id);

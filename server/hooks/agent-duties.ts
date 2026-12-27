@@ -10671,7 +10671,8 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).confirmTakeover = handoffCoordinator.confirmTakeover;
     (dispose as any).sendAgentPrompt = (req: any, ctx?: any) =>
       handleSendAgentPrompt(req, ctx ?? { paseo: paseoApi });
-    function handOverLegacyPendingContextResumes(): void {
+    let handoverPending: Promise<void> | null = null;
+    async function handOverLegacyPendingContextResumes(p: Paseo | null = paseoApi): Promise<void> {
       const file = path.join(baseDir(), "context-resume-pending.json");
       let text: string;
       try {
@@ -10695,6 +10696,16 @@ ${detail}` : text, refs: [d.setId] };
       }
       const entries = Object.entries(raw);
       if (entries.length === 0) return;
+      let allAgents: any[] | null = null;
+      const hasRespawn = async (id: string): Promise<boolean> => {
+        if (allAgents === null) {
+          try {
+            const { entries: all } = await p!.agents.list({ filter: { includeArchived: true } });
+            allAgents = (all ?? []).map((x: any) => x?.agent ?? x);
+          } catch { allAgents = []; }
+        }
+        return (allAgents ?? []).some((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === id);
+      };
       const remaining: Record<string, any> = { ...raw };
       for (const [key, entry] of entries) {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -10727,8 +10738,8 @@ ${detail}` : text, refs: [d.setId] };
         const head = `Legacy pending worker follow-up for ${title && title !== workerId ? `${title} (${workerId})` : workerId} (from context-resume-pending.json; auto-resume retired)`;
         const body = `${head}\n\n${parts.join("\n\n")}`;
         try {
-          let logged = false;
-          try {
+          let logged = await hasRespawn(workerId);
+          if (!logged) try {
             for (const l of linesFromEndSync(logPath(team))) {
               if (!l.includes('"blocker"')) continue;
               try {
@@ -10756,7 +10767,11 @@ ${detail}` : text, refs: [d.setId] };
 
     (dispose as any).setPaseo = (p: Paseo) => {
       paseoApi = p;
-      handOverLegacyPendingContextResumes();
+      if (!handoverPending) {
+        handoverPending = handOverLegacyPendingContextResumes(p)
+          .catch((err) => log(`context-resume-pending.json handover failed: ${err?.message ?? err}`))
+          .finally(() => { handoverPending = null; });
+      }
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {
           if (lifetime.signal.aborted) return;

@@ -64,10 +64,9 @@ import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mj
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
-import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT } from "./lead-thresholds.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs; flag 150k = the installed registry).
-export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT };
-// idea-3051 / idea-3850: stamp of a lead rotated at the turn-count threshold (default 0 = off, env VS_LEAD_TURN_HANDOFF).
+export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
 // idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
 // Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
 export const LEAD_COMPACT_LIFE_CAP = Infinity;
@@ -1821,8 +1820,8 @@ export function buildSuccessorPrompt({
   const reasonLine = cleanReason ? `- **Lead reason:** ${cleanReason}` : "";
   const isOwnerTrigger = String(trigger ?? "").trim() === "owner";
   const handoffNoteLine = isOwnerTrigger
-    ? "- **This handoff is not a hold and not a request to stop:** carry on from the packet. If the packet quotes the owner's own words asking for a hold, keep that hold and quote it again in your own packet."
-    : "- **This handoff is automatic. It is not a hold and not a request to stop:** carry on from the packet. If the packet quotes the owner's own words asking for a hold, keep that hold and quote it again in your own packet.";
+    ? "- **This handoff is not a hold and not a request to stop:** carry on from the packet."
+    : "- **This handoff is automatic. It is not a hold and not a request to stop:** carry on from the packet.";
   const rawPacket = (clipped ? dropPacketSummary(String(packetContent ?? ""), bounds) : String(packetContent ?? "")).trim();
   const renderedPacket = defangPromptFences(rawPacket);
 
