@@ -212,3 +212,58 @@ test('runner HTTP POST /usage/refresh triggers _usagePolls and clears quota cap 
   assert.deepEqual(body.providers, ['antigravity-cli']);
   assert.equal(quotaWindowCaps(liveQuotaUsage({ home })).length, 0);
 });
+
+// idea-3544 M1: the refresh route is admin-only and a rejected call never touches the cap (fail closed).
+test('runner HTTP POST /usage/refresh rejects missing/wrong bearer (401), agent headers (403) and an unknown pool (400) without clearing the cap', async (t) => {
+  const home = makeTempHome(t, 'http-refresh-auth');
+  const now = Date.now();
+  const reset = new Date(now + 3 * 24 * 3600_000).toISOString();
+  writeLimits(home, [
+    { at: new Date(now - 60_000).toISOString(), provider: 'antigravity-cli', window: 'weekly', usedPct: 99, resetsAt: reset },
+  ]);
+  let polls = 0;
+  const runner = new Runner({
+    dir: path.join(home, 'runner', 'agents'),
+    limitsFile: path.join(home, 'runner', 'limits.jsonl'),
+    pollAgy: true,
+    agyUsage: async () => { polls++; return agyTable({ gemini5hLeft: 100, geminiWeeklyLeft: 100, resetsAt: reset }); },
+  });
+  // A VERIFIED non-admin agent: the caller passes auth as an agent, so the request reaches the route's own admin-only guard.
+  runner.verifyAgent = (id, token) => (id === 'rn-worker' && token === 'good-agent-token'
+    ? { id, role: 'worker', lane: 'x', team: 'y', profile: null, digest: false, digestFor: null, status: 'idle', overlord: false, schedule: null }
+    : null);
+  const server = createServer(runner, { token: 'test-token' });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.close(); runner.shutdown(); });
+  const { port } = server.address();
+  const post = (headers, body = { pool: 'antigravity-cli' }) => fetch(`http://127.0.0.1:${port}/usage/refresh`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+  const before = polls;
+  assert.equal((await post({})).status, 401, 'no bearer');
+  assert.equal((await post({ authorization: 'Bearer wrong' })).status, 401, 'wrong bearer');
+  assert.equal((await post({ authorization: 'Bearer test-token', 'x-vs-agent-id': 'rn-nope', 'x-vs-agent-token': 'bad' })).status, 403, 'unverified agent headers');
+  const verified = await post({ 'x-vs-agent-id': 'rn-worker', 'x-vs-agent-token': 'good-agent-token' });
+  assert.equal(verified.status, 403, 'a verified non-admin agent reaches the route guard');
+  assert.match((await verified.json()).error, /usage refresh is admin only/, 'rejected by the route guard, not by token verification');
+  assert.equal(polls, before, 'no rejected call polled the provider');
+  assert.equal(quotaWindowCaps(liveQuotaUsage({ home })).length, 1, 'the cap is still binding');
+  const unknown = await post({ authorization: 'Bearer test-token' }, { pool: 'no-such-pool' });
+  assert.equal(unknown.status, 400);
+  assert.match((await unknown.json()).error, /no usage poller/);
+  assert.equal(quotaWindowCaps(liveQuotaUsage({ home })).length, 1, 'an unknown pool leaves the cap alone');
+});
+
+// idea-3544 M2: a valid percent with an unreadable reset time keeps a high reading binding; it is not treated as a lifted cap.
+test('a high reading whose resetsAt is null keeps the quota cap (no premature clear)', (t) => {
+  const home = makeTempHome(t, 'null-reset');
+  const now = Date.now();
+  writeLimits(home, [
+    { at: new Date(now - 120_000).toISOString(), provider: 'antigravity-cli', window: 'weekly', usedPct: 99, resetsAt: new Date(now + 3 * 24 * 3600_000).toISOString() },
+    { at: new Date(now - 1000).toISOString(), provider: 'antigravity-cli', window: 'weekly', usedPct: 99, resetsAt: null },
+  ]);
+  const caps = quotaWindowCaps(liveQuotaUsage({ home, now }));
+  assert.equal(caps.length, 1);
+  assert.equal(caps[0].usedPct, 99);
+  assert.equal(caps[0].resetsAt, null);
+});

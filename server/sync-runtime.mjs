@@ -811,13 +811,14 @@ const isRunnerHashedMjs = (p) => p.startsWith("runner/") && p.endsWith(".mjs");
 export function inferLiveNeeds(paths, graph = {}) {
   const out = new Set();
   for (const p of paths) {
+    // idea-3085 L2: docs/skills/*.md are read from disk on every call (server/vs-skills.mjs keeps no cache), so an edit needs no restart.
     // RR1 (`runner/server.mjs` hashRunnerFiles) now hashes the exact `runnerImportClosure` (`graph.runner`).
     // Keep `isRunnerHashedMjs` conservatively here so any `runner/**/*.mjs` (including `*.test.mjs`) still
     // requires a runner restart (preserving existing fail-closed inference tests and older-runner parity).
     if (isRunnerHashedMjs(p) || graph.runner?.has(p)) out.add("runner-restart");
     if (isTestFile(p)) continue;
     if (isUiInput(p, graph)) out.add("build").add("frontend-reload");
-    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || p.startsWith(BUILTIN_SKILLS_PATH + "/") || graph.server?.has(p)) out.add("server-restart");
+    if (p === "package.json" || p === "package-lock.json" || (p.startsWith("server/") && !SERVER_SCRIPTS.has(p)) || graph.server?.has(p)) out.add("server-restart");
     if (p.startsWith("runner/")) out.add("runner-restart");
   }
   return [...out].sort();

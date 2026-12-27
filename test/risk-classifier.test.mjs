@@ -67,9 +67,15 @@ test("idea-3614: src/, docs/, and test/ do not elevate on non-credential filenam
     "test/release.test.mjs",
     "test/state-store.test.mjs",
     "test/fixtures/profiles.json",
+    "test/desk-answer-store-browser.test.mjs", // idea-3566: a test file with a "store" word stays normal (fixed by 3aa0fb305)
   ];
   assert.deepEqual(classifyRisk(nonElevating), { floorStakes: null, capabilities: [], matches: [] });
   assert.equal(reviewRisk(nonElevating, { stakes: "normal" }).stakes, "normal");
+});
+
+test("idea-3566: a test-only change to a store-named test is normal, the real store code stays persistence", () => {
+  assert.equal(reviewRisk(["test/desk-answer-store-browser.test.mjs"], { stakes: "normal" }).stakes, "normal");
+  assert.deepEqual(classifyRisk(["server/desk-answer-store.mjs"]).capabilities, ["persistence"]);
 });
 
 test("idea-3614: credentials stay tierA-security on every path and backend/traversal paths stay full-rule", () => {

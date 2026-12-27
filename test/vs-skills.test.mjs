@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { injectedPrefix } from "../server/hooks/agent-duties.ts";
-import { BUILTIN_SKILLS_PATH, confinedSkillFiles, formatSkillIndex, getSkill, listSkills, preflightSkill } from "../server/vs-skills.mjs";
+import { BUILTIN_SKILLS_PATH, confinedSkillFiles, formatSkillIndex, formatPreferredLine, getSkill, listSkills, preflightSkill } from "../server/vs-skills.mjs";
 
 const name = "conference-critique";
 const preferredModel = "grok-sub/grok-4.7";
@@ -103,6 +103,25 @@ test("live Conference eligibility controls the preferred and fallback order", as
   const none = (await preflightSkill(skill, { providers: {} }))["conference-seats"];
   assert.equal(none.available, false);
   assert.deepEqual(none.recommendedSeats, []);
+});
+
+test("idea-3085 L3: a conference-seats recipe without preferred: has no preference", async () => {
+  const skill = { name: "no-pref", trigger: "t", capabilities: ["conference-seats"], body: "b" };
+  const check = (await preflightSkill(skill, {
+    platform: "linux", disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true,
+    usageProviders: [], guestCliVersion: () => "codex-cli 0.177.3",
+  }))["conference-seats"];
+  assert.equal(check.selector, null);
+  assert.deepEqual(check.preferred, { available: false, reason: "no preference" });
+  assert.deepEqual(check.recommendedSeats, check.fallbackSeats);
+  assert.ok(check.recommendedSeats.length > 0, "every available seat is a fallback, none is promoted");
+});
+
+test("idea-3085 L2: the show line for a recipe without preferred: never prints null", () => {
+  const none = formatPreferredLine({ selector: null, preferred: { available: false, reason: "no preference" } });
+  assert.equal(none, "Preferred: none (no preference)");
+  assert.doesNotMatch(none, /null/);
+  assert.equal(formatPreferredLine({ selector: "grok", preferred: { model: preferredModel, available: true } }), `Preferred ${preferredModel}: available`);
 });
 
 test("CLI lists and shows the recipe with live preflight in one invocation", (t) => {

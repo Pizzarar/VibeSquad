@@ -534,3 +534,8 @@ test("idea-2975 P1 H3: build-only restart record clears neither debt, server-onl
   assert.match(out3.text(), /live-needs [0-9a-f]{7}\.\.[0-9a-f]{7}: none/);
   assert.deepEqual(JSON.parse(readFileSync(join(runtime, "live-needs.json"), "utf8")).pending, {});
 });
+
+test("idea-3085 L2: docs/skills edits need no restart (read from disk per call); server/ code still does", () => {
+  assert.deepEqual(sync.inferLiveNeeds(["docs/skills/conference-critique.md"]), []);
+  assert.deepEqual(sync.inferLiveNeeds(["docs/skills/x.md", "server/vs-skills.mjs"]), ["server-restart"]);
+});

@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Trust model (idea-3085 L4): a repo `.vibesquad/skills/*.md` recipe is repo-controlled text injected into agent prompts, so it carries
+// the same trust as the repo's AGENTS.md: only open repos you trust. Recipes are instructions, never code; the home dir overrides last.
 export const BUILTIN_SKILLS_PATH = "docs/skills";
 const builtinRoot = fileURLToPath(new URL("..", import.meta.url));
 const builtinDir = fileURLToPath(new URL("../docs/skills/", import.meta.url));
@@ -113,11 +115,11 @@ export async function preflightSkill(skill, opts = {}) {
       continue;
     }
     const { listGuestSeats } = await import("./council-ask.mjs");
-    const { GROK_SUB_POOL, PROVIDERS, ROUTE_POOLS } = await import("./provider-registry.mjs");
+    const { PROVIDERS } = await import("./provider-registry.mjs");
     const providers = opts.providers ?? PROVIDERS;
     const seats = await listGuestSeats(opts);
-    const selector = skill.preferred?.toLowerCase() ?? ROUTE_POOLS[GROK_SUB_POOL].family;
-    const matches = (provider, row) => [provider, row.family, row.pool, row.id.toLowerCase()].includes(selector);
+    const selector = skill.preferred?.toLowerCase() ?? null; // idea-3085 L3: no `preferred:` means no preference
+    const matches = (provider, row) => selector != null && [provider, row.family, row.pool, row.id.toLowerCase()].includes(selector);
     const preferredSeats = seats.filter(seat =>
       providers[seat.provider].models.some(row => row.id === seat.model && matches(seat.provider, row)));
     const available = seats.filter(seat => seat.available);
@@ -127,10 +129,17 @@ export async function preflightSkill(skill, opts = {}) {
     const off = registered.find(({ row }) => row.status === "off");
     const preferred = preferredSeat ?? (off
       ? { provider: off.provider, model: off.row.id, available: false, reason: off.row.status }
-      : { available: false, reason: "no registered Conference seat" });
+      : { available: false, reason: selector == null ? "no preference" : "no registered Conference seat" });
     const fallbackSeats = available.filter(seat => seat !== preferredSeat);
     const recommendedSeats = preferred.available ? [preferred, ...fallbackSeats] : fallbackSeats;
     checks[capability] = { available: available.length > 0, selector, preferred, fallbackSeats, recommendedSeats };
   }
   return checks;
+}
+
+/** The `vs skill show` preflight line for the preferred seat; a recipe with no `preferred:` says so instead of printing "null". */
+export function formatPreferredLine(check) {
+  if (check.selector == null) return "Preferred: none (no preference)";
+  const { preferred } = check;
+  return `Preferred ${preferred.model ?? check.selector}: ${preferred.available ? "available" : preferred.reason}`;
 }

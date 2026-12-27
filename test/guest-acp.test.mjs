@@ -277,9 +277,9 @@ test("M1d: default notification then a set_model reply still saying ask => no pr
   assert.equal(facts(out).some((f) => f.prompted), false);
 });
 
-test("M4c: killPidTreeWait reports closed | timeout | failed (posix poll + win32 taskkill)", async () => {
+// idea-2852: the POSIX group-poll asserts need real signals; native win32 hosts run only the injected-taskkill test below.
+test("M4c: killPidTreeWait reports closed | timeout (posix poll)", { skip: process.platform === "win32" }, async () => {
   const { killPidTreeWait } = await import("../runner/spawn.mjs");
-  const { EventEmitter } = await import("node:events");
   const sleeper = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
   const t0 = Date.now();
   // group signalled, but the probe still sees it alive for 300 ms => closed only after that
@@ -288,6 +288,11 @@ test("M4c: killPidTreeWait reports closed | timeout | failed (posix poll + win32
   assert.ok(Date.now() - t0 >= 280, "waited for the probe");
   assert.equal(await waitDead(sleeper.pid), true);
   assert.equal(await killPidTreeWait(2 ** 30, { timeoutMs: 200, pollMs: 20, posix: { aliveImpl: () => true } }), "timeout");
+});
+
+test("M4c: killPidTreeWait reports closed | timeout | failed (injected win32 taskkill)", async () => {
+  const { killPidTreeWait } = await import("../runner/spawn.mjs");
+  const { EventEmitter } = await import("node:events");
   const tk = (code, err) => () => { const k = new EventEmitter(); k.unref = () => {}; setTimeout(() => err ? k.emit("error", new Error("x")) : k.emit("close", code), 10); return k; };
   assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(0) }), "closed");
   assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(1) }), "failed");

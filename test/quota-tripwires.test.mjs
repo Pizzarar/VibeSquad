@@ -325,6 +325,40 @@ test("burn: reset changes and unknown resets still identify a new window after a
   assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
 });
 
+test("idea-3523: a single 99%(old reset) -> 1%(new reset) rollover sample 5.191s later is a new window, not a drop or a burst", () => {
+  const r = rig();
+  const oldReset = new Date(T - 1000).toISOString(), newReset = inDays(6);
+  const dir = path.join(r.home, "runner");
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (ms) => new Date(T - ms).toISOString();
+  fs.writeFileSync(path.join(dir, "limits.jsonl"), [
+    { at: at(5191), usedPct: 99, resetsAt: oldReset },
+    { at: at(0), usedPct: 1, resetsAt: newReset },
+  ].map((x) => JSON.stringify({ provider: "claude", window: "weekly", ...x })).join("\n"));
+  r.limits = readLimits(r.home, { now: T });
+  assert.equal(r.limits[0].usedPct, 1);
+  assert.equal(r.limits[0].resetsAt, newReset);
+  assert.equal(r.limits[0].burnPctPerHour, 0, "old-window 99% never counts as the baseline of the new window");
+  assert.equal(r.limits[0].recentBurnPctPerHour, null, "5s is under the 10-minute sample floor");
+  assert.equal(r.limits[0].etaToCap, null);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("idea-3523 L1: a reset change alone (no percentage drop) is a new window", () => {
+  const r = rig();
+  const oldReset = new Date(T - 1000).toISOString(), newReset = inDays(6);
+  const dir = path.join(r.home, "runner");
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (ms) => new Date(T - ms).toISOString();
+  fs.writeFileSync(path.join(dir, "limits.jsonl"), [
+    { at: at(3_600_000), usedPct: 50, resetsAt: oldReset },
+    { at: at(0), usedPct: 55, resetsAt: newReset },
+  ].map((x) => JSON.stringify({ provider: "claude", window: "weekly", ...x })).join("\n"));
+  r.limits = readLimits(r.home, { now: T });
+  assert.equal(r.limits[0].usedPct, 55);
+  assert.equal(r.limits[0].burnPctPerHour, 0, "50% belonged to the old window, so 55% is not a 5-point burn");
+});
+
 test("burn: persisted samples with unknown usage do not replace a valid reading", () => {
   const r = rig();
   useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [0, null]] });
