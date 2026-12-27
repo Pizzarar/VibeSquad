@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { guestSeats } from "../server/council-ask.mjs";
 import { createConferenceRoom } from "../server/conference-room.mjs";
 import {
+  buildChangesPacket,
   buildChangesPrompt,
   buildFallbackChanges,
   cardProposalFingerprint,
@@ -293,14 +294,21 @@ test("bad JSON, extractor error, and timeout fall back cleanly to final plain ca
   assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.change, badJson.changes.cards[0].change);
   assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.section, badJson.changes.cards[0].section);
 
-  const savedQMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+  const invalidFallbackChoice = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     questionId: firstQId,
     cardsRevision: revOf(badJson.changes),
     choice: "Yes",
     answer: "Keep it brief",
   });
+  assert.equal(invalidFallbackChoice.status, 400);
+
+  const savedQMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    questionId: firstQId,
+    cardsRevision: revOf(badJson.changes),
+    answer: "Keep it brief",
+  });
   assert.equal(savedQMark.status, 200);
-  assert.equal(savedQMark.marks.questions[firstQId].choice, "Yes");
+  assert.equal(savedQMark.marks.questions[firstQId].answer, "Keep it brief");
 
   // Disagreement card preserved as split, honest fallback omits today/why/size/picture and seat numbers.
   const splitCard = badJson.changes.cards.find(c => c.split === true);
@@ -384,16 +392,23 @@ test("buildFallbackChanges uses completed replies when Slate is empty and never 
 
 test("marks persist across service reload and reject invalid inputs or prototype keys", async () => {
   const room = await service.create({ title: "Reload Test", squad: "efi", lineup, slate: "## Plan\n- First item\n- Second item" });
-  opts.runExtractor = async () => "not json";
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [
+      { section: "Plan", title: "First item", change: "First item", modelsFor: [seatA.label] },
+      { section: "Plan", title: "Second item", change: "Second item", modelsFor: [seatB.label] },
+    ],
+    questions: [{ prompt: "Which approach?", choices: ["A", "B"] }],
+  });
   const { changes } = await call("POST", `rooms/${room.id}/changes/generate`);
   assert.equal(changes.final, true);
   const [c1, c2] = changes.cards;
+  const q1 = changes.questions[0];
 
   const rev = revOf(changes);
   const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: "keep", note: "Ship it" });
   assert.equal(r1.status, 200);
   await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, fingerprint: c2.fingerprint, cardsRevision: rev, mark: "cut", note: "Out of scope" });
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: "q-1", cardsRevision: rev, choice: "A", answer: "Prefer A" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: q1.id, cardsRevision: rev, choice: "A", answer: "Prefer A" });
   await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev, roomNote: "Overall looks sharp" });
 
   // Clear one mark via null while keeping its note.
@@ -411,8 +426,8 @@ test("marks persist across service reload and reject invalid inputs or prototype
   assert.equal(afterReload.changes.marks.cards[c1.id].fingerprint, c1.fingerprint);
   assert.equal(afterReload.changes.marks.cards[c1.id].snapshot.title, c1.title);
   assert.equal(afterReload.changes.marks.cards[c2.id].mark, "cut");
-  assert.equal(afterReload.changes.marks.questions["q-1"].choice, "A");
-  assert.equal(afterReload.changes.marks.questions["q-1"].answer, "Prefer A");
+  assert.equal(afterReload.changes.marks.questions[q1.id].choice, "A");
+  assert.equal(afterReload.changes.marks.questions[q1.id].answer, "Prefer A");
   assert.equal(afterReload.changes.marks.roomNote, "Overall looks sharp");
 
   // Validation errors.
@@ -1499,4 +1514,180 @@ test("Conf44 M1: reject colon-prefixed clauses and mid-decimal period splits in 
   // Following complete sentence after a decimal number -> preserved intact.
   assert.equal(parsed.cards[4].today, "Players hate the price.");
   assert.equal(parsed.cards[4].todayQuote, "Players hate the price.");
+});
+
+test("Conf46 M1: ground Today only against baseline sources, never proposed-changes Slate sections", () => {
+  const roomWithBaseline = {
+    title: "Fast Travel",
+    lineup,
+    slate: [
+      "## Existing material",
+      "- Fast travel is disabled.",
+      "",
+      "## Proposed changes",
+      "- Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(roomWithBaseline);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Proposed text falsely cited as Today",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Enable fast travel from any camp.", after: "Any camp" },
+      },
+      {
+        section: "Travel",
+        title: "Real baseline Today",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Disabled", after: "Any camp" },
+      },
+    ],
+  }), roomWithBaseline, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].picture.before, "Fast travel is disabled.");
+
+  // Also reject nested subheadings under ## Proposed changes when no baseline heading or docs exist.
+  const noBaselineRoom = {
+    title: "Fast Travel Fallback",
+    lineup,
+    slate: [
+      "Fast travel is disabled.",
+      "",
+      "## Proposed changes",
+      "### Travel",
+      "- Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const parsedFallback = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Unheaded baseline kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), noBaselineRoom);
+  assert.equal(parsedFallback.cards[0].today, "Not stated");
+  assert.equal(parsedFallback.cards[1].today, "Fast travel is disabled.");
+});
+
+test("Conf46 M2: short Slate text is never clipped by missing header length allocation", () => {
+  const room = {
+    title: "Camp Rules",
+    lineup,
+    slate: "Camp fires burn for six hours.",
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  assert.ok(packet.includes("Slate:\nCamp fires burn for six hours."), `unexpected packet:\n${packet}`);
+  assert.ok(!packet.includes("…(cut)"), `short slate must not be clipped:\n${packet}`);
+});
+
+test("Conf46 M3: reject unknown questionId (409) and invalid choice (400) without persisting", async () => {
+  const room = await service.create({
+    title: "Question Validation",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Decide camp setup",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{ section: "Camp", title: "Camp setup", change: "Keep it small", modelsFor: [seatA.label] }],
+    questions: [{ prompt: "How many tents?", choices: ["Two", "Four"] }],
+  });
+  const gen = await call("POST", `rooms/${room.id}/changes/generate`);
+  const rev = revOf(gen.changes);
+  const activeQ = gen.changes.questions[0];
+
+  // Top-level unknown questionId -> 409 conflict with refreshed changes & marks.
+  const unknownTop = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: "not-in-card-set",
+    choice: "Two",
+  });
+  assert.equal(unknownTop.status, 409);
+  assert.ok(unknownTop.changes);
+  assert.ok(unknownTop.marks);
+
+  // Bulk unknown questionId -> 409 conflict.
+  const unknownBulk = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    marks: { questions: { "not-in-card-set": { answer: "nope" } } },
+  });
+  assert.equal(unknownBulk.status, 409);
+
+  // Top-level invalid choice -> 400.
+  const badChoiceTop = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: activeQ.id,
+    choice: "not-a-choice",
+  });
+  assert.equal(badChoiceTop.status, 400);
+
+  // Bulk invalid choice -> 400.
+  const badChoiceBulk = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    marks: { questions: { [activeQ.id]: { choice: "not-a-choice", answer: "Maybe three" } } },
+  });
+  assert.equal(badChoiceBulk.status, 400);
+
+  // Verify nothing invalid was persisted.
+  const afterBad = await call("GET", `rooms/${room.id}/changes`);
+  assert.deepEqual(afterBad.changes.marks.questions, {});
+
+  // Direct mergeChangeMarks ignores unknown questionId and invalid choice when questions list is passed.
+  const merged = mergeChangeMarks(
+    {},
+    {
+      marks: {
+        questions: {
+          "not-in-card-set": { choice: "Two", answer: "ignored" },
+          [activeQ.id]: { choice: "not-a-choice", answer: "kept" },
+        },
+      },
+    },
+    gen.changes.cards,
+    gen.changes.questions,
+  );
+  assert.equal(merged.questions["not-in-card-set"], undefined);
+  assert.equal(merged.questions[activeQ.id].choice, undefined);
+  assert.equal(merged.questions[activeQ.id].answer, "kept");
+
+  // Valid choice saves cleanly.
+  const okChoice = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: activeQ.id,
+    choice: "Four",
+  });
+  assert.equal(okChoice.status, 200);
+  assert.equal(okChoice.marks.questions[activeQ.id].choice, "Four");
 });

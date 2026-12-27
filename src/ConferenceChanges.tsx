@@ -296,6 +296,60 @@ function cardsRevisionOf(state: RoomChangesState | null): string {
   return `${state.generatedAt ?? ""}|${state.source ?? ""}|${ids}`;
 }
 
+function buildPatchForFieldKey(fieldKey: string, currentMarks: OwnerChangeMarks): SaveChangeMarksInput | null {
+  if (fieldKey === "room-note") {
+    return { roomNote: currentMarks.roomNote ?? "" };
+  }
+  if (fieldKey.startsWith("card-mark:")) {
+    const cardId = fieldKey.slice("card-mark:".length);
+    return { cardId, mark: currentMarks.cards[cardId]?.mark ?? null };
+  }
+  if (fieldKey.startsWith("card-note:")) {
+    const cardId = fieldKey.slice("card-note:".length);
+    return { cardId, note: currentMarks.cards[cardId]?.note ?? "" };
+  }
+  if (fieldKey.startsWith("q-choice:")) {
+    const questionId = fieldKey.slice("q-choice:".length);
+    return { questionId, choice: currentMarks.questions[questionId]?.choice ?? null };
+  }
+  if (fieldKey.startsWith("q-answer:")) {
+    const questionId = fieldKey.slice("q-answer:".length);
+    return { questionId, answer: currentMarks.questions[questionId]?.answer ?? "" };
+  }
+  return null;
+}
+
+function canApplyFieldKeyToState(nextChanges: RoomChangesState, fieldKey: string): boolean {
+  if (fieldKey === "room-note") return true;
+  if (fieldKey.startsWith("card-mark:")) {
+    const cardId = fieldKey.slice("card-mark:".length);
+    return nextChanges.cards.some(c => c.id === cardId);
+  }
+  if (fieldKey.startsWith("card-note:")) {
+    const cardId = fieldKey.slice("card-note:".length);
+    return nextChanges.cards.some(c => c.id === cardId);
+  }
+  if (fieldKey.startsWith("q-choice:")) {
+    const questionId = fieldKey.slice("q-choice:".length);
+    return nextChanges.questions.some(q => q.id === questionId);
+  }
+  if (fieldKey.startsWith("q-answer:")) {
+    const questionId = fieldKey.slice("q-answer:".length);
+    return nextChanges.questions.some(q => q.id === questionId);
+  }
+  return false;
+}
+
+function isRecoverableGenerateError(err: unknown): boolean {
+  if (err instanceof ConferenceRequestError) {
+    return err.status === 504 || err.status === 502 || err.status === 408 || err.status === 503;
+  }
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return false;
+  }
+  return err instanceof TypeError || err instanceof SyntaxError;
+}
+
 function normalizeServerMarks(raw?: OwnerChangeMarks): OwnerChangeMarks {
   if (!raw) return EMPTY_MARKS;
   return {
@@ -327,7 +381,8 @@ export function ConferenceChanges({
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const debouncedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
-  const conflictDraftsRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
+  const conflictDraftKeysRef = useRef<Set<string>>(new Set());
+  const recoveryPollRef = useRef(false);
   const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
   const changesRef = useRef<RoomChangesState | null>(null);
@@ -338,8 +393,8 @@ export function ConferenceChanges({
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
 
-  const setConflictDrafts = (next: Map<string, SaveChangeMarksInput>) => {
-    conflictDraftsRef.current = next;
+  const setConflictDraftKeys = (next: Set<string>) => {
+    conflictDraftKeysRef.current = next;
     setConflictDraftCount(next.size);
   };
 
@@ -373,12 +428,6 @@ export function ConferenceChanges({
     return seq;
   };
 
-  const canApplyDraftToState = (nextChanges: RoomChangesState, patch: SaveChangeMarksInput): boolean => {
-    if (patch.cardId !== undefined) return nextChanges.cards.some(c => c.id === patch.cardId);
-    if (patch.questionId !== undefined) return nextChanges.questions.some(q => q.id === patch.questionId);
-    return "roomNote" in patch;
-  };
-
   const isSameCardsRevisionAndFingerprints = (a: RoomChangesState | null, b: RoomChangesState | null): boolean => {
     if (!a || !b) return false;
     const revA = cardsRevisionOf(a);
@@ -396,16 +445,32 @@ export function ConferenceChanges({
   const applyServerState = (
     nextChanges: RoomChangesState,
     conflict?: { message: string; fieldKey: string; seq: number },
+    options?: { preserveConflictDrafts?: boolean },
   ) => {
-    const preservedDrafts: Array<[string, SaveChangeMarksInput]> = [];
+    const prevMarks = marksRef.current;
+    const preservedKeys: string[] = [];
+    const seenPreserved = new Set<string>();
+    const addPreserved = (key: string) => {
+      if (seenPreserved.has(key) || !canApplyFieldKeyToState(nextChanges, key)) return;
+      seenPreserved.add(key);
+      preservedKeys.push(key);
+    };
+
     if (conflict) {
       for (const [key, entry] of dirtyPatchesRef.current.entries()) {
         const isNewerSameField = key === conflict.fieldKey && entry.seq > conflict.seq;
         const isOtherDirtyField = key !== conflict.fieldKey;
         const isPendingDebounced = debouncedPatchesRef.current.has(key);
-        if ((isNewerSameField || isOtherDirtyField || isPendingDebounced) && canApplyDraftToState(nextChanges, entry.patch)) {
-          preservedDrafts.push([key, entry.patch]);
+        if (isNewerSameField || isOtherDirtyField || isPendingDebounced) {
+          addPreserved(key);
         }
+      }
+      for (const key of conflictDraftKeysRef.current) {
+        if (key !== conflict.fieldKey) addPreserved(key);
+      }
+    } else if (options?.preserveConflictDrafts) {
+      for (const key of conflictDraftKeysRef.current) {
+        addPreserved(key);
       }
     }
 
@@ -421,14 +486,16 @@ export function ConferenceChanges({
     if (conflict) failedKeysRef.current.clear();
     const serverMarks = normalizeServerMarks(nextChanges.marks);
     let mergedMarks = serverMarks;
-    const nextConflictDrafts = new Map<string, SaveChangeMarksInput>();
-    for (const [key, patch] of preservedDrafts) {
+    const nextConflictKeys = new Set<string>();
+    for (const key of preservedKeys) {
+      const patch = buildPatchForFieldKey(key, prevMarks);
+      if (!patch) continue;
       mergedMarks = applyMarkPatch(mergedMarks, patch);
       const bumpedSeq = seqMap.get(key) ?? 1;
       dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
-      nextConflictDrafts.set(key, patch);
+      nextConflictKeys.add(key);
     }
-    setConflictDrafts(nextConflictDrafts);
+    setConflictDraftKeys(nextConflictKeys);
     setChangesSynced(nextChanges);
     setMarksSynced(mergedMarks);
     seedSentValues(serverMarks);
@@ -439,10 +506,13 @@ export function ConferenceChanges({
       }
       setSaveState("error");
       setSaveError(
-        preservedDrafts.length > 0
+        nextConflictKeys.size > 0
           ? CONFLICT_DRAFT_MESSAGE
           : conflict.message,
       );
+    } else if (options?.preserveConflictDrafts && nextConflictKeys.size > 0) {
+      setSaveState("error");
+      setSaveError(CONFLICT_DRAFT_MESSAGE);
     }
   };
 
@@ -453,7 +523,8 @@ export function ConferenceChanges({
     fieldSeqRef.current = seqMap;
     failedKeysRef.current.clear();
     dirtyPatchesRef.current.clear();
-    setConflictDrafts(new Map());
+    recoveryPollRef.current = false;
+    setConflictDraftKeys(new Set());
     inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
@@ -520,10 +591,10 @@ export function ConferenceChanges({
         // Ignore stale outcomes so an older save can never clobber a newer edit.
         if (seqMap.get(fieldKey) !== seq) return;
         dirtyPatchesRef.current.delete(fieldKey);
-        if (conflictDraftsRef.current.has(fieldKey)) {
-          const nextConflict = new Map(conflictDraftsRef.current);
+        if (conflictDraftKeysRef.current.has(fieldKey)) {
+          const nextConflict = new Set(conflictDraftKeysRef.current);
           nextConflict.delete(fieldKey);
-          setConflictDrafts(nextConflict);
+          setConflictDraftKeys(nextConflict);
         }
         if (changesRef.current) {
           changesRef.current = {
@@ -545,7 +616,7 @@ export function ConferenceChanges({
         if (failedKeysRef.current.size > 0) {
           setSaveState("error");
           setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
-        } else if (conflictDraftsRef.current.size > 0) {
+        } else if (conflictDraftKeysRef.current.size > 0) {
           setSaveState("error");
           setSaveError(CONFLICT_DRAFT_MESSAGE);
         } else if (inFlightSaveCountRef.current === 0 && timersRef.current.size === 0) {
@@ -621,21 +692,24 @@ export function ConferenceChanges({
   }
 
   function savePreservedChanges() {
-    if (locked || !editsAllowed || conflictDraftsRef.current.size === 0) return;
-    const entries = Array.from(conflictDraftsRef.current.entries());
-    for (const [fieldKey, patch] of entries) {
+    if (locked || !editsAllowed || conflictDraftKeysRef.current.size === 0) return;
+    const keys = Array.from(conflictDraftKeysRef.current);
+    const currentMarks = marksRef.current;
+    for (const fieldKey of keys) {
+      const patch = buildPatchForFieldKey(fieldKey, currentMarks);
+      if (!patch) continue;
       const seq = nextFieldSeq(fieldKey);
       void sendPatchNow(fieldKey, patch, seq);
     }
   }
 
   function discardPreservedChanges() {
-    if (conflictDraftsRef.current.size === 0) return;
+    if (conflictDraftKeysRef.current.size === 0) return;
     for (const timer of timersRef.current.values()) clearTimeout(timer);
     timersRef.current.clear();
     debouncedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
-    setConflictDrafts(new Map());
+    setConflictDraftKeys(new Set());
     failedKeysRef.current.clear();
     const seqMap = getRoomFieldSeq(roomIdRef.current);
     fieldSeqRef.current = seqMap;
@@ -674,31 +748,45 @@ export function ConferenceChanges({
         void conference.getChanges(activeRoomId, abort.signal)
           .then(pollRes => {
             if (abort.signal.aborted) return;
-            applyServerState(pollRes.changes);
+            applyServerState(pollRes.changes, undefined, { preserveConflictDrafts: true });
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
             } else if (pollRes.needsGenerate && pollRes.changes.final === false) {
+              if (recoveryPollRef.current) {
+                recoveryPollRef.current = false;
+                setPollActive(false);
+                setGenerating(false);
+                return;
+              }
               setPollActive(false);
               setGenerating(true);
               void conference.generateChanges(activeRoomId)
                 .then(genRes => {
                   if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
-                  applyServerState(genRes.changes);
+                  recoveryPollRef.current = false;
+                  applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+                  setGenerating(false);
                 })
-                .catch(() => {
-                  /* Plain cards stay read-only; Retry stays available. */
-                })
-                .finally(() => {
-                  if (mountedRef.current && roomIdRef.current === activeRoomId) setGenerating(false);
+                .catch(err => {
+                  if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+                  if (isRecoverableGenerateError(err)) {
+                    recoveryPollRef.current = true;
+                    setGenerating(true);
+                    setPollActive(true);
+                    return;
+                  }
+                  setGenerating(false);
                 });
             } else {
+              recoveryPollRef.current = false;
               setPollActive(false);
               setGenerating(false);
             }
           })
           .catch(() => {
             if (!abort.signal.aborted) {
+              recoveryPollRef.current = false;
               setPollActive(false);
               setGenerating(false);
             }
@@ -742,13 +830,19 @@ export function ConferenceChanges({
           void conference.generateChanges(activeRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted) return;
-              applyServerState(genRes.changes);
+              recoveryPollRef.current = false;
+              applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              setGenerating(false);
             })
-            .catch(() => {
-              /* Plain cards stay read-only; Retry stays available. */
-            })
-            .finally(() => {
-              if (!abort.signal.aborted) setGenerating(false);
+            .catch(err => {
+              if (abort.signal.aborted) return;
+              if (isRecoverableGenerateError(err)) {
+                recoveryPollRef.current = true;
+                setGenerating(true);
+                setPollActive(true);
+                return;
+              }
+              setGenerating(false);
             });
         }
       })
@@ -767,17 +861,24 @@ export function ConferenceChanges({
     if (generating) return;
     setGenerating(true);
     setLoadError("");
-    void conference.generateChanges(room.id)
+    const activeRoomId = roomIdRef.current;
+    void conference.generateChanges(activeRoomId)
       .then(res => {
-        if (!mountedRef.current) return;
-        applyServerState(res.changes);
+        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        recoveryPollRef.current = false;
+        applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        setGenerating(false);
       })
       .catch(err => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (isRecoverableGenerateError(err)) {
+          recoveryPollRef.current = true;
+          setGenerating(true);
+          setPollActive(true);
+          return;
+        }
         setLoadError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (mountedRef.current) setGenerating(false);
+        setGenerating(false);
       });
   }
 

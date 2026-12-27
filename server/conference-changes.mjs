@@ -535,6 +535,97 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   return { today: quote, todayQuote: quote };
 }
 
+const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions|recommendations|plan|next steps/i;
+
+function parsePacketBlocks(packetText) {
+  const text = String(packetText ?? "").replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  const baseline = [];
+  const docs = [];
+  const slate = [];
+  let bucket = null;
+  let sawHeader = false;
+  for (const line of lines) {
+    if (/^Room title:/i.test(line) || /^Lineup legend\b/i.test(line) || /^Room images\b/i.test(line) || /^Completed round replies\b/i.test(line)) {
+      bucket = null;
+      sawHeader = true;
+      continue;
+    }
+    if (/^Baseline context\b/i.test(line)) {
+      bucket = baseline;
+      sawHeader = true;
+      continue;
+    }
+    if (/^Attached docs\b/i.test(line)) {
+      bucket = docs;
+      sawHeader = true;
+      continue;
+    }
+    if (/^Slate:\s*$/i.test(line)) {
+      bucket = slate;
+      sawHeader = true;
+      continue;
+    }
+    if (bucket) bucket.push(line);
+  }
+  return {
+    sawHeader,
+    baseline: baseline.join("\n").trim(),
+    docs: docs.join("\n").trim(),
+    slate: slate.join("\n").trim(),
+  };
+}
+
+function stripProposalSlateSections(rawSlate) {
+  const cleaned = council.stripFrameTags(String(rawSlate ?? "")).replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) return "";
+  const lines = cleaned.split("\n");
+  const kept = [];
+  let skipLevel = 0;
+  for (const line of lines) {
+    const headingMatch = /^(#{1,6})\s+/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      if (skipLevel > 0 && level > skipLevel) {
+        continue;
+      }
+      if (PROPOSAL_HEADING_RE.test(line)) {
+        skipLevel = level;
+        continue;
+      }
+      skipLevel = 0;
+      kept.push(line);
+      continue;
+    }
+    if (skipLevel > 0) continue;
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+
+/**
+ * Build the baseline-only corpus eligible to ground `Today` quotes.
+ * Uses only Baseline context sections and enabled Attached docs from the packet;
+ * if neither is present, falls back to non-proposal Slate text only.
+ */
+export function buildTodayBaselineCorpus(room = {}, packetText = null) {
+  const sourcePacket = packetText ?? buildChangesPacket(room);
+  const parsed = parsePacketBlocks(sourcePacket);
+  if (!parsed.sawHeader) {
+    return stripProposalSlateSections(sourcePacket);
+  }
+  const parts = [];
+  if (parsed.baseline) parts.push(parsed.baseline);
+  if (parsed.docs) parts.push(parsed.docs);
+  if (parts.length > 0) {
+    return parts.join("\n\n");
+  }
+  if (parsed.slate) {
+    return stripProposalSlateSections(parsed.slate);
+  }
+  return "";
+}
+
 /**
  * Strictly parse and validate a model-returned JSON payload for conference change cards.
  * Throws an Error when JSON is invalid, not an object, missing `cards`, or yields zero valid cards.
@@ -561,7 +652,7 @@ export function validateChangesPayload(raw, room = {}, packetText = null) {
   }
 
   const validImageIds = collectRoomImageIds(room);
-  const packetNorm = normPacketForQuotes(packetText ?? buildChangesPacket(room), MAX_EXTRACTOR_PACKET_CHARS);
+  const baselineNorm = normPacketForQuotes(buildTodayBaselineCorpus(room, packetText), MAX_EXTRACTOR_PACKET_CHARS);
   const usedCardIds = new Set();
   const rawIdToCardId = new Map();
   const cards = [];
@@ -576,7 +667,7 @@ export function validateChangesPayload(raw, room = {}, packetText = null) {
     const section = plainLine(sanitizeCardText(item.section, room), MAX_SECTION_LEN) || "Summary";
     const resolvedTitle = title || plainLine(change, 84) || "Change";
     const resolvedChange = change || resolvedTitle;
-    const { today, todayQuote } = groundTodayFromQuote(sanitizeCardText(item.today, room), item.todayQuote, packetNorm);
+    const { today, todayQuote } = groundTodayFromQuote(sanitizeCardText(item.today, room), item.todayQuote, baselineNorm);
     const why = plainText(sanitizeCardText(item.why, room), MAX_WHY_LEN) || "";
     const rawSize = typeof item.size === "string" ? item.size.trim().toUpperCase() : "";
     const size = ALLOWED_SIZES.has(rawSize) ? rawSize : "M";
@@ -763,11 +854,15 @@ function applyCardMarkPatch(target, cardId, patch, cardById) {
   }
 }
 
-function applyQuestionMarkPatch(target, questionId, patch) {
+function applyQuestionMarkPatch(target, questionId, patch, questionById = null) {
   const id = validateMarkId(questionId, "questionId");
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     throw new ChangesError(400, "invalid question answer entry");
   }
+  if (questionById && !questionById.has(id)) {
+    return;
+  }
+  const question = questionById?.get(id) ?? null;
   const next = { ...(target[id] ?? {}) };
   if (patch.choice !== undefined) {
     if (patch.choice === null) {
@@ -777,8 +872,11 @@ function applyQuestionMarkPatch(target, questionId, patch) {
         throw new ChangesError(400, `choice exceeds ${MAX_CHOICE_LEN} characters`);
       }
       const choice = plainLine(patch.choice, MAX_CHOICE_LEN);
-      if (choice) next.choice = choice;
-      else delete next.choice;
+      if (!choice) {
+        delete next.choice;
+      } else if (!question || (Array.isArray(question.choices) && question.choices.includes(choice))) {
+        next.choice = choice;
+      }
     } else {
       throw new ChangesError(400, "choice must be a string");
     }
@@ -806,12 +904,13 @@ function applyQuestionMarkPatch(target, questionId, patch) {
  * Supports `{ cardId, mark, note }`, `{ questionId, choice, answer }`, `{ roomNote }`,
  * and/or bulk `{ marks: { cards, questions, roomNote } }`.
  */
-export function mergeChangeMarks(existing, input, cards = null) {
+export function mergeChangeMarks(existing, input, cards = null, questions = null) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new ChangesError(400, "marks patch must be an object");
   }
   const marks = normalizeMarks(existing);
   const cardById = Array.isArray(cards) ? new Map(cards.filter(c => c?.id).map(c => [c.id, c])) : null;
+  const questionById = Array.isArray(questions) ? new Map(questions.filter(q => q?.id).map(q => [q.id, q])) : null;
   let touched = false;
 
   if (input.marks !== undefined) {
@@ -832,7 +931,7 @@ export function mergeChangeMarks(existing, input, cards = null) {
         throw new ChangesError(400, "marks.questions must be an object");
       }
       for (const [qId, patch] of Object.entries(input.marks.questions)) {
-        applyQuestionMarkPatch(marks.questions, qId, patch);
+        applyQuestionMarkPatch(marks.questions, qId, patch, questionById);
         touched = true;
       }
     }
@@ -847,7 +946,7 @@ export function mergeChangeMarks(existing, input, cards = null) {
     touched = true;
   }
   if (input.questionId !== undefined) {
-    applyQuestionMarkPatch(marks.questions, input.questionId, { choice: input.choice, answer: input.answer });
+    applyQuestionMarkPatch(marks.questions, input.questionId, { choice: input.choice, answer: input.answer }, questionById);
     touched = true;
   }
   if (input.roomNote !== undefined) {
@@ -1151,17 +1250,18 @@ export function buildChangesPacket(room) {
   // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
   const slateRest = slateSplit.rest;
   const docRests = docSplits.filter(d => d.rest);
+  const slateHeader = "Slate:\n";
   const sections = [];
-  if (slateRest) sections.push({ key: "slate", cap: 4500, headerLen: 7, rawLen: slateRest.length });
+  if (slateRest) sections.push({ key: "slate", cap: 4500, headerLen: slateHeader.length, rawLen: slateHeader.length + slateRest.length });
   if (docRests.length) {
     const headerLen = "Attached docs (excerpts):\n".length;
-    const perOverhead = docRests.reduce((sum, d) => sum + d.name.length + 12, 0);
+    const perOverhead = docRests.reduce((sum, d) => sum + `[Doc: ${d.name}]\n`.length, 0) + Math.max(0, docRests.length - 1) * 2;
     const rawDocsLen = docRests.reduce((sum, d) => sum + d.rest.length, 0) + headerLen + perOverhead;
     sections.push({ key: "docs", cap: 3000, headerLen, rawLen: rawDocsLen });
   }
   if (okReplies.length) {
     const headerLen = "Completed round replies (excerpts):\n".length;
-    const perOverhead = okReplies.reduce((sum, r) => sum + seatLabelForReply(r, room).length + 6, 0);
+    const perOverhead = okReplies.reduce((sum, r) => sum + `- ${seatLabelForReply(r, room)}: `.length, 0) + Math.max(0, okReplies.length - 1);
     const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length, 0) + headerLen + perOverhead;
     sections.push({ key: "replies", cap: 2600, headerLen, rawLen: rawRepliesLen });
   }
@@ -1190,10 +1290,9 @@ export function buildChangesPacket(room) {
   }
 
   const slateBudget = allocated.get("slate") ?? 0;
-  if (slateRest && slateBudget > 20) {
-    const header = "Slate:\n";
-    const body = clipForPrompt(slateRest, slateBudget - header.length);
-    if (body) pushBlock(header + body);
+  if (slateRest && slateBudget > slateHeader.length) {
+    const body = clipForPrompt(slateRest, slateBudget - slateHeader.length);
+    if (body) pushBlock(slateHeader + body);
   }
 
   const docsBudget = allocated.get("docs") ?? 0;

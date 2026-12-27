@@ -1109,11 +1109,22 @@ export function createConferenceRoom(opts = {}) {
       }
       const activeChanges = { ...withCardFingerprints(current.changes), final: true };
       const cardById = new Map((activeChanges.cards ?? []).map(c => [c.id, c]));
+      const questionById = new Map((activeChanges.questions ?? []).filter(q => q?.id).map(q => [q.id, q]));
       const conflict = () => {
         throw new ChangesError(409, "Cards changed after you loaded them. Review the updated cards and try again.", {
           changes: activeChanges,
           marks: normalizeMarks(activeChanges.marks),
         });
+      };
+      const validateQuestionChoice = (question, rawChoice) => {
+        if (rawChoice === undefined || rawChoice === null) return;
+        if (typeof rawChoice !== "string") {
+          throw new ChangesError(400, "choice must be a string");
+        }
+        const trimmedChoice = rawChoice.trim();
+        if (trimmedChoice && (!Array.isArray(question.choices) || !question.choices.includes(trimmedChoice))) {
+          throw new ChangesError(400, "choice must match one of the question's options");
+        }
       };
       if (!input || typeof input !== "object" || Array.isArray(input)) {
         throw new ChangesError(400, "marks patch must be an object");
@@ -1134,6 +1145,17 @@ export function createConferenceRoom(opts = {}) {
           }
         }
       }
+      if (input.questionId !== undefined) {
+        if (typeof input.questionId !== "string") {
+          throw new ChangesError(400, "questionId must be a string");
+        }
+        const trimmed = input.questionId.trim();
+        if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed)) {
+          const question = questionById.get(trimmed);
+          if (!question) conflict();
+          validateQuestionChoice(question, input.choice);
+        }
+      }
       if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
         && input.marks.cards && typeof input.marks.cards === "object" && !Array.isArray(input.marks.cards)) {
         for (const [cardId, patch] of Object.entries(input.marks.cards)) {
@@ -1147,7 +1169,19 @@ export function createConferenceRoom(opts = {}) {
           }
         }
       }
-      current.changes.marks = mergeChangeMarks(current.changes.marks, input, activeChanges.cards);
+      if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
+        && input.marks.questions && typeof input.marks.questions === "object" && !Array.isArray(input.marks.questions)) {
+        for (const [qId, patch] of Object.entries(input.marks.questions)) {
+          if (["__proto__", "constructor", "prototype"].includes(qId)) continue;
+          const question = questionById.get(qId);
+          if (!question) conflict();
+          if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+            throw new ChangesError(400, "invalid question answer entry");
+          }
+          validateQuestionChoice(question, patch.choice);
+        }
+      }
+      current.changes.marks = mergeChangeMarks(current.changes.marks, input, activeChanges.cards, activeChanges.questions);
       return current;
     });
     return { marks: saved.changes.marks, changes: { ...withCardFingerprints(saved.changes), final: true } };

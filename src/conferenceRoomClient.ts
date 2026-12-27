@@ -226,7 +226,7 @@ async function request<T>(url: string, method = "GET", body?: object, signal?: A
     method, signal, cache: "no-store",
     ...(body && { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }),
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.ok) {
     throw new ConferenceRequestError(
       response.status,
