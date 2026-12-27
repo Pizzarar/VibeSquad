@@ -379,7 +379,7 @@ test("w26-overview-nav item 2: reload with overview open clears vsOverview so st
     await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage", null, { timeout: 10_000 });
     await page.goBack();
     await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
-    await page.waitForTimeout(150);
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-timeline", null, { timeout: 10_000 });
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Back after reload -> station must not reopen overview");
 
     // Reopening after reload pushes its own overview entry again.
@@ -898,7 +898,7 @@ test("idea-3672: old look restores keyboard focus after Back/Forward and Back to
     { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
   ];
   const checkNotBody = async (page, label) => {
-    await page.waitForTimeout(150);
+    await page.waitForFunction(() => document.activeElement && document.activeElement.tagName !== "BODY", null, { timeout: 3_000 }).catch(() => {});
     const active = await page.evaluate(() => ({
       tag: document.activeElement?.tagName ?? null,
       id: document.activeElement?.id ?? null,

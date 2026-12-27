@@ -143,7 +143,10 @@ export const TRANSIENT_RETRY_PROMPT = "Transient network/API error encountered; 
 // idea-1410 TLS/cert transient tokens (parity-tested with runner/adapters/acp.mjs UPSTREAM_FAILURE_RE and server/hooks/agent-duties.ts TRANSIENT_ERROR):
 // - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
 // - \bEPROTO\b / TLS handshake: exclude permanent cert/CA/version-mismatch errors (idea-1428: unknown CA/authority, cert verify failed, ERR_SSL_WRONG_VERSION_NUMBER)
-const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown (?:ca|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
+const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown\s+(?:ca\b|authority)|cert(?:ificate)?\s+verify\s+failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
+
+// idea-4073: permanent TLS cert/authority errors are checked before every transient rule (googleapis/EOF/reset/no such host can co-occur).
+const PERMANENT_TLS_RE = /unknown\s+(?:ca\b|authority)|certificate\s+verify\s+failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number/i;
 
 export function classifyTransientError(agent: PaseoAgent): {
   retryable: boolean;
@@ -161,6 +164,7 @@ export function classifyTransientError(agent: PaseoAgent): {
     summary,
     retryPrompt: retryable ? TRANSIENT_RETRY_PROMPT : "",
   });
+  if (PERMANENT_TLS_RE.test(raw)) return make("other", false);
   if (/quota|rate.?limit|resource.?exhausted|\b429\b/i.test(raw)) return make("quota", false);
   if (/no such host/i.test(raw)) return make("dns", true);
   if (/ECONNRESET|ETIMEDOUT|socket hang up/i.test(raw)) return make("reset", true);

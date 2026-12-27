@@ -109,3 +109,19 @@ test("line choice is deterministic and rotates", () => {
   assert.equal(blipLine(0), blipLine(BLIP_LINES.length));
   assert.ok(BLIP_LINES.includes(blipLine(NaN)));
 });
+
+test("idea-4073: permanent TLS errors are not transient even with googleapis/EOF/reset/no such host", () => {
+  for (const m of [
+    "Post https://example.googleapis.com/v1: x509: certificate signed by unknown authority",
+    "EOF: x509: unknown CA",
+    "x509: unknown\tCA",
+    "no such host; certificate verify failed",
+    "ECONNRESET: wrong version number",
+  ]) {
+    const c = classifyTransientError({ status: "error", lastError: m });
+    assert.equal(c?.retryable, false, m);
+  }
+  for (const m of ["EOF: unknown cause", "TLS handshake: unknown cause", "TLS handshake timeout"]) {
+    assert.equal(classifyTransientError({ status: "error", lastError: m })?.retryable, true, m);
+  }
+});
