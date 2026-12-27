@@ -14,7 +14,7 @@ const skip = browserSkipReason({ pw, exe });
 
 const DIST_ASSETS = resolve(import.meta.dirname, "../dist/assets");
 const LONG_MSG =
-  "Could not deliver queued message after closing while checking /home/brimblebean/.vibesquad/worktrees/VibeSquad/solid-w39-dropped-banner/very-long-unbroken-segment-name-for-wrapping-check/docs/lanes/solid/artifacts/dropped-queued-message-report.md — please copy and resend once the replacement is online.";
+  "Could not deliver queued message after closing while checking /home/user/.vibesquad/worktrees/VibeSquad/solid-w39-dropped-banner/very-long-unbroken-segment-name-for-wrapping-check/docs/lanes/solid/artifacts/dropped-queued-message-report.md — please copy and resend once the replacement is online.";
 const SECOND_MSG = "Second unsent note kept intact with   exact spacing.";
 
 function readBuiltCss() {
