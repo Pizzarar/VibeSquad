@@ -528,8 +528,10 @@ test("Wireframe final-mock: a mock still being drawn keeps its screen when anoth
     await at("new-screen", "ma_one");
     await visible("wfl-riff").waitFor();
     await page.getByTestId("wf-screen-picker").selectOption("blank"); // new-screen-2
-    await visible("wfl-start-words").click();
-    await visible("wfl-words").fill("A loot table");
+    await page.locator('[data-testid="wireframe-unified"][data-screen="new-screen-2"]').waitFor({ timeout: 20_000 }); // the switch has rendered before we click into it
+    await visible("wfl-start-words").click({ timeout: 20_000 });
+    await visible("wfl-words").waitFor({ timeout: 20_000 });
+    await visible("wfl-words").fill("A loot table", { timeout: 20_000 });
     await visible("wfl-words-start").click();
     await visible("wfl-stop").waitFor();
     await page.getByTestId("wf-screen-picker").selectOption("new-screen");

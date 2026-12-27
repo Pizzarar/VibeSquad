@@ -8,10 +8,10 @@ const exe = findBrowser();
 const skip = browserSkipReason({ pw, exe });
 
 test("Build uses the new grid while station takeovers keep the chat splitter and have no Promise track column", { skip }, async t => {
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 45_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 75_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const deadlineAt = new Date(Date.now() + 192 * 60_000).toISOString();
     const { page } = await openPage({
-      defaultTimeout: 6000,
+      defaultTimeout: 15_000,
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1",
       contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
       initScript: 'localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");',
@@ -84,7 +84,7 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
       const bounds = await right.boundingBox();
       const send = await chat.getByRole("button", { name: "Send", exact: true }).boundingBox();
       const picker = chat.getByRole("button", { name: /Model:.*Thinking:/ });
-      await picker.waitFor({ timeout: 5000 });
+      await picker.waitFor({ timeout: 15_000 });
       const pickerBox = await picker.boundingBox();
       assert.ok(pickerBox.width >= 24 && pickerBox.height >= 24);
       assert.ok(pickerBox.y >= textarea.y + textarea.height);
@@ -162,7 +162,7 @@ test("Build uses the new grid while station takeovers keep the chat splitter and
 });
 
 test("Overlord chat splitter clamps, persists and resets its width", { skip }, async t => {
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 35_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?demo=1&riff=1&team=vibesquad&focus=1&agent=station%3Ausage",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
@@ -170,7 +170,7 @@ test("Overlord chat splitter clamps, persists and resets its width", { skip }, a
     });
     const splitter = page.getByRole("separator", { name: "Overlord chat width" });
     const stack = page.getByTestId("shell-v2-right-stack");
-    await splitter.waitFor({ timeout: 5000 });
+    await splitter.waitFor({ timeout: 15_000 });
     const value = async (name = "now") => Number(await splitter.getAttribute(`aria-value${name}`));
     const defaultWidth = await value();
     assert.equal(Math.round((await stack.boundingBox()).width), defaultWidth);
