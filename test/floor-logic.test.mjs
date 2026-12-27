@@ -1,6 +1,10 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { RunnerBackend, buildReviewVerdictSummary } from "../server/backend/runner-backend.mjs";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
   buildFloorModel,
@@ -1666,4 +1670,201 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
       assert.equal(ub, undefined, `${tc.name}: unexpected unblock item`);
     }
   }
+});
+
+test("round 5 H1: real RunnerBackend.overlay emits reviewVerdict (no lastMessage) and Floor marks branch-only review as Review failed", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r5-verdict-"));
+  const agentsDir = path.join(tmp, "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  try {
+    const revTip = "7dd1e0016c1bb3cda6c86d68ce34bbff3b1a7023";
+    const staleTip = "1111111111111111111111111111111111111111";
+    const writeLog = (id, text) => {
+      fs.writeFileSync(
+        path.join(agentsDir, `${id}.jsonl`),
+        [
+          JSON.stringify({ seq: 1, type: "created", ts: NOW - 20 * 60_000 }),
+          JSON.stringify({ seq: 2, type: "input", ts: NOW - 19 * 60_000, text: "review" }),
+          JSON.stringify({ seq: 3, type: "output", ts: NOW - 15 * 60_000, text }),
+          JSON.stringify({ seq: 4, type: "turn_done", ts: NOW - 15 * 60_000 }),
+        ].join("\n") + "\n",
+      );
+    };
+    writeLog("rn-0e4ec29c62ff", `FAIL 1/2/0 ${revTip}\n\nFound a high bug.`);
+    writeLog("rn-stale", `PASS 0/0/0 ${staleTip}\n\nWrong commit.`);
+    writeLog("rn-unfinished", `PASS 0/0/0 ${revTip}\n\nCONTINUE: check tests`);
+
+    const backend = new RunnerBackend({ client: { home: tmp }, buildPrefix: () => "" });
+    backend.live.known = new Map();
+
+    const rawCalmRev = {
+      id: "rn-0e4ec29c62ff",
+      title: "Solid557 · full-range review of solid-w39-calm-dead-runner",
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-4",
+      cwd: "/tmp/wt",
+      createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+      updatedAt: new Date(NOW - 15 * 60_000).toISOString(),
+      labels: {
+        role: "worker",
+        lane: "core",
+        team: P,
+        profile: "Review",
+        "vs.review-branch": "solid-w39-calm-dead-runner",
+        "vs.review-tip": revTip,
+      },
+    };
+    const overlaid = backend.overlay(rawCalmRev);
+    assert.equal(overlaid.lastMessage, undefined, "idle reviewer roster row must omit lastMessage");
+    assert.deepEqual(overlaid.reviewVerdict, {
+      verdict: "FAIL",
+      high: 1,
+      medium: 2,
+      low: 0,
+      sha: revTip,
+      kind: "code",
+      validForStamp: true,
+    });
+
+    const staleOverlaid = backend.overlay({
+      ...rawCalmRev,
+      id: "rn-stale",
+      labels: { ...rawCalmRev.labels, "vs.review-tip": revTip },
+    });
+    assert.equal(staleOverlaid.lastMessage, undefined);
+    assert.equal(staleOverlaid.reviewVerdict?.validForStamp, false, "mismatched commit must be validForStamp=false");
+
+    const unfinishedOverlaid = backend.overlay({ ...rawCalmRev, id: "rn-unfinished" });
+    assert.equal(unfinishedOverlaid.reviewVerdict, undefined, "CONTINUE: must emit no reviewVerdict");
+
+    assert.equal(buildReviewVerdictSummary({ id: "w1", title: "Builder", labels: { profile: "Implement" } }, `PASS 0/0/0 ${revTip}`), null);
+
+    const status = makeStatus({
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "solid-w39-calm-dead-runner", status: "done", goal: "Solid584 · fix dead runner", feature: "Calm restarts dead-runner guard", branch: "solid-w39-calm-dead-runner", inRunningVersion: false },
+          { id: "m1-todo", status: "todo", goal: "Follow-up cleanup", feature: "Calm restarts dead-runner guard" },
+        ],
+      },
+      history: {
+        generatedAt: NOW,
+        runningVersionState: "checked",
+        units: [
+          { unit: "solid-w39-calm-dead-runner", feature: "Calm restarts dead-runner guard", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        ],
+      },
+    });
+    const oldBuilder = makeAgent("rn-old-builder", {
+      status: "idle",
+      title: "Solid485 · fix dead-runner",
+      createdAt: new Date(NOW - 60 * 60_000).toISOString(),
+      updatedAt: new Date(NOW - 40 * 60_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, profile: "Implement", branch: "solid-w39-calm-dead-runner" },
+    });
+    const m = build({
+      status,
+      views: [makeView([{ id: "core", members: [makeMember(oldBuilder), makeMember(overlaid)] }])],
+    });
+    const tile = m.mapTiles.find(t => t.title === "Calm restarts dead-runner guard");
+    assert.ok(tile, "expected Calm tile");
+    assert.equal(tile.statusText, "Review failed", "tile must show Review failed from reviewVerdict with no lastMessage");
+    const insp = m.inspectors[tile.key];
+    const failedPiece = insp.pieces.find(p => p.key.includes("solid-w39-calm-dead-runner"));
+    assert.ok(failedPiece, "expected failed piece in inspector");
+    assert.equal(failedPiece.displayState, "Review failed", "M1: inspector piece must show Review failed, not raw built");
+    assert.equal(insp.pieces[0].key, failedPiece.key, "M1: failed piece must sort first ahead of planned sibling");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("round 5 H2: verified running units stay Live when history says unknown; known conflicts never show Live", () => {
+  const realIds = [
+    { id: "bug-3852-handoff-caller-check", feature: "Agents cannot force another lead to hand off" },
+    { id: "bug-3849-lead-no-life-cap", feature: "Leads stop handing off" },
+  ];
+  const status = makeStatus({
+    laneFeatureUnits: {
+      [`${P}/bug-chaser`]: [
+        { id: "bug-3852-handoff-caller-check", status: "done", goal: "PASS 0/1/3 Bug744 rn-c2e023e06f5e, vs verdict PASS.", feature: "Agents cannot force another lead to hand off", branch: "bug-3852-handoff-caller-check", codeState: "found", inRunningVersion: true },
+        { id: "bug-3849-lead-no-life-cap", status: "done", goal: "idea-3849: built c03dc1e1e by Bug734 (Gemini).", feature: "Leads stop handing off", branch: "bug-3849-lead-no-life-cap", codeState: "found", inRunningVersion: true },
+        { id: "u-false-unk", status: "done", goal: "Needs restart", feature: "False beats unknown", branch: "u-false-unk", codeState: "found", inRunningVersion: false },
+        { id: "u-conflict", status: "done", goal: "Conflicting booleans", feature: "Conflict never live", branch: "u-conflict", codeState: "found", inRunningVersion: true },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "bug-3852-handoff-caller-check", feature: "Agents cannot force another lead to hand off", writerStartAt: NOW - 90 * 60_000, lastEventAt: NOW - 60 * 60_000, landedAt: NOW - 40 * 60_000, landedSha: null, inRunningVersion: "unknown" },
+        { unit: "bug-3849-lead-no-life-cap", feature: "Leads stop handing off", writerStartAt: NOW - 90 * 60_000, lastEventAt: NOW - 60 * 60_000, landedAt: NOW - 40 * 60_000, landedSha: null, inRunningVersion: "unknown" },
+        { unit: "u-false-unk", feature: "False beats unknown", writerStartAt: NOW - 90 * 60_000, lastEventAt: NOW - 60 * 60_000, landedAt: NOW - 40 * 60_000, landedSha: null, inRunningVersion: "unknown" },
+        { unit: "u-conflict", feature: "Conflict never live", writerStartAt: NOW - 90 * 60_000, lastEventAt: NOW - 60 * 60_000, landedAt: NOW - 40 * 60_000, landedSha: "abc1234", inRunningVersion: false },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "bug-chaser", members: [] }])] });
+  for (const item of realIds) {
+    const tile = m.mapTiles.find(t => t.title === item.feature);
+    assert.ok(tile, `missing tile for ${item.id}`);
+    assert.equal(tile.tone, "live", `${item.id} must stay Live`);
+    assert.equal(tile.isLive, true, `${item.id} isLive`);
+    const inspPiece = m.inspectors[tile.key].pieces[0];
+    assert.equal(inspPiece.displayState, "Live", `${item.id} inspector piece must say Live`);
+    assert.ok(!/rn-[0-9a-f]+|c03dc1e1e|PASS 0\/1\/3/i.test(inspPiece.displayTitle), `${item.id} inspector piece should use clean title, got: ${inspPiece.displayTitle}`);
+  }
+  assert.equal(m.counts.live, 2, "only the 2 verified live units count in Live");
+  assert.equal(m.mapTiles.find(t => t.title === "False beats unknown")?.statusText, "Waiting for restart");
+  assert.equal(m.mapTiles.find(t => t.title === "Conflict never live")?.isLive, false);
+  assert.equal(m.mapTiles.find(t => t.title === "Conflict never live")?.statusText, "Waiting for restart");
+});
+
+test("round 5 M1 & M2: doneNoCode uses plain label with report titles cleaned, and 9 vs.review-branch reviewers show Check 9", () => {
+  const status = makeStatus({
+    laneFeatureUnits: {
+      [`${P}/solid`]: [
+        { id: "u1-shell-guard", status: "done", codeState: "missing", goal: "Landed on origin/master @71b68c4df (live after 752496f27 restart); follow-ups in batch1-followups", feature: "Work through the saved ideas" },
+        { id: "u2-blocked-piece", status: "blocked", goal: "Solid24: nothing else uses the round-cap grant", feature: "Work through the saved ideas" },
+      ],
+    },
+  });
+  const branch = "solid-w39-calm-dead-runner";
+  const revMembers = Array.from({ length: 9 }, (_, i) => makeMember(makeAgent(`rn-calm-${i}`, {
+    status: i === 8 ? "running" : "idle",
+    title: `Solid${500 + i} · full-range review of ${branch}`,
+    createdAt: new Date(NOW - (90 - i * 8) * 60_000).toISOString(),
+    updatedAt: new Date(NOW - (85 - i * 8) * 60_000).toISOString(),
+    labels: {
+      role: "worker",
+      lane: "solid",
+      team: P,
+      profile: "Review",
+      "vs.review-branch": branch,
+      "vs.review-tip": `abcdef${i}000000`,
+    },
+    ...(i < 8 ? { reviewVerdict: { verdict: "FAIL", high: 1, medium: 0, low: 0, sha: `abcdef${i}000000`, kind: "code", validForStamp: true } } : {}),
+  })));
+  const activeBuilder = makeMember(makeAgent("rn-calm-b", {
+    status: "idle",
+    title: `Solid485 · fix ${branch}`,
+    createdAt: new Date(NOW - 100 * 60_000).toISOString(),
+    updatedAt: new Date(NOW - 95 * 60_000).toISOString(),
+    labels: { role: "worker", lane: "solid", team: P, profile: "Implement", branch },
+  }));
+  const m = build({ status, views: [makeView([{ id: "solid", members: [activeBuilder, ...revMembers] }])] });
+
+  const solidTile = m.mapTiles.find(t => t.title === "Work through the saved ideas");
+  assert.ok(solidTile);
+  const pieces = m.inspectors[solidTile.key].pieces;
+  const doneNoCode = pieces.find(p => p.key.includes("u1-shell-guard"));
+  assert.ok(doneNoCode);
+  assert.equal(doneNoCode.displayState, "Marked done, no code recorded");
+  assert.equal(doneNoCode.displayTitle, "U1 shell guard");
+  assert.ok(!pieces.some(p => p.displayState === "doneNoCode"), "must never emit raw doneNoCode");
+
+  const moving = m.moving.find(x => x.checkRound === 9);
+  assert.ok(moving, `expected Check 9 on branch-only reviewers, got: ${JSON.stringify(m.moving.map(x => ({ title: x.title, checkRound: x.checkRound, checkLoopLabel: x.checkLoopLabel })))}`);
+  assert.match(moving.checkLoopLabel ?? "", /^Check 9/);
+  assert.equal(moving.failedChecks, 8, "8 prior reviewVerdict FAILs counted without lastMessage");
 });

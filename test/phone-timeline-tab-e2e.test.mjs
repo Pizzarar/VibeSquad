@@ -802,3 +802,42 @@ test("Ask a second model keeps Timeline sheet and phoneTryViewer intact as a sin
     await page.close();
   });
 });
+
+test("H3 phone Floor: tapping Chat on Moving now card leaves Timeline and opens that worker's chat; Open feature is omitted", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const nowIso = new Date().toISOString();
+    const agents = [
+      ...makeAgents("idle"),
+      {
+        id: "rn-worker-floor-chat",
+        title: "Ui12 · build Floor phone route",
+        status: "running",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        cwd: "/tmp/wt",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastActivityAt: nowIso,
+        lastUserMessageAt: nowIso,
+        activeTurn: { turnId: "t1", startedAt: nowIso },
+        pendingPermissions: [],
+        labels: { team: "alpha", lane: "ui", role: "worker", profile: "Implement", feature: "Phone worker chat" },
+      },
+    ];
+    const { page } = await openRealPhone(openPage, baseUrl, {
+      viewport: { width: 390, height: 844 },
+      agentsPayload: agents,
+    });
+    await page.getByTestId("phone-home").waitFor();
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    await page.getByTestId("phone-floor-shell").waitFor();
+
+    const movingCard = page.locator('[data-testid^="floor-station-"]').first();
+    await movingCard.waitFor({ state: "visible", timeout: 15_000 });
+    await movingCard.getByRole("button", { name: "Chat" }).tap();
+
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "rn-worker-floor-chat");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-floor-shell").count(), 0, "should leave Timeline after tapping Chat");
+  });
+});

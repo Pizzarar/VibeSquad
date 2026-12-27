@@ -1227,6 +1227,11 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       });
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(450);
+      const liveToggle = page.getByTestId("floor-live-group-toggle");
+      if (await liveToggle.isVisible().catch(() => false)) {
+        await liveToggle.click();
+        await page.getByTestId("floor-live-group-grid").waitFor({ state: "visible" });
+      }
       const liveOpacity = await page.locator('.floor-tile.tone-live').first().evaluate((el) => parseFloat(getComputedStyle(el).opacity));
       assert.ok(liveOpacity >= 0.85, `Light theme live tile opacity should be raised for contrast, got ${liveOpacity}`);
       await maybeShot(page, "1920x1080_light.png");

@@ -48,7 +48,7 @@ const readBars = page => page.evaluate(banners => {
   const found = [];
   for (const el of document.body.querySelectorAll("*")) {
     if (found.some(bar => bar.contains(el))) continue;
-    if (el.closest(".mock-win, [aria-hidden='true'], [popover]") || el.querySelector(".mock-win")) continue;
+    if (el.closest(".mock-win, .floor-win, [aria-hidden='true'], [popover]") || el.querySelector(".mock-win, .floor-win")) continue;
     const box = el.getBoundingClientRect();
     if (box.width < innerWidth * 0.6 || box.height < 12 || box.height > 120 || box.bottom <= 0 || box.top >= innerHeight || !visible(el)) continue;
     const css = getComputedStyle(el);
