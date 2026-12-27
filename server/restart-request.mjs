@@ -2129,17 +2129,21 @@ export function createRestartRequestLoop({
     return adm;
   }
   async function releaseDrain(onlyId = null) {
-    if (onlyId) {
+    const live = readLiveCurrent();
+    // If this process holds a drain for a different request than the live one, or the live request is terminal,
+    // clear the HELD drain by its own id (DELETE /drain/request is id-scoped, so clearing A never clears B).
+    const staleHeld = Boolean(drainHeld && (!live || live.id !== drainHeld || TERMINAL.has(live.state)));
+    if (onlyId && !staleHeld) {
       if (drainHeld !== undefined && drainHeld !== onlyId) return;
-      const live = readLiveCurrent();
       if (live && live.id !== onlyId && !TERMINAL.has(live.state)) return;
       if (live && live.id === onlyId && drainHeld === undefined && requestHoldsDrain(live, now())) return;
     }
-    drainGatePending = null;
-    if (!drain || drainHeld === null) return;
+    if (!drain || drainHeld === null) {
+      if (!onlyId || drainGatePending?.id === onlyId) drainGatePending = null;
+      return;
+    }
     let id = drainHeld ?? null;
     if (id === null) {
-      const live = readLiveCurrent();
       if (onlyId) {
         id = onlyId;
       } else if (live && !TERMINAL.has(live.state)) {
@@ -2148,6 +2152,7 @@ export function createRestartRequestLoop({
         id = live?.id ?? null;
       }
     }
+    if (id === null || !drainGatePending || drainGatePending.id === id) drainGatePending = null;
     try { await drain.clear(id); drainHeld = null; } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
   }
   let scanned = null; // { id, at }: the last drained-log scan for this request (in memory: a restarted server rescans once)
@@ -2246,7 +2251,7 @@ export function createRestartRequestLoop({
       await releaseDrain();
       return { state: null, actions: [], unreadable: true };
     }
-    if (!cur || TERMINAL.has(cur.state)) await releaseDrain(cur?.id ?? null);
+    if (!cur || TERMINAL.has(cur.state) || (drainHeld && drainHeld !== cur.id)) await releaseDrain(cur?.id ?? null);
     if (!cur || (TERMINAL.has(cur.state) && cur.notifiedAt)) return { state: cur?.state ?? null, actions: [] };
     if (drainGatePending && drainGatePending.id !== cur.id) drainGatePending = null;
     if (drainGatePending && drainGatePending.id === cur.id && !drainGatePending.exhausted && !activeGatePending(cur.id, now())) {
