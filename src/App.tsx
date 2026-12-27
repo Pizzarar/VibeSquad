@@ -76,7 +76,7 @@ import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomRep
 import { readDarkroomProject } from "./darkroomLogic";
 import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
-import { PhoneCockpit, getPhoneHistoryTab, usePhoneShell, withPhoneTab } from "./PhoneCockpit";
+import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { navigateFromPhoneLayersToUrl, takePhoneLayerReplace, withoutPhoneLayers } from "./phoneBack";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { useSkinAttribute } from "./useSkin";
@@ -2120,15 +2120,13 @@ export function App() {
     const decisionProject = liveScreen === undefined ? currentUrl.decisionProject : liveScreen.decisionProject;
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, view: workspaceView, decisionProject, squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
-    const phoneTab = getPhoneHistoryTab();
-    const baseState = d.replace
+    const nextState = d.replace
       ? history.state ?? null
       : overviewPushState({
           boring: vibe === "boring", agent, slot: screenKeys.slot, lane: screenKeys.lane, workspaceView,
           squadsHome: pinLayout && pinsHome && squadsHome, team: activeTeamId || null,
           currentTeam: currentUrl.team, currentAgent: currentUrl.agent, currentView: currentUrl.view,
         });
-    const nextState = phoneTab ? withPhoneTab(baseState, phoneTab) : baseState;
     if (d.write) history[d.replace ? "replaceState" : "pushState"](nextState, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded, overviewBackTick]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
@@ -2151,14 +2149,12 @@ export function App() {
       decisionProject: liveScreen?.decisionProject,
     }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
-    const phoneTab = getPhoneHistoryTab();
-    const baseState = d.replace
+    const nextState = d.replace
       ? history.state ?? null
       : overviewPushState({
           boring: true, agent, slot: screenKeys.slot, lane: screenKeys.lane, workspaceView,
           team: activeTeamId || null, currentTeam: currentUrl.team, currentAgent: currentUrl.agent, currentView: currentUrl.view,
         });
-    const nextState = phoneTab ? withPhoneTab(baseState, phoneTab) : baseState;
     if (d.write) history[d.replace ? "replaceState" : "pushState"](nextState, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView, overviewBackTick]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
