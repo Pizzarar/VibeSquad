@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   captureDirIdentity,
   createBoundDir,
+  ensureSnapCommonDir,
   findBrowser,
   findRealBrowser,
   hasExplicitUserDataDirArg,
@@ -17,6 +18,7 @@ import {
   isSnapBrowser,
   isSnapHiddenPath,
   isSnapVisibleTmpdir,
+  isValidSnapName,
   needsSnapUserDataDirRewrite,
   removeBoundDir,
   resolveInstalledSnapName,
@@ -212,6 +214,7 @@ export function applySnapSafeTmpdir(
         ? os.tmpdir()
         : env.TMPDIR || (platform === "win32" ? env.TEMP || env.TMP || os.tmpdir() : "/tmp")
     );
+    const snapName = resolveSnapName(target, { platform, env, exists, readHead });
     const dir = snapSafeTmpdir({
       exe: target,
       tmpdir: effectiveTmpdir,
@@ -221,6 +224,7 @@ export function applySnapSafeTmpdir(
       readHead,
       ...(exists ? { exists } : {}),
       ...(snapCommon !== undefined ? { snapCommon } : {}),
+      ...(snapName ? { snapName } : {}),
     });
     if (dir) {
       if (dir === "/tmp") {
@@ -400,7 +404,7 @@ export function isRealSnapChromium(
  * parallel browsers, causing `FATAL nss_util.cc:146 nss_error=-8023`). Preserves PID and CDP pipe fds via `exec`.
  */
 export function buildSnapIsolationWrapper({ isoDir, snapName = "chromium", snapBin = "/usr/bin/snap" }) {
-  const safeSnap = /^[a-z0-9][a-z0-9-]*$/.test(snapName) ? snapName : "chromium";
+  const safeSnap = isValidSnapName(snapName) ? snapName : "chromium";
   return [
     "#!/bin/sh",
     `export VS_ISO_DIR=${shSingleQuote(isoDir)}`,
@@ -478,12 +482,18 @@ export function createBrowserIsolation({
       }
     }
   }
+  const snapName = snap ? resolveSnapName(exe, { platform, env, exists: has, readHead }) : null;
+  if (snap && !snapName) return null;
   let parent = baseDir;
   let validCommon = null;
   let invalidatedTmpdir = false;
   if (!parent) {
     if (snap) {
-      const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists: has }) : snapCommon;
+      const common = snapCommon === undefined
+        ? (exists
+          ? snapCommonDir({ home, platform, exists: has, snapName })
+          : ensureSnapCommonDir({ home, platform, snapName }))
+        : snapCommon;
       validCommon = common ? isRealDirInside(common, home, { home, platform, exists: has }) : null;
       if (validCommon) {
         let tmpParent = isRealDirInside(env.TMPDIR, validCommon, { home, platform, exists: has });
@@ -513,8 +523,6 @@ export function createBrowserIsolation({
     throw new Error(`[browser-env] Refusing to create isolation directory in invalid parent: ${parent}`);
   }
   const isoSubdirNames = ["home", "data", "config", "cache", "user-data"];
-  const snapName = snap ? resolveSnapName(exe, { platform, env, exists: has, readHead }) : null;
-  if (snap && !snapName) return null;
   const createdIso = createBoundDir(parentId, "vs-b-", {
     ...idOpts,
     subdirs: isoSubdirNames,
@@ -600,6 +608,7 @@ export function createBrowserIsolation({
     parentDir: parentId.realPath,
     snapRunDir: snap ? parentId.realPath : null,
     snapCommon: snap ? validCommon : null,
+    snapName: snap ? snapName : null,
     overrideTmpdir,
     home,
     platform,
@@ -885,7 +894,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           : { known: false, valid: true };
         let freshSnapRunDir = iso.overrideTmpdir || null;
         if ((!nodeTmpCheck.valid || !childTmpCheck.valid) && !freshSnapRunDir) {
-          const common = iso.snapCommon ?? snapCommonDir({ home: isoHome, platform: isoPlatform });
+          const common = iso.snapCommon ?? snapCommonDir({ home: isoHome, platform: isoPlatform, ...(iso.snapName ? { snapName: iso.snapName } : {}) });
           if (common) freshSnapRunDir = getProcessSnapRunDir(common, { home: isoHome, platform: isoPlatform });
         }
         const nodeFallback = !nodeTmpCheck.valid ? (freshSnapRunDir || snapTmpFallback) : snapTmpFallback;

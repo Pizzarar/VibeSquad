@@ -7,10 +7,12 @@ import path from "node:path";
 import {
   captureDirIdentity,
   createBoundDir,
+  ensureSnapCommonDir,
   isSnapBrowser,
   isSnapVisibleTmpdir,
   needsSnapUserDataDirRewrite,
   removeBoundDir,
+  resolveInstalledSnapName,
   resolveSnapLaunch,
   SNAP_CDP_PREFIX,
   snapCommonDir,
@@ -27,6 +29,16 @@ if (cmd === "is-snap") {
   process.exit(isSnapBrowser(exe) ? 0 : 1);
 }
 
+if (cmd === "snap-name") {
+  const exe = args[0] || "";
+  const name = resolveInstalledSnapName(exe, {
+    exists: process.env.VS_TEST_SNAP_BIN ? undefined : fs.existsSync,
+  });
+  if (!name) process.exit(1);
+  process.stdout.write(name);
+  process.exit(0);
+}
+
 if (cmd === "snap-launch-info") {
   const exe = args[0] || "";
   const info = resolveSnapLaunch(exe, { env: process.env });
@@ -36,10 +48,10 @@ if (cmd === "snap-launch-info") {
 }
 
 if (cmd === "safe-tmpdir") {
-  const [home = "", rawTmpdir = "", stageDir = ""] = args;
+  const [home = "", rawTmpdir = "", stageDir = "", snapName = "chromium"] = args;
   const curTmp = rawTmpdir || "/tmp";
-  const snapCommon = stageDir || snapCommonDir({ home }) || undefined;
-  const safe = snapSafeTmpdir({ tmpdir: curTmp, home, snap: true, snapCommon });
+  const snapCommon = stageDir || snapCommonDir({ home, snapName }) || undefined;
+  const safe = snapSafeTmpdir({ tmpdir: curTmp, home, snap: true, snapCommon, snapName });
   const visible = isSnapVisibleTmpdir(curTmp, { home });
   if (safe !== null || !visible) {
     if (stageDir) process.stdout.write(stageDir);
@@ -54,16 +66,16 @@ if (cmd === "needs-udd-rewrite") {
 }
 
 if (cmd === "snap-common") {
-  const home = args[0] || "";
-  const common = home ? snapCommonDir({ home }) : null;
+  const [home = "", snapName = "chromium"] = args;
+  const common = home ? ensureSnapCommonDir({ home, snapName }) : null;
   if (!common) process.exit(1);
   process.stdout.write(common);
   process.exit(0);
 }
 
 if (cmd === "sweep-cdp") {
-  const home = args[0] || "";
-  const common = home ? snapCommonDir({ home }) : null;
+  const [home = "", snapName = "chromium"] = args;
+  const common = home ? snapCommonDir({ home, snapName }) : null;
   if (!common) process.exit(0);
   const baseId = captureDirIdentity(common, { home });
   if (!baseId) process.exit(0);
