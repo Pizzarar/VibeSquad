@@ -105,6 +105,18 @@ test("live Conference eligibility controls the preferred and fallback order", as
   assert.deepEqual(none.recommendedSeats, []);
 });
 
+test("idea-3085 L3: a conference-seats recipe without preferred: has no preference", async () => {
+  const skill = { name: "no-pref", trigger: "t", capabilities: ["conference-seats"], body: "b" };
+  const check = (await preflightSkill(skill, {
+    platform: "linux", disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true,
+    usageProviders: [], guestCliVersion: () => "codex-cli 0.177.3",
+  }))["conference-seats"];
+  assert.equal(check.selector, null);
+  assert.deepEqual(check.preferred, { available: false, reason: "no preference" });
+  assert.deepEqual(check.recommendedSeats, check.fallbackSeats);
+  assert.ok(check.recommendedSeats.length > 0, "every available seat is a fallback, none is promoted");
+});
+
 test("CLI lists and shows the recipe with live preflight in one invocation", (t) => {
   function cli(...args) {
     const start = performance.now();

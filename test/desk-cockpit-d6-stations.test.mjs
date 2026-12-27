@@ -120,6 +120,11 @@ test("station takeover keeps attention (no Promise track column), labels concept
       await panel.waitFor();
       assert.equal(await panel.getAttribute("data-looking-at"), "Mock artifact-1");
       assert.equal(new URL(page.url()).searchParams.get("agent"), "wireframe:mock:artifact-1");
+      // idea-3219 M1: the cold-load spot reaches the Ask Overlord draft too, not just the data attribute.
+      await panel.getByRole("button", { name: "Ask Overlord", exact: true }).click();
+      const coldDraft = page.locator("#shell-v2-overlord-chat .composer textarea");
+      await coldDraft.waitFor();
+      assert.match(await coldDraft.inputValue(), /Looking at: Mock artifact-1/);
     } catch (error) {
       t.diagnostic(JSON.stringify({ url: page.url(), selected: await strip.locator("[aria-pressed=true]").allTextContents(),
         panel: (await panel.allTextContents()).map(text => text.slice(0, 300)) }));
