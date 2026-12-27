@@ -1962,7 +1962,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
         .filter(Boolean);
       failover = { from: desiredKey, to: roleCfg.profileName, reason: why.join("; ") || roleCfg.route.softReason || "capped provider skipped" };
     }
-    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover, auto, liftedStockLead: Boolean(roleCfg.liftedStockLead) };
+    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover, auto };
   }
   let profile =
     findProfile(desiredKey, profiles, lane) || findProfile(fallbackProfileName, profiles, lane);

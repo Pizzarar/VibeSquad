@@ -49,11 +49,10 @@ import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 //   caller's v1 profiles list (buildRolesFromProfiles), exactly as P5c did. After migration the legacy profile editor is
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
-import { DEFAULT_PACK_PROFILES, legacyProfileRole } from "./profiles.mjs";
-import { defaultClaudeCoordinatorProfile } from "./coordinator-profiles.mjs";
+import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, isLeadUpgradeProvider, leadRequestOnlyModel, lineageOfModel, modelLineOf, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isModelCap, capBlocksModel, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, lineageOfModel, modelLineOf, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue, isModelCap, capBlocksModel, isWeakestReviewLine, SPATIAL_ROLE_MODELS, UI_PHASE_ROLE_MODELS, isUiPhaseLabel } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -886,48 +885,10 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-function isStockLeadOpusLift({ found, route, profile, ladderNow, profiles, override, prefer, tier, armModel, explicitModel }) {
-  if (found?.key !== "lead" || profile?.role !== "lead" || route?.tier !== "top" || route?.legacy) return false;
-  if (!isLeadUpgradeProvider(route.provider) || override || prefer || tier || armModel || explicitModel) return false;
-  if (route.reasons?.some((r) => r === "explicit" || r === "failover" || r === "all-capped")) return false;
-  const packName = defaultClaudeCoordinatorProfile("lead");
-  const packLead = DEFAULT_PACK_PROFILES.find((x) => x.role === "lead" && x.name.toLowerCase() === packName.toLowerCase());
-  const packModel = String(packLead?.model ?? "").trim();
-  const pickedModel = String(profile.model ?? "").trim().split("/").pop();
-  const topRung = ladderNow?.[route.provider]?.top;
-  if (!packLead || !packModel || topRung?.model !== packModel || pickedModel === packModel || !leadRequestOnlyModel(pickedModel)) return false;
-  const stockRole = buildRolesFromProfiles([]).roles.lead;
-  const r = found.role;
-  const mode = r?.modes?.[route.provider];
-  if (!r || !stockRole || r.name !== stockRole.name || r.tier !== stockRole.tier || r.providersExplicit) return false;
-  if (JSON.stringify(r.providers) !== JSON.stringify(stockRole.providers)) return false;
-  if (r.prompt !== "" && r.prompt !== stockRole.prompt) return false;
-  if (r.mcpExtras?.length) return false;
-  if (r.icon !== undefined && r.icon !== stockRole.icon) return false;
-  if (r.color !== undefined && r.color !== stockRole.color) return false;
-  if (r.brief !== undefined && r.brief !== stockRole.brief) return false;
-  if (!mode || mode.modeId !== packLead.modeId) return false;
-  if (mode.effort !== undefined && mode.effort !== packLead.thinkingOptionId) return false;
-  if (mode.featureValues || mode.prompt !== undefined || mode.mcpExtras !== undefined) return false;
-  if (mode.from !== packLead.name) return false;
-  const savedLead = Array.isArray(profiles) ? profiles.find((x) => String(x?.name ?? "").trim().toLowerCase() === packName.toLowerCase()) : null;
-  if (savedLead) {
-    if (String(savedLead.model ?? "").trim().split("/").pop() !== packModel) return false;
-    if (savedLead.role && savedLead.role !== "lead") return false;
-    if (savedLead.provider && !isLeadUpgradeProvider(savedLead.provider)) return false;
-    if (savedLead.modeId && savedLead.modeId !== packLead.modeId) return false;
-    if (savedLead.thinkingOptionId && savedLead.thinkingOptionId !== packLead.thinkingOptionId) return false;
-    if (savedLead.featureValues || savedLead.mcpExtras?.length) return false;
-    if (savedLead.notes && savedLead.notes !== packLead.notes) return false;
-  }
-  return true;
-}
-
-export function roleSpawnConfig(name, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, uiPhase, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowPair = false, ladder, now = Date.now() } = {}) {
+export function roleSpawnConfig(name, { action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, uiPhase, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, allowPair = false, now = Date.now() } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   const found = roleNameHit(name, roles, { override });
   if (!found) return null;
-  const ladderNow = ladder ?? loadTierLadder();
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
   const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: found.key, now, softThreshold, softThresholds, env });
   // idea-3379 (owner rule ny-4313066e): only tierA-security drops the cross-line / same-family data (the Review waits).
@@ -935,7 +896,7 @@ export function roleSpawnConfig(name, { action, targetBranch, callerTeam, caller
   const hit = roleSpawnProfile(name, {
     action, targetBranch, callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef,
     homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, usageList, now, slots, modality,
-    roles, ladder: ladderNow, prefer, tier, armModel, uiPhase, override, writerFamilies, writersUnresolved, profilesPath, allowPair,
+    roles, prefer, tier, armModel, uiPhase, override, writerFamilies, writersUnresolved, profilesPath, allowPair,
     ...(!independent && { claudeCross, crossLines }),
   });
   if (hit?.refusal) throw hit.refusal;
@@ -949,14 +910,10 @@ export function roleSpawnConfig(name, { action, targetBranch, callerTeam, caller
   }
   if (!hit?.profile) return null;
   const p = hit.profile;
-  const liftedStockLead = !hit.override && isStockLeadOpusLift({
-    found, route: hit.route, profile: p, ladderNow, profiles, override, prefer, tier, armModel, explicitModel: undefined,
-  });
   return {
     profileName: p.name,
     profile: p,
     route: hit.route,
-    ...(liftedStockLead ? { liftedStockLead: true } : {}),
     spawnCfg: {
       provider: p.provider,
       model: p.model,

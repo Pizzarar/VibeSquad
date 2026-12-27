@@ -5863,8 +5863,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         /** P5c: the tier the route resolved to, stamped as the `tier` label below. */
         let stampTier = "";
-        let pendingRouteMetric: string | null = null;
-        let pendingPromptInjectionMetric: { team: string; lane: string; text: string } | null = null;
         // Routing by stakes (PLAN_ROUTING_BY_STAKES R1/R2): applied for the provider the spawn ended up on after
         // failover. An explicit caller model/thinking wins; missing/unknown stakes = normal = profile unchanged.
         {
@@ -6035,7 +6033,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const requestedTier = routeTierOf(requestedProfileName, stakesRaw) || routeTier;
             logProfileMetric(reqLabels, cwd, `spill: source=${spill.source || landedRoute} exclusions=${JSON.stringify(spill.exclusions)} chosen=${landedRoute} tier=${requestedTier} model=${next.model}`, reqAgentId ? [reqAgentId] : []);
           }
-          pendingRouteMetric = routeText;
+          logProfileMetric(reqLabels, cwd, `route: ${routeText}`, reqAgentId ? [reqAgentId] : []);
           // R2 (PLAN_PER_ROLES_LADDER_1125): the reason the spawn SHOWS (`Role · model · reason`: drawer header, spawn_worker
           // result) rides the label as ` why=<reason>` (server/spawn-reason.mjs); the `route:` metric above keeps its fields.
           const why = shownSpawnReason({
@@ -6301,11 +6299,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
           const where = teamOf(envOrReqLabels, cwd);
           if (where) {
-            pendingPromptInjectionMetric = {
-              team: where.team,
-              lane: where.lane,
-              text: `prompt-injection role=${role} provider=${finalProvider} chars=${prefix.length}`,
-            };
+            try {
+              appendLog(where.team, {
+                agent: "plugin",
+                lane: where.lane,
+                type: "metric",
+                text: `prompt-injection role=${role} provider=${finalProvider} chars=${prefix.length}`,
+              });
+            } catch (err) {
+              log(`metric write failed: ${err}`);
+            }
           }
         }
 
@@ -6734,21 +6737,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (routingMode === "off" || (routingMode === "manual-only" && !explicitPick)) {
           const reason = effectiveProviderMode(pool) === routingMode ? "provider-disabled" : "model-disabled";
           throw routingModeRefusal(key, `${pool}/${finalModel}`, reason, routingMode);
-        }
-        if (pendingRouteMetric) {
-          logProfileMetric(reqLabels, cwd, `route: ${pendingRouteMetric}`, reqAgentId ? [reqAgentId] : []);
-        }
-        if (pendingPromptInjectionMetric) {
-          try {
-            appendLog(pendingPromptInjectionMetric.team, {
-              agent: "plugin",
-              lane: pendingPromptInjectionMetric.lane,
-              type: "metric",
-              text: pendingPromptInjectionMetric.text,
-            });
-          } catch (err) {
-            log(`metric write failed: ${err}`);
-          }
         }
         if (!admissionRoleFits(admission)) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
