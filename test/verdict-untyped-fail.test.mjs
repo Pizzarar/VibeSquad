@@ -70,6 +70,10 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "### Verdict: ___FAIL___-closed",
     "### **Verdict**: ***FAIL***-closed",
     "### **Verdict:** ___FAIL___-closed",
+    "### **Verdict:**FAIL_CODE",
+    "**Verdict:**FAIL_CODE",
+    "### __Verdict:__FAIL_CODE",
+    "### *Verdict:*FAIL_CODE",
     "### Verdict: Fail-closed checks",
     "### **Verdict**: Fail-closed checks",
     "FAIL_CODE stays defined",
@@ -178,6 +182,17 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "### ****Verdict**** ****FAIL****",
     "### **Verdict**: ****FAIL****-closed",
     "### **Verdict:** ____FAIL____-closed",
+    // Solid700 H1: colonless Verdict with emphasized FAIL running into counts still blocks.
+    "### Verdict _FAIL_1/0/0 abc1234",
+    "Verdict _FAIL_1/0/0 abc1234",
+    "### Verdict __FAIL__1/0/0 abc1234",
+    "### Verdict **FAIL**1/0/0 abc1234",
+    // Solid700 M1: bold Verdict label closing `**` directly before FAIL / _FAIL_1 / **FAIL** still blocks.
+    "### **Verdict:**FAIL",
+    "**Verdict:**FAIL",
+    "### **Verdict:**_FAIL_1",
+    "### **Verdict:****FAIL**",
+    "### **Verdict:** **FAIL_1**",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
@@ -209,6 +224,11 @@ test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no R
     `### ${starRun}FAIL${spaceRun}x\nPASS 0/1/3 ${TIP}`,
     `### ${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
     `### **Verdict**: ${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}Verdict:${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict ${underRun}FAIL${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict ${starRun}FAIL${starRun}1/0/0 abc1234\nPASS 0/1/3 ${TIP}`,
     `${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
   ];
   const t0 = performance.now();

@@ -137,7 +137,22 @@ const TABLE = [
   ["### ****Verdict**** ****FAIL**** blocks a PASS", "### ****Verdict**** ****FAIL****\nPASS 0/1/3 abc1234", "none"],
   ["### **Verdict**: ****FAIL****-closed blocks a PASS", "### **Verdict**: ****FAIL****-closed\nPASS 0/1/3 abc1234", "none"],
   ["### **Verdict:** ____FAIL____-closed blocks a PASS", "### **Verdict:** ____FAIL____-closed\nPASS 0/1/3 abc1234", "none"],
+  // Solid700 H1: colonless Verdict with emphasized underscore FAIL before counts still blocks.
+  ["### Verdict _FAIL_1/0/0 abc1234 blocks a PASS", "### Verdict _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["Verdict _FAIL_1/0/0 abc1234 blocks a PASS", "Verdict _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["### Verdict __FAIL__1/0/0 abc1234 blocks a PASS", "### Verdict __FAIL__1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["### Verdict **FAIL**1/0/0 abc1234 blocks a PASS", "### Verdict **FAIL**1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  // Solid700 M1: bold Verdict label closing `**` directly before FAIL still blocks, and before FAIL_CODE stays prose.
+  ["### **Verdict:**FAIL blocks a PASS", "### **Verdict:**FAIL\nPASS 0/1/3 abc1234", "none"],
+  ["**Verdict:**FAIL blocks a PASS", "**Verdict:**FAIL\nPASS 0/1/3 abc1234", "none"],
+  ["### **Verdict:**_FAIL_1 blocks a PASS", "### **Verdict:**_FAIL_1\nPASS 0/1/3 abc1234", "none"],
+  ["### **Verdict:****FAIL** blocks a PASS", "### **Verdict:****FAIL**\nPASS 0/1/3 abc1234", "none"],
+  ["### **Verdict:** **FAIL_1** blocks a PASS", "### **Verdict:** **FAIL_1**\nPASS 0/1/3 abc1234", "none"],
   // Exempt compounds and snake_case identifiers stay prose.
+  ["### **Verdict:**FAIL_CODE is prose", "### **Verdict:**FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
+  ["**Verdict:**FAIL_CODE is prose", "**Verdict:**FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
+  ["### __Verdict:__FAIL_CODE is prose", "### __Verdict:__FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
+  ["### *Verdict:*FAIL_CODE is prose", "### *Verdict:*FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
   ["single underscore FAIL hyphen-closed is prose", "_FAIL_-closed\nPASS 0/1/3 abc1234", "pass"],
   ["underscore bold-italic FAIL hyphen-closed is prose", "___FAIL___-closed\nPASS 0/1/3 abc1234", "pass"],
   ["underscore bold FAIL hyphen-closed is prose", "__FAIL__-closed\nPASS 0/1/3 abc1234", "pass"],
