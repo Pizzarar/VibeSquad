@@ -28,7 +28,7 @@ import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTea
 import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestCliVersions, guestModelUnprobed, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
-import { runGuestAcp } from "./guest-acp.mjs";
+import { beforeSendAbortError, checkBeforeSend, runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { CONFERENCE_LAST_QUOTA_FAMILIES, isModelHardDisabled, isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "./provider-failover.mjs";
 import { PROVIDER_ERROR_MAX_CHARS, capProviderOnUpstreamExit, faultMatchesFamily, providerFaultOf } from "./backend/runner-backend.mjs";
@@ -881,7 +881,7 @@ export function guestPromptRefusal(seat, input, capOpts) {
 /** The only text a failed guest CLI run puts in a record: the exit code, never its stderr (idea-2923 M2). */
 export const guestExitError = code => `guest CLI exited with code ${Number.isInteger(code) ? code : "unknown (signal)"}`;
 
-async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch, capOpts, family }) {
+async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch, beforeSend, capOpts, family }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
   // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
@@ -891,6 +891,8 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
   // Round 4 M2: a stop or the run deadline can fire while the probe is awaited. An abort listener added later never fires
   // for an already-aborted signal, so re-check here and again right before the spawn: a cancelled run never launches.
   signal.throwIfAborted();
+  const preStage = checkBeforeSend(beforeSend, signal);
+  if (!preStage.ok) throw beforeSendAbortError(preStage.error);
   if (gate.reason) throw new Error(gate.reason);
   const base = entry.oneShotGuest;
   // Only the proven image spec swaps argv; command, auth files and env stay the text transport's.
@@ -911,6 +913,8 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     writeGuestModelCatalog(spec, home, model);
     if (gate.file && !guestCliUnchanged(gate.file, gate.id)) throw new Error(`unavailable: \`${cmd}\` changed after its version was verified; retry`);
     signal.throwIfAborted();
+    const preSpawn = checkBeforeSend(beforeSend, signal);
+    if (!preSpawn.ok) throw beforeSendAbortError(preSpawn.error);
     child = spawnNoShell(cmd, args, {
       cwd, env: guestEnv(spec, home),
       ...(gate.file ? { resolved: { file: gate.file, args: [] } } : spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
@@ -1002,11 +1006,13 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
   }
 }
 
-async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatch }) {
+async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatch, beforeSend }) {
   if (!fetchImpl && underTestRunner()) throw new Error("refusing real guest HTTP under a test runner");
   const spec = entry.oneShotGuest;
   // Local routes may point at a compatibility endpoint. Native chat lives outside /v1.
   const base = (process.env[entry.baseUrlEnv]?.trim() || entry.defaultBaseUrl).replace(/\/+$/, "").replace(/\/v1$/, "");
+  const preSend = checkBeforeSend(beforeSend, signal);
+  if (!preSend.ok) throw beforeSendAbortError(preSend.error);
   onDispatch();
   const response = await (fetchImpl ?? globalThis.fetch)(base + spec.path, {
     method: "POST", signal, redirect: "error", headers: { "Content-Type": "application/json" },
@@ -1048,7 +1054,7 @@ function raceAbort(promise, signal) {
 
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
  * Success returns raw text and its parserKind for parseGuestOutput. */
-export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId, startedAt } = {}) {
+export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, beforeSend, capOpts, baseHome, teamId, laneId, startedAt } = {}) {
   const started = Date.now();
   // idea-2923 round 5 M1: the deadline covers the cold version probe too. It starts before the seat is warmed (at
   // `startedAt` when a caller already waited on its own warm-up), and a stop or deadline during the warm-up returns
@@ -1084,13 +1090,15 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     kind = entry.oneShotGuest.kind;
     await checkPoolBudget(pool, home(baseHome), seat.model);
     stop.throwIfAborted();
+    const preMeter = checkBeforeSend(beforeSend, stop);
+    if (!preMeter.ok) throw beforeSendAbortError(preMeter.error);
     // Persist before dispatch even for direct callers. A timeout, crash or
     // failed terminal write must leave an unknown charge in the usage fold.
     // Usage recording is separate from dollar-budget enforcement: an acp (sub pool) run is always metered, with no dollar charge.
     if (pool || kind === "acp") meter = startGuestMeter({ teamId, laneId, seat, baseHome });
     const run = kind === "acp" ? runGuestAcp : kind === "cli" ? runGuestCli : runGuestHttp;
     // images/imageSpec are only ever set for a cli seat (getGuestImageSpec requires kind "cli"); acp and http never get them.
-    const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
+    const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch, beforeSend,
       ...(kind === "cli" && { images, imageSpec, capOpts, family }),
       ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, classifyError: raw => classifyGuestQuotaStderr(family, raw), log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
@@ -1117,6 +1125,16 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     // itself failed, the unmatched start still prevents further spending.
     try { meter?.(); } catch { /* keep the original error */ }
     const timedOut = timer.signal.aborted;
+    if (e?.beforeSendAborted) {
+      return {
+        ok: false,
+        dispatched: false,
+        timedOut,
+        cancelled: !timedOut,
+        error: timedOut ? `timed out after ${timeoutMs}ms` : String(e?.message ?? "aborted"),
+        ms: Date.now() - started,
+      };
+    }
     if (!timedOut && e?.errorCode === GUEST_QUOTA_EXHAUSTED_CODE) {
       return {
         ok: false, dispatched, timedOut: false, errorCode: GUEST_QUOTA_EXHAUSTED_CODE, error: GUEST_QUOTA_EXHAUSTED_ERROR,

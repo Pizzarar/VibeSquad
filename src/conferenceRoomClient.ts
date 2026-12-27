@@ -9,6 +9,77 @@ export type Seat = {
 };
 
 export type RoomImage = { id: string; name: string; mime: string; bytes: number; sha256?: string };
+export type ChangeMark = "keep" | "talk" | "cut";
+export type ChangeSize = "S" | "M" | "L";
+export type ChangePicture =
+  | { kind: "swap"; before: string; after: string }
+  | { kind: "steps"; items: string[] }
+  | { kind: "split"; leftLabel: string; leftText: string; rightLabel: string; rightText: string }
+  | { kind: "map"; nodes: string[] }
+  | { kind: "image"; imageId: string; caption?: string };
+
+export type ChangeCard = {
+  id: string;
+  section: string;
+  title: string;
+  today?: string;
+  todayQuote?: string;
+  change: string;
+  why?: string;
+  size?: ChangeSize;
+  fingerprint?: string;
+  modelsFor: string[];
+  modelsAgainst?: string[];
+  split?: boolean;
+  picture?: ChangePicture;
+};
+
+export type ChangeCardSnapshot = {
+  section: string;
+  title: string;
+  today?: string;
+  change: string;
+};
+
+export type ChangeQuestion = {
+  id: string;
+  prompt: string;
+  choices: string[];
+  cardId?: string;
+};
+
+export type OwnerChangeMarks = {
+  cards: Record<string, { mark?: ChangeMark; note?: string; fingerprint?: string; snapshot?: ChangeCardSnapshot }>;
+  questions: Record<string, { choice?: string; answer?: string }>;
+  roomNote?: string;
+  updatedAt?: string;
+};
+
+export type RoomChangesState = {
+  roundId: string | null;
+  sourceRoundId?: string | null;
+  sourceRevision?: string;
+  final?: boolean;
+  generatedAt: string;
+  source: "model" | "fallback";
+  extractorModel?: string;
+  error?: string;
+  cards: ChangeCard[];
+  questions: ChangeQuestion[];
+  marks: OwnerChangeMarks;
+};
+
+export type SaveChangeMarksInput = {
+  cardId?: string;
+  fingerprint?: string;
+  mark?: ChangeMark | null;
+  note?: string;
+  questionId?: string;
+  choice?: string | null;
+  answer?: string;
+  roomNote?: string;
+  cardsRevision?: string;
+};
 /** Set by the server relay: images this seat got, or why it did not. */
 export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
 
@@ -139,13 +210,30 @@ const roomPath = (id: string) => `${roomsPath}/${encodeURIComponent(id)}`;
 const docsPath = (id: string) => `${roomPath(id)}/docs`;
 const docPath = (id: string, docId: string) => `${docsPath(id)}/${encodeURIComponent(docId)}`;
 
+export class ConferenceRequestError extends Error {
+  status: number;
+  data: Record<string, unknown>;
+  constructor(status: number, message: string, data: Record<string, unknown>) {
+    super(message);
+    this.name = "ConferenceRequestError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 async function request<T>(url: string, method = "GET", body?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, {
     method, signal, cache: "no-store",
     ...(body && { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }),
   });
-  const data = await response.json();
-  if (!response.ok || !data.ok) throw new Error(data.error || `Conference request failed (${response.status})`);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) {
+    throw new ConferenceRequestError(
+      response.status,
+      data.error || `Conference request failed (${response.status})`,
+      data && typeof data === "object" ? data : {},
+    );
+  }
   return data;
 }
 
@@ -411,7 +499,14 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
-  graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  graduate: (id: string) =>
+    request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  getChanges: (id: string, signal?: AbortSignal) =>
+    request<{ changes: RoomChangesState; generating?: boolean; needsGenerate?: boolean }>(`${roomPath(id)}/changes`, "GET", undefined, signal),
+  generateChanges: (id: string, signal?: AbortSignal) =>
+    request<{ changes: RoomChangesState }>(`${roomPath(id)}/changes/generate`, "POST", {}, signal),
+  saveChangeMarks: (id: string, patch: SaveChangeMarksInput) =>
+    request<{ marks: OwnerChangeMarks; changes?: RoomChangesState }>(`${roomPath(id)}/changes/marks`, "PATCH", patch),
   toInbox: (id: string, batch?: "first" | "rest") =>
     request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", batch === "rest" ? { batch: "rest" } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),

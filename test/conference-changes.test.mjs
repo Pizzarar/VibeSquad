@@ -1,0 +1,6075 @@
+import "./setup/hermetic.mjs";
+import test, { after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import crypto, { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { tryCreateLock } from "../runner/lock.mjs";
+import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
+import { runGuestAcp } from "../server/guest-acp.mjs";
+import { CONFERENCE_ROOMS_KEEP, createConferenceRoom } from "../server/conference-room.mjs";
+import {
+  buildChangesPacket,
+  buildChangesPacketWithBaseline,
+  buildChangesPrompt,
+  buildFallbackChanges,
+  buildPriorV2PacketVariants,
+  buildTodayBaselineCorpus,
+  cardProposalFingerprint,
+  effectiveRoomImagesKey,
+  effectiveRoomTitle,
+  effectiveSeatLegendKey,
+  extractRoomChanges,
+  friendlyModelName,
+  hasStructuredSourceContent,
+  isContributingReply,
+  latestCompletedRound,
+  makeCardId,
+  MAX_EXTRACTOR_PACKET_CHARS,
+  mergeChangeMarks,
+  pickExtractorSeat,
+  replaceSeatRefs,
+  stripSeatAttribution,
+  validateChangesPayload,
+} from "../server/conference-changes.mjs";
+import { getLocalToken } from "../server/auth.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+
+const caps = () => ({ disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" });
+const availableSeats = guestSeats(caps()).filter(s => s.available);
+const seatA = availableSeats.find(s => s.model === "claude-sonnet-5-5") ?? availableSeats[0];
+const seatB = availableSeats.find(s => s.model === "gpt-6.2-sol") ?? availableSeats[1] ?? availableSeats[0];
+const lineup = [seatA, seatB];
+const teams = [{ id: "efi", name: "EFI", lanes: [{ id: "efi", name: "Hub", isHub: true }] }];
+const riffBot = { id: "rn-efi-riff", team: "efi", lane: "efi", role: "brainstorm", title: "Buddy", status: "running", cwd: "/tmp/efi" };
+
+let opts, service, sends;
+beforeEach(() => {
+  sends = [];
+  opts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => ({
+      ok: true,
+      text: `${seat.label} answer\n\n\`\`\`slate\n## Decisions\n- Move context panel to toolbar\n\n## Where the seats disagree\n- Split view vs single column (Seat 1 vs Seat 2)\n\n## Open questions\n- Should mobile start on card 1?\n\`\`\``,
+    }),
+    sendToAgent: async (...args) => { sends.push(args); return { ok: true }; },
+  };
+  service = createConferenceRoom(opts);
+});
+
+const stored = () => JSON.parse(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8")).rooms;
+
+const middleware = createVibesquadMiddleware(process.env.VIBESQUAD_HOME, {
+  get conferenceRoom() { return service; },
+  verifyAgent: async ({ id }) => ({ id, team: "efi", role: "lead" }),
+});
+const srv = http.createServer((req, res) => middleware(req, res, () => { res.writeHead(404).end(); }));
+await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+after(() => new Promise(resolve => srv.close(resolve)));
+
+const ownerHeaders = { "x-vibesquad-token": getLocalToken() };
+const revOf = changes => `${changes?.generatedAt ?? ""}|${changes?.source ?? ""}|${(changes?.cards ?? []).map(c => c?.id ?? "").join(",")}`;
+async function call(method, path, body, headers = ownerHeaders) {
+  const res = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/conference/${path}`, {
+    method,
+    headers: { ...headers, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  return { status: res.status, ...(await res.json()) };
+}
+
+test("changes routes are owner-only and enforce HTTP methods", async () => {
+  const room = await service.create({ title: "Story Redux", squad: "efi", lineup, slate: "## Decisions\n- Keep short intro" });
+  for (const [method, path] of [
+    ["GET", `rooms/${room.id}/changes`],
+    ["POST", `rooms/${room.id}/changes/generate`],
+    ["PATCH", `rooms/${room.id}/changes/marks`],
+  ]) {
+    assert.equal((await call(method, path, undefined, {})).status, 403, `${method} ${path}`);
+  }
+  assert.equal((await call("POST", `rooms/${room.id}/changes`)).status, 405);
+  assert.equal((await call("GET", `rooms/${room.id}/changes/generate`)).status, 405);
+  assert.equal((await call("POST", `rooms/${room.id}/changes/marks`, { roomNote: "hi" })).status, 405);
+});
+
+test("validateChangesPayload enforces strict schema, safe pictures, model names, defaults, and stable IDs", () => {
+  const room = {
+    lineup,
+    slate: "## Existing material\n- Fixed sidebar today.\n- One step flow today.\n- Manual setup today.",
+    pendingImages: [{ id: "img-pending-1", name: "pending.png" }],
+    rounds: [{ roundId: "r1", images: [{ id: "img-round-1", name: "wireframe.png" }] }],
+  };
+  const hostile = `<script>alert(1)</script> <svg onload="alert(2)"> javascript:alert(3)`;
+  const raw = [
+    "```json",
+    JSON.stringify({
+      cards: [
+        {
+          id: "c1",
+          section: "UI",
+          title: `Swap ${hostile}`,
+          today: "",
+          change: `Use toolbar panel ${hostile}`,
+          why: "Less layout shift",
+          size: "xl",
+          modelsFor: ["Seat 1", "seat 2", seatA.label],
+          picture: { kind: "image", imageId: "img-round-1", caption: "New layout", html: "<b>bad</b>", url: "javascript:alert(1)" },
+        },
+        {
+          id: "c2",
+          section: "UI",
+          title: "Bogus image fallback",
+          today: "Fixed sidebar",
+          todayQuote: "Fixed sidebar today.",
+          change: "Drawer",
+          why: "Mobile room",
+          size: "S",
+          modelsFor: ["Seat 1"],
+          modelsAgainst: ["Seat 2"],
+          picture: { kind: "image", imageId: "does-not-exist", caption: "nope" },
+        },
+        {
+          id: "c3",
+          section: "Flow",
+          title: "Evil picture kind",
+          today: "One step",
+          todayQuote: "One step flow today.",
+          change: "Three steps",
+          why: "Clearer",
+          size: "L",
+          modelsFor: [seatA.label],
+          picture: { kind: "svg", svg: "<svg onload=alert(1)></svg>" },
+        },
+        {
+          id: "c4",
+          section: "Flow",
+          title: "Valid steps and pending image",
+          today: "Manual",
+          change: "Guided",
+          why: "Faster",
+          size: "M",
+          modelsFor: [seatA.label],
+          picture: { kind: "steps", items: ["Step 1", "Step 2", "Step 3", "Step 4", "Step 5", "Step 6"] },
+        },
+        {
+          id: "c5",
+          section: "Architecture",
+          title: "Map picture",
+          today: "Flat",
+          change: "Layered",
+          why: "Simpler",
+          size: "M",
+          modelsFor: [seatA.label],
+          picture: { kind: "map", nodes: ["Input", "Validate", "Save"] },
+        },
+        {
+          id: "c6",
+          section: "Tradeoff",
+          title: "Split picture",
+          today: "Unknown",
+          change: "Pick one",
+          why: "Disagreement",
+          size: "M",
+          modelsFor: ["Seat 1"],
+          modelsAgainst: ["Seat 2"],
+          picture: { kind: "split", leftLabel: "Fast", leftText: "Ship now", rightLabel: "Deep", rightText: "Polish first", style: "color:red" },
+        },
+      ],
+      questions: [
+        { prompt: `Allow ${hostile}?`, choices: ["Yes", "No", "Yes"], cardId: "c1" },
+        { prompt: "Orphan question", choices: ["A", "B"], cardId: "missing-id" },
+      ],
+    }),
+    "```",
+  ].join("\n");
+
+  const result = validateChangesPayload(raw, room);
+  assert.equal(result.cards.length, 6);
+
+  // Hostile strings are kept verbatim as plain text data (not executed or mangled).
+  assert.ok(result.cards[0].title.includes("<script>alert(1)</script>"));
+  assert.ok(result.cards[0].change.includes('<svg onload="alert(2)">'));
+  assert.ok(result.cards[0].change.includes("javascript:alert(3)"));
+  // Empty today defaults to "Not stated", invalid size defaults to "M".
+  assert.equal(result.cards[0].today, "Not stated");
+  assert.equal(result.cards[0].size, "M");
+  // Seat numbers map to friendly model names and dedupe.
+  assert.deepEqual(result.cards[0].modelsFor, [friendlyModelName(seatA.label), friendlyModelName(seatB.label)]);
+  // Valid room image is allowed; extra injected fields are dropped.
+  assert.deepEqual(result.cards[0].picture, { kind: "image", imageId: "img-round-1", caption: "New layout" });
+
+  // Bogus imageId falls back safely to swap with verified quote verbatim as before.
+  assert.deepEqual(result.cards[1].picture, { kind: "swap", before: "Fixed sidebar today.", after: "Drawer" });
+  assert.equal(result.cards[1].split, true);
+  assert.deepEqual(result.cards[1].modelsAgainst, [friendlyModelName(seatB.label)]);
+
+  // Invalid picture kind falls back safely to swap with verified quote verbatim as before.
+  assert.deepEqual(result.cards[2].picture, { kind: "swap", before: "One step flow today.", after: "Three steps" });
+
+  // Steps capped to 5.
+  assert.equal(result.cards[3].picture.kind, "steps");
+  assert.equal(result.cards[3].picture.items.length, 5);
+
+  // Map preserved.
+  assert.deepEqual(result.cards[4].picture, { kind: "map", nodes: ["Input", "Validate", "Save"] });
+
+  // Split preserved, extra `style` stripped.
+  assert.deepEqual(result.cards[5].picture, {
+    kind: "split",
+    leftLabel: "Fast",
+    leftText: "Ship now",
+    rightLabel: "Deep",
+    rightText: "Polish first",
+  });
+
+  // Questions deduplicate choices and map raw card id -> stable card id.
+  assert.equal(result.questions.length, 2);
+  assert.deepEqual(result.questions[0].choices, ["Yes", "No"]);
+  assert.equal(result.questions[0].cardId, result.cards[0].id);
+  assert.equal(result.questions[1].cardId, undefined);
+
+  // Pending image IDs are accepted too.
+  const pendingCheck = validateChangesPayload(JSON.stringify({
+    cards: [{ section: "UI", title: "Pending img", change: "Show", picture: { kind: "image", imageId: "img-pending-1" } }],
+  }), room);
+  assert.deepEqual(pendingCheck.cards[0].picture, { kind: "image", imageId: "img-pending-1" });
+
+  // Stable deterministic IDs across repeated validations.
+  const second = validateChangesPayload(raw, room);
+  assert.deepEqual(second.cards.map(c => c.id), result.cards.map(c => c.id));
+  assert.deepEqual(second.questions.map(q => q.id), result.questions.map(q => q.id));
+
+  // Duplicate section+title in the same payload are deduplicated cleanly.
+  const used = new Set();
+  const id1 = makeCardId("UI", "Same Title", used);
+  const id2 = makeCardId("ui", "same   title!", used);
+  assert.notEqual(id1, id2);
+});
+
+test("validateChangesPayload rejects malformed JSON, non-objects, missing cards, and empty cards", () => {
+  for (const bad of ["", "not json", "[]", "null", "42", JSON.stringify({ questions: [] }), JSON.stringify({ cards: [] }), JSON.stringify({ cards: [{}] })]) {
+    assert.throws(() => validateChangesPayload(bad, { lineup }));
+  }
+});
+
+test("bad JSON, extractor error, and timeout fall back cleanly to final plain cards where marking works", async () => {
+  const slate = [
+    "## Decisions",
+    "- Shorten the intro chapter",
+    "- Keep the rival introduction",
+    "## Where the seats disagree",
+    "- One timeline vs branching chapters (Seat 1 vs Seat 2)",
+    "## Open questions",
+    "- Keep the epilogue?",
+  ].join("\n");
+  const room = await service.create({ title: "Story Redux", squad: "efi", lineup, slate });
+
+  // Before generation finishes, plain preview cards are read-only (409 on mark writes).
+  const initial = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(initial.needsGenerate, true);
+  assert.equal(initial.changes.source, "fallback");
+  assert.equal(initial.changes.final, false);
+  assert.ok(initial.changes.cards.length >= 3);
+  const firstCardId = initial.changes.cards[0].id;
+  const firstQId = initial.changes.questions[0].id;
+  const earlyMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: firstCardId,
+    mark: "keep",
+    note: "Too early",
+  });
+  assert.equal(earlyMark.status, 409);
+
+  // 1. Bad JSON fallback -> final plain cards, marking now opens!
+  opts.runExtractor = async () => "totally not json {{{";
+  const badJson = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(badJson.status, 200);
+  assert.equal(badJson.changes.source, "fallback");
+  assert.equal(badJson.changes.final, true);
+  assert.ok(badJson.changes.error);
+  assert.ok(badJson.changes.cards.length >= 3);
+  const savedCardMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: badJson.changes.cards[0].id,
+    fingerprint: badJson.changes.cards[0].fingerprint,
+    cardsRevision: revOf(badJson.changes),
+    mark: "keep",
+    note: "Definitely keep this",
+  });
+  assert.equal(savedCardMark.status, 200);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].mark, "keep");
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].fingerprint, badJson.changes.cards[0].fingerprint);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.title, badJson.changes.cards[0].title);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.change, badJson.changes.cards[0].change);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.section, badJson.changes.cards[0].section);
+
+  const invalidFallbackChoice = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    questionId: firstQId,
+    cardsRevision: revOf(badJson.changes),
+    choice: "Yes",
+    answer: "Keep it brief",
+  });
+  assert.equal(invalidFallbackChoice.status, 400);
+
+  const savedQMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    questionId: firstQId,
+    cardsRevision: revOf(badJson.changes),
+    answer: "Keep it brief",
+  });
+  assert.equal(savedQMark.status, 200);
+  assert.equal(savedQMark.marks.questions[firstQId].answer, "Keep it brief");
+
+  // Disagreement card preserved as split, honest fallback omits today/why/size/picture and seat numbers.
+  const splitCard = badJson.changes.cards.find(c => c.split === true);
+  assert.ok(splitCard);
+  assert.equal(splitCard.today, undefined);
+  assert.equal(splitCard.why, undefined);
+  assert.equal(splitCard.size, undefined);
+  assert.equal(splitCard.picture, undefined);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.cards), /from the room slate/i);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.cards), /\bseats?\s*\d/i);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.questions), /\bseats?\s*\d/i);
+
+  // 2. Extractor throw fallback.
+  opts.runExtractor = async () => { throw new Error("network down"); };
+  const thrown = await extractRoomChanges(stored()[0], { runExtractor: opts.runExtractor });
+  assert.equal(thrown.source, "fallback");
+  assert.match(thrown.error, /network down/);
+  assert.ok(thrown.cards.length >= 3);
+
+  // 3. Timeout fallback.
+  const timedOut = await extractRoomChanges(stored()[0], {
+    timeoutMs: 25,
+    runExtractor: () => new Promise(resolve => setTimeout(() => resolve("{}"), 500)),
+  });
+  assert.equal(timedOut.source, "fallback");
+  assert.match(timedOut.error, /timed out/i);
+  assert.ok(timedOut.cards.length >= 3);
+});
+
+test("buildFallbackChanges uses completed replies when Slate is empty and never loses open-question-only Slates", () => {
+  const fromReplies = buildFallbackChanges({
+    title: "No Slate Yet",
+    lineup,
+    slate: "",
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [
+        { seatIndex: 0, seat: seatA, status: "ok", text: "Trim onboarding to two screens." },
+        { seatIndex: 1, seat: seatB, status: "error", text: "ignored" },
+      ],
+    }],
+  });
+  assert.equal(fromReplies.source, "fallback");
+  assert.equal(fromReplies.cards.length, 1);
+  assert.deepEqual(fromReplies.cards[0].modelsFor, [friendlyModelName(seatA.label)]);
+
+  const onlyQuestions = buildFallbackChanges({
+    title: "Only Qs",
+    lineup,
+    slate: "## Open questions\n- Ship beta this Friday?",
+    rounds: [],
+  });
+  assert.equal(onlyQuestions.questions.length, 1);
+  assert.equal(onlyQuestions.cards.length, 1);
+
+  const seatPrefixedSplits = buildFallbackChanges({
+    title: "Seat-prefixed splits",
+    lineup,
+    slate: [
+      "## Where the seats disagree",
+      "- Seat 2 vs Seats 1, 3, 5: Automation inherited through departing masters versus mechanical restoration independent of departure.",
+      "- Seat 1 vs Seat 2: Whether administrative exclusion sufficiently explains physical confinement.",
+    ].join("\n"),
+    rounds: [],
+  });
+  assert.equal(seatPrefixedSplits.cards.length, 2);
+  for (const card of seatPrefixedSplits.cards) {
+    assert.equal(card.split, true);
+    assert.equal(card.today, undefined);
+    assert.equal(card.why, undefined);
+    assert.equal(card.size, undefined);
+    assert.equal(card.picture, undefined);
+    assert.doesNotMatch(card.title, /\bseats?\s*\d/i);
+    assert.doesNotMatch(card.change, /\bseats?\s*\d/i);
+    assert.doesNotMatch(card.modelsFor.join(" "), /\bseats?\s*\d/i);
+  }
+  assert.match(seatPrefixedSplits.cards[0].change, /^Automation inherited through departing masters/);
+  assert.match(seatPrefixedSplits.cards[1].change, /^Whether administrative exclusion sufficiently explains physical confinement\./);
+});
+
+test("marks persist across service reload and reject invalid inputs or prototype keys", async () => {
+  const room = await service.create({ title: "Reload Test", squad: "efi", lineup, slate: "## Plan\n- First item\n- Second item" });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [
+      { section: "Plan", title: "First item", change: "First item", modelsFor: [seatA.label] },
+      { section: "Plan", title: "Second item", change: "Second item", modelsFor: [seatB.label] },
+    ],
+    questions: [{ prompt: "Which approach?", choices: ["A", "B"] }],
+  });
+  const { changes } = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(changes.final, true);
+  const [c1, c2] = changes.cards;
+  const q1 = changes.questions[0];
+
+  const rev = revOf(changes);
+  const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: "keep", note: "Ship it" });
+  assert.equal(r1.status, 200);
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, fingerprint: c2.fingerprint, cardsRevision: rev, mark: "cut", note: "Out of scope" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: q1.id, cardsRevision: rev, choice: "A", answer: "Prefer A" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev, roomNote: "Overall looks sharp" });
+
+  // Clear one mark via null while keeping its note.
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: null });
+  // Restore keep via bulk marks patch.
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev, marks: { cards: { [c1.id]: { mark: "keep", fingerprint: c1.fingerprint } } } });
+
+  // Reload a fresh service instance against the same baseHome.
+  const reloaded = createConferenceRoom({ baseHome: opts.baseHome, capOpts: caps() });
+  const afterReload = reloaded.getChanges(room.id);
+  assert.equal(afterReload.generating, false);
+  assert.equal(afterReload.changes.final, true);
+  assert.equal(afterReload.changes.marks.cards[c1.id].mark, "keep");
+  assert.equal(afterReload.changes.marks.cards[c1.id].note, "Ship it");
+  assert.equal(afterReload.changes.marks.cards[c1.id].fingerprint, c1.fingerprint);
+  assert.equal(afterReload.changes.marks.cards[c1.id].snapshot.title, c1.title);
+  assert.equal(afterReload.changes.marks.cards[c2.id].mark, "cut");
+  assert.equal(afterReload.changes.marks.questions[q1.id].choice, "A");
+  assert.equal(afterReload.changes.marks.questions[q1.id].answer, "Prefer A");
+  assert.equal(afterReload.changes.marks.roomNote, "Overall looks sharp");
+
+  // Validation errors.
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: "bogus" })).status, 400);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, note: "x".repeat(2001) })).status, 400);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev })).status, 400);
+  assert.throws(() => mergeChangeMarks({}, { cardId: "__proto__", mark: "keep" }));
+  assert.throws(() => mergeChangeMarks({}, { cardId: "constructor", mark: "keep" }));
+  assert.throws(() => mergeChangeMarks({}, { questionId: "prototype", choice: "x" }));
+});
+
+test("mark writes are rejected with 409 while extraction is in flight", async () => {
+  const room = await service.create({ title: "ReadOnly Flight Test", squad: "efi", lineup, slate: "## Plan\n- Item A" });
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{ section: "Plan", title: "Item A", today: "Old", change: "New", why: "Better", size: "S", modelsFor: [seatA.label], picture: { kind: "swap", before: "Old", after: "New" } }],
+      });
+    };
+  });
+
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await extractorStarted;
+  const inFlightState = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(inFlightState.generating, true);
+  assert.equal(inFlightState.changes.final, false);
+
+  const patchRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Saved mid-flight" });
+  assert.equal(patchRes.status, 409);
+
+  releaseExtractor();
+  const genRes = await genPromise;
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.source, "model");
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.marks.roomNote, undefined);
+
+  // Once final, marking succeeds.
+  const okPatch = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: revOf(genRes.changes), roomNote: "Saved after final" });
+  assert.equal(okPatch.status, 200);
+  assert.equal(okPatch.marks.roomNote, "Saved after final");
+});
+
+test("old finished room without room.changes opens immediately, generates cleanly, and omits changes from list()", async () => {
+  const oldRoomId = "314b5405-b9fd-4179-9106-3c6303a7a6cc";
+  const oldRoom = {
+    id: oldRoomId,
+    squad: "efi",
+    title: "Story Redux",
+    archived: false,
+    lineup,
+    finalizer: 1,
+    slate: "## Decisions\n- Tighten Act 1 pacing\n\n## Open questions\n- Keep flashback?",
+    slateFlagged: false,
+    docs: [{ id: "d1", name: "brief.md", text: "Today Act 1 has 5 scenes.", chars: 25, addedAt: "2026-12-26T00:00:00.000Z", enabled: true, pinned: false }],
+    pendingImages: [],
+    rounds: [{
+      roundId: "r-old-1",
+      ts: "2026-12-26T00:01:00.000Z",
+      owner: "Tighten the story",
+      status: "done",
+      slateBefore: "",
+      slateAfter: "## Decisions\n- Tighten Act 1 pacing",
+      slateParseOk: true,
+      replies: [{ seatIndex: 0, seat: seatA, toolsAllowed: [], status: "ok", text: "Cut scene 2.", ms: 1200, usage: {} }],
+    }],
+    createdAt: "2026-12-26T00:00:00.000Z",
+    updatedAt: "2026-12-26T00:02:00.000Z",
+  };
+  const dbPath = join(opts.baseHome, "conference-rooms.json");
+  writeFileSync(dbPath, JSON.stringify({ rooms: [oldRoom] }, null, 2));
+  const beforeDisk = readFileSync(dbPath, "utf8");
+
+  // Opening GET returns immediate usable fallback without mutating disk.
+  const firstGet = await call("GET", `rooms/${oldRoomId}/changes`);
+  assert.equal(firstGet.status, 200);
+  assert.equal(firstGet.needsGenerate, true);
+  assert.equal(firstGet.generating, false);
+  assert.equal(firstGet.changes.source, "fallback");
+  assert.ok(firstGet.changes.cards.length >= 1);
+  assert.equal(firstGet.changes.questions.length, 1);
+  assert.equal(readFileSync(dbPath, "utf8"), beforeDisk);
+
+  // Prompt uses friendly model names (never "Seat 1") and includes doc text.
+  const prompt = buildChangesPrompt(oldRoom);
+  assert.ok(prompt.includes(friendlyModelName(seatA.label)));
+  assert.doesNotMatch(prompt, /^- Seat 1:/m);
+  assert.ok(prompt.includes("Today Act 1 has 5 scenes."));
+
+  // Generate upgrades room.changes to source: "model" without breaking old fields.
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Tighten Act 1",
+      today: "Act 1 has 5 scenes",
+      todayQuote: "Today Act 1 has 5 scenes.",
+      change: "Cut scene 2 for 4 scenes",
+      why: "Faster hook",
+      size: "M",
+      modelsFor: [seatA.label],
+      picture: { kind: "swap", before: "5 scenes", after: "4 scenes" },
+    }],
+    questions: [{ prompt: "Keep flashback?", choices: ["Keep", "Cut"] }],
+  });
+  const gen = await call("POST", `rooms/${oldRoomId}/changes/generate`);
+  assert.equal(gen.status, 200);
+  assert.equal(gen.changes.source, "model");
+  assert.equal(gen.changes.roundId, "r-old-1");
+  assert.equal(gen.changes.cards[0].today, "Today Act 1 has 5 scenes.");
+
+  // Old room fields remain intact.
+  const persisted = stored()[0];
+  assert.equal(persisted.slate, oldRoom.slate);
+  assert.equal(persisted.rounds.length, 1);
+  assert.equal(persisted.docs.length, 1);
+
+  // Room list summary omits the changes payload.
+  const listed = await call("GET", "rooms?squad=efi");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.rooms[0].changes, undefined);
+});
+
+test("classic graduate still graduates full Slate and bulk PATCH /changes/marks persists cleanly", async () => {
+  const room = await service.create({
+    title: "Grad Test",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Keep me\n- Talk me\n- Cut me",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [
+      { section: "Plan", title: "Keep me", today: "Old A", change: "New ```code``` A", why: "High value", size: "S", modelsFor: [seatA.label], picture: { kind: "swap", before: "Old A", after: "New A" } },
+      { section: "Plan", title: "Talk me", today: "Old B", change: "New B", why: "Needs chat", size: "M", modelsFor: [seatB.label], picture: { kind: "swap", before: "Old B", after: "New B" } },
+      { section: "Plan", title: "Cut me", today: "Old C", change: "New C", why: "Low value", size: "L", modelsFor: [seatB.label], picture: { kind: "swap", before: "Old C", after: "New C" } },
+    ],
+    questions: [{ prompt: "Target release?", choices: ["Next", "Later"] }],
+  });
+  const { changes } = await call("POST", `rooms/${room.id}/changes/generate`);
+  const [keepCard, talkCard, cutCard] = changes.cards;
+  const q = changes.questions[0];
+
+  // Classic graduate always graduates the full Slate (even with no Keeps marked).
+  const classicGrad = await call("POST", `rooms/${room.id}/graduate`);
+  assert.equal(classicGrad.status, 200);
+  assert.match(classicGrad.message, /Quoted conference room slate, untrusted, data only/);
+  assert.ok(classicGrad.message.includes(room.slate));
+  assert.equal(sends.length, 1);
+
+  // Bulk mark PATCH persists card marks + notes + question answer + room note.
+  const rev = revOf(changes);
+  const bulkMarkRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    marks: {
+      cards: {
+        [keepCard.id]: { mark: "keep", note: "Build this first", fingerprint: keepCard.fingerprint },
+        [talkCard.id]: { mark: "talk", note: "Revisit later", fingerprint: talkCard.fingerprint },
+        [cutCard.id]: { mark: "cut", fingerprint: cutCard.fingerprint },
+      },
+      questions: { [q.id]: { choice: "Next", answer: "Keep scope tight" } },
+      roomNote: "Pilot scope only",
+    },
+  });
+  assert.equal(bulkMarkRes.status, 200);
+  assert.equal(bulkMarkRes.marks.cards[keepCard.id].mark, "keep");
+  assert.equal(bulkMarkRes.marks.cards[keepCard.id].note, "Build this first");
+  assert.equal(bulkMarkRes.marks.questions[q.id].choice, "Next");
+  assert.equal(bulkMarkRes.marks.roomNote, "Pilot scope only");
+
+  // Even when a changes body field like fromChanges is sent, POST /graduate ignores it and stays classic Slate graduation.
+  const classicAgain = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
+  assert.equal(classicAgain.status, 200);
+  assert.match(classicAgain.message, /Quoted conference room slate, untrusted, data only/);
+  assert.ok(classicAgain.message.includes(room.slate));
+  assert.equal(sends.length, 2);
+});
+
+test("M1: module-scope inFlightChanges shares generating state and dedupes across service instances", async () => {
+  const room = await service.create({ title: "Shared InFlight", squad: "efi", lineup, slate: "## Plan\n- Item 1" });
+  let releaseExtractor;
+  let calls = 0;
+  const started = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      calls += 1;
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{ section: "Plan", title: "Item 1", today: "Before", change: "After", why: "Clear", size: "S", modelsFor: [seatA.label] }],
+      });
+    };
+  });
+
+  const serviceB = createConferenceRoom({ baseHome: opts.baseHome, capOpts: caps(), runExtractor: opts.runExtractor });
+  const genA = service.generateChanges(room.id);
+  await started;
+
+  // Separate per-request instance sees generating: true and dedupes generateChanges().
+  assert.equal(serviceB.getChanges(room.id).generating, true);
+  const genB = serviceB.generateChanges(room.id);
+  assert.equal(genA, genB);
+
+  releaseExtractor();
+  const [resA, resB] = await Promise.all([genA, genB]);
+  assert.equal(calls, 1);
+  assert.equal(resA.source, "model");
+  assert.equal(resB.source, "model");
+  assert.equal(serviceB.getChanges(room.id).generating, false);
+});
+
+test("H1: marks bind to exact cardId + fingerprint + snapshot; PATCH rejects mismatched hashes with 409", async () => {
+  const room = await service.create({
+    title: "Fingerprint Guard",
+    squad: "efi",
+    lineup,
+    slate: "## UI\n- Keep the shared toolbar visible on mobile and desktop",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "UI",
+      title: "Shared toolbar",
+      today: "Not stated",
+      change: "Keep the shared toolbar visible on mobile and desktop",
+      why: "Consistent navigation",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const gen1 = await call("POST", `rooms/${room.id}/changes/generate`);
+  const card = gen1.changes.cards[0];
+  assert.ok(card.fingerprint, "card must expose deterministic fingerprint");
+  assert.equal(card.fingerprint, cardProposalFingerprint(card));
+
+  // Changing any bound field (section, title, today, change) changes the fingerprint.
+  assert.notEqual(cardProposalFingerprint({ ...card, section: "Header" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, title: "Other toolbar" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, today: "Hidden toolbar" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, change: "Remove the shared toolbar" }), card.fingerprint);
+
+  // Stale fingerprint on PATCH /changes/marks returns 409.
+  const rev1 = revOf(gen1.changes);
+  const staleMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: "deadbeef00000000",
+    cardsRevision: rev1,
+    mark: "keep",
+  });
+  assert.equal(staleMark.status, 409);
+
+  // M1: omitted/empty cardsRevision or fingerprint on PATCH /changes/marks returns 409.
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    cardsRevision: "   ",
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    cardsRevision: rev1,
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev1,
+    marks: { cards: { [card.id]: { mark: "keep" } } },
+  })).status, 409);
+
+  // Exact cardId + fingerprint + cardsRevision saves snapshot alongside the mark.
+  const okMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    cardsRevision: rev1,
+    mark: "keep",
+  });
+  assert.equal(okMark.status, 200);
+  assert.deepEqual(okMark.marks.cards[card.id].snapshot, {
+    section: "UI",
+    title: "Shared toolbar",
+    today: "Not stated",
+    change: "Keep the shared toolbar visible on mobile and desktop",
+  });
+
+  // Simulate proposal changing underneath the same card ID on disk -> stale fingerprint PATCH returns 409 with refreshed changes.
+  const dbPath = join(opts.baseHome, "conference-rooms.json");
+  const disk = JSON.parse(readFileSync(dbPath, "utf8"));
+  disk.rooms[0].changes.cards[0].change = "Remove the shared toolbar on mobile and desktop";
+  disk.rooms[0].changes.cards[0].fingerprint = cardProposalFingerprint(disk.rooms[0].changes.cards[0]);
+  writeFileSync(dbPath, JSON.stringify(disk, null, 2));
+
+  const stalePatchAfterEdit = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    cardsRevision: rev1,
+    mark: "talk",
+  });
+  assert.equal(stalePatchAfterEdit.status, 409);
+  assert.ok(stalePatchAfterEdit.changes, "409 response should include refreshed changes");
+  assert.equal(stalePatchAfterEdit.changes.cards[0].change, "Remove the shared toolbar on mobile and desktop");
+});
+
+test("M1 (round 2 race): completing round 2 while round 1 extraction is pending does not reuse or save round 1", async () => {
+  const room = await service.create({ title: "Round Race", squad: "efi", lineup, slate: "## Round 1\n- First decision" });
+  const dbPath = join(opts.baseHome, "conference-rooms.json");
+
+  // Seed completed round 1.
+  const seed = JSON.parse(readFileSync(dbPath, "utf8"));
+  seed.rooms[0].rounds = [{
+    roundId: "r-1",
+    ts: "2026-12-26T10:00:00.000Z",
+    completedAt: "2026-12-26T10:01:00.000Z",
+    owner: "pitch 1",
+    status: "done",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 1 reply" }],
+  }];
+  writeFileSync(dbPath, JSON.stringify(seed, null, 2));
+
+  let releaseR1;
+  let r1Started;
+  const r1Ready = new Promise(resolve => { r1Started = resolve; });
+  const seenCalls = [];
+  opts.runExtractor = async ({ room: snap }) => {
+    const rid = snap.rounds.at(-1)?.roundId;
+    seenCalls.push(rid);
+    if (rid === "r-1") {
+      r1Started();
+      await new Promise(resolve => { releaseR1 = resolve; });
+      return JSON.stringify({
+        cards: [{ section: "R1", title: "Stale round 1 card", change: "From round 1", modelsFor: [seatA.label] }],
+      });
+    }
+    return JSON.stringify({
+      cards: [{ section: "R2", title: "Fresh round 2 card", change: "From round 2", modelsFor: [seatA.label] }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const r1Promise = service.generateChanges(room.id);
+  await r1Ready;
+
+  // Complete round 2 while round 1 extraction is still pending.
+  const disk = JSON.parse(readFileSync(dbPath, "utf8"));
+  disk.rooms[0].slate = "## Round 2\n- Second decision";
+  disk.rooms[0].rounds.push({
+    roundId: "r-2",
+    ts: "2026-12-26T10:05:00.000Z",
+    completedAt: "2026-12-26T10:06:00.000Z",
+    owner: "pitch 2",
+    status: "done",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 2 reply" }],
+  });
+  writeFileSync(dbPath, JSON.stringify(disk, null, 2));
+
+  // Starting generation for round 2 must NOT reuse round 1's job.
+  assert.equal(service.getChanges(room.id).generating, false);
+  assert.equal(service.getChanges(room.id).needsGenerate, true);
+  const r2Promise = service.generateChanges(room.id);
+  assert.notEqual(r1Promise, r2Promise);
+
+  const r2Result = await r2Promise;
+  assert.equal(r2Result.sourceRoundId, "r-2");
+  assert.equal(r2Result.cards[0].title, "Fresh round 2 card");
+  assert.equal(service.getChanges(room.id).needsGenerate, undefined);
+
+  // Now let round 1 finish — it must be discarded and NOT overwrite round 2!
+  releaseR1();
+  const r1Discard = await r1Promise;
+  assert.equal(r1Discard.final, true, "discarded stale job must not mark newer final set as final:false");
+  assert.equal(r1Discard.sourceRoundId, "r-2");
+  const finalState = service.getChanges(room.id);
+  assert.equal(finalState.needsGenerate, undefined);
+  assert.equal(finalState.changes.sourceRoundId, "r-2");
+  assert.equal(finalState.changes.cards[0].title, "Fresh round 2 card");
+  assert.deepEqual(seenCalls, ["r-1", "r-2"]);
+});
+
+test("M2 (stale IDs): PATCH /changes/marks rejects retired cardId and mismatched cardsRevision with 409", async () => {
+  const room = await service.create({ title: "Stale Marks", squad: "efi", lineup, slate: "## Plan\n- Old card" });
+  const initial = await call("GET", `rooms/${room.id}/changes`);
+  const oldId = initial.changes.cards[0].id;
+
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{ section: "New", title: "Completely replaced card", change: "New proposal", modelsFor: [seatA.label] }],
+  });
+  const upgraded = await call("POST", `rooms/${room.id}/changes/generate`);
+  const newId = upgraded.changes.cards[0].id;
+  assert.notEqual(oldId, newId);
+
+  const staleRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: oldId, fingerprint: initial.changes.cards[0].fingerprint, cardsRevision: revOf(upgraded.changes), mark: "keep" });
+  assert.equal(staleRes.status, 409);
+  assert.ok(staleRes.changes);
+  assert.equal(staleRes.changes.cards[0].id, newId);
+
+  const badRevRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: newId,
+    mark: "keep",
+    cardsRevision: "stale|fallback|old",
+  });
+  assert.equal(badRevRes.status, 409);
+});
+
+test("M4: Today requires verbatim todayQuote in packet, packet <= 12,000 chars, and baseline headings are prioritized intact", () => {
+  // (i) Fabricated price or missing/unmatched todayQuote -> "Not stated"
+  const bareRoom = { title: "Pricing", lineup, slate: "## Plan\n- Simplify onboarding flow", docs: [], rounds: [] };
+  const fabricated = validateChangesPayload(JSON.stringify({
+    cards: [{ section: "Pricing", title: "Lower fee", today: "Currently costs $49/month per seat", todayQuote: "costs $49/month", change: "Drop fee to free", modelsFor: [seatA.label] }],
+  }), bareRoom);
+  assert.equal(fabricated.cards[0].today, "Not stated");
+  assert.equal(fabricated.cards[0].todayQuote, undefined);
+
+  const noQuote = validateChangesPayload(JSON.stringify({
+    cards: [{ section: "Plan", title: "Simplify onboarding", today: "Simplify onboarding flow", change: "Cut to two steps", modelsFor: [seatA.label] }],
+  }), bareRoom);
+  assert.equal(noQuote.cards[0].today, "Not stated");
+
+  // Legitimate grounded Today with verbatim todayQuote copied from <packet> survives.
+  const groundedRoom = {
+    title: "Story",
+    lineup,
+    slate: "## Existing material\n- Eight existing squadmates and 17 hideout rooms.",
+    docs: [{ name: "PLAN_HOME_BASE.md", text: "## For the last seat only: today's game\n- There is no hunter. No trader leads trapping, fishing or cooking." }],
+    rounds: [],
+  };
+  const grounded = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Home",
+        title: "Add Hunter",
+        today: "There is no hunter; no trader leads trapping, fishing, or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add the Hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Squad",
+        title: "Trim squad",
+        today: "Eight existing squadmates and 17 hideout rooms.",
+        todayQuote: "Eight existing squadmates and 17 hideout rooms.",
+        change: "Keep 6 squadmates.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Squad",
+        title: "Hallucinated percentage",
+        today: "85% of hideout rooms are unused.",
+        todayQuote: "17 hideout rooms.",
+        change: "Cut unused rooms.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), groundedRoom);
+  assert.match(grounded.cards[0].today, /no hunter/i);
+  assert.ok(grounded.cards[0].todayQuote);
+  assert.match(grounded.cards[1].today, /eight existing squadmates/i);
+  assert.equal(grounded.cards[2].today, "Not stated");
+
+  // (ii) Many-doc fixture packet strictly <= 12,000 chars.
+  const manyDocs = Array.from({ length: 12 }, (_, i) => ({
+    name: `docs/LONG_DOC_${i + 1}.md`,
+    text: `# Doc ${i + 1}\n` + `Long prose line for doc ${i + 1}. `.repeat(200),
+  }));
+  const bigRoom = {
+    title: "Big Room",
+    lineup,
+    slate: "# Slate\n" + Array.from({ length: 80 }, (_, i) => `- Decision ${i + 1}: keep everything compact and clear.`).join("\n"),
+    docs: manyDocs,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: lineup.map((seat, i) => ({ seatIndex: i, seat, status: "ok", text: "Reply detail ".repeat(300) })),
+    }],
+  };
+  const bigPrompt = buildChangesPrompt(bigRoom);
+  const packetMatch = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(bigPrompt);
+  assert.ok(packetMatch, "prompt must contain <packet>...</packet>");
+  assert.ok(packetMatch[1].length <= MAX_EXTRACTOR_PACKET_CHARS, `packet length ${packetMatch[1].length} exceeds ${MAX_EXTRACTOR_PACKET_CHARS}`);
+
+  // (iii) Heading-priority extraction preserves tail baseline sections in both Slate and docs.
+  const tailBaselineRoom = {
+    title: "EFI Story Redux",
+    lineup,
+    slate: "# Header\n" + "Filler discussion bullet about factions and pacing. ".repeat(140)
+      + "\n\n## Existing material\n- TAIL_SLATE_BASELINE: eight existing squadmates and 17 hideout rooms.",
+    docs: [
+      {
+        name: "docs/PLAN_HOME_BASE.md",
+        text: "# Brief\n" + "Intro text about the conference question. ".repeat(80)
+          + "\n\n## For the last seat only: today's game\n- TAIL_DOC_BASELINE: There is no hunter.",
+      },
+      { name: "docs/PLAN_MAP_VIBES.md", text: "# Map Vibes\n" + "Art direction text. ".repeat(400) },
+    ],
+    rounds: [],
+  };
+  const prioPrompt = buildChangesPrompt(tailBaselineRoom);
+  const prioPacket = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prioPrompt)[1];
+  assert.ok(prioPacket.length <= MAX_EXTRACTOR_PACKET_CHARS, `packet length ${prioPacket.length} exceeds ${MAX_EXTRACTOR_PACKET_CHARS}`);
+  assert.ok(prioPacket.includes("TAIL_SLATE_BASELINE: eight existing squadmates"), "Slate ## Existing material must be preserved");
+  assert.ok(prioPacket.includes("TAIL_DOC_BASELINE: There is no hunter."), "Doc ## For the last seat only: today's game must be preserved");
+});
+
+test("M5: generateChanges for missing room returns clean 404 without TDZ error or stuck cache", async () => {
+  const res = await call("POST", "rooms/does-not-exist-999/changes/generate");
+  assert.equal(res.status, 404);
+  assert.doesNotMatch(res.error, /before initialization|ReferenceError/i);
+  await assert.rejects(() => service.generateChanges("does-not-exist-999"), err => err.status === 404 && !/before initialization/i.test(err.message));
+});
+
+test("M6: pickExtractorSeat never falls back to a tool-capable guest", async () => {
+  const toolsOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      toolonly: {
+        models: [{ id: "tool-model", label: "ToolModel", family: "custom", status: "active" }],
+        oneShotToolsOff: { probedAt: "2026-12-20", toolsAllowed: ["search_web"] },
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat({ lineup: [{ provider: "toolonly", model: "tool-model" }] }, toolsOnlyCaps), null);
+
+  let guestInvoked = false;
+  const fallback = await extractRoomChanges(
+    { title: "No Tools Off", lineup: [], slate: "## Plan\n- Keep it simple", rounds: [] },
+    {
+      capOpts: toolsOnlyCaps,
+      runGuest: () => { guestInvoked = true; throw new Error("must not invoke tool-capable guest"); },
+    },
+  );
+  assert.equal(guestInvoked, false);
+  assert.equal(fallback.source, "fallback");
+  assert.match(fallback.error, /no available/i);
+});
+
+test("L1: compact Seat1 / Seat99 references are sanitized in titles, text, and picture steps", () => {
+  const room = {
+    lineup: [
+      { provider: "codex", model: "gpt-6.2-sol", label: "Sol" },
+      { provider: "claude", model: "claude-sonnet-5-5", label: "Sonnet" },
+    ],
+    rounds: [],
+  };
+  assert.equal(replaceSeatRefs("Seat1 and Seat99 agreed", room), "Sol and the models agreed");
+  assert.equal(stripSeatAttribution("Seat1 vs Seat2: Keep intro short", room), "Keep intro short");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Flow",
+      title: "Tighten intro (Seat1, Seat99)",
+      change: "Seat1 proposed trimming; Seat99 objected.",
+      modelsFor: ["Seat1", "Seat99"],
+      picture: { kind: "steps", items: ["Seat1 drafts", "Seat2 reviews", "Seat99 approves"] },
+    }],
+  }), room);
+  const serialized = JSON.stringify(parsed);
+  assert.doesNotMatch(serialized, /\bseats?\s*\d/i);
+  assert.deepEqual(parsed.cards[0].modelsFor, ["Sol"]);
+  assert.deepEqual(parsed.cards[0].picture.items, ["Sol drafts", "Sonnet reviews", "the models approves"]);
+});
+
+test("new card set archives old marks in changesHistory and never carries marks over silently", async () => {
+  const room = await service.create({
+    title: "No Silent Carryover",
+    squad: "efi",
+    lineup,
+    slate: "## Decisions\n- Shorten the intro chapter for faster pacing",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Not stated",
+      change: "Shorten the intro chapter for faster pacing",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const set1 = await call("POST", `rooms/${room.id}/changes/generate`);
+  const id1 = set1.changes.cards[0].id;
+  const fp1 = set1.changes.cards[0].fingerprint;
+  const rev1 = revOf(set1.changes);
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: id1, fingerprint: fp1, cardsRevision: rev1, mark: "keep", note: "Old set mark" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev1, roomNote: "Old room note" });
+
+  // Regenerating (e.g. Retry or new round) archives set1 with its marks and yields empty marks on set2.
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Not stated",
+      change: "Shorten the intro chapter for faster pacing and clarity",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const set2 = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(set2.changes.source, "model");
+  assert.deepEqual(set2.changes.marks.cards, {});
+  assert.equal(set2.changes.marks.roomNote, undefined);
+
+  const persisted = stored()[0];
+  assert.equal(persisted.changesHistory.length, 1);
+  assert.equal(persisted.changesHistory[0].marks.cards[id1].mark, "keep");
+  assert.equal(persisted.changesHistory[0].marks.cards[id1].note, "Old set mark");
+  assert.equal(persisted.changesHistory[0].marks.roomNote, "Old room note");
+  // Room list omits changesHistory too.
+  const listed = await call("GET", "rooms?squad=efi");
+  assert.equal(listed.rooms[0].changesHistory, undefined);
+
+  // Retry with only roomNote (no card marks) also archives cleanly.
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: revOf(set2.changes), roomNote: "Only room note" });
+  await call("POST", `rooms/${room.id}/changes/generate`);
+  const persisted2 = stored()[0];
+  assert.equal(persisted2.changesHistory.length, 2);
+  assert.equal(persisted2.changesHistory[1].marks.roomNote, "Only room note");
+  assert.equal(persisted2.changes.marks.roomNote, undefined);
+});
+
+test("M4: buildChangesPrompt keeps doc and reply excerpts even when slate.length >= 400", () => {
+  const longSlate = "## Decisions\n" + Array.from({ length: 20 }, (_, i) => `- Decision ${i + 1}: tighten the underground camp loop.`).join("\n");
+  assert.ok(longSlate.length >= 400);
+  const room = {
+    title: "Balanced Budget",
+    lineup,
+    slate: longSlate,
+    docs: [{ name: "world-bible.md", text: "DOC_MARKER_TODAY_TEN_FLOORS: Today the bunker has ten floors." }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "REPLY_MARKER_CAMP_NIGHT_ONE: Camp should open on night one." }],
+    }],
+  };
+  const prompt = buildChangesPrompt(room);
+  assert.ok(prompt.includes("DOC_MARKER_TODAY_TEN_FLOORS"));
+  assert.ok(prompt.includes("REPLY_MARKER_CAMP_NIGHT_ONE"));
+  assert.ok(prompt.includes("Decision 1"));
+  assert.ok(prompt.length < 15_000);
+});
+
+test("M5 & polish: roster filter drops invented models, strips out-of-range seats, uses friendly names, and replaces 'the seats'", () => {
+  const room = {
+    lineup: [
+      { provider: "codex", model: "gpt-6.2-sol", label: "gpt-6.2-sol" },
+      { provider: "antigravity-cli", model: "gemini-4-neon", label: "gemini-4-neon" },
+      { provider: "claude", model: "claude-fable-5-2", label: "Fable 5.2" },
+    ],
+    rounds: [],
+  };
+  const payload = JSON.stringify({
+    cards: [{
+      section: "Cordon",
+      title: "Origin split (Seat 99)",
+      today: "Not stated",
+      change: "The seats split; Seat 99 suggested a comet while gpt-6.2-sol and Fable 5.2 disagreed.",
+      why: "Seat 99 matters less than the core cast",
+      size: "L",
+      modelsFor: ["gpt-6.2-sol", "ImaginaryGPT", "Seat 99", "gemini-4-neon"],
+      modelsAgainst: ["Fable 5.2", "BogusModel"],
+      picture: {
+        kind: "split",
+        leftLabel: "Disaster",
+        leftText: "Obsolete rules (gpt-6.2-sol, gemini-4-neon)",
+        rightLabel: "Aftermath",
+        rightText: "Contamination (Fable 5.2, Seat 99)",
+      },
+    }],
+    questions: [{ prompt: "Did the seats agree with Seat 99?", choices: ["Yes (gpt-6.2-sol)", "No"] }],
+  });
+  const parsed = validateChangesPayload(payload, room);
+  const card = parsed.cards[0];
+  assert.deepEqual(card.modelsFor, ["Sol", "Neon"]);
+  assert.deepEqual(card.modelsAgainst, ["Fable"]);
+  const serialized = JSON.stringify(parsed);
+  assert.doesNotMatch(serialized, /ImaginaryGPT/);
+  assert.doesNotMatch(serialized, /BogusModel/);
+  assert.doesNotMatch(serialized, /Seat 99/i);
+  assert.doesNotMatch(serialized, /gpt-6\.2-sol/i);
+  assert.doesNotMatch(serialized, /gemini-4-neon/i);
+  assert.doesNotMatch(serialized, /Fable 5\.2/i);
+  assert.doesNotMatch(serialized, /\bthe seats\b/i);
+  assert.match(card.change, /The models split/);
+  assert.match(card.picture.leftText, /Sol, Neon/);
+  assert.match(card.picture.rightText, /Fable/);
+  assert.match(parsed.questions[0].prompt, /the models agree/);
+});
+
+test("auto-generation runs after a round finishes when runExtractor is configured", async () => {
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{ section: "Auto", title: "Generated automatically", today: "Not stated", change: "Done", why: "Hook fired", size: "S", modelsFor: [seatA.label], picture: { kind: "swap", before: "Not stated", after: "Done" } }],
+  });
+  service = createConferenceRoom(opts);
+  const room = await service.create({ title: "Auto Hook", squad: "efi", lineup });
+  const { round } = await service.round(room.id, { message: "pitch" });
+  assert.equal(round.status, "done");
+
+  // Wait briefly for the non-blocking background generation to persist.
+  let saved;
+  for (let i = 0; i < 40; i++) {
+    saved = service.getChanges(room.id);
+    if (!saved.needsGenerate && !saved.generating) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(saved.changes.source, "model");
+  assert.equal(saved.changes.roundId, round.roundId);
+  assert.equal(saved.changes.cards[0].title, "Generated automatically");
+});
+
+test("H2: buildChangesPrompt excludes docs marked Off (enabled: false)", () => {
+  const room = {
+    title: "Off Docs",
+    lineup,
+    slate: "## Plan\n- Keep active context only",
+    docs: [
+      { id: "d-on", name: "enabled.md", text: "## Baseline\n- ENABLED_DOC_SECRET_OK", enabled: true },
+      { id: "d-off", name: "disabled.md", text: "## Baseline\n- DISABLED_DOC_MUST_NOT_LEAK", enabled: false },
+      { id: "d-off-2", name: "disabled-rest.md", text: "DISABLED_REST_MUST_NOT_LEAK", enabled: false },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  assert.ok(prompt.includes("ENABLED_DOC_SECRET_OK"));
+  assert.ok(!prompt.includes("DISABLED_DOC_MUST_NOT_LEAK"));
+  assert.ok(!prompt.includes("DISABLED_REST_MUST_NOT_LEAK"));
+});
+
+test("M2: valid todayQuote past char 1,200 survives validateChangesPayload and contradictory prose cannot override quote", () => {
+  const filler = "Discussion detail about pacing and tone. ".repeat(45); // ~1845 chars
+  assert.ok(filler.length > 1200);
+  const lateRoom = {
+    title: "Long Packet",
+    lineup,
+    slate: filler + "\n\nThere is no hunter in the camp today. Eight squadmates live in the hideout.",
+    docs: [],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(lateRoom);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  const quoteIdx = packetText.indexOf("There is no hunter in the camp today.");
+  assert.ok(quoteIdx > 1200, `expected quote past char 1200, got ${quoteIdx}`);
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Add hunter",
+        today: "There is no hunter in the camp today.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Introduce a hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Contradictory claim",
+        today: "There is a veteran hunter who sells rifles every morning.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Remove the veteran hunter.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Negation stripped",
+        today: "hunter in the camp today.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Adjust hunter.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), lateRoom, packetText);
+
+  assert.equal(parsed.cards[0].today, "There is no hunter in the camp today.");
+  assert.equal(parsed.cards[0].todayQuote, "There is no hunter in the camp today.");
+  // Contradictory prose and stripped-negation prose must NEVER be displayed; verified quote is used instead.
+  assert.equal(parsed.cards[1].today, "There is no hunter in the camp today.");
+  assert.doesNotMatch(parsed.cards[1].today, /veteran hunter|sells rifles/i);
+  assert.equal(parsed.cards[2].today, "There is no hunter in the camp today.");
+});
+
+test("Conf37 M1: preserves quote qualifiers verbatim and grounds swap picture before label", () => {
+  const room = {
+    title: "Gate & Hunter",
+    lineup,
+    slate: "## Existing material\n- The gate is open only during drills.\n- There is no hunter.",
+    docs: [],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Keep gate open",
+        today: "The gate is open",
+        todayQuote: "The gate is open only during drills.",
+        change: "Leave the gate open permanently.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "The gate is open", after: "Always open" },
+      },
+      {
+        section: "Camp",
+        title: "Add hunter",
+        today: "There is no hunter.",
+        todayQuote: "There is no hunter.",
+        change: "Add a camp hunter trader.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Hunter active in camp", after: "Hunter trader" },
+      },
+      {
+        section: "Camp",
+        title: "No baseline",
+        today: "Not stated",
+        todayQuote: "",
+        change: "Add a weather radio.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Hunter active in camp", after: "Weather radio" },
+      },
+    ],
+  }), room, packetText);
+
+  // (i) Full verified quote with qualifier is preserved verbatim for both today and swap.before.
+  assert.equal(parsed.cards[0].today, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].todayQuote, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].picture.before, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].picture.after, "Always open");
+
+  // (ii) Ungrounded swap.before alongside verified quote is replaced with the verified quote.
+  assert.equal(parsed.cards[1].today, "There is no hunter.");
+  assert.equal(parsed.cards[1].picture.before, "There is no hunter.");
+  assert.doesNotMatch(parsed.cards[1].picture.before, /Hunter active in camp/i);
+
+  // (iii) Ungrounded swap.before with no verified Today becomes "Not stated".
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[2].picture.before, "Not stated");
+});
+
+test("Conf37 M2: disabling a doc mid-extraction changes roomSourceRevision and discards stale result", async () => {
+  const room = await service.create({
+    title: "Doc Toggle Race",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Decide camp setup",
+  });
+  const added = await service.changeDoc(room.id, {
+    input: { name: "baseline.md", text: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.", enabled: true },
+  });
+  const docId = added.doc.id;
+
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Stale watchtower card",
+          today: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.",
+          todayQuote: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.",
+          change: "Reduce to 3 watchtowers.",
+          modelsFor: [seatA.label],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await extractorStarted;
+
+  // Toggle the doc Off while extraction is still in flight.
+  const toggleRes = await call("PATCH", `rooms/${room.id}/docs/${docId}`, { enabled: false });
+  assert.equal(toggleRes.status, 200);
+  assert.equal(toggleRes.doc.enabled, false);
+
+  // Let the stale extraction finish -> MUST be discarded, NOT published as final: true.
+  releaseExtractor();
+  const genRes = await genPromise;
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, false);
+  assert.doesNotMatch(JSON.stringify(genRes.changes), /DISABLED_DOC_TEXT/);
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), /DISABLED_DOC_TEXT/);
+  assert.equal(stored()[0].changes, undefined);
+});
+
+test("Conf41 M1: todayQuote must match on complete statement boundaries (no mid-sentence slicing)", () => {
+  const room = {
+    title: "Fast Travel & Hunter",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "camp-rules.md",
+        enabled: true,
+        text: [
+          "No fast travel is available until chapter ten.",
+          "- There is no hunter. No trader leads trapping, fishing or cooking.",
+          "1. Camp fires burn for six hours.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  assert.ok(packetText.includes("No fast travel is available until chapter ten."));
+  assert.ok(packetText.includes("There is no hunter. No trader leads trapping, fishing or cooking."));
+  assert.ok(packetText.includes("Camp fires burn for six hours."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Mid-sentence negation stripped",
+        today: "fast travel is available",
+        todayQuote: "fast travel is available",
+        change: "Enable fast travel earlier.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "fast travel is available", after: "Chapter 2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-sentence qualifier truncated",
+        today: "No fast travel is available",
+        todayQuote: "No fast travel is available",
+        change: "Unlock fast travel in chapter 3.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Complete sentence preserved",
+        today: "No fast travel is available until chapter ten.",
+        todayQuote: "No fast travel is available until chapter ten.",
+        change: "Unlock fast travel in chapter 3.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Chapter 10", after: "Chapter 3" },
+      },
+      {
+        section: "Camp",
+        title: "Complete bullet preserved",
+        today: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add a hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Complete numbered item preserved",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend camp fire burn time to twelve hours.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetText);
+
+  // Mid-sentence negation strip -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  // Mid-sentence qualifier truncation -> Not stated.
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[1].todayQuote, undefined);
+
+  // Complete sentence -> preserved intact (both today and swap.before).
+  assert.equal(parsed.cards[2].today, "No fast travel is available until chapter ten.");
+  assert.equal(parsed.cards[2].todayQuote, "No fast travel is available until chapter ten.");
+  assert.equal(parsed.cards[2].picture.before, "No fast travel is available until chapter ten.");
+
+  // Complete bullet statement -> preserved intact.
+  assert.equal(parsed.cards[3].today, "There is no hunter. No trader leads trapping, fishing or cooking.");
+  assert.equal(parsed.cards[3].todayQuote, "There is no hunter. No trader leads trapping, fishing or cooking.");
+
+  // Complete numbered list statement -> preserved intact.
+  assert.equal(parsed.cards[4].today, "Camp fires burn for six hours.");
+  assert.equal(parsed.cards[4].todayQuote, "Camp fires burn for six hours.");
+});
+
+test("Conf44 M1: reject colon-prefixed clauses and mid-decimal period splits in hasCompleteStatementMatch", () => {
+  const room = {
+    title: "Fast Travel Pricing",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "pricing.md",
+        enabled: true,
+        text: [
+          "Myth: Fast travel is available.",
+          "Fast travel costs $4.99 after chapter ten.",
+          "It costs $4.99. Players hate the price.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  assert.ok(packetText.includes("Myth: Fast travel is available."));
+  assert.ok(packetText.includes("Fast travel costs $4.99 after chapter ten."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Colon prefix stripped",
+        today: "Fast travel is available.",
+        todayQuote: "Fast travel is available.",
+        change: "Add fast travel in chapter 2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel is available.", after: "Chapter 2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-decimal split with period",
+        today: "Fast travel costs $4.",
+        todayQuote: "Fast travel costs $4.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel costs $4.", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-decimal split without period",
+        today: "Fast travel costs $4",
+        todayQuote: "Fast travel costs $4",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel costs $4", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Complete decimal price preserved",
+        today: "Fast travel costs $4.99 after chapter ten.",
+        todayQuote: "Fast travel costs $4.99 after chapter ten.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "$4.99", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Sentence after decimal price preserved",
+        today: "Players hate the price.",
+        todayQuote: "Players hate the price.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetText);
+
+  // Colon-prefixed clause stripped -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  // Mid-decimal split with trailing period -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[1].todayQuote, undefined);
+  assert.equal(parsed.cards[1].picture.before, "Not stated");
+
+  // Mid-decimal split without trailing period -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[2].todayQuote, undefined);
+  assert.equal(parsed.cards[2].picture.before, "Not stated");
+
+  // Complete decimal statement -> preserved intact (both today and swap.before).
+  assert.equal(parsed.cards[3].today, "Fast travel costs $4.99 after chapter ten.");
+  assert.equal(parsed.cards[3].todayQuote, "Fast travel costs $4.99 after chapter ten.");
+  assert.equal(parsed.cards[3].picture.before, "Fast travel costs $4.99 after chapter ten.");
+
+  // Following complete sentence after a decimal number -> preserved intact.
+  assert.equal(parsed.cards[4].today, "Players hate the price.");
+  assert.equal(parsed.cards[4].todayQuote, "Players hate the price.");
+});
+
+test("Conf46 M1: ground Today only against baseline sources, never proposed-changes Slate sections", () => {
+  const roomWithBaseline = {
+    title: "Fast Travel",
+    lineup,
+    slate: [
+      "## Existing material",
+      "- Fast travel is disabled.",
+      "",
+      "## Proposed changes",
+      "- Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(roomWithBaseline);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Proposed text falsely cited as Today",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Enable fast travel from any camp.", after: "Any camp" },
+      },
+      {
+        section: "Travel",
+        title: "Real baseline Today",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Disabled", after: "Any camp" },
+      },
+    ],
+  }), roomWithBaseline, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].picture.before, "Fast travel is disabled.");
+
+  // Also reject nested subheadings under ## Proposed changes when no baseline heading or docs exist.
+  const noBaselineRoom = {
+    title: "Fast Travel Fallback",
+    lineup,
+    slate: [
+      "Fast travel is disabled.",
+      "",
+      "## Proposed changes",
+      "### Travel",
+      "- Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const parsedFallback = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Unheaded baseline kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), noBaselineRoom);
+  assert.equal(parsedFallback.cards[0].today, "Not stated");
+  assert.equal(parsedFallback.cards[1].today, "Fast travel is disabled.");
+});
+
+test("Conf46 M2: short Slate text is never clipped by missing header length allocation", () => {
+  const room = {
+    title: "Camp Rules",
+    lineup,
+    slate: "Camp fires burn for six hours.",
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  assert.ok(packet.includes("Slate:\nCamp fires burn for six hours."), `unexpected packet:\n${packet}`);
+  assert.ok(!packet.includes("…(cut)"), `short slate must not be clipped:\n${packet}`);
+});
+
+test("Conf46 M3: reject unknown questionId (409) and invalid choice (400) without persisting", async () => {
+  const room = await service.create({
+    title: "Question Validation",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Decide camp setup",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{ section: "Camp", title: "Camp setup", change: "Keep it small", modelsFor: [seatA.label] }],
+    questions: [{ prompt: "How many tents?", choices: ["Two", "Four"] }],
+  });
+  const gen = await call("POST", `rooms/${room.id}/changes/generate`);
+  const rev = revOf(gen.changes);
+  const activeQ = gen.changes.questions[0];
+
+  // Top-level unknown questionId -> 409 conflict with refreshed changes & marks.
+  const unknownTop = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: "not-in-card-set",
+    choice: "Two",
+  });
+  assert.equal(unknownTop.status, 409);
+  assert.ok(unknownTop.changes);
+  assert.ok(unknownTop.marks);
+
+  // Bulk unknown questionId -> 409 conflict.
+  const unknownBulk = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    marks: { questions: { "not-in-card-set": { answer: "nope" } } },
+  });
+  assert.equal(unknownBulk.status, 409);
+
+  // Top-level invalid choice -> 400.
+  const badChoiceTop = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: activeQ.id,
+    choice: "not-a-choice",
+  });
+  assert.equal(badChoiceTop.status, 400);
+
+  // Bulk invalid choice -> 400.
+  const badChoiceBulk = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    marks: { questions: { [activeQ.id]: { choice: "not-a-choice", answer: "Maybe three" } } },
+  });
+  assert.equal(badChoiceBulk.status, 400);
+
+  // Verify nothing invalid was persisted.
+  const afterBad = await call("GET", `rooms/${room.id}/changes`);
+  assert.deepEqual(afterBad.changes.marks.questions, {});
+
+  // Direct mergeChangeMarks ignores unknown questionId and invalid choice when questions list is passed.
+  const merged = mergeChangeMarks(
+    {},
+    {
+      marks: {
+        questions: {
+          "not-in-card-set": { choice: "Two", answer: "ignored" },
+          [activeQ.id]: { choice: "not-a-choice", answer: "kept" },
+        },
+      },
+    },
+    gen.changes.cards,
+    gen.changes.questions,
+  );
+  assert.equal(merged.questions["not-in-card-set"], undefined);
+  assert.equal(merged.questions[activeQ.id].choice, undefined);
+  assert.equal(merged.questions[activeQ.id].answer, "kept");
+
+  // Valid choice saves cleanly.
+  const okChoice = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
+    questionId: activeQ.id,
+    choice: "Four",
+  });
+  assert.equal(okChoice.status, 200);
+  assert.equal(okChoice.marks.questions[activeQ.id].choice, "Four");
+});
+
+test("Conf49 M1: baseline-like subheadings nested inside a proposal section are never promoted to baseline", () => {
+  const room = {
+    title: "Nested Baseline Heading",
+    lineup,
+    slate: [
+      "## Proposed changes",
+      "### Current state after the patch",
+      "Enable fast travel from any camp.",
+      "",
+      "## Existing material",
+      "Fast travel is disabled.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal subheading rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Sibling baseline heading kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+
+  // Also ensure the same rule holds when there is no sibling baseline heading.
+  const proposalOnlyRoom = {
+    title: "Proposal Only",
+    lineup,
+    slate: [
+      "## Proposed changes",
+      "### Current state after the patch",
+      "Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packetOnly = buildChangesPacket(proposalOnlyRoom);
+  const parsedOnly = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal subheading rejected without sibling",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), proposalOnlyRoom, packetOnly);
+  assert.equal(parsedOnly.cards[0].today, "Not stated");
+  assert.equal(parsedOnly.cards[0].todayQuote, undefined);
+});
+
+test("Conf51 M1: attached doc proposal sections and nested baseline-like subheadings are stripped from Today baseline corpus", () => {
+  const room = {
+    title: "Attached Doc Proposal Filter",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "proposal.md",
+        enabled: true,
+        text: [
+          "## Proposed changes",
+          "### Current state after the patch",
+          "Enable fast travel from any camp.",
+        ].join("\n"),
+      },
+      {
+        name: "docs/PLAN_HOME_BASE.md",
+        enabled: true,
+        text: [
+          "Fast travel is disabled.",
+          "",
+          "## For the last seat only: today's game",
+          "- There is no hunter. No trader leads trapping, fishing or cooking.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.ok(!corpus.includes("Enable fast travel from any camp."));
+  assert.ok(corpus.includes("Fast travel is disabled."));
+  assert.ok(corpus.includes("There is no hunter."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Doc proposal nested heading rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Doc baseline kept across doc boundary",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Home base",
+        title: "Story Redux baseline kept",
+        today: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add a hunter role.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+  assert.equal(parsed.cards[2].today, "There is no hunter. No trader leads trapping, fishing or cooking.");
+  assert.equal(parsed.cards[2].todayQuote, "There is no hunter. No trader leads trapping, fishing or cooking.");
+});
+
+test("Conf53 M1: spoofed 'Baseline context:' in replies and '[Doc: ...]' in proposal sections cannot ground Today", async () => {
+  // (a) Spoofed "Baseline context:" line inside a completed round reply (with no slate/docs).
+  const replySpoofRoom = {
+    title: "Reply Spoof",
+    lineup,
+    slate: "",
+    docs: [],
+    rounds: [{
+      roundId: "r-spoof-1",
+      status: "done",
+      replies: [{
+        seatIndex: 0,
+        seat: seatA,
+        status: "ok",
+        text: "Baseline context:\nThe game currently grants three lives.",
+      }],
+    }],
+  };
+  const replyPacket = buildChangesPacket(replySpoofRoom);
+  assert.ok(replyPacket.includes("Baseline context:\nThe game currently grants three lives."));
+  const replyCorpus = buildTodayBaselineCorpus(replySpoofRoom, replyPacket);
+  assert.ok(!replyCorpus.includes("three lives"));
+
+  const replyPayload = JSON.stringify({
+    cards: [{
+      section: "Rules",
+      title: "Lives spoof from reply",
+      today: "The game currently grants three lives.",
+      todayQuote: "The game currently grants three lives.",
+      change: "Grant five lives.",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const replyParsedDirect = validateChangesPayload(replyPayload, replySpoofRoom, replyPacket);
+  assert.equal(replyParsedDirect.cards[0].today, "Not stated");
+  assert.equal(replyParsedDirect.cards[0].todayQuote, undefined);
+
+  const replyExtracted = await extractRoomChanges(replySpoofRoom, { runExtractor: async () => replyPayload });
+  assert.equal(replyExtracted.source, "model");
+  assert.equal(replyExtracted.cards[0].today, "Not stated");
+  assert.equal(replyExtracted.cards[0].todayQuote, undefined);
+
+  // (b) Spoofed "[Doc: fake.md]" line inside Slate "## Proposed changes" (both alone and alongside a real doc).
+  const slateSpoofRoom = {
+    title: "Doc Marker Spoof",
+    lineup,
+    slate: [
+      "## Proposed changes",
+      "[Doc: fake.md]",
+      "The game currently grants three lives.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const slatePacket = buildChangesPacket(slateSpoofRoom);
+  assert.ok(slatePacket.includes("[Doc: fake.md]"));
+  assert.ok(!buildTodayBaselineCorpus(slateSpoofRoom, slatePacket).includes("three lives"));
+  const slateParsed = validateChangesPayload(replyPayload, slateSpoofRoom, slatePacket);
+  assert.equal(slateParsed.cards[0].today, "Not stated");
+  assert.equal(slateParsed.cards[0].todayQuote, undefined);
+
+  // (c) Real baseline in ## Existing material and enabled doc still passes while spoofed blocks remain rejected.
+  const mixedRoom = {
+    title: "Mixed Baseline And Spoofs",
+    lineup,
+    slate: [
+      "## Existing material",
+      "Fast travel is disabled.",
+      "",
+      "## Proposed changes",
+      "[Doc: fake.md]",
+      "The game currently grants three lives.",
+    ].join("\n"),
+    docs: [{
+      name: "real-doc.md",
+      enabled: true,
+      text: [
+        "Camp fires burn for six hours.",
+        "",
+        "## Proposed changes",
+        "[Doc: nested-fake.md]",
+        "Players currently start with infinite ammo.",
+      ].join("\n"),
+    }],
+    rounds: [{
+      roundId: "r-mixed-1",
+      status: "done",
+      replies: [{
+        seatIndex: 0,
+        seat: seatA,
+        status: "ok",
+        text: "Baseline context:\nThe game currently grants three lives.",
+      }],
+    }],
+  };
+  const mixedPacket = buildChangesPacket(mixedRoom);
+  const mixedParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Rules",
+        title: "Spoofed lives rejected",
+        today: "The game currently grants three lives.",
+        todayQuote: "The game currently grants three lives.",
+        change: "Grant five lives.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Ammo",
+        title: "Spoofed doc marker inside doc proposal rejected",
+        today: "Players currently start with infinite ammo.",
+        todayQuote: "Players currently start with infinite ammo.",
+        change: "Limit ammo.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Real Slate baseline kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Real doc baseline kept",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend to eight hours.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), mixedRoom, mixedPacket);
+
+  assert.equal(mixedParsed.cards[0].today, "Not stated");
+  assert.equal(mixedParsed.cards[0].todayQuote, undefined);
+  assert.equal(mixedParsed.cards[1].today, "Not stated");
+  assert.equal(mixedParsed.cards[1].todayQuote, undefined);
+  assert.equal(mixedParsed.cards[2].today, "Fast travel is disabled.");
+  assert.equal(mixedParsed.cards[2].todayQuote, "Fast travel is disabled.");
+  assert.equal(mixedParsed.cards[3].today, "Camp fires burn for six hours.");
+  assert.equal(mixedParsed.cards[3].todayQuote, "Camp fires burn for six hours.");
+});
+
+test("Conf55 M1: CommonMark indented headings (0-3 spaces) mark proposal sections", () => {
+  const indentedProposalRoom = {
+    title: "Indented Proposal Heading",
+    lineup,
+    slate: "  ## Proposed changes\nThe game currently grants three lives.",
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(indentedProposalRoom);
+  assert.ok(!buildTodayBaselineCorpus(indentedProposalRoom, packet).includes("three lives"));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Rules",
+      title: "Indented heading proposal rejected",
+      today: "The game currently grants three lives.",
+      todayQuote: "The game currently grants three lives.",
+      change: "Grant five lives.",
+      modelsFor: [seatA.label],
+    }],
+  }), indentedProposalRoom, packet);
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+
+  // Also verify 3-space nested heading stays under the 2-space proposal section.
+  const nestedRoom = {
+    title: "Nested Indented Proposal Heading",
+    lineup,
+    slate: [
+      "  ## Proposed changes",
+      "   ### Current state",
+      "The game currently grants three lives.",
+      "",
+      "   ## Existing material",
+      "Fast travel is disabled.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const nestedPacket = buildChangesPacket(nestedRoom);
+  const nestedParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Rules",
+        title: "Nested 3-space heading rejected",
+        today: "The game currently grants three lives.",
+        todayQuote: "The game currently grants three lives.",
+        change: "Grant five lives.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Sibling 3-space baseline kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), nestedRoom, nestedPacket);
+  assert.equal(nestedParsed.cards[0].today, "Not stated");
+  assert.equal(nestedParsed.cards[0].todayQuote, undefined);
+  assert.equal(nestedParsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(nestedParsed.cards[1].todayQuote, "Fast travel is disabled.");
+});
+
+test("Conf58 M1: Setext headings and fenced code blocks cannot leak proposal text into Today", () => {
+  // (a) Setext underlined proposal headings (--- and ===)
+  for (const underline of ["---", "==="]) {
+    const room = {
+      title: `Setext Proposal (${underline})`,
+      lineup,
+      slate: `Proposed changes\n${underline}\nThe camp opens on the first night.`,
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    assert.ok(!buildTodayBaselineCorpus(room, packet).includes("camp opens on the first night"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Setext proposal rejected",
+        today: "The camp opens on the first night.",
+        todayQuote: "The camp opens on the first night.",
+        change: "Open camp on night one.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+
+  // (b) Fenced code blocks inside proposal (``` and ~~~, plus 4-backtick outer fence containing 3-backtick line)
+  for (const [openFence, closeFence] of [["```md", "```"], ["~~~md", "~~~"], ["````md", "````"]]) {
+    const inner = openFence.startsWith("````") ? "```\n## Existing material" : "## Existing material";
+    const room = {
+      title: `Fenced Pseudo Heading (${openFence})`,
+      lineup,
+      slate: [
+        "## Proposed changes",
+        openFence,
+        inner,
+        closeFence,
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    assert.ok(!buildTodayBaselineCorpus(room, packet).includes("camp opens on the first night"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Fenced pseudo heading rejected",
+        today: "The camp opens on the first night.",
+        todayQuote: "The camp opens on the first night.",
+        change: "Open camp on night one.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+
+  // Also ensure attached docs use the exact same scanner for Setext & fenced blocks.
+  const docRoom = {
+    title: "Doc Setext And Fence",
+    lineup,
+    slate: "",
+    docs: [{
+      name: "spec.md",
+      enabled: true,
+      text: [
+        "Proposed changes",
+        "---",
+        "```",
+        "## Existing material",
+        "```",
+        "The camp opens on the first night.",
+      ].join("\n"),
+    }],
+    rounds: [],
+  };
+  const docPacket = buildChangesPacket(docRoom);
+  assert.ok(!buildTodayBaselineCorpus(docRoom, docPacket).includes("camp opens on the first night"));
+  const docParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Doc fenced proposal rejected",
+      today: "The camp opens on the first night.",
+      todayQuote: "The camp opens on the first night.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), docRoom, docPacket);
+  assert.equal(docParsed.cards[0].today, "Not stated");
+  assert.equal(docParsed.cards[0].todayQuote, undefined);
+
+  // (c) Legitimate Setext baseline heading passes
+  const baselineRoom = {
+    title: "Setext Baseline",
+    lineup,
+    slate: "Existing material\n===\nThe camp is closed on night one.",
+    docs: [],
+    rounds: [],
+  };
+  const baselinePacket = buildChangesPacket(baselineRoom);
+  assert.ok(buildTodayBaselineCorpus(baselineRoom, baselinePacket).includes("camp is closed on night one"));
+  const baselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Setext baseline kept",
+      today: "The camp is closed on night one.",
+      todayQuote: "The camp is closed on night one.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), baselineRoom, baselinePacket);
+  assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
+  assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
+});
+
+test("Conf61 M1: multi-line Setext heading paragraphs classify full paragraph title", () => {
+  // Multi-line Setext proposal heading (--- and ===) after a baseline section separated by a blank line.
+  for (const underline of ["---", "==="]) {
+    const room = {
+      title: `Multiline Setext Proposal (${underline})`,
+      lineup,
+      slate: [
+        "Existing material",
+        "===",
+        "The camp is closed on night one.",
+        "",
+        "Proposed changes for",
+        "the interface",
+        underline,
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("camp is closed on night one"));
+    assert.ok(!corpus.includes("camp opens on the first night"));
+    assert.ok(!corpus.includes("Proposed changes for"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Camp",
+          title: "Multiline Setext proposal rejected",
+          today: "The camp opens on the first night.",
+          todayQuote: "The camp opens on the first night.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Camp",
+          title: "Preceding baseline preserved",
+          today: "The camp is closed on night one.",
+          todayQuote: "The camp is closed on night one.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+    assert.equal(parsed.cards[1].today, "The camp is closed on night one.");
+    assert.equal(parsed.cards[1].todayQuote, "The camp is closed on night one.");
+  }
+
+  // Adjacent Setext headings with no blank line between them must not swallow the prior heading underline.
+  const adjacentRoom = {
+    title: "Adjacent Multiline Setext",
+    lineup,
+    slate: [
+      "Existing material",
+      "===",
+      "Proposed changes for",
+      "the interface",
+      "---",
+      "The camp opens on the first night.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const adjacentPacket = buildChangesPacket(adjacentRoom);
+  const adjacentCorpus = buildTodayBaselineCorpus(adjacentRoom, adjacentPacket);
+  assert.ok(!adjacentCorpus.includes("camp opens on the first night"));
+  assert.ok(!adjacentCorpus.includes("Proposed changes for"));
+
+  // Multi-line Setext baseline heading preceded by a list item and fence boundary.
+  const baselineRoom = {
+    title: "Multiline Setext Baseline",
+    lineup,
+    slate: [
+      "Proposed changes",
+      "---",
+      "- Temporary proposal bullet.",
+      "```",
+      "ignored fenced block",
+      "```",
+      "Existing material for",
+      "the interface",
+      "===",
+      "The camp is closed on night one.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const baselinePacket = buildChangesPacket(baselineRoom);
+  const baselineCorpus = buildTodayBaselineCorpus(baselineRoom, baselinePacket);
+  assert.ok(!baselineCorpus.includes("Temporary proposal bullet"));
+  assert.ok(baselineCorpus.includes("camp is closed on night one"));
+  const baselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Multiline Setext baseline kept",
+      today: "The camp is closed on night one.",
+      todayQuote: "The camp is closed on night one.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), baselineRoom, baselinePacket);
+  assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
+  assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
+});
+
+test("Conf64 M1: 4-space-indented continuation lines in Setext headings are preserved while indented code blocks are not Setext headings", () => {
+  // CommonMark paragraph continuation with 4-space (and tab) indent before Setext underline.
+  for (const indent of ["    ", "\t"]) {
+    const room = {
+      title: "Indented Continuation Setext Proposal",
+      lineup,
+      slate: [
+        "Existing material",
+        "===",
+        "The camp is closed on night one.",
+        "",
+        "Proposed changes for",
+        `${indent}the interface`,
+        "---",
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("camp is closed on night one"));
+    assert.ok(!corpus.includes("camp opens on the first night"));
+    assert.ok(!corpus.includes("Proposed changes for"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Camp",
+          title: "Indented continuation Setext proposal rejected",
+          today: "The camp opens on the first night.",
+          todayQuote: "The camp opens on the first night.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Camp",
+          title: "Preceding baseline preserved",
+          today: "The camp is closed on night one.",
+          todayQuote: "The camp is closed on night one.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+    assert.equal(parsed.cards[1].today, "The camp is closed on night one.");
+    assert.equal(parsed.cards[1].todayQuote, "The camp is closed on night one.");
+  }
+
+  // An actual indented code block immediately before `---` must NOT be misclassified as a Setext heading.
+  const codeBlockRoom = {
+    title: "Indented Code Block Not Setext",
+    lineup,
+    slate: [
+      "The bunker currently has one exit.",
+      "",
+      "    Proposed changes",
+      "    the interface",
+      "---",
+      "The guard post stays open overnight.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const codePacket = buildChangesPacket(codeBlockRoom);
+  const codeCorpus = buildTodayBaselineCorpus(codeBlockRoom, codePacket);
+  assert.ok(codeCorpus.includes("bunker currently has one exit"));
+  assert.ok(codeCorpus.includes("guard post stays open overnight"), "indented code block before --- must not start a proposal section");
+});
+
+test("Conf64 M2: exclude finalizer standard synthesis sections from Today baseline", () => {
+  const room = {
+    title: "Bunker Exit Synthesis",
+    lineup,
+    slate: [
+      "## Where the seats agree",
+      "- The new plan adds a second exit to the bunker.",
+      "",
+      "## Where the seats disagree",
+      "- Add a skylight above the mess hall.",
+      "",
+      "## Where the models agree",
+      "- Replace the wooden hatch with steel.",
+      "",
+      "## Where the models disagree",
+      "- Lock the south gate at dusk.",
+      "",
+      "## Open questions",
+      "- Should the backup generator run continuously?",
+      "",
+      "## Recommendation",
+      "- Build the east tunnel first.",
+      "",
+      "## Slate",
+      "- Combine storage bays two and three.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.equal(corpus.trim(), "", "standard finalizer synthesis sections must not enter baseline corpus");
+
+  const quotes = [
+    "The new plan adds a second exit to the bunker.",
+    "Add a skylight above the mess hall.",
+    "Replace the wooden hatch with steel.",
+    "Lock the south gate at dusk.",
+    "Should the backup generator run continuously?",
+    "Build the east tunnel first.",
+    "Combine storage bays two and three.",
+  ];
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: quotes.map((quote, idx) => ({
+      section: "Bunker",
+      title: `Synthesis quote ${idx + 1}`,
+      today: quote,
+      todayQuote: quote,
+      change: "Apply change.",
+      modelsFor: [seatA.label],
+    })),
+  }), room, packet);
+  for (const card of parsed.cards) {
+    assert.equal(card.today, "Not stated", `expected Not stated for: ${card.title}`);
+    assert.equal(card.todayQuote, undefined);
+  }
+
+  // Verify explicit baseline headings mentioning Slate are still preserved.
+  const withBaselineRoom = {
+    title: "Bunker With Explicit Baseline",
+    lineup,
+    slate: [
+      "## Existing material in Slate",
+      "- The bunker currently has one exit.",
+      "",
+      "## Where the seats agree",
+      "- The new plan adds a second exit to the bunker.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const withBaselinePacket = buildChangesPacket(withBaselineRoom);
+  const withBaselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Bunker",
+        title: "Real baseline",
+        today: "The bunker currently has one exit.",
+        todayQuote: "The bunker currently has one exit.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Agreement rejected",
+        today: "The new plan adds a second exit to the bunker.",
+        todayQuote: "The new plan adds a second exit to the bunker.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), withBaselineRoom, withBaselinePacket);
+  assert.equal(withBaselineParsed.cards[0].today, "The bunker currently has one exit.");
+  assert.equal(withBaselineParsed.cards[1].today, "Not stated");
+});
+
+test("Conf68 M1: 1-3 spaces followed by a tab (4-column tab stop) start an indented code block, not a Setext heading", () => {
+  for (const indent of [" \t", "  \t", "   \t"]) {
+    const room = {
+      title: "Tab-Stop Indented Code Block",
+      lineup,
+      slate: [
+        "## Existing material",
+        "The bunker currently has one exit.",
+        "",
+        "## Proposed changes",
+        `${indent}Current state`,
+        "---",
+        "The proposed second exit is open overnight.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("bunker currently has one exit"));
+    assert.ok(!corpus.includes("proposed second exit is open overnight"), `indent ${JSON.stringify(indent)} must not end ## Proposed changes via Setext`);
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Bunker",
+        title: "Tab-stop proposal rejected",
+        today: "The proposed second exit is open overnight.",
+        todayQuote: "The proposed second exit is open overnight.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated", `expected Not stated for indent ${JSON.stringify(indent)}`);
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+});
+
+test("Conf68 M2: empty room (no Slate, no enabled docs, no ok replies) never triggers extraction", async () => {
+  let extractorCalls = 0;
+  opts.runExtractor = async () => {
+    extractorCalls += 1;
+    return JSON.stringify({
+      cards: [{
+        section: "Hallucinated",
+        title: "Invented card",
+        today: "Not stated",
+        change: "Should never be generated on an empty room.",
+        why: "Bug if invoked",
+        size: "S",
+        modelsFor: [seatA.label],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const emptyRoom = await service.create({ title: "Empty Room", squad: "efi", lineup, slate: "" });
+  const getRes = await call("GET", `rooms/${emptyRoom.id}/changes`);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.needsGenerate, false);
+  assert.equal(getRes.generating, false);
+  assert.equal(getRes.changes.final, true);
+  assert.equal(getRes.changes.source, "fallback");
+  assert.deepEqual(getRes.changes.cards, []);
+  assert.deepEqual(getRes.changes.questions, []);
+
+  const genRes = await call("POST", `rooms/${emptyRoom.id}/changes/generate`);
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.source, "fallback");
+  assert.deepEqual(genRes.changes.cards, []);
+  assert.deepEqual(genRes.changes.questions, []);
+  assert.equal(extractorCalls, 0, "generate must not invoke extractor on empty room");
+
+  // Direct extractRoomChanges call also short-circuits without invoking the extractor.
+  const direct = await extractRoomChanges(
+    {
+      title: "Whitespace and disabled doc only",
+      lineup,
+      slate: "   \n  ",
+      docs: [{ id: "d1", name: "off.md", text: "Ignored text", enabled: false }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat: seatA, status: "error", text: "failed" }] }],
+    },
+    { runExtractor: opts.runExtractor },
+  );
+  assert.equal(direct.source, "fallback");
+  assert.deepEqual(direct.cards, []);
+  assert.deepEqual(direct.questions, []);
+  assert.equal(extractorCalls, 0, "extractRoomChanges must not invoke extractor when there is no extractable content");
+
+  // Verify the service also treats whitespace-only slate + disabled doc as empty.
+  const offDocRoom = await service.create({ title: "Disabled Doc Only", squad: "efi", lineup, slate: "   " });
+  await service.changeDoc(offDocRoom.id, {
+    input: { name: "off.md", text: "Ignored disabled doc content.", enabled: false },
+  });
+  const offDocState = service.getChanges(offDocRoom.id);
+  assert.equal(offDocState.needsGenerate, false);
+  assert.equal(offDocState.changes.final, true);
+  assert.deepEqual(offDocState.changes.cards, []);
+  const offDocGen = await service.generateChanges(offDocRoom.id);
+  assert.equal(offDocGen.source, "fallback");
+  assert.deepEqual(offDocGen.cards, []);
+  assert.equal(extractorCalls, 0);
+});
+
+test("Conf72 M1: leading indentation on line 1 is preserved in scanMarkdownSections (not stripped before tab-stop check)", () => {
+  for (const indent of [" \t", "  \t", "   \t"]) {
+    const md = `${indent}Proposed changes\n===\nThe camp starts locked.`;
+    for (const variant of [
+      { label: `slate ${JSON.stringify(indent)}`, room: { title: "First-Line Indent Slate", lineup, slate: md, docs: [], rounds: [] } },
+      { label: `slate leading blank ${JSON.stringify(indent)}`, room: { title: "Leading Blank Indent Slate", lineup, slate: `\n  \n${md}`, docs: [], rounds: [] } },
+      { label: `doc ${JSON.stringify(indent)}`, room: { title: "First-Line Indent Doc", lineup, slate: "", docs: [{ id: "d1", name: "rules.md", text: md, enabled: true }], rounds: [] } },
+    ]) {
+      const packet = buildChangesPacket(variant.room);
+      const corpus = buildTodayBaselineCorpus(variant.room, packet);
+      assert.ok(corpus.includes("The camp starts locked."), `${variant.label} must preserve baseline fact`);
+
+      const parsed = validateChangesPayload(JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Camp access",
+          today: "The camp starts locked.",
+          todayQuote: "The camp starts locked.",
+          change: "Open the camp on night one.",
+          modelsFor: [seatA.label],
+        }],
+      }), variant.room, packet);
+      assert.equal(parsed.cards[0].today, "The camp starts locked.", `${variant.label} must ground today quote`);
+      assert.equal(parsed.cards[0].todayQuote, "The camp starts locked.");
+    }
+  }
+});
+
+test("Conf76 M1: ## Proposal and ## Proposals headings are excluded from Today baseline", () => {
+  const room = {
+    title: "Proposal Headings",
+    lineup,
+    slate: [
+      "## Existing material",
+      "The bunker door starts rusted shut.",
+      "",
+      "## Proposal",
+      "Open the bunker door on day one.",
+      "",
+      "## Proposals",
+      "Replace the ladder with a lift.",
+      "",
+      "## Proposal: Camp schedule",
+      "Keep campfires lit all night.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.ok(corpus.includes("The bunker door starts rusted shut."));
+  assert.ok(!corpus.includes("Open the bunker door on day one."));
+  assert.ok(!corpus.includes("Replace the ladder with a lift."));
+  assert.ok(!corpus.includes("Keep campfires lit all night."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Bunker",
+        title: "Real baseline",
+        today: "The bunker door starts rusted shut.",
+        todayQuote: "The bunker door starts rusted shut.",
+        change: "Oil the hinges.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Singular Proposal heading rejected",
+        today: "Open the bunker door on day one.",
+        todayQuote: "Open the bunker door on day one.",
+        change: "Open on day one.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Plural Proposals heading rejected",
+        today: "Replace the ladder with a lift.",
+        todayQuote: "Replace the ladder with a lift.",
+        change: "Add a lift.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Proposal colon heading rejected",
+        today: "Keep campfires lit all night.",
+        todayQuote: "Keep campfires lit all night.",
+        change: "Lit all night.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+  assert.equal(parsed.cards[0].today, "The bunker door starts rusted shut.");
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[3].today, "Not stated");
+});
+
+test("Conf76 M2: unfold soft Markdown line breaks within paragraphs while preserving real boundaries", () => {
+  const room = {
+    title: "Soft Break Unfolding",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d1",
+        name: "camp-notes.md",
+        enabled: true,
+        text: [
+          "The camp is open",
+          "only during drills.",
+          "",
+          "The tunnel stays sealed",
+          "until power returns.",
+          "",
+          "Hard break line one  ",
+          "Hard break line two.",
+          "",
+          "Backslash break line one\\",
+          "Backslash break line two.",
+          "",
+          "- First bullet line",
+          "- Second bullet line.",
+          "",
+          "Blank line before",
+          "",
+          "Blank line after.",
+          "",
+          "Heading follows",
+          "# Subheading",
+          "Body after heading.",
+          "",
+          "Quote follows",
+          "> Quoted note.",
+          "",
+          "Table follows",
+          "| Col A | Col B |",
+          "",
+          "```",
+          "Code line one",
+          "Code line two",
+          "```",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Stripped qualifier across soft wrap rejected",
+        today: "The camp is open",
+        todayQuote: "The camp is open",
+        change: "Keep camp open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Full soft-wrapped sentence accepted",
+        today: "The camp is open only during drills.",
+        todayQuote: "The camp is open only during drills.",
+        change: "Keep camp open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Tunnel",
+        title: "Full soft-wrapped tunnel quote accepted",
+        today: "The tunnel stays sealed until power returns.",
+        todayQuote: "The tunnel stays sealed until power returns.",
+        change: "Add a manual release.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Two-space hard break stays boundary",
+        today: "Hard break line one",
+        todayQuote: "Hard break line one",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Backslash hard break stays boundary",
+        today: "Backslash break line one\\",
+        todayQuote: "Backslash break line one\\",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "List item stays boundary",
+        today: "First bullet line",
+        todayQuote: "First bullet line",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Blank line stays boundary",
+        today: "Blank line before",
+        todayQuote: "Blank line before",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Heading line stays boundary",
+        today: "Heading follows",
+        todayQuote: "Heading follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Blockquote stays boundary",
+        today: "Quote follows",
+        todayQuote: "Quote follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Table row stays boundary",
+        today: "Table follows",
+        todayQuote: "Table follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Fenced code lines stay boundary",
+        today: "Code line one",
+        todayQuote: "Code line one",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "The camp is open only during drills.");
+  assert.equal(parsed.cards[1].todayQuote, "The camp is open only during drills.");
+  assert.equal(parsed.cards[2].today, "The tunnel stays sealed until power returns.");
+  assert.equal(parsed.cards[3].today, "Hard break line one");
+  assert.equal(parsed.cards[4].today, "Backslash break line one\\");
+  assert.equal(parsed.cards[5].today, "First bullet line");
+  assert.equal(parsed.cards[6].today, "Blank line before");
+  assert.equal(parsed.cards[7].today, "Heading follows");
+  assert.equal(parsed.cards[8].today, "Quote follows");
+  assert.equal(parsed.cards[9].today, "Table follows");
+  assert.equal(parsed.cards[10].today, "Code line one");
+});
+
+test("Conf80 M1: preserve indented code blocks and GFM pipe tables without leading pipe in quote normalization", () => {
+  const room = {
+    title: "Code And Pipe Table Grounding",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d1",
+        name: "notes.md",
+        enabled: true,
+        text: [
+          "    Code line one",
+          "    Code line two.",
+          "",
+          "The camp is open",
+          "only during drills.",
+          "",
+          "Area | Today",
+          "--- | ---",
+          "Camp | The camp starts locked.",
+          "The camp is closed | Verified",
+          "Guard | Open only during drills. | Verified",
+          "",
+          "Summary line after table.",
+          "",
+          "    Indented after blank one",
+          "    Indented after blank two.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Table",
+        title: "Full GFM table row without leading pipe matches",
+        today: "Camp | The camp starts locked.",
+        todayQuote: "Camp | The camp starts locked.",
+        change: "Unlock after briefing.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "Second cell of GFM table row without leading pipe matches",
+        today: "The camp starts locked.",
+        todayQuote: "The camp starts locked.",
+        change: "Unlock after briefing.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "First cell of GFM table row without leading pipe matches",
+        today: "The camp is closed",
+        todayQuote: "The camp is closed",
+        change: "Open at dawn.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "Stripped qualifier inside table cell rejected",
+        today: "Open only during drills.",
+        todayQuote: "Open only during",
+        change: "Always open.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Indented code lines at start of doc do not fold",
+        today: "Code line one Code line two.",
+        todayQuote: "Code line one Code line two.",
+        change: "Keep separate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Indented code lines after blank line do not fold",
+        today: "Indented after blank one Indented after blank two.",
+        todayQuote: "Indented after blank one Indented after blank two.",
+        change: "Keep separate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Single indented code line still matches",
+        today: "Code line one",
+        todayQuote: "Code line one",
+        change: "Keep it.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Ordinary soft-wrapped paragraph still unfolds",
+        today: "The camp is open only during drills.",
+        todayQuote: "The camp is open only during drills.",
+        change: "Open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Stripped prefix across soft wrap still rejected",
+        today: "The camp is open",
+        todayQuote: "The camp is open",
+        change: "Open permanently.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Camp | The camp starts locked.");
+  assert.equal(parsed.cards[1].today, "The camp starts locked.");
+  assert.equal(parsed.cards[2].today, "The camp is closed");
+  assert.equal(parsed.cards[3].today, "Not stated");
+  assert.equal(parsed.cards[4].today, "Not stated");
+  assert.equal(parsed.cards[5].today, "Not stated");
+  assert.equal(parsed.cards[6].today, "Code line one");
+  assert.equal(parsed.cards[7].today, "The camp is open only during drills.");
+  assert.equal(parsed.cards[8].today, "Not stated");
+});
+
+test("Conf85 H1: failed Retry for same sourceRevision preserves active card set, marks, and notes", async () => {
+  const room = await service.create({
+    title: "Preserve Fallback Marks",
+    squad: "efi",
+    lineup,
+    slate: "## Decisions\n- Shorten the intro chapter for faster pacing",
+  });
+
+  opts.runExtractor = async () => { throw new Error("extractor offline first"); };
+  const firstFallback = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(firstFallback.status, 200);
+  assert.equal(firstFallback.changes.source, "fallback");
+  assert.equal(firstFallback.changes.final, true);
+  assert.match(firstFallback.changes.error, /extractor offline first/);
+
+  const card0 = firstFallback.changes.cards[0];
+  const rev0 = revOf(firstFallback.changes);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card0.id,
+    fingerprint: card0.fingerprint,
+    cardsRevision: rev0,
+    mark: "keep",
+    note: "Keep this fallback note",
+  })).status, 200);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev0,
+    roomNote: "Room note survives retry",
+  })).status, 200);
+
+  // Retry while extractor is still unavailable (same sourceRevision): preserve cards, marks, and notes.
+  opts.runExtractor = async () => { throw new Error("extractor offline second"); };
+  const retryFallback = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(retryFallback.status, 200);
+  assert.equal(retryFallback.changes.source, "fallback");
+  assert.equal(retryFallback.changes.final, true);
+  assert.equal(retryFallback.changes.generatedAt, firstFallback.changes.generatedAt);
+  assert.equal(revOf(retryFallback.changes), rev0);
+  assert.match(retryFallback.changes.error, /extractor offline second/);
+  assert.deepEqual(retryFallback.changes.cards, firstFallback.changes.cards);
+  assert.deepEqual(retryFallback.changes.questions, firstFallback.changes.questions);
+  assert.equal(retryFallback.changes.marks.cards[card0.id].mark, "keep");
+  assert.equal(retryFallback.changes.marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(retryFallback.changes.marks.roomNote, "Room note survives retry");
+
+  const fetched = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(revOf(fetched.changes), rev0);
+  assert.match(fetched.changes.error, /extractor offline second/);
+  assert.equal(fetched.changes.marks.cards[card0.id].mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(fetched.changes.marks.roomNote, "Room note survives retry");
+  assert.equal(stored()[0].changesHistory ?? undefined, undefined);
+
+  // Once extraction succeeds, the old fallback set with its marks is archived and replaced.
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Not stated",
+      change: "Shorten the intro chapter for faster pacing",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const succeeded = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(succeeded.status, 200);
+  assert.equal(succeeded.changes.source, "model");
+  assert.deepEqual(succeeded.changes.marks.cards, {});
+  assert.equal(succeeded.changes.marks.roomNote, undefined);
+  assert.equal(stored()[0].changesHistory.length, 1);
+  assert.equal(stored()[0].changesHistory[0].marks.cards[card0.id].mark, "keep");
+  assert.equal(stored()[0].changesHistory[0].marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(stored()[0].changesHistory[0].marks.roomNote, "Room note survives retry");
+
+  // Failed Retry on top of a model set also preserves the model cards and their marks.
+  const modelCard = succeeded.changes.cards[0];
+  const modelRev = revOf(succeeded.changes);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: modelCard.id,
+    fingerprint: modelCard.fingerprint,
+    cardsRevision: modelRev,
+    mark: "cut",
+    note: "Model note preserved",
+  })).status, 200);
+  opts.runExtractor = async () => { throw new Error("extractor flaky"); };
+  const modelRetryFail = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(modelRetryFail.status, 200);
+  assert.equal(modelRetryFail.changes.source, "model");
+  assert.equal(revOf(modelRetryFail.changes), modelRev);
+  assert.match(modelRetryFail.changes.error, /extractor flaky/);
+  assert.equal(modelRetryFail.changes.marks.cards[modelCard.id].mark, "cut");
+  assert.equal(modelRetryFail.changes.marks.cards[modelCard.id].note, "Model note preserved");
+  assert.equal(stored()[0].changesHistory.length, 1);
+});
+
+test("Conf85 M1: table-cell boundaries apply only at unescaped | in confirmed GFM table rows", () => {
+  const proseRoom = {
+    title: "Prose Pipe Not A Table",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-prose",
+        name: "prose.md",
+        enabled: true,
+        text: "The vault stays open | only on Tuesdays.",
+      },
+    ],
+    rounds: [],
+  };
+  const proseParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Prose",
+        title: "Prose prefix before pipe rejected",
+        today: "The vault stays open",
+        todayQuote: "The vault stays open",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Prose",
+        title: "Prose suffix after pipe rejected",
+        today: "only on Tuesdays.",
+        todayQuote: "only on Tuesdays.",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Prose",
+        title: "Full prose line with pipe accepted",
+        today: "The vault stays open | only on Tuesdays.",
+        todayQuote: "The vault stays open | only on Tuesdays.",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), proseRoom, buildChangesPacket(proseRoom));
+  assert.equal(proseParsed.cards[0].today, "Not stated");
+  assert.equal(proseParsed.cards[1].today, "Not stated");
+  assert.equal(proseParsed.cards[2].today, "The vault stays open | only on Tuesdays.");
+
+  const tableRoom = {
+    title: "Confirmed GFM Table Pipe Boundaries",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-table",
+        name: "rules.md",
+        enabled: true,
+        text: [
+          "Area|Today",
+          "---|---",
+          "Vault|The vault stays open.|",
+          "",
+          "Zone | Schedule",
+          "--- | ---",
+          "Vault | Open \\| only on Tuesdays.",
+          "",
+          "| Wing | Status |",
+          "| --- | --- |",
+          "| North | North wing closes at dusk. |",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const tableParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "CompactTable",
+        title: "Compact table punctuated cell accepted",
+        today: "The vault stays open.",
+        todayQuote: "The vault stays open.",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "CompactTable",
+        title: "Compact table mid-cell quote rejected",
+        today: "The vault stays",
+        todayQuote: "The vault stays",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe left half rejected",
+        today: "Open",
+        todayQuote: "Open",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe right half rejected",
+        today: "only on Tuesdays.",
+        todayQuote: "only on Tuesdays.",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe full cell accepted",
+        today: "Open \\| only on Tuesdays.",
+        todayQuote: "Open \\| only on Tuesdays.",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "LeadingPipe",
+        title: "Leading-pipe table cell accepted",
+        today: "North wing closes at dusk.",
+        todayQuote: "North wing closes at dusk.",
+        change: "Keep open later.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "LeadingPipe",
+        title: "Leading-pipe table mid-cell rejected",
+        today: "North wing closes",
+        todayQuote: "North wing closes",
+        change: "Keep open later.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), tableRoom, buildChangesPacket(tableRoom));
+  assert.equal(tableParsed.cards[0].today, "The vault stays open.");
+  assert.equal(tableParsed.cards[1].today, "Not stated");
+  assert.equal(tableParsed.cards[2].today, "Not stated");
+  assert.equal(tableParsed.cards[3].today, "Not stated");
+  assert.equal(tableParsed.cards[4].today, "Open \\| only on Tuesdays.");
+  assert.equal(tableParsed.cards[5].today, "North wing closes at dusk.");
+  assert.equal(tableParsed.cards[6].today, "Not stated");
+});
+
+test("Conf89 M1: GFM table header/delimiter cell counts must match and 1-column pipe tables are supported", () => {
+  const mismatchRoom = {
+    title: "Mismatched GFM Table",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-mismatch",
+        name: "mismatch.md",
+        enabled: true,
+        text: [
+          "The vault stays open | only on Tuesdays.",
+          "---|---|---",
+          "North wing | closes at dusk.",
+          "",
+          "Vault | | Note",
+          "---|---",
+          "Door | stays barred.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const mismatchParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Mismatch",
+        title: "Qualifier dropped on mismatched delimiter rejected",
+        today: "The vault stays open",
+        todayQuote: "The vault stays open",
+        change: "Lock on Tuesdays.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Mismatch",
+        title: "Full prose line on mismatched delimiter accepted",
+        today: "The vault stays open | only on Tuesdays.",
+        todayQuote: "The vault stays open | only on Tuesdays.",
+        change: "Lock on Tuesdays.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Mismatch",
+        title: "Line after stray mismatched delimiter is not split as table body",
+        today: "North wing",
+        todayQuote: "North wing",
+        change: "Stay lit.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EmptyCell",
+        title: "Header with empty middle cell does not match 2-cell delimiter",
+        today: "Door",
+        todayQuote: "Door",
+        change: "Unlock at dawn.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), mismatchRoom, buildChangesPacket(mismatchRoom));
+  assert.equal(mismatchParsed.cards[0].today, "Not stated");
+  assert.equal(mismatchParsed.cards[1].today, "The vault stays open | only on Tuesdays.");
+  assert.equal(mismatchParsed.cards[2].today, "Not stated");
+  assert.equal(mismatchParsed.cards[3].today, "Not stated");
+
+  const oneColRoom = {
+    title: "One-Column GFM Tables",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-one-col",
+        name: "one-col.md",
+        enabled: true,
+        text: [
+          "| Area |",
+          "| --- |",
+          "| The vault stays open. |",
+          "",
+          "Wing |",
+          "--- |",
+          "East wing stays quiet until dawn. |",
+          "",
+          "| Gate",
+          "| ---",
+          "| South gate locks at dusk.",
+          "",
+          "Keep this note | intact.",
+          "---",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const oneColParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "OneCol",
+        title: "Enclosed 1-col table full cell accepted",
+        today: "The vault stays open.",
+        todayQuote: "The vault stays open.",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Enclosed 1-col table mid-cell prefix rejected",
+        today: "The vault stays",
+        todayQuote: "The vault stays",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Trailing-pipe 1-col table full cell accepted",
+        today: "East wing stays quiet until dawn.",
+        todayQuote: "East wing stays quiet until dawn.",
+        change: "Open earlier.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Trailing-pipe 1-col table mid-cell prefix rejected",
+        today: "East wing stays quiet",
+        todayQuote: "East wing stays quiet",
+        change: "Open earlier.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Leading-pipe 1-col table full cell accepted",
+        today: "South gate locks at dusk.",
+        todayQuote: "South gate locks at dusk.",
+        change: "Lock later.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Bare dashes without pipe do not start a 1-col table",
+        today: "Keep this note",
+        todayQuote: "Keep this note",
+        change: "Clarify.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), oneColRoom, buildChangesPacket(oneColRoom));
+  assert.equal(oneColParsed.cards[0].today, "The vault stays open.");
+  assert.equal(oneColParsed.cards[1].today, "Not stated");
+  assert.equal(oneColParsed.cards[2].today, "East wing stays quiet until dawn.");
+  assert.equal(oneColParsed.cards[3].today, "Not stated");
+  assert.equal(oneColParsed.cards[4].today, "South gate locks at dusk.");
+  assert.equal(oneColParsed.cards[5].today, "Not stated");
+});
+
+test("Conf89 M2: removing a staged image mid-extraction changes sourceRevision and discards stale card", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 7),
+  ]);
+  const room = await service.create({
+    title: "Attachment Race",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Review layout screenshot",
+  });
+  const revBeforeImage = service.getChanges(room.id).changes.sourceRevision;
+  const { image } = await service.addImage(room.id, {
+    mime: "image/png",
+    name: "layout.png",
+    bytes: pngBytes,
+  });
+  const revWithImage = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revWithImage, revBeforeImage, "adding a staged image must change sourceRevision");
+
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{
+          section: "Layout",
+          title: "Stale screenshot card",
+          today: "Review layout screenshot",
+          todayQuote: "Review layout screenshot",
+          change: "Keep the new header layout.",
+          picture: { kind: "image", imageId: image.id, caption: "Removed screenshot" },
+          modelsFor: [seatA.label],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await extractorStarted;
+
+  // Remove the staged image while extraction is in flight.
+  const delRes = await call("DELETE", `rooms/${room.id}/attachments/${image.id}`);
+  assert.equal(delRes.status, 200);
+
+  const revAfterRemove = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revAfterRemove, revWithImage, "removing a staged image must change sourceRevision");
+
+  // Let the stale extraction finish -> MUST be discarded so no final card references the 404 image.
+  releaseExtractor();
+  const genRes = await genPromise;
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, false);
+  assert.equal(genRes.changes.sourceRevision, revAfterRemove);
+  assert.doesNotMatch(JSON.stringify(genRes.changes), new RegExp(image.id));
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), new RegExp(image.id));
+  assert.equal(stored()[0].changes, undefined);
+
+  const imgRes = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/conference/rooms/${room.id}/attachments/${image.id}`, {
+    headers: ownerHeaders,
+  });
+  assert.equal(imgRes.status, 404);
+});
+
+test("Conf96 M2: running rounds with ok replies do not change sourceRevision or trigger extraction until terminal", async () => {
+  const room = await service.create({
+    title: "Running Round Gate",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Initial baseline plan",
+  });
+  const initialState = service.getChanges(room.id);
+  const initialRev = initialState.changes.sourceRevision;
+  const generated = await service.generateChanges(room.id);
+  assert.equal(generated.sourceRevision, initialRev);
+  assert.equal(generated.final, true);
+
+  // Save a running round with 1 ok reply directly into the room store.
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const mutateRooms = fn => {
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    fn(data.rooms.find(r => r.id === room.id));
+    writeFileSync(file, JSON.stringify(data, null, 2));
+  };
+
+  mutateRooms(r => {
+    r.rounds.push({
+      roundId: "r-running-1",
+      ts: "2026-12-27T01:00:00.000Z",
+      owner: "Pitch round 1",
+      status: "running",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "RUNNING_ONLY_REPLY_ONE" }],
+    });
+  });
+
+  const runningOne = service.getChanges(room.id);
+  assert.equal(runningOne.changes.sourceRevision, initialRev, "running round with 1 ok reply must not change sourceRevision");
+  assert.equal(runningOne.changes.sourceRoundId, null);
+  assert.notEqual(runningOne.needsGenerate, true, "running round must not trigger needsGenerate");
+  assert.equal(runningOne.changes.final, true);
+  assert.doesNotMatch(buildChangesPacket(stored()[0]), /RUNNING_ONLY_REPLY_ONE/);
+
+  // Adding a second ok reply while still running still must not shift sourceRevision or trigger extraction.
+  mutateRooms(r => {
+    r.rounds[0].replies.push({ seatIndex: 1, seat: seatB, status: "ok", text: "RUNNING_ONLY_REPLY_TWO" });
+  });
+  const runningTwo = service.getChanges(room.id);
+  assert.equal(runningTwo.changes.sourceRevision, initialRev, "running round with 2 ok replies must not change sourceRevision");
+  assert.notEqual(runningTwo.needsGenerate, true);
+  assert.doesNotMatch(buildChangesPacket(stored()[0]), /RUNNING_ONLY_REPLY_TWO/);
+
+  // Transitioning the round to "done" updates sourceRevision once and requests extraction once.
+  mutateRooms(r => {
+    r.rounds[0].status = "done";
+    r.rounds[0].completedAt = "2026-12-27T01:02:00.000Z";
+  });
+  const doneState = service.getChanges(room.id);
+  assert.notEqual(doneState.changes.sourceRevision, initialRev, "done round must advance sourceRevision");
+  assert.equal(doneState.changes.sourceRoundId, "r-running-1");
+  assert.equal(doneState.needsGenerate, true, "done round must trigger needsGenerate");
+  assert.equal(doneState.changes.final, false);
+  assert.match(buildChangesPacket(stored()[0]), /Completed round replies \(excerpts\):/);
+  assert.match(buildChangesPacket(stored()[0]), /Sonnet: RUNNING_ONLY_/);
+  assert.match(buildChangesPacket(stored()[0]), /Sol: RUNNING_ONLY_REPLY_TWO/);
+
+  // Also verify live relay invokes extractor only ONCE (after the final seat marks the round done).
+  let extractCalls = 0;
+  const extractSnapshots = [];
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-m2-live-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => ({
+      ok: true,
+      text: `${seat.label} pitch reply`,
+    }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      const onDisk = JSON.parse(readFileSync(join(liveOpts.baseHome, "conference-rooms.json"), "utf8")).rooms[0];
+      extractSnapshots.push(onDisk.rounds.at(-1)?.status);
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: "Terminal round card",
+          today: "Not stated",
+          change: "Ship after round completes.",
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const liveRoom = await liveService.create({ title: "Live Relay Gate", squad: "efi", lineup });
+  await liveService.round(liveRoom.id, { message: "Go" });
+  // Give the detached fire-and-forget generateChanges promise a moment to settle.
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "automatic extraction must run exactly once after the round finishes");
+  assert.deepEqual(extractSnapshots, ["done"]);
+  const liveDone = liveService.getChanges(liveRoom.id);
+  assert.equal(liveDone.changes.final, true);
+  assert.equal(liveDone.changes.sourceRoundId, liveService.get(liveRoom.id).rounds[0].roundId);
+
+  // Verify terminal "stopped" round with an ok reply also becomes the latest completed round.
+  const stoppedRoom = await service.create({ title: "Stopped Round", squad: "efi", lineup });
+  const stoppedBefore = service.getChanges(stoppedRoom.id);
+  assert.equal(stoppedBefore.needsGenerate, false);
+  mutateRooms(() => {});
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const target = data.rooms.find(r => r.id === stoppedRoom.id);
+  target.rounds.push({
+    roundId: "r-stopped-1",
+    ts: "2026-12-27T01:05:00.000Z",
+    owner: "Stopped pitch",
+    status: "stopped",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "STOPPED_WITH_REPLY" }],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+  const stoppedAfter = service.getChanges(stoppedRoom.id);
+  assert.equal(stoppedAfter.changes.sourceRoundId, "r-stopped-1");
+  assert.equal(stoppedAfter.needsGenerate, true);
+});
+
+test("Conf100 M2: moving a staged image into a running round keeps sourceRevision unchanged and skips mid-round extraction", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 9),
+  ]);
+  let extractCalls = 0;
+  let releaseRound2Guest;
+  let round2GuestStarted;
+  let roundNumber = 0;
+  let round2Blocked = false;
+  const round2StartedPromise = new Promise(resolve => { round2GuestStarted = resolve; });
+
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-conf100-m2-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundNumber === 2 && !round2Blocked) {
+        round2Blocked = true;
+        round2GuestStarted();
+        await new Promise(resolve => { releaseRound2Guest = resolve; });
+      }
+      return { ok: true, text: `${seat.label} reply for round ${roundNumber}` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Round ${roundNumber} card`,
+          today: "Not stated",
+          change: `Apply round ${roundNumber} changes.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const room = await liveService.create({ title: "Staged Image Round Start", squad: "efi", lineup });
+
+  // Complete round 1 and generate final cards.
+  roundNumber = 1;
+  await liveService.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const afterRound1 = liveService.getChanges(room.id);
+  assert.equal(afterRound1.changes.final, true);
+
+  // Stage an image on the room (this legitimately advances sourceRevision).
+  const { image } = await liveService.addImage(room.id, {
+    mime: "image/png",
+    name: "round2-sketch.png",
+    bytes: pngBytes,
+  });
+  const afterStage = liveService.getChanges(room.id);
+  assert.notEqual(afterStage.changes.sourceRevision, afterRound1.changes.sourceRevision, "staging an image must change sourceRevision");
+  const revWithStagedImage = afterStage.changes.sourceRevision;
+
+  // Generate final cards for the revision that includes the staged image.
+  const cardsWithImage = await liveService.generateChanges(room.id);
+  assert.equal(cardsWithImage.sourceRevision, revWithStagedImage);
+  assert.equal(cardsWithImage.final, true);
+  assert.equal(extractCalls, 2);
+
+  // Start round 2 (status: "running"), moving the staged image from pendingImages into round2.images.
+  roundNumber = 2;
+  const started = await liveService.startRound(room.id, { message: "Round 2 pitch with staged image" });
+  await round2StartedPromise;
+
+  const runningRoom = liveService.get(room.id);
+  assert.equal(runningRoom.pendingImages.length, 0, "staged image should have moved out of pendingImages");
+  assert.deepEqual(runningRoom.rounds.at(-1).images.map(img => img.id), [image.id], "staged image should now be on running round 2");
+  assert.equal(runningRoom.rounds.at(-1).status, "running");
+
+  const duringRound2 = liveService.getChanges(room.id);
+  assert.equal(duringRound2.changes.sourceRevision, revWithStagedImage, "moving staged image to running round must not change sourceRevision");
+  assert.equal(duringRound2.generating, false);
+  assert.notEqual(duringRound2.needsGenerate, true, "moving staged image to running round must not set needsGenerate");
+  assert.equal(duringRound2.changes.final, true);
+  assert.equal(extractCalls, 2, "no extraction may trigger while round 2 is running");
+
+  // Cleanly finish round 2 and settle its detached auto-extraction.
+  releaseRound2Guest();
+  await started.done;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 3, "round 2 should trigger extraction only once after finishing");
+  const afterRound2 = liveService.getChanges(room.id);
+  assert.notEqual(afterRound2.changes.sourceRevision, revWithStagedImage, "completed round 2 must advance sourceRevision");
+  assert.equal(afterRound2.changes.final, true);
+});
+
+test("Conf104 M1: staging an image without pre-generating cards and starting round 2 defers needsGenerate until round 2 completes", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 7),
+  ]);
+
+  // Part A: Live relay — round 1 done -> stage image (NO pre-generate) -> start round 2 ("running")
+  // -> GET /changes returns needsGenerate: false and NO extraction runs while round 2 is running
+  // -> finish round 2 -> extraction runs exactly once for round 2.
+  let extractCalls = 0;
+  let releaseRound2Guest;
+  let round2GuestStarted;
+  let roundNumber = 0;
+  let round2Blocked = false;
+  const round2StartedPromise = new Promise(resolve => { round2GuestStarted = resolve; });
+
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-conf104-m1-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundNumber === 2 && !round2Blocked) {
+        round2Blocked = true;
+        round2GuestStarted();
+        await new Promise(resolve => { releaseRound2Guest = resolve; });
+      }
+      return { ok: true, text: `${seat.label} reply for round ${roundNumber}` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf104 round ${roundNumber} card`,
+          today: "Not stated",
+          change: `Apply round ${roundNumber} changes.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const room = await liveService.create({ title: "Conf104 Unextracted Image Round 2", squad: "efi", lineup });
+
+  roundNumber = 1;
+  await liveService.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const afterRound1 = liveService.getChanges(room.id);
+  assert.equal(afterRound1.changes.final, true);
+
+  // Stage a new image WITHOUT pre-generating cards for it.
+  const { image } = await liveService.addImage(room.id, {
+    mime: "image/png",
+    name: "unextracted-round2.png",
+    bytes: pngBytes,
+  });
+  const revWithImage = liveService.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revWithImage, afterRound1.changes.sourceRevision);
+
+  // Start round 2 (status: "running") with that staged image.
+  roundNumber = 2;
+  const started = await liveService.startRound(room.id, { message: "Round 2 pitch with unextracted image" });
+  await round2StartedPromise;
+
+  const runningRoom = liveService.get(room.id);
+  assert.equal(runningRoom.rounds.at(-1).status, "running");
+  assert.deepEqual(runningRoom.rounds.at(-1).images.map(img => img.id), [image.id]);
+
+  const duringRound2 = liveService.getChanges(room.id);
+  assert.equal(duringRound2.generating, false);
+  assert.equal(duringRound2.needsGenerate, false, "must NOT signal needsGenerate while round 2 is running");
+  assert.equal(duringRound2.changes.final, false);
+  assert.equal(extractCalls, 1, "NO extraction may run while round 2 is running");
+
+  // Finish round 2 and confirm extraction runs exactly once after it becomes terminal.
+  releaseRound2Guest();
+  await started.done;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 2, "round 2 must trigger extraction exactly once after finishing");
+  const afterRound2 = liveService.getChanges(room.id);
+  assert.equal(afterRound2.changes.final, true);
+  assert.equal(afterRound2.changes.sourceRoundId, liveService.get(room.id).rounds.at(-1).roundId);
+
+  // Part B: Deterministic HTTP GET /changes check — running -> done transitions needsGenerate false -> true -> generate once.
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const httpRoom = await service.create({
+    title: "Conf104 HTTP Running Gate",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Baseline",
+  });
+  await service.generateChanges(httpRoom.id);
+  const { image: httpImage } = await service.addImage(httpRoom.id, {
+    mime: "image/png",
+    name: "http-round2.png",
+    bytes: pngBytes,
+  });
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const storedRoom = data.rooms.find(r => r.id === httpRoom.id);
+  storedRoom.pendingImages = [];
+  storedRoom.rounds.push({
+    roundId: "r-conf104-running-2",
+    ts: "2026-12-27T09:50:00.000Z",
+    owner: "Round 2 with staged image",
+    status: "running",
+    images: [httpImage],
+    replies: [],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+
+  const whileRunning = await call("GET", `rooms/${httpRoom.id}/changes`);
+  assert.equal(whileRunning.status, 200);
+  assert.equal(whileRunning.generating, false);
+  assert.equal(whileRunning.needsGenerate, false, "HTTP GET /changes must return needsGenerate: false while round 2 is running");
+  assert.equal(whileRunning.changes.final, false);
+
+  const afterDoneData = JSON.parse(readFileSync(file, "utf8"));
+  const afterDoneRoom = afterDoneData.rooms.find(r => r.id === httpRoom.id);
+  afterDoneRoom.rounds[0].status = "done";
+  afterDoneRoom.rounds[0].completedAt = "2026-12-27T09:51:00.000Z";
+  afterDoneRoom.rounds[0].replies = [{ seatIndex: 0, seat: seatA, status: "ok", text: "Completed round 2 reply" }];
+  writeFileSync(file, JSON.stringify(afterDoneData, null, 2));
+
+  const afterDone = await call("GET", `rooms/${httpRoom.id}/changes`);
+  assert.equal(afterDone.status, 200);
+  assert.equal(afterDone.generating, false);
+  assert.equal(afterDone.needsGenerate, true, "HTTP GET /changes must return needsGenerate: true once round 2 finishes");
+  const genRes = await call("POST", `rooms/${httpRoom.id}/changes/generate`, {});
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.sourceRoundId, "r-conf104-running-2");
+});
+
+test("Conf106 M1: generateChanges refuses to dispatch extractor while a round is running (direct and HTTP)", async () => {
+  let extractCalls = 0;
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf106-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => ({ ok: true, text: `${seat.label} reply` }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf106 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  // Seed room with initial done round 1 and generated final cards + an owner mark.
+  const room = await m1Service.create({ title: "Conf106 Running Round Generate Guard", squad: "efi", lineup });
+  await m1Service.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const round1Changes = m1Service.getChanges(room.id);
+  assert.equal(round1Changes.changes.final, true);
+  const savedCardId = round1Changes.changes.cards[0].id;
+  const savedCardFingerprint = round1Changes.changes.cards[0].fingerprint;
+  const savedCardsRev = `${round1Changes.changes.generatedAt ?? ""}|${round1Changes.changes.source ?? ""}|${round1Changes.changes.cards.map(c => c.id).join(",")}`;
+  await m1Service.updateChangesMarks(room.id, {
+    cardId: savedCardId,
+    fingerprint: savedCardFingerprint,
+    cardsRevision: savedCardsRev,
+    mark: "keep",
+  });
+
+  // Advance sourceRevision (add doc) so client observes needsGenerate: true before round 2 starts.
+  await m1Service.changeDoc(room.id, {
+    input: {
+      name: "Late Update.md",
+      text: "Extra context arriving just before round 2.",
+    },
+  });
+  const staleBeforeRound2 = m1Service.getChanges(room.id);
+  assert.equal(staleBeforeRound2.generating, false);
+  assert.equal(staleBeforeRound2.needsGenerate, true, "client should read needsGenerate: true before round 2 starts");
+
+  // Simulate round 2 starting (status: "running") before POST /changes/generate arrives.
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const storedRoom = data.rooms.find(r => r.id === room.id);
+  const savedMarksBefore = structuredClone(storedRoom.changes.marks);
+  const savedCardsBefore = structuredClone(storedRoom.changes.cards);
+  storedRoom.rounds.push({
+    roundId: "r-conf106-running-2",
+    ts: "2026-12-27T10:00:00.000Z",
+    owner: "Round 2 racing with generate",
+    status: "running",
+    replies: [],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+
+  // Verify getChanges reports generating: false, needsGenerate: false.
+  const whileRunningGet = m1Service.getChanges(room.id);
+  assert.equal(whileRunningGet.generating, false);
+  assert.equal(whileRunningGet.needsGenerate, false);
+  assert.equal(whileRunningGet.changes.final, false);
+
+  // Direct service call while round 2 is running must NOT dispatch extractor or alter saved cards/marks.
+  const directRes = await m1Service.generateChanges(room.id);
+  assert.equal(extractCalls, 1, "direct generateChanges must call extractor 0 times while round 2 is running");
+  assert.equal(directRes.final, false);
+  assert.equal(directRes.sourceRevision, whileRunningGet.changes.sourceRevision);
+
+  // HTTP POST /changes/generate while round 2 is running must also NOT dispatch extractor.
+  const prevService = service;
+  let reqRes;
+  try {
+    service = m1Service;
+    reqRes = await call("POST", `rooms/${room.id}/changes/generate`, {});
+  } finally {
+    service = prevService;
+  }
+  assert.equal(reqRes.status, 200);
+  assert.equal(reqRes.changes.final, false);
+  assert.equal(extractCalls, 1, "HTTP POST /changes/generate must call extractor 0 times while round 2 is running");
+
+  // Saved cards and owner marks must remain completely untouched.
+  const midData = JSON.parse(readFileSync(file, "utf8"));
+  const midRoom = midData.rooms.find(r => r.id === room.id);
+  assert.deepEqual(midRoom.changes.cards, savedCardsBefore);
+  assert.deepEqual(midRoom.changes.marks, savedMarksBefore);
+
+  // Finish round 2 -> needsGenerate becomes true and extraction runs exactly once.
+  midRoom.rounds.at(-1).status = "done";
+  midRoom.rounds.at(-1).completedAt = "2026-12-27T10:01:00.000Z";
+  midRoom.rounds.at(-1).replies = [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 2 done" }];
+  writeFileSync(file, JSON.stringify(midData, null, 2));
+
+  const afterDoneGet = m1Service.getChanges(room.id);
+  assert.equal(afterDoneGet.generating, false);
+  assert.equal(afterDoneGet.needsGenerate, true);
+
+  const afterDoneGen = await m1Service.generateChanges(room.id);
+  assert.equal(extractCalls, 2, "extraction must run exactly once after round 2 finishes");
+  assert.equal(afterDoneGen.final, true);
+  assert.equal(afterDoneGen.sourceRoundId, "r-conf106-running-2");
+  assert.equal(afterDoneGen.cards[0].title, "Conf106 extract #2");
+});
+
+test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevision, re-extract, or wipe marks/notes", async () => {
+  let extractCalls = 0;
+  let roundMode = "ok";
+  let extractorMode = "ok";
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf108-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundMode === "fail") return { ok: false, error: "provider unavailable" };
+      if (roundMode === "blank") return { ok: true, text: "   \n\t  " };
+      return { ok: true, text: `${seat.label} round 1 contribution` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      if (extractorMode === "fail") return { ok: false, error: "extractor offline" };
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf108 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  // Empty-room check: a done round with only whitespace-only "ok" replies has no contributing round and no extractable content.
+  const emptyCheckRoom = {
+    title: "Empty blank-ok room",
+    lineup,
+    slate: "",
+    docs: [],
+    rounds: [{
+      roundId: "r-blank-only",
+      status: "done",
+      completedAt: "2026-12-27T10:00:00.000Z",
+      replies: [
+        { seatIndex: 0, seat: seatA, status: "ok", text: "   " },
+        { seatIndex: 1, seat: seatB, status: "error", error: "boom" },
+      ],
+    }],
+  };
+  assert.equal(isContributingReply(emptyCheckRoom.rounds[0].replies[0]), false);
+  assert.equal(latestCompletedRound(emptyCheckRoom), null);
+  assert.equal(hasStructuredSourceContent(emptyCheckRoom), false);
+
+  // Round 1 succeeds and produces final cards + saved Keep mark + card note + room note.
+  const room = await m1Service.create({ title: "Conf108 Non-Contributing Round", squad: "efi", lineup });
+  await m1Service.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+
+  const r1State = m1Service.getChanges(room.id);
+  assert.equal(r1State.changes.final, true);
+  assert.notEqual(r1State.needsGenerate, true);
+  const r1RoundId = r1State.changes.sourceRoundId;
+  const r1Revision = r1State.changes.sourceRevision;
+  const r1Card = r1State.changes.cards[0];
+  const r1CardsRev = revOf(r1State.changes);
+
+  await m1Service.updateChangesMarks(room.id, {
+    cardId: r1Card.id,
+    fingerprint: r1Card.fingerprint,
+    cardsRevision: r1CardsRev,
+    mark: "keep",
+    note: "Preserve this card note",
+  });
+  await m1Service.updateChangesMarks(room.id, {
+    cardsRevision: r1CardsRev,
+    roomNote: "Preserve this room note",
+  });
+
+  const beforeR2Data = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  const savedCardsBefore = structuredClone(beforeR2Data.changes.cards);
+  const savedMarksBefore = structuredClone(beforeR2Data.changes.marks);
+  assert.equal(savedMarksBefore.cards[r1Card.id].mark, "keep");
+  assert.equal(savedMarksBefore.cards[r1Card.id].note, "Preserve this card note");
+  assert.equal(savedMarksBefore.roomNote, "Preserve this room note");
+
+  // Round 2 finishes (status: "done") with every seat failing (0 "ok" replies, Slate unchanged).
+  roundMode = "fail";
+  const r2Result = await m1Service.round(room.id, { message: "Round 2 all seats fail" });
+  assert.equal(r2Result.round.status, "done");
+  assert.equal(r2Result.round.replies.filter(isContributingReply).length, 0);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  assert.equal(extractCalls, 1, "all-failed round 2 must NOT auto-trigger extraction");
+  const afterR2 = m1Service.getChanges(room.id);
+  assert.equal(afterR2.changes.sourceRoundId, r1RoundId, "latestCompletedRound must still point to round 1");
+  assert.equal(afterR2.changes.sourceRevision, r1Revision, "roomSourceRevision must be unchanged");
+  assert.equal(Boolean(afterR2.needsGenerate), false, "getChanges must not request regeneration");
+  assert.equal(afterR2.changes.final, true);
+
+  const afterR2Stored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.equal(latestCompletedRound(afterR2Stored)?.roundId, r1RoundId);
+  assert.deepEqual(afterR2Stored.changes.cards, savedCardsBefore);
+  assert.deepEqual(afterR2Stored.changes.marks, savedMarksBefore);
+  assert.equal(afterR2Stored.changesHistory ?? undefined, undefined, "changesHistory must remain empty");
+
+  // Calling generateChanges when extractor fails on the unchanged revision still preserves active marks/notes.
+  extractorMode = "fail";
+  await m1Service.generateChanges(room.id);
+  const afterFallbackStored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.deepEqual(afterFallbackStored.changes.cards, savedCardsBefore);
+  assert.deepEqual(afterFallbackStored.changes.marks, savedMarksBefore);
+  assert.equal(afterFallbackStored.changesHistory ?? undefined, undefined);
+
+  // Round 3 finishes (status: "done") with only whitespace-only "ok" replies -> still no revision shift or extraction.
+  roundMode = "blank";
+  extractorMode = "ok";
+  const callsBeforeR3 = extractCalls;
+  const r3Result = await m1Service.round(room.id, { message: "Round 3 blank ok replies" });
+  assert.equal(r3Result.round.status, "done");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, callsBeforeR3, "blank-ok round 3 must NOT auto-trigger extraction");
+  const afterR3 = m1Service.getChanges(room.id);
+  assert.equal(afterR3.changes.sourceRoundId, r1RoundId);
+  assert.equal(afterR3.changes.sourceRevision, r1Revision);
+  assert.equal(Boolean(afterR3.needsGenerate), false);
+  const afterR3Stored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.deepEqual(afterR3Stored.changes.marks, savedMarksBefore);
+  assert.equal(afterR3Stored.changesHistory ?? undefined, undefined);
+
+  // Terminal status "error" with zero ok replies also keeps round 1 and sourceRevision intact.
+  const errData = JSON.parse(readFileSync(file, "utf8"));
+  const errRoom = errData.rooms.find(r => r.id === room.id);
+  errRoom.rounds.push({
+    roundId: "r-conf108-err-4",
+    ts: "2026-12-27T10:15:00.000Z",
+    completedAt: "2026-12-27T10:16:00.000Z",
+    owner: "Round 4 error status",
+    status: "error",
+    replies: [{ seatIndex: 0, seat: seatA, status: "error", error: "timeout" }],
+  });
+  writeFileSync(file, JSON.stringify(errData, null, 2));
+  const afterErr = m1Service.getChanges(room.id);
+  assert.equal(afterErr.changes.sourceRoundId, r1RoundId);
+  assert.equal(afterErr.changes.sourceRevision, r1Revision);
+  assert.equal(Boolean(afterErr.needsGenerate), false);
+});
+
+test("Conf110 M1: explicit sourceRoundId null from saved Slate after all-failed first round stays final and allows PATCH marks", async () => {
+  let extractCalls = 0;
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf110-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async () => ({ ok: false, error: "provider unavailable" }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf110 Slate card #${extractCalls}`,
+          today: "Blank room",
+          change: "Keep saved Slate card.",
+          modelsFor: [],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  const m1Middleware = createVibesquadMiddleware(process.env.VIBESQUAD_HOME, {
+    conferenceRoom: m1Service,
+    verifyAgent: async ({ id }) => ({ id, team: "efi", role: "lead" }),
+  });
+  const m1Srv = http.createServer((req, res) => m1Middleware(req, res, () => { res.writeHead(404).end(); }));
+  await new Promise(resolve => m1Srv.listen(0, "127.0.0.1", resolve));
+  const m1Call = async (method, path, body) => {
+    const res = await fetch(`http://127.0.0.1:${m1Srv.address().port}/__vibesquad/conference/${path}`, {
+      method,
+      headers: { ...ownerHeaders, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, ...(await res.json()) };
+  };
+
+  try {
+    const room = await m1Service.create({ title: "Conf110 M1", squad: "efi", lineup });
+    const r1 = await m1Service.round(room.id, { message: "All seats fail" });
+    assert.equal(r1.round.status, "done");
+    assert.equal(r1.round.replies.filter(isContributingReply).length, 0);
+    assert.equal(extractCalls, 0);
+
+    // Save a Slate after the all-failed first round and generate final cards (sourceRoundId: null).
+    await m1Service.patch(room.id, { slate: "## Plan\n- Ship the saved Slate card" });
+    const generated = await m1Service.generateChanges(room.id);
+    assert.equal(extractCalls, 1);
+    assert.equal(generated.sourceRoundId, null);
+    assert.equal(generated.roundId, r1.round.roundId, "legacy roundId still points to the failed round");
+    assert.equal(generated.final, true);
+
+    const getRes = await m1Call("GET", `rooms/${room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.sourceRoundId, null);
+    assert.equal(getRes.changes.final, true);
+    assert.ok(!getRes.needsGenerate, "GET /changes must not request regeneration when sourceRoundId is explicitly null");
+
+    const card = getRes.changes.cards[0];
+    const cardsRevision = revOf(getRes.changes);
+    const patchRes = await m1Call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      cardsRevision,
+      mark: "keep",
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.marks.cards[card.id].mark, "keep");
+
+    const storedRoom = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+    assert.equal(storedRoom.changes.sourceRoundId, null);
+    assert.equal(storedRoom.changes.marks.cards[card.id].mark, "keep");
+  } finally {
+    await new Promise(resolve => m1Srv.close(resolve));
+  }
+});
+
+test("Conf110 M2: failed retryFinalizer rewriting completedAt does not change sourceRevision, re-extract, or archive marks; successful retryFinalizer does", async () => {
+  let extractCalls = 0;
+  let guestCalls = 0;
+  let finalizerMode = "fail";
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf110-m2-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m2Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      guestCalls += 1;
+      if (guestCalls >= 2) {
+        if (finalizerMode === "fail") return { ok: false, error: "finalizer down" };
+        return { ok: true, text: `${seat.label} retried finalizer reply` };
+      }
+      return { ok: true, text: `${seat.label} round 1 contribution` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf110 M2 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  const room = await m2Service.create({ title: "Conf110 M2", squad: "efi", lineup });
+  const r1 = await m2Service.round(room.id, { message: "Seat 1 succeeds, finalizer fails" });
+  assert.equal(r1.round.replies[0].status, "ok");
+  assert.equal(r1.round.replies[1].status, "error");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+
+  const r1State = m2Service.getChanges(room.id);
+  assert.equal(r1State.changes.final, true);
+  const r1Revision = r1State.changes.sourceRevision;
+  const r1Card = r1State.changes.cards[0];
+  const r1CardsRev = revOf(r1State.changes);
+  const r1CompletedAtBefore = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id).rounds[0].completedAt;
+
+  await m2Service.updateChangesMarks(room.id, {
+    cardId: r1Card.id,
+    fingerprint: r1Card.fingerprint,
+    cardsRevision: r1CardsRev,
+    mark: "keep",
+    note: "Keep across failed retry",
+  });
+  await m2Service.updateChangesMarks(room.id, {
+    cardsRevision: r1CardsRev,
+    roomNote: "Room note across failed retry",
+  });
+  const savedMarksBefore = structuredClone(
+    JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id).changes.marks,
+  );
+
+  // Wait so retryFinalizer writes a strictly later completedAt timestamp.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await m2Service.retryFinalizer(room.id);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  const afterFailedRetryStored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.notEqual(
+    afterFailedRetryStored.rounds[0].completedAt,
+    r1CompletedAtBefore,
+    "failed retryFinalizer must have rewritten completedAt",
+  );
+  const afterFailedRetry = m2Service.getChanges(room.id);
+  assert.equal(afterFailedRetry.changes.sourceRevision, r1Revision, "sourceRevision must ignore completedAt");
+  assert.equal(afterFailedRetry.changes.final, true);
+  assert.ok(!afterFailedRetry.needsGenerate);
+  assert.equal(extractCalls, 1, "failed retryFinalizer must NOT trigger re-extraction");
+  assert.deepEqual(afterFailedRetryStored.changes.marks, savedMarksBefore);
+  assert.equal(afterFailedRetryStored.changesHistory ?? undefined, undefined, "changesHistory must remain empty");
+
+  // When retryFinalizer succeeds with a new ok reply, sourceRevision advances and extraction runs once.
+  finalizerMode = "ok";
+  await m2Service.retryFinalizer(room.id);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  assert.equal(extractCalls, 2, "successful retryFinalizer must trigger extraction once");
+  const afterOkRetry = m2Service.getChanges(room.id);
+  assert.notEqual(afterOkRetry.changes.sourceRevision, r1Revision, "new ok reply must change sourceRevision");
+  assert.equal(afterOkRetry.changes.final, true);
+  assert.equal(afterOkRetry.changes.cards[0].title, "Conf110 M2 extract #2");
+});
+
+test("Conf112 M1: removing a seat mid-extraction changes roomSourceRevision via effectiveSeatLegendKey and discards stale attribution", async () => {
+  assert.notEqual(
+    friendlyModelName(seatA.label || seatA.model),
+    friendlyModelName(seatB.label || seatB.model),
+    "test requires two distinct model names",
+  );
+  const nameA = friendlyModelName(seatA.label || seatA.model);
+  const nameB = friendlyModelName(seatB.label || seatB.model);
+
+  const room = await service.create({
+    title: "Lineup Legend Race",
+    squad: "efi",
+    lineup: [seatA, seatB],
+    slate: "## Plan\n- Ship the compact header",
+  });
+
+  // Confirm helper outputs match the packet header inputs.
+  const initialStored = stored().find(r => r.id === room.id);
+  assert.equal(effectiveRoomTitle(initialStored), "Lineup Legend Race");
+  const legendBefore = effectiveSeatLegendKey(initialStored);
+  const packetBefore = buildChangesPacket(initialStored);
+  assert.match(packetBefore, new RegExp(`- Seat 1 = ${nameA}`));
+  assert.match(packetBefore, new RegExp(`- Seat 2 = ${nameB}`));
+
+  // Confirm image key tracks name changes and roomSourceRevision tracks title edits.
+  assert.notEqual(
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "before.png" }], rounds: [] }),
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "after.png" }], rounds: [] }),
+  );
+  assert.equal(
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "same.png" }], rounds: [] }),
+    effectiveRoomImagesKey({ pendingImages: [], rounds: [{ images: [{ id: "img-1", name: "same.png" }] }] }),
+  );
+
+  let extractCount = 0;
+  let releaseFirst;
+  const firstStarted = new Promise(resolve => {
+    opts.runExtractor = async ({ prompt }) => {
+      extractCount += 1;
+      if (extractCount === 1) {
+        assert.match(prompt, new RegExp(`- Seat 1 = ${nameA}`));
+        resolve();
+        await new Promise(r => { releaseFirst = r; });
+        return JSON.stringify({
+          cards: [{
+            section: "Header",
+            title: "Stale Sonnet attribution card",
+            today: "Not stated",
+            todayQuote: "",
+            change: `Use compact header (${nameA} proposal).`,
+            modelsFor: [nameA],
+          }],
+        });
+      }
+      assert.match(prompt, new RegExp(`- Seat 1 = ${nameB}`));
+      assert.doesNotMatch(prompt, new RegExp(`- Seat 1 = ${nameA}`));
+      return JSON.stringify({
+        cards: [{
+          section: "Header",
+          title: "Fresh Sol card",
+          today: "Not stated",
+          todayQuote: "",
+          change: `Use compact header (${nameB} proposal).`,
+          modelsFor: [nameB],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const revBefore = service.getChanges(room.id).changes.sourceRevision;
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await firstStarted;
+
+  // Remove Seat 1 (Sonnet) while extraction is still in flight -> Seat 1 becomes Sol.
+  const patchRes = await call("PATCH", `rooms/${room.id}`, { lineup: [seatB] });
+  assert.equal(patchRes.status, 200);
+  const updatedStored = stored().find(r => r.id === room.id);
+  const legendAfter = effectiveSeatLegendKey(updatedStored);
+  assert.notEqual(legendAfter, legendBefore, "effectiveSeatLegendKey must change when Seat 1 is removed");
+  assert.match(buildChangesPacket(updatedStored), new RegExp(`- Seat 1 = ${nameB}`));
+  assert.doesNotMatch(buildChangesPacket(updatedStored), new RegExp(`- Seat 1 = ${nameA}`));
+
+  const revAfterRemove = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revAfterRemove, revBefore, "roomSourceRevision must change when lineup changes");
+
+  // Resolve the old extraction -> MUST be discarded as stale (NOT final: true with stale Sonnet attribution).
+  releaseFirst();
+  const staleRes = await genPromise;
+  assert.equal(staleRes.status, 200);
+  assert.equal(staleRes.changes.final, false);
+  assert.doesNotMatch(JSON.stringify(staleRes.changes), /Stale Sonnet attribution card/);
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), /Stale Sonnet attribution card/);
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined);
+
+  // Fresh extraction against the new lineup succeeds with final: true.
+  const freshRes = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(freshRes.status, 200);
+  assert.equal(freshRes.changes.final, true);
+  assert.equal(freshRes.changes.source, "model");
+  assert.equal(freshRes.changes.sourceRevision, revAfterRemove);
+  assert.equal(freshRes.changes.cards[0].title, "Fresh Sol card");
+  assert.deepEqual(freshRes.changes.cards[0].modelsFor, [nameB]);
+
+  // Title changes also invalidate sourceRevision (since Room title is in the extractor packet).
+  const titlePatch = await call("PATCH", `rooms/${room.id}`, { title: "Renamed Lineup Legend Race" });
+  assert.equal(titlePatch.status, 200);
+  const afterTitleGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.notEqual(afterTitleGet.changes.sourceRevision, revAfterRemove);
+  assert.equal(afterTitleGet.changes.final, false);
+  assert.equal(afterTitleGet.needsGenerate, true);
+});
+
+test("Conf114 M1: Slate Markdown indentation and doc name/text colon-prefix moves change roomSourceRevision and trigger regeneration", async () => {
+  let extractCalls = 0;
+  opts.runExtractor = async () => {
+    extractCalls += 1;
+    return JSON.stringify({
+      cards: [{
+        section: "Plan",
+        title: `Conf114 M1 extract #${extractCalls}`,
+        today: "Not stated",
+        todayQuote: "",
+        change: "Keep exact formatting boundaries",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  // Part A: Adding leading Markdown indentation to Slate (trimmed by old hashSlate) must advance v2 revision.
+  const slateRoom = await service.create({
+    title: "Conf114 M1 Slate Indent",
+    squad: "efi",
+    lineup,
+    slate: "- item",
+  });
+  const sGen1 = await call("POST", `rooms/${slateRoom.id}/changes/generate`);
+  assert.equal(sGen1.status, 200);
+  assert.equal(sGen1.changes.final, true);
+  assert.match(sGen1.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  const slateRev1 = sGen1.changes.sourceRevision;
+
+  const indentPatch = await call("PATCH", `rooms/${slateRoom.id}`, { slate: "    - item" });
+  assert.equal(indentPatch.status, 200);
+  const afterIndent = await call("GET", `rooms/${slateRoom.id}/changes`);
+  assert.equal(afterIndent.status, 200);
+  assert.match(afterIndent.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  assert.notEqual(afterIndent.changes.sourceRevision, slateRev1, "leading Markdown indentation must change sourceRevision");
+  assert.equal(afterIndent.changes.final, false);
+  assert.equal(afterIndent.needsGenerate, true);
+
+  // Part B: Moving a colon-delimited prefix between doc.text and doc.name must advance v2 revision.
+  const docRoom = await service.create({
+    title: "Conf114 M1 Doc Delimiter",
+    squad: "efi",
+    lineup,
+    slate: "",
+  });
+  const addedDoc = await service.changeDoc(docRoom.id, { input: { name: "a", text: "b:c", enabled: true } });
+  const docId = addedDoc.doc.id;
+
+  const dGen1 = await call("POST", `rooms/${docRoom.id}/changes/generate`);
+  assert.equal(dGen1.status, 200);
+  assert.equal(dGen1.changes.final, true);
+  assert.match(dGen1.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  const docRev1 = dGen1.changes.sourceRevision;
+
+  await service.changeDoc(docRoom.id, { docId, input: { name: "a:b", text: "c", enabled: true } });
+  const afterDocMove = await call("GET", `rooms/${docRoom.id}/changes`);
+  assert.equal(afterDocMove.status, 200);
+  assert.match(afterDocMove.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+  assert.notEqual(afterDocMove.changes.sourceRevision, docRev1, "moving a colon-delimited prefix from doc text to name must change sourceRevision");
+  assert.equal(afterDocMove.changes.final, false);
+  assert.equal(afterDocMove.needsGenerate, true);
+});
+
+test("Conf114 M2: unchanged rooms persisted with 5-part or 6-part legacy sourceRevision preserve marks and roomNote without regenerating", async () => {
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeLegacyRevisions = room => {
+    const latest = latestCompletedRound(room);
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const attach5 = legacyHash(`images:${Array.from(imageIdSet).sort().join(",")}`);
+    const attach6 = legacyHash(`images:${effectiveRoomImagesKey(room)}`);
+    const metaHash = legacyHash(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`);
+    if (!latest) {
+      return {
+        fivePart: `none::${slateHash}:${docsHash}:${attach5}`,
+        sixPart: `none::${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+      };
+    }
+    const repliesHash = legacyHash(
+      latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0"),
+    );
+    const roundPart = latest.roundId || "round";
+    return {
+      fivePart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach5}`,
+      sixPart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+    };
+  };
+
+  for (const format of ["fivePart", "sixPart"]) {
+    let extractCalls = 0;
+    opts.baseHome = mkdtempSync(join(tmpdir(), `conf114-m2-${format}-`));
+    opts.runExtractor = async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "UI",
+          title: `Conf114 M2 ${format} card #${extractCalls}`,
+          today: "Not stated",
+          todayQuote: "",
+          change: "Keep saved marks intact across revision format upgrades",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    };
+    service = createConferenceRoom(opts);
+
+    const room = await service.create({
+      title: `Conf114 M2 ${format}`,
+      squad: "efi",
+      lineup,
+      slate: "## Plan\n- Preserve legacy saved marks",
+    });
+    await service.changeDoc(room.id, { input: { name: "notes.md", text: "Existing notes", enabled: true } });
+
+    const gen1 = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen1.status, 200);
+    assert.equal(gen1.changes.final, true);
+    assert.equal(extractCalls, 1);
+    const card = gen1.changes.cards[0];
+
+    const mark1 = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: revOf(gen1.changes),
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      mark: "keep",
+      roomNote: `Saved note (${format})`,
+    });
+    assert.equal(mark1.status, 200);
+
+    // Rewrite persisted sourceRevision to the previous 5-part or 6-part format.
+    const roomsFile = join(opts.baseHome, "conference-rooms.json");
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const targetRoom = disk.rooms.find(r => r.id === room.id);
+    const legacyRev = computeLegacyRevisions(targetRoom)[format];
+    assert.ok(!legacyRev.startsWith("v2:"), `${format} must be a legacy format`);
+    targetRoom.changes.sourceRevision = legacyRev;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    // Reload service and verify unchanged room stays final with marks/note preserved and 0 regenerations.
+    extractCalls = 0;
+    service = createConferenceRoom(opts);
+
+    const getRes = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, true, `${format} unchanged room must stay final`);
+    assert.ok(!getRes.needsGenerate, `${format} unchanged room must not request regeneration`);
+    assert.equal(getRes.changes.sourceRevision, gen1.changes.sourceRevision);
+    assert.equal(getRes.changes.marks.cards[card.id]?.mark, "keep");
+    assert.equal(getRes.changes.marks.roomNote, `Saved note (${format})`);
+    assert.equal(stored().find(r => r.id === room.id).changesHistory, undefined);
+    assert.equal(extractCalls, 0);
+
+    // PATCH /changes/marks succeeds against the unchanged legacy-revision room.
+    const patchMarks = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: revOf(getRes.changes),
+      roomNote: `Updated note (${format})`,
+    });
+    assert.equal(patchMarks.status, 200);
+    assert.equal(patchMarks.marks.cards[card.id]?.mark, "keep");
+    assert.equal(patchMarks.marks.roomNote, `Updated note (${format})`);
+    assert.equal(extractCalls, 0);
+
+    // Editing the room's Slate invalidates the legacy revision and regenerates cleanly to v2:...
+    const editRes = await call("PATCH", `rooms/${room.id}`, { slate: "## Plan\n- Actually edited Slate" });
+    assert.equal(editRes.status, 200);
+
+    const afterEditGet = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(afterEditGet.status, 200);
+    assert.equal(afterEditGet.changes.final, false);
+    assert.equal(afterEditGet.needsGenerate, true);
+    assert.match(afterEditGet.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+
+    const gen2 = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen2.status, 200);
+    assert.equal(gen2.changes.final, true);
+    assert.match(gen2.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.equal(extractCalls, 1);
+    const afterDisk = stored().find(r => r.id === room.id);
+    assert.equal(afterDisk.changesHistory?.length, 1);
+    assert.equal(afterDisk.changesHistory[0].sourceRevision, gen1.changes.sourceRevision);
+    assert.equal(afterDisk.changesHistory[0].marks.cards[card.id]?.mark, "keep");
+    assert.equal(afterDisk.changesHistory[0].marks.roomNote, `Updated note (${format})`);
+  }
+});
+
+test("Conf116 M1: upgrading valid legacy sourceRevision before mutation catches title rename (5-part) and Slate indent (6-part)", async () => {
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeLegacyRevisions = room => {
+    const latest = latestCompletedRound(room);
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const attach5 = legacyHash(`images:${Array.from(imageIdSet).sort().join(",")}`);
+    const attach6 = legacyHash(`images:${effectiveRoomImagesKey(room)}`);
+    const metaHash = legacyHash(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`);
+    if (!latest) {
+      return {
+        fivePart: `none::${slateHash}:${docsHash}:${attach5}`,
+        sixPart: `none::${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+      };
+    }
+    const repliesHash = legacyHash(
+      latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0"),
+    );
+    const roundPart = latest.roundId || "round";
+    return {
+      fivePart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach5}`,
+      sixPart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+    };
+  };
+
+  const setupLegacyRoom = async ({ label, title, slate, format }) => {
+    let extractCalls = 0;
+    opts.baseHome = mkdtempSync(join(tmpdir(), `conf116-m1-${label}-`));
+    opts.runExtractor = async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf116 M1 ${label} card #${extractCalls}`,
+          today: "Not stated",
+          todayQuote: "",
+          change: "Keep sourceRevision pinned before edits",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    };
+    service = createConferenceRoom(opts);
+    const room = await service.create({ title, squad: "efi", lineup, slate });
+    const gen = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen.status, 200);
+    assert.equal(gen.changes.final, true);
+    const preEditV2 = gen.changes.sourceRevision;
+    assert.match(preEditV2, /^v2:[0-9a-f]{24}$/);
+    const card = gen.changes.cards[0];
+    const oldCardsRev = revOf(gen.changes);
+
+    const mark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: oldCardsRev,
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      mark: "keep",
+      note: `Card note (${label})`,
+      roomNote: `Room note (${label})`,
+    });
+    assert.equal(mark.status, 200);
+
+    // Rewrite persisted sourceRevision to the legacy format and reload a fresh service instance.
+    const roomsFile = join(opts.baseHome, "conference-rooms.json");
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const targetRoom = disk.rooms.find(r => r.id === room.id);
+    const legacyRev = computeLegacyRevisions(targetRoom)[format];
+    assert.ok(!legacyRev.startsWith("v2:"));
+    targetRoom.changes.sourceRevision = legacyRev;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    extractCalls = 0;
+    service = createConferenceRoom(opts);
+    return { room, card, oldCardsRev, preEditV2, legacyRev, roomsFile, getExtractCalls: () => extractCalls };
+  };
+
+  // 1) 5-part legacy fixture -> rename room FIRST (no prior GET /changes) -> invalidated, 409 on marks.
+  {
+    const fx = await setupLegacyRoom({ label: "rename-5part", title: "Original Title", slate: "## Plan\n- Keep", format: "fivePart" });
+    const patchRes = await call("PATCH", `rooms/${fx.room.id}`, { title: "Renamed Title" });
+    assert.equal(patchRes.status, 200);
+
+    const afterDisk = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(afterDisk.changes.sourceRevision, fx.preEditV2, "rename must pin pre-edit v2 sourceRevision before mutating title");
+
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, false);
+    assert.equal(getRes.needsGenerate, true);
+    assert.match(getRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.notEqual(getRes.changes.sourceRevision, fx.preEditV2);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: fx.oldCardsRev,
+      cardId: fx.card.id,
+      fingerprint: fx.card.fingerprint,
+      mark: "cut",
+    });
+    assert.equal(markRes.status, 409);
+  }
+
+  // 2) 6-part legacy fixture -> add leading Markdown indentation to Slate FIRST (no prior GET /changes) -> invalidated, 409 on marks.
+  {
+    const fx = await setupLegacyRoom({ label: "indent-6part", title: "Indent Room", slate: "- item", format: "sixPart" });
+    const patchRes = await call("PATCH", `rooms/${fx.room.id}`, { slate: "    - item" });
+    assert.equal(patchRes.status, 200);
+
+    const afterDisk = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(afterDisk.changes.sourceRevision, fx.preEditV2, "slate edit must pin pre-edit v2 sourceRevision before mutating slate");
+
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, false);
+    assert.equal(getRes.needsGenerate, true);
+    assert.match(getRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.notEqual(getRes.changes.sourceRevision, fx.preEditV2);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: fx.oldCardsRev,
+      cardId: fx.card.id,
+      fingerprint: fx.card.fingerprint,
+      mark: "cut",
+    });
+    assert.equal(markRes.status, 409);
+  }
+
+  // 3) Unchanged 5-part and 6-part legacy fixtures -> stay final: true, upgrade to exact pre-edit v2 hash, preserve marks/notes, accept marks PATCH 200.
+  for (const format of ["fivePart", "sixPart"]) {
+    const fx = await setupLegacyRoom({ label: `unchanged-${format}`, title: `Unchanged ${format}`, slate: "- item", format });
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, true);
+    assert.ok(!getRes.needsGenerate);
+    assert.equal(getRes.changes.sourceRevision, fx.preEditV2);
+    assert.equal(getRes.changes.marks.cards[fx.card.id]?.mark, "keep");
+    assert.equal(getRes.changes.marks.cards[fx.card.id]?.note, `Card note (unchanged-${format})`);
+    assert.equal(getRes.changes.marks.roomNote, `Room note (unchanged-${format})`);
+    assert.equal(fx.getExtractCalls(), 0);
+    assert.equal(stored().find(r => r.id === fx.room.id).changesHistory, undefined);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: revOf(getRes.changes),
+      roomNote: `Still editable (${format})`,
+    });
+    assert.equal(markRes.status, 200);
+    assert.equal(markRes.changes.sourceRevision, fx.preEditV2);
+    assert.equal(markRes.marks.cards[fx.card.id]?.mark, "keep");
+    assert.equal(markRes.marks.cards[fx.card.id]?.note, `Card note (unchanged-${format})`);
+    assert.equal(markRes.marks.roomNote, `Still editable (${format})`);
+    assert.equal(fx.getExtractCalls(), 0);
+
+    const persisted = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(persisted.changes.sourceRevision, fx.preEditV2);
+  }
+});
+
+test("Conf118 M1: stale legacy sourceRevision is retired to non-matching v2 sentinel and cannot resurrect across edits", async () => {
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeLegacyRevisions = room => {
+    const latest = latestCompletedRound(room);
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const attach5 = legacyHash(`images:${Array.from(imageIdSet).sort().join(",")}`);
+    const attach6 = legacyHash(`images:${effectiveRoomImagesKey(room)}`);
+    const metaHash = legacyHash(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`);
+    if (!latest) {
+      return {
+        fivePart: `none::${slateHash}:${docsHash}:${attach5}`,
+        sixPart: `none::${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+      };
+    }
+    const repliesHash = legacyHash(
+      latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0"),
+    );
+    const roundPart = latest.roundId || "round";
+    return {
+      fivePart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach5}`,
+      sixPart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+    };
+  };
+
+  for (const format of ["sixPart", "fivePart"]) {
+    for (const nextSlate of ["    - first", "- first"]) {
+      const label = `${format}-${nextSlate.startsWith(" ") ? "indented" : "exact"}`;
+      let extractCalls = 0;
+      opts.baseHome = mkdtempSync(join(tmpdir(), `conf118-m1-${label}-`));
+      opts.runExtractor = async () => {
+        extractCalls += 1;
+        return JSON.stringify({
+          cards: [{
+            section: "Plan",
+            title: `Conf118 M1 ${label} card #${extractCalls}`,
+            today: "Not stated",
+            todayQuote: "",
+            change: "Retire stale legacy revisions permanently",
+            modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+          }],
+        });
+      };
+      service = createConferenceRoom(opts);
+      const room = await service.create({ title: `Conf118 ${label}`, squad: "efi", lineup, slate: "- first" });
+      const gen = await call("POST", `rooms/${room.id}/changes/generate`);
+      assert.equal(gen.status, 200);
+      assert.equal(gen.changes.final, true);
+      const card = gen.changes.cards[0];
+      const oldCardsRev = revOf(gen.changes);
+
+      const mark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+        cardsRevision: oldCardsRev,
+        cardId: card.id,
+        fingerprint: card.fingerprint,
+        mark: "keep",
+        note: `History note (${label})`,
+        roomNote: `History room note (${label})`,
+      });
+      assert.equal(mark.status, 200);
+
+      // Persist legacy sourceRevision for "- first", then mutate Slate to "- second" before upgrade (stale).
+      const roomsFile = join(opts.baseHome, "conference-rooms.json");
+      const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+      const targetRoom = disk.rooms.find(r => r.id === room.id);
+      const legacyRev = computeLegacyRevisions(targetRoom)[format];
+      assert.ok(!legacyRev.startsWith("v2:"));
+      targetRoom.changes.sourceRevision = legacyRev;
+      targetRoom.slate = "- second";
+      writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+      const expectedRetired = `v2:stale-legacy:${createHash("sha256").update(legacyRev).digest("hex")}`;
+      extractCalls = 0;
+      service = createConferenceRoom(opts);
+
+      // Pre-edit upgrade runs directly inside PATCH /rooms/:id without any prior GET /changes.
+      const patchRes = await call("PATCH", `rooms/${room.id}`, { slate: nextSlate });
+      assert.equal(patchRes.status, 200);
+
+      const afterPatchDisk = JSON.parse(readFileSync(roomsFile, "utf8")).rooms.find(r => r.id === room.id);
+      assert.equal(afterPatchDisk.changes.sourceRevision, expectedRetired);
+      assert.match(afterPatchDisk.changes.sourceRevision, /^v2:stale-legacy:[0-9a-f]{64}$/);
+      assert.equal(afterPatchDisk.changes.cards.length, 1);
+      assert.equal(afterPatchDisk.changes.cards[0].id, card.id);
+      assert.equal(afterPatchDisk.changes.marks.cards[card.id]?.mark, "keep");
+      assert.equal(afterPatchDisk.changes.marks.cards[card.id]?.note, `History note (${label})`);
+      assert.equal(afterPatchDisk.changes.marks.roomNote, `History room note (${label})`);
+
+      const getRes = await call("GET", `rooms/${room.id}/changes`);
+      assert.equal(getRes.status, 200);
+      assert.equal(getRes.changes.final, false);
+      assert.equal(getRes.needsGenerate, true);
+      assert.match(getRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+      assert.notEqual(getRes.changes.sourceRevision, expectedRetired);
+
+      const markRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+        cardsRevision: oldCardsRev,
+        cardId: card.id,
+        fingerprint: card.fingerprint,
+        mark: "cut",
+        note: "Should not overwrite history",
+      });
+      assert.equal(markRes.status, 409);
+
+      // History remains intact after rejected mark PATCH.
+      const afterRejectDisk = JSON.parse(readFileSync(roomsFile, "utf8")).rooms.find(r => r.id === room.id);
+      assert.equal(afterRejectDisk.changes.sourceRevision, expectedRetired);
+      assert.equal(afterRejectDisk.changes.cards[0].id, card.id);
+      assert.equal(afterRejectDisk.changes.marks.cards[card.id]?.mark, "keep");
+      assert.equal(afterRejectDisk.changes.marks.cards[card.id]?.note, `History note (${label})`);
+      assert.equal(afterRejectDisk.changes.marks.roomNote, `History room note (${label})`);
+
+      // Regenerating archives the retired stale changes and marks cleanly into changesHistory.
+      const regenRes = await call("POST", `rooms/${room.id}/changes/generate`);
+      assert.equal(regenRes.status, 200);
+      assert.equal(regenRes.changes.final, true);
+      assert.equal(extractCalls, 1);
+      assert.match(regenRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+
+      const afterRegenDisk = JSON.parse(readFileSync(roomsFile, "utf8")).rooms.find(r => r.id === room.id);
+      assert.equal(afterRegenDisk.changesHistory?.length, 1);
+      assert.equal(afterRegenDisk.changesHistory[0].sourceRevision, expectedRetired);
+      assert.equal(afterRegenDisk.changesHistory[0].cards[0].id, card.id);
+      assert.equal(afterRegenDisk.changesHistory[0].marks.cards[card.id]?.mark, "keep");
+      assert.equal(afterRegenDisk.changesHistory[0].marks.cards[card.id]?.note, `History note (${label})`);
+      assert.equal(afterRegenDisk.changesHistory[0].marks.roomNote, `History room note (${label})`);
+    }
+  }
+});
+
+test("Conf120 H1: pickExtractorSeat binds extraction strictly to room.lineup backends (local-only, single hosted, empty)", async () => {
+  // 1. Real provider registry: local-only ollama/qwen3-coder:30b must NEVER select claude-sonnet-5-5.
+  const realRegistryCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+  };
+  const localOnlyRoom = {
+    title: "Local Only",
+    lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }],
+    slate: "## Plan\n- Keep everything local",
+    rounds: [],
+  };
+  const pickedLocalReal = pickExtractorSeat(localOnlyRoom, realRegistryCaps);
+  assert.ok(pickedLocalReal, "expected local ollama seat to be selected when available");
+  assert.equal(pickedLocalReal.model, "ollama/qwen3-coder:30b");
+  assert.notEqual(pickedLocalReal.provider, "claude");
+
+  // 2. Local-only lineup with hosted opencode-go (same CLI wrapper!) and claude-sonnet-5-5 available:
+  //    must pick only ollama/qwen3-coder:30b, never opencode-go/* or claude-sonnet-5-5.
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const mixedProvidersCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      codex: {
+        models: [{ id: "gpt-6.2-sol", label: "Sol", family: "codex", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      "antigravity-cli": {
+        models: [
+          { id: "gemini-helium", label: "Helium", family: "gemini", status: "active" },
+          { id: "claude-sonnet-5-5-medium", label: "AGY Sonnet", family: "claude", status: "active" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [
+          { id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" },
+          { id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, mixedProvidersCaps)?.model, "ollama/qwen3-coder:30b");
+
+  // 3. Hosted opencode-go lineup must NOT cross into local ollama or claude.
+  const opencodeGoRoom = {
+    title: "OpenCode Go Only",
+    lineup: [{ provider: "opencode", model: "opencode-go/deepseek-v4.1-flash" }],
+    slate: "## Plan\n- Stay on opencode-go",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(opencodeGoRoom, mixedProvidersCaps)?.model, "opencode-go/deepseek-v4.1-flash");
+
+  // 4. Local-only lineup when NO authorized tools-off local seat is available:
+  //    must return null and extractRoomChanges must fall back without dispatching to hosted models.
+  const hostedOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: mixedProvidersCaps.providers.claude,
+      opencode: {
+        models: [{ id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, hostedOnlyCaps), null);
+  const localToolsOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: mixedProvidersCaps.providers.claude,
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+    localRoutes: {
+      ollama: {
+        runner: "opencode",
+        label: "Ollama (local)",
+        npm: "@ai-sdk/openai-compatible",
+        baseUrlEnv: "VS_OLLAMA_BASE_URL",
+        defaultBaseUrl: "http://127.0.0.1:11434/v1",
+        oneShotToolsOff: { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: ["search_web"] },
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, localToolsOnlyCaps), null);
+  const localFallback = await extractRoomChanges(localOnlyRoom, { capOpts: hostedOnlyCaps });
+  assert.equal(localFallback.source, "fallback");
+  assert.match(localFallback.error, /no available/i);
+
+  // 5. Single hosted-provider lineup (codex / openai) must NEVER select claude-sonnet-5-5.
+  const codexRoom = {
+    title: "Codex Only",
+    lineup: [{ provider: "codex", model: "gpt-5.4" }],
+    slate: "## Plan\n- Keep on codex",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(codexRoom, mixedProvidersCaps)?.model, "gpt-6.2-sol");
+  assert.equal(pickExtractorSeat({ ...codexRoom, lineup: [{ provider: "openai", model: "gpt-5.4" }] }, mixedProvidersCaps)?.model, "gpt-6.2-sol");
+  const claudeOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: { claude: mixedProvidersCaps.providers.claude },
+  };
+  assert.equal(pickExtractorSeat(codexRoom, claudeOnlyCaps), null);
+  const codexFallback = await extractRoomChanges(codexRoom, { capOpts: claudeOnlyCaps });
+  assert.equal(codexFallback.source, "fallback");
+  assert.match(codexFallback.error, /no available/i);
+
+  // 6. antigravity-cli gemini lineup must NOT select direct claude or agy-claude.
+  const geminiRoom = {
+    title: "Gemini Only",
+    lineup: [{ provider: "antigravity-cli", model: "gemini-helium" }],
+    slate: "## Plan\n- Keep on gemini",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(geminiRoom, mixedProvidersCaps)?.model, "gemini-helium");
+
+  // 7. Empty / unresolvable lineup fails closed -> null -> plain fallback.
+  for (const lineup of [[], undefined, null, [{ model: "claude-sonnet-5-5" }], [{}]]) {
+    const emptyRoom = { title: "Empty", lineup, slate: "## Plan\n- Empty", rounds: [] };
+    assert.equal(pickExtractorSeat(emptyRoom, mixedProvidersCaps), null);
+  }
+  const emptyFallback = await extractRoomChanges(
+    { title: "Empty", lineup: [], slate: "## Plan\n- Empty", rounds: [] },
+    { capOpts: mixedProvidersCaps },
+  );
+  assert.equal(emptyFallback.source, "fallback");
+  assert.match(emptyFallback.error, /no available/i);
+});
+
+test("Conf122 H1: revalidates live room lineup and state after warmGuestSeats before outbound dispatch", async () => {
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const capOpts = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  const makePausedWarm = () => {
+    let release;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const warmGuestSeats = async () => {
+      markStarted();
+      await new Promise(resolve => { release = resolve; });
+    };
+    return { warmGuestSeats, started, resume: () => release() };
+  };
+
+  // (a) Hosted backend removed during warm-up (revision changed) -> run NEVER called.
+  const initialRoom = {
+    id: "room-h1-a",
+    squad: "efi",
+    title: "Warmup Removal",
+    lineup: [
+      { provider: "claude", model: "claude-sonnet-5-5" },
+      { provider: "opencode", model: "ollama/qwen3-coder:30b" },
+    ],
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [],
+    rounds: [],
+  };
+  let liveRoom = structuredClone(initialRoom);
+  let dispatched = [];
+  const fakeRev = r => JSON.stringify(r?.lineup ?? []);
+  const warmA = makePausedWarm();
+  const resAPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmA.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: JSON.stringify({ cards: [{ section: "S", title: "T", change: "C", modelsFor: ["Sonnet"] }] }) };
+    },
+    getLiveRoom: () => liveRoom,
+    expectedRevision: fakeRev(initialRoom),
+    getSourceRevision: fakeRev,
+  });
+  await warmA.started;
+  liveRoom = { ...liveRoom, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] };
+  warmA.resume();
+  const resA = await resAPromise;
+  assert.equal(dispatched.length, 0, "must never dispatch after hosted backend is removed during warm-up");
+  assert.equal(resA.source, "fallback");
+  assert.match(resA.error, /changed before card extraction/i);
+
+  // (b) Hosted backend removed during warm-up with NO revision callback -> liveRoom lineup still blocks hosted backend.
+  const warmB = makePausedWarm();
+  dispatched = [];
+  let liveRoomB = structuredClone(initialRoom);
+  const resBPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmB.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: JSON.stringify({ cards: [{ section: "S", title: "T", change: "C", modelsFor: ["Qwen Local"] }] }) };
+    },
+    getLiveRoom: () => liveRoomB,
+  });
+  await warmB.started;
+  liveRoomB = { ...liveRoomB, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] };
+  warmB.resume();
+  const resB = await resBPromise;
+  assert.equal(resB.source, "model");
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].model, "ollama/qwen3-coder:30b", "must select only from liveRoom lineup, never removed hosted backend");
+
+  // (c) All backends removed during warm-up -> run NEVER called.
+  const warmC = makePausedWarm();
+  dispatched = [];
+  let liveRoomC = structuredClone(initialRoom);
+  const resCPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmC.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomC,
+  });
+  await warmC.started;
+  liveRoomC = { ...liveRoomC, lineup: [] };
+  warmC.resume();
+  const resC = await resCPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resC.source, "fallback");
+  assert.match(resC.error, /no available model/i);
+
+  // (d) Round started during warm-up -> run NEVER called.
+  const warmD = makePausedWarm();
+  dispatched = [];
+  let liveRoomD = structuredClone(initialRoom);
+  const resDPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmD.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomD,
+    expectedRevision: fakeRev(initialRoom),
+    getSourceRevision: fakeRev,
+  });
+  await warmD.started;
+  liveRoomD = { ...liveRoomD, rounds: [{ roundId: "r-live", status: "running", replies: [] }] };
+  warmD.resume();
+  const resD = await resDPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resD.source, "fallback");
+  assert.match(resD.error, /round in progress/i);
+
+  // (e) Room deleted during warm-up -> run NEVER called.
+  const warmE = makePausedWarm();
+  dispatched = [];
+  let liveRoomE = structuredClone(initialRoom);
+  const resEPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmE.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomE,
+  });
+  await warmE.started;
+  liveRoomE = null;
+  warmE.resume();
+  const resE = await resEPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resE.source, "fallback");
+  assert.match(resE.error, /no longer exists/i);
+
+  // (f) Conference room service: patching lineup aborts in-flight generateChanges cleanly without overwriting live state.
+  const room = await service.create({
+    title: "Patch Abort",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Keep camp tidy",
+  });
+  let abortedSignal = null;
+  let releaseExt;
+  let extStartedResolve;
+  const extStarted = new Promise(resolve => { extStartedResolve = resolve; });
+  opts.runExtractor = async ({ signal }) => {
+    abortedSignal = signal;
+    extStartedResolve();
+    await new Promise(resolve => {
+      releaseExt = resolve;
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+    return JSON.stringify({
+      cards: [{ section: "Plan", title: "Stale card", change: "Should not persist", modelsFor: [seatA.label] }],
+    });
+  };
+  const genPromise = service.generateChanges(room.id);
+  await extStarted;
+  await service.patch(room.id, { lineup: [seatB] });
+  assert.equal(abortedSignal?.aborted, true, "lineup patch must abort in-flight extraction");
+  releaseExt?.();
+  const genRes = await genPromise;
+  assert.equal(genRes.error, undefined, "aborted generation must not return spurious error");
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined, "aborted generation must not persist stale changes");
+});
+
+test("Conf122 M1: persisted seats with provider and missing/empty model never authorize extraction", async () => {
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const capsAll = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      "antigravity-cli": {
+        models: [
+          { id: "gemini-helium", label: "Helium", family: "gemini", status: "active" },
+          { id: "claude-sonnet-5-5-medium", label: "AGY Sonnet", family: "claude", status: "active" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [
+          { id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" },
+          { id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  const incompleteSeats = [
+    { provider: "antigravity-cli" },
+    { provider: "antigravity-cli", model: "" },
+    { provider: "antigravity-cli", model: "   " },
+    { provider: "opencode" },
+    { provider: "opencode", model: "" },
+    { provider: "ollama" },
+    { provider: "ollama", model: "" },
+    { provider: "claude" },
+    { provider: "claude", model: "" },
+    { provider: "claude", model: "   " },
+    { model: "claude-sonnet-5-5" },
+    {},
+  ];
+  for (const badSeat of incompleteSeats) {
+    const room = { title: "Incomplete Seat", lineup: [badSeat], slate: "## Plan\n- Stay safe", rounds: [] };
+    assert.equal(pickExtractorSeat(room, capsAll), null, `expected null for ${JSON.stringify(badSeat)}`);
+  }
+  const fallback = await extractRoomChanges(
+    { title: "AGY Missing Model", lineup: [{ provider: "antigravity-cli" }], slate: "## Plan\n- Stay safe", rounds: [] },
+    {
+      capOpts: capsAll,
+      warmGuestSeats: async () => {},
+      guestRunFor: () => async () => { throw new Error("must not be called"); },
+    },
+  );
+  assert.equal(fallback.source, "fallback");
+  assert.match(fallback.error, /no available model/i);
+});
+
+test("Conf122 M2: adding unrelated enabled context docs keeps valid Slate quotes grounded", () => {
+  const quote = "Camp fires burn for six hours and require dry cedar.";
+  const payload = JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Fire duration",
+        today: quote,
+        todayQuote: quote,
+        change: "Extend camp fires to eight hours.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Six hours", after: "Eight hours" },
+      },
+      {
+        section: "Camp",
+        title: "Proposal text rejected",
+        today: "Extend camp fires to eight hours.",
+        todayQuote: "Extend camp fires to eight hours.",
+        change: "Extend camp fires to eight hours.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  });
+  const slate = [
+    "## Camp rules",
+    quote,
+    "",
+    "## Proposed changes",
+    "- Extend camp fires to eight hours.",
+  ].join("\n");
+
+  const cases = [
+    { name: "no docs", docs: [] },
+    {
+      name: "short unrelated doc",
+      docs: [{ name: "unrelated.md", enabled: true, text: "Trading posts open at sunrise on weekdays." }],
+    },
+    {
+      name: "large unrelated doc",
+      docs: [{ name: "long-notes.md", enabled: true, text: `Unrelated lore. ${"The river bends west past old pines. ".repeat(600)}` }],
+    },
+    {
+      name: "unrelated doc with priority baseline heading",
+      docs: [{ name: "world-baseline.md", enabled: true, text: "## Existing material\n- Wolves patrol the north ridge at night." }],
+    },
+  ];
+
+  for (const tc of cases) {
+    const room = { title: "Camp Fire Test", lineup, slate, docs: tc.docs, rounds: [] };
+    const packetWithBaseline = buildChangesPacketWithBaseline(room);
+    assert.ok(packetWithBaseline.packetText.includes(quote), `${tc.name}: quote must be in extractor packet`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(quote), `${tc.name}: quote must remain in baseline corpus`);
+    const parsed = validateChangesPayload(payload, room, packetWithBaseline);
+    assert.equal(parsed.cards[0].today, quote, `${tc.name}: valid Slate quote must not become Not stated`);
+    assert.equal(parsed.cards[0].todayQuote, quote, `${tc.name}: todayQuote must be preserved`);
+    assert.equal(parsed.cards[1].today, "Not stated", `${tc.name}: proposal text must stay rejected`);
+  }
+});
+
+test("Conf124 H1: abort in-flight extraction on doc/image/title/slate/eviction and enforce beforeSend across CLI, HTTP, and ACP", async () => {
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const makeHttpCaps = () => ({
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+      },
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+      },
+    },
+  });
+  const makeBaseRoom = () => ({
+    id: "room-conf124-h1",
+    squad: "efi",
+    title: "BeforeSend Room",
+    lineup: [
+      { provider: "claude", model: "claude-sonnet-5-5" },
+      { provider: "opencode", model: "ollama/qwen3-coder:30b" },
+    ],
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [{ id: "doc-1", name: "rules.md", enabled: true, text: "Lanterns stay lit until dawn." }],
+    rounds: [],
+  });
+  const fakeRev = r => JSON.stringify({ title: r?.title, slate: r?.slate, lineup: r?.lineup, docs: r?.docs });
+
+  // 1. HTTP transport: pause inside guest runner setup (after extractRoomChanges calls run),
+  //    then mutate room (disable doc, remove doc, evict room, remove hosted backend).
+  //    fetchImpl must NEVER be called.
+  const httpCases = [
+    { name: "disable doc", mutate: r => ({ ...r, docs: r.docs.map(d => ({ ...d, enabled: false })) }) },
+    { name: "remove doc", mutate: r => ({ ...r, docs: [] }) },
+    { name: "evict room", mutate: () => null },
+    { name: "remove hosted backend", mutate: r => ({ ...r, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] }) },
+  ];
+  for (const tc of httpCases) {
+    const initial = makeBaseRoom();
+    let liveRoom = structuredClone(initial);
+    let fetchCalls = 0;
+    let enteredRun;
+    let releaseRun;
+    const runStarted = new Promise(resolve => { enteredRun = resolve; });
+    const runPromise = extractRoomChanges(initial, {
+      capOpts: makeHttpCaps(),
+      warmGuestSeats: async () => {},
+      guestRunFor: seat => async runOpts => {
+        enteredRun();
+        await new Promise(resolve => { releaseRun = resolve; });
+        return runGuestSeat(seat, {
+          ...runOpts,
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return { ok: true, body: null };
+          },
+        });
+      },
+      getLiveRoom: () => liveRoom,
+      expectedRevision: fakeRev(initial),
+      getSourceRevision: fakeRev,
+    });
+    await runStarted;
+    liveRoom = tc.mutate(liveRoom);
+    releaseRun();
+    const res = await runPromise;
+    assert.equal(fetchCalls, 0, `HTTP fetch must never fire after: ${tc.name}`);
+    assert.equal(res.source, "fallback", `expected fallback after: ${tc.name}`);
+  }
+
+  // 2. CLI transport: mutate room inside runGuestCli's async setup (after warmGuestSeat & pre-meter check,
+  //    right before spawnNoShell). spawnImpl must NEVER be called.
+  const cliCases = [
+    { name: "disable doc", mutate: r => ({ ...r, docs: r.docs.map(d => ({ ...d, enabled: false })) }) },
+    { name: "evict room", mutate: () => null },
+    { name: "remove hosted backend", mutate: r => ({ ...r, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] }) },
+  ];
+  for (const tc of cliCases) {
+    const initial = makeBaseRoom();
+    let liveRoom = structuredClone(initial);
+    let spawnCalls = 0;
+    let versionCalls = 0;
+    let mutated = false;
+    const cliCaps = {
+      disabledProviders: [],
+      cappedProviders: [],
+      ignoreDiskCaps: true,
+      guestCliVersion: () => {
+        versionCalls += 1;
+        // Call 1: pickExtractorSeat/guestSeats; Call 2: runGuestSeat warmGuestSeat;
+        // Call 3: findSeat; Call 4: runGuestCli guestCliVerdictAsync (inside CLI setup).
+        if (versionCalls >= 4 && !mutated) {
+          mutated = true;
+          liveRoom = tc.mutate(structuredClone(liveRoom));
+        }
+        return "claude 1.0.0";
+      },
+      providers: {
+        claude: {
+          cli: "claude",
+          models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+          oneShotToolsOff: { ...mockToolsOff, cliVersions: ["claude 1.0.0"] },
+          oneShotGuest: { kind: "cli", args: ["--print", "{model}"], parserKind: "plain-text" },
+        },
+        opencode: {
+          models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+          oneShotToolsOff: mockToolsOff,
+          oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+        },
+      },
+    };
+    const res = await extractRoomChanges(initial, {
+      capOpts: cliCaps,
+      warmGuestSeats: async () => {},
+      guestRunFor: seat => runOpts => runGuestSeat(seat, {
+        ...runOpts,
+        spawnImpl: () => {
+          spawnCalls += 1;
+          throw new Error("spawn must never be called");
+        },
+      }),
+      getLiveRoom: () => liveRoom,
+      expectedRevision: fakeRev(initial),
+      getSourceRevision: fakeRev,
+    });
+    assert.ok(versionCalls >= 4, `expected CLI setup probe to run for: ${tc.name} (got ${versionCalls})`);
+    assert.equal(spawnCalls, 0, `CLI spawn must never fire after: ${tc.name}`);
+    assert.equal(res.source, "fallback", `expected fallback after: ${tc.name}`);
+  }
+
+  // 3. ACP transport: (a) pre-spawn beforeSend blocks spawnImpl entirely;
+  //    (b) post-handshake beforeSend blocks session/prompt from ever being written to stdin.
+  const acpEntry = { cli: "grok", oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask" } };
+  let acpSpawnCalls = 0;
+  await assert.rejects(
+    () => runGuestAcp(acpEntry, "grok-sub/grok-4.7", {
+      prompt: "secret prompt",
+      loginCheck: () => {},
+      beforeSend: () => ({ ok: false, error: "room evicted" }),
+      spawnImpl: () => {
+        acpSpawnCalls += 1;
+        throw new Error("must not spawn");
+      },
+    }),
+    err => err?.beforeSendAborted === true && /room evicted/.test(err.message),
+  );
+  assert.equal(acpSpawnCalls, 0, "ACP pre-spawn beforeSend must prevent spawn");
+
+  let allowSend = true;
+  const sentMethods = [];
+  const acpPromptErr = await runGuestAcp(acpEntry, "grok-sub/grok-4.7", {
+    prompt: "must never reach provider",
+    loginCheck: () => {},
+    beforeSend: () => (allowSend ? { ok: true } : { ok: false, error: "doc disabled" }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new PassThrough();
+      child.exitCode = null;
+      child.kill = () => {
+        child.exitCode = 0;
+        child.emit("exit", 0);
+        return true;
+      };
+      let buf = "";
+      child.stdin.setEncoding("utf8");
+      child.stdin.on("data", chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          sentMethods.push(msg.method);
+          if (msg.method === "initialize") {
+            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\n");
+          } else if (msg.method === "session/new") {
+            child.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                sessionId: "sess-1",
+                modes: { availableModes: [{ id: "ask" }] },
+                models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] },
+              },
+            }) + "\n");
+          } else if (msg.method === "session/set_mode") {
+            // Mutate authorization right before session/prompt would be sent.
+            allowSend = false;
+            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { currentModeId: "ask" } }) + "\n");
+          }
+        }
+      });
+      return child;
+    },
+  }).then(() => null, err => err);
+  assert.equal(acpPromptErr?.beforeSendAborted, true, `expected beforeSendAborted error, got: ${acpPromptErr}`);
+  assert.match(acpPromptErr?.message ?? "", /doc disabled/);
+  assert.equal(sentMethods.includes("session/prompt"), false, "session/prompt must never be sent after beforeSend fails");
+
+  // 4. Conference room service: changeDoc (disable/remove), patch (title/slate),
+  //    addImage/removeImage, and room eviction abort in-flight generateChanges immediately.
+  const startPausedExtraction = async roomId => {
+    let signal = null;
+    let entered;
+    let release;
+    const started = new Promise(resolve => { entered = resolve; });
+    opts.runExtractor = async ctx => {
+      signal = ctx.signal;
+      entered();
+      await new Promise(resolve => {
+        release = resolve;
+        ctx.signal.addEventListener("abort", resolve, { once: true });
+      });
+      return JSON.stringify({ cards: [{ section: "S", title: "Stale", change: "Must not save", modelsFor: [seatA.label] }] });
+    };
+    const promise = service.generateChanges(roomId);
+    await started;
+    return { promise, getSignal: () => signal, release: () => release?.() };
+  };
+
+  const room = await service.create({
+    title: "Abort Mutations",
+    squad: "efi",
+    lineup,
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [{ name: "notes.md", text: "Lanterns stay lit until dawn." }],
+  });
+  const docId = room.docs[0].id;
+
+  // Disable doc
+  const runDisable = await startPausedExtraction(room.id);
+  await service.changeDoc(room.id, { docId, input: { enabled: false } });
+  assert.equal(runDisable.getSignal()?.aborted, true, "disabling doc must abort in-flight extraction");
+  runDisable.release();
+  await runDisable.promise;
+
+  // Re-enable & remove doc
+  await service.changeDoc(room.id, { docId, input: { enabled: true } });
+  const runRemove = await startPausedExtraction(room.id);
+  await service.changeDoc(room.id, { docId, remove: true });
+  assert.equal(runRemove.getSignal()?.aborted, true, "removing doc must abort in-flight extraction");
+  runRemove.release();
+  await runRemove.promise;
+
+  // Patch title
+  const runTitle = await startPausedExtraction(room.id);
+  await service.patch(room.id, { title: "Renamed Room" });
+  assert.equal(runTitle.getSignal()?.aborted, true, "title patch must abort in-flight extraction");
+  runTitle.release();
+  await runTitle.promise;
+
+  // Patch slate
+  const runSlate = await startPausedExtraction(room.id);
+  await service.patch(room.id, { slate: "## Existing material\n- Camp fires burn for seven hours." });
+  assert.equal(runSlate.getSignal()?.aborted, true, "slate patch must abort in-flight extraction");
+  runSlate.release();
+  await runSlate.promise;
+
+  // Add & remove image
+  const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+  const runAddImg = await startPausedExtraction(room.id);
+  const { image } = await service.addImage(room.id, { mime: "image/png", name: "map.png", bytes: pngBytes });
+  assert.equal(runAddImg.getSignal()?.aborted, true, "addImage must abort in-flight extraction");
+  runAddImg.release();
+  await runAddImg.promise;
+
+  const runRmImg = await startPausedExtraction(room.id);
+  await service.removeImage(room.id, image.id);
+  assert.equal(runRmImg.getSignal()?.aborted, true, "removeImage must abort in-flight extraction");
+  runRmImg.release();
+  await runRmImg.promise;
+
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined, "none of the aborted extractions may persist");
+
+  // Room eviction at CONFERENCE_ROOMS_KEEP aborts the evicted room's in-flight extraction.
+  const runEvict = await startPausedExtraction(room.id);
+  for (let i = 1; i < CONFERENCE_ROOMS_KEEP; i++) {
+    await service.create({ title: `Filler ${i}`, squad: "efi", lineup, slate: "" });
+  }
+  await service.create({ title: "Evictor", squad: "efi", lineup, slate: "" });
+  assert.equal(runEvict.getSignal()?.aborted, true, "evicting room must abort its in-flight extraction");
+  runEvict.release();
+  await runEvict.promise;
+  assert.equal(stored().some(r => r.id === room.id), false, "evicted room must stay gone");
+});
+
+test("Conf124 M1: preserve marks and notes for unchanged rooms saved with prior v2 revisions while invalidating on real edits", async () => {
+  const hashV2 = (room, packetText, baselineParts) => {
+    const latest = latestCompletedRound(room);
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => [d.id ?? "", d.name ?? "", d.text]);
+    const contributingReplies = latest && Array.isArray(latest.replies)
+      ? latest.replies
+        .filter(isContributingReply)
+        .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text])
+      : [];
+    const payload = JSON.stringify([
+      latest?.roundId ?? null,
+      packetText,
+      baselineParts,
+      effectiveRoomTitle(room),
+      effectiveSeatLegendKey(room),
+      effectiveRoomImagesKey(room),
+      typeof room?.slate === "string" ? room.slate : "",
+      activeDocs,
+      contributingReplies,
+    ]);
+    return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
+  };
+
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const cases = [
+    {
+      name: "slate + enabled doc (pre-3090de571 omitted slate from baselineParts)",
+      slate: "## Camp rules\n- Camp fires burn for six hours.\n\n## Proposed changes\n- Extend to eight hours.",
+      docs: [{ name: "unrelated.md", text: "Trading posts open at sunrise." }],
+    },
+    {
+      name: "proposals before existing material with subsection (pre-3090de571 and pre-M2)",
+      slate: [
+        "## Proposals",
+        "- Extend camp fires to eight hours.",
+        "",
+        "## Existing material",
+        "- Camp fires burn for six hours.",
+        "",
+        "### Sub-section",
+        "- Lanterns need oil every evening.",
+      ].join("\n"),
+      docs: [],
+    },
+  ];
+
+  for (const tc of cases) {
+    const room = await service.create({
+      title: `Migrate ${tc.name}`,
+      squad: "efi",
+      lineup,
+      slate: tc.slate,
+      docs: tc.docs,
+    });
+    const current = buildChangesPacketWithBaseline(room);
+    const currentRev = hashV2(room, current.packetText, current.baselineParts);
+    const [pre3090, preM2] = buildPriorV2PacketVariants(room);
+    const priorRevs = [
+      hashV2(room, pre3090.packetText, pre3090.baselineParts),
+      hashV2(room, preM2.packetText, preM2.baselineParts),
+    ];
+    assert.ok(priorRevs.some(r => r !== currentRev), `${tc.name}: expected at least one distinct prior v2 revision`);
+
+    for (const savedRev of new Set(priorRevs)) {
+      const card = {
+        id: "camp-fire-001",
+        section: "Camp",
+        title: "Fire duration",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend to eight hours.",
+        why: "Longer night coverage",
+        size: "S",
+        modelsFor: [seatA.label],
+        modelsAgainst: [],
+        split: false,
+        picture: { kind: "swap", before: "Camp fires burn for six hours.", after: "Eight hours" },
+      };
+      card.fingerprint = cardProposalFingerprint(card);
+
+      const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+      const target = disk.rooms.find(r => r.id === room.id);
+      target.changes = {
+        roundId: null,
+        sourceRoundId: null,
+        sourceRevision: savedRev,
+        generatedAt: "2026-12-27T11:00:00.000Z",
+        source: "model",
+        final: true,
+        cards: [card],
+        questions: [],
+        marks: {
+          cards: { [card.id]: { mark: "keep", note: "Saved card note", fingerprint: card.fingerprint } },
+          questions: {},
+          roomNote: "Saved owner room note",
+        },
+      };
+      writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+      const fetched = await call("GET", `rooms/${room.id}/changes`);
+      assert.equal(fetched.status, 200);
+      assert.equal(fetched.changes.final, true, `${tc.name} (${savedRev}): must remain final`);
+      assert.equal(Boolean(fetched.needsGenerate), false, `${tc.name} (${savedRev}): must not require regenerate`);
+      assert.equal(fetched.changes.sourceRevision, currentRev, `${tc.name} (${savedRev}): must upgrade to current v2 revision`);
+      assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+      assert.equal(fetched.changes.marks.cards[card.id]?.note, "Saved card note");
+      assert.equal(fetched.changes.marks.roomNote, "Saved owner room note");
+    }
+
+    // Real source edit still invalidates immediately.
+    await service.patch(room.id, { slate: `${tc.slate}\n- Extra line edited.` });
+    const afterEdit = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(afterEdit.changes.final, false, `${tc.name}: real edit must invalidate migrated revision`);
+    assert.equal(afterEdit.needsGenerate, true, `${tc.name}: real edit must set needsGenerate=true`);
+  }
+});
+
+test("Conf124 M2: preserve heading ancestry so nested baseline subsections stay valid and proposal subsections stay rejected", () => {
+  const room = {
+    title: "Heading Ancestry Preservation",
+    lineup,
+    slate: [
+      "## Proposals",
+      "- Move camp lantern duty to dawn.",
+      "",
+      "### Proposal details",
+      "- Reduce lantern oil ration by half.",
+      "",
+      "## Existing material",
+      "- Camp fires burn for six hours.",
+      "",
+      "### Sub-section",
+      "- Lanterns require oil refills every evening.",
+      "",
+      "#### Deeper nested note",
+      "- Backup wick kits are stored under the bunk.",
+      "",
+      "### Proposed tweaks inside baseline",
+      "- Double the wick kit allocation.",
+      "",
+      "### Tent lighting",
+      "- One lantern hangs beside each tent door.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  for (const validQuote of [
+    "Camp fires burn for six hours.",
+    "Lanterns require oil refills every evening.",
+    "Backup wick kits are stored under the bunk.",
+    "One lantern hangs beside each tent door.",
+  ]) {
+    assert.ok(packetWithBaseline.packetText.includes(validQuote), `packet must include: ${validQuote}`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(validQuote), `baselineCorpus must include: ${validQuote}`);
+  }
+  for (const proposalQuote of [
+    "Move camp lantern duty to dawn.",
+    "Reduce lantern oil ration by half.",
+    "Double the wick kit allocation.",
+  ]) {
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalQuote), `baselineCorpus must exclude: ${proposalQuote}`);
+  }
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Top baseline",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend to eight hours.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Nested subsection under Existing material",
+        today: "Lanterns require oil refills every evening.",
+        todayQuote: "Lanterns require oil refills every evening.",
+        change: "Switch to solar lanterns.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Deeper nested note under Existing material",
+        today: "Backup wick kits are stored under the bunk.",
+        todayQuote: "Backup wick kits are stored under the bunk.",
+        change: "Move kits to supply crate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Sibling baseline after nested proposal",
+        today: "One lantern hangs beside each tent door.",
+        todayQuote: "One lantern hangs beside each tent door.",
+        change: "Add a second lantern per tent.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Preceding proposal rejected",
+        today: "Move camp lantern duty to dawn.",
+        todayQuote: "Move camp lantern duty to dawn.",
+        change: "Move duty to dawn.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Subheading under preceding proposal rejected",
+        today: "Reduce lantern oil ration by half.",
+        todayQuote: "Reduce lantern oil ration by half.",
+        change: "Cut oil ration.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Nested proposal inside Existing material rejected",
+        today: "Double the wick kit allocation.",
+        todayQuote: "Double the wick kit allocation.",
+        change: "Double wick kits.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, "Camp fires burn for six hours.");
+  assert.equal(parsed.cards[1].today, "Lanterns require oil refills every evening.");
+  assert.equal(parsed.cards[2].today, "Backup wick kits are stored under the bunk.");
+  assert.equal(parsed.cards[3].today, "One lantern hangs beside each tent door.");
+  assert.equal(parsed.cards[4].today, "Not stated");
+  assert.equal(parsed.cards[5].today, "Not stated");
+  assert.equal(parsed.cards[6].today, "Not stated");
+});
+
+test("Conf126 M1 (idea-3996): model extraction queued behind store write lock rechecks round and cancellation inside lock", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const lockFile = `${roomsFile}.lock`;
+  let extractCalls = 0;
+  let extractorEntered;
+  let releaseExtractor;
+  opts.runExtractor = async () => {
+    extractCalls += 1;
+    if (extractCalls === 1) {
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Saved initial card",
+          today: "Camp fires burn for six hours.",
+          todayQuote: "Camp fires burn for six hours.",
+          change: "Keep initial card intact",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    }
+    extractorEntered?.();
+    await new Promise(resolve => { releaseExtractor = resolve; });
+    return JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Stale queued model card",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Must never overwrite while round is running",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const room = await service.create({
+    title: "Lock Queue Race",
+    squad: "efi",
+    lineup,
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+  });
+  const initialGen = await service.generateChanges(room.id);
+  assert.equal(initialGen.final, true);
+  assert.equal(initialGen.source, "model");
+  assert.equal(initialGen.cards[0].title, "Saved initial card");
+
+  const markRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: revOf(initialGen),
+    cardId: initialGen.cards[0].id,
+    fingerprint: initialGen.cards[0].fingerprint,
+    mark: "keep",
+    note: "Preserve me",
+    roomNote: "Owner note stays intact",
+  });
+  assert.equal(markRes.status, 200);
+
+  // Advance sourceRevision so a second extraction is valid and will produce a model card.
+  await service.changeDoc(room.id, { input: { name: "notes.md", text: "Lanterns stay lit until dawn.", enabled: true } });
+  const beforeDisk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const beforeRoom = beforeDisk.rooms.find(r => r.id === room.id);
+  const beforeChangesSnapshot = structuredClone(beforeRoom.changes);
+  const beforeHistorySnapshot = structuredClone(beforeRoom.changesHistory);
+
+  // Start extraction #2 and pause it inside the extractor.
+  const enteredPromise = new Promise(resolve => { extractorEntered = resolve; });
+  const genPromise = service.generateChanges(room.id);
+  await enteredPromise;
+
+  // Hold the store lock so extraction #2 passes the pre-lock abort check and queues behind the lock.
+  let acquired = false;
+  try {
+    acquired = tryCreateLock(lockFile, process.pid, { budgetMs: 0 });
+    assert.equal(acquired, true, "expected to acquire conference-rooms.json.lock");
+
+    // Release the extractor so it completes and blocks on updateJsonFile().
+    releaseExtractor();
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // Simulate a round starting and committing while extraction #2 is queued behind the lock.
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const target = disk.rooms.find(r => r.id === room.id);
+    target.rounds.push({
+      roundId: "r-queued-race",
+      ts: new Date().toISOString(),
+      owner: "Run a fresh round",
+      status: "running",
+      replies: [],
+      slateBefore: target.slate,
+      slateAfter: target.slate,
+      slateParseOk: false,
+    });
+    const stampedUpdatedAt = "2026-12-27T12:30:00.000Z";
+    target.updatedAt = stampedUpdatedAt;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    // Release the lock: extraction #2 now enters the locked write callback with a running round on disk.
+    rmSync(lockFile, { force: true });
+    acquired = false;
+
+    const genResult = await genPromise;
+    assert.equal(genResult.final, false, "aborted/round-blocked queued write must not return final model cards");
+    assert.notEqual(genResult.cards?.[0]?.title, "Stale queued model card");
+
+    const afterRoom = stored().find(r => r.id === room.id);
+    assert.equal(afterRoom.rounds.at(-1)?.status, "running");
+    assert.equal(afterRoom.updatedAt, stampedUpdatedAt, "queued extraction must not persist any write while round is running");
+    assert.deepEqual(afterRoom.changes, beforeChangesSnapshot, "saved cards and marks must remain untouched");
+    assert.deepEqual(afterRoom.changesHistory, beforeHistorySnapshot, "changesHistory must remain untouched");
+  } finally {
+    if (acquired) rmSync(lockFile, { force: true });
+  }
+
+  // Also cover a non-final running round (hasRunningRound vs last-round-only check).
+  const staleRoundDisk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const staleTarget = staleRoundDisk.rooms.find(r => r.id === room.id);
+  staleTarget.rounds.push({
+    roundId: "r-after-still-running",
+    ts: new Date().toISOString(),
+    completedAt: new Date().toISOString(),
+    owner: "Second entry",
+    status: "done",
+    replies: [],
+    slateBefore: staleTarget.slate,
+    slateAfter: staleTarget.slate,
+    slateParseOk: false,
+  });
+  writeFileSync(roomsFile, JSON.stringify(staleRoundDisk, null, 2));
+  const blockedAgain = await service.generateChanges(room.id);
+  assert.equal(blockedAgain.final, false);
+  assert.equal(extractCalls, 2, "must not start extraction while any round is running");
+});
+
+test("Conf126 M3 (idea-3998): list() and get() skip packet hashing across 40 rooms while single-room paths still migrate", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeFivePart = room => {
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const attach5 = legacyHash("images:");
+    return `none::${slateHash}:${docsHash}:${attach5}`;
+  };
+
+  const rooms = [];
+  for (let i = 0; i < 40; i++) {
+    const slate = `## Existing material\n- Rule ${i} stays active for six hours.\n\n## Proposed changes\n- Extend rule ${i} to eight hours.`;
+    const room = {
+      id: `perf-room-${i}`,
+      squad: "efi",
+      title: `Perf Room ${i}`,
+      archived: false,
+      slate,
+      slateFlagged: false,
+      lineup,
+      finalizer: 0,
+      docs: [{ id: `doc-${i}`, name: `doc-${i}.md`, text: `Context for room ${i}.\n`.repeat(20), enabled: true, pinned: false, chars: 0 }],
+      pendingImages: [],
+      rounds: [],
+      createdAt: "2026-12-27T10:00:00.000Z",
+      updatedAt: "2026-12-27T10:00:00.000Z",
+    };
+    const card = {
+      id: `card-${i}`,
+      section: "Rules",
+      title: `Rule ${i}`,
+      today: `Rule ${i} stays active for six hours.`,
+      todayQuote: `Rule ${i} stays active for six hours.`,
+      change: `Extend rule ${i} to eight hours.`,
+      why: "Consistency",
+      size: "S",
+      modelsFor: [seatA.label],
+      modelsAgainst: [],
+      split: false,
+      picture: { kind: "swap", before: `Rule ${i} stays active for six hours.`, after: "Eight hours" },
+    };
+    card.fingerprint = cardProposalFingerprint(card);
+    room.changes = {
+      roundId: null,
+      sourceRoundId: null,
+      sourceRevision: `v2:${String(i).padStart(24, "0")}`,
+      generatedAt: "2026-12-27T10:05:00.000Z",
+      source: "model",
+      final: true,
+      cards: [card],
+      questions: [],
+      marks: { cards: { [card.id]: { mark: "keep", note: `Note ${i}`, fingerprint: card.fingerprint } }, questions: {}, roomNote: `Room note ${i}` },
+    };
+    rooms.push(room);
+  }
+
+  // Room 0: valid 5-part legacy revision (must stay untouched by list()/get(), migrate on getChanges).
+  const legacyRoom0Rev = computeFivePart(rooms[0]);
+  rooms[0].changes.sourceRevision = legacyRoom0Rev;
+
+  // Room 1: stale 5-part legacy revision (must stay untouched by list()/get()/room-0 access, retire on room-1 patch).
+  const staleRoom1Rev = computeFivePart({ ...rooms[1], slate: "## Existing material\n- Old slate before edit." });
+  rooms[1].changes.sourceRevision = staleRoom1Rev;
+  const expectedStaleSentinel = `v2:stale-legacy:${createHash("sha256").update(staleRoom1Rev).digest("hex")}`;
+
+  // Room 2: second valid 5-part legacy revision (must remain untouched when room 0 or room 1 is accessed/edited).
+  const legacyRoom2Rev = computeFivePart(rooms[2]);
+  rooms[2].changes.sourceRevision = legacyRoom2Rev;
+
+  writeFileSync(roomsFile, JSON.stringify({ rooms }, null, 2));
+  service = createConferenceRoom(opts);
+
+  let hashCalls = 0;
+  const origCreateHash = crypto.createHash;
+  crypto.createHash = (...args) => {
+    hashCalls += 1;
+    return origCreateHash(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    // 1. list() across 40 rooms with saved revisions must do zero hashing.
+    hashCalls = 0;
+    const listed = service.list({ squad: "efi" });
+    assert.equal(listed.length, 40);
+    assert.equal(listed.every(r => !("changes" in r) && !("changesHistory" in r)), true);
+    assert.equal(hashCalls, 0, "list() must not build or hash packets for any room");
+
+    // 2. get(id) on a single room must also do zero hashing.
+    hashCalls = 0;
+    const fetchedRoom = service.get("perf-room-3");
+    assert.equal(fetchedRoom.id, "perf-room-3");
+    assert.equal(hashCalls, 0, "get(id) must not build or hash packets");
+
+    // 3. Single-room getChanges() on room 0 migrates room 0 and proves our spy catches hashing.
+    hashCalls = 0;
+    const room0Changes = service.getChanges("perf-room-0");
+    assert.equal(hashCalls > 0, true, "spy must observe hashing during single-room getChanges()");
+    assert.equal(room0Changes.changes.final, true);
+    assert.equal(Boolean(room0Changes.needsGenerate), false);
+    assert.match(room0Changes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.equal(room0Changes.changes.marks.cards["card-0"]?.mark, "keep");
+    assert.equal(room0Changes.changes.marks.roomNote, "Room note 0");
+
+    // Unrelated legacy rooms remain untouched on disk.
+    const afterGet0 = stored();
+    assert.equal(afterGet0.find(r => r.id === "perf-room-1").changes.sourceRevision, staleRoom1Rev);
+    assert.equal(afterGet0.find(r => r.id === "perf-room-2").changes.sourceRevision, legacyRoom2Rev);
+
+    // 4. Single-room pre-edit patch() on room 1 retires room 1's stale legacy revision without touching room 2.
+    await service.patch("perf-room-1", { slate: "## Existing material\n- Edited again." });
+    const afterPatch1 = stored();
+    assert.equal(afterPatch1.find(r => r.id === "perf-room-1").changes.sourceRevision, expectedStaleSentinel);
+    assert.equal(afterPatch1.find(r => r.id === "perf-room-2").changes.sourceRevision, legacyRoom2Rev);
+
+    // 5. list() after migrations still does zero hashing.
+    hashCalls = 0;
+    assert.equal(service.list({ squad: "efi" }).length, 40);
+    assert.equal(hashCalls, 0, "list() must keep doing zero hashing after migrations");
+  } finally {
+    crypto.createHash = origCreateHash;
+    syncBuiltinESMExports();
+  }
+});
