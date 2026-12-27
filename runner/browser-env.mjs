@@ -348,6 +348,14 @@ export function snapCommonDir({ home = os.homedir(), platform = process.platform
   if (platform !== "linux" || !home) return null;
   if (!isValidSnapName(snapName)) return null;
   const common = path.join(home, "snap", snapName, "common");
+  // Never resolve through a symlinked segment (even one landing inside home): staging must not follow it.
+  for (const dir of [path.join(home, "snap"), path.join(home, "snap", snapName), common]) {
+    try {
+      if (fs.lstatSync(dir).isSymbolicLink()) return null;
+    } catch {
+      if (exists === fs.existsSync) return null;
+    }
+  }
   const resolved = validateSnapDirInsideHome(common, { home, platform, exists });
   if (!resolved) return null;
   if (Buffer.byteLength(resolved, "utf8") > SNAP_COMMON_MAX_LEN) return null;
@@ -597,22 +605,27 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
   const lexicalPrivateTmp = !underHome && isTmpOrInsideTmp(tmpdir);
   const lexicalVarTmp = !underHome && isVarTmpOrInsideVarTmp(tmpdir);
+  const resolvedSnapName = snapName !== undefined
+    ? snapName
+    : (exe ? resolveSnapNameFromBinary(exe, readHead ? { readHead } : undefined) : "chromium");
+  // TMPDIR left inside a different snap's common dir (e.g. ~/snap/chromium/common while launching chromium_alt).
+  const otherSnapCommon = underHome && (() => {
+    const parts = rel.split(path.sep);
+    return parts[0] === "snap" && parts.length >= 3 && parts[2] === "common" && parts[1] !== resolvedSnapName;
+  })();
   const inspected = lexicalHidden || lexicalPrivateTmp || lexicalVarTmp
     ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp, varTmp: lexicalVarTmp }
     : inspectSnapTmpdir(tmpdir, { home, platform });
   const hidden = lexicalHidden || inspected.hidden;
   const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
   const varTmp = lexicalVarTmp || inspected.varTmp;
-  if (!hidden && !privateTmp && !varTmp) return null; // a visible dir: snap and host agree on it
-  const resolvedSnapName = snapName !== undefined
-    ? snapName
-    : (exe ? resolveSnapNameFromBinary(exe, readHead ? { readHead } : undefined) : "chromium");
+  if (!hidden && !privateTmp && !varTmp && !otherSnapCommon) return null; // a visible dir: snap and host agree on it
   const rawCommon = snapCommon === undefined
     ? (resolvedSnapName ? snapCommonDir({ home, platform, exists, snapName: resolvedSnapName }) : null)
     : snapCommon;
   const common = rawCommon ? validateSnapDirInsideHome(rawCommon, { home, platform, exists }) : null;
   if (common) return common;
-  return hidden || varTmp ? "/tmp" : null;
+  return hidden || varTmp || otherSnapCommon ? "/tmp" : null;
 }
 
 function defaultPidAlive(pid) {

@@ -1493,7 +1493,24 @@ printf 'TMPDIR=%s\\n' "$TMPDIR"
 
   assert.equal(fs.existsSync(path.join(freshHome, "snap")), false);
   for (const [modeArgs, prefix] of [[["--remote-debugging-pipe"], SNAP_CDP_PREFIX], [["--version"], SNAP_RUN_PREFIX]]) {
-    const res = spawnSync(shimExe, modeArgs, { env, encoding: "utf8" });
+    // Each mode gets its own fresh home so CLI provisioning is not satisfied by the dir CDP created.
+    const modeHome = modeArgs[0] === "--remote-debugging-pipe" ? freshHome : mkShortSnapHome("vm12c-");
+    const modeCommon = path.join(modeHome, "snap", "chromium_alt", "common");
+    let modeEnv = env;
+    if (modeHome !== freshHome) {
+      const modeBin = path.join(modeHome, "bin");
+      fs.mkdirSync(modeBin, { recursive: true });
+      fs.writeFileSync(path.join(modeBin, "chromium-browser"), '#!/bin/sh\necho "DIRECT_BYPASS" >&2\nexit 97\nexec snap run chromium_alt "$@"\n', { mode: 0o755 });
+      const { fakeSnap: modeSnap } = mkFakeSnapBin(modeHome, `#!/bin/sh
+printf 'SNAP_NAME=%s\\n' "$FAKE_SNAP_NAME"
+printf 'HOME=%s\\n' "$HOME"
+printf 'TMPDIR=%s\\n' "$TMPDIR"
+`);
+      modeEnv = { ...env, HOME: modeHome, TMPDIR: path.join(modeHome, ".cache", "tmp"), PATH: `${BROWSER_SHIM_DIR}:${modeBin}:/usr/bin:/bin`, VS_TEST_SNAP_BIN: modeSnap };
+      assert.equal(fs.existsSync(path.join(modeHome, "snap")), false, "CLI home must start fresh");
+    }
+    const altCommon = modeCommon;
+    const res = spawnSync(shimExe, modeArgs, { env: modeEnv, encoding: "utf8" });
     assert.equal(res.status, 0, `expected fresh-home launch to succeed for ${modeArgs[0]}: ${res.stderr}`);
     assert.ok(!res.stderr.includes("DIRECT_BYPASS"));
     const out = parseEnvOutput(res.stdout);

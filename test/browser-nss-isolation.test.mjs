@@ -3303,12 +3303,12 @@ test("M2 (Solid561/Solid564 H2): snapCommonDir enforces SNAP_COMMON_MAX_LEN on t
       "short symlink resolving past SNAP_COMMON_MAX_LEN must be rejected",
     );
 
-    // Short symlink (25 bytes) resolving to exact 49-byte canonical path must be accepted and return canonical path.
+    // Solid689 M2: a symlinked common dir is rejected outright, even when its canonical path would fit.
     mode = "exact";
     assert.equal(
       snapCommonDir({ home: shortHome, platform: "linux", exists: (p) => p === shortCommon }),
-      exactCommon,
-      "short symlink resolving to exact 49-byte canonical path must return resolved path",
+      null,
+      "symlinked common dir must be rejected even when the canonical path fits",
     );
   } finally {
     lstatMock.mock.restore();
@@ -4101,4 +4101,35 @@ test("M2 (Solid582): ensureSnapCommonDir provisions missing ~/snap/<snapName>/co
   fs.mkdirSync(longHome, { recursive: true });
   assert.equal(ensureSnapCommonDir({ home: longHome, platform: "linux", snapName: "chromium" }), null);
   assert.equal(fs.existsSync(path.join(longHome, "snap")), false, "must not create ~/snap when path exceeds SNAP_COMMON_MAX_LEN");
+});
+
+test("M1 (Solid689): snapSafeTmpdir moves TMPDIR off another snap's common dir onto the selected snap's", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-s689-m1-");
+  const chromCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const altCommon = path.join(fakeHome, "snap", "chromium_alt", "common");
+  fs.mkdirSync(chromCommon, { recursive: true });
+  fs.mkdirSync(altCommon, { recursive: true });
+  const base = { exe: "/snap/bin/chromium_alt", snap: true, home: fakeHome, platform: "linux", snapName: "chromium_alt" };
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: path.join(chromCommon, "vs-pw-x"), snapCommon: altCommon }), altCommon);
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: path.join(chromCommon, "vs-pw-x"), snapCommon: null }), "/tmp");
+  // Same snap's common dir stays put.
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: path.join(altCommon, "vs-pw-x"), snapCommon: altCommon }), null);
+});
+
+test("M2 (Solid689): applySnapSafeTmpdir never stages through a symlinked common dir inside home", { skip: process.platform !== "linux" }, () => {
+  // Short home: the real ~/.cache test tmp is past SNAP_COMMON_MAX_LEN, which would null the lookup for the wrong reason.
+  const fakeHome = fs.mkdtempSync("/tmp/vs689-");
+  tmpRoots.push(fakeHome);
+  const target = path.join(fakeHome, "visible-target");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  fs.mkdirSync(target, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, "snap", "chromium"), { recursive: true });
+  fs.symlinkSync(target, path.join(fakeHome, "snap", "chromium", "common"));
+  assert.ok(Buffer.byteLength(path.join(fakeHome, "snap", "chromium", "common")) <= SNAP_COMMON_MAX_LEN);
+  assert.equal(snapCommonDir({ home: fakeHome, platform: "linux" }), null);
+  const env = { TMPDIR: hiddenCache };
+  const res = applySnapSafeTmpdir("/snap/bin/chromium", { platform: "linux", home: fakeHome, env, targetEnv: env, readHead: () => "" });
+  assert.equal(res, "/tmp");
+  assert.deepEqual(fs.readdirSync(target), [], "must not create a run dir through the symlink");
 });
