@@ -732,10 +732,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('permission', { phase: 'request', id: permId, toolName });
             // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
             // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
-            // its own session and grants at most allow_once (never allow_always). Review validates fetch calls strictly;
-            // non-readOnly Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
+            // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
+            // target guard (edit/delete/move or execute under worker/reviewPolicy/sourceGuard/shell-gate/commandHook)
+            // is also capped at allow_once so a cached allow_always cannot bypass the guard on later calls.
             const sessionBound = reviewPolicy || isExplicitLead;
-            const execMktempRefusal = () => (reviewToolKind(m.params?.toolCall) === 'execute'
+            const toolKind = reviewToolKind(m.params?.toolCall);
+            const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
+            const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
+            const onceOnly = sessionBound || editGuarded || execGuarded;
+            const execMktempRefusal = () => (toolKind === 'execute'
               ? mktempStateRefusal(toolCommandText(m.params?.toolCall) ?? '', {
                 cwd,
                 env,
@@ -748,18 +753,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
               : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
-              : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
+              : reviewPolicy && toolKind === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
               : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
                 ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
                 ?? execMktempRefusal())
               : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
             if (rejected && why && reviewPolicy) {
-              const kind = reviewToolKind(m.params?.toolCall) ?? 'other';
+              const kind = toolKind ?? 'other';
               turnRefusal = { cmd: kind === 'execute' ? refusedCommandName(toolName) : refusedToolName(toolName, kind), why: String(why), kind };
             }
           }
@@ -1346,8 +1351,8 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
-// onceOnly (a read-only worker or explicit Grok Lead): only allow_once. allow_always would let the provider run later
-// calls of that kind without asking, past these checks; a request with no allow_once option is refused like a deny.
+// onceOnly (session-bound roles or per-request guarded edit/execute calls): only allow_once. allow_always would let
+// the provider run later calls of that kind without asking, past these checks; a request with no allow_once option is refused like a deny.
 // idea-2913: a deny picks the request's reject_once option. ACP "cancelled" means the prompt turn was cancelled, so Grok
 // ended the whole Review turn (stopReason cancelled, NO-VERDICT) on one off-allowlist command; reject_once refuses only
 // this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no

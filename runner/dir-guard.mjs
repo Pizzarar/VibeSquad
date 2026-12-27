@@ -135,13 +135,22 @@ function hasUnquotedExpansion(raw, { powershell = false } = {}) {
   return false;
 }
 
-const isSafeMktempSuffixFlag = (w) => w?.text === '--suffix' && w?.raw === '--suffix';
+const MKTEMP_LONG_OPTS = ['--directory', '--dry-run', '--quiet', '--suffix', '--tmpdir', '--help', '--version'];
+function matchMktempLongOpt(flag) {
+  if (!flag || !flag.startsWith('--') || flag.length <= 2) return null;
+  if (MKTEMP_LONG_OPTS.includes(flag)) return flag;
+  const matches = MKTEMP_LONG_OPTS.filter((opt) => opt.startsWith(flag));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+const isSafeMktempSuffixFlag = (w, optText = '--suffix') => Boolean(w && w.text === optText && w.raw === optText);
 const isSafeMktempSuffixVal = (w, { powershell = false } = {}) => Boolean(w && !hasUnquotedExpansion(w.raw, { powershell }));
-const isSafeMktempSuffixEq = (w, { powershell = false } = {}) => {
+const isSafeMktempSuffixEq = (w, optText = '--suffix', { powershell = false } = {}) => {
   const raw = String(w?.raw ?? '');
-  if (!w?.text?.startsWith('--suffix=')) return false;
-  if (raw.startsWith('--suffix=')) return !hasUnquotedExpansion(raw.slice('--suffix='.length), { powershell });
-  if (raw.startsWith('"--suffix=') || raw.startsWith("'--suffix=")) return !hasUnquotedExpansion(raw, { powershell });
+  const prefix = `${optText}=`;
+  if (!w?.text?.startsWith(prefix)) return false;
+  if (raw.startsWith(prefix)) return !hasUnquotedExpansion(raw.slice(prefix.length), { powershell });
+  if (raw.startsWith(`"${prefix}`) || raw.startsWith(`'${prefix}`)) return !hasUnquotedExpansion(raw, { powershell });
   return false;
 };
 
@@ -154,6 +163,9 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
   let hasTmpdirOpt = false;
   let tmpdirWord = null;
   let tmpdirDynamic = false;
+  let tmpdirAltWord = null;
+  let tmpdirAltDynamic = false;
+  let tmpdirAltTpl = null;
   let suffix = '';
   let suffixDynamic = false;
   let unsafeSuffixArg = false;
@@ -163,39 +175,65 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
     const w = args[i];
     const t = w.text;
     if (!literal && t === '--') { literal = true; nonSuffixArgs.push(w); continue; }
-    if (!literal && (t === '--dry-run' || t === '--help' || t === '--version')) { skip = true; break; }
-    if (!literal && t === '--directory') { isDir = true; nonSuffixArgs.push(w); continue; }
-    if (!literal && t === '--tmpdir') { hasTmpdirOpt = true; tmpdirDynamic = false; tmpdirWord = null; nonSuffixArgs.push(w); continue; }
-    if (!literal && t.startsWith('--tmpdir=')) {
-      hasTmpdirOpt = true;
+    if (!literal && t.startsWith('--') && t.length > 2) {
+      const eqIdx = t.indexOf('=');
+      const rawFlag = eqIdx >= 0 ? t.slice(0, eqIdx) : t;
+      const opt = matchMktempLongOpt(rawFlag);
+      const hasEq = eqIdx >= 0;
+      const eqVal = hasEq ? t.slice(eqIdx + 1) : '';
+      if (opt === '--dry-run' || opt === '--help' || opt === '--version') {
+        if (!hasEq) { skip = true; break; }
+      } else if (opt === '--directory') {
+        if (!hasEq) { isDir = true; nonSuffixArgs.push(w); continue; }
+      } else if (opt === '--quiet') {
+        if (!hasEq) { nonSuffixArgs.push(w); continue; }
+      } else if (opt === '--tmpdir') {
+        hasTmpdirOpt = true;
+        nonSuffixArgs.push(w);
+        tmpdirAltWord = null;
+        tmpdirAltDynamic = false;
+        tmpdirAltTpl = null;
+        if (hasEq) {
+          const v = w.quoted ? eqVal : expandHome(eqVal, env);
+          if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
+        } else {
+          tmpdirDynamic = false;
+          tmpdirWord = null;
+          const next = args[i + 1];
+          if (next && next.text !== '--' && !(next.text.startsWith('-') && next.text.length > 1)) {
+            if (next.dynamic) { tmpdirAltDynamic = true; }
+            else if (next.text) {
+              tmpdirAltWord = next;
+              const next2 = args[i + 2];
+              if (next2 && next2.text !== '--' && !(next2.text.startsWith('-') && next2.text.length > 1)) tmpdirAltTpl = next2;
+            }
+          }
+        }
+        continue;
+      } else if (opt === '--suffix') {
+        if (hasEq) {
+          suffix = eqVal;
+          suffixDynamic = isWordDynamic(w);
+          if (!isSafeMktempSuffixEq(w, rawFlag, { powershell })) {
+            unsafeSuffixArg = true;
+            nonSuffixArgs.push(w);
+          }
+        } else {
+          const val = args[++i];
+          suffix = val?.text ?? '';
+          suffixDynamic = isWordDynamic(w) || isWordDynamic(val);
+          if (!isSafeMktempSuffixFlag(w, rawFlag) || (val && !isSafeMktempSuffixVal(val, { powershell }))) {
+            unsafeSuffixArg = true;
+            nonSuffixArgs.push(w);
+            if (val) nonSuffixArgs.push(val);
+          }
+        }
+        continue;
+      }
       nonSuffixArgs.push(w);
-      const rawV = t.slice('--tmpdir='.length);
-      const v = w.quoted ? rawV : expandHome(rawV, env);
-      if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
-      continue;
-    }
-    if (!literal && t === '--suffix') {
-      const val = args[++i];
-      suffix = val?.text ?? '';
-      suffixDynamic = isWordDynamic(w) || isWordDynamic(val);
-      if (!isSafeMktempSuffixFlag(w) || (val && !isSafeMktempSuffixVal(val, { powershell }))) {
-        unsafeSuffixArg = true;
-        nonSuffixArgs.push(w);
-        if (val) nonSuffixArgs.push(val);
-      }
-      continue;
-    }
-    if (!literal && t.startsWith('--suffix=')) {
-      suffix = t.slice('--suffix='.length);
-      suffixDynamic = isWordDynamic(w);
-      if (!isSafeMktempSuffixEq(w, { powershell })) {
-        unsafeSuffixArg = true;
-        nonSuffixArgs.push(w);
-      }
       continue;
     }
     nonSuffixArgs.push(w);
-    if (!literal && /^--/.test(t)) continue;
     if (!literal && t.startsWith('-') && t.length > 1) {
       for (let j = 1; j < t.length; j++) {
         const ch = t[j];
@@ -204,6 +242,9 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
         else if (ch === 't') useTmpFlag = true;
         else if (ch === 'p') {
           hasTmpdirOpt = true;
+          tmpdirAltWord = null;
+          tmpdirAltDynamic = false;
+          tmpdirAltTpl = null;
           if (j + 1 < t.length) {
             const rawV = t.slice(j + 1);
             const v = w.quoted ? rawV : expandHome(rawV, env);
@@ -222,7 +263,7 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
     }
     templates.push(w);
   }
-  return { args, nonSuffixArgs, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, suffixDynamic, unsafeSuffixArg, templates };
+  return { args, nonSuffixArgs, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, tmpdirAltWord, tmpdirAltDynamic, tmpdirAltTpl, suffix, suffixDynamic, unsafeSuffixArg, templates };
 }
 
 function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdirOverride = false, inlineTmpdirExp = false, overflow = null, powershell = false } = {}) {
@@ -272,32 +313,49 @@ function defaultTmpBase(env, dir, at) {
 
 /** Absolute dir(s) `mktemp -d` / `--directory` would create, best effort. Non-`-d` temp files, dry-runs, help/version, and dynamic dirs return []. */
 function mktempTargets(rawArgs, dir, env, at) {
-  const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, templates } = parseMktempArgs(rawArgs, env);
+  const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, tmpdirAltWord, tmpdirAltDynamic, tmpdirAltTpl, suffix, templates } = parseMktempArgs(rawArgs, env);
   if (skip || !isDir) return [];
   // GNU mktemp rejects any --suffix containing a path separator before creating anything.
   if (hasPathSeparator(suffix)) return [];
+  const targets = [];
   if (!templates.length) {
-    if (tmpdirDynamic) return [];
-    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
-    return base ? [joinRaw(base, `tmp.XXXXXX${suffix}`)] : [];
+    if (!tmpdirDynamic) {
+      const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
+      if (base) targets.push(joinRaw(base, `tmp.XXXXXX${suffix}`));
+    }
+  } else {
+    const tpl = templates[0];
+    if (!tpl.dynamic) {
+      const tplText = msysToWin(tpl.text);
+      if (path.isAbsolute(tplText)) {
+        targets.push(`${tplText}${suffix}`);
+      } else if (useTmpFlag) {
+        // GNU mktemp -t: $TMPDIR (non-empty) > -p DIR > /tmp.
+        if (env.TMPDIR !== null) {
+          const base = env.TMPDIR ? at(dir, { text: env.TMPDIR }) : tmpdirDynamic ? null : tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
+          if (base) targets.push(joinRaw(base, `${tplText}${suffix}`));
+        }
+      } else if (hasTmpdirOpt) {
+        if (!tmpdirDynamic) {
+          const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
+          if (base) targets.push(joinRaw(base, `${tplText}${suffix}`));
+        }
+      } else {
+        const p = at(dir, tpl);
+        if (p) targets.push(`${p}${suffix}`);
+      }
+    }
   }
-  const tpl = templates[0];
-  if (tpl.dynamic) return [];
-  const tplText = msysToWin(tpl.text);
-  if (path.isAbsolute(tplText)) return [`${tplText}${suffix}`];
-  if (useTmpFlag) {
-    // GNU mktemp -t: $TMPDIR (non-empty) > -p DIR > /tmp.
-    if (env.TMPDIR === null) return [];
-    const base = env.TMPDIR ? at(dir, { text: env.TMPDIR }) : tmpdirDynamic ? null : tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
-    return base ? [joinRaw(base, `${tplText}${suffix}`)] : [];
+  // Conservative check when bare --tmpdir is followed by a space-separated DIR (e.g. `mktemp -d --tmp "$HOME/.vibesquad"`).
+  if (tmpdirAltWord && !tmpdirAltDynamic) {
+    const altBase = at(dir, tmpdirAltWord);
+    if (altBase) {
+      const altName = tmpdirAltTpl && !tmpdirAltTpl.dynamic ? msysToWin(tmpdirAltTpl.text) : 'tmp.XXXXXX';
+      const altTarget = path.isAbsolute(altName) ? `${altName}${suffix}` : joinRaw(altBase, `${altName}${suffix}`);
+      if (!targets.includes(altTarget)) targets.push(altTarget);
+    }
   }
-  if (hasTmpdirOpt) {
-    if (tmpdirDynamic) return [];
-    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
-    return base ? [joinRaw(base, `${tplText}${suffix}`)] : [];
-  }
-  const p = at(dir, tpl);
-  return p ? [`${p}${suffix}`] : [];
+  return targets;
 }
 
 function operands(rawWords, valueOpts = new Set()) {
@@ -567,6 +625,93 @@ function splitRawSegments(src, { powershell = false } = {}) {
   return segs;
 }
 
+const BENIGN_DEPTH_CMDS = new Set(['echo', 'true', 'false', 'printf', ':']);
+const MAX_BENIGN_DEPTH_STEPS = 64;
+
+function hasNonSubExpansion(raw, { powershell = false } = {}) {
+  const s = String(raw ?? '');
+  let q = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q === "'") {
+      if (c === "'") q = '';
+      continue;
+    }
+    if (q === '"') {
+      if (powershell) {
+        if (c === '`' && i + 1 < s.length) { i++; continue; }
+      } else if (c === '\\' && i + 1 < s.length && '$`"\\\n'.includes(s[i + 1])) {
+        i++;
+        continue;
+      }
+      if (c === '"') { q = ''; continue; }
+      if (c === '$' && s[i + 1] === '(' && s[i + 2] !== '(') {
+        i = readBalancedRaw(s, i + 2, '(', ')') - 1;
+        continue;
+      }
+      if (c === '$' || (!powershell && c === '`')) return true;
+      continue;
+    }
+    if (powershell) {
+      if (c === '`' && i + 1 < s.length) { i++; continue; }
+    } else if (c === '\\' && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '$' && s[i + 1] === '(' && s[i + 2] !== '(') {
+      i = readBalancedRaw(s, i + 2, '(', ')') - 1;
+      continue;
+    }
+    if (c === '$' || (!powershell && c === '`')) return true;
+  }
+  return false;
+}
+
+// Lightweight non-recursive check used past the analysis depth limit: returns true ONLY when
+// every command in the remaining snippet (and nested $(...) substitutions within a bounded
+// worklist) is a benign non-dir-creating builtin with no wrappers, dynamic invocations, or odd syntax.
+function isBenignDepthSnippet(command, { powershell = false } = {}) {
+  const worklist = [String(command ?? '')];
+  let steps = 0;
+  while (worklist.length > 0) {
+    if (++steps > MAX_BENIGN_DEPTH_STEPS) return false;
+    const src = worklist.pop();
+    if (!src.trim()) continue;
+    const full = tokenize(src, { env: {}, powershell, strict: true });
+    if (full.unterminated || full.heredocOpen || full.heredocExpands || full.heredocOdd || full.comment) return false;
+    const segs = splitRawSegments(src, { powershell });
+    for (const { words: rawWords, op } of segs) {
+      if (op === '(' || op === ')') return false;
+      if (!rawWords.length) continue;
+      const expanded = [];
+      for (const raw of rawWords) {
+        const res = tokenize(raw, { env: {}, powershell, strict: true });
+        if (res.unterminated || res.heredocOpen || res.heredocExpands || res.heredocOdd || res.comment) return false;
+        const toks = res.tokens.filter((t) => t.type === 'word');
+        for (const t of toks) {
+          if (t.arith || t.paramOp) return false;
+          if (hasNonSubExpansion(raw, { powershell })) return false;
+          if (t.dynamic && !t.subs?.length) return false;
+          for (const sub of t.subs ?? []) {
+            if (worklist.length >= MAX_BENIGN_DEPTH_STEPS) return false;
+            worklist.push(sub);
+          }
+          expanded.push(t);
+        }
+      }
+      const words = stripRedirs(expanded);
+      if (!words.length) continue;
+      const cmd = words[0];
+      if (isWordDynamic(cmd)) return false;
+      const name = path.basename(cmd.text).toLowerCase().replace(/\.exe$/, '');
+      if (!BENIGN_DEPTH_CMDS.has(name)) return false;
+      if (name === 'printf' && words.slice(1).some((w) => w.text === '-v' || w.text.startsWith('-v'))) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Analyze dirs `command` would newly create, best effort, tracking `{ env, cwd }` per reachable branch.
  * `uncertain` is non-null when tracked state overflowed or nesting depth exceeded the analysis limit before checking a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`).
@@ -574,7 +719,9 @@ function splitRawSegments(src, { powershell = false } = {}) {
  */
 export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
   const out = [];
-  if (depth > 3) return { dirs: out, uncertain: 'depth-limit' };
+  if (depth > 3) {
+    return { dirs: out, uncertain: isBenignDepthSnippet(command, { powershell }) ? null : 'depth-limit' };
+  }
   const segs = splitRawSegments(command, { powershell });
   const expandWord = (raw, envObj) => {
     const rawExp = rawWordHasExpansion(raw, { powershell });
@@ -788,6 +935,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
         if (i >= 0 && args[i + 1]) {
           if (inOvAny && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
+          else if (depth >= 3) markUncertain('depth-limit');
           else if (curDir) {
             const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, pwd: curPwd, env: segEnv, depth: depth + 1, mktemp, overflow: inOv });
             for (const p of subRes.dirs) emit(p);

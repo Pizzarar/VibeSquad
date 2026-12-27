@@ -1155,8 +1155,8 @@ test("Solid638 H1: analyzeDirsCreatedBy fails closed when recursion depth limit 
   assert.match(checkHook(deepMktemp) ?? "", /could not be checked safely/);
   assert.match(checkAcp(deepMktemp) ?? "", /could not be checked safely/);
   assert.match(checkMktemp(deepEcho) ?? "", /could not be checked safely/);
-  assert.match(checkMktemp(deepSub) ?? "", /could not be checked safely/);
-  assert.match(checkHook(deepSub) ?? "", /could not be checked safely/);
+  assert.equal(checkMktemp(deepSub), null);
+  assert.equal(checkHook(deepSub), null);
 
   // Depth 3 and ordinary non-nested commands remain analyzed normally
   assert.equal(checkMktemp(shallowMktempOk), null);
@@ -1240,5 +1240,102 @@ test("Solid638 M1: literal --suffix with path separator does not trigger state-o
     `${tmpOverflow}; mktemp -d --suffix=/a --suffix=.log`,
   ]) {
     assert.match(check(cmd) ?? "", /could not be checked safely/, cmd);
+  }
+});
+
+test("Solid641 H1: parseMktempArgs supports GNU getopt_long unambiguous abbreviated long options", () => {
+  const sHome = join(root, "h641-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-641-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, SFX: ".log", VS_AGENT_ID: "rn-641-h1" };
+  const checkMktemp = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: hEnv });
+  const checkHook = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: hEnv });
+  const tmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+
+  // Unambiguous prefixes targeting ~/.vibesquad internal state must be refused
+  for (const cmd of [
+    'mktemp --dir "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp --di "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --tm="$HOME/.vibesquad"',
+    'mktemp -d --t="$HOME/.vibesquad"',
+    'mktemp -d --tmp "$HOME/.vibesquad"',
+    'mktemp -d --tmp "$HOME/.vibesquad" foo.XXXXXX',
+    'mktemp -d --q "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --s=.log "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --su .log "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --d "$HOME/.vibesquad/x.XXXXXX"', // ambiguous --d is not --dry-run
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /VibeSquad internal state/, `mktempStateRefusal: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /VibeSquad internal state/, `hookRuleRefusal: ${cmd}`);
+  }
+
+  // Dry-run, help, and version unambiguous prefixes are allowed
+  for (const cmd of [
+    'mktemp --dr -d "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp --dry -d "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --h "$HOME/.vibesquad/x.XXXXXX"',
+    'mktemp -d --v "$HOME/.vibesquad/x.XXXXXX"',
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `mktempStateRefusal: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `hookRuleRefusal: ${cmd}`);
+  }
+
+  // Ambiguous --d without -d matches neither --directory nor --dry-run
+  assert.deepEqual(dirsCreatedBy('mktemp --d "$HOME/.vibesquad/x.XXXXXX"', { cwd: repo, env: hEnv }), []);
+  assert.equal(checkMktemp('mktemp --d "$HOME/.vibesquad/x.XXXXXX"'), null);
+
+  // Abbreviated --suffix works with safe-$SFX and literal separator after overflow
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d --suf="$SFX" /tmp/ok-641.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d --suf=/a`), null);
+  assert.deepEqual(dirsCreatedBy(`${tmpOverflow}; mktemp -d --suf=/a`, { cwd: repo, env: hEnv }), []);
+
+  // Safe targets with abbreviated options remain allowed
+  assert.equal(checkMktemp(`mktemp --dir ${fw(safeTmp)}/x.XXXXXX`), null);
+  assert.equal(checkMktemp(`mktemp -d --tm="${fw(safeTmp)}"`), null);
+  assert.equal(checkMktemp(`mktemp -d --tmp "${fw(safeTmp)}"`), null);
+});
+
+test("Solid641 M1: harmless nested echo/true substitutions past depth 3 pass while dir-creators/wrappers/dynamic fail closed", () => {
+  const sHome = join(root, "h641-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-641-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-641-m1", VS_ROLE: "worker" };
+  const checkMktemp = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: hEnv });
+  const checkHook = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: hEnv });
+
+  // Harmless 4+ nested substitutions containing only benign commands return null / uncertain: null
+  for (const cmd of [
+    "echo $(echo $(echo $(echo $(true))))",
+    "echo $(echo $(echo $(echo $(echo $(true)))))",
+    "echo $(echo $(echo $(echo $(echo ok))))",
+    'echo $(echo $(echo $(echo $(printf "%s" ok; true; false))))',
+    "echo $(echo $(echo $(echo $(echo ok >/dev/null))))",
+  ]) {
+    assert.deepEqual(analyzeDirsCreatedBy(cmd, { cwd: repo, env: hEnv, mktemp: "only" }), { dirs: [], uncertain: null }, cmd);
+    assert.equal(checkMktemp(cmd), null, `mktempStateRefusal: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `hookRuleRefusal: ${cmd}`);
+  }
+
+  // Dangerous, obfuscated, wrapper, or dynamic snippets past depth 3 still fail closed with depth-limit
+  for (const cmd of [
+    `echo $(echo $(echo $(echo $(mktemp -d ${fw(vsDir)}/x.XXXXXX))))`,
+    `echo $(echo $(echo $(echo $(mk""temp -d ${fw(vsDir)}/x.XXXXXX))))`,
+    "echo $(echo $(echo $(echo $(ba\\sh -c 'echo ok'))))",
+    "echo $(echo $(echo $(echo $(bash -c 'echo ok'))))",
+    "echo $(echo $(echo $(echo $($CMD))))",
+    "echo $(echo $(echo $(echo $(echo $X))))",
+    "echo $(echo $(echo $(echo $(`true`))))",
+    "echo $(echo $(echo $(echo $(echo ok; mktemp -d /tmp/x))))",
+    "echo $(echo $(echo $(echo $(echo $((1+1))))))",
+    "echo $(echo $(echo $(echo $(printf -v TMPDIR ~/.vibesquad))))",
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: hEnv, mktemp: "only" });
+    assert.equal(res.uncertain, "depth-limit", `expected depth-limit for: ${cmd}`);
+    assert.match(checkMktemp(cmd) ?? "", /could not be checked safely/, `mktempStateRefusal: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /could not be checked safely/, `hookRuleRefusal: ${cmd}`);
   }
 });

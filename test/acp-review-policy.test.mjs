@@ -949,3 +949,43 @@ test('a refused edit that keeps cancelling stops at the cap with a tool note', a
   assert.equal(r.turnDones[0].stopReason, 'cancelled');
   assert.match(r.turnDones[0].note, /^cancelled by refused tool: edit request Write `/);
 });
+
+test('Solid641 H2: guarded worker edit/delete/move/execute permission requests grant allow_once only, never allow_always', async (t) => {
+  const allowAlwaysOnlyOpts = [
+    { optionId: 'aa', kind: 'allow_always' },
+    { optionId: 'ro', kind: 'reject_once' },
+  ];
+  const bothOpts = [
+    { optionId: 'aa', kind: 'allow_always' },
+    { optionId: 'ao', kind: 'allow_once' },
+    { optionId: 'ro', kind: 'reject_once' },
+  ];
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // Guarded calls offering only allow_always MUST be refused (ro)
+      { toolCall: { toolCallId: 'g1', kind: 'edit', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g2', kind: 'write', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g3', kind: 'delete', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g4', kind: 'move', rawInput: { old_path: '/tmp/a', new_path: '/tmp/b' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g5', kind: 'execute', rawInput: { command: 'echo ok' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g6', rawInput: { command: 'echo ok' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g7', name: 'write_file', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      // Guarded calls offering both allow_always and allow_once MUST choose allow_once (ao)
+      { toolCall: { toolCallId: 'g8', kind: 'edit', rawInput: { path: '/tmp/ok.txt' } }, options: bothOpts },
+      { toolCall: { toolCallId: 'g9', kind: 'execute', rawInput: { command: 'echo ok' } }, options: bothOpts },
+      // Unguarded read call offering only allow_always keeps allow_always (aa)
+      { toolCall: { toolCallId: 'g10', kind: 'read', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104, 105, 106]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse allow_always-only`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/, `request ${id}`);
+  }
+  assert.equal(byId.get(107)?.outcome?.optionId, 'ao', 'guarded edit must select allow_once');
+  assert.equal(byId.get(108)?.outcome?.optionId, 'ao', 'guarded execute must select allow_once');
+  assert.equal(byId.get(109)?.outcome?.optionId, 'aa', 'unguarded read may select allow_always');
+});
