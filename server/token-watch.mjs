@@ -11,9 +11,7 @@ import {
   SOFT_FLAG_NUDGE,
   createLeadHandoffCoordinator,
   isAgentNotFoundError,
-  isClosedUnretiredLead,
   leadUsedTokens,
-  loadLeadThresholds,
   loadTeamsConfig,
   resolveTeamAndLane,
 } from "./lead-handoff.mjs";
@@ -71,7 +69,7 @@ export function startTokenWatcher({
   // B11a: true when the agent's Squad is in an asleep folder. Cheap when nothing sleeps (mtime-cached config, empty set).
   isAsleep = (agent) => {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-    const role = isClosedUnretiredLead(agent) ? "lead" : effectiveAgentRole(agent);
+    const role = effectiveAgentRole(agent);
     // Work labels can outlive their item. Context limits follow the active lane.
     // idea-3040: omit role for leads so one-chat pilot leads (which run live) still get compaction, 250k auto-handoff, and 300k hard-cap enforcement.
     // Project pause/hold/sleep and lane work holds still apply via isWorkWakeBlocked.
@@ -364,22 +362,13 @@ export function startTokenWatcher({
     }
   }
 
-  const isHardCapClosedLead = (a) => {
-    if (!isClosedUnretiredLead(a)) return false;
-    const { teamDef, teamId } = resolveTeamAndLane(a, rootDir);
-    const { hardCapTokens } = loadLeadThresholds(teamDef || teamId, rootDir);
-    return leadUsedTokens(a) >= hardCapTokens;
-  };
-
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
   async function evaluate(agent, { source = "agent" } = {}) {
-    if (!agent?.id || agent.archivedAt) return { role: "skip" };
-    const hardCapClosedLead = isHardCapClosedLead(agent);
-    if (agent.status === "closed" && !hardCapClosedLead) return { role: "skip" };
+    if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
     if (isAsleep(agent)) return { role: "skip", asleep: true };
-    const role = hardCapClosedLead ? "lead" : effectiveAgentRole(agent);
+    const role = effectiveAgentRole(agent);
     if (role === "lead") {
       const result = await coord.evaluateLead(agent);
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn

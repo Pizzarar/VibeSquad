@@ -1,23 +1,21 @@
+import "./setup/hermetic.mjs";
 // idea-3937 / Bug852 rn-5c7345dd05a0 finding H3:
 // Real Runner status records for lost (resumable & non-resumable) and exited agents are flattened to
 // status: "closed" by toAgent(). Preserve lost & exited flags through normalization (toAgent, finishFold,
-// CLI agentRow) without leaking the raw exit record, and ensure unarchived, non-retired-role lost/exited
-// leads at/above hardCapTokens are NOT skipped by token-watch or lead-handoff.
+// CLI agentRow / vs who) without leaking the raw exit record.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import test, { afterEach, beforeEach } from "node:test";
+import test from "node:test";
 import { spawnSync } from "node:child_process";
 
 import { Runner } from "../runner/runner.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
 import { readRunnerAgentSync, toAgent } from "../server/backend/runner-backend.mjs";
 import { isDeadForCompact } from "../server/compact-crossing.mjs";
-import { isClosedUnretiredLead, resetLeadHandoffState } from "../server/lead-handoff.mjs";
-import { startTokenWatcher } from "../server/token-watch.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 const CLI_PATH = new URL("../cli/vs.mjs", import.meta.url).pathname;
@@ -30,9 +28,6 @@ const mkTmp = (prefix = "vs-h3-roster-") => {
   tmpDirs.push(d);
   return d;
 };
-
-beforeEach(() => resetLeadHandoffState());
-afterEach(() => resetLeadHandoffState());
 
 test.after(() => {
   if (prevVsHome === undefined) delete process.env.VIBESQUAD_HOME;
@@ -89,45 +84,6 @@ function makeRoot() {
   );
   process.env.VIBESQUAD_ROOT = dir;
   return dir;
-}
-
-function makeFakeBackend() {
-  const agents = new Map();
-  const sent = [];
-  const created = [];
-  const listeners = new Set();
-  return {
-    agents,
-    sent,
-    created,
-    subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
-    async updateAgent(id, { name, labels }) {
-      const a = agents.get(id);
-      if (!a) return;
-      if (labels) a.labels = { ...a.labels, ...labels };
-      if (name) a.title = name;
-    },
-    async updateLabelsIf(id, { labels, ifLabels }) {
-      const a = agents.get(id);
-      if (!a) throw new Error(`no such agent ${id}`);
-      for (const [k, allowed] of Object.entries(ifLabels)) {
-        if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
-      }
-      a.labels = { ...a.labels, ...labels };
-      return { applied: true };
-    },
-    async sendAgentPrompt(id, text, opts) { sent.push({ id, text, ...opts }); },
-    async createAgent(p) {
-      const id = `rn-succ-${created.length + 1}`;
-      const rec = { id, title: p.config?.title ?? id, labels: { ...(p.labels ?? {}) }, status: "idle" };
-      created.push({ id, ...p });
-      agents.set(id, rec);
-      return rec;
-    },
-    async fetchAgent(id) { return { agent: agents.get(id) ?? null }; },
-    async listAgents() { return [...agents.values()]; },
-    async deleteHeartbeat() {},
-  };
 }
 
 /**
@@ -230,75 +186,9 @@ test("H3: toAgent and finishFold preserve lost/exited/resumable flags from real 
     assert.equal(folded.resumable, expected.resumable, `${name} finishFold.resumable`);
     assert.ok(!JSON.stringify(agent).includes(cap.secret), `${name} must not leak raw exit payload`);
     assert.equal(isDeadForCompact(agent), true, `${name} isDeadForCompact`);
-    assert.equal(isClosedUnretiredLead(agent), true, `${name} isClosedUnretiredLead`);
   }
 
   assert.equal(isDeadForCompact({ status: "idle", exited: true }), true);
-  assert.equal(isClosedUnretiredLead({ id: "rn-bare", status: "closed", labels: { team: "t", lane: "l", role: "lead" } }), false);
-});
-
-test("H3: token-watch replaces real toAgent() lost (resumable & non-resumable) and exited leads at 307k without /compact, and skips duplicate re-eval", async () => {
-  const rootDir = makeRoot();
-  process.env.VIBESQUAD_HOME = mkTmp("vs-h3-vshome-");
-  const cap = await captureRealClosedRecords(rootDir, 307_000);
-
-  for (const name of ["lostResumable", "lostNoSession", "exited"]) {
-    const r = makeFakeBackend();
-    const lead = structuredClone(cap[name].agent);
-    r.agents.set(lead.id, lead);
-    const w = startTokenWatcher({
-      runner: r,
-      rootDir,
-      baseHome: process.env.VIBESQUAD_HOME,
-      compactor: { run: async () => { assert.fail(`${name} must not attempt /compact`); } },
-    });
-    try {
-      const res = await w.evaluate({ ...lead });
-      assert.equal(res.role, "lead", `${name} role`);
-      assert.equal(res.result?.stage, "hard-300", `${name} stage`);
-      assert.equal(res.result?.triggered, true, `${name} triggered`);
-      assert.equal(r.created.length, 1, `${name} created 1 successor`);
-      assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300", `${name} trigger label`);
-      assert.equal(r.sent.filter((s) => s.text.startsWith("/compact")).length, 0, `${name} sent no /compact`);
-
-      // Re-evaluating the stamped dead lead must NOT spawn a second successor.
-      const res2 = await w.evaluate({ ...r.agents.get(lead.id) });
-      assert.equal(res2.result?.triggered, false, `${name} repeat eval does not re-trigger`);
-      assert.equal(r.created.length, 1, `${name} still only 1 successor`);
-    } finally {
-      w.stop();
-    }
-  }
-});
-
-test("H3: token-watch keeps skipping synthetic bare closed leads, archived/retired exited leads, and lost/exited leads below hard cap", async () => {
-  const rootDir = makeRoot();
-  process.env.VIBESQUAD_HOME = mkTmp("vs-h3-vshome-skip-");
-  const overCap = await captureRealClosedRecords(rootDir, 307_000);
-  const underCap = await captureRealClosedRecords(rootDir, 180_000);
-
-  const skipCases = [
-    ["bare-closed-900k", { id: "rn-bare", status: "closed", labels: { team: "t", lane: "l", role: "lead" }, lastUsage: { contextWindowUsedTokens: 900_000, inputTokens: 900_000 } }],
-    ["archived-exited-307k", { ...structuredClone(overCap.exited.agent), archivedAt: new Date().toISOString() }],
-    ["former-lead-exited-307k", { ...structuredClone(overCap.exited.agent), labels: { ...overCap.exited.agent.labels, role: "former-lead" } }],
-    ["lost-resumable-180k", structuredClone(underCap.lostResumable.agent)],
-    ["lost-nosession-180k", structuredClone(underCap.lostNoSession.agent)],
-    ["exited-180k", structuredClone(underCap.exited.agent)],
-  ];
-
-  for (const [name, agent] of skipCases) {
-    const r = makeFakeBackend();
-    r.agents.set(agent.id, agent);
-    const w = startTokenWatcher({ runner: r, rootDir, baseHome: process.env.VIBESQUAD_HOME });
-    try {
-      const res = await w.evaluate({ ...agent });
-      assert.equal(res.role, "skip", `${name} must skip`);
-      assert.equal(r.created.length, 0, `${name} must not create successor`);
-      assert.equal(r.sent.length, 0, `${name} must not send messages`);
-    } finally {
-      w.stop();
-    }
-  }
 });
 
 test("H3: vs who preserves lost status for real lost resumable runner lead and excludes exited/non-resumable leads", async () => {

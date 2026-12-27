@@ -37,7 +37,6 @@ import {
   LEAD_HANDOFF_MIN_TOKENS,
   laneCodeFor,
   loadTeamsRegistry,
-  normalizeRoleLabel,
   ordOf,
   resolveLeadWinner,
 } from "./identity.mjs";
@@ -397,19 +396,6 @@ export const COMPACT_NOTE_COUNT_LABEL = "vs.compact-note-count";
 export const COMPACT_NOTE_PENDING_LABEL = "vs.compact-note-pending";
 export const COMPACT_NOTE_UNKNOWN_WAIT_MS = 2 * 60 * 1000; // 2 min bounded wait on ENOENT (inside runner's 10-min clientMsgId dedup TTL)
 export const POST_COMPACT_NOTE_MAX_CHARS = 1500;
-
-/**
- * True when `agent` is an unarchived, non-retired-role lead whose runner status ('lost' or 'exited') was flattened to
- * `status: "closed"` by toAgent(). Excludes archived agents, retired roles (former-lead/old-lead/retired), and synthetic
- * bare `{ status: "closed" }` snapshots carrying neither `lost` nor `exited`.
- */
-export function isClosedUnretiredLead(agent) {
-  if (!agent?.id || agent.archivedAt || agent.archived || agent.internal) return false;
-  if (agent.status !== "closed" || (agent.lost !== true && agent.exited !== true)) return false;
-  const labels = agent.labels ?? {};
-  if (isRetiredRole(labels.role) || isDigestAgent(agent)) return false;
-  return normalizeRoleLabel(agent) === "lead";
-}
 
 export function leadUsedTokens(lead, overrideTokens) {
   if (typeof overrideTokens === "number" && Number.isFinite(overrideTokens)) return overrideTokens;
@@ -3355,10 +3341,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
   async function evaluateLead(lead, options = {}) {
     if (!lead || !lead.id) return { stage: "none", triggered: false };
     let labels = lead.labels ?? {}; // K2c: reassigned after a compaction write, so the stage writes below carry it (labels merge)
-    const retired = isRetiredAgent(lead);
-    if (retired && !isClosedUnretiredLead(lead)) {
+    if (isRetiredAgent(lead)) {
       return { stage: "retired", triggered: false };
     }
+    // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
+    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
+
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
       options.thresholds ||
@@ -3374,13 +3362,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
     const turns = leadTurns(lead, options.turns);
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
-    // A closed non-resumable lost/exited lead stays retired below the hard cap; at/above the hard cap it proceeds to
-    // Stage 4 (hard-300) replacement so a dead unarchived lead cannot bypass replacement.
-    if (retired && rawUsed < hardCapTokens) {
-      return { stage: "retired", triggered: false };
-    }
-    // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
-    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
     const pilotLane = !!pilotLaneScope(lead, rootDir);
     const turnHandoff = parseNonNegativeInt(thresholds.turnHandoff) ?? (parseNonNegativeInt(process.env.VS_LEAD_TURN_HANDOFF) ?? LEAD_TURN_HANDOFF_DEFAULT);
     // One Chat M3: owner decision — a one-chat lead is never swapped for length (turn count),
