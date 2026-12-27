@@ -811,7 +811,8 @@ test("H1 (Solid567): CDP shim detects symlinks to /usr/bin/snap and wrapper scri
   const realBin = path.join(fakeHome, "bin");
   fs.mkdirSync(realBin, { recursive: true });
 
-  // 1. Symlink outside /snap/ resolving to /usr/bin/snap: must be detected as snap and fail closed when common dir is missing.
+  // 1. Symlink outside /snap/ resolving to /usr/bin/snap: must be detected as snap, provision
+  //    ~/snap/chromium/common on a fresh home when launcher is available, and fail closed when missing.
   if (fs.existsSync("/usr/bin/snap")) {
     const snapLink = path.join(realBin, "chromium-browser");
     fs.symlinkSync("/usr/bin/snap", snapLink);
@@ -819,25 +820,38 @@ test("H1 (Solid567): CDP shim detects symlinks to /usr/bin/snap and wrapper scri
     const helperRes = spawnSync(process.execPath, [cdpHelper, "is-snap", snapLink], { encoding: "utf8" });
     assert.equal(helperRes.status, 0);
 
+    const { fakeSnap: linkSnapLauncher } = mkFakeSnapBin(fakeHome, "#!/bin/sh\nprintf 'SNAP_NAME=%s\\n' \"$FAKE_SNAP_NAME\"\nprintf 'HOME=%s\\n' \"$HOME\"\n");
     const env = {
       ...process.env,
       HOME: fakeHome,
       TMPDIR: path.join(fakeHome, ".cache", "tmp"),
       PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
       VS_GIT_GUARD_NODE: process.execPath,
+      VS_TEST_SNAP_BIN: linkSnapLauncher,
     };
     delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
     delete env.VS_BROWSER_ISOLATED;
     const res = spawnSync(shimExe, ["--remote-debugging-pipe"], { env, encoding: "utf8" });
-    assert.equal(res.status, 1, `expected fail-closed snap path, stdout=${res.stdout} stderr=${res.stderr}`);
-    assert.match(res.stderr, /refusing unisolated snap Chromium launch/);
+    assert.equal(res.status, 0, `expected fresh-home snap launch to provision common dir, stdout=${res.stdout} stderr=${res.stderr}`);
+    assert.match(res.stdout, /SNAP_NAME=chromium/);
+    assert.match(res.stdout, new RegExp(`HOME=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${SNAP_CDP_PREFIX}`));
+    assert.equal(fs.lstatSync(common).isSymbolicLink(), false);
+    assert.equal(fs.lstatSync(common).isDirectory(), true);
+
+    const missingLauncherRes = spawnSync(shimExe, ["--remote-debugging-pipe"], {
+      env: { ...env, VS_TEST_SNAP_BIN: path.join(fakeHome, "missing-snap") },
+      encoding: "utf8",
+    });
+    assert.equal(missingLauncherRes.status, 1, `expected fail-closed when snap launcher missing, stderr=${missingLauncherRes.stderr}`);
+    assert.match(missingLauncherRes.stderr, /refusing unisolated snap Chromium launch/);
     fs.unlinkSync(snapLink);
   }
 
   // 2. Wrapper script outside /snap/ and /usr/bin/ invoking `snap run chromium-alt`:
-  //    MUST execute via `snap run --shell chromium-alt` (never execute the wrapper directly), and
-  //    MUST fail closed when the snap launcher is unavailable.
-  fs.mkdirSync(common, { recursive: true });
+  //    MUST execute via `snap run --shell chromium-alt` (never execute the wrapper directly),
+  //    stage under ~/snap/chromium-alt/common (M1), and fail closed when snap launcher is unavailable.
+  const altCommon = path.join(fakeHome, "snap", "chromium-alt", "common");
+  fs.mkdirSync(altCommon, { recursive: true });
   const wrapper = path.join(realBin, "chromium-browser");
   fs.writeFileSync(wrapper, `#!/bin/sh
 echo "DIRECT_WRAPPER_BYPASS" >&2
@@ -869,8 +883,8 @@ printf 'TMPDIR=%s\\n' "$TMPDIR"
     assert.equal(res2.status, 0, res2.stderr);
     assert.ok(!res2.stderr.includes("DIRECT_WRAPPER_BYPASS"), "wrapper must never execute directly");
     assert.match(res2.stdout, /SNAP_NAME=chromium-alt/);
-    assert.match(res2.stdout, new RegExp(`HOME=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${prefix}`));
-    assert.match(res2.stdout, new RegExp(`TMPDIR=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${prefix}`));
+    assert.match(res2.stdout, new RegExp(`HOME=${altCommon.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${prefix}`));
+    assert.match(res2.stdout, new RegExp(`TMPDIR=${altCommon.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${prefix}`));
     assert.equal(fs.readFileSync(recordFile, "utf8").trim(), "run\n--shell\nchromium-alt");
 
     // Missing snap launcher fails closed instead of executing wrapper directly.
@@ -1443,5 +1457,83 @@ printf 'SNAP_NAME=%s\\n' "$FAKE_SNAP_NAME"
     assert.ok(!res.stderr.includes("DIRECT_CONT_BYPASS"), "continued snap wrapper must never execute directly");
     assert.match(res.stdout, /SNAP_NAME=chromium/);
     assert.equal(fs.readFileSync(recordFile, "utf8").trim(), "run\n--shell\nchromium");
+  }
+});
+
+test("M1 & M2 (Solid582): worker shim provisions fresh ~/snap/<snapName>/common for alternate snaps and rejects symlinked ancestors", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const parseEnvOutput = (stdout) => Object.fromEntries(
+    stdout.trim().split("\n").filter(Boolean).map((line) => {
+      const idx = line.indexOf("=");
+      return [line.slice(0, idx), line.slice(idx + 1)];
+    }),
+  );
+
+  // 1. Fresh home without ~/snap/chromium_alt/common succeeds on BOTH CDP and CLI modes by provisioning it.
+  const freshHome = mkShortSnapHome("vm12-");
+  const altCommon = path.join(freshHome, "snap", "chromium_alt", "common");
+  const binDir = path.join(freshHome, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "chromium-browser"), '#!/bin/sh\necho "DIRECT_BYPASS" >&2\nexit 97\nexec snap run chromium_alt "$@"\n', { mode: 0o755 });
+  const { fakeSnap } = mkFakeSnapBin(freshHome, `#!/bin/sh
+printf 'SNAP_NAME=%s\\n' "$FAKE_SNAP_NAME"
+printf 'HOME=%s\\n' "$HOME"
+printf 'TMPDIR=%s\\n' "$TMPDIR"
+`);
+  const env = {
+    ...process.env,
+    HOME: freshHome,
+    TMPDIR: path.join(freshHome, ".cache", "tmp"),
+    PATH: `${BROWSER_SHIM_DIR}:${binDir}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+    VS_TEST_SNAP_BIN: fakeSnap,
+  };
+  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete env.VS_BROWSER_ISOLATED;
+
+  assert.equal(fs.existsSync(path.join(freshHome, "snap")), false);
+  for (const [modeArgs, prefix] of [[["--remote-debugging-pipe"], SNAP_CDP_PREFIX], [["--version"], SNAP_RUN_PREFIX]]) {
+    const res = spawnSync(shimExe, modeArgs, { env, encoding: "utf8" });
+    assert.equal(res.status, 0, `expected fresh-home launch to succeed for ${modeArgs[0]}: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("DIRECT_BYPASS"));
+    const out = parseEnvOutput(res.stdout);
+    assert.equal(out.SNAP_NAME, "chromium_alt");
+    assert.ok(out.HOME.startsWith(`${altCommon}/${prefix}`), `expected HOME under ${altCommon}/${prefix}, got ${out.HOME}`);
+    assert.ok(out.TMPDIR.startsWith(`${altCommon}/${prefix}`), `expected TMPDIR under ${altCommon}/${prefix}, got ${out.TMPDIR}`);
+    assert.equal(fs.lstatSync(altCommon).isSymbolicLink(), false);
+    assert.equal(fs.lstatSync(altCommon).isDirectory(), true);
+  }
+  assert.equal(fs.existsSync(path.join(freshHome, "snap", "chromium")), false, "must NOT stage alternate snap under ~/snap/chromium");
+
+  // 2. Symlinked ~/snap, ~/snap/<snapName>, or ~/snap/<snapName>/common must still fail closed on CDP launch.
+  const outsideTarget = mkTmp("vs-s582-shim-out-");
+  const symlinkCases = [
+    ["symlinked ~/snap", (h) => fs.symlinkSync(outsideTarget, path.join(h, "snap"))],
+    ["symlinked ~/snap/chromium_alt", (h) => {
+      fs.mkdirSync(path.join(h, "snap"), { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(h, "snap", "chromium_alt"));
+    }],
+    ["symlinked ~/snap/chromium_alt/common", (h) => {
+      fs.mkdirSync(path.join(h, "snap", "chromium_alt"), { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(h, "snap", "chromium_alt", "common"));
+    }],
+  ];
+  for (const [label, setup] of symlinkCases) {
+    const symHome = mkShortSnapHome("vsym-");
+    const symBin = path.join(symHome, "bin");
+    fs.mkdirSync(symBin, { recursive: true });
+    fs.writeFileSync(path.join(symBin, "chromium-browser"), '#!/bin/sh\necho "DIRECT_BYPASS" >&2\nexit 97\nexec snap run chromium_alt "$@"\n', { mode: 0o755 });
+    setup(symHome);
+    const symEnv = {
+      ...env,
+      HOME: symHome,
+      TMPDIR: path.join(symHome, ".cache", "tmp"),
+      PATH: `${BROWSER_SHIM_DIR}:${symBin}:/usr/bin:/bin`,
+    };
+    const res = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: symEnv, encoding: "utf8" });
+    assert.equal(res.status, 1, `expected fail-closed for ${label}, stdout=${res.stdout} stderr=${res.stderr}`);
+    assert.match(res.stderr, /refusing unisolated snap Chromium launch/);
+    assert.ok(!res.stderr.includes("DIRECT_BYPASS"));
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], `${label}: outside target must remain untouched`);
   }
 });

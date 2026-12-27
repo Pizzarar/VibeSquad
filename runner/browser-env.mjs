@@ -159,12 +159,23 @@ function normalizeShellHeader(text) {
     .replace(/[ \t]+/g, " ");
 }
 
+const SNAP_NAME_PATTERN = "[a-z0-9][a-z0-9-]*(?:_[a-z0-9]+)?";
+export const SNAP_NAME_RE = new RegExp(`^${SNAP_NAME_PATTERN}$`);
+const SNAP_NAME_ALIASES = { "chromium-browser": "chromium" };
+
+/** True when `name` is a safe Snap app/instance name (no slashes, traversal, whitespace, or uppercase). */
+export function isValidSnapName(name) {
+  return typeof name === "string" && SNAP_NAME_RE.test(name);
+}
+
 const SNAP_CMD_RE = "(?:\"(?:\\/usr\\/bin\\/)?snap\"|'(?:\\/usr\\/bin\\/)?snap'|(?:\\/usr\\/bin\\/)?snap)";
 const SNAP_RUN_WORD_RE = "(?:\"run\"|'run'|run)";
 const SNAP_RUN_PREFIX_RE = new RegExp(`(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}(?=[\\s;&|\`)]|$)`);
 const SNAP_RUN_NAME_RE = new RegExp(
-  `(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}\\s+(?:--[a-z0-9-]+(?:=\\S+)?\\s+)*(?:"([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?"|'([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?'|([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?)(?=[\\s;&|\`)]|$)`,
+  `(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}\\s+(?:--[a-z0-9-]+(?:=\\S+)?\\s+)*(?:"(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?"|'(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?'|(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?)(?=[\\s;&|\`)]|$)`,
 );
+const SNAP_PATH_NAME_RE = new RegExp(`\\/snap\\/(?:bin\\/)?(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?(?:\\/|$)`);
+const SNAP_BIN_HEAD_RE = new RegExp(`\\/snap\\/bin\\/(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?`);
 
 export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   if (!exe) return false;
@@ -179,13 +190,10 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   } catch { return false; }
 }
 
-const SNAP_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
-const SNAP_NAME_ALIASES = { "chromium-browser": "chromium" };
-
 function normalizeSnapName(raw) {
   if (!raw) return null;
   const name = SNAP_NAME_ALIASES[raw] ?? raw;
-  return SNAP_NAME_RE.test(name) ? name : null;
+  return isValidSnapName(name) ? name : null;
 }
 
 /**
@@ -198,7 +206,7 @@ export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {})
   let realResolved = exe;
   try { realResolved = fs.realpathSync(exe); } catch {}
   for (const candidate of [realResolved, exe]) {
-    const match = String(candidate).match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
+    const match = String(candidate).match(SNAP_PATH_NAME_RE);
     if (match && match[1] !== "bin") {
       const normalized = normalizeSnapName(match[1]);
       if (normalized) return normalized;
@@ -207,7 +215,7 @@ export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {})
   let head = "";
   try { head = normalizeShellHeader(readHead(exe)); } catch {}
   if (head) {
-    const binMatch = head.match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
+    const binMatch = head.match(SNAP_BIN_HEAD_RE);
     if (binMatch) {
       const normalized = normalizeSnapName(binMatch[1]);
       if (normalized) return normalized;
@@ -335,12 +343,88 @@ export function validateSnapDirInsideHome(dir, { home = os.homedir(), platform =
   }
 }
 
-/** Existing snap common directory within the unix socket path length budget, or null. */
-export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
+/** Existing snap common directory (`~/snap/<snapName>/common`) within the unix socket path length budget, or null. */
+export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync, snapName = "chromium" } = {}) {
   if (platform !== "linux" || !home) return null;
-  const common = path.join(home, "snap", "chromium", "common");
+  if (!isValidSnapName(snapName)) return null;
+  const common = path.join(home, "snap", snapName, "common");
   const resolved = validateSnapDirInsideHome(common, { home, platform, exists });
   if (!resolved) return null;
+  if (Buffer.byteLength(resolved, "utf8") > SNAP_COMMON_MAX_LEN) return null;
+  return resolved;
+}
+
+/**
+ * Ensure `~/snap/<snapName>/common` exists as a validated, non-symlink real directory strictly
+ * inside `home` and within `SNAP_COMMON_MAX_LEN`. Walks `snap`, `<snapName>`, and `common` one
+ * segment at a time (bound via open directory FDs on Linux) and refuses any symlink (even one
+ * resolving inside `home`), non-directory, hidden segment, invalid/traversal `snapName`, or
+ * canonical path exceeding `SNAP_COMMON_MAX_LEN`.
+ */
+export function ensureSnapCommonDir({ home = os.homedir(), platform = process.platform, snapName = "chromium" } = {}) {
+  if (platform !== "linux" || !home) return null;
+  if (!isValidSnapName(snapName)) return null;
+  const absHome = path.resolve(home);
+  let realHome;
+  try {
+    realHome = fs.realpathSync(absHome);
+    const hst = fs.lstatSync(realHome);
+    if (hst.isSymbolicLink() || !hst.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const expectedCommon = path.join(realHome, "snap", snapName, "common");
+  if (isSnapHiddenPath(expectedCommon, { home: realHome, platform })) return null;
+  if (Buffer.byteLength(expectedCommon, "utf8") > SNAP_COMMON_MAX_LEN) return null;
+
+  const segments = ["snap", snapName, "common"];
+  const useProcFd = platform === "linux" && process.platform === "linux";
+  const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  let parentFd = null;
+  let cur = realHome;
+  try {
+    if (useProcFd) {
+      parentFd = fs.openSync(realHome, dirFlags);
+    }
+    for (const seg of segments) {
+      const nextPath = path.join(cur, seg);
+      const stepPath = useProcFd ? `/proc/self/fd/${parentFd}/${seg}` : nextPath;
+      let lst;
+      try {
+        lst = fs.lstatSync(stepPath);
+      } catch (err) {
+        if (err?.code !== "ENOENT") return null;
+        try {
+          fs.mkdirSync(stepPath, 0o700);
+        } catch (mkErr) {
+          if (mkErr?.code !== "EEXIST") return null;
+        }
+        try {
+          lst = fs.lstatSync(stepPath);
+        } catch {
+          return null;
+        }
+      }
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      if (useProcFd) {
+        const nextFd = fs.openSync(stepPath, dirFlags);
+        const nextFst = fs.fstatSync(nextFd);
+        if (!nextFst.isDirectory() || nextFst.dev !== lst.dev || nextFst.ino !== lst.ino) {
+          try { fs.closeSync(nextFd); } catch {}
+          return null;
+        }
+        try { fs.closeSync(parentFd); } catch {}
+        parentFd = nextFd;
+      }
+      cur = nextPath;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (parentFd !== null) { try { fs.closeSync(parentFd); } catch {} }
+  }
+  const resolved = validateSnapDirInsideHome(cur, { home: realHome, platform });
+  if (!resolved || resolved !== expectedCommon) return null;
   if (Buffer.byteLength(resolved, "utf8") > SNAP_COMMON_MAX_LEN) return null;
   return resolved;
 }
@@ -505,7 +589,7 @@ export function needsSnapUserDataDirRewrite(
  * stays empty and the real profile is never removed. All three move to ~/snap/chromium/common; without that dir (or with a
  * too-long path) a hidden or /var/tmp tmpdir falls back to /tmp and a /tmp one stays.
  */
-export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync, snapCommon } = {}) {
+export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync, snapCommon, snapName } = {}) {
   if (platform !== "linux") return null; // never touch the browser file off Linux
   if (!(snap ?? isSnapBrowser(exe, readHead ? { readHead } : undefined))) return null;
   const rel = path.relative(home, tmpdir);
@@ -520,7 +604,12 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
   const varTmp = lexicalVarTmp || inspected.varTmp;
   if (!hidden && !privateTmp && !varTmp) return null; // a visible dir: snap and host agree on it
-  const rawCommon = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
+  const resolvedSnapName = snapName !== undefined
+    ? snapName
+    : (exe ? resolveSnapNameFromBinary(exe, readHead ? { readHead } : undefined) : "chromium");
+  const rawCommon = snapCommon === undefined
+    ? (resolvedSnapName ? snapCommonDir({ home, platform, exists, snapName: resolvedSnapName }) : null)
+    : snapCommon;
   const common = rawCommon ? validateSnapDirInsideHome(rawCommon, { home, platform, exists }) : null;
   if (common) return common;
   return hidden || varTmp ? "/tmp" : null;

@@ -10,15 +10,16 @@ import path from "node:path";
 import {
   captureDirIdentity,
   createBoundDir,
+  ensureSnapCommonDir,
   findRealBrowser,
   hasExplicitUserDataDirArg,
   isBrowserShim,
   isExecutableFile,
   isSnapBrowser,
   removeBoundDir,
+  resolveInstalledSnapName,
   resolveSnapLaunch,
   SNAP_RUN_PREFIX,
-  snapCommonDir,
   snapSafeTmpdir,
   stageSnapArgs,
   sweepStaleSnapRunDirs,
@@ -271,11 +272,28 @@ if (!snap) {
   process.exit(res.status ?? 1);
 }
 
+const snapLaunch = !alreadyIsolated
+  ? resolveSnapLaunch(real, { env: testSnapBin ? { VS_TEST_SNAP_BIN: testSnapBin } : {} })
+  : null;
+if (!alreadyIsolated && !snapLaunch) {
+  process.stderr.write(`vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for ${real})\n`);
+  process.exit(1);
+}
+const snapName = snapLaunch?.snapName ?? resolveInstalledSnapName(real, {
+  exists: testSnapBin ? undefined : fs.existsSync,
+});
 const curTmp = runEnv.TMPDIR || runEnv.TMP || runEnv.TEMP || os.tmpdir();
-const safeTmp = snapSafeTmpdir({ exe: real, tmpdir: curTmp, home, snap: true });
-const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }).rewritten;
-const common = snapCommonDir({ home });
+const common = snapName ? ensureSnapCommonDir({ home, snapName }) : null;
 const commonId = common ? captureDirIdentity(common, { home }) : null;
+const safeTmp = snapSafeTmpdir({
+  exe: real,
+  tmpdir: curTmp,
+  home,
+  snap: true,
+  ...(snapName ? { snapName } : {}),
+  snapCommon: common ?? null,
+});
+const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }).rewritten;
 
 // Choose a snap-visible staging base independently of whether TMPDIR itself needs relocation.
 let stageBase = null;
@@ -354,9 +372,6 @@ let signal = null;
 const missingOutputs = [];
 const refusedOutputs = [];
 try {
-  const snapLaunch = !alreadyIsolated
-    ? resolveSnapLaunch(real, { env: testSnapBin ? { VS_TEST_SNAP_BIN: testSnapBin } : {} })
-    : null;
   if (!alreadyIsolated && !snapLaunch) {
     process.stderr.write(`vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for ${real})\n`);
     status = 1;

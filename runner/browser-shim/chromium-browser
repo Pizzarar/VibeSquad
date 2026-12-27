@@ -140,16 +140,31 @@ if [ -z "$is_snap" ]; then
   exit "$rc"
 fi
 
+snap_bin=
+snap_name=
+if [ -z "$already_iso" ]; then
+  snap_launch=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-launch-info "$real" 2>/dev/null)
+  sl_rc=$?
+  snap_bin=${snap_launch%%"$nl"*}
+  snap_name=${snap_launch#*"$nl"}
+  if [ "$sl_rc" -ne 0 ] || [ -z "$snap_launch" ] || [ -z "$snap_bin" ] || [ -z "$snap_name" ] || [ "$snap_name" = "$snap_launch" ]; then
+    echo "vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for $real)" >&2
+    exit 1
+  fi
+else
+  snap_name=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-name "$real" 2>/dev/null || true)
+fi
+
 home=${HOME%/}
 common=
 stage=
 stage_json=
-if [ -n "$home" ]; then
-  common=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-common "$home" 2>/dev/null || true)
+if [ -n "$home" ] && [ -n "$snap_name" ]; then
+  common=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-common "$home" "$snap_name" 2>/dev/null || true)
 fi
 if [ -n "$common" ]; then
   # Sweep dead CDP stage dirs (separate vs-c- prefix; validates full ancestor chain inside HOME and requires valid dead .vs-owner-pid).
-  NODE_OPTIONS= "$node_bin" "$cdp_helper" sweep-cdp "$home" 2>/dev/null || true
+  NODE_OPTIONS= "$node_bin" "$cdp_helper" sweep-cdp "$home" "$snap_name" 2>/dev/null || true
   create_subdirs=1
   [ -n "$already_iso" ] && create_subdirs=0
   # exec preserves $$, so .vs-owner-pid stays alive for the full lifetime of the Chromium process.
@@ -181,7 +196,7 @@ if [ -n "$stage" ]; then
     fi
     export VS_BROWSER_ISOLATED=1
   fi
-  next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "${TMPDIR:-/tmp}" "$stage" 2>/dev/null)
+  next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "${TMPDIR:-/tmp}" "$stage" "$snap_name" 2>/dev/null)
   tmp_rc=$?
   if [ "$tmp_rc" -ne 0 ]; then
     echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
@@ -236,7 +251,7 @@ if [ -n "$stage" ]; then
   done
 else
   if [ -n "${TMPDIR:-}" ]; then
-    next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "$TMPDIR" "" 2>/dev/null)
+    next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "$TMPDIR" "" "$snap_name" 2>/dev/null)
     tmp_rc=$?
     if [ "$tmp_rc" -ne 0 ]; then
       echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
@@ -247,14 +262,6 @@ else
 fi
 
 if [ -z "$already_iso" ] && [ -n "$stage" ]; then
-  snap_launch=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-launch-info "$real" 2>/dev/null)
-  sl_rc=$?
-  snap_bin=${snap_launch%%"$nl"*}
-  snap_name=${snap_launch#*"$nl"}
-  if [ "$sl_rc" -ne 0 ] || [ -z "$snap_launch" ] || [ -z "$snap_bin" ] || [ -z "$snap_name" ] || [ "$snap_name" = "$snap_launch" ]; then
-    echo "vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for $real)" >&2
-    exit 1
-  fi
   unset VS_TEST_SNAP_BIN
   export VS_ISO_DIR="$stage"
   if has_explicit_udd "$@"; then

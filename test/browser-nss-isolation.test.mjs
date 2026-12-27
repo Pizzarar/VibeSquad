@@ -12,8 +12,10 @@ import {
   captureDirIdentity,
   createBoundDir,
   createSnapStageDir,
+  ensureSnapCommonDir,
   isSnapBrowser,
   isSnapVisibleTmpdir,
+  isValidSnapName,
   removeBoundDir,
   resolveSnapLaunch,
   resolveSnapNameFromBinary,
@@ -3932,4 +3934,171 @@ test("H1 & M1 (Solid580): POSIX intra-word line continuation and Playwright/shim
     assert.equal(shimName, expected, `shim resolveSnapLaunch (${label})`);
     assert.equal(pwName, shimName, `Playwright and shim must match (${label})`);
   }
+});
+
+test("M1 (Solid582): snapCommonDir, snapSafeTmpdir, and createBrowserIsolation stage under ~/snap/<snapName>/common", { skip: process.platform !== "linux" }, () => {
+  // 1. Validate snap instance names (including parallel instances with underscore) and reject traversal/invalid names.
+  for (const good of ["chromium", "chromium-beta", "chromium-alt", "chromium_alt", "chromium_2", "chromium-beta_alt1"]) {
+    assert.equal(isValidSnapName(good), true, `expected valid snap name: ${good}`);
+  }
+  for (const bad of ["", null, undefined, ".", "..", "../evil", "chromium/../evil", "chromium/sub", "chromium\\sub", "_chromium", "chromium_", "chromium__alt", "chromium_a_b", "Chromium", "chromium alt"]) {
+    assert.equal(isValidSnapName(bad), false, `expected invalid snap name: ${String(bad)}`);
+  }
+
+  // 2. snapCommonDir stages under ~/snap/<snapName>/common and rejects invalid/traversal snap names.
+  const home = mkTmp("vs-s582-m1-");
+  const shortHome = "/h/s";
+  const betaCommon = path.join(shortHome, "snap", "chromium-beta", "common");
+  const altCommon = path.join(shortHome, "snap", "chromium_alt", "common");
+  assert.ok(Buffer.byteLength(betaCommon, "utf8") <= SNAP_COMMON_MAX_LEN);
+  assert.ok(Buffer.byteLength(altCommon, "utf8") <= SNAP_COMMON_MAX_LEN);
+
+  // Use a real short temp home so lstat/realpath succeed without mocks.
+  const shortBase = Buffer.byteLength(path.join(os.tmpdir(), "vm1-XXXXXX", "snap", "chromium-beta", "common"), "utf8") <= SNAP_COMMON_MAX_LEN
+    ? os.tmpdir()
+    : "/tmp";
+  const realShortHome = fs.mkdtempSync(path.join(shortBase, "vm1-"));
+  tmpRoots.push(realShortHome);
+  const realBetaCommon = path.join(realShortHome, "snap", "chromium-beta", "common");
+  const realAltCommon = path.join(realShortHome, "snap", "chromium_alt", "common");
+  const hiddenTmp = path.join(realShortHome, ".cache", "tmp");
+  fs.mkdirSync(realBetaCommon, { recursive: true });
+  fs.mkdirSync(realAltCommon, { recursive: true });
+  fs.mkdirSync(hiddenTmp, { recursive: true });
+
+  assert.equal(snapCommonDir({ home: realShortHome, platform: "linux", snapName: "chromium-beta" }), realBetaCommon);
+  assert.equal(snapCommonDir({ home: realShortHome, platform: "linux", snapName: "chromium_alt" }), realAltCommon);
+  for (const bad of ["../evil", "chromium/../other", "foo/bar", "foo\\bar", "", null, "Chromium", "chromium__alt"]) {
+    assert.equal(snapCommonDir({ home: realShortHome, platform: "linux", snapName: bad }), null, `snapCommonDir must reject ${String(bad)}`);
+    assert.equal(ensureSnapCommonDir({ home: realShortHome, platform: "linux", snapName: bad }), null, `ensureSnapCommonDir must reject ${String(bad)}`);
+  }
+
+  // 3. snapSafeTmpdir resolves ~/snap/<snapName>/common from exe (and rejects unresolvable dynamic wrapper).
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium-beta", snap: true, tmpdir: hiddenTmp, home: realShortHome, platform: "linux" }),
+    realBetaCommon,
+  );
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium_alt", snap: true, tmpdir: hiddenTmp, home: realShortHome, platform: "linux" }),
+    realAltCommon,
+  );
+  const altWrapper = path.join(home, "alt-wrapper");
+  fs.writeFileSync(altWrapper, '#!/bin/sh\nexec snap run chromium_alt "$@"\n', { mode: 0o755 });
+  assert.equal(resolveSnapNameFromBinary(altWrapper), "chromium_alt");
+  assert.equal(
+    snapSafeTmpdir({ exe: altWrapper, snap: true, tmpdir: hiddenTmp, home: realShortHome, platform: "linux" }),
+    realAltCommon,
+  );
+  const dynWrapper = path.join(home, "dyn-wrapper");
+  fs.writeFileSync(dynWrapper, '#!/bin/sh\nexec snap run "$TARGET_SNAP" "$@"\n', { mode: 0o755 });
+  assert.equal(
+    snapSafeTmpdir({ exe: dynWrapper, snap: true, tmpdir: hiddenTmp, home: realShortHome, platform: "linux" }),
+    "/tmp",
+  );
+
+  // 4. createBrowserIsolation stages alternate snap under ~/snap/<snapName>/common (not ~/snap/chromium/common).
+  const existsAlt = (p) =>
+    p === altWrapper ||
+    p === "/usr/bin/snap" ||
+    p === "/snap/chromium_alt/current/bin/chromium.launcher" ||
+    fs.existsSync(p);
+  const isoAlt = createBrowserIsolation({
+    exe: altWrapper,
+    platform: "linux",
+    home: realShortHome,
+    exists: existsAlt,
+    env: { TMPDIR: hiddenTmp, VS_TEST_TMPDIR: hiddenTmp },
+  });
+  assert.ok(isoAlt, "expected isolation for alternate snap chromium_alt");
+  try {
+    assert.equal(isoAlt.snapCommon, realAltCommon);
+    assert.ok(isoAlt.isoDir.startsWith(realAltCommon + path.sep), `expected isoDir under ${realAltCommon}, got ${isoAlt.isoDir}`);
+    const wrapperScript = fs.readFileSync(isoAlt.wrapperPath, "utf8");
+    assert.match(wrapperScript, /snap' run --shell chromium_alt -c '/);
+  } finally {
+    isoAlt.cleanup();
+  }
+
+  // 5. buildSnapIsolationWrapper accepts parallel instance names with underscore and rejects traversal.
+  assert.match(
+    buildSnapIsolationWrapper({ isoDir: realAltCommon, snapName: "chromium_alt" }),
+    /run --shell chromium_alt -c '/,
+  );
+  assert.match(
+    buildSnapIsolationWrapper({ isoDir: realAltCommon, snapName: "../evil" }),
+    /run --shell chromium -c '/,
+  );
+});
+
+test("M2 (Solid582): ensureSnapCommonDir provisions missing ~/snap/<snapName>/common and rejects symlinks/non-dirs", { skip: process.platform !== "linux" }, () => {
+  const shortBase = Buffer.byteLength(path.join(os.tmpdir(), "vm2-XXXXXX", "snap", "chromium-beta", "common"), "utf8") <= SNAP_COMMON_MAX_LEN
+    ? os.tmpdir()
+    : "/tmp";
+  const freshHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(freshHome);
+
+  // 1. Fresh home with no ~/snap directory provisions validated real dirs for chromium and alternate snaps.
+  const expectedDefault = path.join(freshHome, "snap", "chromium", "common");
+  const expectedAlt = path.join(freshHome, "snap", "chromium_alt", "common");
+  assert.equal(fs.existsSync(path.join(freshHome, "snap")), false);
+  assert.equal(ensureSnapCommonDir({ home: freshHome, platform: "linux", snapName: "chromium" }), expectedDefault);
+  assert.equal(ensureSnapCommonDir({ home: freshHome, platform: "linux", snapName: "chromium_alt" }), expectedAlt);
+  for (const dir of [
+    path.join(freshHome, "snap"),
+    path.join(freshHome, "snap", "chromium"),
+    expectedDefault,
+    path.join(freshHome, "snap", "chromium_alt"),
+    expectedAlt,
+  ]) {
+    const lst = fs.lstatSync(dir);
+    assert.equal(lst.isSymbolicLink(), false, `${dir} must not be a symlink`);
+    assert.equal(lst.isDirectory(), true, `${dir} must be a real directory`);
+  }
+
+  // 2. Symlinked ~/snap (both outside and inside home), ~/snap/<snapName>, and ~/snap/<snapName>/common are rejected.
+  const outsideTarget = mkTmp("vs-s582-m2-out-");
+
+  const symSnapHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(symSnapHome);
+  fs.symlinkSync(outsideTarget, path.join(symSnapHome, "snap"));
+  assert.equal(ensureSnapCommonDir({ home: symSnapHome, platform: "linux", snapName: "chromium" }), null);
+
+  const symSnapInHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(symSnapInHome);
+  const insideOther = path.join(symSnapInHome, "other");
+  fs.mkdirSync(insideOther, { recursive: true });
+  fs.symlinkSync(insideOther, path.join(symSnapInHome, "snap"));
+  assert.equal(ensureSnapCommonDir({ home: symSnapInHome, platform: "linux", snapName: "chromium" }), null);
+
+  const symNameHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(symNameHome);
+  fs.mkdirSync(path.join(symNameHome, "snap"), { recursive: true });
+  fs.symlinkSync(outsideTarget, path.join(symNameHome, "snap", "chromium"));
+  assert.equal(ensureSnapCommonDir({ home: symNameHome, platform: "linux", snapName: "chromium" }), null);
+
+  const symCommonHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(symCommonHome);
+  fs.mkdirSync(path.join(symCommonHome, "snap", "chromium"), { recursive: true });
+  fs.symlinkSync(outsideTarget, path.join(symCommonHome, "snap", "chromium", "common"));
+  assert.equal(ensureSnapCommonDir({ home: symCommonHome, platform: "linux", snapName: "chromium" }), null);
+
+  const symCommonInsideHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(symCommonInsideHome);
+  const insideCommon = path.join(symCommonInsideHome, "alt-common");
+  fs.mkdirSync(insideCommon, { recursive: true });
+  fs.mkdirSync(path.join(symCommonInsideHome, "snap", "chromium"), { recursive: true });
+  fs.symlinkSync(insideCommon, path.join(symCommonInsideHome, "snap", "chromium", "common"));
+  assert.equal(ensureSnapCommonDir({ home: symCommonInsideHome, platform: "linux", snapName: "chromium" }), null);
+
+  // 3. Non-directory file at ~/snap, ~/snap/<snapName>, or ~/snap/<snapName>/common is rejected.
+  const fileSnapHome = fs.mkdtempSync(path.join(shortBase, "vm2-"));
+  tmpRoots.push(fileSnapHome);
+  fs.writeFileSync(path.join(fileSnapHome, "snap"), "not a dir");
+  assert.equal(ensureSnapCommonDir({ home: fileSnapHome, platform: "linux", snapName: "chromium" }), null);
+
+  // 4. Home exceeding SNAP_COMMON_MAX_LEN returns null without creating ~/snap.
+  const longHome = path.join(mkTmp("vs-s582-m2-long-"), "a".repeat(30));
+  fs.mkdirSync(longHome, { recursive: true });
+  assert.equal(ensureSnapCommonDir({ home: longHome, platform: "linux", snapName: "chromium" }), null);
+  assert.equal(fs.existsSync(path.join(longHome, "snap")), false, "must not create ~/snap when path exceeds SNAP_COMMON_MAX_LEN");
 });
