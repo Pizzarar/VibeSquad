@@ -9,7 +9,7 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import {
   CTX_ARMS, CTX_LABEL, CTX_REASON_LABEL, countCtx, ctxMetricSuffix, ctxOfAgent, ctxThresholds, decideCtx, isCtxModel, normalizeCtx, pickCtx,
 } from "../server/exp14-ctx.mjs";
-import { WORKER_HARD_DEFAULT, WORKER_SOFT_DEFAULT, WORKER_WIP_DEFAULT, WORKER_WIP_NUDGE, WORKER_WRAP_NUDGE, createWorkerContextGuard } from "../server/worker-context-guard.mjs";
+import { WORKER_HARD_DEFAULT, WORKER_SOFT_DEFAULT, WORKER_WIP_DEFAULT, createWorkerContextGuard } from "../server/worker-context-guard.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
@@ -106,9 +106,9 @@ function guard() {
   return { g, sent, logs };
 }
 const usageAt = (a, tokens) => ({ ...a, lastUsage: { contextWindowUsedTokens: tokens } });
-const nudges = (sent, id) => sent.filter((s) => s.id === id).map((s) => (s.text === WORKER_WIP_NUDGE ? "wip" : s.text === WORKER_WRAP_NUDGE ? "wrap" : "?"));
+const nudges = (sent, id) => sent.filter((s) => s.id === id);
 
-test("guard: vs.ctx=120 keeps today's ladder (WIP 120k, wrap-up 150k); vs.ctx=160 is silent until 160k, then one wrap-up", async () => {
+test("guard: metric-only — vs.ctx=120 logs WIP 120k / soft 150k; vs.ctx=160 is silent until 160k, then logs soft 160k; zero messages sent", async () => {
   const { g, sent, logs } = guard();
   const ctl = w("rn-c", { "vs.parent": "rn-lead", [CTX_LABEL]: "120" });
   const arm = w("rn-t", { "vs.parent": "rn-lead", [CTX_LABEL]: "160" }, { model: "claude-opus-5-5" });
@@ -116,17 +116,19 @@ test("guard: vs.ctx=120 keeps today's ladder (WIP 120k, wrap-up 150k); vs.ctx=16
     await g.evaluateWorker(usageAt(ctl, t));
     await g.evaluateWorker(usageAt(arm, t));
   }
-  assert.deepEqual(nudges(sent, "rn-c"), ["wip", "wrap"]);
-  assert.deepEqual(nudges(sent, "rn-t"), ["wrap"], "160 arm: no WIP rung before 160k, wrap-up at 160k");
+  assert.deepEqual(nudges(sent, "rn-c"), []);
+  assert.deepEqual(nudges(sent, "rn-t"), []);
+  assert.deepEqual(sent, []);
   assert.deepEqual(logs, [
     "worker-context wip rn-c 125k (wip 120k) ctx=120 model=claude-sonnet-5-5 outcome=wip",
-    "worker-context soft rn-c 152k (soft 150k) lead=rn-lead ctx=120 model=claude-sonnet-5-5 outcome=handoff",
-    "worker-context soft rn-t 162k (soft 160k) lead=rn-lead ctx=160 model=claude-opus-5-5 outcome=handoff",
+    "worker-context soft rn-c 152k (soft 150k) ctx=120 model=claude-sonnet-5-5 outcome=handoff",
+    "worker-context wip rn-t 162k (wip 160k) ctx=160 model=claude-opus-5-5 outcome=wip",
+    "worker-context soft rn-t 162k (soft 160k) ctx=160 model=claude-opus-5-5 outcome=handoff",
   ]);
 });
 
-test("guard: hard rung logs outcome=fail with the arm; unarmed / gemini workers keep today's lines byte for byte", async () => {
-  const { g, logs } = guard();
+test("guard: hard rung logs outcome=fail with the arm; unarmed / gemini workers keep metric-only lines without ctx suffix", async () => {
+  const { g, logs, sent } = guard();
   const arm = w("rn-t", { "vs.parent": "rn-lead", [CTX_LABEL]: "160" });
   await g.evaluateWorker(usageAt(arm, 165_000));
   await g.evaluateWorker(usageAt(arm, 255_000));
@@ -136,13 +138,15 @@ test("guard: hard rung logs outcome=fail with the arm; unarmed / gemini workers 
     await g.evaluateWorker(usageAt(a, 125_000));
     await g.evaluateWorker(usageAt(a, 152_000));
   }
+  assert.deepEqual(sent, []);
   assert.deepEqual(logs, [
-    "worker-context soft rn-t 165k (soft 160k) lead=rn-lead ctx=160 model=claude-sonnet-5-5 outcome=handoff",
-    "worker-context hard rn-t 255k (hard 250k) running lead=rn-lead ctx=160 model=claude-sonnet-5-5 outcome=fail",
+    "worker-context wip rn-t 165k (wip 160k) ctx=160 model=claude-sonnet-5-5 outcome=wip",
+    "worker-context soft rn-t 165k (soft 160k) ctx=160 model=claude-sonnet-5-5 outcome=handoff",
+    "worker-context hard rn-t 255k (hard 250k) running ctx=160 model=claude-sonnet-5-5 outcome=fail",
     "worker-context wip rn-p 125k (wip 120k)",
-    "worker-context soft rn-p 152k (soft 150k) lead=rn-lead",
+    "worker-context soft rn-p 152k (soft 150k)",
     "worker-context wip rn-g 125k (wip 120k)",
-    "worker-context soft rn-g 152k (soft 150k) lead=rn-lead",
+    "worker-context soft rn-g 152k (soft 150k)",
   ]);
 });
 
@@ -156,7 +160,7 @@ test("token-watch: leads and Buddies never read vs.ctx; workers never reach the 
     isAsleep: () => false,
     compactor: { run: async (a) => { compacts.push(a.id); return { outcome: "ok" }; } },
     coordinator: { evaluateLead: async (a) => { evaluated.push(["lead", a.id, a.labels[CTX_LABEL]]); return null; } },
-    workerGuard: { evaluateWorker: async (a) => { evaluated.push(["worker", a.id, ctxOfAgent(a)]); return null; }, observeWorker: () => null, endEpisode: () => {} },
+    workerGuard: { evaluateWorker: async (a) => { evaluated.push(["worker", a.id, ctxOfAgent(a)]); return null; }, observeWorker: () => null },
     getBuddyThresholds: () => ({ warnTokens: 900_000, restartTokens: 990_000 }),
   });
   await tw.evaluate(usageAt(w("rn-l", { role: "lead", lead: "feat", [CTX_LABEL]: "160" }), 170_000));

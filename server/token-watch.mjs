@@ -18,7 +18,7 @@ import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
 import { COMPACT_COUNT_LABEL, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
-import { createWorkerContextGuard, lastAssistantMessage } from "./worker-context-guard.mjs";
+import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
@@ -39,8 +39,7 @@ export function loadBrainstormThresholds(agent, rootDir = REPO_ROOT) {
 }
 
 /**
- * Watches runner usage and acts by role (leads: coordinator stages; Buddies: warn then restart; workers and digest workers: the
- * worker context guard, soft wrap-up + lead ping, then a hard "respawn fresh now" lead ping; idea-162).
+ * Watches runner usage and acts by role (leads: coordinator stages; Buddies: warn then restart; workers and digest workers: metric-only size logging).
  * deps (all optional, for tests): restartExtra (merged into the default restart body: agentClient, profilesPath, ...), runner, rootDir, coordinator, restartBuddy, getBuddyThresholds, workerGuard, baseHome, profilesPath.
  * Returns { stop, evaluate }.
  */
@@ -129,12 +128,6 @@ export function startTokenWatcher({
     createWorkerContextGuard({
       rootDir,
       baseHome,
-      sendMessage: (id, text, opts) => runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
-      listAgents: async () => [...live.values()],
-      getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
-      lastMessage: (id) => lastAssistantMessage(runner, id),
-      // The runner's status now (tail of log), not the event's: a replayed usage event can read running for a turn long over.
-      currentWorker: async (id) => (await runner.fetchAgent(id))?.agent,
     });
 
   // The brief-update turn must END before /compact: an "idle" upsert can still arrive between sending the nudge and its turn starting.
@@ -574,7 +567,6 @@ export function startTokenWatcher({
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
-      workers.endEpisode(ev.agentId); // not gated by `busy`: a dropped idle upsert must not carry the soft rung into the next turn
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead
