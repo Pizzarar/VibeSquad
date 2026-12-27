@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
-import { isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
+import { isAgyVibesquadPermission, isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
 
 function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -2104,4 +2104,121 @@ test('idea-4003 r8: single-field frame table matches base 7cbae2e21 replies; cap
     const [label, , expected] = cases[i];
     assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match recorded base 7cbae2e21 reply`);
   }
+});
+
+test('idea-4003 r9 M2: single-field frame table covers sessionUpdate, status, sessionId, title, option name, and method', async (t) => {
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseSessionReason = 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseAllow = { outcome: { outcome: 'selected', optionId: 'ao' } };
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const baseSessionMismatch = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseSessionReason } };
+  const validOpts = [
+    { optionId: 'ao', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'ro', name: 'Deny', kind: 'reject_once' },
+  ];
+  const makeMsg = (overrides = {}, id = '1', sessionId = 'S1') => {
+    const tc = agyMcpToolCall('list', { toolCallId: `call_r9_${id}` });
+    if (Object.hasOwn(overrides, 'sessionUpdate')) {
+      if (overrides.sessionUpdate === undefined) delete tc.sessionUpdate;
+      else tc.sessionUpdate = overrides.sessionUpdate;
+    }
+    if (Object.hasOwn(overrides, 'status')) {
+      if (overrides.status === undefined) delete tc.status;
+      else tc.status = overrides.status;
+    }
+    if (Object.hasOwn(overrides, 'title')) {
+      if (overrides.title === undefined) delete tc.title;
+      else tc.title = overrides.title;
+    }
+    const msg = {
+      jsonrpc: '2.0',
+      id,
+      method: Object.hasOwn(overrides, 'method') ? overrides.method : 'session/request_permission',
+      params: {
+        sessionId: Object.hasOwn(overrides, 'sessionId') ? overrides.sessionId : sessionId,
+        toolCall: tc,
+        options: Object.hasOwn(overrides, 'options') ? overrides.options : validOpts,
+      },
+    };
+    if (Object.hasOwn(overrides, 'sessionId') && overrides.sessionId === undefined) delete msg.params.sessionId;
+    if (Object.hasOwn(overrides, 'method') && overrides.method === undefined) delete msg.method;
+    return msg;
+  };
+
+  // Direct helper assertions (including sessionId and method, which acp.mjs also guards before the predicate).
+  assert.equal(isAgyVibesquadPermission(makeMsg()), true, 'captured frame shape matches');
+  for (const bad of [
+    ['sessionUpdate number', { sessionUpdate: 42 }],
+    ['sessionUpdate missing', { sessionUpdate: undefined }],
+    ['sessionUpdate other string', { sessionUpdate: 'tool_call_update' }],
+    ['status missing', { status: undefined }],
+    ['status unknown', { status: 'mystery' }],
+    ['status completed', { status: 'completed' }],
+    ['sessionId empty', { sessionId: '' }],
+    ['sessionId blank', { sessionId: '   ' }],
+    ['sessionId number', { sessionId: 7 }],
+    ['sessionId missing', { sessionId: undefined }],
+    ['title number', { title: 99 }],
+    ['title null', { title: null }],
+    ['option name number', { options: [{ optionId: 'ao', name: 123, kind: 'allow_once' }, validOpts[1]] }],
+    ['option name null', { options: [{ optionId: 'ao', name: null, kind: 'allow_once' }, validOpts[1]] }],
+    ['method other', { method: 'session/update' }],
+    ['method missing', { method: undefined }],
+  ]) {
+    assert.equal(isAgyVibesquadPermission(makeMsg(bad[1])), false, `helper must reject ${bad[0]}`);
+  }
+  assert.equal(isAgyVibesquadPermission(makeMsg({ title: undefined })), true, 'title omitted is allowed');
+  assert.equal(isAgyVibesquadPermission(makeMsg({ options: [{ optionId: 'ao', kind: 'allow_once' }, { optionId: 'ro', kind: 'reject_once' }] })), true, 'option name omitted is allowed');
+
+  // End-to-end ACP frame table matching recorded base 7cbae2e21 replies.
+  const cases = [
+    ['captured valid frame', {}, baseAllow],
+    ['sessionUpdate number', { sessionUpdate: 42 }, baseReject],
+    ['sessionUpdate missing', { sessionUpdate: undefined }, baseReject],
+    ['sessionUpdate other string', { sessionUpdate: 'tool_call_update' }, baseReject],
+    ['status missing', { status: undefined }, baseReject],
+    ['status unknown', { status: 'mystery' }, baseReject],
+    ['status completed', { status: 'completed' }, baseReject],
+    ['sessionId empty', { sessionId: '' }, baseSessionMismatch],
+    ['sessionId blank', { sessionId: '   ' }, baseSessionMismatch],
+    ['sessionId number', { sessionId: 7 }, baseSessionMismatch],
+    ['sessionId missing', { sessionId: undefined }, baseSessionMismatch],
+    ['title number', { title: 99 }, baseReject],
+    ['title null', { title: null }, baseReject],
+    ['title missing', { title: undefined }, baseAllow],
+    ['option name number', { options: [{ optionId: 'ao', name: 123, kind: 'allow_once' }, validOpts[1]] }, baseReject],
+    ['option name null', { options: [{ optionId: 'ao', name: null, kind: 'allow_once' }, validOpts[1]] }, baseReject],
+    ['option name missing', { options: [{ optionId: 'ao', kind: 'allow_once' }, { optionId: 'ro', kind: 'reject_once' }] }, baseAllow],
+  ];
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r9-table' },
+    requests: cases.map(([, overrides]) => ({ rawLine: (id, sessionId) => JSON.stringify(makeMsg(overrides, id, sessionId)) })),
+  });
+  assert.equal(res.responses.length, cases.length, 'must write exactly one reply per request');
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match recorded base 7cbae2e21 reply`);
+  }
+});
+
+test('idea-4003 r9 L1: reviewPolicy excludes VibeSquad MCP exception even for a lead with live lead currentMeta', async (t) => {
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r9-review-policy', VS_GIT_READ_ONLY: '1' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.equal(res.responses.length, 1, 'exactly one reply');
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'reviewPolicy must refuse VibeSquad MCP exception');
+  assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
 });

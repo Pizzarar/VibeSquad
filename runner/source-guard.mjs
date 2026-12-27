@@ -963,16 +963,19 @@ export function isVibesquadMcpToolCall(tool) {
 
 const AGY_PERMISSION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
 
-// Exact agy ACP session/request_permission frame for a VibeSquad MCP call (idea-4003 r8):
+// Exact agy ACP session/request_permission frame for a VibeSquad MCP call (idea-4003 r9):
 // every frame-level check lives here so acp.mjs only combines session checks, this predicate, and live currentMeta.
+// Fields the captured frame does not have are ignored on purpose.
 export function isAgyVibesquadPermission(m) {
   try {
-    if (!isPlainObj(m) || m.jsonrpc !== '2.0') return false;
+    if (!isPlainObj(m) || m.jsonrpc !== '2.0' || m.method !== 'session/request_permission') return false;
     if (!((typeof m.id === 'string' && m.id.length > 0) || (typeof m.id === 'number' && Number.isFinite(m.id)))) return false;
     const params = m.params;
-    if (!isPlainObj(params)) return false;
+    if (!isPlainObj(params) || typeof params.sessionId !== 'string' || !params.sessionId.trim()) return false;
     const toolCall = params.toolCall;
-    if (!isPlainObj(toolCall) || typeof toolCall.toolCallId !== 'string' || !toolCall.toolCallId.trim()) return false;
+    if (!isPlainObj(toolCall) || toolCall.sessionUpdate !== 'tool_call' || toolCall.status !== 'pending') return false;
+    if (typeof toolCall.toolCallId !== 'string' || !toolCall.toolCallId.trim()) return false;
+    if (Object.hasOwn(toolCall, 'title') && toolCall.title !== undefined && typeof toolCall.title !== 'string') return false;
     const options = params.options;
     if (!Array.isArray(options) || options.length === 0) return false;
     const seen = new Set();
@@ -980,6 +983,7 @@ export function isAgyVibesquadPermission(m) {
     for (const o of options) {
       if (!isPlainObj(o)) return false;
       if (typeof o.optionId !== 'string' || !o.optionId.trim()) return false;
+      if (Object.hasOwn(o, 'name') && o.name !== undefined && typeof o.name !== 'string') return false;
       if (seen.has(o.optionId)) return false;
       seen.add(o.optionId);
       if (!AGY_PERMISSION_KINDS.has(o.kind)) return false;
