@@ -534,6 +534,7 @@ function formatSpawnSubParts(parts) {
 }
 
 const restartedAgents = new Map();
+const pendingCarrySuccessor = new Map();
 const lastAutoRestartByLane = new Map();
 const buddySpikeAlertedDay = new Set();
 const buddySpikeCheckInFlight = new Set();
@@ -656,6 +657,7 @@ export function maybeWarnBuddyRestartSpike({ teamId, laneId, agentId, baseHome, 
 
 export function resetBrainstormRestartState() {
   restartedAgents.clear();
+  pendingCarrySuccessor.clear();
   lastAutoRestartByLane.clear();
   buddySpikeAlertedDay.clear();
   buddySpikeCheckInFlight.clear();
@@ -1231,109 +1233,132 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         return [];
       }
     };
-    const carry = carryFromLog ? unansweredOwnerMessageList(readOldLog()) : { messages: [], lastSeq: -1 };
+    let carry = carryFromLog ? unansweredOwnerMessageList(readOldLog()) : { messages: [], lastSeq: -1 };
+    let reusedCarry = null;
+    if (reason.startsWith("auto") && carryFromLog && connected && client && pendingCarrySuccessor.has(agentId)) {
+      const saved = pendingCarrySuccessor.get(agentId);
+      let stillLive = true;
+      if (typeof backend.fetchAgent === "function") {
+        try {
+          const check = await backend.fetchAgent(saved.created.id);
+          const a = check?.agent ?? check;
+          if (!a || a.archivedAt) stillLive = false;
+        } catch (err) {
+          if (err?.status === 404 || /not found/i.test(String(err?.message ?? ""))) stillLive = false;
+        }
+      }
+      if (stillLive) {
+        reusedCarry = saved;
+        carry = saved.carry;
+      } else {
+        pendingCarrySuccessor.delete(agentId);
+      }
+    }
     const carryChars = carry.messages.reduce((sum, m) => sum + m.text.length, 0);
-    if (carry.messages.length) {
+    if (!reusedCarry && carry.messages.length) {
       try {
         appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: owner message carried to the successor count=${carry.messages.length} chars=${carryChars}` });
       } catch {}
     }
-    // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
-    // briefs with any recorded decision keep the plain boot.
-    const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
-      ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, teamId, cwd, rootDir, baseHome: body.vsHome })
-      : "";
-    const initialPrompt = buildBrainstormInitialPrompt({
-      firstScan,
-      hubTeams,
-      inFlight: liveInFlightBlock({ agents: liveForBoot, laneId, teamId, budget: BOOT_CONTEXT_BUDGET - hubTeams.length }),
-      laneId,
-      laneUpper,
-      buddyName: newTitle,
-      summaryContent: summary.content,
-      latestPlan,
-      pendingPrompt: pendingPrompt.trim() ? pendingPrompt : "",
-      vibeMode: effectiveCrunch(bootTeam, bootLane?.id || resolved.laneId || laneId),
-      autoRetire: reason.startsWith("auto"),
-    });
-
-    // The spawn env sets VS_BRIEF_INLINE, so the plugin won't log brief-injected; this is the live check for the lane.
-    // idea-327: split the first prompt (the brainstorm initial prompt) like the plugin hook does, so brainstorm rows
-    // carry the same firstPacket/firstArtifact/firstBrief/firstPlan attribution. The dynamic import + measure are
-    // isolated from the metric write (an import failure falls back to firstPlan=initialPrompt.length, others 0) so the
-    // boot-size metric is still emitted. The dynamic import avoids the brainstorm <-> agent-duties <-> lead-handoff cycle.
-    let fp = { firstPacket: 0, firstArtifact: 0, firstBrief: 0, firstPlan: initialPrompt.length };
-    try {
-      const { measureFirstPromptParts } = await import("./hooks/agent-duties.ts");
-      fp = measureFirstPromptParts(initialPrompt);
-    } catch {}
-    try {
-      appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `boot-size role=brainstorm chars=${initialPrompt.length} brief=${summary.content.length} firstPacket=${fp.firstPacket} firstArtifact=${fp.firstArtifact} firstBrief=${fp.firstBrief} firstPlan=${fp.firstPlan}` });
-    } catch {}
-    try {
-      appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `brief-inlined: lane=${laneId} chars=${summary.content.length}` });
-    } catch {}
-    let created = null;
+    let created = reusedCarry?.created ?? null;
     let spawnErrParts = null;
-    if (connected && client && typeof backend.createAgent === "function") {
-      const spawnStartMs = Date.now();
+    const sentCarryIds = reusedCarry?.sentIds ?? new Set();
+    if (!reusedCarry) {
+      // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
+      // briefs with any recorded decision keep the plain boot.
+      const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
+        ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, teamId, cwd, rootDir, baseHome: body.vsHome })
+        : "";
+      const initialPrompt = buildBrainstormInitialPrompt({
+        firstScan,
+        hubTeams,
+        inFlight: liveInFlightBlock({ agents: liveForBoot, laneId, teamId, budget: BOOT_CONTEXT_BUDGET - hubTeams.length }),
+        laneId,
+        laneUpper,
+        buddyName: newTitle,
+        summaryContent: summary.content,
+        latestPlan,
+        pendingPrompt: pendingPrompt.trim() ? pendingPrompt : "",
+        vibeMode: effectiveCrunch(bootTeam, bootLane?.id || resolved.laneId || laneId),
+        autoRetire: reason.startsWith("auto"),
+      });
+
+      // The spawn env sets VS_BRIEF_INLINE, so the plugin won't log brief-injected; this is the live check for the lane.
+      // idea-327: split the first prompt (the brainstorm initial prompt) like the plugin hook does, so brainstorm rows
+      // carry the same firstPacket/firstArtifact/firstBrief/firstPlan attribution. The dynamic import + measure are
+      // isolated from the metric write (an import failure falls back to firstPlan=initialPrompt.length, others 0) so the
+      // boot-size metric is still emitted. The dynamic import avoids the brainstorm <-> agent-duties <-> lead-handoff cycle.
+      let fp = { firstPacket: 0, firstArtifact: 0, firstBrief: 0, firstPlan: initialPrompt.length };
       try {
-        created = await backend.createAgent({
-          config: {
-            provider,
-            model,
-            cwd,
-            title: newTitle,
-            modeId,
-            thinkingOptionId,
-            ...(featureValues && Object.keys(featureValues).length ? { featureValues } : {}),
-            ...(spawnCfg.systemPrompt ? { systemPrompt: spawnCfg.systemPrompt } : {}),
-          },
-          ...(oldAgent?.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
-          initialPrompt,
-          serverPing: true,
-          labels: newLabels,
-          // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
-          env: { VS_ROLE: "brainstorm", ...(newLabels.profile ? { VS_PROFILE: newLabels.profile } : {}), ...(hasCallerOverride ? { VS_PROFILE_OVERRIDE: "1" } : {}), VS_LANE: laneId, VS_TEAM: teamId, VS_BRIEF_INLINE: "1" },
-        });
-      } catch (err) {
-        spawnErrParts = err?.[SPAWN_TIMING] ?? null;
-        if (!created) try {
-          const raw =
-            typeof backend.fetchAgents === "function"
-              ? await backend.fetchAgents()
-              : typeof backend.listAgents === "function"
-                ? await backend.listAgents()
-                : null;
-          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : Array.isArray(raw?.agents) ? raw.agents : [];
-          for (const item of list) {
-            const a = item?.agent ?? item;
-            if (!a?.id || a.archivedAt || a.id === oldAgent?.id || a.id === agentId) continue;
-            const labels = a.labels ?? {};
-            const isLaneBs =
-              effectiveAgentRole({ labels }) === "brainstorm" &&
-              sameLane(a, laneId) &&
-              (!teamId || !labels.team || sameId(labels.team, teamId)) &&
-              parseBrainstormTopic(a) === topic.toLowerCase();
-            if (!isLaneBs && a.title !== newTitle) continue;
-            const ts = Date.parse(a.createdAt || a.updatedAt || "");
-            const isRecent = Number.isFinite(ts) && ts >= spawnStartMs - 5000;
-            if (a.status === "initializing" || a.status === "error" || isRecent) {
-              await backend.archiveAgent?.(a.id)?.catch?.(() => {});
+        const { measureFirstPromptParts } = await import("./hooks/agent-duties.ts");
+        fp = measureFirstPromptParts(initialPrompt);
+      } catch {}
+      try {
+        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `boot-size role=brainstorm chars=${initialPrompt.length} brief=${summary.content.length} firstPacket=${fp.firstPacket} firstArtifact=${fp.firstArtifact} firstBrief=${fp.firstBrief} firstPlan=${fp.firstPlan}` });
+      } catch {}
+      try {
+        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `brief-inlined: lane=${laneId} chars=${summary.content.length}` });
+      } catch {}
+      if (connected && client && typeof backend.createAgent === "function") {
+        const spawnStartMs = Date.now();
+        try {
+          created = await backend.createAgent({
+            config: {
+              provider,
+              model,
+              cwd,
+              title: newTitle,
+              modeId,
+              thinkingOptionId,
+              ...(featureValues && Object.keys(featureValues).length ? { featureValues } : {}),
+              ...(spawnCfg.systemPrompt ? { systemPrompt: spawnCfg.systemPrompt } : {}),
+            },
+            ...(oldAgent?.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
+            initialPrompt,
+            serverPing: true,
+            labels: newLabels,
+            // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
+            env: { VS_ROLE: "brainstorm", ...(newLabels.profile ? { VS_PROFILE: newLabels.profile } : {}), ...(hasCallerOverride ? { VS_PROFILE_OVERRIDE: "1" } : {}), VS_LANE: laneId, VS_TEAM: teamId, VS_BRIEF_INLINE: "1" },
+          });
+        } catch (err) {
+          spawnErrParts = err?.[SPAWN_TIMING] ?? null;
+          if (!created) try {
+            const raw =
+              typeof backend.fetchAgents === "function"
+                ? await backend.fetchAgents()
+                : typeof backend.listAgents === "function"
+                  ? await backend.listAgents()
+                  : null;
+            const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : Array.isArray(raw?.agents) ? raw.agents : [];
+            for (const item of list) {
+              const a = item?.agent ?? item;
+              if (!a?.id || a.archivedAt || a.id === oldAgent?.id || a.id === agentId) continue;
+              const labels = a.labels ?? {};
+              const isLaneBs =
+                effectiveAgentRole({ labels }) === "brainstorm" &&
+                sameLane(a, laneId) &&
+                (!teamId || !labels.team || sameId(labels.team, teamId)) &&
+                parseBrainstormTopic(a) === topic.toLowerCase();
+              if (!isLaneBs && a.title !== newTitle) continue;
+              const ts = Date.parse(a.createdAt || a.updatedAt || "");
+              const isRecent = Number.isFinite(ts) && ts >= spawnStartMs - 5000;
+              if (a.status === "initializing" || a.status === "error" || isRecent) {
+                await backend.archiveAgent?.(a.id)?.catch?.(() => {});
+              }
             }
+          } catch {}
+          if (!created) {
+            // The 252s stall lives on the timeout/throw path: report the partial per-await timing before failing.
+            timer.mark("createAgent", formatSpawnSubParts(spawnErrParts));
+            timer.flush({ teamId, laneId, agent: agentId });
+            throw err;
           }
-        } catch {}
-        if (!created) {
-          // The 252s stall lives on the timeout/throw path: report the partial per-await timing before failing.
-          timer.mark("createAgent", formatSpawnSubParts(spawnErrParts));
-          timer.flush({ teamId, laneId, agent: agentId });
-          throw err;
         }
       }
     }
 
-    const createParts = created?.[SPAWN_TIMING] ?? spawnErrParts;
-    timer.mark("createAgent", formatSpawnSubParts(createParts));
+    const createParts = reusedCarry ? null : (created?.[SPAWN_TIMING] ?? spawnErrParts);
+    if (!reusedCarry) timer.mark("createAgent", formatSpawnSubParts(createParts));
     const spawned = Boolean(created?.id);
     if (!created) {
       created = {
@@ -1351,7 +1376,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         pendingPermissions: [],
         requiresAttention: false,
       };
-    } else {
+    } else if (!reusedCarry) {
       const mergedLabels = { ...(created.labels ?? {}), ...newLabels };
       delete mergedLabels["vs.mock-tokens"];
       created = {
@@ -1370,27 +1395,38 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         if (typeof backend.sendAgentPrompt !== "function") {
           throw new Error(`buddy-carry ${label}: sendAgentPrompt unavailable for ${created.id}`);
         }
+        let sentCount = 0;
+        let sentChars = 0;
         for (const msg of messages) {
+          const cid = carryClientMsgId(agentId, msg);
+          if (sentCarryIds.has(cid)) continue;
           const res = await backend.sendAgentPrompt(created.id, msg.text, {
             owner: true,
-            clientMsgId: carryClientMsgId(agentId, msg),
+            clientMsgId: cid,
           });
           if (res?.ok === false) {
             throw new Error(res.error || `buddy-carry ${label}: send rejected for ${created.id}`);
           }
+          sentCarryIds.add(cid);
+          sentCount += 1;
+          sentChars += msg.text.length;
         }
-        try {
-          const chars = messages.reduce((sum, m) => sum + m.text.length, 0);
-          appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: ${label} owner message forwarded to ${created.id} count=${messages.length} chars=${chars}` });
-        } catch {}
+        if (sentCount > 0) {
+          try {
+            appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: ${label} owner message forwarded to ${created.id} count=${sentCount} chars=${sentChars}` });
+          } catch {}
+        }
       };
       // H3: send carried owner messages as their own owner-marked inputs BEFORE retiring the old Buddy;
-      // if any send fails, the old Buddy stays live/unarchived so the source remains available for retry.
+      // if any send fails, keep the successor in pendingCarrySuccessor and the old Buddy unarchived so
+      // retrying reuses the successor instead of spawning a second one or duplicating confirmed sends.
       if (reason.startsWith("auto") && carryFromLog && spawned && connected && client) {
+        pendingCarrySuccessor.set(agentId, { created, carry, sentIds: sentCarryIds });
         await sendCarriedMessages(carry.messages, "initial");
         await backend.cancelAgent?.(agentId)?.catch?.(() => {});
         const late = unansweredOwnerMessageList(readOldLog(), { afterSeq: carry.lastSeq });
         await sendCarriedMessages(late.messages, "late");
+        pendingCarrySuccessor.delete(agentId);
       }
       const retiredLabels = {
         ...oldLabels,
