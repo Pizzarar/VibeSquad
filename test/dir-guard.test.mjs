@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
-import { hookRuleRefusal } from "../runner/rule-gates.mjs";
+import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-dirguard-"));
@@ -835,10 +835,104 @@ test("Solid627 H3: state overflow fails closed on subsequent mktemp -d and dir c
 
   // Subshell overflow does not poison the outer shell when no dir is created inside the subshell
   assert.equal(checkSafe(`(${prefixOverflow}; echo ok); mktemp -d ${fw(safeTmp)}/ok`), null);
-  // But mktemp -d inside the overflowed subshell IS refused
-  assert.match(checkSafe(`(${prefixOverflow}; mktemp -d ${fw(safeTmp)}/ok); echo done`) ?? "", /VibeSquad internal state/);
+  // But an overflow-sensitive mktemp -d inside the overflowed subshell IS refused
+  assert.match(checkSafe(`(${prefixOverflow}; mktemp -d); echo done`) ?? "", /VibeSquad internal state/);
 
   // Exactly 16 reachable states (no overflow!) stays allowed when none target internal state
   const exact16 = Array.from({ length: 15 }, (_, i) => `false && export TMPDIR=${fw(safeTmp)}/u${i}`).join("; ") + "; mktemp -d";
   assert.equal(checkSafe(exact16), null);
+});
+
+test("Solid630 M1: overflow allows fixed literal absolute destinations while still failing closed on state-dependent ones", () => {
+  const sHome = join(root, "h630-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-630-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-630-m1" };
+  const checkSafe = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv });
+  const checkMktemp = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: safeEnv });
+
+  const tmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+  const cwdOverflow = Array.from({ length: 17 }, (_, i) => `false && cd /unused/${i}`).join("; ");
+
+  // Exact Solid630 M1 repro: fixed literal absolute mktemp -d after 17 conditional TMPDIR assignments
+  assert.equal(checkMktemp("mktemp -d /tmp/vs-guard-review.XXXXXX"), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d /tmp/vs-guard-review.XXXXXX`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; mktemp -d /tmp/vs-guard-review.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d '/tmp/vs-guard-review.XXXXXX'`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d "/tmp/vs-guard-review.XXXXXX"`), null);
+  assert.equal(checkMktemp(`${cwdOverflow}; mktemp -d /tmp/vs-guard-review.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d -- /tmp/vs-guard-review.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d -p ${fw(safeTmp)} foo.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d --tmpdir=${fw(safeTmp)} foo.XXXXXX`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d -p ${fw(safeTmp)}`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; TMPDIR=${fw(safeTmp)} mktemp -d`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; bash -c 'mktemp -d /tmp/vs-guard-review.XXXXXX'`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; echo $(mktemp -d /tmp/vs-guard-review.XXXXXX)`), null);
+
+  // Fixed literal absolute mktemp -d inside an overflowed subshell is also allowed
+  assert.equal(checkSafe(`(${tmpOverflow}; mktemp -d ${fw(safeTmp)}/ok); echo done`), null);
+
+  // Fixed literal absolute targets targeting ~/.vibesquad are STILL refused as internal state
+  assert.match(checkMktemp(`${tmpOverflow}; mktemp -d ~/.vibesquad/x.XXXXXX`) ?? "", /VibeSquad internal state/);
+  assert.match(checkMktemp(`${tmpOverflow}; mktemp -d ${fw(vsDir)}/x.XXXXXX`) ?? "", /VibeSquad internal state/);
+
+  // State-dependent mktemp -d calls after overflow MUST still fail closed
+  for (const cmd of [
+    `${tmpOverflow}; mktemp -d`,
+    `${tmpOverflow}; mktemp -d "$TMPDIR/x.XXXXXX"`,
+    `${tmpOverflow}; mktemp -d "\${TMPDIR}/x.XXXXXX"`,
+    `${tmpOverflow}; mktemp -d -t foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d -t -p ${fw(safeTmp)} foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --tmpdir foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --tmpdir= foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d -p '' foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d -p "$TMPDIR" foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d -p rel foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d sub/foo.XXXXXX`,
+    `${cwdOverflow}; mktemp -d sub/foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" /tmp/vs-guard-review.XXXXXX`,
+    `${tmpOverflow}; mktemp -d /tmp/$(echo x).XXXXXX`,
+    `${tmpOverflow}; TMPDIR="$TMPDIR" mktemp -d`,
+    `${tmpOverflow}; bash -c "mktemp -d $TMPDIR/x.XXXXXX"`,
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /could not be checked safely/, cmd);
+  }
+  assert.equal(analyzeDirsCreatedBy(`${tmpOverflow}; bash -c "$CMD"`, { cwd: repo, env: safeEnv, mktemp: "only" }).uncertain, "bash");
+
+  const managedOk = join(sHome, ".cache", "vs-test-tmp", "ok-630");
+  mkdirSync(managedOk, { recursive: true });
+  // Other dir-creating commands: fixed literal absolute targets are not flagged as state-overflow
+  assert.equal(checkSafe(`${tmpOverflow}; mkdir ${fw(managedOk)}/m-ok`), null);
+  assert.equal(checkSafe(`${cwdOverflow}; mkdir -p ${fw(managedOk)}/m-ok2`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; git clone https://example.test/o/r.git ${fw(managedOk)}/clone-ok`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; git -C ${fw(managedOk)} clone https://example.test/o/r.git clone-ok2`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; cp -r src ${fw(managedOk)}/cp-new-ok`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; cp -r ${fw(repo)}/src ${fw(managedOk)}`), null);
+  assert.equal(checkSafe(`${tmpOverflow}; new-item -ItemType Directory -Path ${fw(managedOk)}/ni-ok`), null);
+  // Fixed literal target outside managed roots still gets ordinary R19 refusal, NOT state-overflow
+  assert.match(checkSafe(`${tmpOverflow}; mkdir /tmp/vs-guard-loose-630`) ?? "", /outside the managed roots/);
+
+  // Other dir-creating commands with env/cwd dependence after overflow MUST still fail closed
+  // (use managed TMPDIR/cwd branches so all kept branches pass R19 and only state-overflow refuses it)
+  const managedEnv = { ...safeEnv, TMPDIR: managedOk };
+  const managedTmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=${fw(managedOk)}/u${i}`).join("; ");
+  const managedCwdOverflow = Array.from({ length: 17 }, (_, i) => `false && cd ${fw(managedOk)}/u${i}`).join("; ");
+  const checkManaged = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: managedEnv });
+  for (const cmd of [
+    `${managedTmpOverflow}; mkdir "$TMPDIR/sub"`,
+    `${managedCwdOverflow}; mkdir sub`,
+    `${managedTmpOverflow}; git clone https://example.test/o/r.git`,
+    `${managedTmpOverflow}; git clone https://example.test/o/r.git dest`,
+    `${managedTmpOverflow}; git -C rel clone https://example.test/o/r.git dest`,
+    `${managedTmpOverflow}; git -C "$TMPDIR" clone https://example.test/o/r.git dest`,
+    `${managedTmpOverflow}; cp -r src ${fw(managedOk)}`,
+    `${managedTmpOverflow}; cp -r src dest`,
+    `${managedTmpOverflow}; new-item -ItemType Directory -Path rel`,
+    `${managedTmpOverflow}; new-item -ItemType Directory -Path "$TMPDIR/ni"`,
+  ]) {
+    assert.match(checkManaged(cmd) ?? "", /could not be checked safely/, cmd);
+  }
 });
