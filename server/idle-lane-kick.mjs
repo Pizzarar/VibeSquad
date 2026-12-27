@@ -91,7 +91,7 @@ export function openPlanBlocks(briefText) {
   if (fl) text = text.slice(fl.index + fl[0].length).split(/^##[ \t]/m)[0];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*[-*]\s*\**([A-Z]{1,3}\d+[a-z]?)\b/.exec(line);
-    if (!m || /\bPASS\b/i.test(line)) continue;
+    if (!m || /\bPASS\b/.test(line)) continue;
     // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
     // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
     const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);

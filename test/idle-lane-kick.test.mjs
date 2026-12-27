@@ -597,8 +597,9 @@ test("openPlanBlocks (idea-1233): the first state word after the block id decide
     "- M4 queued after X merged",
     "- M5 not merged yet, open",
     "- M6 not landed, todo",
+    "- M7 open until the tests pass",
   ].join("\n");
-  assert.deepEqual(openPlanBlocks(md), ["plan block M2", "plan block M3", "plan block M4", "plan block M5", "plan block M6"]);
+  assert.deepEqual(openPlanBlocks(md), ["plan block M2", "plan block M3", "plan block M4", "plan block M5", "plan block M6", "plan block M7"]);
 });
 
 for (const [name, worker] of [
