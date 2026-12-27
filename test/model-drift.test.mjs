@@ -328,6 +328,19 @@ test("idea-3461: a failed state write logs no close (no duplicate close on the r
   assert.ok(big.asks[0].text.length <= 240);
 });
 
+test("idea-3461: an upgrade keeps a pre-team-scoping entry's saved id on close, while new entries persist their team", async () => {
+  const file = tmp();
+  const c = cases.new;
+  const legacy = logItemId("vibesquad", { ts: "2026-12-01T00:00:00.000Z", agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "old card" });
+  fs.writeFileSync(file, JSON.stringify({ raised: { "a/fresh|new": { at: "2026-12-01T00:00:00Z", provider: "opencode", itemId: legacy } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const ok = await runClose(c.rows, c.off, file, { team: "squad-z" });
+  assert.deepEqual(ok.closes.map((e) => e.closes), [[legacy]], "closes the saved legacy id, not one re-derived under squad-z");
+  const fresh = tmp();
+  const a = await runClose(c.rows, c.on, fresh, { team: "squad-z" });
+  assert.equal(JSON.parse(fs.readFileSync(fresh, "utf8")).raised["a/fresh|new"].team, "squad-z");
+  assert.equal(JSON.parse(fs.readFileSync(fresh, "utf8")).raised["a/fresh|new"].itemId, logItemId("squad-z", a.asks[0]));
+});
+
 test("a legacy raised entry with no item id re-arms without throwing or closing", async () => {
   const file = tmp();
   fs.writeFileSync(file, JSON.stringify({ raised: { "a/y|gone": { at: "2026-12-01T00:00:00Z", provider: "opencode" }, "a/z|new": "2026-12-01T00:00:00Z" }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));

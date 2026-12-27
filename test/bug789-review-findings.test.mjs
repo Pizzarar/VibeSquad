@@ -1086,3 +1086,31 @@ test("Bug815 L4: extractReviewFindings strips ANSI escapes and control/format ch
   assert.ok(!/[\p{Cc}\p{Cf}]/u.test(out[0].text), `control/format chars leaked: ${JSON.stringify(out[0].text)}`);
   assert.ok(out[0].text.includes("red server/foo.mjs:12 bad escape"), `clean text preserved: ${out[0].text}`);
 });
+
+test("idea-3643: the recovery sweep fails closed on a blank final message (no PASS done from earlier mid-turn text); a real final still digests", async () => {
+  const now = Date.now();
+  const mk = (id, finalText) => {
+    clearTeamLog();
+    const f = makeFakeBackend({ reviewerId: id, reviewerText: "PASS: mid-turn claim that is not the final" });
+    const a = f.agents.get(id);
+    a.title = "Solid3643 · implement";
+    a.labels = { ...a.labels, job: "implement", profile: "Implement" };
+    a.createdAt = a.lastProgressAt = new Date(now - 60_000).toISOString();
+    f.push(id, { type: "assistant_message", text: finalText }, { turnEnd: true });
+    return f;
+  };
+  const sweep = async (f) => {
+    const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+    try {
+      await host.dispose.sweepDoneWorkers(now);
+    } finally {
+      host.dispose();
+    }
+  };
+  const blankId = "rn-w-3643-blank";
+  await sweep(mk(blankId, " \n\t "));
+  assert.deepEqual(readTeamLog().filter((e) => e.type === "done" && e.agent === blankId), [], "blank final: no done entry");
+  const okId = "rn-w-3643-ok";
+  await sweep(mk(okId, "PASS: the real final"));
+  assert.deepEqual(readTeamLog().filter((e) => e.type === "done" && e.agent === okId).map((e) => e.text), ["PASS: the real final"]);
+});

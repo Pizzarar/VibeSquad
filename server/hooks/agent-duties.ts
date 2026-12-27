@@ -10290,6 +10290,8 @@ ${detail}` : text, refs: [d.setId] };
               }
               return { kind: "interrupted", raw: lastMsg };
             }
+            // idea-3643: a blank final message fails closed here too (no PASS digest quoted from earlier mid-turn text).
+            if (!lastTurnAssistantText(page as any)) return { kind: "interrupted", raw: "" };
             if (isInterruptedMessage(completed)) return { kind: "interrupted", raw: completed };
             const digest = formatInlineDigest(completed, worker);
             if (!digest) return { kind: "no-work", raw: completed };
