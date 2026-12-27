@@ -2351,6 +2351,11 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const resolvedBaseHome = path.resolve(
     baseHome || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"),
   );
+  const defaultBaseHome = path.resolve(os.homedir(), ".vibesquad");
+  const hasExplicitBinDirs = Array.isArray(binDirs) && binDirs.length > 0;
+  const sameBaseHome = process.platform === "win32"
+    ? resolvedBaseHome.toLowerCase() === defaultBaseHome.toLowerCase()
+    : resolvedBaseHome === defaultBaseHome;
   const ownRoot = path.resolve(import.meta.dirname, "..");
   // A linked worktree must never be pinned into a shim: point at the main checkout instead (--force opts out).
   const mainRoot = resolveMainCheckout(ownRoot);
@@ -2358,11 +2363,15 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const repoRoot = inLinkedWorktree && !force ? mainRoot : ownRoot;
   const runtimeDir = path.join(resolvedBaseHome, "runtime");
   // The default global shim is the machine's `vs`: a linked worktree (a unit branch) must not rewrite it.
-  if (inLinkedWorktree && !force && !(Array.isArray(binDirs) && binDirs.length)) {
+  if (inLinkedWorktree && !force && !hasExplicitBinDirs) {
     throw new Error(`refusing to write the default global shim from a linked worktree (${ownRoot}); run install-shim from the main checkout (${mainRoot}), or pass --bin-dir <dir> or --force`);
   }
+  // Default global bin dirs must only be written for the default VS home (~/.vibesquad), never an overridden clone home.
+  if (!hasExplicitBinDirs && !force && !sameBaseHome) {
+    throw new Error(`refusing to write the default global shim with a non-default VS home (${resolvedBaseHome}); expected ${defaultBaseHome}, or pass --bin-dir <dir> or --force`);
+  }
   // Default global bin dirs must not get a fallback runtime that lives under the temp dir (test HOME leak).
-  if (!(Array.isArray(binDirs) && binDirs.length) && !force) {
+  if (!hasExplicitBinDirs && !force) {
     const rel = path.relative(path.resolve(os.tmpdir()), runtimeDir);
     if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
       throw new Error(`refusing to write the default global shim with a runtime under the temp dir (${runtimeDir}); pass --bin-dir <dir> or --force`);
@@ -2374,7 +2383,6 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const fallbackScript = path.join(runtimeDir, "cli", "vs.mjs");
   const ownTargets = targetScript ? [primaryScript] : [primaryScript, mainRepoScript];
 
-  const hasExplicitBinDirs = Array.isArray(binDirs) && binDirs.length > 0;
   const resolvedBinDirs = hasExplicitBinDirs
     ? binDirs.map((d) => path.resolve(String(d)))
     : platform === "win32"
