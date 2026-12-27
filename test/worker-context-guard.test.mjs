@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startTokenWatcher, BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT } from "../server/lead-handoff.mjs";
 import {
   WORKER_HARD_DEFAULT,
@@ -184,7 +184,7 @@ test("leads and Buddies keep their own token-watch paths unchanged", async () =>
   await tick();
   w.stop();
   assert.ok(!r.sent.some((s) => s.id === "rn-lead"), "lead gets no wrap-up nudge (removed by hub-false-hold)");
-  assert.ok(r.sent.some((s) => s.id === "rn-bud" && s.text === BRAINSTORM_WARN_NUDGE), "buddy keeps warn nudge");
+  assert.ok(!r.sent.some((s) => s.id === "rn-bud"), "buddy gets no 80k warning (removed by r5 H3)");
 });
 
 test("old worker-context-guard.json rows and old teams.json workerAutoResume load without error and do nothing", async () => {

@@ -97,8 +97,8 @@ On the **Team** tab, each Squad has its own editor: ID, NAME, COLOR, then five t
 
 | Field | Default | What happens |
 | --- | --- | --- |
-| **BRAINSTORM WARN TOKENS (AMBER)** | 80000 | The Buddy's meter turns amber. A hint to wrap up. |
-| **BRAINSTORM AUTO-RESTART TOKENS (RED)** | 150000 | The Buddy restarts from its summary. |
+| **BRAINSTORM WARN TOKENS (AMBER)** | 80000 | Display-only legacy setting (no 80k Buddy warning is sent). |
+| **BRAINSTORM AUTO-RESTART TOKENS (RED)** | 250000 | The Buddy compacts in place at 150k where supported and restarts from its summary only at 250k. |
 | **LEAD SOFT FLAG TOKENS (AMBER · COMPACT)** | 150000 | VibeSquad compacts the Lead in place where supported; if compaction fails or is unsupported, the Lead keeps working (no 150k wrap-up nudge). |
 | **LEAD AUTO-HANDOFF TOKENS (RED · VS AUTO)** | 250000 | VibeSquad starts the coordinator handoff by itself. |
 | **LEAD HARD CEILING TOKENS (FORCED)** | 300000 | Forced stop. |

@@ -13,7 +13,7 @@ import { readJsonFileWithBom } from "./user-settings.mjs";
 export const TEMPLATE_DEFAULTS = {
   color: "#00f0ff",
   brainstormWarnTokens: 80_000,
-  brainstormRestartTokens: 150_000,
+  brainstormRestartTokens: 250_000,
   leadFlagTokens: LEAD_FLAG_DEFAULT,
   leadAutoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
   leadHardCapTokens: LEAD_HARD_CAP_DEFAULT,

@@ -274,10 +274,8 @@ function validateDirection(direction) {
 
 const isValidTurnHandoff = (v) => Number.isInteger(v) && v >= 0;
 
-export function validateLeadTurnHandoff(value, where = "") {
-  if (value !== undefined && value !== null && !isValidTurnHandoff(value)) {
-    throw new Error(where ? `${where}: bad leadTurnHandoff` : "bad leadTurnHandoff");
-  }
+export function validateLeadTurnHandoff(_value, _where = "") {
+  // Retired (r5 M5): leftover saved leadTurnHandoff settings are ignored without error.
 }
 
 /** Throws on a teams array the registry can't safely hold (ids are slug-safe, paths are strings). */
@@ -741,21 +739,12 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
         ? firstTeam.leadHardCapTokens
         : cur.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT;
   const { leadTurnHandoff: _curTurnHandoff, ...curWithoutTurnHandoff } = cur;
-  const leadTurnHandoff =
-    parsed.leadTurnHandoff === null
-      ? undefined
-      : isValidTurnHandoff(parsed.leadTurnHandoff)
-        ? parsed.leadTurnHandoff
-        : isValidTurnHandoff(cur.leadTurnHandoff)
-          ? cur.leadTurnHandoff
-          : undefined;
   const next = {
     ...curWithoutTurnHandoff,
     leadHandoffTokens: leadFlagTokens,
     leadFlagTokens,
     leadAutoHandoffTokens,
     leadHardCapTokens,
-    ...(leadTurnHandoff !== undefined ? { leadTurnHandoff } : {}),
     ...(typeof parsed.brainstormWarnTokens === "number" ? { brainstormWarnTokens: parsed.brainstormWarnTokens } : {}),
     ...(typeof parsed.brainstormRestartTokens === "number" ? { brainstormRestartTokens: parsed.brainstormRestartTokens } : {}),
     teams: teams.map(team => {

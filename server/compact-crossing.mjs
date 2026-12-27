@@ -106,7 +106,14 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     }
     let cap = 0;
     for (const s of stages) if (used >= s) cap = Math.max(cap, s);
-    if (!cap || st.stage >= cap) return { action: "none", count: st.count };
+    if (!cap) return { action: "none", count: st.count };
+    // M1: ignore any saved stage once the 10-minute retry cooldown since the last attempt has elapsed.
+    const labels = agent?.labels ?? {};
+    const attemptRaw = labels[COMPACT_ATTEMPT_AT_LABEL] || labels[COMPACTED_AT];
+    const attemptMs = Date.parse(String(attemptRaw ?? "").trim());
+    const now = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
+    const cooldownElapsed = Number.isFinite(attemptMs) && attemptMs > 0 && now - attemptMs > COMPACT_RETRY_COOLDOWN_MS;
+    if (st.stage >= cap && !cooldownElapsed) return { action: "none", count: st.count };
     const effectiveLifeCap = opts?.lifeCap !== undefined ? opts.lifeCap : lifeCap;
     if (Number.isFinite(effectiveLifeCap) && st.count >= effectiveLifeCap) {
       return { action: "life-cap", cap, count: st.count, labels: { [COMPACT_STAGE_LABEL]: String(cap) } };

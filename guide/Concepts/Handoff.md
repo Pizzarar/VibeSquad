@@ -18,7 +18,7 @@ The template is [LEAD_HANDOFF.md](../Setup/templates/LEAD_HANDOFF.md). The match
 
 In Claude Code you can also run `/context` to see how full a chat is (Claude Code only). When it is heavy, ask the Lead to write the handoff file, then open a new chat and paste it in.
 
-Used in [Step 2](../Guide/02-lead-and-workers.md). Buddies get the same treatment: a heavy Buddy chat is restarted from a short summary.
+Used in [Step 2](../Guide/02-lead-and-workers.md). Buddies follow the same rules as Leads: no 80k warning, compact in place at 150k where supported (failed compactions retry after 10 minutes), and automatic restart from their summary only at 250k.
 
 > **Aub:** The work stayed great. Context windows and models are good enough now that quality wasn't the problem. Cost was. Heavy Leads were expensive as hell, and I kept hitting usage limits. So I asked how to be more efficient. That led to team roles and instructions, which led to the roster, which led to VibeSquad.
 >

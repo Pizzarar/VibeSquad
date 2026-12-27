@@ -260,7 +260,6 @@ test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, 
       flagTokens: LEAD_FLAG_DEFAULT,
       autoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
       hardCapTokens: LEAD_HARD_CAP_DEFAULT,
-      turnHandoff: LEAD_TURN_HANDOFF_DEFAULT,
     });
 
     const agents = new Map();
@@ -2145,7 +2144,7 @@ for (const [kind, res] of [
       await h.coordinator.evaluateLead({ ...cur, status: "running" }, { usedTokens: LEAD_FLAG_DEFAULT + 12 });
       await h.coordinator.evaluateLead({ ...cur, status: "idle" }, { usedTokens: LEAD_FLAG_DEFAULT + 13 });
       assert.equal(calls, 1, `kind=${kind} must wait for 10-min cooldown`);
-      // Once more than 10 minutes have passed since the last attempt: transient failures retry; still-over stays done
+      // Once more than 10 minutes have passed since the last attempt: plain M1 rule retries compaction even after still-over
       const aged = {
         ...h.agents.get("lead-ft"),
         status: "idle",
@@ -2155,8 +2154,7 @@ for (const [kind, res] of [
         },
       };
       await h.coordinator.evaluateLead(aged, { usedTokens: LEAD_FLAG_DEFAULT + 15 });
-      const expectedCalls = res?.outcome === "still-over" ? 1 : 2;
-      assert.equal(calls, expectedCalls, `kind=${kind}`);
+      assert.equal(calls, 2, `kind=${kind}`);
       assert.deepEqual(h.messages, []);
     } finally {
       if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
@@ -2201,48 +2199,33 @@ test("Hub80: a non-Claude lead with no compact path (no-compact skip) sends no 1
   }
 });
 
-test("idea-3051 / idea-3850: lead turn-rotation threshold defaults to 0 (off), with top-level, Squad-level, and VS_LEAD_TURN_HANDOFF overrides", (t) => {
+test("r5 M5: leftover leadTurnHandoff setting is ignored without error and never rotates a lead", async (t) => {
   const env = makeTempEnv();
-  const prev = process.env.VS_LEAD_TURN_HANDOFF;
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  process.env.VS_LEAD_TURN_HANDOFF = "80";
   t.after(() => {
-    if (prev === undefined) delete process.env.VS_LEAD_TURN_HANDOFF;
-    else process.env.VS_LEAD_TURN_HANDOFF = prev;
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTurns === undefined) delete process.env.VS_LEAD_TURN_HANDOFF; else process.env.VS_LEAD_TURN_HANDOFF = prevTurns;
     env.cleanup();
   });
-  delete process.env.VS_LEAD_TURN_HANDOFF;
-  assert.equal(LEAD_TURN_HANDOFF_DEFAULT, 0);
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
-
-  // Top-level leadTurnHandoff turns it on for Squads without a team override.
   const teamsFile = join(env.dir, "teams.json");
   const baseCfg = JSON.parse(readFileSync(teamsFile, "utf8"));
   writeFileSync(teamsFile, JSON.stringify({ ...baseCfg, leadTurnHandoff: 80 }), "utf8");
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 80);
-
-  // Squad-level leadTurnHandoff overrides top-level (both positive and 0 = off).
-  writeFileSync(teamsFile, JSON.stringify({
-    ...baseCfg,
-    leadTurnHandoff: 80,
-    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 60 } : tm),
-  }), "utf8");
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 60);
-
-  writeFileSync(teamsFile, JSON.stringify({
-    ...baseCfg,
-    leadTurnHandoff: 80,
-    teams: baseCfg.teams.map((tm) => tm.id === "vibesquad" ? { ...tm, leadTurnHandoff: 0 } : tm),
-  }), "utf8");
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
-
-  process.env.VS_LEAD_TURN_HANDOFF = "45";
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 45);
-
-  process.env.VS_LEAD_TURN_HANDOFF = "0";
-  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, 0);
-
+  assert.equal(loadLeadThresholds("vibesquad", env.dir).turnHandoff, undefined);
   assert.equal(leadTurns({ turns: 79 }), 79);
   assert.equal(leadTurns({ turns: 12, labels: { "vs.mock-turns": "82" } }), 82);
   assert.equal(leadTurns({ turns: 12 }, 90), 90);
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 40_000 }));
+  const lead = h.addLead("lead-turn-removed", {}, "claude");
+  lead.status = "running";
+  lead.turns = 200;
+  const r = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r.stage, "none");
+  assert.equal(r.triggered, false);
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.created.length, 0);
 });
 
 test("idea-3850: classic lead at 80+ turns does NOT rotate when leadTurnHandoff is unset (default 0)", async (t) => {
@@ -2269,7 +2252,7 @@ test("idea-3850: classic lead at 80+ turns does NOT rotate when leadTurnHandoff 
   assert.equal(h.created.length, 0);
 });
 
-test("idea-3051: classic lead with explicit leadTurnHandoff=80 does not rotate at 79; at >= 80 prompts for packet, rotates once idle, and never double-triggers", async (t) => {
+test("r5 M5: classic lead with explicit leadTurnHandoff=80 does NOT rotate at 80+ turns (removed)", async (t) => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevTurns = process.env.VS_LEAD_TURN_HANDOFF;
@@ -2281,56 +2264,15 @@ test("idea-3051: classic lead with explicit leadTurnHandoff=80 does not rotate a
     env.cleanup();
   });
 
-  let compactCalls = 0;
-  const h = compactFirstCoordinator(env, async () => { compactCalls += 1; return { outcome: "ok", after: 40_000 }; });
+  const h = compactFirstCoordinator(env, async () => ({ outcome: "ok", after: 40_000 }));
   const lead = h.addLead("lead-turn-1", {}, "claude");
-  lead.status = "idle";
-  lead.turns = 79;
-
-  // 79 turns with low tokens -> no trigger.
-  const r79 = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
-  assert.equal(r79.stage, "none");
-  assert.equal(r79.triggered, false);
-  assert.equal(h.messages.length, 0);
-  assert.equal(h.created.length, 0);
-
-  // 80 turns with low tokens, running and no packet -> sends WRITE_HANDOFF_PROMPT once and waits.
   lead.status = "running";
   lead.turns = 80;
-  const r80Prompt = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
-  assert.equal(r80Prompt.stage, "turn-rotation-prompt");
-  assert.equal(r80Prompt.triggered, true);
-  assert.equal(r80Prompt.waitingForIdleOrPacket, true);
-  assert.equal(h.messages.length, 1);
-  assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
+  const r80 = await h.coordinator.evaluateLead(lead, { usedTokens: 45_000 });
+  assert.equal(r80.stage, "none");
+  assert.equal(r80.triggered, false);
+  assert.equal(h.messages.length, 0);
   assert.equal(h.created.length, 0);
-
-  // Repeat while still running -> no duplicate prompt.
-  const r80Repeat = await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 45_000 });
-  assert.equal(r80Repeat.stage, "turn-rotation-prompt");
-  assert.equal(r80Repeat.triggered, false);
-  assert.equal(h.messages.length, 1);
-
-  // Lead writes packet and finishes turn (idle) -> spawns successor with trigger=turn-rotation.
-  const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", env.vsHome);
-  mkdirSync(dirname(packetPath), { recursive: true });
-  writeFileSync(packetPath, "# Handoff packet\n", "utf8");
-  const idleLead = h.agents.get(lead.id);
-  idleLead.status = "idle";
-  idleLead.turns = 81;
-  const r81 = await h.coordinator.evaluateLead(idleLead, { usedTokens: 160_000 });
-  assert.equal(r81.stage, "turn-rotation");
-  assert.equal(r81.triggered, true);
-  assert.equal(compactCalls, 0, "turn rotation skips wasted compaction");
-  assert.equal(h.created.length, 1);
-  assert.equal(h.created[0].labels["vs.handoff-trigger"], "turn-rotation");
-  assert.equal(h.agents.get(lead.id).labels[TURN_ROTATION_LABEL], "1");
-
-  // Re-evaluating after rotation -> guarded, no second successor.
-  const r82 = await h.coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: 50_000, turns: 82 });
-  assert.equal(r82.stage, "turn-rotation");
-  assert.equal(r82.triggered, false);
-  assert.equal(h.created.length, 1);
 });
 
 test("idea-3051: runner fold and ROSTER_FOLD / toAgent track completed turns from turn_done events", () => {

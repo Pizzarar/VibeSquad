@@ -8,6 +8,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   CAPPED_HANDOFF_LABEL,
+  LEAD_AUTO_HANDOFF_DEFAULT,
+  LEAD_FLAG_DEFAULT,
   createLeadHandoffCoordinator,
   isAgentNotFoundError,
   leadUsedTokens,
@@ -17,23 +19,23 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_COUNT_LABEL, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, isDeadForCompact } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
 export const BRAINSTORM_WARN_DEFAULT = 80_000;
-export const BRAINSTORM_RESTART_DEFAULT = 150_000;
-export const BRIEF_WAIT_MS = 300_000; // longest a Buddy's compaction/restart waits for its brief-update turn to end
+export const BRAINSTORM_COMPACT_DEFAULT = LEAD_FLAG_DEFAULT;
+export const BRAINSTORM_RESTART_DEFAULT = LEAD_AUTO_HANDOFF_DEFAULT;
+export const BRIEF_WAIT_MS = 300_000;
 export const WARN_LABEL = "vs.token-warned";
-export const BRAINSTORM_WARN_NUDGE =
-  "Context check: you are past the warn threshold. Automatic VibeSquad notice (not from the owner, not a hold): update your brief now (docs/brainstorm/<lane>.md, short diff: Decided / Open / In flight). At the hard limit VS retires you and the next pin click starts a fresh Brainstorm from the brief.";
 
 export function loadBrainstormThresholds(agent, rootDir = REPO_ROOT) {
   const cfg = loadTeamsConfig(rootDir);
   const team = resolveTeamAndLane(agent, rootDir).teamDef;
   return {
     warnTokens: Number(team?.brainstormWarnTokens) || Number(cfg.brainstormWarnTokens) || BRAINSTORM_WARN_DEFAULT,
+    compactTokens: Number(team?.leadFlagTokens) || Number(cfg.leadFlagTokens) || BRAINSTORM_COMPACT_DEFAULT,
     restartTokens: Number(team?.brainstormRestartTokens) || Number(cfg.brainstormRestartTokens) || BRAINSTORM_RESTART_DEFAULT,
   };
 }
@@ -53,9 +55,9 @@ export function startTokenWatcher({
   compactor,
   compactCrossing,
   hardCapCompactWaitMs,
-  briefWaitMs = BRIEF_WAIT_MS,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   restartRetryMs = 5_000,
+  now = () => Date.now(),
   workerGuard,
   baseHome,
   profilesPath,
@@ -77,10 +79,8 @@ export function startTokenWatcher({
 } = {}) {
   const live = new Map(); // id -> latest agent snapshot (for the coordinator's lane/worker lookups)
   const busy = new Set();
-  const warned = new Set();
   const restarted = new Set();
   const restartRetried = new Set();
-  const briefPending = new Map(); // id -> ms the warn nudge (brief update) was sent; cleared by that agent's turn_ended
 
   // Compaction logs to the agent's own lane. Buddies use it by default.
   const compact =
@@ -92,7 +92,7 @@ export function startTokenWatcher({
   // K2c: callers only run an ARMED crossing (server/compact-crossing.mjs; that state is the loop guard): they pass armed:true, so
   // compact-step skips its own once-per-life guards; its in-flight guard (pending) still holds.
   const runCompact = (agent, opts) => compact.run(agent, opts);
-  const buddyCrossing = createCrossingTracker();
+  const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
   const coord =
     coordinator ??
@@ -110,6 +110,8 @@ export function startTokenWatcher({
           config: p.config,
           initialPrompt: p.initialPrompt || p.prompt,
           labels: p.labels,
+          ...(p.serverPing === true ? { serverPing: true } : {}),
+          ...(p.serverPing !== true && p.owner === true ? { owner: true } : {}),
           ...(p.env ? { env: p.env } : {}),
         }),
       compactStep: runCompact,
@@ -129,14 +131,6 @@ export function startTokenWatcher({
       rootDir,
       baseHome,
     });
-
-  // The brief-update turn must END before /compact: an "idle" upsert can still arrive between sending the nudge and its turn starting.
-  async function sendBriefNudge(agent, labels) {
-    warned.add(agent.id);
-    briefPending.set(agent.id, Date.now());
-    await runner.updateAgent(agent.id, { labels: { ...labels, [WARN_LABEL]: "1" } });
-    await runner.sendAgentPrompt(agent.id, BRAINSTORM_WARN_NUDGE, { serverPing: true });
-  }
 
   // G1: Buddies over the cap whose restart waits for the open turn to end (turn_ended re-evaluates them, even if the idle upsert
   // landed while an earlier evaluation of the same agent was still running and was skipped by `busy`).
@@ -172,145 +166,129 @@ export function startTokenWatcher({
     let labels = agent.labels ?? {};
     if (labels["vs.restarted-into"] || restarted.has(agent.id) || cooldownTimers.has(agent.id) || retryTimers.has(agent.id)) return;
     const used = leadUsedTokens(agent);
-    const { warnTokens, restartTokens } = getBuddyThresholds(agent);
-    // K2c: one compaction attempt per crossing of the restart cap (re-armed under min(90%, 75%) = 75% of it, the one stage being
-    // both the lowest and the tried one; at most COMPACT_LIFE_CAP per life).
-    const plan = canCompact(agent) ? buddyCrossing.decide(agent, used, [restartTokens]) : { action: "none" };
-    if (plan.action === "rearm") {
-      // A new crossing: the brief update is asked for again before its compaction (warn state re-armed with the attempt).
-      buddyCrossing.rearm(agent.id, plan.count);
-      warned.delete(agent.id);
-      briefPending.delete(agent.id);
-      const patch = { ...plan.labels, [WARN_LABEL]: "" };
-      labels = { ...labels, ...patch };
-      await runner.updateAgent(agent.id, { labels: patch }).catch((e) => console.warn(`[vibesquad] compact re-arm ${agent.id}: ${e?.message ?? e}`));
-    }
-    if (used >= restartTokens) {
-      if (plan.action === "life-cap") {
-        buddyCrossing.record(agent.id, plan.cap, plan.count);
-        labels = { ...labels, ...plan.labels };
-        await runner.updateAgent(agent.id, { labels: plan.labels }).catch((e) => console.warn(`[vibesquad] compact life-cap ${agent.id}: ${e?.message ?? e}`));
-        const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-        try {
-          appendVsLogEntry({ teamId, laneId, agent: agent.id, type: "metric", text: lifeCapMetric({ kind: "buddy", id: agent.id, count: plan.count, cap: plan.cap, used }) });
-        } catch { /* logging never blocks the restart */ }
-      } else if (plan.action === "compact" && !isDeadForCompact(agent)) {
-        // An errored / closed / lost Buddy has no turn to compact in: it skips to the restart below (G1: it still restarts, any
-        // provider). A deny-list like the lead path's (lead-handoff evaluateLead): a queued / starting / parked Buddy enters here and
-        // defers at the idle check below (an allow-list let it fall through to the restart and lose its queued turn).
-        // The Buddy updates its brief first (the warn nudge); a Buddy that jumped past the warn gets it now and is compacted once idle.
-        if (labels[WARN_LABEL] !== "1" && !warned.has(agent.id)) {
-          await sendBriefNudge(agent, labels);
-          return;
-        }
-        const sentAt = briefPending.get(agent.id);
-        if (sentAt !== undefined && Date.now() - sentAt < briefWaitMs) return; // brief turn still open: its turn_ended re-evaluates
-        briefPending.delete(agent.id);
-        if (!isIdleForCompact(agent)) return; // never compact mid-turn: the idle snapshot re-evaluates
-        const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-        const res = await runCompact(agent, { focus: BUDDY_COMPACT_FOCUS, cap: restartTokens, kind: "buddy", teamId, laneId, armed: true, labels: plan.labels }).catch(() => null);
-        if (compactBusy(res)) {
-          // K2a: the runner shows it running or queued (or a run is in flight). Defer, never restart: that turn's turn_ended (or an
-          // upsert that landed while this evaluation held `busy`, via recheck) re-evaluates and compacts once idle.
-          restartWaiting.add(agent.id);
-          return;
-        }
-        if (!compactNotAttempted(res)) {
-          // idea-2912: an attempt that never compacted (res.uncounted) keeps this crossing's loop guard but not the count / stamp.
-          buddyCrossing.record(agent.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
-          labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
-        }
-        if (res?.outcome === "ok") {
-          restartWaiting.delete(agent.id);
-          return; // same id, smaller context: no restart
-        }
+    const { compactTokens = BRAINSTORM_COMPACT_DEFAULT, restartTokens } = getBuddyThresholds(agent);
+    // H3: Buddies follow the coordinator's rules: no 80k warning, compact in place at 150k, automatic restart only at 250k.
+    // A failed compaction uses the same 10-minute retry and never falls through to a restart below restartTokens.
+    if (used < restartTokens) {
+      if (!canCompact(agent)) return;
+      const plan = buddyCrossing.decide(agent, used, [compactTokens], { lifeCap: Infinity, nowMs: now() });
+      if (plan.action === "rearm") {
+        buddyCrossing.rearm(agent.id, plan.count);
+        const patch = {
+          ...plan.labels,
+          ...(labels[COMPACT_ATTEMPT_AT_LABEL] ? { [COMPACT_ATTEMPT_AT_LABEL]: "" } : {}),
+        };
+        labels = { ...labels, ...patch };
+        await runner.updateAgent(agent.id, { labels: patch }).catch((e) => console.warn(`[vibesquad] compact re-arm ${agent.id}: ${e?.message ?? e}`));
+        return;
       }
-      // G1 (unit-buddy-midturn-restart): never restart a Buddy mid-turn, any provider. The compaction branch above only compacts when
-      // idle; a non-Claude Buddy (agy: 21k->158k in ONE turn) used to fall straight through to here and be killed mid-reply, the
-      // owner's message lost. The turn's end (idle upsert / turn_ended) re-evaluates. The snapshot can lag, so the runner's
-      // status now decides too; an unreadable status keeps the snapshot's answer.
-      const now = isMidTurn(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
-      if (now && !isLiveBuddy(now)) {
-        clearCooldownTimer(agent.id);
-        clearRetryTimer(agent.id);
+      if (used < compactTokens || isDeadForCompact(agent) || plan.action !== "compact") return;
+      if (compactPending.has(agent.id) || autoCompactPending.has(agent.id) || !isIdleForCompact(agent)) {
+        restartWaiting.add(agent.id);
+        return;
+      }
+      const attemptRaw = labels[COMPACT_ATTEMPT_AT_LABEL] || labels[COMPACTED_AT];
+      const lastAttemptMs = Date.parse(String(attemptRaw ?? "").trim()) || 0;
+      if (!(Number(labels[COMPACT_STAGE_LABEL]) > 0) && lastAttemptMs > 0 && now() - lastAttemptMs <= COMPACT_RETRY_COOLDOWN_MS) {
+        return;
+      }
+      const attemptAt = new Date(now()).toISOString();
+      const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
+      const res = await runCompact(agent, {
+        focus: BUDDY_COMPACT_FOCUS,
+        cap: compactTokens,
+        kind: "buddy",
+        teamId,
+        laneId,
+        armed: true,
+        labels: { ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt },
+      }).catch(() => null);
+      if (compactBusy(res)) {
+        restartWaiting.add(agent.id);
+        return;
+      }
+      if (res?.outcome === "ok") {
+        buddyCrossing.record(agent.id, plan.cap, plan.count);
         restartWaiting.delete(agent.id);
         return;
       }
-      if (isMidTurn(agent) || isMidTurn(now)) {
-        restartWaiting.add(agent.id);
-        return;
+      if (!compactNotAttempted(res)) {
+        const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
+        buddyCrossing.rearm(agent.id, nextCount);
+        const retryPatch = {
+          [COMPACT_STAGE_LABEL]: "",
+          [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
+          ...(res?.uncounted && res?.rollback ? res.rollback : {}),
+        };
+        await runner.updateAgent(agent.id, { labels: retryPatch }).catch((e) => console.warn(`[vibesquad] buddy compact retry clear ${agent.id}: ${e?.message ?? e}`));
       }
-      if (restartRetried.has(agent.id)) {
-        if (typeof runner.fetchAgent === "function" && !now) {
-          restartWaiting.delete(agent.id);
-          return;
-        }
-        let otherLive = false;
-        try {
-          otherLive = await hasOtherLiveBuddy(now ?? agent);
-        } catch (e) {
-          restarted.add(agent.id);
-          console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
-          return;
-        }
-        if (otherLive) {
-          restarted.add(agent.id);
-          restartWaiting.delete(agent.id);
-          return;
-        }
-      }
-      // G1 R2: a Buddy that jumped past the warn in one turn (agy 21k->158k) updates its brief first, now that it is idle; the restart
-      // follows that brief turn's end (turn_ended), or briefWaitMs if the turn never comes. The compaction branch above already nudged.
-      if (labels[WARN_LABEL] !== "1" && !warned.has(agent.id)) {
-        restartWaiting.add(agent.id);
-        await sendBriefNudge(agent, labels);
-        armBriefTimer(agent.id);
-        return;
-      }
-      const briefAt = briefPending.get(agent.id);
-      if (briefAt !== undefined && Date.now() - briefAt < briefWaitMs) {
-        restartWaiting.add(agent.id);
-        return;
-      }
-      briefPending.delete(agent.id);
-      restartWaiting.delete(agent.id);
-      restarted.add(agent.id);
-      let res;
-      let err = null;
-      try {
-        res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
-      } catch (e) {
-        err = e;
-      }
-      if (!err && res?.skipped && res?.reason === "cooldown-active") {
-        restarted.delete(agent.id);
-        armCooldownTimer(agent.id, res.retryAfterMs);
-        return;
-      }
-      const failed = Boolean(err) || res?.ok === false;
-      if (!failed) return;
-      const partial =
-        Boolean(res?.newAgentId || res?.agent?.id || res?.spawned === true || res?.retired === true) ||
-        Boolean(err?.newAgentId || err?.agent?.id || err?.spawned === true || err?.retired === true) ||
-        !isLiveBuddy(agent) ||
-        (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)));
-      if (partial) {
-        console.warn(`[vibesquad] buddy restart partial ${agent.id}: treating as done (${err ? (err?.message ?? err) : (res?.error ?? res?.reason ?? "ok:false")})`);
-        return;
-      }
-      const detail = err ? (err?.message ?? String(err)) : (res?.error ?? res?.reason ?? "ok:false");
-      if (!restartRetried.has(agent.id)) {
-        restartRetried.add(agent.id);
-        restarted.delete(agent.id);
-        armRetryTimer(agent.id);
-        return;
-      }
-      console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${detail}`);
       return;
     }
-    if (used >= warnTokens && labels[WARN_LABEL] !== "1" && !warned.has(agent.id)) {
-      await sendBriefNudge(agent, labels);
+
+    // >= restartTokens (default 250k): automatic restart (never mid-turn).
+    const nowSnap = isMidTurn(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
+    if (nowSnap && !isLiveBuddy(nowSnap)) {
+      clearCooldownTimer(agent.id);
+      clearRetryTimer(agent.id);
+      restartWaiting.delete(agent.id);
+      return;
     }
+    if (isMidTurn(agent) || isMidTurn(nowSnap)) {
+      restartWaiting.add(agent.id);
+      return;
+    }
+    if (restartRetried.has(agent.id)) {
+      if (typeof runner.fetchAgent === "function" && !nowSnap) {
+        restartWaiting.delete(agent.id);
+        return;
+      }
+      let otherLive = false;
+      try {
+        otherLive = await hasOtherLiveBuddy(nowSnap ?? agent);
+      } catch (e) {
+        restarted.add(agent.id);
+        console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
+        return;
+      }
+      if (otherLive) {
+        restarted.add(agent.id);
+        restartWaiting.delete(agent.id);
+        return;
+      }
+    }
+    restartWaiting.delete(agent.id);
+    restarted.add(agent.id);
+    let res;
+    let err = null;
+    try {
+      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
+    } catch (e) {
+      err = e;
+    }
+    if (!err && res?.skipped && res?.reason === "cooldown-active") {
+      restarted.delete(agent.id);
+      armCooldownTimer(agent.id, res.retryAfterMs);
+      return;
+    }
+    const failed = Boolean(err) || res?.ok === false;
+    if (!failed) return;
+    const partial =
+      Boolean(res?.newAgentId || res?.agent?.id || res?.spawned === true || res?.retired === true) ||
+      Boolean(err?.newAgentId || err?.agent?.id || err?.spawned === true || err?.retired === true) ||
+      !isLiveBuddy(agent) ||
+      (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)));
+    if (partial) {
+      console.warn(`[vibesquad] buddy restart partial ${agent.id}: treating as done (${err ? (err?.message ?? err) : (res?.error ?? res?.reason ?? "ok:false")})`);
+      return;
+    }
+    const detail = err ? (err?.message ?? String(err)) : (res?.error ?? res?.reason ?? "ok:false");
+    if (!restartRetried.has(agent.id)) {
+      restartRetried.add(agent.id);
+      restarted.delete(agent.id);
+      armRetryTimer(agent.id);
+      return;
+    }
+    console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${detail}`);
   }
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
@@ -416,22 +394,21 @@ export function startTokenWatcher({
         if (prev !== undefined && ev.seq <= prev) return;
         recordedBuddyAutoCompactSeq.set(id, ev.seq);
       }
-      const { restartTokens } = getBuddyThresholds(fresh);
+      const { compactTokens = BRAINSTORM_COMPACT_DEFAULT } = getBuddyThresholds(fresh);
       const beforeTokens = Number.isFinite(ev.before) ? ev.before : leadUsedTokens(fresh);
       const afterTokens = Number.isFinite(ev.after) ? ev.after : undefined;
-      const outcome = afterTokens === undefined ? "unknown" : (afterTokens >= restartTokens ? "still-over" : "ok");
-      const st = buddyCrossing.state(fresh, [restartTokens]);
+      const outcome = afterTokens === undefined ? "unknown" : (afterTokens >= compactTokens ? "still-over" : "ok");
+      const st = buddyCrossing.state(fresh, [compactTokens]);
       const nextCount = st.count + 1;
-      buddyCrossing.record(id, restartTokens, nextCount);
+      buddyCrossing.record(id, compactTokens, nextCount);
+      const attemptIso = new Date(now()).toISOString();
       const patch = {
-        [COMPACTED_AT]: new Date().toISOString(),
-        [COMPACT_STAGE_LABEL]: String(restartTokens),
+        [COMPACTED_AT]: attemptIso,
+        [COMPACT_ATTEMPT_AT_LABEL]: attemptIso,
+        [COMPACT_STAGE_LABEL]: String(compactTokens),
         [COMPACT_COUNT_LABEL]: String(nextCount),
-        ...(outcome === "ok" ? { [WARN_LABEL]: "" } : {}),
       };
       if (outcome === "ok") {
-        warned.delete(id);
-        briefPending.delete(id);
         restartWaiting.delete(id);
       }
       const cur = live.get(id) ?? fresh;
@@ -446,7 +423,7 @@ export function startTokenWatcher({
           laneId,
           agent: id,
           type: "metric",
-          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${restartTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
+          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${compactTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
         }, baseHome);
       } catch { /* logging never blocks */ }
     }
@@ -463,20 +440,6 @@ export function startTokenWatcher({
     }, Math.max(1000, ms));
     t.unref?.();
     claimTimers.set(id, t);
-  }
-  // The brief turn may never come (nudge dropped, Buddy parked): re-check once briefWaitMs is up.
-  const briefTimers = new Map();
-  function armBriefTimer(id) {
-    clearTimeout(briefTimers.get(id));
-    const t = setTimeout(() => {
-      briefTimers.delete(id);
-      const a = live.get(id);
-      if (!a || !restartWaiting.has(id)) return;
-      if (busy.has(id)) recheck.add(id);
-      else runEvaluate(a, "agent");
-    }, briefWaitMs + 50);
-    t.unref?.();
-    briefTimers.set(id, t);
   }
   // Retry a Buddy whose auto-restart was skipped for lane cooldown once the remaining cooldown elapses.
   const cooldownTimers = new Map();
@@ -565,7 +528,6 @@ export function startTokenWatcher({
       }
     }
     if (ev.kind === "turn_ended" && ev.agentId) {
-      briefPending.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
@@ -594,8 +556,6 @@ export function startTokenWatcher({
     claimTimers.clear();
     for (const t of hardCapTimers.values()) clearTimeout(t);
     hardCapTimers.clear();
-    for (const t of briefTimers.values()) clearTimeout(t);
-    briefTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);
     cooldownTimers.clear();
     for (const t of retryTimers.values()) clearTimeout(t);

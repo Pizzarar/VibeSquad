@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BRAINSTORM_WARN_NUDGE, startTokenWatcher, WARN_LABEL } from "../server/token-watch.mjs";
+import { startTokenWatcher, WARN_LABEL } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import {
@@ -194,8 +194,10 @@ test("K2b r1 (Review-Gemini note 2): the post-compact ESTIMATE never re-arms; th
 test("tracker: pre-K2c label (vs.compacted-at only) reads as one attempt at the lowest stage; life cap from the count label", () => {
   const t = createCrossingTracker();
   const legacy = { id: "x", labels: { [COMPACTED_AT]: "2026-11-20T00:00:00Z" } };
-  assert.equal(t.decide(legacy, FLAG + 1, [FLAG, AUTO]).action, "none");
-  assert.deepEqual(t.decide(legacy, AUTO + 1, [FLAG, AUTO]).count, 2);
+  const withinCooldown = { nowMs: Date.parse("2026-11-20T00:05:00Z") };
+  assert.equal(t.decide(legacy, FLAG + 1, [FLAG, AUTO], withinCooldown).action, "none");
+  assert.equal(t.decide(legacy, FLAG + 1, [FLAG, AUTO], { nowMs: Date.parse("2026-11-20T00:11:00Z") }).action, "compact");
+  assert.deepEqual(t.decide(legacy, AUTO + 1, [FLAG, AUTO], withinCooldown).count, 2);
   assert.equal(t.decide(legacy, 10_000, [FLAG, AUTO]).action, "rearm");
   const spent = { id: "y", labels: { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) } };
   assert.deepEqual(t.decide(spent, FLAG + 1, [FLAG, AUTO]), { action: "life-cap", cap: FLAG, count: COMPACT_LIFE_CAP, labels: { [COMPACT_STAGE_LABEL]: String(FLAG) } });
@@ -410,33 +412,28 @@ test("idea-2912: a lead compaction that never ran (send failed) rolls back count
 
 // ---- Buddy path ----
 
-test("buddy: re-armed after the meter drops (warn re-armed too); the second crossing updates the brief, then compacts, no restart", async () => {
+test("buddy: re-armed after the meter drops; second crossing compacts in place with no warning nudge and no restart", async () => {
   const { r, w, restarts, compactLogs } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b"));
   await step(r, "rn-b", BUDDY_CAP + 1, () => compactLogs() >= 1 && !compactPending.has("rn-b"));
   await step(r, "rn-b", 40_000, () => r.agents.get("rn-b").labels[COMPACT_STAGE_LABEL] === "");
   const l = r.agents.get("rn-b").labels;
-  assert.deepEqual([l[COMPACT_STAGE_LABEL], l[WARN_LABEL]], ["", ""]);
-  const rearmWrite = r.labelWrites.at(-1);
-  assert.deepEqual(rearmWrite.labels, { [COMPACTED_AT]: "", [COMPACT_STAGE_LABEL]: "", [WARN_LABEL]: "" }); // a patch, no snapshot spread
-  await step(r, "rn-b", BUDDY_CAP + 2, () => texts(r).at(-1) === BRAINSTORM_WARN_NUDGE);
-  assert.deepEqual(texts(r), ["/compact", BRAINSTORM_WARN_NUDGE]); // the brief is updated before this crossing's compaction
-  r.emit({ kind: "turn_ended", agentId: "rn-b", agent: { ...r.agents.get("rn-b") } }); // the brief turn ends
-  await step(r, "rn-b", BUDDY_CAP + 3, () => compactLogs() >= 2 && !compactPending.has("rn-b"));
+  assert.equal(l[COMPACT_STAGE_LABEL], "");
+  await step(r, "rn-b", BUDDY_CAP + 2, () => compactLogs() >= 2 && !compactPending.has("rn-b"));
   assert.equal(compacts(r).length, 2);
   assert.equal(restarts.length, 0);
   w.stop();
 });
 
-test("buddy: no re-arm inside the hysteresis band -> the next crossing restarts", async () => {
+test("buddy: no re-arm inside the hysteresis band -> stays below 250k without restarting", async () => {
   const { r, w, restarts, compactLogs } = setup("ok");
   r.okAfter = 140_000;
   r.agents.set("rn-b", buddy("rn-b"));
   await step(r, "rn-b", BUDDY_CAP + 1, () => compactLogs() >= 1 && !compactPending.has("rn-b"));
   await step(r, "rn-b", 140_000);
-  await step(r, "rn-b", BUDDY_CAP + 2, () => restarts.length === 1);
+  await step(r, "rn-b", BUDDY_CAP + 2);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "never restarts below 250k");
   w.stop();
 });
 
@@ -447,7 +444,7 @@ const estimate = (r, id, tokens) => {
   a.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens, compactEstimate: true };
   r.emit({ kind: "agent", agent: { ...a, labels: { ...a.labels } } });
 };
-test("K2b r1: agy Buddy: the post-compact estimate does not re-arm; a still-over real reading restarts (no 2nd /compact)", async () => {
+test("K2b r1: agy Buddy: post-compact estimate does not re-arm; still-over reading below 250k never restarts", async () => {
   const { r, w, restarts, compactLogs } = setup("ok");
   r.okAfter = 4_000;
   r.agents.set("rn-b", { ...buddy("rn-b"), provider: "antigravity-cli" });
@@ -458,9 +455,9 @@ test("K2b r1: agy Buddy: the post-compact estimate does not re-arm; a still-over
   await tick(100);
   assert.equal(r.labelWrites.length, writes, "no re-arm write on the estimate");
   assert.equal(r.agents.get("rn-b").labels[COMPACT_STAGE_LABEL], String(BUDDY_CAP));
-  await step(r, "rn-b", BUDDY_CAP + 2, () => restarts.length === 1);
-  assert.equal(compacts(r).length, 1, "this crossing was tried: no second /compact");
-  assert.equal(restarts.length, 1);
+  await step(r, "rn-b", BUDDY_CAP + 2);
+  assert.equal(compacts(r).length, 1, "this crossing was tried: no immediate second /compact");
+  assert.equal(restarts.length, 0, "never restarts below 250k");
   w.stop();
 });
 
@@ -479,23 +476,23 @@ test("K2b r1: agy lead: the post-compact estimate does not re-arm; a still-over 
   w.stop();
 });
 
-test("buddy: a failed compaction falls through to the restart; not retried", async () => {
+test("buddy: a failed compaction does not fall through to restart below 250k", async () => {
   const { r, w, restarts } = setup("fail");
   r.agents.set("rn-b", buddy("rn-b"));
-  await step(r, "rn-b", BUDDY_CAP + 1, () => restarts.length === 1 && !compactPending.has("rn-b"));
+  await step(r, "rn-b", BUDDY_CAP + 1);
+  await tick(100);
   assert.equal(compacts(r).length, 1);
-  assert.equal(restarts.length, 1);
+  assert.equal(restarts.length, 0, "failed compact below 250k must never restart");
   w.stop();
 });
 
-test("buddy: life cap -> restart, logged reason=life-cap", async () => {
+test("buddy: no life cap below 250k; keeps compacting in place", async () => {
   assert.equal(COMPACT_LIFE_CAP, 5);
-  const { r, w, restarts, laneLog } = setup("ok");
+  const { r, w, restarts, compactLogs } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) }));
-  await step(r, "rn-b", BUDDY_CAP + 1, () => restarts.length === 1);
-  assert.equal(compacts(r).length, 0);
-  assert.equal(restarts.length, 1);
-  assert.match(laneLog(), new RegExp(`compact-life-cap buddy agent=rn-b count=${COMPACT_LIFE_CAP} cap=${BUDDY_CAP}.*reason=life-cap`));
+  await step(r, "rn-b", BUDDY_CAP + 1, () => compactLogs() >= 1 && !compactPending.has("rn-b"));
+  assert.equal(compacts(r).length, 1);
+  assert.equal(restarts.length, 0);
   w.stop();
 });
 
@@ -615,15 +612,15 @@ test("lead: a compaction stopped at the hard cap (reason=hard-cap) hands off in 
   w.stop();
 });
 
-test("life cap: vs.compact-stage persisted, so a server restart does not log the same crossing's life-cap line again", async () => {
-  const { r, w, restarts, laneLog } = setup("ok");
+test("buddy: no life-cap restart even after server restart below 250k", async () => {
+  const { r, w, restarts } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) }));
-  await step(r, "rn-b", BUDDY_CAP + 1, () => restarts.length === 1);
-  assert.equal(r.agents.get("rn-b").labels[COMPACT_STAGE_LABEL], String(BUDDY_CAP));
+  await step(r, "rn-b", BUDDY_CAP + 1, () => restarts.length === 0 && !compactPending.has("rn-b"));
+  assert.equal(restarts.length, 0);
   w.stop();
   const w2 = startTokenWatcher({ runner: r, rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME, compactor: createCompactor({ runner: r }), restartBuddy: async (b) => { restarts.push(b); } });
-  await step(r, "rn-b", BUDDY_CAP + 2, () => restarts.length === 2);
-  assert.equal(laneLog().split("\n").filter((x) => x.includes("reason=life-cap")).length, 1);
+  await step(r, "rn-b", BUDDY_CAP + 2);
+  assert.equal(restarts.length, 0);
   w2.stop();
 });
 
