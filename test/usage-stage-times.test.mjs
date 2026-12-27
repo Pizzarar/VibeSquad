@@ -333,3 +333,22 @@ test('idea-2901 e2e: batch push restart naming only the latest merge sets live o
   assert.equal(q.stageTimes.live, iso(T0 + 120 * MIN), 'sibling ancestor unit-q marked live by batch restart on unit-p');
   assert.ok(gitCalls <= 10, `expected no per-row git spawns, got ${gitCalls}`);
 });
+
+// ---- w34-usage-left residuals: clock skew
+test('w34: a restart containing the merge that is stamped a little before it is clamped, not skipped for the next restart', () => {
+  const sha0 = '0'.repeat(40), shaA = '1'.repeat(40), shaB = '2'.repeat(40);
+  const parents = new Map([[shaB, [shaA]], [shaA, [sha0]], [sha0, []]]);
+  const restarts = restartDoneList({ history: [
+    { state: 'done', doneAt: iso(T0 + 10 * MIN), tips: [sha0.slice(0, 8)] },
+    { state: 'done', doneAt: iso(T0 + 58 * MIN), tips: [shaA.slice(0, 8)] }, // skewed 2 min before the merge stamp
+    { state: 'done', doneAt: iso(T0 + 300 * MIN), tips: [shaB.slice(0, 8)] },
+  ] });
+  const anc = buildRestartAncestorMap(restarts, parents);
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts, restartAncestors: anc }).stageTimes.live, iso(T0 + 60 * MIN), 'clamped to the merge time');
+  const far = restartDoneList({ history: [
+    { state: 'done', doneAt: iso(T0 + 10 * MIN), tips: [sha0.slice(0, 8)] },
+    { state: 'done', doneAt: iso(T0 + 40 * MIN), tips: [shaA.slice(0, 8)] }, // 20 min early is not skew
+    { state: 'done', doneAt: iso(T0 + 300 * MIN), tips: [shaB.slice(0, 8)] },
+  ] });
+  assert.equal(buildUnitStageFields({ sha: shaA, mergedAtMs: T0 + 60 * MIN, restarts: far, restartAncestors: buildRestartAncestorMap(far, parents) }).stageTimes.live, iso(T0 + 300 * MIN), 'a real earlier restart stays skipped');
+});

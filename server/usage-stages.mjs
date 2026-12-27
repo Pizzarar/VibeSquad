@@ -44,6 +44,8 @@ export function indexStageLogEntries(entries) {
 }
 
 const RESTART_MIN_DONE_AT = Symbol("restartMinDoneAt");
+/** A restart that really contains the merge sha cannot have finished before the merge; a doneAt that far early is clock skew between the log writers. */
+export const RESTART_CLOCK_SKEW_MS = 5 * 60_000;
 
 /** Done restart requests (restart-request.json `history` + `current`) -> [{ tips: string[], doneAtMs, repo? }].
  * Excludes aborted, failed (result.ok === false), and deferred restarts. */
@@ -132,7 +134,9 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = nul
   if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = review !== null ? Math.min(implementer.lastTs, review) : implementer.lastTs;
   let live = null;
   const s = typeof sha === "string" ? sha.toLowerCase() : "";
-  const okTime = (ms) => Number.isFinite(ms) && ms >= mergedAtMs;
+  // A restart containing the merge sha (via the DAG) cannot predate it: within the skew window its doneAt is clamped to the merge time
+  // instead of being skipped (skipping it would hand the merge the NEXT restart's date).
+  const okTime = (ms) => Number.isFinite(ms) && ms >= mergedAtMs - RESTART_CLOCK_SKEW_MS;
   if (s && Number.isFinite(mergedAtMs)) {
     const repoMatches = (r) => {
       if (!r || !Number.isFinite(r.doneAtMs)) return false;
@@ -155,6 +159,7 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = nul
       }
     }
   }
+  if (live !== null && Number.isFinite(mergedAtMs)) live = Math.max(live, mergedAtMs);
   const stageTimes = { plan_done: iso(plan), impl_done: iso(impl), review_done: iso(review), tests_done: null, tryable: null, live: iso(live) };
 
   const ordered = verdicts.slice().sort((a, b) => ((num(a.atMs) ?? num(a.tsMs) ?? Infinity) - (num(b.atMs) ?? num(b.tsMs) ?? Infinity)));

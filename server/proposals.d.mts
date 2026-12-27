@@ -172,6 +172,7 @@ export function upsertDissent(
   rootDir?: string, baseDir?: string,
 ): ProposalMutation & { dissent: DissentRecord };
 
+export function proposalHasAuthorizedPromise(proposal: ProposalRecord): boolean;
 export function proposalBuildAuthState(proposal?: ProposalRecord | null): ProposalBuildAuthState;
 export function summarizeLaneProposalStage(doc?: LaneProposals | null, opts?: { hasSpec?: boolean }): LaneProposalStage;
 

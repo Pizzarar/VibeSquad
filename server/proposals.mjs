@@ -574,8 +574,13 @@ function promiseAuthorizationReason(proposal) {
   if (state !== "authorized") return `authorization_${state}`;
 }
 
+/** One proposal is an authorized promise: it has terms (a promise) and a current build authorization (idea-2603: an old proposal with no terms is not "Authorized"). */
+export function proposalHasAuthorizedPromise(proposal) {
+  return !promiseAuthorizationReason(proposal);
+}
+
 export function laneHasAuthorizedPromise(doc) {
-  return !doc.unreadable && doc.proposals.some((proposal) => !promiseAuthorizationReason(proposal));
+  return !doc.unreadable && doc.proposals.some(proposalHasAuthorizedPromise);
 }
 
 export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, baseDir) {
