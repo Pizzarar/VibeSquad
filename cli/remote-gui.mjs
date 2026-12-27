@@ -81,10 +81,9 @@ export function buildGuiSpec({ argv, timeoutSec, screenshotSec = 0 }) {
 /** The full Windows command line of the program (what the 8100 cap applies to). */
 export const guiCmdLine = (argv) => argv.map(quoteWinArg).join(" ");
 
-/** Metric line for --gui / --gui-dry: host, mode, exit code, outcome and secs only — never the command or any arg. */
-export function formatGuiMetricLine({ host, mode, exitCode, outcome, secs }) {
-  const secStr = Number.isFinite(secs) ? secs.toFixed(2) : "0.00";
-  return `remote: host=${host} mode=${mode} exit=${exitCode} outcome=${outcome} secs=${secStr}`;
+/** Metric line for --gui / --gui-dry: host, mode and outcome only — never exit, secs, the command or any arg. */
+export function formatGuiMetricLine({ host, mode, outcome }) {
+  return `remote: host=${host} mode=${mode} outcome=${outcome}`;
 }
 
 const safeName = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "");
@@ -371,7 +370,6 @@ export async function runRemoteGui(
     return q.active ? { ok: true } : { ok: false, why: `owner not logged in on ${hostCfg.name} (no Active session for ${user}); the window would have nowhere to open` };
   };
 
-  const startedAt = now();
   const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, launched: false, taskMaybeCreated: false, aborted: false, outcome: "failed" };
   const localId = randomBytes(8).toString("hex");
   let runId = localId;
@@ -743,7 +741,7 @@ export async function runRemoteGui(
   }
   if (typeof logMetric === "function") {
     try {
-      await logMetric(formatGuiMetricLine({ host: hostCfg.name, mode: dryRun ? "gui-dry" : "gui", exitCode: code, outcome: state.outcome, secs: Math.max(0, (now() - startedAt) / 1000) }));
+      await logMetric(formatGuiMetricLine({ host: hostCfg.name, mode: dryRun ? "gui-dry" : "gui", outcome: state.outcome }));
     } catch {
       // best-effort telemetry
     }

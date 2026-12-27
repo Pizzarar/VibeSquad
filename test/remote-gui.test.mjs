@@ -197,10 +197,10 @@ describe("remote --gui helpers", () => {
     }
   });
 
-  test("idea-4050: formatGuiMetricLine emits only host, mode, exit, outcome and secs", () => {
+  test("idea-4050: formatGuiMetricLine emits only host, mode and outcome", () => {
     const line = formatGuiMetricLine({ host: "winbox", mode: "gui", exitCode: 0, outcome: "ok", secs: 1.234 });
-    assert.equal(line, "remote: host=winbox mode=gui exit=0 outcome=ok secs=1.23");
-    assert.doesNotMatch(line, /cmd=|agent=/);
+    assert.equal(line, "remote: host=winbox mode=gui outcome=ok");
+    assert.doesNotMatch(line, /exit=|secs=|cmd=|agent=/);
   });
 
   test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
@@ -273,33 +273,33 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("idea-4050: success, preflight-fail and server-refusal paths emit metrics with no command, exe name, arg count or query text", async () => {
+  test("idea-4050: success, preflight-fail and server-refusal paths emit metrics with only host, mode and outcome", async () => {
     const urlArg = "https://example.com/launch?token=querysecret999&sig=abc";
     const emojiArg = "C:\\tmp\\📷 shots\\a.png";
 
     const hOk = harness();
     assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hOk.deps), 0);
     assert.equal(hOk.metrics.length, 1);
-    assert.match(hOk.metrics[0], /^remote: host=winbox mode=gui exit=0 outcome=ok secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(hOk.metrics[0], /viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
+    assert.equal(hOk.metrics[0], "remote: host=winbox mode=gui outcome=ok");
+    assert.doesNotMatch(hOk.metrics[0], /exit=|secs=|viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
 
     const hPreflight = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
     assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hPreflight.deps), EXIT_GUI_NO_SESSION);
     assert.equal(hPreflight.metrics.length, 1);
-    assert.match(hPreflight.metrics[0], /^remote: host=winbox mode=gui exit=78 outcome=preflight-failed secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(hPreflight.metrics[0], /viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
+    assert.equal(hPreflight.metrics[0], "remote: host=winbox mode=gui outcome=preflight-failed");
+    assert.doesNotMatch(hPreflight.metrics[0], /exit=|secs=|viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
 
     const h400 = harness({ requestError: Object.assign(new Error("400: bad argv"), { status: 400 }) });
     assert.equal(await runRemote(gui("--", "C:\\Tools\\app.exe", urlArg), h400.deps), EXIT_GUI_NOT_APPROVED);
     assert.equal(h400.metrics.length, 1);
-    assert.match(h400.metrics[0], /^remote: host=winbox mode=gui exit=77 outcome=refused secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(h400.metrics[0], /app\.exe|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
+    assert.equal(h400.metrics[0], "remote: host=winbox mode=gui outcome=refused");
+    assert.doesNotMatch(h400.metrics[0], /exit=|secs=|app\.exe|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
 
     const hDry = harness();
     assert.equal(await runRemote(gui("--gui-dry-run", "--", "C:\\Tools\\secret-tool.exe", urlArg), hDry.deps), 0);
     assert.equal(hDry.metrics.length, 1);
-    assert.match(hDry.metrics[0], /^remote: host=winbox mode=gui-dry exit=0 outcome=ok secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(hDry.metrics[0], /secret-tool|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
+    assert.equal(hDry.metrics[0], "remote: host=winbox mode=gui-dry outcome=ok");
+    assert.doesNotMatch(hDry.metrics[0], /exit=|secs=|secret-tool|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
   });
 
   test("card cannot be posted (429 / server down): exit 77, nothing run, staged folder removed", async () => {
@@ -370,8 +370,8 @@ describe("remote --gui flow", () => {
     assert.deepEqual(Object.keys(spec).sort(), ["args", "exe", "screenshotSec", "timeoutSec"]);
     for (const e of h.sshEnvs) assert.equal(e.GH_TOKEN, undefined); // no env passthrough
     assert.equal(h.metrics.length, 1);
-    assert.match(h.metrics[0], /^remote: host=winbox mode=gui exit=0 outcome=ok secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(h.metrics[0], /notepad|supersecretvalue123|cmd=|agent=/);
+    assert.equal(h.metrics[0], "remote: host=winbox mode=gui outcome=ok");
+    assert.doesNotMatch(h.metrics[0], /exit=|secs=|notepad|supersecretvalue123|cmd=|agent=/);
     assert.ok(!h.posts.some((p) => p.action === "cancel"), "a consumed approval is not cancelled");
   });
 
@@ -422,12 +422,14 @@ describe("remote --gui flow", () => {
     const h = harness({ answers: { wait: { stdout: resultLine({ exitCode: null, timedOut: true, killed: 1, secs: 30 }) } } });
     assert.equal(await runRemote(gui("--timeout", "30", "--", "notepad.exe"), h.deps), EXIT_TIMEOUT);
     assert.equal(h.names().at(-1), "cleanup");
+    assert.equal(h.metrics[0], "remote: host=winbox mode=gui outcome=timeout");
   });
 
   test("create fails / wait gets nothing / scp fails: cleanup runs whenever a task may exist", async () => {
     const h1 = harness({ answers: { launch: { stdout: "VSGUI_CREATE 1\nERROR: access denied\n", code: 22 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h1.deps), 1);
     assert.deepEqual(h1.names().slice(-2), ["cleanup", "unstage"]);
+    assert.equal(h1.metrics[0], "remote: host=winbox mode=gui outcome=failed");
     const h2 = harness({ answers: { wait: { stdout: "", code: 255 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h2.deps), 1);
     assert.equal(h2.names().at(-1), "cleanup");
@@ -444,7 +446,7 @@ describe("remote --gui flow", () => {
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_CLEANUP);
     assert.equal(h.names().filter((s) => s === "cleanup").length, 3);
     assert.match(h.stderr.text, /schtasks \/delete \/tn VS-remote-gui-0123456789abcdef \/f/);
-    assert.match(h.metrics[0], /exit=79/);
+    assert.equal(h.metrics[0], "remote: host=winbox mode=gui outcome=cleanup-failed");
   });
 
   test("signal while the window is up: the handler deletes the task once and exits 143", async () => {
@@ -516,6 +518,7 @@ describe("remote --gui flow", () => {
     try {
       const code = await runRemote(gui("--wait", "0.05", "--", "notepad.exe"), h.deps);
       assert.equal(code, EXIT_BUSY);
+      assert.equal(h.metrics[0], "remote: host=winbox mode=gui outcome=busy");
       assert.deepEqual(h.posts.map((p) => p.action).filter((a) => a !== "poll"), ["request", "cancel"]);
       assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
     } finally {
@@ -531,8 +534,8 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.names(), ["query", "setup", "query", "launch", "cleanup"]);
     assert.doesNotMatch(h.steps.find((s) => s.step === "launch").script, /\/run \/tn/);
     assert.match(h.stdout.text, /dry run: created VS-remote-gui-/);
-    assert.match(h.metrics[0], /^remote: host=winbox mode=gui-dry exit=0 outcome=ok secs=\d+\.\d{2}$/);
-    assert.doesNotMatch(h.metrics[0], /notepad|cmd=|agent=/);
+    assert.equal(h.metrics[0], "remote: host=winbox mode=gui-dry outcome=ok");
+    assert.doesNotMatch(h.metrics[0], /exit=|secs=|notepad|cmd=|agent=/);
   });
 
   test("--gui-dry-run never stages argv: only the wrapper is copied, no spec.json, past start date", async () => {
