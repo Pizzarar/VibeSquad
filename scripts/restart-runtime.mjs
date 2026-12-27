@@ -745,7 +745,7 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
 /** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
-export async function detectRunner(home, d = defaultDeps) {
+export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS } = {}) {
   let coord = null;
   try { coord = await d.coord(); } catch { coord = null; }
   const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
@@ -757,7 +757,7 @@ export async function detectRunner(home, d = defaultDeps) {
   return detectFn(home, {
     alive: d.pidAlive,
     procInfo: d.procInfo,
-    probeHealth: (r) => probeRunnerHealth(r, d),
+    probeHealth: (r) => probeRunnerHealth(r, d, healthTimeouts),
     now: d.now(),
     ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
   });
@@ -767,6 +767,10 @@ export async function detectRunner(home, d = defaultDeps) {
 // then "treated as gone" and taken down by the server tree-kill with no graceful stop and no fold-index save. /health is now
 // retried with growing timeouts and a backoff (worst case ~16s, spent only while it does not answer).
 export const HEALTH_TIMEOUTS_MS = [3000, 5000, 5000];
+// idea-4004: bounded extra single-shot /health probes before refusing a server-only restart when the runner is live/present.
+export const SERVER_ONLY_HEALTH_RETRY_MAX = 2;
+export const SERVER_ONLY_HEALTH_RETRY_BACKOFF_MS = 1000;
+export const SERVER_ONLY_HEALTH_RETRY_TIMEOUT_MS = 4000;
 /** First line a launched restart-runtime appends to its --log (cli/vs.mjs RESTART_STARTED_LINE mirrors it, idea-355). */
 export const STARTED_LINE = 'restart-runtime started';
 /** Machine-readable guard outcome line emitted after the pre-stop guard phase (cli/vs.mjs RESTART_GUARD_PREFIX mirrors it, S4 M1). */
@@ -1647,7 +1651,50 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
 
           // Fail-closed eligibility checks for staying in server-only:
-          if (!det.runner.alive || !det.runner.health || !Number.isInteger(det.runner.pid) || det.runner.pid <= 0) {
+          // idea-4004: never promote a live/present runner whose /health timed out to a full restart.
+          // Absent/dead (or recycled non-runner cmdline) still promotes as today.
+          if (!det.runner.health) {
+            if (!det.runner.present) {
+              promoteToFull('runner is not running (absent)');
+              return;
+            }
+            const maxRetries = opts.serverOnlyHealthRetries ?? SERVER_ONLY_HEALTH_RETRY_MAX;
+            let attempts = Math.max(1, det.runner.healthOutcomes?.length ?? 0);
+            for (let retry = 0; retry < maxRetries; retry++) {
+              await d.sleep(SERVER_ONLY_HEALTH_RETRY_BACKOFF_MS);
+              det.runner = await detectRunner(det.home, d, { healthTimeouts: [SERVER_ONLY_HEALTH_RETRY_TIMEOUT_MS] });
+              if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
+              if (det.runner.alive && det.runner.health && Number.isInteger(det.runner.pid) && det.runner.pid > 0) break;
+              if (!det.runner.present && det.runner.state === 'absent') {
+                promoteToFull('runner exited while waiting for /health');
+                return;
+              }
+              attempts += Math.max(1, det.runner.healthOutcomes?.length ?? 0);
+            }
+            if (!det.runner.health) {
+              if (!det.runner.present && det.runner.state === 'absent') {
+                promoteToFull('runner exited while waiting for /health');
+                return;
+              }
+              const pid = Number.isInteger(det.runner.pid) && det.runner.pid > 0
+                ? det.runner.pid
+                : (Number.isInteger(det.runner.lockPid) && det.runner.lockPid > 0 ? det.runner.lockPid : null);
+              result.mode = 'server-only';
+              result.ok = false;
+              result.runnerHealthTimeout = {
+                pid,
+                state: det.runner.state,
+                attempts,
+                outcomes: det.runner.healthOutcomes ?? [],
+              };
+              const msg = `vs restart: refused: server-only restart aborted because live runner (pid ${pid ?? 'unknown'}, state ${det.runner.state}) did not answer /health after ${attempts} attempts; runner left running (not promoted to full)`;
+              step('refused: runner /health timed out (server-only)', result.runnerHealthTimeout);
+              fail('server-only-health', msg);
+              emitGuardOutcome({ ok: false, reason: 'runner-health-timeout', message: msg, resultFile });
+              throw new Error('abort');
+            }
+          }
+          if (!det.runner.alive || !Number.isInteger(det.runner.pid) || det.runner.pid <= 0) {
             promoteToFull('runner is not live and healthy');
             return;
           }
