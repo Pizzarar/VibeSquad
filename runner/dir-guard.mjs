@@ -57,7 +57,7 @@ const WRAPPER_SPECS = {
   timeout: {
     short: 'sk',
     long: ['signal', 'kill-after'],
-    noValShort: 'v',
+    noValShort: 'vfp',
     noValLong: ['preserve-status', 'foreground', 'verbose', 'help', 'version'],
     positional: 1,
     gnuLongPrefix: true,
@@ -822,7 +822,7 @@ const MAX_BENIGN_DEPTH_STEPS = 64;
 
 const MAX_WRAPPER_STATES = 64;
 
-function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec = null, skipPositional = false, unknownTakesVal = true, powershell = false } = {}) {
+function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec = null, skipPositional = false, unknownTakesVal = true, rejectUnknownOpts = false, powershell = false } = {}) {
   const tokEnv = tokenizeEnv(envObj);
   const nextNonRedir = (from) => {
     let k = from;
@@ -1060,6 +1060,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
             }
             continue;
           }
+          if (rejectUnknownOpts) continue;
           push(k + 1, posLeft, false);
           if (eq < 0) {
             const after = skipValueToken(k + 1);
@@ -1087,6 +1088,7 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
         }
         if (hitSplit) return true;
         if (hitUnknown) {
+          if (rejectUnknownOpts) continue;
           push(k + 1, posLeftNext, false);
           const after = skipValueToken(k + 1);
           if (after === null) return true;
@@ -1497,7 +1499,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
           }
           if (ow.dynamic && (!spec.acceptsAssign || !/^[A-Za-z_]\w*=/.test(ot))) {
             if (wname === 'timeout' && spec.positional === 1 && isSafeOptVal(rawWords[idx], ow, { powershell })) {
-              if (wrapperRestCanCreateDirs(rawWords, idx + 1, curEnv, { wname, spec, powershell })) {
+              if (wrapperRestCanCreateDirs(rawWords, idx + 1, curEnv, { wname, spec, rejectUnknownOpts: true, powershell })) {
                 markUncertain(wname, 'unresolved-context');
                 for (let k = idx + 1; k < rawWords.length; k++) {
                   for (const rw of expandWord(rawWords[k], curEnv)) {

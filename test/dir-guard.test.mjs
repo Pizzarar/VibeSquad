@@ -2166,3 +2166,55 @@ test("Solid670 M1: timeout resolves unambiguous GNU long-option prefixes and quo
     assert.match(checkMktemp(cmd) ?? "", /could not be checked safely|VibeSquad internal state/, `Solid670 M1 fail-closed: ${cmd}`);
   }
 });
+
+test("Solid673 M1: shifted timeout fallback treats invalid timeout options as unreachable", () => {
+  const sHome = join(root, "h673-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-673-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-673-m1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+  const checkAcp = (cmd, cwd = repo) => acpGateRefusal(cmd, { cwd, env: hEnv });
+
+  // Allowed: quoted dynamic timeout duration with read-only git and quoted option values.
+  for (const cmd of [
+    'timeout --verb "$DURATION" git -C "$REPO" status --porcelain',
+    'timeout --verb "$DURATION" git -C "$REPO" diff --stat',
+    'timeout --verb "$DURATION" git -s "$ARG" status --porcelain',
+    'timeout --verb "$DURATION" git --unknown-flag "$REPO" status --porcelain',
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `Solid673 M1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `Solid673 M1 hook allow: ${cmd}`);
+    assert.equal(checkAcp(cmd), null, `Solid673 M1 acp allow: ${cmd}`);
+  }
+
+  // Refused (fail-closed): shifted attacks and unknown wrapper options must still fail closed.
+  for (const cmd of [
+    'timeout --verb "$DURATION" TERM 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" -v 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" -p 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" -f 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" -s TERM 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" git --signal=TERM 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --verb "$DURATION" git -s "$ARG" 1 mktemp -d ~/.vibesquad/x.XXXXXX',
+    'timeout --unknown-opt 1 git -C "$REPO" clone https://example.com/r dest',
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /could not be checked safely|VibeSquad internal state/, `Solid673 M1 mktemp fail-closed: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /could not be checked safely|VibeSquad internal state/, `Solid673 M1 hook fail-closed: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /could not be checked safely|VibeSquad internal state/, `Solid673 M1 acp fail-closed: ${cmd}`);
+  }
+
+  // Unshifted git clone with a resolvable target outside managed roots is still refused by hookRuleRefusal.
+  // (With an unresolved dynamic -C "$REPO" and relative dest, dir-guard ignores the dynamic path just like bare `git -C "$REPO" clone ...`.)
+  for (const cmd of [
+    `timeout --verb "$DURATION" git -C "${fw(join(sHome, "other-repo"))}" clone https://example.com/r dest`,
+    'timeout --verb "$DURATION" git -C "$REPO" clone https://example.com/r ~/.vibesquad/dest',
+    'timeout --verb "$DURATION" git clone https://example.com/r ~/.vibesquad/dest',
+  ]) {
+    assert.match(checkHook(cmd) ?? "", /outside the managed roots|VibeSquad internal state/, `Solid673 M1 hook clone refuse: ${cmd}`);
+  }
+  assert.equal(checkMktemp('timeout --verb "$DURATION" git -C "$REPO" clone https://example.com/r dest'), checkMktemp('git -C "$REPO" clone https://example.com/r dest'));
+});
