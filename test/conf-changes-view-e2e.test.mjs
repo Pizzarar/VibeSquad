@@ -143,12 +143,8 @@ function makeFallbackChanges(marks = { cards: {}, questions: {} }) {
         id: "slate-1",
         section: "Outcome",
         title: "Camp opens on night one.",
-        today: "Not stated",
-        change: "Camp opens on night one.",
-        why: "From the Slate.",
-        size: "M",
+        change: "Camp opens on night one without waiting for Bushmastery 10.",
         modelsFor: ["Claude Sonnet"],
-        picture: { kind: "swap", before: "Not stated", after: "Night one camp" },
       },
     ],
     questions: [],
@@ -445,9 +441,21 @@ test("fallback state, needsGenerate background upgrade, and Retry button", { tim
 
     await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
 
-    // Immediately displays fallback card (never empty) + updating indicator
+    // Immediately displays honest fallback card (never empty) + updating indicator
     await page.getByTestId("conf-changes-fallback").waitFor();
+    const fbCard = page.getByTestId("conf-change-card").first();
     assert.equal(await page.getByTestId("conf-change-card").count(), 1);
+    assert.equal(await fbCard.locator(".cc-compare").count(), 0, "fallback must not show Today/Change boxes");
+    assert.equal(await fbCard.locator(".cc-size").count(), 0, "fallback must not show guessed size badge");
+    assert.equal(await fbCard.locator(".cc-why").count(), 0, "fallback must not show generic Why line");
+    assert.equal(await fbCard.locator(".cc-pic").count(), 0, "fallback must not show fake picture boxes");
+    const fbText = await fbCard.textContent();
+    assert.doesNotMatch(fbText, /from the room slate/i);
+    assert.doesNotMatch(fbText, /\bseats?\s*\d/i);
+    assert.equal(await fbCard.getByTestId("conf-mark-keep").count(), 1);
+    assert.equal(await fbCard.getByTestId("conf-mark-talk").count(), 1);
+    assert.equal(await fbCard.getByTestId("conf-mark-cut").count(), 1);
+    assert.equal(await fbCard.getByTestId("conf-card-note").count(), 1);
     await page.getByTestId("conf-changes-updating").waitFor();
 
     // Background generate completes and upgrades cards
@@ -524,6 +532,16 @@ test("phone 390×844: single card pager, 44px touch targets, zero horizontal ove
     assert.equal(await page.getByTestId("conf-change-card").count(), 1);
     assert.equal(await page.getByTestId("conf-changes-counter").textContent(), "1 / 4");
     assert.equal(await page.getByTestId("conf-changes-prev").isDisabled(), true);
+
+    // Card 1 and its Keep/Talk/Cut buttons must be completely visible above the fold at 390×844 without scrolling
+    for (const selector of [
+      '[data-testid="conf-mark-keep"]',
+      '[data-testid="conf-mark-talk"]',
+      '[data-testid="conf-mark-cut"]',
+    ]) {
+      const box = await page.locator(selector).first().boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= 844, `Card 1 ${selector} must fit above fold (got y=${box?.y}, bottom=${box ? box.y + box.height : "null"})`);
+    }
 
     await page.getByTestId("conf-changes-next").click();
     assert.equal(await page.getByTestId("conf-change-card").count(), 1);

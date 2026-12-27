@@ -484,6 +484,7 @@ export function ConferenceChanges({
 
   const cards = changes?.cards ?? [];
   const questions = changes?.questions ?? [];
+  const isFallback = changes?.source === "fallback";
 
   const sectionCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -530,12 +531,22 @@ export function ConferenceChanges({
   const secondaryBtn = mock ? "mock-b2" : "cc-btn-secondary";
 
   return (
-    <div className={mock ? "conf-changes is-mock" : "conf-changes is-classic"} data-testid="conf-changes-view">
+    <div
+      className={[
+        "conf-changes",
+        mock ? "is-mock" : "is-classic",
+        isFallback ? "is-fallback" : "",
+      ].filter(Boolean).join(" ")}
+      data-testid="conf-changes-view"
+      data-source={changes?.source || undefined}
+    >
       <div className="cc-topbar">
         <div className="cc-topbar-main">
           <h2 className={mock ? "mock-px cc-heading" : "cc-heading"}>What’s changing</h2>
           <p className="cc-subtitle">
-            Compare today with what the models propose, mark each idea, then start another round or build the Keeps.
+            {isFallback
+              ? "Plain points from the room’s Slate or replies while visual cards aren’t ready. Mark each item, add notes, or Retry."
+              : "Compare today with what the models propose, mark each idea, then start another round or build the Keeps."}
           </p>
         </div>
         <div className="cc-topbar-status">
@@ -666,16 +677,28 @@ export function ConferenceChanges({
                 </div>
               )}
 
-              <div className={isPhone ? "cc-grid is-phone" : "cc-grid"}>
+              <div className={[
+                "cc-grid",
+                isPhone ? "is-phone" : "",
+                isFallback ? "is-fallback" : "",
+              ].filter(Boolean).join(" ")}>
                 {visibleCards.map(card => {
                   const cardMark = marks.cards[card.id]?.mark;
                   const cardNote = marks.cards[card.id]?.note ?? "";
                   const noteFieldKey = `card-note:${card.id}`;
+                  const visibleModelsFor = card.modelsFor.filter(name => !/^seats?\s*\d/i.test(name));
+                  const visibleModelsAgainst = (card.modelsAgainst ?? []).filter(name => !/^seats?\s*\d/i.test(name));
+                  const showPicture = !isFallback && card.picture && !(
+                    card.picture.kind === "swap"
+                    && card.picture.before.trim() === (card.today?.trim() || "Not stated")
+                    && card.picture.after.trim() === card.change.trim()
+                  );
                   return (
                     <article
                       key={card.id}
                       className={[
                         "cc-card",
+                        isFallback ? "is-fallback" : "",
                         card.split ? "is-split" : "",
                         cardMark ? `is-mark-${cardMark}` : "",
                       ].filter(Boolean).join(" ")}
@@ -683,6 +706,7 @@ export function ConferenceChanges({
                       data-card-id={card.id}
                       data-mark={cardMark || undefined}
                       data-split={card.split ? "true" : undefined}
+                      data-fallback={isFallback ? "true" : undefined}
                     >
                       <header className="cc-card-head">
                         <div className="cc-card-tags">
@@ -691,53 +715,57 @@ export function ConferenceChanges({
                             <span className="cc-tag-split" data-testid="conf-change-split-badge">Split</span>
                           )}
                         </div>
-                        <span className="cc-size" data-size={card.size} title={`Rough size: ${card.size}`}>
-                          {card.size}
-                        </span>
+                        {!isFallback && card.size && (
+                          <span className="cc-size" data-size={card.size} title={`Rough size: ${card.size}`}>
+                            {card.size}
+                          </span>
+                        )}
                       </header>
 
                       <h3 className="cc-card-title">{card.title}</h3>
 
-                      {card.picture && !(
-                        card.picture.kind === "swap"
-                        && card.picture.before.trim() === (card.today?.trim() || "Not stated")
-                        && card.picture.after.trim() === card.change.trim()
-                      ) && (
+                      {showPicture && card.picture && (
                         <ChangePictureView roomId={room.id} cardTitle={card.title} picture={card.picture} />
                       )}
 
-                      <div className="cc-compare">
-                        <div className="cc-compare-cell">
-                          <span className="cc-label">Today</span>
-                          <p className="cc-compare-text">{card.today?.trim() ? card.today : "Not stated"}</p>
+                      {isFallback ? (
+                        card.change.trim() && card.change.trim().toLowerCase() !== card.title.trim().toLowerCase() && (
+                          <p className="cc-fallback-text">{card.change}</p>
+                        )
+                      ) : (
+                        <div className="cc-compare">
+                          <div className="cc-compare-cell">
+                            <span className="cc-label">Today</span>
+                            <p className="cc-compare-text">{card.today?.trim() ? card.today : "Not stated"}</p>
+                          </div>
+                          <div className="cc-compare-cell is-change">
+                            <span className="cc-label">What would change</span>
+                            <p className="cc-compare-text">{card.change}</p>
+                          </div>
                         </div>
-                        <div className="cc-compare-cell is-change">
-                          <span className="cc-label">What would change</span>
-                          <p className="cc-compare-text">{card.change}</p>
-                        </div>
-                      </div>
+                      )}
 
-                      {card.why && (
+                      {!isFallback && card.why && (
                         <p className="cc-why">
                           <span className="cc-why-label">Why: </span>
                           {card.why}
                         </p>
                       )}
 
-                      {(card.modelsFor.length > 0 || (card.modelsAgainst?.length ?? 0) > 0) && (
+                      {(visibleModelsFor.length > 0 || visibleModelsAgainst.length > 0) && (
                         <div className="cc-models">
-                          {card.modelsFor.length > 0 && (
+                          {visibleModelsFor.length > 0 && (
                             <div className="cc-model-group">
-                              <span className="cc-model-label">For:</span>
-                              {card.modelsFor.map((name, idx) => (
+                              <span className="cc-model-label">{isFallback ? "Mentioned:" : "For:"}</span>
+                              {visibleModelsFor.map((name, idx) => (
                                 <span key={`${name}-${idx}`} className="cc-model-chip is-for">{name}</span>
                               ))}
                             </div>
                           )}
-                          {card.modelsAgainst && card.modelsAgainst.length > 0 && (
+                          {visibleModelsAgainst.length > 0 && (
                             <div className="cc-model-group">
                               <span className="cc-model-label">Against:</span>
-                              {card.modelsAgainst.map((name, idx) => (
+                              {visibleModelsAgainst.map((name, idx) => (
                                 <span key={`${name}-${idx}`} className="cc-model-chip is-against">{name}</span>
                               ))}
                             </div>

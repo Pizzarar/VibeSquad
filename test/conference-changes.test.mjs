@@ -274,10 +274,16 @@ test("bad JSON, extractor error, and timeout fall back cleanly to Slate points a
   assert.equal(badJson.changes.marks.cards[firstCardId].mark, "keep");
   assert.equal(badJson.changes.marks.questions[firstQId].choice, "Yes");
 
-  // Disagreement card preserved as split.
+  // Disagreement card preserved as split, honest fallback omits today/why/size/picture and seat numbers.
   const splitCard = badJson.changes.cards.find(c => c.split === true);
   assert.ok(splitCard);
-  assert.equal(splitCard.picture.kind, "split");
+  assert.equal(splitCard.today, undefined);
+  assert.equal(splitCard.why, undefined);
+  assert.equal(splitCard.size, undefined);
+  assert.equal(splitCard.picture, undefined);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.cards), /from the room slate/i);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.cards), /\bseats?\s*\d/i);
+  assert.doesNotMatch(JSON.stringify(badJson.changes.questions), /\bseats?\s*\d/i);
 
   // 2. Extractor throw fallback.
   opts.runExtractor = async () => { throw new Error("network down"); };
@@ -334,18 +340,18 @@ test("buildFallbackChanges uses completed replies when Slate is empty and never 
     rounds: [],
   });
   assert.equal(seatPrefixedSplits.cards.length, 2);
-  assert.deepEqual(seatPrefixedSplits.cards[0].picture, {
-    kind: "split",
-    leftLabel: "View A",
-    leftText: "Automation inherited through departing masters",
-    rightLabel: "View B",
-    rightText: "mechanical restoration independent of departure.",
-  });
-  assert.deepEqual(seatPrefixedSplits.cards[1].picture, {
-    kind: "swap",
-    before: "Not stated",
-    after: "Whether administrative exclusion sufficiently explains physical confinement.",
-  });
+  for (const card of seatPrefixedSplits.cards) {
+    assert.equal(card.split, true);
+    assert.equal(card.today, undefined);
+    assert.equal(card.why, undefined);
+    assert.equal(card.size, undefined);
+    assert.equal(card.picture, undefined);
+    assert.doesNotMatch(card.title, /\bseats?\s*\d/i);
+    assert.doesNotMatch(card.change, /\bseats?\s*\d/i);
+    assert.doesNotMatch(card.modelsFor.join(" "), /\bseats?\s*\d/i);
+  }
+  assert.match(seatPrefixedSplits.cards[0].change, /^Automation inherited through departing masters/);
+  assert.match(seatPrefixedSplits.cards[1].change, /^Whether administrative exclusion sufficiently explains physical confinement\./);
 });
 
 test("marks persist across service reload and reject invalid inputs or prototype keys", async () => {

@@ -22,14 +22,14 @@ export type ChangeCard = {
   id: string;
   section: string;
   title: string;
-  today: string;
+  today?: string;
   change: string;
-  why: string;
-  size: ChangeSize;
+  why?: string;
+  size?: ChangeSize;
   modelsFor: string[];
   modelsAgainst?: string[];
   split?: boolean;
-  picture: ChangePicture;
+  picture?: ChangePicture;
 };
 
 export type ChangeQuestion = {
@@ -50,6 +50,7 @@ export type RoomChangesState = {
   roundId: string | null;
   generatedAt: string;
   source: "model" | "fallback";
+  extractorModel?: string;
   error?: string;
   cards: ChangeCard[];
   questions: ChangeQuestion[];
