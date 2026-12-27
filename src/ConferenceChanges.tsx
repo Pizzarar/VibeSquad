@@ -298,10 +298,6 @@ function replaceRoomConflictDrafts(roomId: string, next: Map<string, SaveChangeM
   else roomConflictDrafts.set(roomId, new Map(next));
 }
 
-function clearRoomConflictDrafts(roomId: string): void {
-  roomConflictDrafts.delete(roomId);
-}
-
 function enqueueRoomSave(roomId: string, fn: () => Promise<void>): Promise<void> {
   const prev = roomSaveQueue.get(roomId) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
@@ -534,6 +530,7 @@ export function ConferenceChanges({
   const [loadError, setLoadError] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState("");
+  const [inFlightCount, setInFlightCount] = useState(0);
   const [conflictDrafts, setConflictDrafts] = useState<Array<[string, SaveChangeMarksInput]>>(() =>
     Array.from(roomConflictDrafts.get(room.id)?.entries() ?? []),
   );
@@ -550,11 +547,45 @@ export function ConferenceChanges({
   const changesRef = useRef<RoomChangesState | null>(null);
   const marksRef = useRef<OwnerChangeMarks>(EMPTY_MARKS);
   const mountedRef = useRef(true);
-  const inFlightSaveCountRef = useRef(0);
+  const inFlightSavesRef = useRef<Map<string, number>>(new Map());
   const failedKeysRef = useRef<Map<string, string>>(new Map());
   const failedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
+
+  const syncInFlightCount = (roomId = roomIdRef.current): number => {
+    let total = 0;
+    for (const count of inFlightSavesRef.current.values()) total += count;
+    if (mountedRef.current && roomIdRef.current === roomId) {
+      setInFlightCount(total);
+    }
+    return total;
+  };
+
+  const addInFlightSave = (fieldKey: string, roomId = roomIdRef.current): number => {
+    inFlightSavesRef.current.set(fieldKey, (inFlightSavesRef.current.get(fieldKey) ?? 0) + 1);
+    return syncInFlightCount(roomId);
+  };
+
+  const removeInFlightSave = (fieldKey: string, roomId = roomIdRef.current): number => {
+    const next = (inFlightSavesRef.current.get(fieldKey) ?? 0) - 1;
+    if (next <= 0) inFlightSavesRef.current.delete(fieldKey);
+    else inFlightSavesRef.current.set(fieldKey, next);
+    return syncInFlightCount(roomId);
+  };
+
+  const settleSaveState = (activeRoomId: string, remainingInFlight: number, didSucceed = false) => {
+    if (failedKeysRef.current.size > 0) {
+      setSaveState("error");
+      setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
+    } else if ((roomConflictDrafts.get(activeRoomId)?.size ?? 0) > 0) {
+      setSaveState("error");
+      setSaveError(CONFLICT_DRAFT_MESSAGE);
+    } else if (remainingInFlight === 0 && timersRef.current.size === 0) {
+      setSaveState(didSucceed ? "saved" : "idle");
+      if (!didSucceed) setSaveError("");
+    }
+  };
 
   const syncConflictDrafts = (roomId = roomIdRef.current) => {
     if (mountedRef.current && roomIdRef.current === roomId) {
@@ -735,7 +766,8 @@ export function ConferenceChanges({
     dirtyPatchesRef.current.clear();
     recoveryPollRef.current = false;
     setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
-    inFlightSaveCountRef.current = 0;
+    inFlightSavesRef.current.clear();
+    setInFlightCount(0);
     return () => {
       mountedRef.current = false;
       for (const timer of timersRef.current.values()) clearTimeout(timer);
@@ -798,7 +830,7 @@ export function ConferenceChanges({
     if (roomConflictDrafts.get(activeRoomId)?.has(fieldKey)) {
       getRoomConflictDrafts(activeRoomId).set(fieldKey, patch);
     }
-    inFlightSaveCountRef.current += 1;
+    addInFlightSave(fieldKey, activeRoomId);
     setSaveState("saving");
     setSaveError("");
     const seqMap = getRoomFieldSeq(activeRoomId);
@@ -814,7 +846,8 @@ export function ConferenceChanges({
       // edits just because the view unmounted while they waited in roomSaveQueue.
       if (seqMap.get(fieldKey) !== seq) {
         if (mountedRef.current && roomIdRef.current === activeRoomId) {
-          inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+          const remaining = removeInFlightSave(fieldKey, activeRoomId);
+          settleSaveState(activeRoomId, remaining, false);
         }
         return;
       }
@@ -824,17 +857,21 @@ export function ConferenceChanges({
           deleteRoomConflictDraft(activeRoomId, fieldKey);
         }
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
-        inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
-        // Ignore stale outcomes so an older save can never clobber a newer edit.
-        if (seqMap.get(fieldKey) !== seq) return;
-        dirtyPatchesRef.current.delete(fieldKey);
-        syncConflictDrafts(activeRoomId);
+        const remaining = removeInFlightSave(fieldKey, activeRoomId);
+        // Always record the server's persisted patch on 200, even if seq shifted while in flight.
         if (changesRef.current) {
           changesRef.current = {
             ...changesRef.current,
             marks: applyMarkPatch(normalizeServerMarks(changesRef.current.marks), patch),
           };
         }
+        // Ignore stale UI outcomes so an older save can never clobber a newer edit.
+        if (seqMap.get(fieldKey) !== seq) {
+          settleSaveState(activeRoomId, remaining, true);
+          return;
+        }
+        dirtyPatchesRef.current.delete(fieldKey);
+        syncConflictDrafts(activeRoomId);
         const sentText = "note" in patch && typeof patch.note === "string"
           ? patch.note
           : "answer" in patch && typeof patch.answer === "string"
@@ -847,15 +884,7 @@ export function ConferenceChanges({
         }
         failedKeysRef.current.delete(fieldKey);
         failedPatchesRef.current.delete(fieldKey);
-        if (failedKeysRef.current.size > 0) {
-          setSaveState("error");
-          setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
-        } else if ((roomConflictDrafts.get(activeRoomId)?.size ?? 0) > 0) {
-          setSaveState("error");
-          setSaveError(CONFLICT_DRAFT_MESSAGE);
-        } else if (inFlightSaveCountRef.current === 0 && timersRef.current.size === 0) {
-          setSaveState("saved");
-        }
+        settleSaveState(activeRoomId, remaining, true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof ConferenceRequestError && err.status === 409 && err.data?.changes && typeof err.data.changes === "object") {
@@ -865,8 +894,9 @@ export function ConferenceChanges({
             saveUnmountedConflictDraft(activeRoomId, fieldKey, patch, seq, seqMap, serverChanges, changesRef.current);
             return;
           }
-          inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+          const remaining = removeInFlightSave(fieldKey, activeRoomId);
           if (isStaleEdit && isSameCardsRevisionAndFingerprints(serverChanges, changesRef.current)) {
+            settleSaveState(activeRoomId, remaining, false);
             return;
           }
           applyServerState(serverChanges, { message: msg, fieldKey, seq, patch });
@@ -876,8 +906,11 @@ export function ConferenceChanges({
           saveUnmountedTransientDraft(activeRoomId, fieldKey, patch, seq, seqMap);
           return;
         }
-        inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
-        if (seqMap.get(fieldKey) !== seq) return;
+        const remaining = removeInFlightSave(fieldKey, activeRoomId);
+        if (seqMap.get(fieldKey) !== seq) {
+          settleSaveState(activeRoomId, remaining, false);
+          return;
+        }
         failedKeysRef.current.set(fieldKey, msg);
         failedPatchesRef.current.set(fieldKey, { patch, seq });
         setSaveState("error");
@@ -954,7 +987,7 @@ export function ConferenceChanges({
   function savePreservedChanges() {
     const activeRoomId = roomIdRef.current;
     const drafts = roomConflictDrafts.get(activeRoomId);
-    if (locked || !editsAllowed || !drafts || drafts.size === 0) return;
+    if (locked || !editsAllowed || inFlightSavesRef.current.size > 0 || !drafts || drafts.size === 0) return;
     const keys = Array.from(drafts.keys());
     const currentMarks = marksRef.current;
     const currentChanges = changesRef.current;
@@ -974,6 +1007,7 @@ export function ConferenceChanges({
     const drafts = roomConflictDrafts.get(activeRoomId);
     if (!drafts || drafts.size === 0) return;
     const discardedKeys = Array.from(drafts.keys());
+    if (discardedKeys.some(fieldKey => inFlightSavesRef.current.has(fieldKey))) return;
     const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
     const serverMarks = normalizeServerMarks(changesRef.current?.marks);
@@ -1022,7 +1056,7 @@ export function ConferenceChanges({
     if (failedKeysRef.current.size > 0) {
       setSaveState("error");
       setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
-    } else if (inFlightSaveCountRef.current > 0 || timersRef.current.size > 0) {
+    } else if (inFlightSavesRef.current.size > 0 || timersRef.current.size > 0) {
       setSaveState("saving");
       setSaveError("");
     } else {
@@ -1320,6 +1354,7 @@ export function ConferenceChanges({
     return { applicableDrafts: applicable, orphanedDrafts: orphaned };
   }, [conflictDrafts, changes]);
   const totalBannerDraftCount = applicableDrafts.length + orphanedDrafts.length;
+  const hasInFlightSaves = inFlightCount > 0;
 
   const secondaryBtn = mock ? "mock-b2" : "cc-btn-secondary";
 
@@ -1392,7 +1427,8 @@ export function ConferenceChanges({
                 type="button"
                 className={secondaryBtn}
                 data-testid="conf-changes-save-preserved"
-                disabled={editsLocked}
+                disabled={editsLocked || hasInFlightSaves}
+                onMouseDown={e => e.preventDefault()}
                 onClick={savePreservedChanges}
               >
                 Save preserved changes
@@ -1402,7 +1438,7 @@ export function ConferenceChanges({
               type="button"
               className={secondaryBtn}
               data-testid="conf-changes-discard-preserved"
-              disabled={saveState === "saving"}
+              disabled={hasInFlightSaves || saveState === "saving"}
               onClick={discardPreservedChanges}
             >
               Discard

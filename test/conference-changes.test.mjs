@@ -2796,3 +2796,124 @@ test("Conf76 M2: unfold soft Markdown line breaks within paragraphs while preser
   assert.equal(parsed.cards[9].today, "Table follows");
   assert.equal(parsed.cards[10].today, "Code line one");
 });
+
+test("Conf80 M1: preserve indented code blocks and GFM pipe tables without leading pipe in quote normalization", () => {
+  const room = {
+    title: "Code And Pipe Table Grounding",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d1",
+        name: "notes.md",
+        enabled: true,
+        text: [
+          "    Code line one",
+          "    Code line two.",
+          "",
+          "The camp is open",
+          "only during drills.",
+          "",
+          "Area | Today",
+          "--- | ---",
+          "Camp | The camp starts locked.",
+          "The camp is closed | Verified",
+          "Guard | Open only during drills. | Verified",
+          "",
+          "Summary line after table.",
+          "",
+          "    Indented after blank one",
+          "    Indented after blank two.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Table",
+        title: "Full GFM table row without leading pipe matches",
+        today: "Camp | The camp starts locked.",
+        todayQuote: "Camp | The camp starts locked.",
+        change: "Unlock after briefing.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "Second cell of GFM table row without leading pipe matches",
+        today: "The camp starts locked.",
+        todayQuote: "The camp starts locked.",
+        change: "Unlock after briefing.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "First cell of GFM table row without leading pipe matches",
+        today: "The camp is closed",
+        todayQuote: "The camp is closed",
+        change: "Open at dawn.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Table",
+        title: "Stripped qualifier inside table cell rejected",
+        today: "Open only during drills.",
+        todayQuote: "Open only during",
+        change: "Always open.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Indented code lines at start of doc do not fold",
+        today: "Code line one Code line two.",
+        todayQuote: "Code line one Code line two.",
+        change: "Keep separate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Indented code lines after blank line do not fold",
+        today: "Indented after blank one Indented after blank two.",
+        todayQuote: "Indented after blank one Indented after blank two.",
+        change: "Keep separate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Code",
+        title: "Single indented code line still matches",
+        today: "Code line one",
+        todayQuote: "Code line one",
+        change: "Keep it.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Ordinary soft-wrapped paragraph still unfolds",
+        today: "The camp is open only during drills.",
+        todayQuote: "The camp is open only during drills.",
+        change: "Open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Stripped prefix across soft wrap still rejected",
+        today: "The camp is open",
+        todayQuote: "The camp is open",
+        change: "Open permanently.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Camp | The camp starts locked.");
+  assert.equal(parsed.cards[1].today, "The camp starts locked.");
+  assert.equal(parsed.cards[2].today, "The camp is closed");
+  assert.equal(parsed.cards[3].today, "Not stated");
+  assert.equal(parsed.cards[4].today, "Not stated");
+  assert.equal(parsed.cards[5].today, "Not stated");
+  assert.equal(parsed.cards[6].today, "Code line one");
+  assert.equal(parsed.cards[7].today, "The camp is open only during drills.");
+  assert.equal(parsed.cards[8].today, "Not stated");
+});

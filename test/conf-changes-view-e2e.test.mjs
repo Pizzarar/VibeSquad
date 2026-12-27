@@ -3520,3 +3520,122 @@ test("Conf76 H1: Discard clears only conflict banner drafts and preserves separa
     await ctx.close();
   }
 });
+
+test("Conf80 H1: Discard stays disabled while second preserved save is in flight after first 503", { timeout: 60_000 }, async () => {
+  let serverMarks = { cards: {}, questions: {} };
+  let phase = "setup";
+  let releaseSecondPatch;
+  const secondPatchGate = new Promise(resolve => { releaseSecondPatch = resolve; });
+  let markSecondPatchStarted;
+  const secondPatchStarted = new Promise(resolve => { markSecondPatchStarted = resolve; });
+  let savePreservedCalls = 0;
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (phase === "setup") {
+          if ("roomNote" in body) {
+            return route.fulfill({ status: 503, json: { ok: false, error: "Room note unavailable" } });
+          }
+          if (body.cardId === "card-camp") {
+            const updated = makeModelChanges(serverMarks);
+            updated.cards[0].change = "Updated proposal after regeneration.";
+            updated.cards[0].fingerprint = "fp-card-camp-v2";
+            return route.fulfill({
+              status: 409,
+              json: { ok: false, error: "Cards changed after you loaded them.", changes: updated },
+            });
+          }
+        }
+        savePreservedCalls += 1;
+        if ("roomNote" in body) {
+          return route.fulfill({ status: 503, json: { ok: false, error: "First save failed" } });
+        }
+        if (body.cardId === "card-camp") {
+          markSecondPatchStarted();
+          await secondPatchGate;
+          serverMarks = applyServerPatch(serverMarks, body);
+          return route.fulfill({ json: { ok: true, marks: serverMarks } });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    const roomNote = page.getByTestId("conf-changes-room-note");
+    await campCard.waitFor();
+
+    // Create two preserved applicable drafts: room-note (failed 503) + card-mark:card-camp (409).
+    await roomNote.fill("failed room note draft");
+    await roomNote.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Room note unavailable"));
+
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Updated proposal after regeneration."));
+    const banner = page.getByTestId("conf-changes-conflict-banner");
+    assert.match(await banner.textContent(), /2 pending changes/);
+
+    // Now click Save preserved changes: room-note returns 503 immediately while card-mark stays held open.
+    phase = "saving-preserved";
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await secondPatchStarted;
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("First save failed"));
+
+    // Discard and Save preserved changes must stay disabled while the second PATCH is still in flight.
+    assert.equal(await page.getByTestId("conf-changes-discard-preserved").isDisabled(), true);
+    assert.equal(await page.getByTestId("conf-changes-save-preserved").isDisabled(), true);
+    assert.equal(savePreservedCalls, 2);
+
+    // Let the second PATCH succeed with 200.
+    releaseSecondPatch();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="conf-changes-discard-preserved"]');
+      return btn && !btn.disabled;
+    });
+
+    // Saved mark stays pressed, status is not stuck at "Saving…", and only the failed draft remains.
+    assert.equal(await campCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+    const statusAfterSettle = (await page.getByTestId("conf-changes-save-status").textContent()) ?? "";
+    assert.doesNotMatch(statusAfterSettle, /Saving/);
+    assert.match(statusAfterSettle, /First save failed/);
+    assert.match(await banner.textContent(), /1 pending change/);
+
+    // Clicking Discard drops only the remaining failed room note and preserves the saved Keep mark.
+    await page.getByTestId("conf-changes-discard-preserved").click();
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(await roomNote.inputValue(), "");
+    assert.equal(await campCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+    assert.equal(await page.getByTestId("conf-changes-save-status").count(), 0);
+  } finally {
+    await ctx.close();
+  }
+});

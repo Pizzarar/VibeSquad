@@ -478,24 +478,34 @@ function normQuote(value, maxLen = MAX_FIELD_LEN) {
 const BLOCK_LINE_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*•](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|\|)/;
 const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const TABLE_ROW_START_RE = /^[ ]{0,3}\|/;
+const GFM_TABLE_DELIMITER_RE = /^[ ]{0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$/;
 const HARD_BREAK_END_RE = /(?:[ ]{2,}|(?<!\\)(?:\\\\)*\\)$/;
 
 function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
-  const cleaned = plainText(String(value ?? ""), maxLen)
+  const sanitized = String(value ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "");
+  const cleaned = trimMarkdownEdges(clipSurrogateSafe(trimMarkdownEdges(sanitized), maxLen))
     .toLowerCase()
     .replace(/[“”„‟]/g, '"')
     .replace(/[’‘]/g, "'");
   const lines = cleaned.split("\n");
   const out = [];
   let fence = null;
+  let inIndentedCode = false;
+  let inTable = false;
   let prevRaw = "";
   let prevCanContinue = false;
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const nextLine = i + 1 < lines.length ? lines[i + 1] : "";
     const trimmed = rawLine.replace(/[ \t]+/g, " ").trim();
     if (fence) {
       out.push(trimmed);
       if (isFenceClose(rawLine, fence)) fence = null;
+      inIndentedCode = false;
+      inTable = false;
       prevRaw = rawLine;
       prevCanContinue = false;
       continue;
@@ -505,21 +515,59 @@ function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
       const m = FENCE_OPEN_RE.exec(rawLine);
       fence = { char: m[1][0], len: m[1].length };
       out.push(trimmed);
+      inIndentedCode = false;
+      inTable = false;
       prevRaw = rawLine;
       prevCanContinue = false;
       continue;
     }
 
-    const isBlockStart =
+    if (trimmed === "") {
+      out.push(trimmed);
+      inIndentedCode = false;
+      inTable = false;
+      prevRaw = rawLine;
+      prevCanContinue = false;
+      continue;
+    }
+
+    const isIndented = INDENTED_CODE_LINE_RE.test(rawLine);
+    if (isIndented && (inIndentedCode || !prevCanContinue)) {
+      out.push(trimmed);
+      inIndentedCode = true;
+      inTable = false;
+      prevRaw = rawLine;
+      prevCanContinue = false;
+      continue;
+    }
+    inIndentedCode = false;
+
+    const isOtherBlockStart =
       Boolean(parseAtxHeading(rawLine))
       || SETEXT_UNDERLINE_RE.test(rawLine)
       || THEMATIC_BREAK_RE.test(rawLine)
       || BLOCK_LINE_START_RE.test(rawLine);
 
+    const isTableDelimiter = GFM_TABLE_DELIMITER_RE.test(rawLine);
+    const isTableHeader = !inTable && !isOtherBlockStart && rawLine.includes("|") && GFM_TABLE_DELIMITER_RE.test(nextLine);
+    const isTableLine =
+      TABLE_ROW_START_RE.test(rawLine)
+      || isTableDelimiter
+      || isTableHeader
+      || (inTable && !isOtherBlockStart && rawLine.includes("|"));
+
+    if (isTableLine) {
+      out.push(trimmed);
+      inTable = inTable || isTableHeader || isTableDelimiter;
+      prevRaw = rawLine;
+      prevCanContinue = false;
+      continue;
+    }
+    inTable = false;
+
     if (
       prevCanContinue
-      && trimmed !== ""
-      && !isBlockStart
+      && !isOtherBlockStart
       && !HARD_BREAK_END_RE.test(prevRaw)
     ) {
       out[out.length - 1] = `${out[out.length - 1]} ${trimmed}`;
@@ -528,11 +576,9 @@ function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
     }
 
     const prevPreventsContinue =
-      trimmed === ""
-      || Boolean(parseAtxHeading(rawLine))
+      Boolean(parseAtxHeading(rawLine))
       || SETEXT_UNDERLINE_RE.test(rawLine)
-      || THEMATIC_BREAK_RE.test(rawLine)
-      || TABLE_ROW_START_RE.test(rawLine);
+      || THEMATIC_BREAK_RE.test(rawLine);
     prevRaw = rawLine;
     prevCanContinue = !prevPreventsContinue;
   }
@@ -553,16 +599,18 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
       || packetNorm[idx - 1] === "\n"
       || /[.!?][ \t]+$/.test(lineBefore)
       || /^[ \t]*(?:[-*•]+|\d+[.)])[ \t]+$/.test(lineBefore)
-      || /^[ ]{0,3}(#{1,6})[ \t]+$/.test(lineBefore);
+      || /^[ ]{0,3}(#{1,6})[ \t]+$/.test(lineBefore)
+      || /\|[ \t]*$/.test(lineBefore);
     const endIdx = idx + qNorm.length;
     const afterChar = endIdx < packetNorm.length ? packetNorm[endIdx] : "";
     const afterNextChar = endIdx + 1 < packetNorm.length ? packetNorm[endIdx + 1] : "";
     const isSentenceEndBoundary =
       /[.!?]/.test(afterChar)
       && (afterNextChar === "" || afterNextChar === "\n" || /[ \t]/.test(afterNextChar));
+    const isPipeBoundary = /^[ \t]*\|/.test(packetNorm.slice(endIdx));
     const validEnd = /[.!?]$/.test(qNorm)
       ? (afterChar === "" || afterChar === "\n" || /[ \t]/.test(afterChar))
-      : (afterChar === "" || afterChar === "\n" || isSentenceEndBoundary);
+      : (afterChar === "" || afterChar === "\n" || isSentenceEndBoundary || isPipeBoundary);
     if (validStart && validEnd) return true;
     from = idx + 1;
   }
@@ -722,7 +770,7 @@ function stripProposalSlateSections(rawSlate) {
     if (skipLevel > 0) continue;
     kept.push(sec.lines.join("\n"));
   }
-  return kept.join("\n").trim();
+  return trimMarkdownEdges(kept.join("\n"));
 }
 
 export function hasStructuredSourceContent(room) {
