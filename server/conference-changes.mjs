@@ -1638,9 +1638,11 @@ export function buildChangesPacketWithBaseline(room) {
   if (packetText.length > MAX_EXTRACTOR_PACKET_CHARS) {
     packetText = clipSurrogateSafe(packetText, MAX_EXTRACTOR_PACKET_CHARS);
   }
-  const baselineParts = (priorityPieces.length === 0 && docs.length === 0)
-    ? (emittedSlateBaseline ? [emittedSlateBaseline] : [])
-    : [...priorityBaselineParts, ...docBaselineParts];
+  const baselineParts = [
+    ...priorityBaselineParts,
+    ...(emittedSlateBaseline ? [emittedSlateBaseline] : []),
+    ...docBaselineParts,
+  ];
   return {
     packetText,
     baselineParts,
@@ -1715,7 +1717,7 @@ function seatAuthBackend(seat, localRoutes = LOCAL_MODEL_ROUTES) {
   if (!seat || typeof seat !== "object") return "";
   const provider = typeof seat.provider === "string" ? seat.provider.trim().toLowerCase() : "";
   const model = typeof seat.model === "string" ? seat.model.trim() : "";
-  if (!provider && !model) return "";
+  if (!provider || !model) return "";
   const routes = localRoutes && typeof localRoutes === "object" ? localRoutes : LOCAL_MODEL_ROUTES;
   const localRoute = model ? localRouteOf(model, routes) : null;
   if (localRoute) return `local:${localRoute.id}`;
@@ -1776,8 +1778,26 @@ export async function extractRoomChanges(room, opts = {}) {
   let onAbort;
 
   try {
+    if (signal.aborted) {
+      return buildFallbackChanges(
+        room,
+        timer.signal.aborted
+          ? `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`
+          : "card extraction cancelled",
+      );
+    }
     const cancelled = new Promise(resolve => {
-      onAbort = () => resolve({ ok: false, timedOut: true, error: `card extraction timed out after ${Math.round(timeoutMs / 1000)}s` });
+      onAbort = () => {
+        const timedOut = timer.signal.aborted;
+        resolve({
+          ok: false,
+          timedOut,
+          cancelled: !timedOut,
+          error: timedOut
+            ? `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`
+            : "card extraction cancelled",
+        });
+      };
       signal.addEventListener("abort", onAbort, { once: true });
     });
 
@@ -1790,17 +1810,46 @@ export async function extractRoomChanges(room, opts = {}) {
       ]);
     } else {
       const capOpts = council.withLastQuota(opts.capOpts);
-      await council.warmGuestSeats(capOpts);
+      const warm = typeof opts.warmGuestSeats === "function" ? opts.warmGuestSeats : council.warmGuestSeats;
+      const warmPromise = Promise.resolve().then(() => warm(capOpts));
+      warmPromise.catch(() => {});
+      await Promise.race([cancelled, warmPromise]);
       if (signal.aborted) {
-        return buildFallbackChanges(room, `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`);
+        return buildFallbackChanges(
+          room,
+          timer.signal.aborted
+            ? `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`
+            : "card extraction cancelled",
+        );
       }
-      seat = pickExtractorSeat(room, capOpts);
+      const liveRoom = typeof opts.getLiveRoom === "function" ? opts.getLiveRoom() : room;
+      if (!liveRoom) {
+        return buildFallbackChanges(room, "room no longer exists for card extraction");
+      }
+      if (typeof opts.getLiveRoom === "function") {
+        const liveHasRunningRound = Array.isArray(liveRoom.rounds) && liveRoom.rounds.some(r => r?.status === "running");
+        if (liveHasRunningRound) {
+          return buildFallbackChanges(liveRoom, "round in progress");
+        }
+        if (typeof opts.getSourceRevision === "function" && typeof opts.expectedRevision === "string") {
+          if (opts.getSourceRevision(liveRoom) !== opts.expectedRevision) {
+            return buildFallbackChanges(liveRoom, "room changed before card extraction");
+          }
+        }
+      }
+      seat = pickExtractorSeat(liveRoom, capOpts);
       if (!seat) {
-        return buildFallbackChanges(room, "no available model for card extraction");
+        return buildFallbackChanges(liveRoom, "no available model for card extraction");
       }
-      const run = council.guestRunFor?.(seat);
+      const localRoutes = capOpts?.localRoutes && typeof capOpts.localRoutes === "object" ? capOpts.localRoutes : LOCAL_MODEL_ROUTES;
+      const authorizedNow = authorizedBackendsForRoom(liveRoom, localRoutes);
+      const seatBackend = seatAuthBackend(seat, localRoutes);
+      if (!seatBackend || !authorizedNow.has(seatBackend)) {
+        return buildFallbackChanges(liveRoom, "no available model for card extraction");
+      }
+      const run = typeof opts.guestRunFor === "function" ? opts.guestRunFor(seat) : council.guestRunFor?.(seat);
       if (typeof run !== "function") {
-        return buildFallbackChanges(room, "guest runner unavailable");
+        return buildFallbackChanges(liveRoom, "guest runner unavailable");
       }
       rawResult = await Promise.race([
         cancelled,
@@ -1811,14 +1860,17 @@ export async function extractRoomChanges(room, opts = {}) {
           signal,
           baseHome: opts.baseHome,
           capOpts,
-          teamId: room?.squad,
-          laneId: room?.squad,
+          teamId: liveRoom?.squad,
+          laneId: liveRoom?.squad,
         }),
       ]);
     }
 
     if (timer.signal.aborted || rawResult?.timedOut) {
       return buildFallbackChanges(room, rawResult?.error || `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    if (rawResult?.cancelled) {
+      return buildFallbackChanges(room, rawResult.error || "card extraction cancelled");
     }
 
     let rawText;

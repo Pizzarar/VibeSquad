@@ -488,6 +488,7 @@ const withRelay = room => running(room) ? { ...room, relayActive: controllers.ha
 export const INTERRUPTED_LABEL = "interrupted by restart";
 const controllers = new Map(); // keyed by server-generated round UUID
 const inFlightChanges = new Map(); // keyed by `${file}:${roomId}::${sourceRevision}` so per-request services share state
+const inFlightChangesControllers = new Map(); // keyed by `${file}:${roomId}` -> Map<jobKey, AbortController>
 
 function graduateLabel(value) {
   return clean(value, 200).replace(/[\p{Cc}\p{Zl}\p{Zp}`]+/gu, " ").trim().slice(0, 120);
@@ -627,6 +628,42 @@ export function createConferenceRoom(opts = {}) {
     return true;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
+  const roomJobsKey = id => `${file}:${id}`;
+  const trackChangesController = (id, key, controller) => {
+    const rk = roomJobsKey(id);
+    let jobs = inFlightChangesControllers.get(rk);
+    if (!jobs) {
+      jobs = new Map();
+      inFlightChangesControllers.set(rk, jobs);
+    }
+    jobs.set(key, controller);
+  };
+  const untrackChangesController = (id, key, controller) => {
+    const rk = roomJobsKey(id);
+    const jobs = inFlightChangesControllers.get(rk);
+    if (!jobs) return;
+    if (jobs.get(key) === controller) jobs.delete(key);
+    if (!jobs.size) inFlightChangesControllers.delete(rk);
+  };
+  const abortInFlightChanges = (id, keepRevision = null) => {
+    const jobs = inFlightChangesControllers.get(roomJobsKey(id));
+    if (!jobs) return;
+    const keepKey = keepRevision === null ? null : changesJobKey(id, keepRevision);
+    for (const [key, controller] of jobs) {
+      if (keepKey !== null && key === keepKey) continue;
+      if (inFlightChanges.has(key)) inFlightChanges.delete(key);
+      if (!controller.signal.aborted) controller.abort();
+    }
+  };
+  const currentChangesForRoom = current => {
+    const currentRev = roomSourceRevision(current);
+    const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
+    const savedRoundId = savedSourceRoundId(current.changes);
+    const isCurrentFinal = Boolean(current.changes && matchesRoomSourceRevision(current.changes.sourceRevision, current, currentRev) && savedRoundId === currentRoundId);
+    return isCurrentFinal
+      ? { ...withCardFingerprints(current.changes), final: true }
+      : { ...buildFallbackChanges(current), sourceRevision: currentRev, sourceRoundId: currentRoundId, final: false };
+  };
   const shouldGenerateChangesForRoom = (id, room) => {
     if (!hasStructuredSourceContent(room)) return false;
     if (Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running")) return false;
@@ -699,7 +736,7 @@ export function createConferenceRoom(opts = {}) {
   async function patch(id, input) {
     const capOpts = council.withLastQuota(opts.capOpts);
     if (input.lineup !== undefined) await council.warmGuestSeats(capOpts);
-    return write(rooms => {
+    const updated = await write(rooms => {
       const room = roomById(rooms, id);
       if (running(room) && ["lineup", "finalizer", "slate", "docs", "draftPitch"].some(k => input[k] !== undefined)) {
         throw new RoomError(409, "round in progress");
@@ -708,6 +745,10 @@ export function createConferenceRoom(opts = {}) {
       edit(room, input, capOpts);
       return room;
     });
+    if (input.lineup !== undefined) {
+      abortInFlightChanges(id, roomSourceRevision(updated));
+    }
+    return updated;
   }
   async function changeDoc(id, { docId, input, remove = false }) {
     let doc;
@@ -829,6 +870,7 @@ export function createConferenceRoom(opts = {}) {
       throw error;
     }
     attachments.remove(id, dropped.flatMap(r => r.images ?? []));
+    abortInFlightChanges(id);
     const done = relay(room, controller);
     // HTTP callers detach here. Observe even a failure to persist the stop.
     done.catch(error => console.warn("conference relay cleanup failed", error));
@@ -892,6 +934,7 @@ export function createConferenceRoom(opts = {}) {
       throw error;
     }
     const done = relayFinalizer(room, seatIndex, controller);
+    abortInFlightChanges(id);
     done.catch(error => console.warn("conference retry finalizer cleanup failed", error));
     return { room, round: room.rounds.at(-1), roundId, done };
   }
@@ -1171,31 +1214,59 @@ export function createConferenceRoom(opts = {}) {
     const existing = inFlightChanges.get(key);
     if (existing) return existing;
 
+    const abortController = new AbortController();
+    trackChangesController(id, key, abortController);
     const run = async () => {
       const extracted = await extractRoomChanges(snapshot, {
         runExtractor: opts.runExtractor,
         timeoutMs: opts.changesTimeoutMs,
         baseHome: opts.baseHome,
         capOpts: council.withLastQuota(opts.capOpts),
+        signal: abortController.signal,
+        getLiveRoom: () => {
+          try {
+            return roomById(read(), id);
+          } catch {
+            return null;
+          }
+        },
+        expectedRevision: targetRevision,
+        getSourceRevision: roomSourceRevision,
       });
       extracted.sourceRevision = targetRevision;
       extracted.sourceRoundId = targetRoundId;
       extracted.final = true;
 
+      if (abortController.signal.aborted) {
+        try {
+          const current = roomById(read(), id);
+          return currentChangesForRoom(current);
+        } catch {
+          return extracted;
+        }
+      }
+
       const noWrite = Symbol("superseded-changes");
       let result = null;
       try {
         await write(rooms => {
-          const current = roomById(rooms, id);
+          let current;
+          try {
+            current = roomById(rooms, id);
+          } catch (err) {
+            if (err instanceof RoomError && err.status === 404) {
+              result = extracted;
+              throw noWrite;
+            }
+            throw err;
+          }
           upgradeLegacyChangesRevision(current);
           if (roomSourceRevision(current) !== targetRevision) {
-            const currentRev = roomSourceRevision(current);
-            const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
-            const savedRoundId = savedSourceRoundId(current.changes);
-            const isCurrentFinal = Boolean(current.changes && matchesRoomSourceRevision(current.changes.sourceRevision, current, currentRev) && savedRoundId === currentRoundId);
-            result = isCurrentFinal
-              ? { ...withCardFingerprints(current.changes), final: true }
-              : { ...buildFallbackChanges(current), sourceRevision: currentRev, sourceRoundId: currentRoundId, final: false };
+            result = currentChangesForRoom(current);
+            throw noWrite;
+          }
+          if (running(current) && extracted.source === "fallback") {
+            result = currentChangesForRoom(current);
             throw noWrite;
           }
           const existing = current.changes;
@@ -1236,6 +1307,7 @@ export function createConferenceRoom(opts = {}) {
     };
 
     const p = Promise.resolve().then(run).finally(() => {
+      untrackChangesController(id, key, abortController);
       if (inFlightChanges.get(key) === p) inFlightChanges.delete(key);
     });
     inFlightChanges.set(key, p);

@@ -10,6 +10,7 @@ import { guestSeats } from "../server/council-ask.mjs";
 import { createConferenceRoom } from "../server/conference-room.mjs";
 import {
   buildChangesPacket,
+  buildChangesPacketWithBaseline,
   buildChangesPrompt,
   buildFallbackChanges,
   buildTodayBaselineCorpus,
@@ -4965,4 +4966,311 @@ test("Conf120 H1: pickExtractorSeat binds extraction strictly to room.lineup bac
   );
   assert.equal(emptyFallback.source, "fallback");
   assert.match(emptyFallback.error, /no available/i);
+});
+
+test("Conf122 H1: revalidates live room lineup and state after warmGuestSeats before outbound dispatch", async () => {
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const capOpts = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  const makePausedWarm = () => {
+    let release;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const warmGuestSeats = async () => {
+      markStarted();
+      await new Promise(resolve => { release = resolve; });
+    };
+    return { warmGuestSeats, started, resume: () => release() };
+  };
+
+  // (a) Hosted backend removed during warm-up (revision changed) -> run NEVER called.
+  const initialRoom = {
+    id: "room-h1-a",
+    squad: "efi",
+    title: "Warmup Removal",
+    lineup: [
+      { provider: "claude", model: "claude-sonnet-5-5" },
+      { provider: "opencode", model: "ollama/qwen3-coder:30b" },
+    ],
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [],
+    rounds: [],
+  };
+  let liveRoom = structuredClone(initialRoom);
+  let dispatched = [];
+  const fakeRev = r => JSON.stringify(r?.lineup ?? []);
+  const warmA = makePausedWarm();
+  const resAPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmA.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: JSON.stringify({ cards: [{ section: "S", title: "T", change: "C", modelsFor: ["Sonnet"] }] }) };
+    },
+    getLiveRoom: () => liveRoom,
+    expectedRevision: fakeRev(initialRoom),
+    getSourceRevision: fakeRev,
+  });
+  await warmA.started;
+  liveRoom = { ...liveRoom, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] };
+  warmA.resume();
+  const resA = await resAPromise;
+  assert.equal(dispatched.length, 0, "must never dispatch after hosted backend is removed during warm-up");
+  assert.equal(resA.source, "fallback");
+  assert.match(resA.error, /changed before card extraction/i);
+
+  // (b) Hosted backend removed during warm-up with NO revision callback -> liveRoom lineup still blocks hosted backend.
+  const warmB = makePausedWarm();
+  dispatched = [];
+  let liveRoomB = structuredClone(initialRoom);
+  const resBPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmB.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: JSON.stringify({ cards: [{ section: "S", title: "T", change: "C", modelsFor: ["Qwen Local"] }] }) };
+    },
+    getLiveRoom: () => liveRoomB,
+  });
+  await warmB.started;
+  liveRoomB = { ...liveRoomB, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] };
+  warmB.resume();
+  const resB = await resBPromise;
+  assert.equal(resB.source, "model");
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].model, "ollama/qwen3-coder:30b", "must select only from liveRoom lineup, never removed hosted backend");
+
+  // (c) All backends removed during warm-up -> run NEVER called.
+  const warmC = makePausedWarm();
+  dispatched = [];
+  let liveRoomC = structuredClone(initialRoom);
+  const resCPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmC.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomC,
+  });
+  await warmC.started;
+  liveRoomC = { ...liveRoomC, lineup: [] };
+  warmC.resume();
+  const resC = await resCPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resC.source, "fallback");
+  assert.match(resC.error, /no available model/i);
+
+  // (d) Round started during warm-up -> run NEVER called.
+  const warmD = makePausedWarm();
+  dispatched = [];
+  let liveRoomD = structuredClone(initialRoom);
+  const resDPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmD.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomD,
+    expectedRevision: fakeRev(initialRoom),
+    getSourceRevision: fakeRev,
+  });
+  await warmD.started;
+  liveRoomD = { ...liveRoomD, rounds: [{ roundId: "r-live", status: "running", replies: [] }] };
+  warmD.resume();
+  const resD = await resDPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resD.source, "fallback");
+  assert.match(resD.error, /round in progress/i);
+
+  // (e) Room deleted during warm-up -> run NEVER called.
+  const warmE = makePausedWarm();
+  dispatched = [];
+  let liveRoomE = structuredClone(initialRoom);
+  const resEPromise = extractRoomChanges(initialRoom, {
+    capOpts,
+    warmGuestSeats: warmE.warmGuestSeats,
+    guestRunFor: seat => async () => {
+      dispatched.push(seat);
+      return { ok: true, text: "{}" };
+    },
+    getLiveRoom: () => liveRoomE,
+  });
+  await warmE.started;
+  liveRoomE = null;
+  warmE.resume();
+  const resE = await resEPromise;
+  assert.equal(dispatched.length, 0);
+  assert.equal(resE.source, "fallback");
+  assert.match(resE.error, /no longer exists/i);
+
+  // (f) Conference room service: patching lineup aborts in-flight generateChanges cleanly without overwriting live state.
+  const room = await service.create({
+    title: "Patch Abort",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Keep camp tidy",
+  });
+  let abortedSignal = null;
+  let releaseExt;
+  let extStartedResolve;
+  const extStarted = new Promise(resolve => { extStartedResolve = resolve; });
+  opts.runExtractor = async ({ signal }) => {
+    abortedSignal = signal;
+    extStartedResolve();
+    await new Promise(resolve => {
+      releaseExt = resolve;
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+    return JSON.stringify({
+      cards: [{ section: "Plan", title: "Stale card", change: "Should not persist", modelsFor: [seatA.label] }],
+    });
+  };
+  const genPromise = service.generateChanges(room.id);
+  await extStarted;
+  await service.patch(room.id, { lineup: [seatB] });
+  assert.equal(abortedSignal?.aborted, true, "lineup patch must abort in-flight extraction");
+  releaseExt?.();
+  const genRes = await genPromise;
+  assert.equal(genRes.error, undefined, "aborted generation must not return spurious error");
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined, "aborted generation must not persist stale changes");
+});
+
+test("Conf122 M1: persisted seats with provider and missing/empty model never authorize extraction", async () => {
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const capsAll = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      "antigravity-cli": {
+        models: [
+          { id: "gemini-helium", label: "Helium", family: "gemini", status: "active" },
+          { id: "claude-sonnet-5-5-medium", label: "AGY Sonnet", family: "claude", status: "active" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [
+          { id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" },
+          { id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  const incompleteSeats = [
+    { provider: "antigravity-cli" },
+    { provider: "antigravity-cli", model: "" },
+    { provider: "antigravity-cli", model: "   " },
+    { provider: "opencode" },
+    { provider: "opencode", model: "" },
+    { provider: "ollama" },
+    { provider: "ollama", model: "" },
+    { provider: "claude" },
+    { provider: "claude", model: "" },
+    { provider: "claude", model: "   " },
+    { model: "claude-sonnet-5-5" },
+    {},
+  ];
+  for (const badSeat of incompleteSeats) {
+    const room = { title: "Incomplete Seat", lineup: [badSeat], slate: "## Plan\n- Stay safe", rounds: [] };
+    assert.equal(pickExtractorSeat(room, capsAll), null, `expected null for ${JSON.stringify(badSeat)}`);
+  }
+  const fallback = await extractRoomChanges(
+    { title: "AGY Missing Model", lineup: [{ provider: "antigravity-cli" }], slate: "## Plan\n- Stay safe", rounds: [] },
+    {
+      capOpts: capsAll,
+      warmGuestSeats: async () => {},
+      guestRunFor: () => async () => { throw new Error("must not be called"); },
+    },
+  );
+  assert.equal(fallback.source, "fallback");
+  assert.match(fallback.error, /no available model/i);
+});
+
+test("Conf122 M2: adding unrelated enabled context docs keeps valid Slate quotes grounded", () => {
+  const quote = "Camp fires burn for six hours and require dry cedar.";
+  const payload = JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Fire duration",
+        today: quote,
+        todayQuote: quote,
+        change: "Extend camp fires to eight hours.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Six hours", after: "Eight hours" },
+      },
+      {
+        section: "Camp",
+        title: "Proposal text rejected",
+        today: "Extend camp fires to eight hours.",
+        todayQuote: "Extend camp fires to eight hours.",
+        change: "Extend camp fires to eight hours.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  });
+  const slate = [
+    "## Camp rules",
+    quote,
+    "",
+    "## Proposed changes",
+    "- Extend camp fires to eight hours.",
+  ].join("\n");
+
+  const cases = [
+    { name: "no docs", docs: [] },
+    {
+      name: "short unrelated doc",
+      docs: [{ name: "unrelated.md", enabled: true, text: "Trading posts open at sunrise on weekdays." }],
+    },
+    {
+      name: "large unrelated doc",
+      docs: [{ name: "long-notes.md", enabled: true, text: `Unrelated lore. ${"The river bends west past old pines. ".repeat(600)}` }],
+    },
+    {
+      name: "unrelated doc with priority baseline heading",
+      docs: [{ name: "world-baseline.md", enabled: true, text: "## Existing material\n- Wolves patrol the north ridge at night." }],
+    },
+  ];
+
+  for (const tc of cases) {
+    const room = { title: "Camp Fire Test", lineup, slate, docs: tc.docs, rounds: [] };
+    const packetWithBaseline = buildChangesPacketWithBaseline(room);
+    assert.ok(packetWithBaseline.packetText.includes(quote), `${tc.name}: quote must be in extractor packet`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(quote), `${tc.name}: quote must remain in baseline corpus`);
+    const parsed = validateChangesPayload(payload, room, packetWithBaseline);
+    assert.equal(parsed.cards[0].today, quote, `${tc.name}: valid Slate quote must not become Not stated`);
+    assert.equal(parsed.cards[0].todayQuote, quote, `${tc.name}: todayQuote must be preserved`);
+    assert.equal(parsed.cards[1].today, "Not stated", `${tc.name}: proposal text must stay rejected`);
+  }
 });
