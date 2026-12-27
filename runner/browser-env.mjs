@@ -161,7 +161,7 @@ export function isSnapHiddenPath(targetPath, { home = os.homedir(), cwd = proces
  * snap's private /tmp, so the host dir stays empty and the real profile is never removed. Both move to ~/snap/chromium/common;
  * without that dir (or with a too-long path) a hidden tmpdir falls back to /tmp and a /tmp one stays.
  */
-export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync } = {}) {
+export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync, snapCommon } = {}) {
   if (platform !== "linux") return null; // never touch the browser file off Linux
   if (!(snap ?? isSnapBrowser(exe, readHead ? { readHead } : undefined))) return null;
   const rel = path.relative(home, tmpdir);
@@ -169,7 +169,7 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const hidden = isSnapHiddenPath(tmpdir, { home, platform });
   const privateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
   if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
-  const common = snapCommonDir({ home, platform, exists });
+  const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
   if (common) return common;
   return hidden ? "/tmp" : null;
 }

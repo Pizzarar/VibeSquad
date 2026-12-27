@@ -159,7 +159,7 @@ function resolveShimTarget(
 /** Point TMPDIR at a snap-visible dir when the browser we will launch needs it (resolving worker browser shims first). */
 export function applySnapSafeTmpdir(
   exe = findBrowser(),
-  { platform = process.platform, env = process.env, targetEnv = env, home = os.homedir(), exists, readHead = readFileHeadSafe, tmpdir } = {},
+  { platform = process.platform, env = process.env, targetEnv = env, home = os.homedir(), exists, readHead = readFileHeadSafe, tmpdir, snapCommon } = {},
 ) {
   try {
     const target = resolveShimTarget(exe, { platform, env, exists, readHead });
@@ -173,9 +173,16 @@ export function applySnapSafeTmpdir(
       snap: isSnapBrowser(target, { readHead }),
       readHead,
       ...(exists ? { exists } : {}),
+      ...(snapCommon !== undefined ? { snapCommon } : {}),
     });
     if (dir) {
-      const next = dir === "/tmp" ? dir : snapRunDir(dir);
+      if (dir === "/tmp") {
+        targetEnv.TMPDIR = dir;
+        return dir;
+      }
+      const validDir = isRealDirInside(dir, home, { home, platform, exists: exists ?? fs.existsSync });
+      if (!validDir) return null;
+      const next = snapRunDir(validDir);
       targetEnv.TMPDIR = next;
       return next;
     }
@@ -308,12 +315,14 @@ function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(
   return out;
 }
 
-function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = process.platform } = {}) {
+function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
+  const validCommon = isRealDirInside(commonDir, home, { home, platform, exists });
+  if (!validCommon) return null;
   if (cachedSnapRunDir) {
-    const reusable = isRealDirInside(cachedSnapRunDir, commonDir, { home, platform });
+    const reusable = isRealDirInside(cachedSnapRunDir, validCommon, { home, platform, exists });
     if (reusable) return reusable;
   }
-  cachedSnapRunDir = snapRunDir(commonDir);
+  cachedSnapRunDir = snapRunDir(validCommon);
   return cachedSnapRunDir;
 }
 
@@ -428,7 +437,8 @@ export function createBrowserIsolation({
       const validCommon = common ? isRealDirInside(common, home, { home, platform, exists: has }) : null;
       if (validCommon) {
         parent = isRealDirInside(env.TMPDIR, validCommon, { home, platform, exists: has })
-          || getProcessSnapRunDir(validCommon, { home, platform });
+          || getProcessSnapRunDir(validCommon, { home, platform, exists: has });
+        if (!parent) return null;
       } else {
         parent = [env.TMPDIR, env.VS_TEST_TMPDIR, os.tmpdir()]
           .map((p) => isRealDirInside(p, home, { home, platform, exists: has }))
@@ -544,13 +554,76 @@ export function persistBrowserCrashLog(text, { env = process.env, pid = process.
   }
 }
 
-function getPlaywrightRecentLogs(browser) {
+function getPlaywrightRecentLogs(target) {
+  if (!target) return [];
+  const logsFromBrowser = (b) => {
+    try {
+      const impl = b?._connection?.toImpl?.(b);
+      const logs = impl?.options?.browserLogsCollector?.recentLogs?.();
+      return Array.isArray(logs) ? logs : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = logsFromBrowser(target);
+  if (direct) return direct;
   try {
-    const impl = browser?._connection?.toImpl?.(browser);
-    return impl?.options?.browserLogsCollector?.recentLogs?.() ?? [];
-  } catch {
-    return [];
+    const owner = typeof target.browser === "function" ? target.browser() : null;
+    if (owner && owner !== target) {
+      const fromOwner = logsFromBrowser(owner);
+      if (fromOwner) return fromOwner;
+    }
+  } catch {}
+  try {
+    const impl = target?._connection?.toImpl?.(target);
+    const fromImplBrowser = impl?._browser?.options?.browserLogsCollector?.recentLogs?.();
+    if (Array.isArray(fromImplBrowser)) return fromImplBrowser;
+  } catch {}
+  return [];
+}
+
+function attachStderrCapture(target, { maxLines = BROWSER_LOG_TAIL_LINES, maxBytes = BROWSER_LOG_TAIL_BYTES } = {}) {
+  let stderr = null;
+  try { stderr = typeof target?.process === "function" ? target.process()?.stderr : null; } catch {}
+  if (!stderr || typeof stderr.on !== "function") {
+    return { getLines: () => [], detach: () => {} };
   }
+  const lines = [];
+  let remainder = "";
+  const pushLine = (line) => {
+    if (!line) return;
+    lines.push(line.length > maxBytes ? line.slice(-maxBytes) : line);
+    if (lines.length > maxLines) lines.splice(0, lines.length - maxLines);
+  };
+  const flush = () => {
+    if (remainder) {
+      pushLine(remainder);
+      remainder = "";
+    }
+  };
+  const onData = (chunk) => {
+    const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk ?? "");
+    if (!text) return;
+    const parts = (remainder + text).split(/\r?\n/);
+    remainder = parts.pop() ?? "";
+    if (remainder.length > maxBytes) remainder = remainder.slice(-maxBytes);
+    for (const line of parts) pushLine(line);
+  };
+  stderr.on("data", onData);
+  let detached = false;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    flush();
+    try { stderr.removeListener?.("data", onData); } catch {}
+  };
+  return {
+    getLines: () => {
+      flush();
+      return [...lines];
+    },
+    detach,
+  };
 }
 
 /**
@@ -596,11 +669,11 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   };
   const prepareLaunch = (options) => {
     const opts = options ?? {};
-    const resolvedExe = opts.executablePath ?? (opts.channel ? undefined : exe);
+    const resolvedExe = opts.executablePath || (opts.channel ? undefined : exe);
     if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe);
-    const withExe = resolvedExe && opts.executablePath === undefined ? { ...opts, executablePath: resolvedExe } : options;
+    const withExe = resolvedExe && !opts.executablePath ? { ...opts, executablePath: resolvedExe } : options;
     const withGpu = withHeadlessGpuFlag(withExe);
-    if (!defaultIsolate || !resolvedExe || opts.channel) {
+    if (!defaultIsolate || !resolvedExe) {
       return { launchOpts: withGpu, iso: null };
     }
     const iso = createIsolation({ exe: resolvedExe });
@@ -611,8 +684,9 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     }
     return { launchOpts: iso.applyOptions(withGpu), iso };
   };
-  const surfaceCrash = (iso, browser) => {
-    const text = formatBrowserCrashLog({ logFile: iso?.logFile, recentLogs: getPlaywrightRecentLogs(browser) });
+  const surfaceCrash = (iso, browser, extraLogs = []) => {
+    const recentLogs = [...getPlaywrightRecentLogs(browser), ...extraLogs];
+    const text = formatBrowserCrashLog({ logFile: iso?.logFile, recentLogs });
     if (!text) return null;
     const saved = persistBrowserCrashLog(text);
     const header = saved
@@ -726,14 +800,18 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           }
           return null;
         };
-        if (p === "close") return async (...a) => {
-          callerClosed = true;
-          try {
-            return await current.close(...a);
-          } finally {
-            currentIso?.cleanup();
-          }
-        };
+        if (p === "close" || p === Symbol.asyncDispose) {
+          const fn = Reflect.get(current, p, current);
+          if (typeof fn !== "function") return fn;
+          return async (...a) => {
+            callerClosed = true;
+            try {
+              return await fn.apply(current, a);
+            } finally {
+              currentIso?.cleanup();
+            }
+          };
+        }
         if (p === "newContext") return async (...a) => {
           const active = await ensureConnected();
           return wrapContext(await active.newContext(...a));
@@ -752,16 +830,19 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     }
     let callerClosed = false;
     let crashHandled = false;
+    const stderrCapture = attachStderrCapture(res);
     res.on("close", () => {
+      const captured = stderrCapture.getLines();
+      stderrCapture.detach();
       if (!callerClosed && !crashHandled) {
         crashHandled = true;
-        surfaceCrash(iso, res);
+        surfaceCrash(iso, res, captured);
       }
       iso.cleanup();
     });
     return new Proxy(res, {
       get(t, p) {
-        if (p === "close" || p === "kill") {
+        if (p === "close" || p === "kill" || p === Symbol.asyncDispose) {
           const fn = Reflect.get(t, p, t);
           if (typeof fn !== "function") return fn;
           return async (...a) => {
@@ -769,6 +850,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
             try {
               return await fn.apply(t, a);
             } finally {
+              stderrCapture.detach();
               iso.cleanup();
             }
           };

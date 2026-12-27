@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 import {
   applySnapSafeTmpdir,
@@ -15,6 +16,7 @@ import {
   isRealSnapChromium,
   persistBrowserCrashLog,
   resolveSnapName,
+  SNAP_RUN_MAX_AGE_MS,
   withBrowserLogArgs,
   withBrowserSession,
   withDefaultBrowserExecutable,
@@ -848,7 +850,7 @@ test("M2: snap isolation rewrites non-existent profile leaves under symlinks to 
   }
 });
 
-test("M3: launchPersistentContext and launchServer persist crash logs before deleting isoDir, and stay quiet on close()", async () => {
+test("M3/M1/L1: launchPersistentContext and launchServer capture real Playwright-shaped stderr before deleting isoDir, and stay quiet on close/kill/asyncDispose", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-m3-crash-");
   process.env.VS_TEST_TMPDIR = isoRoot;
@@ -866,22 +868,35 @@ test("M3: launchPersistentContext and launchServer persist crash logs before del
       chromium: {
         launch: async () => { throw new Error("unused"); },
         launchPersistentContext: async (_dir, opts) => {
-          const ctx = new EventEmitter();
-          ctx._isoDir = seedLog(opts, opts.args.includes("--crash") ? "FATAL persistent boom\n" : "");
-          ctx._connection = {
-            toImpl: () => ({ options: { browserLogsCollector: { recentLogs: () => (opts.args.includes("--crash") ? ["[pid=2][err] persistent stderr"] : []) } } }),
+          // Real Playwright BrowserContext does NOT expose browserLogsCollector on its own impl;
+          // it exposes context.browser(), whose _connection.toImpl(owner) holds options.browserLogsCollector.
+          const isCrash = opts.args.includes("--crash");
+          const ownerBrowser = {
+            _connection: {
+              toImpl: (b) => b === ownerBrowser
+                ? { options: { browserLogsCollector: { recentLogs: () => (isCrash ? ["[pid=2][err] persistent stderr"] : []) } } }
+                : undefined,
+            },
           };
+          const ctx = new EventEmitter();
+          ctx._isoDir = seedLog(opts, isCrash ? "FATAL persistent boom\n" : "");
+          ctx.browser = () => ownerBrowser;
+          ctx._connection = { toImpl: () => ({ _browser: { options: {} } }) };
           ctx.close = async () => { ctx.emit("close"); };
+          ctx[Symbol.asyncDispose] = async () => { await ctx.close(); };
           return ctx;
         },
         launchServer: async (opts) => {
+          // Real Playwright BrowserServer is a plain EventEmitter (no _connection, no browser())
+          // exposing .process() returning the ChildProcess whose .stderr streams Chromium stderr.
+          const isCrash = opts.args.includes("--crash");
+          const stderr = new PassThrough();
           const srv = new EventEmitter();
-          srv._isoDir = seedLog(opts, opts.args.includes("--crash") ? "FATAL server boom\n" : "");
-          srv._connection = {
-            toImpl: () => ({ options: { browserLogsCollector: { recentLogs: () => (opts.args.includes("--crash") ? ["[pid=3][err] server stderr"] : []) } } }),
-          };
-          srv.close = async () => { srv.emit("close"); };
-          srv.kill = async () => { srv.emit("close"); };
+          srv._isoDir = seedLog(opts, isCrash ? "FATAL server boom\n" : "");
+          srv.process = () => ({ stderr });
+          srv.close = async () => { stderr.end(); srv.emit("close"); };
+          srv.kill = async () => { stderr.end(); srv.emit("close"); };
+          srv[Symbol.asyncDispose] = srv.close;
           return srv;
         },
       },
@@ -892,7 +907,7 @@ test("M3: launchPersistentContext and launchServer persist crash logs before del
       isolateBrowser: true,
     });
 
-    // 1. Simulated crash on launchPersistentContext saves crash log before cleanup.
+    // 1. Simulated crash on launchPersistentContext reads stderr via context.browser() and saves crash log before cleanup.
     const crashedCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p1"), { args: ["--crash"] });
     assert.ok(fs.existsSync(crashedCtx._isoDir));
     crashedCtx.emit("close");
@@ -902,24 +917,36 @@ test("M3: launchPersistentContext and launchServer persist crash logs before del
     const ctxSaved = ctxWarn.match(/log: ([^\n)]+)\)/)?.[1];
     assert.ok(ctxSaved && fs.existsSync(ctxSaved));
     assert.ok(fs.readFileSync(ctxSaved, "utf8").includes("FATAL persistent boom"));
+    assert.ok(fs.readFileSync(ctxSaved, "utf8").includes("persistent stderr"));
 
-    // 2. Simulated crash on launchServer saves crash log before cleanup.
+    // 2. Simulated crash on launchServer captures stderr from server.process().stderr (including partial trailing line) and saves crash log.
     warns.length = 0;
     const crashedSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
     assert.ok(fs.existsSync(crashedSrv._isoDir));
+    const srvStderr = crashedSrv.process().stderr;
+    srvStderr.write("[pid=3][err] server stderr line 1\n");
+    srvStderr.write("[pid=3][err] server trailing partial");
     crashedSrv.emit("close");
     assert.equal(fs.existsSync(crashedSrv._isoDir), false);
     const srvWarn = warns.find((w) => w.includes("FATAL server boom"));
-    assert.ok(srvWarn && srvWarn.includes("server stderr"), `expected server crash warning, got ${JSON.stringify(warns)}`);
+    assert.ok(
+      srvWarn && srvWarn.includes("server stderr line 1") && srvWarn.includes("server trailing partial"),
+      `expected server crash warning, got ${JSON.stringify(warns)}`,
+    );
     const srvSaved = srvWarn.match(/log: ([^\n)]+)\)/)?.[1];
     assert.ok(srvSaved && fs.existsSync(srvSaved));
     assert.ok(fs.readFileSync(srvSaved, "utf8").includes("FATAL server boom"));
+    assert.ok(fs.readFileSync(srvSaved, "utf8").includes("server stderr line 1"));
 
-    // 3. Normal close()/kill() clean up isoDir without emitting crash warnings.
+    // 3. Normal close()/kill()/Symbol.asyncDispose() clean up isoDir without emitting crash warnings.
     warns.length = 0;
     const cleanCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p2"), { args: ["--crash"] });
     await cleanCtx.close();
     assert.equal(fs.existsSync(cleanCtx._isoDir), false);
+
+    const disposedCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p3"), { args: ["--crash"] });
+    await disposedCtx[Symbol.asyncDispose]();
+    assert.equal(fs.existsSync(disposedCtx._isoDir), false);
 
     const cleanSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
     await cleanSrv.close();
@@ -928,7 +955,201 @@ test("M3: launchPersistentContext and launchServer persist crash logs before del
     const killedSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
     await killedSrv.kill();
     assert.equal(fs.existsSync(killedSrv._isoDir), false);
-    assert.equal(warns.length, 0);
+
+    const disposedSrv = await wrapped.chromium.launchServer({ args: ["--crash"] });
+    await disposedSrv[Symbol.asyncDispose]();
+    assert.equal(fs.existsSync(disposedSrv._isoDir), false);
+    assert.equal(warns.length, 0, `expected no warnings on ordinary teardown, got ${JSON.stringify(warns)}`);
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("H1 (Solid533): explicit executablePath takes precedence over channel and still isolates / fails closed", async () => {
+  let launchCalled = false;
+  let seenOpts = null;
+  let isoRequestedFor = null;
+  const mod = {
+    chromium: {
+      launch: async (opts) => {
+        launchCalled = true;
+        seenOpts = opts;
+        const b = new EventEmitter();
+        b.isConnected = () => true;
+        b.newContext = async () => ({ browser: () => b });
+        b.close = async () => { b.emit("disconnected"); };
+        return b;
+      },
+      launchPersistentContext: async () => { launchCalled = true; throw new Error("should not be called"); },
+      launchServer: async () => { launchCalled = true; throw new Error("should not be called"); },
+    },
+  };
+
+  // 1. Fail closed when explicit snap executablePath is paired with channel and createIsolation returns null.
+  const failClosed = withDefaultBrowserExecutable(mod, {
+    exe: "/usr/bin/google-chrome",
+    applyTmpdir: () => {},
+    isolateBrowser: true,
+    createIsolation: ({ exe }) => {
+      isoRequestedFor = exe;
+      return null;
+    },
+  });
+  await assert.rejects(
+    () => failClosed.chromium.launch({ executablePath: "/snap/bin/chromium", channel: "chrome", args: ["--no-sandbox"] }),
+    /Refusing unisolated browser launch.*\/snap\/bin\/chromium/,
+  );
+  await assert.rejects(
+    () => failClosed.chromium.launchPersistentContext("", { executablePath: "/snap/bin/chromium", channel: "chrome" }),
+    /Refusing unisolated browser launch.*\/snap\/bin\/chromium/,
+  );
+  await assert.rejects(
+    () => failClosed.chromium.launchServer({ executablePath: "/snap/bin/chromium", channel: "chrome" }),
+    /Refusing unisolated browser launch.*\/snap\/bin\/chromium/,
+  );
+  assert.equal(isoRequestedFor, "/snap/bin/chromium");
+  assert.equal(launchCalled, false);
+
+  // 2. When channel is set WITHOUT executablePath, Playwright channel still skips default executable & isolation.
+  let channelIsoCalled = false;
+  const channelOnly = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: () => {},
+    isolateBrowser: true,
+    createIsolation: () => {
+      channelIsoCalled = true;
+      return null;
+    },
+  });
+  const b = await channelOnly.chromium.launch({ channel: "chrome", args: ["--no-sandbox"] });
+  assert.equal(channelIsoCalled, false);
+  assert.equal(launchCalled, true);
+  assert.equal(seenOpts.executablePath, undefined);
+  assert.equal(seenOpts.channel, "chrome");
+  await b.close();
+
+  // 3. Empty string executablePath behaves as unset (channel still wins).
+  launchCalled = false;
+  channelIsoCalled = false;
+  const b2 = await channelOnly.chromium.launch({ executablePath: "", channel: "chrome", args: ["--no-sandbox"] });
+  assert.equal(channelIsoCalled, false);
+  assert.equal(launchCalled, true);
+  assert.equal(seenOpts.channel, "chrome");
+  await b2.close();
+});
+
+test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap common is a symlink outside home or hidden", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-h2-tmpdir-");
+  const fakeHome = path.join(root, "home");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const hiddenCommonTarget = path.join(fakeHome, ".cache", "hidden-common");
+  const outsideDir = mkTmp("vs-h2-outside-");
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(hiddenCommonTarget, { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, "snap", "chromium"), { recursive: true });
+
+  // Place a stale vs-pw-* dir in both targets to prove applySnapSafeTmpdir never sweeps them.
+  const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+  const outsideStale = path.join(outsideDir, "vs-pw-stale-out");
+  const hiddenStale = path.join(hiddenCommonTarget, "vs-pw-stale-hidden");
+  fs.mkdirSync(outsideStale);
+  fs.mkdirSync(hiddenStale);
+  fs.utimesSync(outsideStale, old, old);
+  fs.utimesSync(hiddenStale, old, old);
+
+  const linkCommon = path.join(fakeHome, "snap", "chromium", "common");
+
+  // 1. Symlink pointing outside home: returns null, leaves TMPDIR unchanged, neither sweeps nor creates dirs.
+  fs.symlinkSync(outsideDir, linkCommon);
+  const outEnv = { TMPDIR: hiddenCache };
+  const outRes = applySnapSafeTmpdir("/snap/bin/chromium", {
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: linkCommon,
+    env: outEnv,
+    targetEnv: outEnv,
+    readHead: () => "",
+  });
+  assert.equal(outRes, null);
+  assert.equal(outEnv.TMPDIR, hiddenCache);
+  assert.deepEqual(fs.readdirSync(outsideDir), ["vs-pw-stale-out"]);
+
+  // 2. Symlink pointing to a hidden dir inside home: returns null, leaves TMPDIR unchanged, neither sweeps nor creates dirs.
+  fs.unlinkSync(linkCommon);
+  fs.symlinkSync(hiddenCommonTarget, linkCommon);
+  const hiddenEnv = { TMPDIR: hiddenCache };
+  const hiddenRes = applySnapSafeTmpdir("/snap/bin/chromium", {
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: linkCommon,
+    env: hiddenEnv,
+    targetEnv: hiddenEnv,
+    readHead: () => "",
+  });
+  assert.equal(hiddenRes, null);
+  assert.equal(hiddenEnv.TMPDIR, hiddenCache);
+  assert.deepEqual(fs.readdirSync(hiddenCommonTarget), ["vs-pw-stale-hidden"]);
+
+  // 3. Real directory inside home: sweeps stale vs-pw-* and creates a fresh run dir.
+  fs.unlinkSync(linkCommon);
+  fs.mkdirSync(linkCommon);
+  const validStale = path.join(linkCommon, "vs-pw-stale-ok");
+  fs.mkdirSync(validStale);
+  fs.utimesSync(validStale, old, old);
+  const validEnv = { TMPDIR: hiddenCache };
+  const validRes = applySnapSafeTmpdir("/snap/bin/chromium", {
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: linkCommon,
+    env: validEnv,
+    targetEnv: validEnv,
+    readHead: () => "",
+  });
+  assert.ok(validRes && validRes.startsWith(fs.realpathSync(linkCommon) + path.sep));
+  assert.equal(validEnv.TMPDIR, validRes);
+  assert.equal(fs.existsSync(validStale), false);
+  assert.equal(fs.existsSync(validRes), true);
+  fs.rmSync(validRes, { recursive: true, force: true });
+});
+
+test("L1 (Solid533): Browser Symbol.asyncDispose marks callerClosed and avoids false crash warnings", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-l1-dispose-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    let createdIsoDir = null;
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          const flag = opts.args?.find((a) => String(a).startsWith("--log-file="));
+          const logFile = flag.slice("--log-file=".length);
+          fs.writeFileSync(logFile, "FATAL should not warn\n");
+          createdIsoDir = path.dirname(logFile);
+          const b = new EventEmitter();
+          b.connected = true;
+          b.isConnected = () => b.connected;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.connected = false; b.emit("disconnected"); };
+          b[Symbol.asyncDispose] = async () => { await b.close(); };
+          return b;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/usr/bin/google-chrome",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+    const browser = await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+    assert.ok(createdIsoDir && fs.existsSync(createdIsoDir));
+    await browser[Symbol.asyncDispose]();
+    assert.equal(fs.existsSync(createdIsoDir), false);
+    assert.equal(warns.length, 0, `expected no crash warning on Symbol.asyncDispose, got ${JSON.stringify(warns)}`);
   } finally {
     console.warn = origWarn;
     if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
