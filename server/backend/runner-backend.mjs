@@ -209,7 +209,7 @@ function usageFields(u) {
   const contextMax = resolveUsageContextMax(u);
   const lastUsage = {
     contextWindowUsedTokens: u.contextTokens,
-    ...(contextMax !== null ? { contextWindowMaxTokens: contextMax } : {}),
+    ...(contextMax != null ? { contextWindowMaxTokens: contextMax } : {}),
     ...(model ? { model } : {}),
     inputTokens: u.inputTokens ?? u.contextTokens,
     ...(Number.isFinite(u.outputTokens) ? { outputTokens: u.outputTokens } : {}),

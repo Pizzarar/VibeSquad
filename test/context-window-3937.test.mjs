@@ -288,8 +288,14 @@ test("Bug882 M2: Gemini Neon usage event without contextMax projects registry de
   assert.equal(agent.lastUsage.contextWindowUsedTokens, 50_000);
   assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_048_576);
 
-  // Explicit non-positive max suppresses registry fallback.
+  // Explicit 0 passes through unchanged and suppresses registry fallback.
   feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, contextMax: 0, ts: 3 }));
+  const zeroMax = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
+  assert.equal(zeroMax.lastUsage.contextWindowMaxTokens, 0);
+  assert.equal(zeroMax.tokenUsage.contextWindowMaxTokens, 0);
+
+  // Explicit negative max suppresses registry fallback on tagged readings.
+  feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, contextMax: -1, ts: 3 }));
   const suppressed = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
   assert.equal(suppressed.lastUsage.contextWindowMaxTokens, undefined);
 
@@ -319,11 +325,21 @@ test("Bug887 H1: runner and roster folds share resolveUsageContextMax for Gemini
   assert.equal(fromRoster.lastUsage.contextWindowMaxTokens, 1_048_576);
   assert.equal(fromRunnerHttp.lastUsage.contextWindowMaxTokens, 1_048_576);
 
-  // Explicit non-positive max suppresses registry fallback across runner HTTP and roster projections alike.
+  // Explicit 0 passes through unchanged and suppresses registry fallback across runner HTTP and roster projections alike.
   runner.store.append(id, "usage", { model: "gemini-4-neon", contextTokens: 50_000, contextMax: 0 });
+  const zeroRunner = runner.status(id, { scan: true });
+  const zeroRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(zeroRunner.usage.contextMax, 0);
+  assert.equal(toAgent(zeroRunner).lastUsage.contextWindowMaxTokens, 0);
+  assert.equal(toAgent(zeroRunner).tokenUsage.contextWindowMaxTokens, 0);
+  assert.equal(rosterAgent(id, zeroRoster.created.model, zeroRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, 0);
+  assert.equal(rosterAgent(id, zeroRoster.created.model, zeroRoster, "antigravity-cli").tokenUsage.contextWindowMaxTokens, 0);
+
+  // Explicit negative max suppresses registry fallback on tagged readings across both projections.
+  runner.store.append(id, "usage", { model: "gemini-4-neon", contextTokens: 50_000, contextMax: -1 });
   const supRunner = runner.status(id, { scan: true });
   const supRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
-  assert.equal(supRunner.usage.contextMax, 0);
+  assert.equal(supRunner.usage.contextMax, -1);
   assert.equal(toAgent(supRunner).lastUsage.contextWindowMaxTokens, undefined);
   assert.equal(rosterAgent(id, supRoster.created.model, supRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
 
@@ -740,4 +756,100 @@ test("Bug894 H1: Claude tags assistant usage with message.model and matches resu
 
   runner.shutdown?.();
   await tick(20);
+});
+
+// Exact base 0dbdd0bab usageFields projection for parity comparisons on untagged ACP readings.
+function baseUsageFields(u) {
+  if (!u || !Number.isFinite(u.contextTokens)) return {};
+  const lastUsage = {
+    contextWindowUsedTokens: u.contextTokens,
+    ...(Number.isFinite(u.contextMax) ? { contextWindowMaxTokens: u.contextMax } : {}),
+    inputTokens: u.inputTokens ?? u.contextTokens,
+    ...(Number.isFinite(u.outputTokens) ? { outputTokens: u.outputTokens } : {}),
+    ...(Number.isFinite(u.costUsd) ? { costUsd: u.costUsd } : {}),
+    ...(u.compacted === true ? { compactEstimate: true } : {}),
+  };
+  return { lastUsage, tokenUsage: { ...lastUsage, usedTokens: u.contextTokens } };
+}
+
+test("Bug904 M1: live ACP contextMax: 0 matches base in lastUsage and tokenUsage for Antigravity, Gemini, and OpenCode", async () => {
+  const cases = [
+    { provider: "antigravity-cli", name: "agy", command: "agy", model: "gemini-4-neon" },
+    { provider: "gemini", name: "gemini", command: "gemini", model: "gemini-4-neon" },
+    { provider: "opencode", name: "opencode", command: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
+  ];
+  for (const { provider, name, command, model } of cases) {
+    let releasePrompt = null;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: `acp-live-zero-${provider}`,
+                models: { currentModelId: model, availableModels: [{ modelId: model }] },
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: `acp-live-zero-${provider}`, update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: `acp-live-zero-${provider}`, update: { sessionUpdate: "usage_update", used: 125_000, size: 0 } } });
+            releasePrompt = () => child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { [provider]: createAcpAdapter({ spawnImpl, provider, name, command, args: [], resolved: { file: command, args: [] } }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider, model, cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "check live size zero");
+    await tick(80);
+
+    // Live reading before end_turn replaces it.
+    const stRunner = runner.status(id);
+    const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+    const expected = baseUsageFields({ contextTokens: 125_000, contextMax: 0 });
+    const fromRunner = toAgent(stRunner);
+    const fromRoster = rosterAgent(id, stRoster.created.model, stRoster, provider);
+
+    assert.equal(stRunner.usage.model, undefined, `${provider}: runner live usage stays untagged`);
+    assert.equal(stRunner.usage.contextMax, 0, `${provider}: runner live usage keeps contextMax: 0`);
+    assert.equal(stRoster.usage.model, undefined, `${provider}: roster live usage stays untagged`);
+    assert.equal(stRoster.usage.contextMax, 0, `${provider}: roster live usage keeps contextMax: 0`);
+    assert.deepEqual(fromRunner.lastUsage, expected.lastUsage, `${provider}: runner lastUsage matches base`);
+    assert.deepEqual(fromRunner.tokenUsage, expected.tokenUsage, `${provider}: runner tokenUsage matches base`);
+    assert.deepEqual(fromRoster.lastUsage, expected.lastUsage, `${provider}: roster lastUsage matches base`);
+    assert.deepEqual(fromRoster.tokenUsage, expected.tokenUsage, `${provider}: roster tokenUsage matches base`);
+
+    releasePrompt?.();
+    await tick(40);
+    runner.shutdown?.();
+    await tick(20);
+  }
+
+  // Untagged readings with negative or omitted contextMax match base exactly.
+  for (const raw of [
+    { contextTokens: 125_000, contextMax: -1 },
+    { contextTokens: 125_000, contextMax: undefined },
+    { contextTokens: 125_000, contextMax: null },
+    { contextTokens: 125_000, contextMax: NaN },
+    { contextTokens: 125_000 },
+  ]) {
+    const expected = baseUsageFields(raw);
+    const actual = toAgent({ id: "rn-base-parity", provider: "antigravity-cli", model: "gemini-4-neon", cwd: ".", meta: {}, status: "idle", usage: raw, lastSeq: 1 });
+    assert.deepEqual(actual.lastUsage, expected.lastUsage);
+    assert.deepEqual(actual.tokenUsage, expected.tokenUsage);
+  }
 });

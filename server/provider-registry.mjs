@@ -2038,16 +2038,18 @@ export function modelContextWindow(id) {
 }
 /**
  * Shared context-window max resolver for both runner and roster usage projections.
- * Explicit max (including non-positive values, which suppress fallback) wins;
- * omitted/null max falls back to the registry default for the reading's model only.
+ * Explicit finite max (including 0) passes through unchanged and suppresses registry fallback;
+ * negative explicit values suppress fallback on tagged readings while matching base on untagged.
+ * Omitted/null max falls back to the registry default for the reading's model only.
  */
 export function resolveUsageContextMax(u) {
   if (!u || typeof u !== "object") return null;
-  const hasExplicitMax = u.contextMax !== undefined && u.contextMax !== null;
-  if (hasExplicitMax) {
-    return Number.isFinite(u.contextMax) && u.contextMax > 0 ? u.contextMax : null;
-  }
   const model = typeof u.model === "string" && u.model.trim() ? u.model.trim() : null;
+  if (u.contextMax != null) {
+    if (!Number.isFinite(u.contextMax)) return null;
+    if (u.contextMax >= 0) return u.contextMax;
+    return model ? null : u.contextMax;
+  }
   return model ? modelContextWindow(model) : null;
 }
 /** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
