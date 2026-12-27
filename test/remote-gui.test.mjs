@@ -15,7 +15,7 @@ import {
   GUI_WRAPPER_PATH,
   buildGuiSpec,
   encodedPs,
-  guiMetricCmd,
+  formatGuiMetricLine,
   guiScripts,
   parseGuiResult,
   parseQueryUser,
@@ -154,25 +154,53 @@ describe("remote --gui helpers", () => {
     assert.equal(s.args, '--level "one two"');
   });
 
-  test("idea-4050: gui-wrapper reads spec.json explicitly as UTF-8 for non-ASCII args (PS 5.1 & 7, with or without BOM)", () => {
-    const s = buildGuiSpec({ argv: ["notepad.exe", "café.txt"], timeoutSec: 30, screenshotSec: 0 });
+  test("idea-4050: gui-wrapper reads spec.json explicitly as UTF-8 for café and emoji paths (PS 5.1 & 7, with or without BOM)", (t) => {
+    const emojiPath = "C:\\tmp\\📷 shots\\a.png";
+    const s = buildGuiSpec({ argv: ["notepad.exe", "café.txt", emojiPath], timeoutSec: 30, screenshotSec: 0 });
     const specJson = JSON.stringify(s);
-    assert.equal(JSON.parse(specJson).args, "café.txt");
+    assert.equal(JSON.parse(specJson).args, 'café.txt "C:\\tmp\\📷 shots\\a.png"');
     const wrapper = readFileSync(GUI_WRAPPER_PATH, "utf8");
-    const specLine = /\$specJson\s*=\s*\[System\.IO\.File\]::ReadAllText\(\(Join-Path \$dir 'spec\.json'\),\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)\)\.TrimStart\(\[char\]0xFEFF\)/.exec(wrapper);
-    assert.ok(specLine, "wrapper must read spec.json with explicit UTF-8 encoding and strip any BOM");
-    assert.match(wrapper, /\$spec\s*=\s*\$specJson\s*\|\s*ConvertFrom-Json/);
+    const specReadMatch = /(\$specJson\s*=\s*\[System\.IO\.File\]::ReadAllText\(\(Join-Path \$dir 'spec\.json'\),\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)\)\.TrimStart\(\[char\]0xFEFF\)\r?\n\s*\$spec\s*=\s*\$specJson\s*\|\s*ConvertFrom-Json)/.exec(wrapper);
+    assert.ok(specReadMatch, "wrapper must read spec.json with explicit UTF-8 encoding and strip any BOM");
     assert.doesNotMatch(wrapper, /Get-Content[^\r\n]*spec\.json/);
     assert.match(wrapper, /FilePath\s*=\s*\[string\]\$spec\.exe/);
     assert.match(wrapper, /if\s*\(\[string\]\$spec\.args\)\s*\{\s*\$sp\.ArgumentList\s*=\s*\[string\]\$spec\.args\s*\}/);
+
+    const candidates = [process.env.PWSH_BIN, path.join(homedir(), ".local", "bin", "pwsh"), "pwsh"].filter(Boolean);
+    const pwshBin = candidates.find((bin) => {
+      const r = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-Command", "1"], { encoding: "utf8" });
+      return !r.error && r.status === 0;
+    });
+    if (!pwshBin) {
+      t.skip("pwsh not installed for live spec.json round-trip");
+      return;
+    }
+    const specDir = mkdtempSync(path.join(tmpRoot, "spec-utf8-"));
+    try {
+      const readSnippet = specReadMatch[1];
+      const noBom = Buffer.from(specJson, "utf8");
+      const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), noBom]);
+      for (const [label, buf] of [["no-bom", noBom], ["with-bom", withBom]]) {
+        writeFileSync(path.join(specDir, "spec.json"), buf);
+        const ps = [
+          `$dir = '${specDir.replace(/'/g, "''")}'`,
+          readSnippet,
+          "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$spec.args)))",
+        ].join("\n");
+        const r = spawnSync(pwshBin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(ps)], { encoding: "utf8" });
+        assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+        const decoded = Buffer.from(r.stdout.trim(), "base64").toString("utf8");
+        assert.equal(decoded, s.args, `${label} must preserve café and emoji surrogate pairs`);
+      }
+    } finally {
+      rmSync(specDir, { recursive: true, force: true });
+    }
   });
 
-  test("idea-4050: guiMetricCmd logs basename of argv[0] and arg count only, never raw args or queries", () => {
-    assert.equal(guiMetricCmd(["notepad.exe"]), "notepad.exe (0 args)");
-    assert.equal(guiMetricCmd(["C:\\Windows\\System32\\notepad.exe", "https://example.com/view?token=abc123"]), "notepad.exe (1 arg)");
-    assert.equal(guiMetricCmd(["/usr/bin/chrome", "--app=https://example.com?sig=xyz", "café.txt"]), "chrome (2 args)");
-    assert.equal(guiMetricCmd(["https://example.com/open?redirect=https://evil/secret"]), "open (0 args)");
-    assert.equal(guiMetricCmd(["?secret=1"]), "unknown (0 args)");
+  test("idea-4050: formatGuiMetricLine emits only host, mode, exit, outcome and secs", () => {
+    const line = formatGuiMetricLine({ host: "winbox", mode: "gui", exitCode: 0, outcome: "ok", secs: 1.234 });
+    assert.equal(line, "remote: host=winbox mode=gui exit=0 outcome=ok secs=1.23");
+    assert.doesNotMatch(line, /cmd=|agent=/);
   });
 
   test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
@@ -245,19 +273,33 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("idea-4050: preflight-fail and server-400 paths emit metrics with basename + arg count and no args or URL queries", async () => {
+  test("idea-4050: success, preflight-fail and server-refusal paths emit metrics with no command, exe name, arg count or query text", async () => {
     const urlArg = "https://example.com/launch?token=querysecret999&sig=abc";
+    const emojiArg = "C:\\tmp\\📷 shots\\a.png";
+
+    const hOk = harness();
+    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hOk.deps), 0);
+    assert.equal(hOk.metrics.length, 1);
+    assert.match(hOk.metrics[0], /^remote: host=winbox mode=gui exit=0 outcome=ok secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(hOk.metrics[0], /viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
+
     const hPreflight = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
-    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt"), hPreflight.deps), EXIT_GUI_NO_SESSION);
+    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hPreflight.deps), EXIT_GUI_NO_SESSION);
     assert.equal(hPreflight.metrics.length, 1);
-    assert.match(hPreflight.metrics[0], /^remote: host=winbox agent=rn-test1 mode=gui exit=78 secs=\d+\.\d{2} cmd="viewer\.exe \(2 args\)"$/);
-    assert.doesNotMatch(hPreflight.metrics[0], /querysecret999|example\.com|café|Program Files/);
+    assert.match(hPreflight.metrics[0], /^remote: host=winbox mode=gui exit=78 outcome=preflight-failed secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(hPreflight.metrics[0], /viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
 
     const h400 = harness({ requestError: Object.assign(new Error("400: bad argv"), { status: 400 }) });
     assert.equal(await runRemote(gui("--", "C:\\Tools\\app.exe", urlArg), h400.deps), EXIT_GUI_NOT_APPROVED);
     assert.equal(h400.metrics.length, 1);
-    assert.match(h400.metrics[0], /^remote: host=winbox agent=rn-test1 mode=gui exit=77 secs=\d+\.\d{2} cmd="app\.exe \(1 arg\)"$/);
-    assert.doesNotMatch(h400.metrics[0], /querysecret999|example\.com|Tools/);
+    assert.match(h400.metrics[0], /^remote: host=winbox mode=gui exit=77 outcome=refused secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(h400.metrics[0], /app\.exe|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
+
+    const hDry = harness();
+    assert.equal(await runRemote(gui("--gui-dry-run", "--", "C:\\Tools\\secret-tool.exe", urlArg), hDry.deps), 0);
+    assert.equal(hDry.metrics.length, 1);
+    assert.match(hDry.metrics[0], /^remote: host=winbox mode=gui-dry exit=0 outcome=ok secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(hDry.metrics[0], /secret-tool|arg|querysecret999|example\.com|Tools|cmd=|agent=/);
   });
 
   test("card cannot be posted (429 / server down): exit 77, nothing run, staged folder removed", async () => {
@@ -328,8 +370,8 @@ describe("remote --gui flow", () => {
     assert.deepEqual(Object.keys(spec).sort(), ["args", "exe", "screenshotSec", "timeoutSec"]);
     for (const e of h.sshEnvs) assert.equal(e.GH_TOKEN, undefined); // no env passthrough
     assert.equal(h.metrics.length, 1);
-    assert.match(h.metrics[0], /mode=gui exit=0/);
-    assert.doesNotMatch(h.metrics[0], /supersecretvalue123/);
+    assert.match(h.metrics[0], /^remote: host=winbox mode=gui exit=0 outcome=ok secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(h.metrics[0], /notepad|supersecretvalue123|cmd=|agent=/);
     assert.ok(!h.posts.some((p) => p.action === "cancel"), "a consumed approval is not cancelled");
   });
 
@@ -489,7 +531,8 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.names(), ["query", "setup", "query", "launch", "cleanup"]);
     assert.doesNotMatch(h.steps.find((s) => s.step === "launch").script, /\/run \/tn/);
     assert.match(h.stdout.text, /dry run: created VS-remote-gui-/);
-    assert.match(h.metrics[0], /mode=gui-dry exit=0/);
+    assert.match(h.metrics[0], /^remote: host=winbox mode=gui-dry exit=0 outcome=ok secs=\d+\.\d{2}$/);
+    assert.doesNotMatch(h.metrics[0], /notepad|cmd=|agent=/);
   });
 
   test("--gui-dry-run never stages argv: only the wrapper is copied, no spec.json, past start date", async () => {
