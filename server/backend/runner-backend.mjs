@@ -120,6 +120,20 @@ async function retryWorktreeCleanup(request, budgetMs = 10_000) {
   }
 }
 
+// Solid867 M1: transport codes raised before the create request reached the runner (no socket, no route, no listener).
+const PRE_CONNECT_CODES = new Set(["ECONNREFUSED", "ENOENT", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT"]);
+/**
+ * Solid867 M1: may a failed POST /agents still have created the agent? Uncertain: a timeout, a mid-flight reset or hang-up
+ * (any transport code but a pre-connect one, from fetch's `cause.code`) or a 5xx (the runner answers 500 for any failure
+ * after its `created` record). Confirmed not created: never sent, a pre-connect refusal (ECONNREFUSED & co), a 4xx (the
+ * runner refuses before that record), status 0 (no runner) or a status-less local error (raised before the socket is used).
+ */
+export function createOutcomeUncertain(err, posted) {
+  if (!posted || !err) return false;
+  if (err.transport === true) return err.timedOut === true || !PRE_CONNECT_CODES.has(err.code);
+  return Number.isInteger(err.status) && err.status >= 500;
+}
+
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
 /** The runner-client request option for a backend call's opts: only when the caller was given explicitly (null = admin). */
@@ -1745,8 +1759,8 @@ export class RunnerBackend {
     };
     let settleDispatch;
     let dispatchToken;
-    // Solid859 M1/M2: set once the create request leaves. A transport failure after that (timeout, reset: the runner may have
-    // taken the request) or a reply without an id is an uncertain settlement; an HTTP refusal or an earlier failure is not.
+    // Solid859 M1/M2: set once the create request leaves. A failure after that is classified by createOutcomeUncertain
+    // (Solid867 M1); a reply without an id is uncertain; a failure before it is a confirmed non-creation.
     let posted = false;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
@@ -1929,7 +1943,7 @@ export class RunnerBackend {
       Object.defineProperty(agent, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
       return agent;
     } catch (err) {
-      if (settleDispatch) await settleDispatch(undefined, { uncertain: posted && err?.transport === true }).catch(e => console.warn(`dispatch release: ${e}`));
+      if (settleDispatch) await settleDispatch(undefined, { uncertain: createOutcomeUncertain(err, posted) }).catch(e => console.warn(`dispatch release: ${e}`));
       try {
         if (err && (typeof err === "object" || typeof err === "function")) {
           Object.defineProperty(err, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });

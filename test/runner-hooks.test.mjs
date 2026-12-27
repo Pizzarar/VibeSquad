@@ -1011,6 +1011,22 @@ test("an attached spawn hook error refuses creation while a bare backend can cre
   } finally { await b.close(); }
 });
 
+test("Solid867 M1: a runner create that fails after its created record answers 500; a refusal before it stays 4xx", async () => {
+  const b = await bootCtl();
+  try {
+    const { provider, model } = req().config;
+    await assert.rejects(b.backend.rc.request("POST", "/agents", { provider: "no-such-provider", cwd: b.home, prompt: "hi" }),
+      (err) => err.status === 400 && !err.transport, "a refusal before created is a 4xx");
+    assert.equal(b.runner.list().length, 0);
+    const realAppend = b.runner._appendInput;
+    b.runner._appendInput = () => { throw new Error("disk full appending input"); };
+    await assert.rejects(b.backend.rc.request("POST", "/agents", { provider, model, cwd: b.home, prompt: "hi" }),
+      (err) => err.status === 500 && /disk full/.test(err.message), "a failure after created is a 5xx");
+    b.runner._appendInput = realAppend;
+    assert.equal(b.runner.list().length, 1, "the agent's created record was written before the failure");
+  } finally { await b.close(); }
+});
+
 test('a failed unwedge releases the dispatch lease and records the canary failure', async () => {
   const b = await bootCtl();
   const slots = createDispatchSlots();

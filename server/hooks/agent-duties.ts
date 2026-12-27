@@ -4874,7 +4874,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const dispatchLeaseHolder = async (token: string): Promise<{ id?: string; archived?: string; unknown?: boolean }> => {
       if (!token || !paseoApi?.agents?.list) return { unknown: true };
       try {
-        const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true } } as any);
+        // Solid867 M2: the runner roster facade (runner-hooks.mjs agents.list) drops archived agents unless
+        // filter.includeArchived is set; the archived-holder branch below needs them.
+        const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true } } as any);
         const hits = ((res?.entries ?? []) as any[]).map(e => e?.agent)
           .filter(a => a?.id && a.labels?.["vs.dispatch-lease"] === token);
         const live = hits.find(a => !a.archivedAt);

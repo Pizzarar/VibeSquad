@@ -362,7 +362,10 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           // idea-3186 Race 4: if the coordinator/client disconnected while awaiting budget, do not commit an orphan create.
           if (res.destroyed || res.writableEnded || req.socket?.destroyed) return;
           const nid = runner.create(b);
-          return json(res, 201, { id: nid, ...runner.queuePosition(nid), ...(seat ? { seatSecurity: SEAT_SECURITY } : {}) }); // over a turn cap it queues and answers at once
+          let position;
+          // Solid867 M1: the agent exists now; a failure past this point is a 5xx, never the catch's default 400 (read as "not created").
+          try { position = runner.queuePosition(nid); } catch (err) { return json(res, 500, { error: err?.message || String(err) }); }
+          return json(res, 201, { id: nid, ...position, ...(seat ? { seatSecurity: SEAT_SECURITY } : {}) }); // over a turn cap it queues and answers at once
         }
         if (req.method === 'GET') {
           if (url.searchParams.get('full') !== '1') return json(res, 200, { ids: runner.list() });

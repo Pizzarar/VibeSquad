@@ -2788,6 +2788,57 @@ test("Solid859 M1: an uncertain dispatch (runner timeout, roster unreadable) kee
   } finally { h.stop?.(); }
 }));
 
+// Solid867 M1: the real runner-client error shapes. A refused connect never reached the runner (confirmed: release now); a
+// 500 after the runner wrote `created` may leave the reviewer alive (uncertain: keep the waiver and slot for a late bind).
+for (const { name, fetchImpl, uncertain } of [
+  { name: "ECONNREFUSED before the request reached the runner", uncertain: false,
+    fetchImpl: async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" }) }); } },
+  { name: "HTTP 500 after the runner wrote created", uncertain: true,
+    fetchImpl: async () => new Response(JSON.stringify({ error: "disk full appending input" }), { status: 500, headers: { "content-type": "application/json" } }) },
+  { name: "mid-flight ECONNRESET", uncertain: true,
+    fetchImpl: async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }); } },
+  { name: "HTTP 409 refusal before created", uncertain: false,
+    fetchImpl: async () => new Response(JSON.stringify({ error: "Can't switch: predecessor lead not found." }), { status: 409, headers: { "content-type": "application/json" } }) },
+]) {
+  test(`Solid867 M1: ${name} ${uncertain ? "keeps the waiver and slot reserved" : "releases the waiver and slot at once"}`, withEnv(async env => {
+    const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+    const { repo, agents } = evFixture(env);
+    const slots = createDispatchSlots();
+    const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, dispatchSlots: slots });
+    try {
+      await h.attachPaseo(agents);
+      const scope = { team: "vibesquad", lane: "vibesquad" };
+      const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+      const request = () => ({
+        config: { title: "UX Review", provider: "claude", cwd: repo }, prompt: "review the UI",
+        labels: LABELS("UX Review", { stakes: "tierA-security", "vs.profile-derived": "provider" }),
+      });
+      const grant = await h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+      let sent;
+      const client = new RunnerClient({ home: env.vsHome, caller: null, fetchImpl: async (url, init) => { sent = JSON.parse(init.body); return fetchImpl(); } });
+      void client.home; // pin the discovery home, then point at a fake runner
+      client.conn = { port: 1, token: "t" };
+      client.requireRunning = async () => {};
+      const backend = new RunnerBackend({ client, hooks: { before: (_, ctx) => h.before({ ...ctx, reviewCaller: async () => caller }) } });
+      await assert.rejects(backend.createAgent(request()));
+      const token = sent?.meta?.labels?.["vs.dispatch-lease"];
+      assert.ok(token, "the create request went out with a lease token");
+      const released = metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived"));
+      const waivers = h.stop.listReviewWaivers({ kind: "owner" }).map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft }));
+      const pool = sent.provider;
+      if (uncertain) {
+        assert.equal(released, false, "waiver not released while the reviewer may exist");
+        assert.deepEqual(waivers, [{ id: grant.id, status: "reserved", usesLeft: 0 }]);
+        assert.equal(slots.state(pool, "ux-review", true).count, 1, "the slot stays counted for a late bind");
+      } else {
+        assert.equal(released, true, "a confirmed non-creation releases the waiver");
+        assert.deepEqual(waivers, [{ id: grant.id, status: "pending", usesLeft: 1 }]);
+        assert.equal(slots.state(pool, "ux-review", true).count, 0, "the slot is free at once");
+      }
+    } finally { h.stop?.(); }
+  }));
+}
+
 test("idea-2739: writer and reviewer match the same live promise, including expiry and revocation during lookup", withEnv(async env => {
   const { repo } = evFixture(env);
   const { createReviewWaivers } = await import("../server/review-waiver.mjs");

@@ -454,7 +454,8 @@ test("idea-2728: an aborted dispatch whose agent exists keeps its lease (reconci
     before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
     on() { return () => {}; },
   });
-  stop.setPaseo({ agents: { list: async () => ({ entries: live.map(agent => ({ agent })) }) } });
+  // Solid867 M2: the real facade's filter contract (runner-hooks.mjs agents.list): archived agents only with includeArchived.
+  stop.setPaseo({ agents: { list: async (opts) => ({ entries: live.filter(a => opts?.filter?.includeArchived === true || !a.archivedAt).map(agent => ({ agent })) }) } });
   const dispatch = async () => {
     let settle, token;
     const request = { config: { cwd: dir, title: "Raced worker" }, labels: { role: "worker", profile: "Implement" } };
@@ -490,6 +491,13 @@ test("idea-2728: an aborted dispatch whose agent exists keeps its lease (reconci
     const d = await dispatch();
     await d.settle(undefined, { uncertain: true });
     assert.equal(slots.state(primary, role, true).count, 1);
+    // Solid867 M2: an uncertain settlement whose holder is already archived is confirmed (it ran and ended): released, not held.
+    // Passes only when the lookup asks the roster for archived agents.
+    stop.setPaseo({ agents: { list: async (opts) => ({ entries: live.filter(a => opts?.filter?.includeArchived === true || !a.archivedAt).map(agent => ({ agent })) }) } });
+    const e = await dispatch();
+    live.push({ id: "runner-archived-holder", archivedAt: "2026-12-27T00:00:00Z", labels: { "vs.dispatch-lease": e.token } });
+    await e.settle(undefined, { uncertain: true });
+    assert.equal(slots.state(primary, role, true).count, 1, "only d's uncertain lease stays counted; e's archived holder released it");
   } finally { stop(); }
 });
 
