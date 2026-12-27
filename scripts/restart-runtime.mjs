@@ -2406,9 +2406,12 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       // idea-673: an abort throws straight here; keeping its control nonce lets vs restart abort's ack poll still see it.
       progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
     } finally {
-      await releaseRestartName(nameServer);
-      const holder = readJson(lockFile);
-      if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
+      try {
+        const holder = readJson(lockFile);
+        if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
+      } finally {
+        await releaseRestartName(nameServer);
+      }
     }
   }
   return result;

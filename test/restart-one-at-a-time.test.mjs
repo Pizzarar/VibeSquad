@@ -860,7 +860,7 @@ test("two processes: B gets EADDRINUSE before A writes lock file and A finishes 
   assert.equal(existsSync(dirs.lockFile), false, "lock file cleaned up");
 });
 
-test("release order releases OS name before removing lock file, and restart started right after another finished succeeds", { skip: skipWithoutOsName }, async () => {
+test("release order removes lock file before releasing OS name, and restart started right after another finished succeeds", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
   const origCreateServer = net.createServer;
@@ -882,8 +882,8 @@ test("release order releases OS name before removing lock file, and restart star
     let sleeps = 0;
     const r1 = await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; }, sleep: () => { sleeps += 1; return Promise.resolve(); } }), env, () => {});
     assert.equal(r1.alreadyRunning, undefined);
-    assert.equal(lockExistsAtNameRelease, true, "OS name must be released while lock file still exists");
-    assert.equal(existsSync(dirs.lockFile), false, "lock file removed after name release");
+    assert.equal(lockExistsAtNameRelease, false, "lock file must be removed before OS name is released");
+    assert.equal(existsSync(dirs.lockFile), false, "lock file removed before name release");
 
     const r2 = await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; }, sleep: () => { sleeps += 1; return Promise.resolve(); } }), env, () => {});
     assert.equal(r2.alreadyRunning, undefined, "restart started right after previous finished must succeed");
@@ -901,6 +901,117 @@ test("release order releases OS name before removing lock file, and restart star
   assert.equal(first.result?.alreadyRunning, false, `first stderr=${first.stderr}`);
   assert.equal(second.result?.alreadyRunning, false, `second stderr=${second.stderr}`);
   assert.equal(readEntries(entriesFile).length, 2, "both sequential child restarts entered");
+});
+
+test("H1 cleanup race: A paused in cleanup still holds OS name, B refuses until A lets go, and A never deletes B's lock file", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const aPaused = path.join(dirs.root, "a-paused");
+  const aRelease = path.join(dirs.root, "a-release");
+  const bEntered = path.join(dirs.root, "b-entered");
+  const bRelease = path.join(dirs.root, "b-release");
+
+  // A holds an aged lock (>45m) and pauses right after verifying its own PID, before rmSync(lockFile).
+  const procA = runChild({
+    ...dirs,
+    entriesFile,
+    pauseBeforeRmLock: true,
+    pausedSignal: aPaused,
+    releaseSignal: aRelease,
+    nowOffsetMs: -46 * 60000,
+  });
+  await waitForFile(aPaused);
+  assert.equal(JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid, procA.child.pid, "A owns lock file before cleanup unlink");
+
+  const procB = runChild({
+    ...dirs,
+    entriesFile,
+    enteredSignal: bEntered,
+    holdInBodySignal: bRelease,
+  });
+  const bRace = await Promise.race([
+    waitForFile(bEntered, 4000).then(() => "entered"),
+    procB.done.then((out) => ({ out })),
+  ]);
+
+  if (bRace === "entered") {
+    // Broken order (name released before unlink): B replaced A's aged lock; resume A so we can observe if A deletes B's file.
+    const bLockPidBefore = JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid;
+    writeFileSync(aRelease, "go");
+    await procA.done;
+    const bLockExistsAfterA = existsSync(dirs.lockFile);
+    writeFileSync(bRelease, "go");
+    await procB.done;
+    assert.fail(`B entered while A was paused in cleanup (B lock pid=${bLockPidBefore}, survived A's resume=${bLockExistsAfterA})`);
+  }
+
+  assert.equal(bRace.out.result?.alreadyRunning, true, `B must refuse while A holds OS name in cleanup; stderr=${bRace.out.stderr}`);
+  assert.ok(bRace.out.result.logs.some((l) => l.includes('"reason":"already-running"')));
+  assert.equal(JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid, procA.child.pid, "A's lock file remains intact while B refused");
+
+  writeFileSync(aRelease, "go");
+  const outA = await procA.done;
+  assert.equal(outA.result?.alreadyRunning, false, `A stderr=${outA.stderr}`);
+  assert.equal(existsSync(dirs.lockFile), false, "A removed its own lock file");
+
+  // Once A has finished, a new run C enters cleanly and owns its own lock file.
+  const cEntered = path.join(dirs.root, "c-entered");
+  const cRelease = path.join(dirs.root, "c-release");
+  const procC = runChild({ ...dirs, entriesFile, enteredSignal: cEntered, holdInBodySignal: cRelease });
+  await waitForFile(cEntered);
+  assert.equal(JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid, procC.child.pid, "C owns lock file after A exited");
+  writeFileSync(cRelease, "go");
+  const outC = await procC.done;
+  assert.equal(outC.result?.alreadyRunning, false, `C stderr=${outC.stderr}`);
+  assert.equal(existsSync(dirs.lockFile), false, "C cleaned up its lock file");
+  assert.deepEqual(readEntries(entriesFile), [String(procA.child.pid), String(procC.child.pid)]);
+});
+
+test("H1 nested finally: throwing lock removal in cleanup still releases OS name", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origRmSync = fs.default.rmSync;
+  const origCreateServer = net.createServer;
+  const order = [];
+  let threw = false;
+
+  fs.default.rmSync = function patchedRm(file, ...rest) {
+    if (!threw && String(file) === dirs.lockFile) {
+      threw = true;
+      order.push("rm-throw");
+      throw Object.assign(new Error("simulated lock unlink failure"), { code: "EACCES" });
+    }
+    return origRmSync.apply(this, arguments);
+  };
+  syncBuiltinESMExports();
+
+  net.createServer = function patchedCreateServer(...args) {
+    const srv = origCreateServer.apply(this, args);
+    const origClose = srv.close.bind(srv);
+    srv.close = (cb) => {
+      order.push("name-close");
+      return origClose(cb);
+    };
+    return srv;
+  };
+
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    await assert.rejects(
+      () => restartRuntime(opts, stubDeps(), env, () => {}),
+      (err) => err && err.code === "EACCES" && err.message.includes("simulated lock unlink failure")
+    );
+    assert.equal(threw, true, "rmSync on lock file must have been attempted");
+    assert.deepEqual(order, ["rm-throw", "name-close"], "lock removal must run before OS name release");
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "OS name must be released even when lock removal throws");
+  } finally {
+    net.createServer = origCreateServer;
+    fs.default.rmSync = origRmSync;
+    syncBuiltinESMExports();
+  }
 });
 
 test("R8 M1: mixed-case Windows path gives helper and production the same name", async () => {
