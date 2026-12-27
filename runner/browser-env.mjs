@@ -295,6 +295,22 @@ function inspectSnapTmpdir(tmpdir, { home, platform }) {
 }
 
 /**
+ * True when `tmpdir` is a snap-visible directory (neither under a hidden `$HOME` path nor under `/tmp`,
+ * nor a symlink/non-directory resolving there). Always true off Linux.
+ */
+export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = process.platform } = {}) {
+  if (platform !== "linux") return true;
+  if (!tmpdir) return false;
+  const rel = path.relative(home, tmpdir);
+  const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+  const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
+  const lexicalPrivateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  if (lexicalHidden || lexicalPrivateTmp) return false;
+  const inspected = inspectSnapTmpdir(tmpdir, { home, platform });
+  return !inspected.hidden && !inspected.privateTmp;
+}
+
+/**
  * Where a snap browser's temp files must go, or null to leave TMPDIR alone. Playwright makes its temp profile and artifacts
  * dirs under os.tmpdir() at launch. Two tmpdirs break that for a snap: a hidden dir under $HOME (the forge service's
  * ~/.cache/vibesquad-tmp), where the profile (SingletonLock) cannot be created, and /tmp, where the browser writes into the
@@ -443,9 +459,89 @@ export function verifyDirIdentity(identity, { home, platform = process.platform 
   }
 }
 
+function removeBoundDirLinux(targetIdentity, parentIdentity, { home, platform }) {
+  const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const parentPath = parentIdentity ? parentIdentity.realPath : path.dirname(targetIdentity.realPath);
+  const baseName = path.basename(targetIdentity.realPath);
+  if (!baseName || baseName === "." || baseName === "..") return false;
+
+  let parentFd = null;
+  let targetFd = null;
+  try {
+    parentFd = fs.openSync(parentPath, dirFlags);
+    const parentFst = fs.fstatSync(parentFd);
+    if (!parentFst.isDirectory()) return false;
+    if (parentIdentity && (parentFst.dev !== parentIdentity.dev || parentFst.ino !== parentIdentity.ino)) {
+      return false;
+    }
+
+    const targetViaParent = `/proc/self/fd/${parentFd}/${baseName}`;
+    targetFd = fs.openSync(targetViaParent, dirFlags);
+    const targetFst = fs.fstatSync(targetFd);
+    if (!targetFst.isDirectory() || targetFst.dev !== targetIdentity.dev || targetFst.ino !== targetIdentity.ino) {
+      return false;
+    }
+
+    if (parentIdentity && !verifyDirIdentity(parentIdentity, { home, platform })) return false;
+    if (!verifyDirIdentity(targetIdentity, { home, platform })) return false;
+
+    const emptyOpenDir = (dirFd) => {
+      const dirProc = `/proc/self/fd/${dirFd}`;
+      const entries = fs.readdirSync(dirProc, { withFileTypes: true });
+      for (const entry of entries) {
+        const childPath = `${dirProc}/${entry.name}`;
+        let lst;
+        try {
+          lst = fs.lstatSync(childPath);
+        } catch (err) {
+          if (err?.code === "ENOENT") continue;
+          throw err;
+        }
+        if (lst.isDirectory() && !lst.isSymbolicLink()) {
+          const childFd = fs.openSync(childPath, dirFlags);
+          try {
+            const childFst = fs.fstatSync(childFd);
+            if (!childFst.isDirectory() || childFst.dev !== lst.dev || childFst.ino !== lst.ino) {
+              throw new Error("[browser-env] directory identity changed during bound cleanup");
+            }
+            if ((childFst.mode & 0o700) !== 0o700) {
+              try { fs.fchmodSync(childFd, 0o700); } catch {}
+            }
+            emptyOpenDir(childFd);
+          } finally {
+            try { fs.closeSync(childFd); } catch {}
+          }
+          fs.rmdirSync(childPath);
+        } else {
+          fs.unlinkSync(childPath);
+        }
+      }
+    };
+
+    if ((targetFst.mode & 0o700) !== 0o700) {
+      try { fs.fchmodSync(targetFd, 0o700); } catch {}
+    }
+    emptyOpenDir(targetFd);
+
+    const finalLst = fs.lstatSync(targetViaParent);
+    if (finalLst.isSymbolicLink() || !finalLst.isDirectory() || finalLst.dev !== targetIdentity.dev || finalLst.ino !== targetIdentity.ino) {
+      return false;
+    }
+    fs.rmdirSync(targetViaParent);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (targetFd !== null) { try { fs.closeSync(targetFd); } catch {} }
+    if (parentFd !== null) { try { fs.closeSync(parentFd); } catch {} }
+  }
+}
+
 /**
  * Remove a directory bound to `(targetIdentity, parentIdentity)`. Refuses deletion and returns `false`
  * if either the parent base directory or the target directory changed identity or resolved outside `home`.
+ * On Linux, keeps the verified parent and target directory file descriptors open throughout recursive deletion
+ * so concurrent ancestor swaps cannot redirect deletion.
  */
 export function removeBoundDir(targetIdentity, parentIdentity = null, { home, platform = process.platform } = {}) {
   if (!targetIdentity?.realPath) return false;
@@ -454,6 +550,9 @@ export function removeBoundDir(targetIdentity, parentIdentity = null, { home, pl
     if (path.dirname(targetIdentity.realPath) !== parentIdentity.realPath) return false;
   }
   if (!verifyDirIdentity(targetIdentity, { home, platform })) return false;
+  if (platform === "linux" && process.platform === "linux") {
+    return removeBoundDirLinux(targetIdentity, parentIdentity, { home, platform });
+  }
   try {
     fs.rmSync(targetIdentity.realPath, { recursive: true, force: true, maxRetries: 3 });
     return true;

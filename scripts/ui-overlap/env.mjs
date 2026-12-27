@@ -13,6 +13,7 @@ import {
   isBrowserShim,
   isSnapBrowser,
   isSnapHiddenPath,
+  isSnapVisibleTmpdir,
   removeBoundDir,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
@@ -230,6 +231,7 @@ export const BROWSER_LOG_TAIL_LINES = 40;
 export const BROWSER_LOG_TAIL_BYTES = 8192;
 const INITIAL_TMPDIR = process.env.TMPDIR || "";
 let cachedSnapRunDir = null;
+let cachedSnapRunDirIdentity = null;
 
 function isPathInside(child, parent) {
   if (!child || !parent) return false;
@@ -336,11 +338,21 @@ function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(
 function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
   const validCommon = isRealDirInside(commonDir, home, { home, platform, exists });
   if (!validCommon) return null;
-  if (cachedSnapRunDir) {
+  if (cachedSnapRunDir && cachedSnapRunDirIdentity) {
     const reusable = isRealDirInside(cachedSnapRunDir, validCommon, { home, platform, exists });
-    if (reusable) return reusable;
+    if (reusable && verifyDirIdentity(cachedSnapRunDirIdentity, { home, platform })) {
+      return reusable;
+    }
+    cachedSnapRunDir = null;
+    cachedSnapRunDirIdentity = null;
   }
-  cachedSnapRunDir = snapRunDir(validCommon, { home, platform });
+  const nextDir = snapRunDir(validCommon, { home, platform });
+  const nextId = captureDirIdentity(nextDir, { home, platform });
+  if (!nextId) {
+    throw new Error(`[browser-env] Refusing to cache snap run dir with unverified identity: ${nextDir}`);
+  }
+  cachedSnapRunDir = nextDir;
+  cachedSnapRunDirIdentity = nextId;
   return cachedSnapRunDir;
 }
 
@@ -513,6 +525,9 @@ export function createBrowserIsolation({
   const parentId = captureDirIdentity(parent, idOpts);
   const isoDir = fs.mkdtempSync(path.join(parentId ? parentId.realPath : parent, "vs-b-"));
   const isoId = captureDirIdentity(isoDir, idOpts);
+  if (!isoId) {
+    throw new Error(`[browser-env] Refusing to use isolation directory with unverified identity: ${isoDir}`);
+  }
   const subdirs = {
     home: path.join(isoDir, "home"),
     data: path.join(isoDir, "data"),
@@ -534,12 +549,11 @@ export function createBrowserIsolation({
       fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
     }
   } catch (err) {
-    if (isoId) removeBoundDir(isoId, parentId, idOpts);
-    else { try { fs.rmSync(isoDir, { recursive: true, force: true }); } catch {} }
+    removeBoundDir(isoId, parentId, idOpts);
     throw err;
   }
   const removeIso = () => {
-    if (isoId) removeBoundDir(isoId, parentId, idOpts);
+    removeBoundDir(isoId, parentId, idOpts);
   };
   const unregisterExit = registerExitCleanup(removeIso);
   let cleaned = false;
@@ -571,7 +585,20 @@ export function createBrowserIsolation({
     opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
     return opts;
   };
-  return { isoDir, logFile, wrapperPath, isSnap: snap, subdirs, resolveUserDataDir, applyOptions, cleanup };
+  return {
+    isoDir,
+    isoId,
+    parentDir: parentId ? parentId.realPath : parent,
+    home,
+    platform,
+    logFile,
+    wrapperPath,
+    isSnap: snap,
+    subdirs,
+    resolveUserDataDir,
+    applyOptions,
+    cleanup,
+  };
 }
 
 function truncateTailUtf8(text, maxBytes) {
@@ -584,12 +611,37 @@ function truncateTailUtf8(text, maxBytes) {
   return buf.subarray(start).toString("utf8");
 }
 
-function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES) {
+function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES, { isoDir, isoId, platform = process.platform } = {}) {
   if (!logFile) return "";
-  let fd;
+  const fileName = path.basename(logFile);
+  if (!fileName || fileName === "." || fileName === "..") return "";
+  const dirPath = isoId?.realPath || isoDir || path.dirname(logFile);
+  let dirFd = null;
+  let fd = null;
   try {
-    fd = fs.openSync(logFile, fs.constants.O_RDONLY);
-    const size = fs.fstatSync(fd).size;
+    const fileFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    if (platform !== "win32" && process.platform !== "win32") {
+      const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+      dirFd = fs.openSync(dirPath, dirFlags);
+      const dirFst = fs.fstatSync(dirFd);
+      if (!dirFst.isDirectory()) return "";
+      if (isoId) {
+        if (dirFst.dev !== isoId.dev || dirFst.ino !== isoId.ino) return "";
+        const logParent = path.dirname(path.resolve(logFile));
+        if (logParent !== isoId.realPath && (!isoDir || logParent !== path.resolve(isoDir))) return "";
+      }
+      const openPath = platform === "linux" && process.platform === "linux"
+        ? `/proc/self/fd/${dirFd}/${fileName}`
+        : path.join(dirPath, fileName);
+      fd = fs.openSync(openPath, fileFlags);
+    } else {
+      const lst = fs.lstatSync(logFile);
+      if (lst.isSymbolicLink() || !lst.isFile()) return "";
+      fd = fs.openSync(logFile, fileFlags);
+    }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return "";
+    const size = st.size;
     if (size <= 0) return "";
     const len = Math.min(size, maxBytes);
     const buf = Buffer.allocUnsafe(len);
@@ -598,14 +650,15 @@ function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES) {
   } catch {
     return "";
   } finally {
-    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+    if (dirFd !== null) { try { fs.closeSync(dirFd); } catch {} }
   }
 }
 
 /** Combine Chromium `--log-file` tail and Playwright `browserLogsCollector.recentLogs()` into a compact diagnostic tail. */
-export function formatBrowserCrashLog({ logFile, recentLogs = [], maxLines = BROWSER_LOG_TAIL_LINES, maxBytes = BROWSER_LOG_TAIL_BYTES } = {}) {
+export function formatBrowserCrashLog({ logFile, isoDir, isoId, recentLogs = [], maxLines = BROWSER_LOG_TAIL_LINES, maxBytes = BROWSER_LOG_TAIL_BYTES } = {}) {
   const sections = [];
-  const fileTail = readLogTail(logFile, maxBytes).trim();
+  const fileTail = readLogTail(logFile, maxBytes, { isoDir, isoId }).trim();
   if (fileTail) {
     const lines = fileTail.split(/\r?\n/).filter(Boolean).slice(-maxLines);
     if (lines.length) sections.push(`-- chromium log --\n${lines.join("\n")}`);
@@ -805,7 +858,21 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       );
     }
     try {
-      return { launchOpts: iso.applyOptions(withGpu), iso };
+      let launchInput = withGpu;
+      if (iso.isSnap) {
+        const snapTmpFallback = iso.parentDir || (iso.isoDir ? path.dirname(iso.isoDir) : null);
+        const isoHome = iso.home ?? os.homedir();
+        const isoPlatform = iso.platform ?? process.platform;
+        if (snapTmpFallback && isSnapVisibleTmpdir(snapTmpFallback, { home: isoHome, platform: isoPlatform })) {
+          if (!isSnapVisibleTmpdir(process.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
+            process.env.TMPDIR = snapTmpFallback;
+          }
+          if (launchInput?.env && !isSnapVisibleTmpdir(launchInput.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
+            launchInput = { ...launchInput, env: { ...launchInput.env, TMPDIR: snapTmpFallback } };
+          }
+        }
+      }
+      return { launchOpts: iso.applyOptions(launchInput), iso };
     } catch (err) {
       iso.cleanup();
       throw err;
@@ -813,7 +880,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   };
   const surfaceCrash = (iso, browser, extraLogs = [], collector = null) => {
     const recentLogs = [...getPlaywrightRecentLogs(browser, collector), ...extraLogs];
-    const text = formatBrowserCrashLog({ logFile: iso?.logFile, recentLogs });
+    const text = formatBrowserCrashLog({ logFile: iso?.logFile, isoDir: iso?.isoDir, isoId: iso?.isoId, recentLogs });
     if (!text) return null;
     const saved = persistBrowserCrashLog(text);
     const header = saved
@@ -831,7 +898,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   const attachLaunchFailureLog = (err, iso) => {
     if (!iso) return err;
     const extraLogs = extractErrorLogLines(err);
-    const text = formatBrowserCrashLog({ logFile: iso.logFile, recentLogs: extraLogs });
+    const text = formatBrowserCrashLog({ logFile: iso.logFile, isoDir: iso.isoDir, isoId: iso.isoId, recentLogs: extraLogs });
     if (!text) return err;
     const saved = persistBrowserCrashLog(text);
     if (err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("[browser-env] browser log")) {
@@ -931,7 +998,12 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
             return info;
           }
           if (!crashHandledForCurrent && currentIso) {
-            const text = formatBrowserCrashLog({ logFile: currentIso.logFile, recentLogs: getPlaywrightRecentLogs(current, currentCollector) });
+            const text = formatBrowserCrashLog({
+              logFile: currentIso.logFile,
+              isoDir: currentIso.isoDir,
+              isoId: currentIso.isoId,
+              recentLogs: getPlaywrightRecentLogs(current, currentCollector),
+            });
             if (text) {
               crashHandledForCurrent = true;
               const saved = persistBrowserCrashLog(text);
