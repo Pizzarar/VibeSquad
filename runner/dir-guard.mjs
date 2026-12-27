@@ -270,6 +270,8 @@ function defaultTmpBase(env, dir, at) {
 function mktempTargets(rawArgs, dir, env, at) {
   const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, templates } = parseMktempArgs(rawArgs, env);
   if (skip || !isDir) return [];
+  // GNU mktemp rejects any --suffix containing a path separator before creating anything.
+  if (suffix.includes('/') || (process.platform === 'win32' && suffix.includes('\\'))) return [];
   if (!templates.length) {
     if (tmpdirDynamic) return [];
     const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
@@ -308,11 +310,31 @@ function operands(rawWords, valueOpts = new Set()) {
   return out;
 }
 
+function cdUsesPhysical(args) {
+  let physical = false;
+  for (const w of args) {
+    const t = w.text;
+    if (t === '--') break;
+    if (t.length > 1 && t.startsWith('-')) {
+      if (/^-[LPe@]+$/.test(t)) {
+        for (const ch of t.slice(1)) {
+          if (ch === 'P') physical = true;
+          else if (ch === 'L') physical = false;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return physical;
+}
+
 const TRACKED_ENV_KEYS = ['TMPDIR', 'TEMP', 'TMP', 'VIBESQUAD_HOME'];
 const TRACKED_ENV_VARS = new Set(TRACKED_ENV_KEYS);
 const RAW_OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
 const stateKey = (st) => JSON.stringify([
   st.cwd ?? null,
+  st.pwd ?? null,
   ...TRACKED_ENV_KEYS.map((k) => (st.env[k] === undefined ? ['U'] : st.env[k] === null ? ['D'] : ['S', st.env[k]])),
 ]);
 const emptyOverflow = () => ({ vars: new Set(), cwd: false, allEnv: false });
@@ -365,7 +387,7 @@ function mergeStateSets(...sets) {
         if (!ref) {
           overflow = { vars: new Set(), cwd: true, allEnv: true };
         } else {
-          if (st.cwd !== ref.cwd) overflow.cwd = true;
+          if (st.cwd !== ref.cwd || st.pwd !== ref.pwd) overflow.cwd = true;
           for (const key of TRACKED_ENV_KEYS) {
             if (st.env[key] !== ref.env[key]) overflow.vars.add(key);
           }
@@ -546,7 +568,7 @@ function splitRawSegments(src, { powershell = false } = {}) {
  * `uncertain` is non-null when tracked state overflowed before a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`).
  * `mktemp`: 'include' (default), 'exclude', or 'only'.
  */
-export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
+export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
   const out = [];
   if (depth > 3) return { dirs: out, uncertain: null };
   const segs = splitRawSegments(command, { powershell });
@@ -557,7 +579,9 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       .map((t) => (rawExp ? { ...t, rawExp: true, raw } : { ...t, raw }));
   };
   const initDir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
-  let succ = { states: [{ env, cwd: initDir }], overflow: cloneOverflow(overflow) };
+  const initPwd = pwd === undefined ? path.resolve(initDir) : (pwd === null ? null : path.resolve(msysToWin(pwd)));
+  const initPhysical = real(initDir);
+  let succ = { states: [{ env, cwd: initPhysical, pwd: initPwd }], overflow: cloneOverflow(overflow) };
   let fail = { states: [], overflow: emptyOverflow() };
   let prevOp = null;
   let uncertain = null;
@@ -613,11 +637,11 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
     const segSeen = new Set();
     const emit = (p) => { if (p && !segSeen.has(p)) { segSeen.add(p); out.push(p); } };
     const add = (p) => { if (p && !exists(p)) emit(p); };
-    const scanSubs = (word, subDir, subEnv) => {
+    const scanSubs = (word, subDir, subPwd, subEnv) => {
       if (!word.subs?.length) return false;
       if (subDir) {
         for (const sub of word.subs) {
-          const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, env: subEnv, depth: depth + 1, mktemp, overflow: inOv });
+          const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, pwd: subPwd, env: subEnv, depth: depth + 1, mktemp, overflow: inOv });
           for (const p of subRes.dirs) emit(p);
           if (subRes.uncertain) markUncertain(subRes.uncertain);
         }
@@ -627,6 +651,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
     for (const cur of inSet.states) {
       const curEnv = cur.env;
       const curDir = cur.cwd;
+      const curPwd = cur.pwd;
       let idx = 0;
       let segEnv = curEnv;
       let hasSubs = false;
@@ -641,7 +666,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
           if (REDIR_STANDALONE.test(redirText(w))) {
             if (idx + 1 < rawWords.length) {
               for (const rw of expandWord(rawWords[idx + 1], segEnv)) {
-                if (scanSubs(rw, curDir, segEnv)) hasSubs = true;
+                if (scanSubs(rw, curDir, curPwd, segEnv)) hasSubs = true;
               }
             }
             idx += 2;
@@ -651,7 +676,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
           continue;
         }
         if (!/^[A-Za-z_]\w*=/.test(w.text) && !WRAPPERS.has(w.text)) break;
-        if (scanSubs(w, curDir, segEnv)) hasSubs = true;
+        if (scanSubs(w, curDir, curPwd, segEnv)) hasSubs = true;
         if (/^TMPDIR=/.test(w.text)) {
           inlineTmpdirOverride = true;
           inlineTmpdirExp = isWordDynamic(w);
@@ -666,12 +691,13 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       const ws = [...cmdToks];
       for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
       for (const w of ws) {
-        if (scanSubs(w, curDir, curEnv)) hasSubs = true;
+        if (scanSubs(w, curDir, curPwd, curEnv)) hasSubs = true;
       }
       let args = stripRedirs(ws.slice(1));
       const origArgs = args;
       let branchEnv = curEnv;
       let branchCwd = curDir;
+      let branchPwd = curPwd;
       let branchCanFail = true;
       let succOv = cloneOverflow(inOv);
       let failOv = cloneOverflow(inOv);
@@ -724,8 +750,21 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
         branchEnv = expEnv;
         branchCanFail = hasSubs;
       } else if (CD.has(name)) {
+        const physical = cdUsesPhysical(args);
         const target = operands(args)[0];
-        branchCwd = target ? at(curDir, target) : curEnv.HOME || os.homedir();
+        const operand = target ? msysToWin(target.text) : msysToWin(curEnv.HOME || os.homedir());
+        if (target && (target.dynamic || !target.text)) {
+          branchPwd = null;
+          branchCwd = null;
+        } else if (physical) {
+          const base = path.isAbsolute(operand) ? operand : curDir === null ? null : joinRaw(curDir, operand);
+          branchCwd = base === null ? null : real(base);
+          branchPwd = branchCwd;
+        } else {
+          const base = path.isAbsolute(operand) ? path.resolve(operand) : curPwd === null ? null : path.resolve(curPwd, operand);
+          branchPwd = base;
+          branchCwd = base === null ? null : real(base);
+        }
         const cdFixedAbs = Boolean(target && !cmdHasExp && !origArgs.some(isWordDynamic) && !hasSubs && isAbsoluteFixedWord(target));
         branchCanFail = true;
         if (cdFixedAbs) {
@@ -746,7 +785,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
         if (i >= 0 && args[i + 1]) {
           if (inOvAny && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
           else if (curDir) {
-            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, env: segEnv, depth: depth + 1, mktemp, overflow: inOv });
+            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, pwd: curPwd, env: segEnv, depth: depth + 1, mktemp, overflow: inOv });
             for (const p of subRes.dirs) emit(p);
             if (subRes.uncertain) markUncertain(subRes.uncertain);
           }
@@ -813,7 +852,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
           add(at(curDir, target));
         }
       }
-      nextSucc.push({ env: branchEnv, cwd: branchCwd });
+      nextSucc.push({ env: branchEnv, cwd: branchCwd, pwd: branchPwd });
       nextSuccOvs.push(succOv);
       if (branchCanFail) {
         nextFail.push(cur);

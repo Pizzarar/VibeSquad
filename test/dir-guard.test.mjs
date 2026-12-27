@@ -7,7 +7,7 @@ import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
-import { hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
+import { acpGateRefusal, hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-dirguard-"));
@@ -102,8 +102,11 @@ test("idea-2949 M4: `..` after a symlink is resolved through the link, not colla
   // lexically `<wt>/lnk-up/../x` is `<wt>/x` (managed); through the link it is `<root>/loose-target/x` (loose).
   assert.equal(isManagedDir(`${wt}/lnk-up/../x`, { env }), false);
   assert.equal(isManagedDir(`${wt}/plain/../x`, { env }), true);
-  assert.deepEqual(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`).length, 1);
-  assert.equal(isManagedDir(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`)[0], { env }), false);
+  // Default logical `cd` (-L) collapses `lnk-up/..` lexically to `<wt>`, while `cd -P` and kernel-resolved operands follow the symlink first.
+  assert.equal(isManagedDir(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`)[0], { env }), true);
+  assert.equal(isManagedDir(made(`cd -P ${fw(wt)}/lnk-up/.. && mkdir x`)[0], { env }), false);
+  assert.equal(isManagedDir(made(`cd ${fw(wt)}/lnk-up && mkdir ../x`)[0], { env }), false);
+  assert.equal(isManagedDir(made(`mkdir ${fw(wt)}/lnk-up/../x`)[0], { env }), false);
 });
 
 test("idea-2185: TMPDIR symlinked to / never re-admits / after realpath", { skip: process.platform === "win32" }, () => {
@@ -1009,4 +1012,113 @@ test("Solid632 M1/M2: safe --suffix after overflow and per-field overflow tracki
   assert.match(checkMktemp(`${tmpOverflow}; cd /tmp; mktemp -d`) ?? "", /could not be checked safely/);
   assert.match(checkMktemp(`${vsHomeOverflow}; export TMPDIR=/tmp; mktemp -d`) ?? "", /could not be checked safely/);
   assert.match(checkSafe(`${vsHomeOverflow}; export TMPDIR=/tmp; mktemp -d /tmp/vs-guard-632.XXXXXX`) ?? "", /could not be checked safely/);
+});
+
+test("Solid635 H1: mktempStateRefusal catches shell word-assembly obfuscations without raw regex pre-check", () => {
+  const sHome = join(root, "h635-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-635-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-635-h1", VS_ROLE: "worker" };
+  const checkMktemp = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: hEnv });
+  const checkHook = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: hEnv });
+  const checkAcp = (command, cwd = repo) => acpGateRefusal(command, { cwd, env: hEnv });
+
+  for (const cmd of [
+    'mk""temp -d "$HOME/.vibesquad/x.XXXXXX"',
+    'mk\\temp -d "$HOME/.vibesquad/x.XXXXXX"',
+    "'mk'temp -d \"$HOME/.vibesquad/x.XXXXXX\"",
+    "m''k\"\"\\temp -d \"$HOME/.vibesquad/x.XXXXXX\"",
+    `bash -c 'mk""temp -d "$HOME/.vibesquad/x.XXXXXX"'`,
+    `ba""sh -c 'mk\\temp -d "$HOME/.vibesquad/x.XXXXXX"'`,
+    'echo $(mk""temp -d "$HOME/.vibesquad/x.XXXXXX")',
+    `mk""temp -d ${fw(vsDir)}/x.XXXXXX`,
+  ]) {
+    assert.match(checkMktemp(cmd) ?? "", /VibeSquad internal state/, `mktempStateRefusal: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /VibeSquad internal state/, `hookRuleRefusal: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /VibeSquad internal state/, `acpGateRefusal: ${cmd}`);
+  }
+
+  // Obfuscated mktemp outside internal state and non-mktemp commands remain allowed
+  assert.equal(checkMktemp('mk""temp -d /tmp/vs-guard-635-ok.XXXXXX'), null);
+  assert.equal(checkHook('mk""temp -d /tmp/vs-guard-635-ok.XXXXXX'), null);
+  assert.equal(checkAcp('mk""temp -d /tmp/vs-guard-635-ok.XXXXXX'), null);
+  assert.equal(checkMktemp('echo "mktemp"'), null);
+  const tmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+  assert.equal(checkMktemp(`${tmpOverflow}; echo ok`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; mkdir sub`), null);
+});
+
+test("Solid635 H2: cd distinguishes logical pwd (default/-L) from physical cwd (operands and -P)", { skip: process.platform === "win32" }, () => {
+  const sHome = join(root, "h635-h2");
+  const vsDir = join(sHome, ".vibesquad");
+  const vsSub = join(vsDir, "sub");
+  const vsDeep = join(vsSub, "deep");
+  const vsSibling = join(vsDir, "sibling");
+  const safeDir = join(root, "safe-635-h2");
+  mkdirSync(vsDeep, { recursive: true });
+  mkdirSync(vsSibling, { recursive: true });
+  mkdirSync(safeDir, { recursive: true });
+  const lnkDeep = join(safeDir, "lnk-deep");
+  const lnkSub = join(safeDir, "lnk-sub");
+  symlinkSync(vsDeep, lnkDeep);
+  symlinkSync(vsSub, lnkSub);
+  const hEnv = { HOME: sHome, TMPDIR: safeDir, VS_AGENT_ID: "rn-635-h2" };
+  const check = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: hEnv });
+
+  // (a) Default logical cd (-L) collapses symlink/.. lexically to parent of symlink (<safeDir>), NOT parent of target (<vsSub>)
+  assert.equal(check(`cd ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`), null);
+  assert.equal(check(`cd -L ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`), null);
+  assert.equal(check(`cd -PL ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`), null);
+  assert.deepEqual(dirsCreatedBy(`cd ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`, { cwd: repo, env: hEnv }), [join(safeDir, "x.XXXXXX")]);
+  assert.equal(check(`cd ${fw(lnkDeep)} && cd .. && mktemp -d x.XXXXXX`), null);
+  assert.equal(check(`cd ${fw(lnkDeep)} && bash -c 'cd .. && mktemp -d x.XXXXXX'`), null);
+
+  // Explicit cd -P resolves symlink before .. (enters <vsSub>) -> MUST refuse
+  assert.match(check(`cd -P ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd -LP ${fw(lnkDeep)}/.. && mktemp -d x.XXXXXX`) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(lnkDeep)} && cd -P .. && mktemp -d x.XXXXXX`) ?? "", /VibeSquad internal state/);
+
+  // (b) Relative operands (mktemp/mkdir) resolve .. against physical cwd (kernel semantics)
+  assert.match(check(`cd ${fw(lnkSub)} && mktemp -d ../x.XXXXXX`) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(lnkSub)} && mktemp -d ../sibling/x.XXXXXX`) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(lnkSub)} && bash -c 'mktemp -d ../x.XXXXXX'`) ?? "", /VibeSquad internal state/);
+  assert.deepEqual(
+    dirsCreatedBy(`cd ${fw(lnkSub)} && mktemp -d ../x.XXXXXX`, { cwd: repo, env: hEnv }),
+    [`${vsSub}/../x.XXXXXX`],
+  );
+  assert.deepEqual(
+    dirsCreatedBy(`cd ${fw(lnkSub)} && mkdir ../x`, { cwd: repo, env: hEnv }),
+    [`${vsSub}/../x`],
+  );
+});
+
+test("Solid635 M1: mktemp --suffix containing a path separator is rejected by mktemp and not falsely refused", () => {
+  const sHome = join(root, "h635-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-635-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const badSfx = `/../../${vsDir}/x`;
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, BAD_SFX: badSfx, VS_AGENT_ID: "rn-635-m1" };
+  const check = (command, envObj = hEnv) => mktempStateRefusal(command, { cwd: repo, env: envObj });
+
+  for (const cmd of [
+    `mktemp -d /tmp/vs-guard-review.XXXXXX --suffix=${badSfx}`,
+    `mktemp -d /tmp/vs-guard-review.XXXXXX --suffix ${badSfx}`,
+    `mktemp -d --suffix=${badSfx} /tmp/vs-guard-review.XXXXXX`,
+    'mktemp -d /tmp/vs-guard-review.XXXXXX --suffix="$BAD_SFX"',
+    "mktemp -d /tmp/vs-guard-review.XXXXXX --suffix=/a",
+  ]) {
+    assert.equal(check(cmd), null, cmd);
+    assert.deepEqual(dirsCreatedBy(cmd, { cwd: repo, env: hEnv }), [], cmd);
+  }
+
+  // Valid suffixes without path separators still behave normally
+  assert.deepEqual(
+    dirsCreatedBy("mktemp -d /tmp/vs-guard-review.XXXXXX --suffix=.log", { cwd: repo, env: hEnv }),
+    ["/tmp/vs-guard-review.XXXXXX.log"],
+  );
+  assert.match(check("mktemp -d ~/.vibesquad/x.XXXXXX --suffix=.log") ?? "", /VibeSquad internal state/);
 });

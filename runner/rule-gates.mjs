@@ -119,9 +119,9 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
 /** R0 hard gate for worker shell gates: mktemp -d targeting ~/.vibesquad / $VIBESQUAD_HOME internal state protects secrets (auth tokens/credentials) and Tier A security review independence (agent/review/verdict state). */
 export function mktempStateRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   const src = String(command ?? '');
-  if (!/\bmktemp\b/i.test(src)) return null;
   // Check the resolved parent directory rather than the literal template path: mktemp randomizes the basename inside that parent
   // and does not follow a symlink at the literal template basename.
+  // No raw-string `mktemp` pre-check: shell word assembly (`mk""temp`, `mk\temp`, `'mk'temp`) only resolves to `mktemp` after tokenization.
   const { dirs, uncertain } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' });
   const badState = dirs.find((p) => isVibesquadInternalPath(path.dirname(p), { env }));
   if (badState) return dirGuardRefusal(badState, { reason: 'vibesquad-state' });
