@@ -486,6 +486,37 @@ test('idea-673 (rn-01a55ab3f1bf minor): vs restart abort reports the abort when 
   assert.match(ackMarker.out, /aborted in its idle wait: nothing was stopped/);
 });
 
+test('idea-4011 M3: vs restart extend treats a matching control ack as authoritative success even when progress snapshot is stale', async () => {
+  const home = firingHome();
+  const oldDeadline = new Date(FIRED + 600_000).toISOString();
+  const newDeadline = new Date(FIRED + 1_200_000).toISOString();
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: oldDeadline });
+  const extWithDeadline = await vsRestartRc(home, ['extend', '10'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const n = readControl(home).nonce;
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: n, kind: 'extend', by: 'owner', at: new Date(FIRED + 61_000).toISOString(), waitDeadline: newDeadline }));
+    },
+  });
+  assert.equal(extWithDeadline.code, 0);
+  assert.doesNotMatch(extWithDeadline.out, /left its idle wait/);
+  assert.match(extWithDeadline.out, new RegExp(`now waits for runner idle until ${newDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(rr-test-0001\\)`));
+
+  // Ack without waitDeadline falls back to ctl.extendUntil rather than the stale progress snapshot's oldDeadline.
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: oldDeadline });
+  const extNoDeadline = await vsRestartRc(home, ['extend', '10'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const c = readControl(home);
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: c.nonce, kind: 'extend', by: 'owner', at: new Date(FIRED + 62_000).toISOString() }));
+    },
+  });
+  assert.equal(extNoDeadline.code, 0);
+  assert.doesNotMatch(extNoDeadline.out, /left its idle wait/);
+  assert.doesNotMatch(extNoDeadline.out, new RegExp(oldDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(extNoDeadline.out, new RegExp(`now waits for runner idle until ${newDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+});
+
 test('idea-673: with no open request, abort/extend reach a direct vs restart still waiting; with none waiting the old error stands', async () => {
   const home = tmp('vs-rc-home-');
   await assert.rejects(vsRestart(home, ['abort']), /no open restart request/);

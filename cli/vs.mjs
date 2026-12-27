@@ -4713,10 +4713,17 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
       const fired = e.code === "FIRING" ? rr.readRestartRequest(vsHome) : null;
       const { ctl, ack } = await scriptControl({ kind: "extend", minutes, req: fired });
       const p = ack.progress;
-      process.stdout.write(ack.acked && p?.control?.nonce === ctl.nonce
-        ? `vs restart (pid ${ctl.pid}) now waits for runner idle until ${p.waitDeadline}${fired ? ` (${fired.id})` : ""}; the drain was refreshed to cover it.\n`
-        : ack.acked ? `vs restart (pid ${ctl.pid}) left its idle wait before reading the extend (${p?.phase ?? "exited"}); see vs restart status.\n`
+      if (ack.confirmed) {
+        const deadline = (ack.ack?.pid === ctl.pid && ack.ack?.nonce === ctl.nonce && ack.ack?.waitDeadline)
+          || (p?.pid === ctl.pid && p?.control?.nonce === ctl.nonce && p?.waitDeadline)
+          || new Date(ctl.extendUntil).toISOString();
+        process.stdout.write(`vs restart (pid ${ctl.pid}) now waits for runner idle until ${deadline}${fired ? ` (${fired.id})` : ""}; the drain was refreshed to cover it.\n`);
+      } else {
+        const phase = p && p.pid === ctl.pid ? p.phase : "exited";
+        process.stdout.write(ack.acked
+          ? `vs restart (pid ${ctl.pid}) left its idle wait before reading the extend (${phase}); see vs restart status.\n`
           : `extend to ${new Date(ctl.extendUntil).toISOString()} written for vs restart pid ${ctl.pid}; it reads it on its next 2 s poll (vs restart status shows the new wait deadline).\n`);
+      }
       return 0;
     }
     process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
