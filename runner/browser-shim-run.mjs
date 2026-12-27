@@ -313,8 +313,11 @@ if (safeTmp && safeTmp !== "/tmp") {
   }
 }
 
-if (!stageBase && !alreadyIsolated) {
-  process.stderr.write("vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)\n");
+if (!stageBase && (needsArgStaging || !alreadyIsolated)) {
+  const msg = !alreadyIsolated
+    ? "vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)\n"
+    : "vs browser-shim: refusing snap Chromium launch (argument staging required, but no snap-visible staging directory available)\n";
+  process.stderr.write(msg);
   process.exit(1);
 }
 

@@ -37,6 +37,7 @@ import {
   withDefaultBrowserExecutable,
 } from "../scripts/ui-overlap/env.mjs";
 
+const INITIAL_HOME = os.homedir();
 const INITIAL_TMPDIR = os.tmpdir();
 const tmpDirs = [];
 test.after(() => {
@@ -1558,9 +1559,17 @@ printf 'TMPDIR=%s\\n' "$TMPDIR"
 
 test("M2 (Solid693): CLI shim never falls back to another snap's TMPDIR when own common dir provisioning fails", { skip: process.platform !== "linux" }, () => {
   const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
-  // Use INITIAL_TMPDIR so an earlier resolvePlaywright() test mutating process.env.TMPDIR into
-  // ~/snap/chromium/common/vs-pw-* cannot contaminate resolveSnapNameFromBinary(real) or touch real ~/snap.
-  const fakeHome = fs.mkdtempSync(path.join(INITIAL_TMPDIR, "vs693-"));
+  // Use INITIAL_TMPDIR when it sits outside /tmp (so an earlier resolvePlaywright() test mutating
+  // process.env.TMPDIR into ~/snap/chromium/common/vs-pw-* cannot contaminate this fixture). When
+  // hermetic.mjs places INITIAL_TMPDIR under /tmp, fall back to an existing directory outside /tmp
+  // so the control case still exercises the non-/tmp fallback branch in browser-shim-run.mjs.
+  const nonTmpBase = [
+    INITIAL_TMPDIR,
+    path.join(INITIAL_HOME, ".cache", "vs-test-tmp"),
+    "/var/tmp",
+  ].find((d) => d && path.relative("/tmp", d).startsWith("..") && fs.existsSync(d));
+  assert.ok(nonTmpBase, "need an existing directory outside /tmp for fixture home");
+  const fakeHome = fs.mkdtempSync(path.join(nonTmpBase, "vs693-"));
   tmpDirs.push(fakeHome);
   const binDir = path.join(fakeHome, "bin");
   const chromRun = path.join(fakeHome, "snap", "chromium", "common", "vs-pw-other");
@@ -1606,5 +1615,55 @@ test("M2 (Solid693): CLI shim never falls back to another snap's TMPDIR when own
   assert.equal(out.SNAP_NAME, "chromium_alt");
   assert.ok(out.HOME.startsWith(`${visibleTmp}/vs-pw-`), `expected stage dir under ${visibleTmp}, got HOME=${out.HOME}`);
   assert.equal(out.TMPDIR, visibleTmp);
+  assert.deepEqual(fs.readdirSync(chromRun), [], "other snap's common remains untouched");
+});
+
+test("M1 (Solid726): already-isolated CLI shim refuses launch when argument staging is required and no safe staging dir exists", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const fakeHome = fs.mkdtempSync(path.join(INITIAL_TMPDIR, "vs726m1-"));
+  tmpDirs.push(fakeHome);
+  const binDir = path.join(fakeHome, "bin");
+  const chromRun = path.join(fakeHome, "snap", "chromium", "common", "vs-pw-other");
+  const linkToChromRun = path.join(fakeHome, "link-to-chrom-run");
+  const hiddenProfile = path.join(fakeHome, ".cache", "profile");
+  const startedFile = path.join(fakeHome, "browser-started");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(chromRun, { recursive: true });
+  fs.symlinkSync(chromRun, linkToChromRun);
+  // Make chromium_alt's own common dir unavailable (regular file instead of dir).
+  fs.mkdirSync(path.join(fakeHome, "snap", "chromium_alt"), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, "snap", "chromium_alt", "common"), "not-a-dir");
+
+  fs.writeFileSync(
+    path.join(binDir, "chromium-browser"),
+    `#!/bin/sh
+echo "started:$*" > ${JSON.stringify(startedFile)}
+exit 0
+exec snap run chromium_alt "$@"
+`,
+    { mode: 0o755 },
+  );
+  const { fakeSnap } = mkFakeSnapBin(fakeHome, '#!/bin/sh\necho "SNAP_STARTED" >&2\nexit 0\n');
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    TMPDIR: linkToChromRun,
+    PATH: `${BROWSER_SHIM_DIR}:${binDir}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+    VS_TEST_SNAP_BIN: fakeSnap,
+    VS_BROWSER_ISOLATED: "1",
+  };
+  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+
+  const res = spawnSync(shimExe, [`--user-data-dir=${hiddenProfile}`], { env, encoding: "utf8" });
+  assert.notEqual(res.status, 0, `expected non-zero exit when staging required without safe dir, stdout=${res.stdout} stderr=${res.stderr}`);
+  assert.match(res.stderr, /no snap-visible staging directory available/);
+  assert.equal(fs.existsSync(startedFile), false, "browser must not start when argument staging cannot be done");
+  assert.deepEqual(fs.readdirSync(chromRun), [], "must not create a stage dir in another snap's common");
+
+  // Control: already-isolated launch requiring no argument staging behaves as before.
+  const noStage = spawnSync(shimExe, ["--version"], { env, encoding: "utf8" });
+  assert.equal(noStage.status, 0, `expected no-staging isolated launch to succeed: stderr=${noStage.stderr}`);
+  assert.equal(fs.existsSync(startedFile), true, "no-staging isolated launch should invoke the browser");
   assert.deepEqual(fs.readdirSync(chromRun), [], "other snap's common remains untouched");
 });
