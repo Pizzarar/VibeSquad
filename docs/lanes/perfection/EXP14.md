@@ -34,12 +34,12 @@ Note: previously 120k triggered a WIP steer and 150k triggered a wrap-up nudge. 
   - `worker-context hard <id> <k> (hard <k>) running ctx=<n> model=... outcome=fail`
   - Workers are never compacted or nudged by VS; they compact in place via the provider and carry on.
 - Unarmed workers' lines omit the `ctx=` suffix.
-- **Crossing** (for the read rule) = one `worker-context soft ... ctx=<n>` line. `hard ... outcome=fail` lines = the soft-limit FAIL count.
+- **Crossing** (for the read rule) = one `worker-context soft ... ctx=<n>` line. Crossing 150k or 250k is **not** a failure: workers compact in place via their provider and can finish normally in the same turn. `outcome=handoff` and `outcome=fail` are kept strictly as historical metric suffixes for log compatibility; only real context-full provider errors count as failures.
 
 ## Yardstick (best use, in order)
 1. First-try review PASS rate of the units the armed workers wrote.
 2. Fix-after-merge rate (guard).
-3. Soft-limit FAIL count (`outcome=fail` lines, plus workers that errored over the limit).
+3. Context-full provider errors (not `hard` / `outcome=fail` metric lines — crossing 250k is not a failure).
 4. $/merged unit, including successor cost (a handoff's fresh worker is charged to the unit).
 
 ## Read rule

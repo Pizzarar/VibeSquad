@@ -99,11 +99,11 @@ On the **Team** tab, each Squad has its own editor: ID, NAME, COLOR, then five t
 | --- | --- | --- |
 | **BRAINSTORM WARN TOKENS (AMBER)** | 80000 | The Buddy's meter turns amber. A hint to wrap up. |
 | **BRAINSTORM AUTO-RESTART TOKENS (RED)** | 150000 | The Buddy restarts from its summary. |
-| **LEAD SOFT FLAG TOKENS (AMBER · WRAP UP)** | 150000 | The Lead gets a wrap-up flag. |
-| **LEAD AUTO-HANDOFF TOKENS (RED · VS AUTO)** | 250000 | VibeSquad starts the handoff by itself. |
+| **LEAD SOFT FLAG TOKENS (AMBER · COMPACT)** | 150000 | VibeSquad compacts the Lead in place where supported; if compaction fails or is unsupported, the Lead keeps working (no 150k wrap-up nudge). |
+| **LEAD AUTO-HANDOFF TOKENS (RED · VS AUTO)** | 250000 | VibeSquad starts the coordinator handoff by itself. |
 | **LEAD HARD CEILING TOKENS (FORCED)** | 300000 | Forced stop. |
 
-These are looser than this kit's ladder: aim for 100k, be out by 150k, never past 200k. You can lower them to match, for example Buddy warn 80000 and auto-restart 150000, Lead soft flag 100000, auto-handoff 150000 and hard ceiling 200000. Change one field at a time and press **Save**. The reasons are in [Handoff](../Concepts/Handoff.md).
+Workers, reviewers, and digest workers are never nudged to wrap up or stopped for context size; they compact via their provider and carry on (size marks are logged as metrics only). Change one field at a time and press **Save**. The reasons are in [Handoff](../Concepts/Handoff.md).
 
 - **Change it when:** your Leads or Buddies get slow and vague before the default warnings appear.
 - **Safe default:** the values above, until you have seen a handoff work.
