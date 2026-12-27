@@ -38,6 +38,32 @@ export const IDLE_NUDGE_TEXT = "You went idle without a report. WIP-commit your 
 export const SUITE_RESULT_FILE = "vibesquad-npm-test-last.json";
 export const SUITE_LOCK_FILE = "vibesquad-npm-test.lock";
 /**
+ * idea-3088: the last COMPLETED full-suite record, kept apart from SUITE_RESULT_FILE. A non-small partial run (5+ files, a glob)
+ * still overwrites the shared last-run record; this copy keeps the full result queryable, so a watch that had not ticked yet
+ * (or a server restart in between) still finds it. Written by scripts/run-tests.mjs (keepFullSuiteResult) after its own record.
+ */
+export const SUITE_FULL_RESULT_FILE = "vibesquad-npm-test-last-full.json";
+/**
+ * idea-1402: a full run that started at most this long before the watch was armed still counts (a lead starts
+ * `npm test -- --queue` and arms `vs watch add --suite` seconds later). An older run tests code from before the watch.
+ */
+export const SUITE_ARM_GRACE_MS = 3 * 60_000;
+
+/**
+ * idea-3088: after finishSlot wrote this run's record to <dir>/SUITE_RESULT_FILE, copy it to SUITE_FULL_RESULT_FILE when it is
+ * a completed full run of this slot (same pid + startedAt, not a died record). Returns true when written; never throws.
+ */
+export function keepFullSuiteResult(dir, slot) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(dir, SUITE_RESULT_FILE), "utf8"));
+    if (!rec || rec.full !== true || rec.died || slot?.full !== true || rec.pid !== slot.pid || rec.startedAt !== slot.startedAt) return false;
+    writeFileAtomic(path.join(dir, SUITE_FULL_RESULT_FILE), JSON.stringify(rec, null, 2) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+/**
  * Fired / cancelled sets whose pings are all attempted are dropped from the file after this long (idea-575: was 24h, which kept
  * ~400 sets / 3MB that every locked mutation re-parsed). Readers of closed sets: onLogEntry's late-digest coverage reads firedAt
  * for COVER_AFTER_FIRE_MS (10 min; fireCovers), holdingSets reads firedAt/cancelledAt of the entry's sets, and `vs watch list --all` is history only.
@@ -180,7 +206,7 @@ export function newerSuite(primary, legacy) {
     const tb = timeOf(b.startedAt);
     return Number.isFinite(tb) && !(ta >= tb) ? b : a;
   };
-  return { result: pick(primary.result, legacy.result), lock: pick(primary.lock, legacy.lock) };
+  return { result: pick(primary.result, legacy.result), full: pick(primary.full, legacy.full), lock: pick(primary.lock, legacy.lock) };
 }
 const oneLine = (s, cap = REPORT_CAP) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -513,7 +539,7 @@ function isLostAgent(o) {
 
 /**
  * Classify one non-done item. ctx: { now, startedAt, agents: Map<id, obs>, reports: Map<id, [{type, ts, text}]> (counted
- * entries only), suite: {result, lock}, restarts: [{name, rec}], alive(pid) }.
+ * entries only), suite: {result, full, lock}, restarts: [{name, rec}], alive(pid) }.
  * Returns { phase, phaseSince?, state: waiting | done | fail | stalled, reason?, report? }.
  */
 export function classifyItem(item, set, ctx) {
@@ -596,11 +622,14 @@ export function classifyItem(item, set, ctx) {
   }
 
   if (item.kind === "suite") {
-    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that started after registration counts.
+    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that started after registration counts,
+    // or at most SUITE_ARM_GRACE_MS before it (idea-1402: the watch armed seconds after `npm test -- --queue` took the slot).
     // A partial run (e.g. a queued 17-test run that overwrote the last-run record) is ignored: never done, never green.
     const anyRun = ANY_SUITE.has(item.ref.toLowerCase());
-    const ours = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && timeOf(x.startedAt) >= created;
-    const rec = ctx.suite?.result;
+    const ours = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && timeOf(x.startedAt) >= created - SUITE_ARM_GRACE_MS;
+    // idea-3088: the shared record wins when it is ours (newest, also a died record); else the kept full-suite copy, so a
+    // partial run that overwrote the shared record before this tick does not hide the full result.
+    const rec = ours(ctx.suite?.result) ? ctx.suite.result : ctx.suite?.full;
     if (ours(rec)) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
@@ -1468,7 +1497,7 @@ export function createWatchEngine({
   /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
   function readSuite(dir) {
     if (checkTestLockDir(dir)) return {};
-    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), full: readJson(path.join(dir, SUITE_FULL_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
   }
 
   function readRestarts() {

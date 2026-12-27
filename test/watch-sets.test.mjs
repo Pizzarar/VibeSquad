@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { RunnerBackend, toTimeline } from "../server/backend/runner-backend.mjs";
-import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
+import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, SUITE_FULL_RESULT_FILE, SUITE_ARM_GRACE_MS, keepFullSuiteResult, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
 
 const T0 = Date.parse("2026-11-10T12:00:00.000Z");
 const MIN = 60_000;
@@ -772,8 +772,8 @@ test("suite item: only a full run started after registration counts; a queued 17
     assert.equal(engine.get(a.id).items[0].phase, "queued");
     rmSync(lockFile);
 
-    // (b) A full run that started BEFORE registration does not count, even if it passes after it.
-    writeFileSync(resultFile, JSON.stringify(full(T0 - MIN)));
+    // (b) A full run that started well BEFORE registration (past SUITE_ARM_GRACE_MS) does not count, even if it passes after it.
+    writeFileSync(resultFile, JSON.stringify(full(T0 - SUITE_ARM_GRACE_MS - MIN)));
     await engine.tick();
     assert.equal(delivered.length, 0, "a full run older than the watch is not ours");
 
@@ -832,6 +832,100 @@ test("suite item: only a full run started after registration counts; a queued 17
     const dp = delivered.filter((x) => x.setId === d.id);
     assert.equal(dp.length, 1);
     assert.match(dp[0].text, /suite \(rn-full, pid 445\) stalled \(died\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// idea-1402: `npm test -- --queue` took the slot seconds before `vs watch add --suite` was armed: that run is the watched one
+// (running, then done), not STALLED (not-started). A run older than the grace window still does not count.
+test("idea-1402: a full run that started just before the watch was armed counts (lock = running, result = done)", async () => {
+  const sb = sandbox();
+  try {
+    const resultFile = join(sb.tmp, SUITE_RESULT_FILE);
+    const lockFile = join(sb.tmp, SUITE_LOCK_FILE);
+    const startedAt = T0 - 20_000;
+    writeFileSync(lockFile, JSON.stringify({ pid: 111, agentId: "rn-merge", startedAt, full: true, files: [] }));
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb);
+    clock.t = T0 + 20 * MIN; // past the 15-min stall clock: a missed run would read STALLED (not-started) here
+    await engine.tick();
+    assert.equal(engine.get(a.id).items[0].phase, "running");
+    assert.equal(engine.get(a.id).items[0].state, "waiting");
+    assert.equal(delivered.length, 0, "no not-started stall while the pre-arm run holds the slot");
+    rmSync(lockFile);
+    writeFileSync(resultFile, JSON.stringify({ agentId: "rn-merge", pid: 111, startedAt, finishedAt: clock.t, full: true, files: [], tests: 9, pass: 9, fail: 0, failingFiles: [] }));
+    clock.t += MIN;
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /complete: all 1 item done/);
+    assert.match(delivered[0].text, /PASS 9\/9/);
+
+    // Boundary: a lock older than the grace window is not this watch's run, so the stall clock runs as before.
+    writeFileSync(lockFile, JSON.stringify({ pid: 111, agentId: "rn-old", startedAt: clock.t - SUITE_ARM_GRACE_MS - 1000, full: true, files: [] }));
+    const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: clock.t });
+    await engine.tick();
+    assert.equal(engine.get(b.id).items[0].phase, "queued", "an old run's lock is not this watch's run");
+    clock.t += 16 * MIN;
+    await engine.tick();
+    assert.equal(engine.get(b.id).items[0].state, "stalled");
+    assert.equal(engine.get(b.id).items[0].reason, "not-started");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// idea-3088 / idea-2662(a): the watched full suite finished, then a non-small partial run (5+ files) overwrote the shared
+// last-run record before the watch ticked (or while the server was down). The kept full-suite record still completes it.
+test("idea-3088: a partial run that overwrites the last-run record before the tick does not hide the full result", async () => {
+  const sb = sandbox();
+  try {
+    const resultFile = join(sb.tmp, SUITE_RESULT_FILE);
+    const fullFile = join(sb.tmp, SUITE_FULL_RESULT_FILE);
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb);
+    const slot = { agentId: "rn-full", pid: 444, startedAt: T0 + 1000, full: true, files: [] };
+    writeFileSync(resultFile, JSON.stringify({ ...slot, finishedAt: T0 + 10 * MIN, tests: 1300, pass: 1288, fail: 12, failingFiles: ["test/known.test.mjs"] }));
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), true, "a completed full run of this slot is kept");
+    writeFileSync(resultFile, JSON.stringify({ agentId: "rn-full", pid: 555, startedAt: T0 + 11 * MIN, finishedAt: T0 + 12 * MIN, full: false, files: ["a", "b", "c", "d", "e"], tests: 132, pass: 132, fail: 0, failingFiles: [] }));
+    clock.t = T0 + 30 * MIN;
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.equal(engine.get(a.id).items[0].state, "fail", "the full FAIL stands, not the partial 132/132 PASS");
+    assert.match(delivered[0].text, /FAIL 1288\/1300/);
+    assert.doesNotMatch(delivered[0].text, /not-started|132\/132/);
+    assert.equal(JSON.parse(readFileSync(fullFile, "utf8")).tests, 1300, "the kept full record is not touched by the partial run");
+
+    // The shared record wins when it is ours: a newer full run (here a died record) beats the older kept copy.
+    const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: clock.t });
+    writeFileSync(resultFile, JSON.stringify({ agentId: "rn-full", pid: 446, startedAt: clock.t + 10, full: true, files: [], died: true }));
+    clock.t += MIN;
+    await engine.tick();
+    assert.match(delivered.filter((d) => d.setId === b.id)[0]?.text ?? "", /stalled \(died\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-3088: keepFullSuiteResult copies only a completed full run of the same slot", () => {
+  const sb = sandbox();
+  try {
+    const resultFile = join(sb.tmp, SUITE_RESULT_FILE);
+    const fullFile = join(sb.tmp, SUITE_FULL_RESULT_FILE);
+    const slot = { agentId: "rn-x", pid: 10, startedAt: 5, full: true, files: [] };
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), false, "no record: nothing kept, no throw");
+    writeFileSync(resultFile, "{not json");
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), false, "corrupt record: nothing kept, no throw");
+    writeFileSync(resultFile, JSON.stringify({ ...slot, pid: 11, tests: 1, pass: 1, fail: 0 }));
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), false, "another run took the slot over: not ours");
+    writeFileSync(resultFile, JSON.stringify({ ...slot, died: true }));
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), false, "a died record is not a completed result");
+    writeFileSync(resultFile, JSON.stringify({ ...slot, full: false, tests: 1, pass: 1, fail: 0 }));
+    assert.equal(keepFullSuiteResult(sb.tmp, { ...slot, full: false }), false, "a partial run is never kept");
+    assert.equal(existsSync(fullFile), false);
+    writeFileSync(resultFile, JSON.stringify({ ...slot, finishedAt: 9, tests: 3, pass: 3, fail: 0, failingFiles: [] }));
+    assert.equal(keepFullSuiteResult(sb.tmp, slot), true);
+    assert.equal(JSON.parse(readFileSync(fullFile, "utf8")).pass, 3);
   } finally {
     sb.cleanup();
   }
