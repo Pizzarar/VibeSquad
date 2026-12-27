@@ -343,7 +343,7 @@ function BugsHitsPanel({ projectId, openBugs, decisionOpen }: { projectId: strin
       <header>
         <h2><button type="button" className="shell-v2-right-disclosure" aria-expanded={showHits}
           aria-controls={bugsId} onClick={() => decisionOpen ? setPeek(!showHits) : setOpen(!showHits)}>
-          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits{!!data?.hits.length && <span className="shell-v2-right-scope"> · {data.hits.length}{data.more ? `+${data.more}` : ""} pinned</span>}
+          <span className="shell-v2-right-chevron" aria-hidden="true" />Bugs hits{!!data?.hits.length && <span className="shell-v2-right-pinned"> · {data.hits.length}{data.more ? `+${data.more}` : ""}<span className="shell-v2-right-pinned-word"> pinned</span></span>}
         </button></h2>
         {openBugs}
       </header>

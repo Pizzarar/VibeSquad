@@ -3051,7 +3051,9 @@ html[data-vibe="boring"] .is-wide .boring-decision-strip-lane-name {
   max-width: 112px;
 }
 html[data-vibe="boring"] .is-wide .boring-decision-code-slot {
-  max-width: 62px;
+  /* idea-1204: sized from the chip's own mono font (8 chars + its 2x4px padding + 2px slack) instead of a fixed 62px that left ~1px. */
+  font: 11px var(--mono);
+  max-width: calc(8ch + 10px);
 }
 html[data-vibe="boring"] .is-wide .boring-decision-code {
   display: block;
