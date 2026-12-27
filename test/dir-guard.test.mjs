@@ -1780,3 +1780,87 @@ test("Solid655 H3: delete and move on a symlink inside ~/.vibesquad pointing out
   assert.equal(writeGuardRefusal({ kind: "delete", rawInput: { path: linkInWt } }, { cwd: repo, env: wEnv }), null);
   assert.equal(writeGuardRefusal({ kind: "move", rawInput: { source: linkInWt, destination: join(vsWorktrees, "moved-link") } }, { cwd: repo, env: wEnv }), null);
 });
+
+test("Solid659 H1/M1: sudo context-changing flags fail closed and benign unknown wrapper opts pass", () => {
+  const sHome = join(root, "h659");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-659");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-659", VS_ROLE: "worker" };
+  const check = (cmd, envObj = hEnv, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: envObj });
+
+  // H1: sudo flags that alter execution context (-i/--login, -s/--shell, -H/--set-home, -u/--user)
+  // must fail closed when mktemp -d or dir creation depends on env or cwd.
+  for (const cmd of [
+    "sudo -i mktemp -d",
+    "sudo --login mktemp -d",
+    "sudo -i mktemp -d foo.XXXXXX",
+    "sudo --login mktemp -d foo.XXXXXX",
+    "sudo -i -D /tmp mktemp -d foo.XXXXXX",
+    "sudo -D /tmp -i mktemp -d foo.XXXXXX",
+    "sudo -i TMPDIR=/tmp mktemp -d",
+    "TMPDIR=/tmp sudo -i mktemp -d",
+    "sudo -i mktemp -d -t foo.XXXXXX",
+    "sudo -s mktemp -d",
+    "sudo --shell mktemp -d",
+    "sudo -H mktemp -d",
+    "sudo --set-home mktemp -d",
+    "sudo -u alice mktemp -d",
+    "sudo --user alice mktemp -d",
+    "sudo --user=alice mktemp -d",
+    "sudo -iu alice mktemp -d foo.XXXXXX",
+    "sudo -i bash -c 'mktemp -d \"~/foo.XXXXXX\"'",
+    "sudo -i bash -c 'mktemp -d ~/foo.XXXXXX'",
+    "sudo -i bash -c 'mktemp -d \"$HOME/.vibesquad/x.XXXXXX\"'",
+    "sudo -u alice bash -c 'mktemp -d ~/foo.XXXXXX'",
+  ]) {
+    assert.match(check(cmd) ?? "", /could not be checked safely/, `H1 refuse: ${cmd}`);
+  }
+  assert.match(check('sudo -i mktemp -d "$HOME/.vibesquad/x.XXXXXX"') ?? "", /VibeSquad internal state/, "H1 explicit protected target");
+
+  // H1: non-dir-creating commands and fixed literal safe absolute targets still pass.
+  for (const cmd of [
+    "sudo -i true",
+    "sudo --login true",
+    "sudo -u alice echo hi",
+    "sudo -s true",
+    "sudo -H true",
+    `sudo -i mktemp -d /tmp/foo.XXXXXX`,
+    `sudo -u alice mktemp -d /tmp/foo.XXXXXX`,
+    `sudo -i mktemp -d "${safeTmp}/foo.XXXXXX"`,
+    "sudo -i bash -c 'mktemp -d /tmp/foo.XXXXXX'",
+  ]) {
+    assert.equal(check(cmd), null, `H1 allow: ${cmd}`);
+  }
+
+  // M1: GNU env signal options and benign commands with unrecognized wrapper options pass;
+  // unrecognized wrapper options wrapping dir-creating/shell/wrapper/dynamic commands fail closed.
+  for (const cmd of [
+    "env --default-signal=PIPE true",
+    "env --default-signal true",
+    "env --ignore-signal=PIPE true",
+    "env --block-signal=INT true",
+    "env --list-signal-handling true",
+    "env --future-opt echo hi",
+    "env --future-opt=val echo hi",
+    "env -Z echo hi",
+    "env --future-opt",
+  ]) {
+    assert.equal(check(cmd), null, `M1 allow: ${cmd}`);
+  }
+  for (const cmd of [
+    "env --future-opt mktemp -d foo.XXXXXX",
+    "env --future-opt /usr/bin/mktemp -d foo.XXXXXX",
+    "env --future-opt mkdir foo",
+    "env --future-opt bash -c 'true'",
+    "env --future-opt sudo true",
+    'env --future-opt "$CMD"',
+    "env --future-opt $(echo hi)",
+    "env -Z mktemp -d foo.XXXXXX",
+  ]) {
+    assert.match(check(cmd) ?? "", /could not be checked safely/, `M1 refuse: ${cmd}`);
+  }
+  assert.match(check('env --default-signal=PIPE mktemp -d "$HOME/.vibesquad/x.XXXXXX"') ?? "", /VibeSquad internal state/, "M1 signal opt + protected mktemp");
+  assert.match(check('env --default-signal mktemp -d "$HOME/.vibesquad/x.XXXXXX"') ?? "", /VibeSquad internal state/, "M1 bare signal opt + protected mktemp");
+});

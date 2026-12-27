@@ -22,7 +22,8 @@ const WRAPPER_SPECS = {
     short: 'uCSa',
     long: ['unset', 'chdir', 'split-string', 'argv0'],
     noValShort: '0v',
-    noValLong: ['null', 'debug', 'ignore-environment', 'help', 'version'],
+    noValLong: ['null', 'debug', 'ignore-environment', 'list-signal-handling', 'help', 'version'],
+    optValLong: ['default-signal', 'ignore-signal', 'block-signal'],
     chdir: ['-C', '--chdir'],
     split: ['-S', '--split-string'],
     unset: ['-u', '--unset'],
@@ -35,6 +36,8 @@ const WRAPPER_SPECS = {
     noValShort: 'AbEHikKnPSVv',
     noValLong: ['askpass', 'background', 'preserve-env', 'set-home', 'non-interactive', 'reset-timestamp', 'remove-timestamp', 'login', 'preserve-groups', 'shell', 'validate', 'version', 'help'],
     chdir: ['-D', '--chdir'],
+    unknownCwd: ['-i', '--login'],
+    unknownEnv: ['-i', '--login', '-s', '--shell', '-H', '--set-home', '-u', '--user'],
     acceptsAssign: true,
   },
   command: {
@@ -533,10 +536,15 @@ const mergeOverflow = (...ovs) => {
   }
   return out;
 };
+const wordUsesTilde = (w) => {
+  const raw = String(w?.raw ?? '');
+  return /^~(?=$|[\\/:])/.test(raw) || raw.includes('=~');
+};
 const wordDependsOnOverflow = (w, ov) => {
   if (!w || !hasOverflow(ov)) return false;
   const o = cloneOverflow(ov);
   if (o.allEnv) return true;
+  if (o.vars.has('HOME') && wordUsesTilde(w)) return true;
   if (!isWordDynamic(w)) return false;
   if (w.subs?.length) return true;
   const raw = String(w.raw ?? '');
@@ -742,7 +750,26 @@ function splitRawSegments(src, { powershell = false } = {}) {
 }
 
 const BENIGN_DEPTH_CMDS = new Set(['echo', 'true', 'false', 'printf', ':']);
+const DIR_CREATING_CMDS = new Set(['mktemp', 'mkdir', 'md', 'git', 'cp', 'copy-item', 'new-item']);
 const MAX_BENIGN_DEPTH_STEPS = 64;
+
+function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { powershell = false } = {}) {
+  const tokEnv = tokenizeEnv(envObj);
+  for (let k = startIdx; k < rawWords.length; k++) {
+    const raw = rawWords[k];
+    if (rawWordHasExpansion(raw, { powershell })) return true;
+    const res = tokenize(raw, { env: tokEnv, powershell, strict: true });
+    if (res.unterminated || res.heredocOpen || res.heredocExpands || res.heredocOdd || res.comment) return true;
+    for (const t of res.tokens) {
+      if (t.type !== 'word') continue;
+      if (t.dynamic || t.arith || t.paramOp || t.subs?.length) return true;
+      const base = path.basename(t.text).toLowerCase().replace(/\.exe$/, '');
+      if (DIR_CREATING_CMDS.has(base) || SHELLS.has(base)) return true;
+      if (Object.hasOwn(WRAPPER_SPECS, base) && !WRAPPER_SPECS[base].keyword) return true;
+    }
+  }
+  return false;
+}
 
 function hasNonSubExpansion(raw, { powershell = false } = {}) {
   const s = String(raw ?? '');
@@ -930,6 +957,8 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       let sawWrapper = false;
       let queryOnly = false;
       let handledBySplit = false;
+      let wrapperUnknownCwd = false;
+      let wrapperUnknownEnv = false;
       const prefixWords = [];
       const consumePrefixRedir = (envForRedir) => {
         if (REDIR_STANDALONE.test(redirText(expandWord(rawWords[idx], envForRedir)[0]))) {
@@ -943,7 +972,26 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
           idx += 1;
         }
       };
+      const applyWrapperContextFlags = (spec, flag) => {
+        if (spec.unknownCwd?.includes(flag)) {
+          wrapperUnknownCwd = true;
+          segDir = null;
+          segPwd = null;
+          segOv.cwd = true;
+        }
+        if (spec.unknownEnv?.includes(flag)) {
+          wrapperUnknownEnv = true;
+          segEnv = {};
+          segOv.vars.add('TMPDIR');
+          segOv.vars.add('TEMP');
+          segOv.vars.add('TMP');
+          segOv.vars.add('HOME');
+          inlineTmpdirOverride = false;
+          inlineTmpdirExp = false;
+        }
+      };
       const applyWrapperChdir = (valWord) => {
+        if (wrapperUnknownCwd) return;
         if (!valWord || valWord.dynamic || !valWord.text) {
           segDir = null;
           segPwd = null;
@@ -964,7 +1012,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
           const next = { ...segEnv };
           delete next[valWord.text];
           segEnv = next;
-          if (valWord.text === 'TMPDIR') {
+          if (valWord.text === 'TMPDIR' && !wrapperUnknownEnv) {
             inlineTmpdirOverride = true;
             inlineTmpdirExp = false;
           }
@@ -972,8 +1020,10 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       };
       const applyWrapperClear = () => {
         segEnv = {};
-        inlineTmpdirOverride = true;
-        inlineTmpdirExp = false;
+        if (!wrapperUnknownEnv) {
+          inlineTmpdirOverride = true;
+          inlineTmpdirExp = false;
+        }
       };
       const applyWrapperSplit = (valWord) => {
         if (!valWord || valWord.dynamic || !valWord.text) {
@@ -1011,6 +1061,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         handledBySplit = true;
       };
       const applyWrapperValFlag = (wname, spec, flag, valWord) => {
+        applyWrapperContextFlags(spec, flag);
         if (spec.chdir?.includes(flag)) applyWrapperChdir(valWord);
         else if (spec.unset?.includes(flag)) applyWrapperUnset(valWord);
         else if (spec.split?.includes(flag)) applyWrapperSplit(valWord);
@@ -1060,7 +1111,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               const eq = ot.indexOf('=');
               const k = ot.slice(0, eq);
               const v = ow.dynamic ? null : ow.quoted ? ot.slice(eq + 1) : expandHome(ot.slice(eq + 1), curEnv);
-              if (k === 'TMPDIR') {
+              if (k === 'TMPDIR' && !wrapperUnknownEnv) {
                 inlineTmpdirOverride = true;
                 inlineTmpdirExp = isWordDynamic(ow);
               }
@@ -1089,7 +1140,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               const eq = ot.indexOf('=');
               const k = ot.slice(0, eq);
               const v = ow.dynamic ? null : ow.quoted ? ot.slice(eq + 1) : expandHome(ot.slice(eq + 1), curEnv);
-              if (k === 'TMPDIR') {
+              if (k === 'TMPDIR' && !wrapperUnknownEnv) {
                 inlineTmpdirOverride = true;
                 inlineTmpdirExp = isWordDynamic(ow);
               }
@@ -1108,7 +1159,14 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperClear();
               continue;
             }
-            if (eq < 0 && spec.noValLong?.includes(flagName)) continue;
+            if (eq < 0 && spec.noValLong?.includes(flagName)) {
+              applyWrapperContextFlags(spec, fullFlag);
+              continue;
+            }
+            if (spec.optValLong?.includes(flagName)) {
+              applyWrapperContextFlags(spec, fullFlag);
+              continue;
+            }
             if (spec.long?.includes(flagName)) {
               let valWord;
               if (eq >= 0) {
@@ -1124,7 +1182,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperValFlag(wname, spec, fullFlag, valWord);
               continue;
             }
-            markUncertain(wname);
+            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { powershell })) markUncertain(wname);
             handledBySplit = true;
             break;
           }
@@ -1140,7 +1198,10 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperClear();
               continue;
             }
-            if (spec.noValShort?.includes(ch)) continue;
+            if (spec.noValShort?.includes(ch)) {
+              applyWrapperContextFlags(spec, sf);
+              continue;
+            }
             if (spec.short?.includes(ch)) {
               if ((wname === 'chrt' || wname === 'taskset' || wname === 'ionice') && ch === 'p') skipPidOnly = true;
               const rest = ot.slice(j + 1);
@@ -1158,7 +1219,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperValFlag(wname, spec, sf, valWord);
               break;
             }
-            markUncertain(wname);
+            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { powershell })) markUncertain(wname);
             handledBySplit = true;
             break;
           }
