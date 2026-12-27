@@ -50,6 +50,7 @@ export type AttestedVerdict = {
   line: string;
   branch: string | null;
   writer_family: string | null;
+  unit?: string;
   mode?: "pair";
   reviewer_family?: string | null;
   review_base?: string | null;
@@ -73,6 +74,7 @@ export function entryVerdict(entry: unknown): {
   reviewer: string;
   v: NonNullable<ReturnType<typeof parseVerdictLine>>;
   branch?: string;
+  unit?: string;
   mode?: "pair";
   reviewerFamily?: string;
   writers?: string[];

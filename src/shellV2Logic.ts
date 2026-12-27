@@ -182,7 +182,17 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
-export type SchedulerReviewVerdict = { line: string; at: number; doneAt?: number; branch?: string; profile?: string };
+export type SchedulerReviewVerdict = { line: string; at: number; doneAt?: number; branch?: string; profile?: string; unit?: string };
+
+export type ReviewVerdictCache = {
+  projectId: string;
+  rev: string;
+  map: Record<string, SchedulerReviewVerdict>;
+};
+
+export function emptyReviewVerdictCache(projectId = ""): ReviewVerdictCache {
+  return { projectId, rev: "", map: {} };
+}
 
 export function reviewVerdictDoneAt(rec: Pick<SchedulerReviewVerdict, "at" | "doneAt">): number {
   return typeof rec.doneAt === "number" && Number.isFinite(rec.doneAt) && rec.doneAt >= 0 ? rec.doneAt : rec.at;
@@ -196,6 +206,8 @@ export type SchedulerStatus = {
   laneBlockedTotal?: Record<string, number>;
   /** Optional read model: newest attested verdict line per reviewer agent id from the Squad log. */
   reviewVerdicts?: Record<string, SchedulerReviewVerdict>;
+  /** Content hash of the project's merged reviewVerdicts map when verdictsRev was requested. */
+  reviewVerdictsRev?: string;
   history?: TimelineHistory | null;
   /** The Overlord ignored two nudges with recorded work open: when work stopped (ISO) and what is left. */
   workStopped?: { since: string; left: string[] };
@@ -261,68 +273,40 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
   return out;
 }
 
-function sameReviewVerdict(a: SchedulerReviewVerdict, b: SchedulerReviewVerdict): boolean {
-  return a.line === b.line
-    && a.at === b.at
-    && a.doneAt === b.doneAt
-    && a.branch === b.branch
-    && a.profile === b.profile;
-}
-
-export function mergeReviewVerdicts(
-  prev: Record<string, SchedulerReviewVerdict> | undefined,
-  incoming: Record<string, SchedulerReviewVerdict> | undefined,
-): Record<string, SchedulerReviewVerdict> {
-  const base = prev ?? {};
-  if (!incoming) return base;
-  const entries = Object.entries(incoming);
-  if (!entries.length) return base;
-  let next: Record<string, SchedulerReviewVerdict> | null = null;
-  for (const [id, rec] of entries) {
-    const existing = Object.hasOwn(base, id) ? base[id] : undefined;
-    if (!existing) {
-      if (!next) next = { ...base };
-      next[id] = rec;
-      continue;
-    }
-    const inDone = reviewVerdictDoneAt(rec);
-    const exDone = reviewVerdictDoneAt(existing);
-    if (inDone > exDone || (inDone === exDone && !sameReviewVerdict(existing, rec))) {
-      if (!next) next = { ...base };
-      next[id] = rec;
-    }
+/** Apply a /scheduler/status verdict response to the per-project cache without losing state on older/partial responses. */
+export function applyReviewVerdictsResponse(
+  prev: ReviewVerdictCache,
+  projectId: string,
+  status: Pick<SchedulerStatus, "reviewVerdicts" | "reviewVerdictsRev">,
+): { cache: ReviewVerdictCache; statusPatch: { reviewVerdicts?: Record<string, SchedulerReviewVerdict> } } {
+  const base = prev.projectId === projectId ? prev : emptyReviewVerdictCache(projectId);
+  if (status.reviewVerdicts !== undefined) {
+    const rev = typeof status.reviewVerdictsRev === "string" ? status.reviewVerdictsRev : "";
+    const cache: ReviewVerdictCache = { projectId, rev, map: status.reviewVerdicts };
+    return { cache, statusPatch: { reviewVerdicts: cache.map } };
   }
-  return next ?? base;
-}
-
-export function maxReviewVerdictAt(verdicts: Record<string, SchedulerReviewVerdict> | undefined): number {
-  if (!verdicts) return 0;
-  let max = 0;
-  for (const rec of Object.values(verdicts)) {
-    if (rec && typeof rec.at === "number" && Number.isFinite(rec.at) && rec.at > max) max = rec.at;
+  if (base.rev && status.reviewVerdictsRev === base.rev) {
+    return { cache: base, statusPatch: { reviewVerdicts: base.map } };
   }
-  return max;
+  // Missing map with missing or mismatched rev (e.g. older server): keep existing map and ask for full map next time.
+  const cache: ReviewVerdictCache = base.rev ? { projectId, rev: "", map: base.map } : base;
+  return { cache, statusPatch: { reviewVerdicts: cache.map } };
 }
 
-/** Look back past the newest `at` so late-appended verdicts stamped earlier (e.g. a sweep) still reach warm tabs. */
-export const VERDICTS_LOOKBACK_MS = 10 * 60_000;
-
-/** Build the /scheduler/status URL; never sends verdictsSince without a scoped project. */
+/** Build the /scheduler/status URL; never sends verdictsRev without a scoped project. */
 export function timelineSchedulerQuery(opts: {
   projectId: string;
   includeProjectParam: boolean;
   includeVerdicts: boolean;
-  verdictsSince?: number;
+  verdictsRev?: string;
 }): { query: string; url: string; sendVerdicts: boolean } {
   const sendProject = opts.includeProjectParam && Boolean(opts.projectId);
   const sendVerdicts = opts.includeVerdicts && sendProject;
   const qs = new URLSearchParams();
   if (sendProject) qs.set("project", opts.projectId);
   if (sendVerdicts) {
-    const raw = typeof opts.verdictsSince === "number" && Number.isFinite(opts.verdictsSince) && opts.verdictsSince > 0
-      ? opts.verdictsSince
-      : 0;
-    qs.set("verdictsSince", String(raw > 0 ? Math.max(0, raw - VERDICTS_LOOKBACK_MS) : 0));
+    const rev = typeof opts.verdictsRev === "string" ? opts.verdictsRev.trim() : "";
+    qs.set("verdictsRev", rev);
   }
   const query = qs.toString();
   return { query, url: query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH, sendVerdicts };
@@ -361,25 +345,33 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
   const rawReviewVerdicts = (body as { reviewVerdicts?: unknown }).reviewVerdicts;
+  const hasReviewVerdicts = rawReviewVerdicts !== null && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts);
   const reviewVerdicts: Record<string, SchedulerReviewVerdict> = {};
-  if (rawReviewVerdicts && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts)) {
-    for (const [id, entry] of Object.entries(rawReviewVerdicts)) {
+  let droppedAllInvalidVerdicts = false;
+  if (hasReviewVerdicts) {
+    const rawEntries = Object.entries(rawReviewVerdicts);
+    for (const [id, entry] of rawEntries) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown };
+      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown };
       if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
       if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
       const doneAt = typeof e.doneAt === "number" && Number.isFinite(e.doneAt) && e.doneAt >= 0 && e.doneAt !== e.at ? e.doneAt : undefined;
       const branch = typeof e.branch === "string" && e.branch.trim() ? e.branch.trim() : undefined;
       const profile = typeof e.profile === "string" && e.profile.trim() ? e.profile.trim() : undefined;
+      const unit = typeof e.unit === "string" && e.unit.trim() ? e.unit.trim() : undefined;
       reviewVerdicts[id] = {
         line: e.line,
         at: e.at,
         ...(doneAt !== undefined ? { doneAt } : {}),
         ...(branch ? { branch } : {}),
         ...(profile ? { profile } : {}),
+        ...(unit ? { unit } : {}),
       };
     }
+    if (rawEntries.length > 0 && Object.keys(reviewVerdicts).length === 0) droppedAllInvalidVerdicts = true;
   }
+  const rawReviewVerdictsRev = (body as { reviewVerdictsRev?: unknown }).reviewVerdictsRev;
+  const reviewVerdictsRev = typeof rawReviewVerdictsRev === "string" && rawReviewVerdictsRev.trim() ? rawReviewVerdictsRev.trim() : undefined;
   const rawHistory = (body as { history?: unknown }).history;
   const history = parseTimelineHistory(rawHistory);
   return {
@@ -389,7 +381,8 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
-    ...(Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
+    ...(hasReviewVerdicts && !droppedAllInvalidVerdicts ? { reviewVerdicts } : {}),
+    ...(reviewVerdictsRev ? { reviewVerdictsRev } : {}),
     ...(history !== undefined ? { history } : {}),
     ...(typeof stopped?.since === "string" && Array.isArray(stopped.left)
       ? { workStopped: { since: stopped.since, left: stopped.left.filter((x): x is string => typeof x === "string" && !!x) } } : {}),

@@ -42,7 +42,7 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHi
 import { stampFor } from "./shellV2Stamp";
 import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, timelineSchedulerQuery,
+  applyReviewVerdictsResponse, cockpitTrack, emptyReviewVerdictCache, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, ReviewVerdictCache, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, timelineSchedulerQuery,
   type CockpitSlot, type ProposedSlot, type SchedulerReviewVerdict, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
@@ -368,40 +368,44 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
 function useTimelineScheduler(projectId: string, includeProjectParam: boolean, includeVerdicts = false) {
   const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
-  // Per-project merged verdict map sent incrementally via ?verdictsSince=<maxAt> (Floor only).
-  const verdictsRef = useRef<{ projectId: string; map: Record<string, SchedulerReviewVerdict> }>({ projectId: "", map: {} });
+  // Per-project verdict map cached by content hash via ?verdictsRev=<hash> (Floor only).
+  const verdictsRef = useRef<ReviewVerdictCache>(emptyReviewVerdictCache());
   // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
   const [startedAt, setStartedAt] = useState(() => Date.now());
   useEffect(() => {
     setStartedAt(Date.now());
     if (verdictsRef.current.projectId !== projectId) {
-      verdictsRef.current = { projectId, map: {} };
+      verdictsRef.current = emptyReviewVerdictCache(projectId);
     }
     let current = true;
     let revision = 0;
+    const reqProjectId = projectId;
     const load = async () => {
       const at = ++revision;
       try {
+        const currentRev = verdictsRef.current.projectId === reqProjectId ? verdictsRef.current.rev : "";
         const { url, sendVerdicts } = timelineSchedulerQuery({
-          projectId,
+          projectId: reqProjectId,
           includeProjectParam,
           includeVerdicts,
-          verdictsSince: maxReviewVerdictAt(verdictsRef.current.map),
+          verdictsRev: currentRev,
         });
         const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
-        if (current && at === revision) {
+        if (current && at === revision && verdictsRef.current.projectId === reqProjectId) {
           let nextStatus = status;
           if (sendVerdicts) {
-            const merged = mergeReviewVerdicts(verdictsRef.current.map, status.reviewVerdicts);
-            verdictsRef.current.map = merged;
-            if (Object.keys(merged).length) nextStatus = { ...status, reviewVerdicts: merged };
+            const { cache, statusPatch } = applyReviewVerdictsResponse(verdictsRef.current, reqProjectId, status);
+            verdictsRef.current = cache;
+            nextStatus = { ...status, ...statusPatch };
           }
           setState({ status: nextStatus, error: false, loadedAt: Date.now(), loading: false });
         }
       } catch {
-        if (current && at === revision) setState(previous => ({ ...previous, error: true, loading: false }));
+        if (current && at === revision && verdictsRef.current.projectId === reqProjectId) {
+          setState(previous => ({ ...previous, error: true, loading: false }));
+        }
       }
     };
     const onReturn = dedupedLoader(load);

@@ -477,6 +477,9 @@ describe("push-guard: idea-883 verdict gate (pure)", () => {
     const rev = { id: "rn-r", title: "Bug3 · review x", labels: { profile: "Review - Gemini" } };
     const impl = { id: "rn-i", title: "Bug3 · fix x", labels: { profile: "Implement - Sonnet" } };
     assert.deepEqual(attestedVerdict({ worker: rev, workerText: "intro\nPASS 0/0/1 4c288c19\nbody" }), { reviewer: "rn-r", profile: "Review - Gemini", line: "PASS 0/0/1 4c288c19", branch: null, writer_family: null, findings: [] });
+    assert.equal(attestedVerdict({ worker: { ...rev, labels: { ...rev.labels, unit: "  unit-a  " } }, workerText: "PASS 0/0/1 4c288c19" }).unit, "unit-a");
+    assert.equal("unit" in attestedVerdict({ worker: { ...rev, labels: { ...rev.labels, unit: "   " } }, workerText: "PASS 0/0/1 4c288c19" }), false);
+    assert.equal(entryVerdict({ type: "done", verdict: { reviewer: "rn-r", line: "PASS 0/0/1 4c288c19", unit: "  unit-a  " } }).unit, "unit-a");
     assert.equal(attestedVerdict({ worker: impl, workerText: "PASS 0/0/0 4c288c19" }), null);
     assert.equal(attestedVerdict({ worker: rev, workerText: "no verdict here" }), null);
   });

@@ -836,9 +836,11 @@ export function attestedVerdict({ worker, workerText }) {
     : {};
   // idea-3177: the stamped reviewed base, so a later delta Review can tell whether this PASS covers the whole branch.
   const reviewBase = cleanStr(worker?.labels?.["vs.review-base"]);
+  const unit = cleanStr(worker?.labels?.unit);
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...(unit && { unit }),
     ...(reviewBase && { review_base: reviewBase }),
     ...pairMeta,
     findings: reviewFindings(workerText, match.verdict),
@@ -860,8 +862,11 @@ export function entryVerdict(entry) {
   if (v?.verdict === "PASS" && !typedReview({ line, verdict: v })) return null;
   if (!v) return null;
   const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const unit = text(att.unit);
   const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v,
-    ...(text(att.branch) && { branch: text(att.branch) }), ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
+    ...(text(att.branch) && { branch: text(att.branch) }),
+    ...(unit && { unit }),
+    ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
   if (att.mode !== "pair") return base;
   const writers = typeof att.review_writers === "string" && att.review_writers.trim()
     ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)

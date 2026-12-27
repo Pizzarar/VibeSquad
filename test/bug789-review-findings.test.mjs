@@ -667,6 +667,7 @@ test("round 16 M3: context-resume fallback stamps completedAt from entry.created
           "vs.model": "gemini-4-pro",
           "vs.review-branch": "feat/r16-m3",
           "vs.review-tip": tip,
+          unit: "  u-r16-m3  ",
           "vs.parent": "lead-1",
         },
         depth: 0,
@@ -689,9 +690,11 @@ test("round 16 M3: context-resume fallback stamps completedAt from entry.created
   const failDone = readTeamLog().find((e) => e.type === "done" && e.agent === failRevId);
   assert.ok(failDone, "fallback writes a done log entry for the FAIL+CONTINUE wrap-up");
   assert.equal(failDone.completedAt, savedIso, "fallback FAIL must stamp completedAt from entry.createdAt");
+  assert.equal(failDone.verdict?.unit, "u-r16-m3", "fallback FAIL verdict must carry trimmed unit");
   assert.ok(Date.parse(failDone.ts) > passAt, "log ts stays newer than the later PASS");
 
-  const parsed = parseSchedulerStatus(schedulerStatus({ homeDir: VS_HOME, project: "vibesquad", verdictsSince: 0 }));
+  const parsed = parseSchedulerStatus(schedulerStatus({ homeDir: VS_HOME, project: "vibesquad", verdictsRev: "" }));
+  assert.equal(parsed?.reviewVerdicts?.[failRevId]?.unit, "u-r16-m3");
   const truth = evaluateUnitTruth({
     pieceKey: "next:bug-chaser:u-r16-m3",
     planUnit: { id: "u-r16-m3", status: "done", branch: "feat/r16-m3", inRunningVersion: false },

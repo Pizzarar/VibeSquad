@@ -2696,12 +2696,12 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
         return sendJson(res, 403, { error: `scheduler: ${caller.id} is in Squad "${callerTeam}", not "${requestedProject}"; an agent reads only its own Squad` });
       }
       const scopedProject = isAgent && !isOverlord ? callerTeam : (requestedProject || null);
-      const rawVerdictsSince = params.get("verdictsSince");
+      const rawVerdictsRev = params.get("verdictsRev");
       const filter = {
         ...storage,
         project: scopedProject,
         lane: params.get("lane"),
-        ...(rawVerdictsSince !== null ? { verdictsSince: rawVerdictsSince } : {}),
+        ...(rawVerdictsRev !== null ? { verdictsRev: rawVerdictsRev } : {}),
       };
       if (route === "/slots") return ok(allocator.studioSlots(filter));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));

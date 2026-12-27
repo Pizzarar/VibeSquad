@@ -599,7 +599,7 @@ function memberBranchOf(m: Member): string {
   return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
 }
 
-type BranchVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number };
+type BranchVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number; unit?: string };
 
 function indexBranchVerdictsByBranch(
   reviewVerdicts: SchedulerStatus["reviewVerdicts"] | undefined,
@@ -617,9 +617,10 @@ function indexBranchVerdictsByBranch(
     if (!rv || rv.kind !== "code") continue;
     const tip = low(rv.sha);
     if (!tip) continue;
+    const unit = low(rec.unit) || undefined;
     let list = byBranch.get(br);
     if (!list) { list = []; byBranch.set(br, list); }
-    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: reviewVerdictDoneAt(rec) });
+    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: reviewVerdictDoneAt(rec), ...(unit ? { unit } : {}) });
   }
   return byBranch;
 }
@@ -1294,7 +1295,9 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
     }
     for (const rec of getBranchVerdictsForBranch(unitBranch)) {
       if (!tipsMatch(rec.tip, writerTip)) continue;
-      if (branchUnitCount === 1) {
+      if (rec.unit) {
+        if (rec.unit === unitKey) verdicts.push({ verdict: rec.verdict, at: rec.at });
+      } else if (branchUnitCount === 1) {
         verdicts.push({ verdict: rec.verdict, at: rec.at });
       } else if (rec.verdict === "fail") {
         hasSharedBranchFail = true;
@@ -1337,7 +1340,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
         else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
       }
-      const offRecs = getBranchVerdictsForBranch(unitBranch).filter(rec => !evaluatedNoUnitIds.has(rec.id));
+      const offRecs = getBranchVerdictsForBranch(unitBranch).filter(rec => !evaluatedNoUnitIds.has(rec.id) && (!rec.unit || rec.unit === unitKey));
       if (offRecs.length > 0) {
         let newest: BranchVerdictRecord | null = null;
         for (const rec of offRecs) {

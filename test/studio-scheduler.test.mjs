@@ -442,8 +442,9 @@ test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per
   writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), siteEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
   writeFileSync(join(opts.homeDir, "teams", "other", "log.jsonl"), otherEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
 
-  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.ok(st.reviewVerdicts, "expected reviewVerdicts map on schedulerStatus");
+  assert.equal(typeof st.reviewVerdictsRev, "string", "expected reviewVerdictsRev on schedulerStatus");
   assert.deepEqual(st.reviewVerdicts["rv-a"], { line: `PASS 0/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:05:00.000Z") });
   assert.deepEqual(st.reviewVerdicts["rv-b"], { line: `FAIL 2/0/0 ${tip2}`, at: Date.parse("2026-12-27T10:10:00.000Z") });
   assert.equal(st.reviewVerdicts["rv-unattested"], undefined, "unattested text must give nothing");
@@ -451,8 +452,8 @@ test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per
   assert.equal(st.reviewVerdicts["rv-other"], undefined, "another Squad's entry must not appear");
   assert.equal(JSON.stringify(st.reviewVerdicts).includes(secretMsg), false, "no message text in reviewVerdicts payload");
 
-  // Unscoped status includes both registered Squads when verdictsSince=0 is requested.
-  const all = scheduler.schedulerStatus({ ...opts, verdictsSince: 0 });
+  // Unscoped status includes both registered Squads when verdictsRev="" is requested.
+  const all = scheduler.schedulerStatus({ ...opts, verdictsRev: "" });
   assert.equal(all.reviewVerdicts?.["rv-a"]?.line, `PASS 0/0/0 ${tip1}`);
   assert.equal(all.reviewVerdicts?.["rv-other"]?.line, `PASS 0/0/0 ${tip1}`);
 
@@ -462,11 +463,11 @@ test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per
     { ts: "2026-12-27T10:30:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1}` } },
   ];
   writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), updatedSite.map(e => JSON.stringify(e)).join("\n") + "\n");
-  const st2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const st2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.deepEqual(st2.reviewVerdicts["rv-a"], { line: `FAIL 1/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:30:00.000Z") });
 });
 
-test("round 14 M1: reviewVerdicts carries optional branch and profile when present", () => {
+test("round 14 M1 / round 17 M2: reviewVerdicts carries optional branch, profile, and unit when present", () => {
   const opts = setup();
   const cfg = {
     teams: [{ id: "site", lanes: [{ id: "art" }], folder: "Studio" }],
@@ -481,7 +482,7 @@ test("round 14 M1: reviewVerdicts carries optional branch and profile when prese
       agent: "dg-1",
       type: "done",
       text: "done",
-      verdict: { reviewer: "rv-full", profile: "Review - Gemini", branch: "feat/keep", line: `FAIL 0/1/0 ${tip}` },
+      verdict: { reviewer: "rv-full", profile: "Review - Gemini", branch: "feat/keep", unit: "  unit-a  ", line: `FAIL 0/1/0 ${tip}` },
     },
     {
       ts: "2026-12-27T11:01:00.000Z",
@@ -495,16 +496,17 @@ test("round 14 M1: reviewVerdicts carries optional branch and profile when prese
       agent: "dg-1",
       type: "done",
       text: "done",
-      verdict: { reviewer: "rv-bare", profile: null, branch: "  ", line: `PASS 0/0/0 ${tip}` },
+      verdict: { reviewer: "rv-bare", profile: null, branch: "  ", unit: "   ", line: `PASS 0/0/0 ${tip}` },
     },
   ];
   writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
-  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.deepEqual(st.reviewVerdicts["rv-full"], {
     line: `FAIL 0/1/0 ${tip}`,
     at: Date.parse("2026-12-27T11:00:00.000Z"),
     branch: "feat/keep",
     profile: "Review - Gemini",
+    unit: "unit-a",
   });
   assert.deepEqual(st.reviewVerdicts["rv-ux"], {
     line: `FAIL 0/1/0 ${tip}`,
@@ -518,7 +520,7 @@ test("round 14 M1: reviewVerdicts carries optional branch and profile when prese
   });
 });
 
-test("round 13b: incremental append reader, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsSince gating", () => {
+test("round 13b / round 17 M1: incremental append reader, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsRev gating", () => {
   const opts = setup();
   const teamDir = join(opts.homeDir, "teams", "site");
   mkdirSync(teamDir, { recursive: true });
@@ -577,58 +579,69 @@ test("round 13b: incremental append reader, partial line, truncation, inode repl
   assert.ok(crossBuf[65535] >= 0x80 && crossBuf[65536] >= 0x80, `expected UTF-8 multibyte byte across 65536 boundary`);
   writeFileSync(logFile, crossBuf);
 
-  // Without verdictsSince (or with invalid values): field omitted and log is never opened or read.
-  for (const bad of [undefined, null, "", "-1", "abc", "1.5", "1e3", -5, Number.NaN, Number.POSITIVE_INFINITY, true, {}]) {
+  // Without verdictsRev (or with non-string values): fields omitted and log is never opened or read.
+  for (const bad of [undefined, null, -5, Number.NaN, Number.POSITIVE_INFINITY, true, {}]) {
     const r = spyReads(() => scheduler.schedulerStatus({
       ...opts,
       project: "site",
-      ...(bad === undefined ? {} : { verdictsSince: bad }),
+      ...(bad === undefined ? {} : { verdictsRev: bad }),
     }));
-    assert.equal(r.result.reviewVerdicts, undefined, `verdictsSince=${String(bad)} must omit reviewVerdicts`);
-    assert.equal(r.opens, 0, `verdictsSince=${String(bad)} must not open log`);
-    assert.equal(r.bytes, 0, `verdictsSince=${String(bad)} must not read log`);
+    assert.equal(r.result.reviewVerdicts, undefined, `verdictsRev=${String(bad)} must omit reviewVerdicts`);
+    assert.equal(r.result.reviewVerdictsRev, undefined, `verdictsRev=${String(bad)} must omit reviewVerdictsRev`);
+    assert.equal(r.opens, 0, `verdictsRev=${String(bad)} must not open log`);
+    assert.equal(r.bytes, 0, `verdictsRev=${String(bad)} must not read log`);
   }
 
-  // First read with verdictsSince=0: full read, multibyte line decoded, equal-ts tie resolved to later line.
-  const first = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  // First read with verdictsRev="": full read, multibyte line decoded, equal-ts tie resolved to later line.
+  const first = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
   assert.ok(first.bytes >= crossBuf.length, "initial read should read the file");
+  assert.equal(typeof first.result.reviewVerdictsRev, "string");
   assert.deepEqual(first.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
   assert.deepEqual(first.result.reviewVerdicts["rv-tie"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
   assert.deepEqual(first.result.reviewVerdicts["rv-mb"], { line: `PASS 0/0/0 ${tip2}`, at: t2 });
 
-  // Unchanged file: zero opens and zero bytes read.
-  const warm = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  // Unchanged file with matching rev: zero opens, zero bytes read, no map sent.
+  const warm = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
   assert.equal(warm.opens, 0);
   assert.equal(warm.bytes, 0);
+  assert.equal(warm.result.reviewVerdicts, undefined);
+  assert.equal(warm.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
 
-  // Cursor filtering: exact boundary included, older excluded.
-  const cur = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: t2 });
-  assert.deepEqual(Object.keys(cur.reviewVerdicts), ["rv-mb"]);
-  const after = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: t2 + 1 });
-  assert.equal(after.reviewVerdicts, undefined);
+  // Unknown rev returns full map and current rev.
+  const unknownRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "stale-rev" });
+  assert.equal(unknownRev.reviewVerdictsRev, first.result.reviewVerdictsRev);
+  assert.deepEqual(Object.keys(unknownRev.reviewVerdicts).sort(), ["rv-1", "rv-mb", "rv-tie"]);
 
-  // Append a single line: bytes read should be ~size of the append, not the 65KB+ file.
+  // Append a non-verdict line: rev stays identical and no map is sent for matching rev.
+  appendFileSync(logFile, lineOf({ ts: new Date(t2 + 1000).toISOString(), type: "note", text: "quiet note" }));
+  const nonVerdict = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev });
+  assert.equal(nonVerdict.reviewVerdicts, undefined);
+  assert.equal(nonVerdict.reviewVerdictsRev, first.result.reviewVerdictsRev);
+
+  // Append a single verdict line: bytes read should be ~size of the append, rev changes, full map sent.
   const appended = lineOf({ ts: new Date(t3).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `FAIL 2/0/0 ${tip1}` } });
   const appBytes = Buffer.byteLength(appended);
   appendFileSync(logFile, appended);
-  const inc = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  const inc = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
   assert.equal(inc.bytes, appBytes, `expected incremental read of ${appBytes}B, got ${inc.bytes}B`);
+  assert.notEqual(inc.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
   assert.deepEqual(inc.result.reviewVerdicts["rv-app"], { line: `FAIL 2/0/0 ${tip1}`, at: t3 });
   assert.deepEqual(inc.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
 
   // Equal-timestamp tie across append boundary: appended line wins.
   const tieAppend = lineOf({ ts: new Date(t3).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `PASS 0/0/0 ${tip1}` } });
   appendFileSync(logFile, tieAppend);
-  const incTie = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: t3 }));
-  assert.deepEqual(incTie.result.reviewVerdicts["rv-app"], { line: `PASS 0/0/0 ${tip1}`, at: t3 });
+  const incTie = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: inc.result.reviewVerdictsRev });
+  assert.notEqual(incTie.reviewVerdictsRev, inc.result.reviewVerdictsRev);
+  assert.deepEqual(incTie.reviewVerdicts["rv-app"], { line: `PASS 0/0/0 ${tip1}`, at: t3 });
 
   // Failed read during append must not advance offset or lose cached verdicts.
   const failAppend = lineOf({ ts: new Date(t4).toISOString(), type: "done", verdict: { reviewer: "rv-after-fail", line: `PASS 0/0/0 ${tip2}` } });
   appendFileSync(logFile, failAppend);
-  const failed = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }), { failOnReadCall: 1 });
+  const failed = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }), { failOnReadCall: 1 });
   assert.deepEqual(failed.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
   assert.equal(failed.result.reviewVerdicts["rv-after-fail"], undefined);
-  const retried = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  const retried = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
   assert.equal(retried.bytes, Buffer.byteLength(failAppend), "retry reads from preserved offset");
   assert.deepEqual(retried.result.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
 
@@ -636,27 +649,36 @@ test("round 13b: incremental append reader, partial line, truncation, inode repl
   const partFull = JSON.stringify({ ts: new Date(t4 + 1000).toISOString(), type: "done", verdict: { reviewer: "rv-part", line: `PASS 0/0/0 ${tip2}` } });
   const splitAt = Math.floor(partFull.length / 2);
   appendFileSync(logFile, partFull.slice(0, splitAt));
-  const part1 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const part1 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.equal(part1.reviewVerdicts["rv-part"], undefined, "partial line must not be emitted");
   assert.deepEqual(part1.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
   appendFileSync(logFile, partFull.slice(splitAt) + "\n");
-  const part2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const part2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.deepEqual(part2.reviewVerdicts["rv-part"], { line: `PASS 0/0/0 ${tip2}`, at: t4 + 1000 });
 
-  // Truncation (size < offset) triggers full rebuild.
+  // Truncation (size < offset) triggers full rebuild and removes old verdicts.
   const truncLine = lineOf({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-trunc", line: `PASS 0/0/0 ${tip1}` } });
   writeFileSync(logFile, truncLine);
-  const truncRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  const truncRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: part2.reviewVerdictsRev }));
   assert.equal(truncRes.bytes, Buffer.byteLength(truncLine));
+  assert.notEqual(truncRes.result.reviewVerdictsRev, part2.reviewVerdictsRev);
   assert.deepEqual(Object.keys(truncRes.result.reviewVerdicts), ["rv-trunc"]);
 
+  // Truncating to empty log sends empty map with a new rev so client clears removed verdicts.
+  writeFileSync(logFile, "");
+  const emptyRes = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: truncRes.result.reviewVerdictsRev });
+  assert.notEqual(emptyRes.reviewVerdictsRev, truncRes.result.reviewVerdictsRev);
+  assert.deepEqual(emptyRes.reviewVerdicts, {});
+
   // Replacement with a new inode triggers full rebuild even when new file is >= old offset.
+  writeFileSync(logFile, truncLine);
+  const beforeRot = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   const tmpFile = join(teamDir, "log.jsonl.new");
   const rotContent = fillerBase + lineOf({ ts: new Date(t2).toISOString(), type: "done", verdict: { reviewer: "rv-rot", line: `FAIL 1/0/0 ${tip2}` } });
   assert.ok(Buffer.byteLength(rotContent) >= Buffer.byteLength(truncLine));
   writeFileSync(tmpFile, rotContent);
   renameSync(tmpFile, logFile);
-  const rotRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 }));
+  const rotRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: beforeRot.reviewVerdictsRev }));
   assert.equal(rotRes.bytes, Buffer.byteLength(rotContent));
   assert.deepEqual(Object.keys(rotRes.result.reviewVerdicts), ["rv-rot"]);
 });
@@ -713,7 +735,7 @@ test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when comp
   ];
   writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
 
-  const full = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  const full = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
   assert.deepEqual(full.reviewVerdicts["rv-fail"], {
     line: `FAIL 0/1/0 ${tip}`,
     at: t108,
@@ -735,9 +757,11 @@ test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when comp
   }, "older recovered line appended after newer verdict must not replace it");
   assert.equal("doneAt" in full.reviewVerdicts["rv-eq"], false, "doneAt omitted when completedAt === ts");
 
-  // Warm cursor past 1:08 still receives late line
-  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: t109 });
-  assert.deepEqual(Object.keys(warm.reviewVerdicts), ["rv-pass"]);
-  assert.equal(warm.reviewVerdicts["rv-pass"].at, t110);
-  assert.equal(warm.reviewVerdicts["rv-pass"].doneAt, t105);
+  // Matching rev returns rev only and no map; stale rev returns full map.
+  const same = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: full.reviewVerdictsRev });
+  assert.equal(same.reviewVerdicts, undefined);
+  assert.equal(same.reviewVerdictsRev, full.reviewVerdictsRev);
+  const stale = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "stale" });
+  assert.equal(stale.reviewVerdictsRev, full.reviewVerdictsRev);
+  assert.equal(stale.reviewVerdicts["rv-pass"].doneAt, t105);
 });

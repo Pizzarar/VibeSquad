@@ -262,7 +262,7 @@ test("scheduler agent reads are Squad-scoped except Overlord and owner", async t
   }
 });
 
-test("round 13b: GET /scheduler/status forwards verdictsSince only when explicitly requested and valid", async t => {
+test("round 13b / round 17 M1: GET /scheduler/status forwards verdictsRev only when requested and answers same-rev without map", async t => {
   const root = mkdtempSync(join(tmpdir(), "scheduler-verdicts-"));
   const cfg = { teams: [{ id: "site", lanes: [{ id: "art" }], folder: "Studio" }], folders: [{ name: "Studio", asleep: false }] };
   writeFileSync(join(root, "teams.json"), JSON.stringify(cfg));
@@ -288,16 +288,17 @@ test("round 13b: GET /scheduler/status forwards verdictsSince only when explicit
 
   const none = await (await fetch(`${base}?project=site`, { headers })).json();
   assert.equal(none.reviewVerdicts, undefined);
+  assert.equal(none.reviewVerdictsRev, undefined);
 
-  const bad = await (await fetch(`${base}?project=site&verdictsSince=abc`, { headers })).json();
-  assert.equal(bad.reviewVerdicts, undefined);
+  const empty = await (await fetch(`${base}?project=site&verdictsRev=`, { headers })).json();
+  assert.equal(typeof empty.reviewVerdictsRev, "string");
+  assert.deepEqual(Object.keys(empty.reviewVerdicts).sort(), ["rv-new", "rv-old"]);
 
-  const empty = await (await fetch(`${base}?project=site&verdictsSince=`, { headers })).json();
-  assert.equal(empty.reviewVerdicts, undefined);
+  const same = await (await fetch(`${base}?project=site&verdictsRev=${empty.reviewVerdictsRev}`, { headers })).json();
+  assert.equal(same.reviewVerdictsRev, empty.reviewVerdictsRev);
+  assert.equal(same.reviewVerdicts, undefined);
 
-  const all = await (await fetch(`${base}?project=site&verdictsSince=0`, { headers })).json();
-  assert.deepEqual(Object.keys(all.reviewVerdicts).sort(), ["rv-new", "rv-old"]);
-
-  const inc = await (await fetch(`${base}?project=site&verdictsSince=${t2}`, { headers })).json();
-  assert.deepEqual(Object.keys(inc.reviewVerdicts), ["rv-new"]);
+  const stale = await (await fetch(`${base}?project=site&verdictsRev=unknown-rev`, { headers })).json();
+  assert.equal(stale.reviewVerdictsRev, empty.reviewVerdictsRev);
+  assert.deepEqual(Object.keys(stale.reviewVerdicts).sort(), ["rv-new", "rv-old"]);
 });

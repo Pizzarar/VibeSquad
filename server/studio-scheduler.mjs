@@ -987,21 +987,46 @@ const SAFE_SQUAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VERDICT_READ_CHUNK = 64 * 1024;
 const VERDICT_KEY_BYTES = Buffer.from('"verdict"');
 const reviewVerdictLogCache = new Map();
+const mergedVerdictCache = new Map();
+const MERGED_VERDICT_CACHE_MAX = 64;
+const EMPTY_VERDICTS = Object.freeze({});
+const EMPTY_VERDICTS_REV = createHash("sha256").update("{}").digest("hex");
 
-function parseVerdictsSince(raw) {
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
-  if (typeof raw === "string") {
-    if (!/^\d+$/.test(raw)) return null;
-    const n = Number(raw);
-    return Number.isSafeInteger(n) && n >= 0 ? n : null;
-  }
-  return null;
+function parseVerdictsRev(raw) {
+  return typeof raw === "string" ? raw.trim() : null;
 }
 
 const verdictDoneAt = rec => (typeof rec?.doneAt === "number" && Number.isFinite(rec.doneAt) && rec.doneAt >= 0 ? rec.doneAt : rec.at);
 
-function processVerdictLine(rawLine, verdicts) {
+function hashReviewVerdicts(merged) {
+  const keys = Object.keys(merged).sort();
+  if (!keys.length) return EMPTY_VERDICTS_REV;
+  const h = createHash("sha256");
+  h.update("{");
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const r = merged[k];
+    if (i > 0) h.update(",");
+    h.update(JSON.stringify(k));
+    h.update(":[");
+    h.update(JSON.stringify(r.line));
+    h.update(",");
+    h.update(String(r.at));
+    h.update(",");
+    h.update(r.doneAt !== undefined ? String(r.doneAt) : "null");
+    h.update(",");
+    h.update(r.branch !== undefined ? JSON.stringify(r.branch) : "null");
+    h.update(",");
+    h.update(r.profile !== undefined ? JSON.stringify(r.profile) : "null");
+    h.update(",");
+    h.update(r.unit !== undefined ? JSON.stringify(r.unit) : "null");
+    h.update("]");
+  }
+  h.update("}");
+  return h.digest("hex");
+}
+
+function processVerdictLine(rawLine, getTarget) {
   let entry;
   try { entry = JSON.parse(rawLine); } catch { return; }
   const rv = entryVerdict(entry);
@@ -1018,17 +1043,20 @@ function processVerdictLine(rawLine, verdicts) {
   const doneAt = Number.isFinite(completed) && completed >= 0 && completed !== at ? completed : undefined;
   const branch = typeof rv.branch === "string" && rv.branch.trim() ? rv.branch.trim() : undefined;
   const profile = typeof entry.verdict?.profile === "string" && entry.verdict.profile.trim() ? entry.verdict.profile.trim() : undefined;
+  const unit = typeof rv.unit === "string" && rv.unit.trim() ? rv.unit.trim() : undefined;
   const rec = {
     line,
     at,
     ...(doneAt !== undefined ? { doneAt } : {}),
     ...(branch ? { branch } : {}),
     ...(profile ? { profile } : {}),
+    ...(unit ? { unit } : {}),
   };
-  const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
+  const current = getTarget(false);
+  const prev = Object.hasOwn(current, reviewer) ? current[reviewer] : null;
   // Forward scan: >= keeps the later line in the file on equal completion times.
   if (!prev || verdictDoneAt(rec) >= verdictDoneAt(prev)) {
-    verdicts[reviewer] = rec;
+    getTarget(true)[reviewer] = rec;
   }
 }
 
@@ -1036,22 +1064,32 @@ function readSquadReviewVerdicts(file) {
   const stat = statSync(file, { throwIfNoEntry: false });
   if (!stat || !stat.isFile()) {
     reviewVerdictLogCache.delete(file);
-    return {};
+    return EMPTY_VERDICTS;
   }
   const hit = reviewVerdictLogCache.get(file);
-  if (hit && hit.ino === stat.ino && hit.offset === stat.size) return hit.verdicts;
-  let isAppend = Boolean(hit && hit.ino === stat.ino && stat.size >= hit.offset);
+  if (hit && hit.ino === stat.ino && hit.offset === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.verdicts;
+  const sameSizeRewrite = Boolean(hit && hit.ino === stat.ino && hit.offset === stat.size && hit.mtimeMs !== stat.mtimeMs);
+  let isAppend = Boolean(hit && !sameSizeRewrite && hit.ino === stat.ino && stat.size >= hit.offset);
   let fd;
   try {
     fd = fs.openSync(file, "r");
     const fstat = fs.fstatSync(fd);
     if (!fstat.isFile()) {
       reviewVerdictLogCache.delete(file);
-      return {};
+      return EMPTY_VERDICTS;
     }
-    isAppend = Boolean(hit && hit.ino === fstat.ino && fstat.size >= hit.offset);
+    const fSameSizeRewrite = Boolean(hit && hit.ino === fstat.ino && hit.offset === fstat.size && hit.mtimeMs !== fstat.mtimeMs);
+    isAppend = Boolean(hit && !fSameSizeRewrite && hit.ino === fstat.ino && fstat.size >= hit.offset);
     const startOffset = isAppend ? hit.offset : 0;
-    const verdicts = isAppend ? { ...hit.verdicts } : {};
+    let verdicts = isAppend ? hit.verdicts : {};
+    let cloned = !isAppend;
+    const getTarget = (mutate) => {
+      if (mutate && !cloned) {
+        verdicts = { ...verdicts };
+        cloned = true;
+      }
+      return verdicts;
+    };
     let offset = startOffset;
     let pos = startOffset;
     let carry = null;
@@ -1070,7 +1108,7 @@ function readSquadReviewVerdicts(file) {
         while ((nl = data.indexOf(0x0a, from)) !== -1) {
           const lineEnd = nl > from && data[nl - 1] === 0x0d ? nl - 1 : nl;
           if (lineEnd > from && data.subarray(from, lineEnd).includes(VERDICT_KEY_BYTES)) {
-            processVerdictLine(data.toString("utf8", from, lineEnd), verdicts);
+            processVerdictLine(data.toString("utf8", from, lineEnd), getTarget);
           }
           offset += nl - from + 1;
           from = nl + 1;
@@ -1078,12 +1116,12 @@ function readSquadReviewVerdicts(file) {
         carry = from < data.length ? Buffer.from(data.subarray(from)) : null;
       }
     }
-    reviewVerdictLogCache.set(file, { ino: fstat.ino, offset, verdicts });
+    reviewVerdictLogCache.set(file, { ino: fstat.ino, offset, mtimeMs: fstat.mtimeMs, verdicts });
     return verdicts;
   } catch (err) {
     if (err?.code !== "ENOENT" && isAppend && hit) return hit.verdicts;
     reviewVerdictLogCache.delete(file);
-    return {};
+    return EMPTY_VERDICTS;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
@@ -1091,11 +1129,11 @@ function readSquadReviewVerdicts(file) {
   }
 }
 
-function readReviewVerdicts(ids, cfg, opts, verdictsSince) {
-  const merged = {};
+function readReviewVerdicts(ids, cfg, opts) {
   const seen = new Set();
   const baseHome = home(opts);
   const cfgTeams = Array.isArray(cfg?.teams) ? cfg.teams : [];
+  const entries = [];
   for (const rawId of ids) {
     if (typeof rawId !== "string") continue;
     const lowId = rawId.trim().toLowerCase();
@@ -1103,18 +1141,29 @@ function readReviewVerdicts(ids, cfg, opts, verdictsSince) {
     seen.add(lowId);
     const canonicalId = cfgTeams.find(t => same(t?.id, lowId))?.id ?? rawId.trim();
     if (!SAFE_SQUAD_ID_RE.test(canonicalId)) continue;
-    const perSquad = readSquadReviewVerdicts(join(baseHome, "teams", canonicalId, "log.jsonl"));
-    for (const [reviewer, rec] of Object.entries(perSquad)) {
-      const prev = Object.hasOwn(merged, reviewer) ? merged[reviewer] : null;
-      if (!prev || verdictDoneAt(rec) > verdictDoneAt(prev)) merged[reviewer] = rec;
+    const file = join(baseHome, "teams", canonicalId, "log.jsonl");
+    entries.push({ canonicalId, file, verdicts: readSquadReviewVerdicts(file) });
+  }
+  entries.sort((a, b) => (a.canonicalId < b.canonicalId ? -1 : a.canonicalId > b.canonicalId ? 1 : 0));
+  if (!entries.length) return { verdicts: EMPTY_VERDICTS, rev: EMPTY_VERDICTS_REV };
+  const cacheKey = entries.map(e => e.file).join("\0");
+  const cached = mergedVerdictCache.get(cacheKey);
+  if (cached && cached.refs.length === entries.length && cached.refs.every((ref, i) => ref === entries[i].verdicts)) {
+    return { verdicts: cached.verdicts, rev: cached.rev };
+  }
+  const merged = entries.length === 1 ? entries[0].verdicts : {};
+  if (entries.length > 1) {
+    for (const entry of entries) {
+      for (const [reviewer, rec] of Object.entries(entry.verdicts)) {
+        const prev = Object.hasOwn(merged, reviewer) ? merged[reviewer] : null;
+        if (!prev || verdictDoneAt(rec) > verdictDoneAt(prev)) merged[reviewer] = rec;
+      }
     }
   }
-  if (verdictsSince <= 0) return merged;
-  const out = {};
-  for (const [reviewer, rec] of Object.entries(merged)) {
-    if (rec.at >= verdictsSince) out[reviewer] = rec;
-  }
-  return out;
+  const rev = hashReviewVerdicts(merged);
+  if (mergedVerdictCache.size >= MERGED_VERDICT_CACHE_MAX) mergedVerdictCache.clear();
+  mergedVerdictCache.set(cacheKey, { refs: entries.map(e => e.verdicts), verdicts: merged, rev });
+  return { verdicts: merged, rev };
 }
 
 export function schedulerStatus(opts = {}) {
@@ -1221,10 +1270,11 @@ export function schedulerStatus(opts = {}) {
         pending: Object.fromEntries(Object.entries(waveMigration.pending ?? {}).filter(([k]) => same(k, opts.project))),
       }
     : waveMigration;
-  const verdictsSince = parseVerdictsSince(opts.verdictsSince);
-  const reviewVerdicts = verdictsSince !== null
-    ? safely(() => readReviewVerdicts(ids, cfg, opts, verdictsSince), {})
+  const requestedVerdictsRev = parseVerdictsRev(opts.verdictsRev);
+  const reviewVerdictsState = requestedVerdictsRev !== null
+    ? safely(() => readReviewVerdicts(ids, cfg, opts), { verdicts: EMPTY_VERDICTS, rev: EMPTY_VERDICTS_REV })
     : null;
+  const reviewVerdictsMatch = Boolean(reviewVerdictsState && requestedVerdictsRev === reviewVerdictsState.rev);
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
@@ -1234,7 +1284,8 @@ export function schedulerStatus(opts = {}) {
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),
     ...(laneData.laneBlockedTotal ? { laneBlockedTotal: laneData.laneBlockedTotal } : {}),
-    ...(reviewVerdicts && Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
+    ...(reviewVerdictsState ? { reviewVerdictsRev: reviewVerdictsState.rev } : {}),
+    ...(reviewVerdictsState && !reviewVerdictsMatch ? { reviewVerdicts: reviewVerdictsState.verdicts } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,

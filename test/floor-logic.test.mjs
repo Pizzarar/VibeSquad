@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import * as shellV2 from "../src/shellV2Logic.ts";
-const { maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus } = shellV2;
+const { applyReviewVerdictsResponse, emptyReviewVerdictCache, parseSchedulerStatus } = shellV2;
 import {
   dismissLocal,
   isLocallyHidden,
@@ -4118,57 +4118,88 @@ test("round 13 M4: dismissing compiler error then adding another worker's fixtur
   }
 });
 
-test("round 13b: mergeReviewVerdicts keeps older entries, newest wins, never rolls back, and maxReviewVerdictAt tracks cursor", () => {
+test("round 17 M1: applyReviewVerdictsResponse keeps ref on same rev, replaces on new map, guards older server and project switch", () => {
   const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
-  assert.equal(maxReviewVerdictAt(undefined), 0);
-  assert.equal(maxReviewVerdictAt({}), 0);
-
-  const initial = mergeReviewVerdicts(undefined, {
-    a: { line: `PASS 0/0/0 ${tip}`, at: 100 },
+  const initialMap = {
+    a: { line: `PASS 0/0/0 ${tip}`, at: 100, unit: "u-a" },
     b: { line: `FAIL 1/0/0 ${tip}`, at: 200 },
+  };
+  const step1 = applyReviewVerdictsResponse(emptyReviewVerdictCache("proj-a"), "proj-a", {
+    reviewVerdictsRev: "rev-1",
+    reviewVerdicts: initialMap,
   });
-  assert.equal(maxReviewVerdictAt(initial), 200);
+  assert.equal(step1.cache.projectId, "proj-a");
+  assert.equal(step1.cache.rev, "rev-1");
+  assert.equal(step1.cache.map, initialMap);
+  assert.equal(step1.statusPatch.reviewVerdicts, initialMap);
 
-  // Older entry for b must not roll back; missing c is added; a is kept.
-  const merged = mergeReviewVerdicts(initial, {
-    b: { line: `PASS 0/0/0 ${tip}`, at: 150 },
-    c: { line: `PASS 0/0/0 ${tip}`, at: 250 },
+  // Same rev, no map sent: keeps the exact same map object reference.
+  const sameRev = applyReviewVerdictsResponse(step1.cache, "proj-a", {
+    reviewVerdictsRev: "rev-1",
   });
-  assert.deepEqual(merged, {
-    a: { line: `PASS 0/0/0 ${tip}`, at: 100 },
-    b: { line: `FAIL 1/0/0 ${tip}`, at: 200 },
-    c: { line: `PASS 0/0/0 ${tip}`, at: 250 },
+  assert.equal(sameRev.cache, step1.cache);
+  assert.equal(sameRev.cache.map, initialMap);
+  assert.equal(sameRev.statusPatch.reviewVerdicts, initialMap);
+
+  // Missing verdicts and missing rev (older server): must not wipe kept map, next request asks for everything.
+  const olderServer = applyReviewVerdictsResponse(step1.cache, "proj-a", {});
+  assert.equal(olderServer.cache.map, initialMap);
+  assert.equal(olderServer.cache.rev, "");
+  assert.equal(olderServer.statusPatch.reviewVerdicts, initialMap);
+
+  // Missing verdicts and mismatched rev: must not wipe kept map, next request asks for everything.
+  const mismatched = applyReviewVerdictsResponse(step1.cache, "proj-a", { reviewVerdictsRev: "rev-other" });
+  assert.equal(mismatched.cache.map, initialMap);
+  assert.equal(mismatched.cache.rev, "");
+  assert.equal(mismatched.statusPatch.reviewVerdicts, initialMap);
+
+  // Full map in answer REPLACES kept map (removed verdict disappears).
+  const replacedMap = { c: { line: `PASS 0/0/0 ${tip}`, at: 250 } };
+  const replaced = applyReviewVerdictsResponse(step1.cache, "proj-a", {
+    reviewVerdictsRev: "rev-2",
+    reviewVerdicts: replacedMap,
   });
-  assert.equal(maxReviewVerdictAt(merged), 250);
+  assert.equal(replaced.cache.rev, "rev-2");
+  assert.equal(replaced.cache.map, replacedMap);
+  assert.equal(replaced.cache.map.a, undefined);
 
-  // Equal timestamp updates (later line wins); empty/undefined incoming preserves reference.
-  const tied = mergeReviewVerdicts(merged, { b: { line: `PASS 0/0/0 ${tip}`, at: 200 } });
-  assert.deepEqual(tied.b, { line: `PASS 0/0/0 ${tip}`, at: 200 });
-  assert.equal(mergeReviewVerdicts(tied, undefined), tied);
-  assert.equal(mergeReviewVerdicts(tied, {}), tied);
+  // Empty map in answer with rev REPLACES kept map with empty map.
+  const emptied = applyReviewVerdictsResponse(replaced.cache, "proj-a", {
+    reviewVerdictsRev: "rev-empty",
+    reviewVerdicts: {},
+  });
+  assert.equal(emptied.cache.rev, "rev-empty");
+  assert.deepEqual(emptied.cache.map, {});
 
-  // Project switch reset starts fresh from empty map and cursor 0.
-  const reset = mergeReviewVerdicts({}, undefined);
-  assert.deepEqual(reset, {});
-  assert.equal(maxReviewVerdictAt(reset), 0);
+  // Project switch never leaks previous project's map under the new project.
+  const switched = applyReviewVerdictsResponse(step1.cache, "proj-b", {});
+  assert.equal(switched.cache.projectId, "proj-b");
+  assert.equal(switched.cache.rev, "");
+  assert.deepEqual(switched.cache.map, {});
 });
 
-test("round 14 M1: parseSchedulerStatus preserves optional branch and profile and tolerates their absence", () => {
+test("round 14 M1 / round 17 M2: parseSchedulerStatus preserves optional branch, profile, and unit and tolerates their absence", () => {
   const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
   const parsed = parseSchedulerStatus({
     projects: {},
     work: [],
+    reviewVerdictsRev: "abc123",
     reviewVerdicts: {
-      full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini" },
+      full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini", unit: "  u-1  " },
       bare: { line: `PASS 0/0/0 ${tip}`, at: 200 },
-      bad: { line: `PASS 0/0/0 ${tip}`, at: 300, branch: 123, profile: "   " },
+      bad: { line: `PASS 0/0/0 ${tip}`, at: 300, branch: 123, profile: "   ", unit: "  " },
     },
   });
+  assert.equal(parsed?.reviewVerdictsRev, "abc123");
   assert.deepEqual(parsed?.reviewVerdicts, {
-    full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini" },
+    full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini", unit: "u-1" },
     bare: { line: `PASS 0/0/0 ${tip}`, at: 200 },
     bad: { line: `PASS 0/0/0 ${tip}`, at: 300 },
   });
+  // Explicit empty map is preserved so a truncated/wiped log clears the client map.
+  const emptyParsed = parseSchedulerStatus({ projects: {}, work: [], reviewVerdictsRev: "rev-0", reviewVerdicts: {} });
+  assert.deepEqual(emptyParsed?.reviewVerdicts, {});
+  assert.equal(emptyParsed?.reviewVerdictsRev, "rev-0");
 });
 
 test("round 14 M1: archiving a reviewer preserves recorded verdicts without letting UX/wrong-branch/wrong-tip/shared-branch leak", () => {
@@ -4394,24 +4425,24 @@ test("round 14 M2: recorded verdict orders by rec.at, not follow-up prompt time;
   assert.equal(fbCancelled.state, "review-failed", "fallback branch must also order recorded verdicts by rec.at");
 });
 
-test("round 14 M4: timelineSchedulerQuery sends verdictsSince only when project is set and sent", () => {
-  const noProj = shellV2.timelineSchedulerQuery({ projectId: "", includeProjectParam: true, includeVerdicts: true, verdictsSince: 0 });
+test("round 17 M1: timelineSchedulerQuery sends verdictsRev only when project is set and sent", () => {
+  const noProj = shellV2.timelineSchedulerQuery({ projectId: "", includeProjectParam: true, includeVerdicts: true, verdictsRev: "" });
   assert.equal(noProj.sendVerdicts, false);
-  assert.equal(noProj.url.includes("verdictsSince"), false, "no project must not send verdictsSince");
+  assert.equal(noProj.url.includes("verdictsRev"), false, "no project must not send verdictsRev");
 
-  const noProjParam = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: false, includeVerdicts: true, verdictsSince: 42 });
+  const noProjParam = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: false, includeVerdicts: true, verdictsRev: "abc" });
   assert.equal(noProjParam.sendVerdicts, false);
-  assert.equal(noProjParam.url.includes("verdictsSince"), false, "missing project param must not send verdictsSince");
+  assert.equal(noProjParam.url.includes("verdictsRev"), false, "missing project param must not send verdictsRev");
 
-  const withProj = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 42 });
-  assert.equal(withProj.sendVerdicts, true);
-  assert.equal(withProj.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0");
+  const emptyRev = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsRev: "" });
+  assert.equal(emptyRev.sendVerdicts, true);
+  assert.equal(emptyRev.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsRev=");
 
-  const withLater = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 1_000_000 });
-  assert.equal(withLater.sendVerdicts, true);
-  assert.equal(withLater.url, `/__vibesquad/scheduler/status?project=proj-a&verdictsSince=${1_000_000 - shellV2.VERDICTS_LOOKBACK_MS}`);
+  const withRev = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsRev: " deadbeef " });
+  assert.equal(withRev.sendVerdicts, true);
+  assert.equal(withRev.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsRev=deadbeef");
 
-  const noVerdicts = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: false, verdictsSince: 42 });
+  const noVerdicts = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: false, verdictsRev: "abc" });
   assert.equal(noVerdicts.sendVerdicts, false);
   assert.equal(noVerdicts.url, "/__vibesquad/scheduler/status?project=proj-a");
 });
@@ -4553,14 +4584,14 @@ test("round 15 M2: recovered verdict ranks by doneAt while paging/cursor use at 
       },
     ].map(e => JSON.stringify(e)).join("\n") + "\n");
 
-    const raw = schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: 0 });
+    const raw = schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: "" });
     const parsed = parseSchedulerStatus(raw);
     assert.ok(parsed?.reviewVerdicts);
+    assert.equal(typeof parsed?.reviewVerdictsRev, "string");
     assert.equal(parsed.reviewVerdicts["rv-pass"].at, t110);
     assert.equal(parsed.reviewVerdicts["rv-pass"].doneAt, t105);
     assert.equal(parsed.reviewVerdicts["rv-fail"].at, t108);
     assert.equal(parsed.reviewVerdicts["rv-fail"].doneAt, undefined);
-    assert.equal(maxReviewVerdictAt(parsed.reviewVerdicts), t110, "cursor uses at, not doneAt");
 
     // Real scheduler read -> model: PASS finished 1:05 (appended 1:10) must NOT outrank FAIL at 1:08
     const mkRev = (id, createdAtMs) => makeMember(
@@ -4593,20 +4624,10 @@ test("round 15 M2: recovered verdict ranks by doneAt while paging/cursor use at 
     assert.equal(truth.state, "review-failed", "recovered PASS finished 1:05 must not outrank FAIL at 1:08");
     assert.equal(truth.isReady, false);
 
-    // Warm client with cursor past 1:08 still receives the late recovered line
-    const warmRaw = schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: t109 });
-    const warm = parseSchedulerStatus(warmRaw);
-    assert.deepEqual(Object.keys(warm?.reviewVerdicts ?? {}), ["rv-pass"]);
-    assert.equal(warm.reviewVerdicts["rv-pass"].at, t110);
-    assert.equal(warm.reviewVerdicts["rv-pass"].doneAt, t105);
-
-    // Client merge: older recovered line appended after newer verdict must not replace it
-    const merged = mergeReviewVerdicts(
-      { "rv-same": { line: `FAIL 0/1/0 ${tip}`, at: t108, branch: "feat/r15-m2", profile: "Review" } },
-      { "rv-same": { line: `PASS 0/0/0 ${tip}`, at: t110, doneAt: t105, branch: "feat/r15-m2", profile: "Review" } },
-    );
-    assert.equal(merged["rv-same"].line, `FAIL 0/1/0 ${tip}`);
-    assert.equal(merged["rv-same"].at, t108);
+    // Warm client with matching rev gets no map; after append, rev changes and full map arrives.
+    const sameRaw = schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: parsed.reviewVerdictsRev });
+    assert.equal(sameRaw.reviewVerdicts, undefined);
+    assert.equal(sameRaw.reviewVerdictsRev, parsed.reviewVerdictsRev);
 
     // Fallback (no writer tip): build-after-review check uses doneAt (build at 1:07 is after FAIL finished at 1:05, even though appended at 1:10)
     const fbAfterBuild = evaluateUnitTruth({
@@ -4632,48 +4653,33 @@ test("round 15 M2: recovered verdict ranks by doneAt while paging/cursor use at 
   }
 });
 
-test("round 16 M1: timelineSchedulerQuery lookback catches recovered FAIL behind cursor and merge keeps equal records", async () => {
+test("round 17 M1: 11-minute replay through real log, schedulerStatus, and client cache keeps warm and cold tabs in agreement", async () => {
   const { schedulerStatus } = await import("../server/studio-scheduler.mjs");
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "vs-floor-r16-m1-"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "vs-floor-r17-m1-"));
   try {
     const tip = "4444aaaa5555bbbb6666cccc7777dddd8888eeee";
-    // 1:05, 1:07, 1:08, 1:09 PM ET (EST = UTC-5) on 2026-12-27
+    // 1:05, 1:06, 1:08, 1:19 PM ET (EST = UTC-5) on 2026-12-27
     const t105 = Date.parse("2026-12-27T18:05:00.000Z");
-    const t107 = Date.parse("2026-12-27T18:07:00.000Z");
+    const t106 = Date.parse("2026-12-27T18:06:00.000Z");
     const t108 = Date.parse("2026-12-27T18:08:00.000Z");
-    const t109 = Date.parse("2026-12-27T18:09:00.000Z");
-    const t110 = Date.parse("2026-12-27T18:10:00.000Z");
-
-    // 0 stays 0; values smaller than lookback clamp to 0; larger subtract 10 minutes
-    assert.equal(
-      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 0 }).url,
-      "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0",
-    );
-    assert.equal(
-      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 42 }).url,
-      "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0",
-    );
-    assert.equal(
-      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: t109 }).url,
-      `/__vibesquad/scheduler/status?project=proj-a&verdictsSince=${t109 - 10 * 60_000}`,
-    );
+    const t119 = Date.parse("2026-12-27T18:19:00.000Z");
 
     fs.mkdirSync(path.join(tmpHome, "teams", P), { recursive: true });
     fs.writeFileSync(path.join(tmpHome, "teams.json"), JSON.stringify({
       teams: [{ id: P, name: P, lanes: [{ id: "core" }] }],
     }));
     const logPath = path.join(tmpHome, "teams", P, "log.jsonl");
-    // Initial: earlier PASS at 1:05 puts unit in Ready; unrelated verdict advances cursor to 1:09
+    // Initial: earlier PASS at 1:05 puts unit in Ready; unrelated verdict 14 minutes later at 1:19
     fs.writeFileSync(logPath, [
       {
         ts: new Date(t105).toISOString(),
         agent: "dg-1",
         type: "done",
         text: "pass",
-        verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/r16-m1", line: `PASS 0/0/0 ${tip}` },
+        verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/r17-m1", line: `PASS 0/0/0 ${tip}` },
       },
       {
-        ts: new Date(t109).toISOString(),
+        ts: new Date(t119).toISOString(),
         agent: "dg-2",
         type: "done",
         text: "other",
@@ -4688,70 +4694,148 @@ test("round 16 M1: timelineSchedulerQuery lookback catches recovered FAIL behind
         createdAt: new Date(createdAtMs).toISOString(),
         updatedAt: new Date(createdAtMs).toISOString(),
         lastUserMessageAt: new Date(createdAtMs).toISOString(),
-        labels: { profile: "Review", unit: "u-r16-m1", "vs.review-branch": br, "vs.review-tip": tip },
+        labels: { profile: "Review", unit: "u-r17-m1", "vs.review-branch": br, "vs.review-tip": tip },
       }),
       { agentType: "review" },
     );
     const evalWith = (reviewVerdicts, members) => evaluateUnitTruth({
-      pieceKey: "next:core:u-r16-m1",
-      planUnit: { id: "u-r16-m1", status: "done", branch: "feat/r16-m1", inRunningVersion: false },
+      pieceKey: "next:core:u-r17-m1",
+      planUnit: { id: "u-r17-m1", status: "done", branch: "feat/r17-m1", inRunningVersion: false },
       matchedWorks: [{
-        workId: "u-r16-m1",
+        workId: "u-r17-m1",
         project: P,
         lane: "core",
         state: "done",
         writerProvenance: [{ sha: tip }],
-        dispatch: { branch: "feat/r16-m1", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(t105 - 10 * 60_000).toISOString() }] },
+        dispatch: { branch: "feat/r17-m1", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(t105 - 10 * 60_000).toISOString() }] },
       }],
-      historyUnits: [{ unit: "u-r16-m1", builtAt: t105 - 10 * 60_000, landedAt: null, inRunningVersion: false }],
+      historyUnits: [{ unit: "u-r17-m1", builtAt: t105 - 10 * 60_000, landedAt: null, inRunningVersion: false }],
       allMembers: members,
       branchUnitCount: 1,
       reviewVerdicts,
     });
 
-    const passRev = mkRev("rv-pass", "feat/r16-m1", t105 - 60_000);
-    const failRev = mkRev("rv-fail", "feat/r16-m1", t107 - 60_000);
-    const initialParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: 0 }));
-    const warmMap1 = mergeReviewVerdicts({}, initialParsed.reviewVerdicts);
-    assert.equal(evalWith(warmMap1, [passRev]).state, "ready", "initial warm tab should be Ready");
-    assert.equal(maxReviewVerdictAt(warmMap1), t109);
+    const passRev = mkRev("rv-pass", "feat/r17-m1", t105 - 60_000);
+    const failRev = mkRev("rv-fail", "feat/r17-m1", t106 - 60_000);
 
-    // Repeating unchanged records returns the exact same map object (no rebuild on every poll)
-    const noopMerge = mergeReviewVerdicts(warmMap1, initialParsed.reviewVerdicts);
-    assert.equal(noopMerge, warmMap1, "equal repeated records must keep previous map reference");
+    // Cold initial load
+    const q1 = shellV2.timelineSchedulerQuery({ projectId: P, includeProjectParam: true, includeVerdicts: true, verdictsRev: "" });
+    const initParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: new URLSearchParams(q1.query).get("verdictsRev") }));
+    const step1 = applyReviewVerdictsResponse(emptyReviewVerdictCache(P), P, initParsed);
+    assert.equal(evalWith(step1.cache.map, [passRev]).state, "ready");
 
-    // Sweep began at 1:08 and appends recovered FAIL completed at 1:07 behind the 1:09 cursor
+    // Unchanged log: no map sent, exact same map object reference kept
+    const q2 = shellV2.timelineSchedulerQuery({ projectId: P, includeProjectParam: true, includeVerdicts: true, verdictsRev: step1.cache.rev });
+    const unchangedRaw = schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: new URLSearchParams(q2.query).get("verdictsRev") });
+    assert.equal(unchangedRaw.reviewVerdicts, undefined, "unchanged log must not resend map");
+    assert.equal(unchangedRaw.reviewVerdictsRev, step1.cache.rev);
+    const step2 = applyReviewVerdictsResponse(step1.cache, P, parseSchedulerStatus(unchangedRaw));
+    assert.equal(step2.cache.map, step1.cache.map, "same rev must keep exact same map reference");
+
+    // 11-minute gap append: sweep began at 1:08 and appends recovered FAIL completed at 1:06
     fs.appendFileSync(logPath, JSON.stringify({
       ts: new Date(t108).toISOString(),
-      completedAt: new Date(t107).toISOString(),
+      completedAt: new Date(t106).toISOString(),
       agent: "dg-3",
       type: "done",
       text: "recovered fail",
-      verdict: { reviewer: "rv-fail", profile: "Review", branch: "feat/r16-m1", line: `FAIL 0/1/0 ${tip}` },
+      verdict: { reviewer: "rv-fail", profile: "Review", branch: "feat/r17-m1", line: `FAIL 0/1/0 ${tip}` },
     }) + "\n");
 
-    const q = shellV2.timelineSchedulerQuery({
-      projectId: P,
-      includeProjectParam: true,
-      includeVerdicts: true,
-      verdictsSince: maxReviewVerdictAt(warmMap1),
-    });
-    const warmSince = Number(new URLSearchParams(q.query).get("verdictsSince"));
-    const warmDelta = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: warmSince }));
-    const warmMap2 = mergeReviewVerdicts(warmMap1, warmDelta?.reviewVerdicts);
-    assert.equal(evalWith(warmMap2, [passRev, failRev]).state, "review-failed", "warm tab must see recovered FAIL behind cursor");
-    assert.equal(evalWith(warmMap2, [passRev]).state, "review-failed", "warm tab sees recovered FAIL even after reviewer archived");
+    const q3 = shellV2.timelineSchedulerQuery({ projectId: P, includeProjectParam: true, includeVerdicts: true, verdictsRev: step2.cache.rev });
+    const warmParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: new URLSearchParams(q3.query).get("verdictsRev") }));
+    assert.ok(warmParsed?.reviewVerdicts, "changed log must resend full map");
+    const step3 = applyReviewVerdictsResponse(step2.cache, P, warmParsed);
+    assert.notEqual(step3.cache.rev, step2.cache.rev);
+    assert.equal(evalWith(step3.cache.map, [passRev, failRev]).state, "review-failed", "warm tab sees recovered FAIL 11 min behind newest ts");
 
-    const freshParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: 0 }));
-    assert.equal(evalWith(freshParsed?.reviewVerdicts, [passRev, failRev]).state, "review-failed", "fresh read must agree with warm tab");
+    const coldParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: "" }));
+    assert.deepEqual(step3.cache.map, coldParsed?.reviewVerdicts, "warm and cold maps must match exactly");
+    assert.equal(evalWith(coldParsed?.reviewVerdicts, [passRev, failRev]).state, "review-failed");
 
-    // Beyond 10-minute lookback, repeated unchanged map is still preserved with newer record added
-    const t111 = t110 + 60_000;
-    const warmMap3 = mergeReviewVerdicts(warmMap2, { "rv-late": { line: `PASS 0/0/0 ${tip}`, at: t111, branch: "feat/x", profile: "Review" } });
-    assert.notEqual(warmMap3, warmMap2);
+    // Shortened/rewritten log: removed verdict disappears on warm tab
+    fs.writeFileSync(logPath, JSON.stringify({
+      ts: new Date(t105).toISOString(),
+      agent: "dg-1",
+      type: "done",
+      text: "pass",
+      verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/r17-m1", line: `PASS 0/0/0 ${tip}` },
+    }) + "\n");
+    const q4 = shellV2.timelineSchedulerQuery({ projectId: P, includeProjectParam: true, includeVerdicts: true, verdictsRev: step3.cache.rev });
+    const rewriteParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsRev: new URLSearchParams(q4.query).get("verdictsRev") }));
+    const step4 = applyReviewVerdictsResponse(step3.cache, P, rewriteParsed);
+    assert.equal(step4.cache.map["rv-fail"], undefined, "removed verdict must disappear after rewrite");
+    assert.equal(evalWith(step4.cache.map, [passRev]).state, "ready");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("round 17 M2: two units on shared branch keep unit-labeled PASS/FAIL scoped after archive and never double-count live", () => {
+  const tip = "6666aaaa7777bbbb8888cccc9999dddd0000eeee";
+  const mkRev = (id, labels, ageMin) => makeMember(
+    makeAgent(id, {
+      status: "idle",
+      agentType: "review",
+      createdAt: new Date(NOW - (ageMin + 5) * 60_000).toISOString(),
+      updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      lastUserMessageAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      labels: { profile: "Review", ...labels },
+    }),
+    { agentType: "review" },
+  );
+  const baseWork = (id, br, sha) => ({
+    workId: id,
+    project: P,
+    lane: "core",
+    state: "done",
+    writerProvenance: sha ? [{ sha }] : [],
+    dispatch: { branch: br, attempts: [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+  });
+  const evalUnit = (id, members, verdicts) => evaluateUnitTruth({
+    pieceKey: `next:core:${id}`,
+    planUnit: { id, status: "done", branch: "feat/r17-shared", inRunningVersion: false },
+    matchedWorks: [baseWork(id, "feat/r17-shared", tip)],
+    historyUnits: [{ unit: id, builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: members,
+    branchUnitCount: 2,
+    reviewVerdicts: verdicts,
+  });
+
+  // Unit-labeled PASS for unit A on a shared branch
+  const passA = mkRev("r-a-pass", { unit: "u-a", "vs.review-branch": "feat/r17-shared", "vs.review-tip": tip }, 10);
+  const passVerdicts = {
+    "r-a-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
+  };
+  assert.equal(evalUnit("u-a", [passA], passVerdicts).state, "ready", "live unit-a PASS is Ready");
+  assert.equal(evalUnit("u-b", [passA], passVerdicts).state, "needs-review", "live unit-a PASS leaves unit-b untouched");
+  assert.equal(evalUnit("u-a", [], passVerdicts).state, "ready", "archived unit-a PASS stays Ready");
+  assert.equal(evalUnit("u-b", [], passVerdicts).state, "needs-review", "archived unit-a PASS leaves unit-b untouched");
+
+  // Unit-labeled FAIL for unit A on a shared branch
+  const failA = mkRev("r-a-fail", { unit: "u-a", "vs.review-branch": "feat/r17-shared", "vs.review-tip": tip }, 5);
+  const failVerdicts = {
+    "r-a-fail": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
+  };
+  assert.equal(evalUnit("u-a", [failA], failVerdicts).state, "review-failed", "live unit-a FAIL fails unit-a");
+  assert.equal(evalUnit("u-b", [failA], failVerdicts).state, "needs-review", "live unit-a FAIL leaves unit-b untouched");
+  assert.equal(evalUnit("u-a", [], failVerdicts).state, "review-failed", "archived unit-a FAIL stays review-failed");
+  assert.equal(evalUnit("u-b", [], failVerdicts).state, "needs-review", "archived unit-a FAIL leaves unit-b untouched");
+
+  // Live reviewer with unit label whose status is running is NOT double-counted through the recorded verdict path
+  const runningPassA = makeMember(
+    makeAgent("r-a-run", {
+      status: "running",
+      agentType: "review",
+      createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+      labels: { profile: "Review", unit: "u-a", "vs.review-branch": "feat/r17-shared", "vs.review-tip": tip },
+    }),
+    { agentType: "review" },
+  );
+  const runVerdicts = {
+    "r-a-run": { line: `PASS 0/0/0 ${tip}`, at: NOW - 1 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
+  };
+  assert.equal(evalUnit("u-a", [runningPassA], runVerdicts).isReady, false, "running unit-labeled reviewer must not be Ready via recorded map");
 });
 
 test("round 16 M2: live branch-only FAIL matches archived behavior on shared branch; unit-labeled stays scoped; no-tip fallback avoids double count", () => {
