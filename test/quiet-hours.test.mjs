@@ -167,6 +167,27 @@ test("unreadable config fails open (gate off) with one logged warning per distin
   }
 });
 
+test("idea-4046: two bad values that alternate warn once each, not on every flip", () => {
+  resetQuietHoursWarnings();
+  const h = home({ runner: { quietHours: { start: "25:00" } } });
+  const file = join(h.dir, "settings.json");
+  const bad = (start) => writeFileSync(file, JSON.stringify({ runner: { quietHours: { start } } }), "utf8");
+  try {
+    const warnings = [];
+    for (const start of ["25:00", "26:00", "25:00", "26:00", "25:00"]) {
+      bad(start);
+      refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    }
+    assert.equal(warnings.length, 2, warnings.join("\n"));
+    // a good read ends the problem: the same breakage later is reported again
+    writeFileSync(file, JSON.stringify({ runner: { quietHours: { start: "04:00" } } }), "utf8");
+    refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    bad("25:00");
+    refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    assert.equal(warnings.length, 3);
+  } finally { h.cleanup(); }
+});
+
 // ---------------------------------------------------------------- spawn_worker integration
 const TEAMS = [
   { id: "merc", name: "Merc", paths: ["merc"], lanes: [{ id: "feat", name: "Feat" }, { id: "hub", name: "Hub", hub: true }] },

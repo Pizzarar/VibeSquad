@@ -74,7 +74,7 @@ function artifactWriteDir(teamId, laneId, rootDir = resolve(import.meta.dirname,
   const projectDir = laneWorkingDir(teamId, laneId, rootDir);
   const project = gitPaths(projectDir);
   if (!project) {
-    throw new Error(`Cannot resolve a Git checkout for lane "${laneId}" in team "${teamId}". Configure an existing lane or team project path.`);
+    throw new Error(`Cannot resolve a Git checkout for lane "${laneId}" in team "${teamId}". Configure an existing lane or team project path in teams.json, or pass --team <id> when the lane slug exists in more than one Squad.`);
   }
 
   const candidate = gitPaths(baseDir);

@@ -1123,3 +1123,30 @@ test("idea-2661: CLI vs worktree sweep --apply distinguishes lock contention (bu
     assert.equal(doneJson.busy, undefined);
     assert.doesNotMatch(done.stderr, /holds the sanctuary lock/);
   }));
+
+test("idea-2661: CLI vs worktree retention --apply exits 75 when another sweep holds the sanctuary lock, like sweep", () =>
+  withTmp((root) => {
+    const cli = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    const home = join(root, "home");
+    mkdirSync(join(home, "runner", "agents"), { recursive: true });
+    mkdirSync(sanct, { recursive: true });
+    initRepo(repo);
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: sanct, VIBESQUAD_HOME: home };
+    for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VIBESQUAD_AGENT_ID", "VIBESQUAD_AGENT_TOKEN"]) delete env[k];
+    const run = (...extra) => spawnSync(process.execPath, [cli, "worktree", "retention", "--here", ...extra], { cwd: repo, env, encoding: "utf8", timeout: 60_000 });
+    const release = acquireSweepLock(sanct);
+    assert.equal(typeof release, "function");
+    try {
+      const busy = run("--apply", "--summary");
+      assert.equal(busy.status, 75, `expected exit 75 when lock held, got ${busy.status}: ${busy.stderr}`);
+      assert.equal(JSON.parse(busy.stdout).busy, true);
+      assert.match(busy.stderr, /holds the sanctuary lock/);
+    } finally {
+      release();
+    }
+    const free = run("--apply", "--summary");
+    assert.equal(free.status, 0, free.stderr);
+    assert.equal(run("--summary").status, 0, "a dry run never needs the lock");
+  }));
