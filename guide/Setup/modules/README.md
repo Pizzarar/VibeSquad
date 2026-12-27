@@ -68,7 +68,6 @@ install, macOS, Verify and First run sections.
 | gcode-sender | fab | 1 | web | 2026-10-30 (release lists read; gSender page UNVERIFIED) |
 | slicer | fab | 1 | winget (by printer) | 2026-10-30 (Bambu Studio 02.08.02.61) |
 | self-hosted-runners | level2 | 2 | doc-only | n/a |
-| context-guard (Claude Code only) | level2 | 2 | git (copy template) | 2026-10-30 (hook test passed) |
 | vibesquad-from-source | advanced | 2 | git | UNVERIFIED (README steps, not run) |
 | linux-host | advanced | 2 | git | UNVERIFIED (derived from source 2026-12-01; not run) |
 | claude-code | providers | 1 | web | 2026-10-30 (winget 2.1.302) |

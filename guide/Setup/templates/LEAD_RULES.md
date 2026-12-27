@@ -77,9 +77,8 @@ All of `AGENTS.md` still applies to the Lead. These rules only add to it.
    the tree wins; say so.
 10. **`## NEXT` is the definition of done.** Update it before the commit that closes a block.
 11. **Session hygiene and handoff.** Long contexts are re-read on every turn, so cost and fuzziness
-    grow with them. **At about 100k tokens of context: start planning the handoff (no new dispatches). By 150k:
-    the successor has taken over, and never past 200k.** The context guard hook
-    (`Setup/templates/hooks/context_guard.py` in the kit) warns at both marks. Steps (details in `LEAD_HANDOFF.md`):
+    grow with them. Agents compact in place and keep working; hand off only when VibeSquad asks you to
+    or you are genuinely stuck. Steps (details in `LEAD_HANDOFF.md`):
     - The outgoing Lead writes `LEAD_HANDOFF.md`: every in-flight worker, open PRs, the queue, and
       unfiled write-backs.
     - It starts the successor from that file. After the handoff it does no more work.
