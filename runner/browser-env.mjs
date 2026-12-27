@@ -127,9 +127,32 @@ export function findRealBrowser({ platform = process.platform, env = process.env
   return browserCandidates({ platform, env, preferName }).find((p) => has(p) && !isBrowserShim(p, { readHead })) ?? null;
 }
 
+/** True when `p` is a symlink (or symlink chain) resolving to `/usr/bin/snap` or `/snap/...`. */
+export function isSymlinkToSnap(p) {
+  if (!p) return false;
+  let cur = p;
+  for (let depth = 0; depth < 16; depth++) {
+    let lst;
+    try { lst = fs.lstatSync(cur); } catch { break; }
+    if (!lst.isSymbolicLink()) break;
+    let link;
+    try { link = fs.readlinkSync(cur); } catch { break; }
+    const next = path.resolve(path.dirname(cur), link);
+    if (next === "/usr/bin/snap" || next.startsWith("/snap/")) return true;
+    cur = next;
+  }
+  try {
+    const real = fs.realpathSync(p);
+    return real === "/usr/bin/snap" || real.startsWith("/snap/");
+  } catch {
+    return false;
+  }
+}
+
 export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   if (!exe) return false;
   if (exe.startsWith("/snap/")) return true;
+  if (isSymlinkToSnap(exe)) return true;
   try { return readHead(exe).includes("/snap/bin/"); } catch { return false; }
 }
 
@@ -326,6 +349,144 @@ export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
   }
 }
 
+function openAndFstatDir(realPath, platform = process.platform) {
+  if (platform === "win32") return null;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd = null;
+  try {
+    fd = fs.openSync(realPath, flags);
+    const fst = fs.fstatSync(fd);
+    return fst.isDirectory() ? fst : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+/**
+ * Capture a directory's validated real path and filesystem identity `(dev, ino)` so subsequent sweeps
+ * and exit cleanups can verify the directory (and its validated home anchor) were not concurrently swapped.
+ */
+export function captureDirIdentity(dir, { home, platform = process.platform } = {}) {
+  if (!dir) return null;
+  let safeReal = null;
+  let homeReal = null;
+  let homeDev = null;
+  let homeIno = null;
+  if (home !== undefined) {
+    safeReal = validateSnapDirInsideHome(dir, { home, platform });
+    if (!safeReal) return null;
+    try {
+      homeReal = fs.realpathSync(path.resolve(home));
+      const hst = fs.lstatSync(homeReal);
+      if (hst.isSymbolicLink() || !hst.isDirectory()) return null;
+      homeDev = hst.dev;
+      homeIno = hst.ino;
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      const lst = fs.lstatSync(dir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      safeReal = fs.realpathSync(dir);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const lst = fs.lstatSync(safeReal);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+    if (fs.realpathSync(safeReal) !== safeReal) return null;
+    if (platform !== "win32") {
+      const fst = openAndFstatDir(safeReal, platform);
+      if (!fst || fst.dev !== lst.dev || fst.ino !== lst.ino) return null;
+    }
+    return { realPath: safeReal, dev: lst.dev, ino: lst.ino, homeReal, homeDev, homeIno };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Re-verify that a previously captured directory identity still resolves to the exact same real directory
+ * `(realPath, dev, ino)` (non-symlink, unchanged parent chain, and still inside its validated `home`).
+ */
+export function verifyDirIdentity(identity, { home, platform = process.platform } = {}) {
+  if (!identity?.realPath) return false;
+  try {
+    const lst = fs.lstatSync(identity.realPath);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+    if (lst.dev !== identity.dev || lst.ino !== identity.ino) return false;
+    if (fs.realpathSync(identity.realPath) !== identity.realPath) return false;
+    if (identity.homeReal || home !== undefined) {
+      const expectedHomeReal = identity.homeReal ?? fs.realpathSync(path.resolve(home));
+      const curHomeReal = home !== undefined ? fs.realpathSync(path.resolve(home)) : expectedHomeReal;
+      if (curHomeReal !== expectedHomeReal) return false;
+      if (identity.homeDev != null && identity.homeIno != null) {
+        const hst = fs.lstatSync(curHomeReal);
+        if (hst.isSymbolicLink() || !hst.isDirectory() || hst.dev !== identity.homeDev || hst.ino !== identity.homeIno) {
+          return false;
+        }
+      }
+      if (!isPathInside(identity.realPath, curHomeReal)) return false;
+      if (isSnapHiddenPath(identity.realPath, { home: curHomeReal, platform })) return false;
+    }
+    if (platform !== "win32") {
+      const fst = openAndFstatDir(identity.realPath, platform);
+      if (!fst || fst.dev !== identity.dev || fst.ino !== identity.ino) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove a directory bound to `(targetIdentity, parentIdentity)`. Refuses deletion and returns `false`
+ * if either the parent base directory or the target directory changed identity or resolved outside `home`.
+ */
+export function removeBoundDir(targetIdentity, parentIdentity = null, { home, platform = process.platform } = {}) {
+  if (!targetIdentity?.realPath) return false;
+  if (parentIdentity) {
+    if (!verifyDirIdentity(parentIdentity, { home, platform })) return false;
+    if (path.dirname(targetIdentity.realPath) !== parentIdentity.realPath) return false;
+  }
+  if (!verifyDirIdentity(targetIdentity, { home, platform })) return false;
+  try {
+    fs.rmSync(targetIdentity.realPath, { recursive: true, force: true, maxRetries: 3 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sweep stale `vs-pw-*` directories under a validated `baseIdentity` (skipping live owner PIDs and
+ * non-matching identities, and never touching CDP `vs-c-*` dirs). Re-verifies both `baseIdentity` and
+ * each target entry's `(dev, ino)` right before deletion.
+ */
+export function sweepStaleSnapRunDirs(
+  baseIdentity,
+  { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, pidAlive = defaultPidAlive, home, platform = process.platform } = {},
+) {
+  let removed = 0;
+  if (!verifyDirIdentity(baseIdentity, { home, platform })) return { removed };
+  try {
+    for (const e of fs.readdirSync(baseIdentity.realPath, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.isSymbolicLink() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
+      const p = path.join(baseIdentity.realPath, e.name);
+      const targetId = captureDirIdentity(p, { home, platform });
+      if (!targetId) continue;
+      try { if (now - fs.lstatSync(targetId.realPath).mtimeMs <= maxAgeMs) continue; } catch { continue; }
+      if (isStageDirOwnerAlive(targetId.realPath, { pidAlive })) continue;
+      if (removeBoundDir(targetId, baseIdentity, { home, platform })) removed++;
+    }
+  } catch {}
+  return { removed };
+}
+
 /**
  * Sweep stale `vs-pw-*` stage dirs under `base` (skipping any whose owner PID is still alive, and never touching
  * CDP `vs-c-*` dirs) and create a fresh one owned by `ownerPid` for this run.
@@ -334,33 +495,19 @@ export function createSnapStageDir(
   base,
   { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, ownerPid = process.pid, pidAlive = defaultPidAlive, home, platform = process.platform } = {},
 ) {
-  let safeBase = base;
-  if (home !== undefined) {
-    safeBase = validateSnapDirInsideHome(base, { home, platform });
-    if (!safeBase) {
-      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir outside home: ${base}`);
-    }
-  } else {
-    let lst;
-    try { lst = fs.lstatSync(base); } catch {
-      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir in invalid base: ${base}`);
-    }
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir in symlink/non-directory: ${base}`);
-    }
-    safeBase = fs.realpathSync(base);
+  const baseIdentity = captureDirIdentity(base, { home, platform });
+  if (!baseIdentity) {
+    throw new Error(
+      home !== undefined
+        ? `[browser-env] Refusing to sweep or create snap stage dir outside home: ${base}`
+        : `[browser-env] Refusing to sweep or create snap stage dir in invalid/symlink base: ${base}`,
+    );
   }
-  const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
-  try {
-    for (const e of fs.readdirSync(safeBase, { withFileTypes: true })) {
-      if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
-      const p = path.join(safeBase, e.name);
-      try { if (now - fs.statSync(p).mtimeMs <= maxAgeMs) continue; } catch { continue; }
-      if (isStageDirOwnerAlive(p, { pidAlive })) continue;
-      rm(p);
-    }
-  } catch {}
-  const dir = fs.mkdtempSync(path.join(safeBase, SNAP_RUN_PREFIX));
+  sweepStaleSnapRunDirs(baseIdentity, { now, maxAgeMs, pidAlive, home, platform });
+  if (!verifyDirIdentity(baseIdentity, { home, platform })) {
+    throw new Error(`[browser-env] Refusing to create snap stage dir after base directory changed: ${base}`);
+  }
+  const dir = fs.mkdtempSync(path.join(baseIdentity.realPath, SNAP_RUN_PREFIX));
   if (Number.isInteger(ownerPid) && ownerPid > 0) {
     try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
   }

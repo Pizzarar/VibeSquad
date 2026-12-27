@@ -7,17 +7,20 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  captureDirIdentity,
   findBrowser,
   findRealBrowser,
   isBrowserShim,
   isSnapBrowser,
   isSnapHiddenPath,
-  isStageDirOwnerAlive,
+  removeBoundDir,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
   SNAP_RUN_PREFIX,
   snapCommonDir,
   snapSafeTmpdir,
+  sweepStaleSnapRunDirs,
+  verifyDirIdentity,
 } from "../../runner/browser-env.mjs";
 import { killTree } from "../orphan-guard.mjs";
 import { acquireBrowserSlot, BROWSER_SLOT_WAIT_MS, inTestContext, runWithSlotHeld, slotAlreadyHeld } from "./browser-slots.mjs";
@@ -114,23 +117,48 @@ export function playwrightCandidates({
   return out;
 }
 
+const exitCleanupCallbacks = new Set();
+let exitCleanupHookInstalled = false;
+
+function registerExitCleanup(fn) {
+  if (!exitCleanupHookInstalled) {
+    exitCleanupHookInstalled = true;
+    process.on("exit", () => {
+      for (const cb of [...exitCleanupCallbacks]) {
+        exitCleanupCallbacks.delete(cb);
+        try { cb(); } catch {}
+      }
+    });
+  }
+  exitCleanupCallbacks.add(fn);
+  return () => { exitCleanupCallbacks.delete(fn); };
+}
+
 /**
  * A per-process temp dir under `base`, removed when the process exits (pass, fail or process.exit). A SIGKILLed run leaves its
- * dir behind, so dirs older than maxAgeMs (and without a live owner PID) are swept first.
+ * dir behind, so dirs older than maxAgeMs (and without a live owner PID) are swept first. Both sweeping and exit cleanup
+ * are bound to the validated directory identity `(realPath, dev, ino)` so a concurrent swap cannot redirect deletion.
  */
-export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, onExit = (fn) => process.on("exit", fn), ownerPid = process.pid } = {}) {
-  const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
-  for (const e of fs.readdirSync(base, { withFileTypes: true })) {
-    if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
-    const p = path.join(base, e.name);
-    if (isStageDirOwnerAlive(p)) continue;
-    try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) rm(p); } catch {}
+export function snapRunDir(
+  base,
+  { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, onExit = registerExitCleanup, ownerPid = process.pid, home, platform = process.platform } = {},
+) {
+  const baseId = captureDirIdentity(base, { home, platform });
+  if (!baseId) {
+    throw new Error(`[browser-env] Refusing to sweep or create snap run dir in invalid base: ${base}`);
   }
-  const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  sweepStaleSnapRunDirs(baseId, { now, maxAgeMs, home, platform });
+  if (!verifyDirIdentity(baseId, { home, platform })) {
+    throw new Error(`[browser-env] Refusing to create snap run dir after base directory changed: ${base}`);
+  }
+  const dir = fs.mkdtempSync(path.join(baseId.realPath, SNAP_RUN_PREFIX));
+  const dirId = captureDirIdentity(dir, { home, platform });
   if (Number.isInteger(ownerPid) && ownerPid > 0) {
     try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
   }
-  onExit(() => rm(dir));
+  onExit(() => {
+    if (dirId) removeBoundDir(dirId, baseId, { home, platform });
+  });
   return dir;
 }
 
@@ -164,7 +192,11 @@ export function applySnapSafeTmpdir(
   try {
     const target = resolveShimTarget(exe, { platform, env, exists, readHead });
     if (!target) return null;
-    const effectiveTmpdir = tmpdir ?? (env === process.env ? os.tmpdir() : env.TMPDIR || os.tmpdir());
+    const effectiveTmpdir = tmpdir ?? (
+      env === process.env
+        ? os.tmpdir()
+        : env.TMPDIR || (platform === "win32" ? env.TEMP || env.TMP || os.tmpdir() : "/tmp")
+    );
     const dir = snapSafeTmpdir({
       exe: target,
       tmpdir: effectiveTmpdir,
@@ -180,9 +212,8 @@ export function applySnapSafeTmpdir(
         targetEnv.TMPDIR = dir;
         return dir;
       }
-      const validDir = isRealDirInside(dir, home, { home, platform, exists: exists ?? fs.existsSync });
-      if (!validDir) return null;
-      const next = snapRunDir(validDir);
+      const next = getProcessSnapRunDir(dir, { home, platform, exists: exists ?? fs.existsSync });
+      if (!next) return null;
       targetEnv.TMPDIR = next;
       return next;
     }
@@ -198,20 +229,7 @@ export const MAX_CRASH_RELAUNCHES = 2;
 export const BROWSER_LOG_TAIL_LINES = 40;
 export const BROWSER_LOG_TAIL_BYTES = 8192;
 const INITIAL_TMPDIR = process.env.TMPDIR || "";
-const activeIsolationDirs = new Set();
-let isolationExitHookInstalled = false;
 let cachedSnapRunDir = null;
-
-function ensureIsolationExitHook() {
-  if (isolationExitHookInstalled) return;
-  isolationExitHookInstalled = true;
-  process.on("exit", () => {
-    for (const dir of activeIsolationDirs) {
-      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
-    }
-    activeIsolationDirs.clear();
-  });
-}
 
 function isPathInside(child, parent) {
   if (!child || !parent) return false;
@@ -322,7 +340,7 @@ function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = proce
     const reusable = isRealDirInside(cachedSnapRunDir, validCommon, { home, platform, exists });
     if (reusable) return reusable;
   }
-  cachedSnapRunDir = snapRunDir(validCommon);
+  cachedSnapRunDir = snapRunDir(validCommon, { home, platform });
   return cachedSnapRunDir;
 }
 
@@ -332,30 +350,32 @@ function shSingleQuote(s) {
 
 const SNAP_NAME_ALIASES = Object.freeze({ "chromium-browser": "chromium" });
 
-function isSymlinkToSnap(p) {
-  if (!p) return false;
-  try {
-    const lst = fs.lstatSync(p);
-    if (!lst.isSymbolicLink()) return false;
-    const link = fs.readlinkSync(p);
-    const resolved = path.resolve(path.dirname(p), link);
-    if (resolved === "/usr/bin/snap" || resolved.startsWith("/snap/")) return true;
-    const real = fs.realpathSync(p);
-    return real === "/usr/bin/snap" || real.startsWith("/snap/");
-  } catch {
-    return false;
-  }
+function extractSnapNameFromPath(p) {
+  const m = String(p ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
+  return m && m[1] !== "bin" ? m[1] : null;
 }
 
-/** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`, resolving snap aliases. */
+/** Detect snap name from `/snap/<name>/...`, a symlink to `/snap/...`, or a wrapper script referencing `/snap/bin/<name>`, resolving snap aliases. */
 export function resolveSnapName(
   exe,
   { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
 ) {
   const target = resolveShimTarget(exe, { platform, env, exists, readHead }) ?? exe;
-  let rawName = null;
-  const fromPath = String(target ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
-  if (fromPath && fromPath[1] !== "bin") rawName = fromPath[1];
+  let rawName = extractSnapNameFromPath(target);
+  if (!rawName && target) {
+    let cur = target;
+    for (let depth = 0; depth < 16; depth++) {
+      try {
+        if (!fs.lstatSync(cur).isSymbolicLink()) break;
+        const next = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+        rawName = extractSnapNameFromPath(next);
+        if (rawName) break;
+        cur = next;
+      } catch {
+        break;
+      }
+    }
+  }
   if (!rawName) {
     const head = readHead(target);
     const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
@@ -387,7 +407,7 @@ export function isRealSnapChromium(
   const has = exists ?? fs.existsSync;
   const target = resolveShimTarget(exe, { platform, env, exists, readHead });
   if (!target) return false;
-  if (!isSnapBrowser(target, { readHead }) && !isSymlinkToSnap(target)) return false;
+  if (!isSnapBrowser(target, { readHead })) return false;
   if (!has(target) || !has(snapBin)) return false;
   const snapName = resolveSnapName(target, { platform, env, exists: has, readHead });
   return has(`/snap/${snapName}/current/bin/chromium.launcher`);
@@ -464,7 +484,7 @@ export function createBrowserIsolation({
     snap = isRealSnapChromium(exe, { platform, env, snapBin, exists, readHead });
     if (!snap && platform === "linux" && exe) {
       const target = resolveShimTarget(exe, { platform, env, exists, readHead });
-      if (target && has(target) && (isSnapBrowser(target, { readHead }) || isSymlinkToSnap(target))) {
+      if (target && has(target) && isSnapBrowser(target, { readHead })) {
         return null;
       }
     }
@@ -489,7 +509,10 @@ export function createBrowserIsolation({
     }
   }
   fs.mkdirSync(parent, { recursive: true });
-  const isoDir = fs.mkdtempSync(path.join(parent, "vs-b-"));
+  const idOpts = snap && !baseDir ? { home, platform } : { platform };
+  const parentId = captureDirIdentity(parent, idOpts);
+  const isoDir = fs.mkdtempSync(path.join(parentId ? parentId.realPath : parent, "vs-b-"));
+  const isoId = captureDirIdentity(isoDir, idOpts);
   const subdirs = {
     home: path.join(isoDir, "home"),
     data: path.join(isoDir, "data"),
@@ -511,17 +534,20 @@ export function createBrowserIsolation({
       fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
     }
   } catch (err) {
-    try { fs.rmSync(isoDir, { recursive: true, force: true }); } catch {}
+    if (isoId) removeBoundDir(isoId, parentId, idOpts);
+    else { try { fs.rmSync(isoDir, { recursive: true, force: true }); } catch {} }
     throw err;
   }
-  ensureIsolationExitHook();
-  activeIsolationDirs.add(isoDir);
+  const removeIso = () => {
+    if (isoId) removeBoundDir(isoId, parentId, idOpts);
+  };
+  const unregisterExit = registerExitCleanup(removeIso);
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    activeIsolationDirs.delete(isoDir);
-    try { fs.rmSync(isoDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+    unregisterExit();
+    removeIso();
   };
   const resolveUserDataDir = (userDataDir) => {
     if (!snap || !userDataDir) return userDataDir;
@@ -753,10 +779,10 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     if (resolvedExe && applyTmpdir) {
       // Validate Node's TMPDIR independently (Playwright creates its profile/artifacts under os.tmpdir()).
       applyTmpdir(resolvedExe, { env: process.env, targetEnv: process.env });
-      // Independently validate a caller-supplied child env so a hidden/invalid opts.env.TMPDIR is also redirected.
+      // Independently validate a caller-supplied child env directly (Playwright passes opts.env without merging process.env).
       if (opts.env) {
         const nextChildEnv = { ...opts.env };
-        applyTmpdir(resolvedExe, { env: { ...process.env, ...nextChildEnv }, targetEnv: nextChildEnv });
+        applyTmpdir(resolvedExe, { env: nextChildEnv, targetEnv: nextChildEnv });
         if (nextChildEnv.TMPDIR !== opts.env.TMPDIR) childEnv = nextChildEnv;
       }
     }

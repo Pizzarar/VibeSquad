@@ -7,7 +7,11 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 import {
+  captureDirIdentity,
   createSnapStageDir,
+  isSnapBrowser,
+  removeBoundDir,
+  SNAP_OWNER_PID_FILE,
   snapCommonDir,
 } from "../runner/browser-env.mjs";
 import {
@@ -22,6 +26,7 @@ import {
   persistBrowserCrashLog,
   resolveSnapName,
   SNAP_RUN_MAX_AGE_MS,
+  snapRunDir,
   snapSafeTmpdir,
   withBrowserLogArgs,
   withBrowserSession,
@@ -1795,4 +1800,298 @@ test("L1 (Solid540): ENOSPC during profile dir creation in applyOptions cleans u
     [],
     "vs-b-* directory must be cleaned up immediately when applyOptions throws",
   );
+});
+
+test("H1 (Solid543): sweepers and exit cleanup refuse deletion when base or target directory identity changes", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s543-h1-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const outsideDir = mkTmp("vs-s543-h1-out-");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+
+  // 1. Mid-sweep parent base swap in createSnapStageDir: pidAlive swaps `common` to a symlink -> outsideDir
+  //    right before deletion; removeBoundDir must refuse to delete outsideDir/vs-pw-stale and refuse mkdtemp.
+  const staleName = "vs-pw-stale-swap";
+  const realStale = path.join(fakeCommon, staleName);
+  const outsideStale = path.join(outsideDir, staleName);
+  fs.mkdirSync(realStale, { recursive: true });
+  fs.mkdirSync(outsideStale, { recursive: true });
+  fs.writeFileSync(path.join(realStale, SNAP_OWNER_PID_FILE), "999999\n");
+  fs.writeFileSync(path.join(outsideStale, "keep.txt"), "precious");
+  const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+  fs.utimesSync(realStale, old, old);
+
+  const movedCommon = path.join(root, "moved-common");
+  let swapped = false;
+  assert.throws(
+    () =>
+      createSnapStageDir(fakeCommon, {
+        home: fakeHome,
+        platform: "linux",
+        now: Date.now(),
+        pidAlive: () => {
+          if (!swapped) {
+            swapped = true;
+            fs.renameSync(fakeCommon, movedCommon);
+            fs.symlinkSync(outsideDir, fakeCommon);
+          }
+          return false;
+        },
+      }),
+    /Refusing to create snap stage dir after base directory changed/,
+  );
+  assert.equal(fs.existsSync(path.join(outsideStale, "keep.txt")), true, "outside stale dir must not be deleted on parent swap");
+
+  // Restore fakeCommon and test target entry swap mid-sweep (same path, different inode).
+  fs.unlinkSync(fakeCommon);
+  fs.renameSync(movedCommon, fakeCommon);
+  const replacedStale = path.join(root, "replaced-stale");
+  let targetSwapped = false;
+  const createdAfterTargetSwap = createSnapStageDir(fakeCommon, {
+    home: fakeHome,
+    platform: "linux",
+    now: Date.now(),
+    pidAlive: () => {
+      if (!targetSwapped) {
+        targetSwapped = true;
+        fs.renameSync(realStale, replacedStale);
+        fs.mkdirSync(realStale);
+        fs.writeFileSync(path.join(realStale, "new-inode.txt"), "do-not-delete");
+      }
+      return false;
+    },
+  });
+  assert.equal(fs.existsSync(path.join(realStale, "new-inode.txt")), true, "recreated target with new inode must not be deleted");
+  fs.rmSync(createdAfterTargetSwap, { recursive: true, force: true });
+
+  // 2. snapRunDir exit cleanup refuses deletion if the created run dir is replaced by a different inode or symlink.
+  const exitHooks = [];
+  const runDir = snapRunDir(fakeCommon, {
+    home: fakeHome,
+    platform: "linux",
+    onExit: (fn) => exitHooks.push(fn),
+  });
+  const movedRun = path.join(root, "moved-run");
+  fs.renameSync(runDir, movedRun);
+  fs.symlinkSync(outsideDir, runDir);
+  for (const fn of exitHooks) fn();
+  assert.equal(fs.existsSync(path.join(outsideStale, "keep.txt")), true, "exit cleanup must not follow swapped symlink");
+  assert.equal(fs.lstatSync(runDir).isSymbolicLink(), true, "swapped symlink itself must not be removed");
+  fs.unlinkSync(runDir);
+
+  // Replace with a brand-new real directory (different inode) at the same path -> still refused.
+  fs.mkdirSync(runDir);
+  fs.writeFileSync(path.join(runDir, "fresh.txt"), "keep");
+  for (const fn of exitHooks) fn();
+  assert.equal(fs.existsSync(path.join(runDir, "fresh.txt")), true, "exit cleanup must refuse different-inode directory");
+
+  // 3. createBrowserIsolation cleanup refuses deletion if isoDir is swapped for a symlink or new inode.
+  const isoBase = mkTmp("vs-s543-h1-iso-");
+  const iso = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: isoBase, isSnap: false });
+  const origIso = iso.isoDir;
+  const movedIso = path.join(root, "moved-iso");
+  fs.renameSync(origIso, movedIso);
+  fs.mkdirSync(origIso);
+  fs.writeFileSync(path.join(origIso, "sentinel.txt"), "keep");
+  iso.cleanup();
+  assert.equal(fs.existsSync(path.join(origIso, "sentinel.txt")), true, "isolation cleanup must refuse swapped directory");
+
+  // 4. Direct removeBoundDir succeeds when identities match and refuses when parent identity changes.
+  const directParent = mkTmp("vs-s543-h1-direct-");
+  const directChild = path.join(directParent, "vs-pw-ok");
+  fs.mkdirSync(directChild);
+  const pId = captureDirIdentity(directParent);
+  const cId = captureDirIdentity(directChild);
+  assert.equal(removeBoundDir(cId, pId), true);
+  assert.equal(fs.existsSync(directChild), false);
+});
+
+test("M1 (Solid543): symlink to snap Chromium is recognized identically by isolation, TMPDIR staging, and worker shim", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s543-m1-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const linkToSnapBin = path.join(binDir, "chromium-via-snap-bin");
+  fs.symlinkSync("/snap/bin/chromium", linkToSnapBin);
+  const linkToUsrBinSnap = path.join(binDir, "chromium-via-usr-snap");
+  fs.symlinkSync("/usr/bin/snap", linkToUsrBinSnap);
+  const realElf = path.join(binDir, "real-chrome");
+  fs.writeFileSync(realElf, "\x7fELF", { mode: 0o755 });
+  const linkToNonSnap = path.join(binDir, "chrome-link");
+  fs.symlinkSync(realElf, linkToNonSnap);
+
+  for (const snapLink of [linkToSnapBin, linkToUsrBinSnap]) {
+    const existsWithSnap = (p) =>
+      p === snapLink ||
+      p === "/usr/bin/snap" ||
+      p === "/snap/chromium/current/bin/chromium.launcher" ||
+      p === fakeCommon ||
+      p === fakeHome;
+
+    // 1. Worker shim detector (`isSnapBrowser`, used by runner/browser-shim-run.mjs).
+    assert.equal(isSnapBrowser(snapLink, { readHead: () => "" }), true, `isSnapBrowser must detect ${snapLink}`);
+
+    // 2. Wrapper selection (`isRealSnapChromium`).
+    assert.equal(
+      isRealSnapChromium(snapLink, { platform: "linux", exists: existsWithSnap, readHead: () => "" }),
+      true,
+      `isRealSnapChromium must detect ${snapLink}`,
+    );
+
+    // 3. TMPDIR staging (`applySnapSafeTmpdir`).
+    const targetEnv = { TMPDIR: hiddenCache };
+    const redirected = applySnapSafeTmpdir(snapLink, {
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: fakeCommon,
+      env: { TMPDIR: hiddenCache },
+      targetEnv,
+      exists: existsWithSnap,
+      readHead: () => "",
+    });
+    assert.ok(
+      redirected && redirected.startsWith(fs.realpathSync(fakeCommon) + path.sep),
+      `applySnapSafeTmpdir must redirect for ${snapLink}, got ${redirected}`,
+    );
+    assert.equal(targetEnv.TMPDIR, redirected);
+  }
+
+  // Non-snap symlink returns false/null across all three paths.
+  assert.equal(isSnapBrowser(linkToNonSnap), false);
+  assert.equal(
+    isRealSnapChromium(linkToNonSnap, {
+      platform: "linux",
+      exists: (p) => p === linkToNonSnap || p === realElf || p === "/usr/bin/snap" || p === "/snap/chromium/current/bin/chromium.launcher",
+    }),
+    false,
+  );
+  const nonSnapEnv = { TMPDIR: hiddenCache };
+  assert.equal(
+    applySnapSafeTmpdir(linkToNonSnap, {
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: fakeCommon,
+      env: { TMPDIR: hiddenCache },
+      targetEnv: nonSnapEnv,
+    }),
+    null,
+  );
+  assert.equal(nonSnapEnv.TMPDIR, hiddenCache);
+});
+
+test("M2 (Solid543): partial opts.env without TMPDIR still gets snap-safe child TMPDIR when parent TMPDIR is safe", { skip: process.platform !== "linux" }, async () => {
+  const fakeHome = mkTmp("vs-s543-m2-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const nodeVisible = path.join(fakeHome, "node-visible");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(nodeVisible, { recursive: true });
+
+  const prevTmpdir = process.env.TMPDIR;
+  const seenOpts = [];
+  const mod = {
+    chromium: {
+      launch: async (opts) => {
+        seenOpts.push(opts);
+        const b = new EventEmitter();
+        b.isConnected = () => true;
+        b.newContext = async () => ({ browser: () => b });
+        b.close = async () => { b.emit("disconnected"); };
+        return b;
+      },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: (targetExe, opts) =>
+      applySnapSafeTmpdir(targetExe, {
+        ...opts,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+    isolateBrowser: true,
+    createIsolation: (args) =>
+      createBrowserIsolation({
+        ...args,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+  });
+
+  try {
+    process.env.TMPDIR = nodeVisible;
+    const b = await wrapped.chromium.launch({
+      env: { CUSTOM_ONLY: "1" },
+      args: ["--no-sandbox"],
+    });
+    const launchedEnv = seenOpts.at(-1).env;
+    assert.equal(process.env.TMPDIR, nodeVisible, "safe parent process.env.TMPDIR must stay unchanged");
+    assert.equal(launchedEnv.CUSTOM_ONLY, "1");
+    assert.ok(
+      typeof launchedEnv.TMPDIR === "string" && launchedEnv.TMPDIR.startsWith(fs.realpathSync(fakeCommon) + path.sep),
+      `expected partial child env to receive snap-safe TMPDIR under ${fakeCommon}, got ${launchedEnv.TMPDIR}`,
+    );
+    assert.equal(launchedEnv.PATH, undefined, "partial child env must not be polluted with unrelated process.env keys");
+    await b.close();
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+  }
+});
+
+test("L1 (Solid543): repeated TMPDIR redirects and snapRunDir calls share one exit listener without MaxListenersExceededWarning", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s543-l1-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+
+  const warnings = [];
+  const onWarning = (w) => warnings.push(w);
+  process.on("warning", onWarning);
+  const beforeListeners = process.listenerCount("exit");
+  try {
+    // 1. 15 repeated applySnapSafeTmpdir calls for the same snapCommon reuse one staging dir and add <= 1 exit listener.
+    const seen = new Set();
+    for (let i = 0; i < 15; i++) {
+      const targetEnv = { TMPDIR: hiddenCache };
+      const res = applySnapSafeTmpdir("/snap/bin/chromium", {
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        env: { TMPDIR: hiddenCache },
+        targetEnv,
+        readHead: () => "",
+      });
+      assert.ok(res && res.startsWith(fs.realpathSync(fakeCommon) + path.sep));
+      seen.add(res);
+    }
+    assert.equal(seen.size, 1, "repeated redirects against the same snapCommon should reuse one process staging dir");
+
+    // 2. 15 direct snapRunDir calls (using default module-level exit hook) never accumulate process exit listeners.
+    const extraBase = mkTmp("vs-s543-l1-direct-");
+    for (let i = 0; i < 15; i++) {
+      const d = snapRunDir(extraBase);
+      assert.ok(fs.existsSync(d));
+    }
+    const afterListeners = process.listenerCount("exit");
+    assert.ok(
+      afterListeners - beforeListeners <= 1,
+      `expected at most 1 exit listener added across 30 calls, got +${afterListeners - beforeListeners}`,
+    );
+    const maxWarnings = warnings.filter((w) => w?.name === "MaxListenersExceededWarning");
+    assert.equal(maxWarnings.length, 0, `unexpected MaxListenersExceededWarning: ${maxWarnings.map((w) => w.message).join("; ")}`);
+  } finally {
+    process.removeListener("warning", onWarning);
+  }
 });

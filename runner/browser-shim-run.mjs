@@ -8,10 +8,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  captureDirIdentity,
   createSnapStageDir,
   findRealBrowser,
   isSnapBrowser,
   isSnapHiddenPath,
+  removeBoundDir,
   snapCommonDir,
   snapSafeTmpdir,
   stageSnapArgs,
@@ -218,11 +220,15 @@ if (safeTmp && safeTmp !== "/tmp") {
 }
 
 let stageDir = null;
+let stageBaseId = null;
+let stageDirId = null;
 let runArgs = argv;
 let outputs = [];
 
 if (stageBase) {
+  stageBaseId = captureDirIdentity(stageBase, { home });
   stageDir = createSnapStageDir(stageBase, { home });
+  stageDirId = captureDirIdentity(stageDir, { home });
   if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });
@@ -233,11 +239,15 @@ if (stageBase) {
   runEnv.TMPDIR = safeTmp;
 }
 
+const cleanupStageDir = () => {
+  if (stageDirId) {
+    removeBoundDir(stageDirId, stageBaseId, { home });
+  }
+};
+
 const preRefused = outputs.filter((out) => !out.bound?.ok);
 if (preRefused.length > 0) {
-  if (stageDir) {
-    try { fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
-  }
+  cleanupStageDir();
   for (const r of preRefused) {
     process.stderr.write(`vs browser-shim: refused to publish ${r.flag} output to ${r.dest}: ${r.bound?.reason || "invalid destination"}\n`);
   }
@@ -260,9 +270,7 @@ try {
     }
   }
 } finally {
-  if (stageDir) {
-    try { fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
-  }
+  cleanupStageDir();
 }
 
 if (signal) process.kill(process.pid, signal);
