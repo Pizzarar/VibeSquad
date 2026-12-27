@@ -1946,8 +1946,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const overrideModel = oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) ? oldOverride.model : "";
   const liveModel = String(oldLead?.model ?? "").trim().split("/").pop();
   const leadModelPick = requested || !stockModel ? "" : !oldOnClaude ? validNote
-    : overrideModel ? (overrideModel === stockModel ? stockModel : "")
-    : liveModel && liveModel !== stockModel ? "" : validNote;
+    : liveModel && liveModel !== stockModel ? ""
+    : overrideModel ? (overrideModel === stockModel ? stockModel : "") : validNote;
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.

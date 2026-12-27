@@ -941,7 +941,7 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
   const writeModelModes = (profilesPath, modelModes) => {
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }));
   };
-  const makeRunnerLead = async () => {
+  const makeRunnerLead = async (extraLabels = {}) => {
     const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r11-runner-"));
     const child = new EventEmitter();
     child.stdin = new PassThrough();
@@ -977,7 +977,7 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
           role: "lead",
           ord: 3,
           profile: "Lead - Claude",
-          labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55 },
+          labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55, ...extraLabels },
         },
       });
       await new Promise((r) => setTimeout(r, 25));
@@ -1000,7 +1000,12 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
   const rows = [
     {
       name: "note 5.5 + live model 5.6 (via runner.setConfig)",
-      setup: makeRunnerLead,
+      setup: () => makeRunnerLead(),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
+    },
+    {
+      name: "route override 5.5 + live switch to 5.6 (via runner.setConfig)",
+      setup: () => makeRunnerLead({ "vs.route-override": `provider=claude model=${O55}` }),
       steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
     },
     {
