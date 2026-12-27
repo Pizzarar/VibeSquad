@@ -13,10 +13,13 @@ import {
   findRealBrowser,
   hasExplicitUserDataDirArg,
   isBrowserShim,
+  isExecutableFile,
   isSnapBrowser,
   isSnapHiddenPath,
   isSnapVisibleTmpdir,
+  needsSnapUserDataDirRewrite,
   removeBoundDir,
+  resolveSnapNameFromBinary,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
   SNAP_RUN_PREFIX,
@@ -187,6 +190,12 @@ function resolveShimTarget(
   if (!isBrowserShim(exe, { readHead })) return exe;
   const has = exists ?? fs.existsSync;
   if (!has(exe)) return null;
+  const override = env?.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  const carried = env?.VS_BROWSER_SHIM_REAL;
+  if (carried && (!override || isBrowserShim(override, { readHead }))) {
+    const isExec = exists ?? ((p) => isExecutableFile(p, platform));
+    if (isExec(carried) && !isBrowserShim(carried, { readHead })) return carried;
+  }
   return findRealBrowser({ platform, env, preferName: path.basename(String(exe)), exists, readHead });
 }
 
@@ -229,6 +238,7 @@ export function applySnapSafeTmpdir(
 
 const RAW_BROWSER = Symbol("vsRawBrowser");
 const MARK_BROWSER_CLOSED = Symbol("vsMarkBrowserClosed");
+const BEGIN_BROWSER_CLOSE = Symbol("vsBeginBrowserClose");
 const CLEANUP_BROWSER_ISOLATION = Symbol("vsCleanupBrowserIsolation");
 const CONSUME_BROWSER_CRASH_LOG = Symbol("vsConsumeBrowserCrashLog");
 export const MAX_CRASH_RELAUNCHES = 2;
@@ -243,33 +253,6 @@ function isPathInside(child, parent) {
   if (!child || !parent) return false;
   const rel = path.relative(path.resolve(parent), path.resolve(child));
   return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
-}
-
-function resolvePathThroughExistingAncestor(targetPath, { maxSymlinks = 16 } = {}) {
-  if (!targetPath) return null;
-  let cur = path.resolve(targetPath);
-  const tail = [];
-  let followed = 0;
-  for (;;) {
-    try {
-      const real = fs.realpathSync(cur);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch (err) {
-      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
-    }
-    try {
-      if (followed < maxSymlinks && fs.lstatSync(cur).isSymbolicLink()) {
-        const linkTarget = fs.readlinkSync(cur);
-        cur = path.resolve(path.dirname(cur), linkTarget);
-        followed++;
-        continue;
-      }
-    } catch {}
-    const parent = path.dirname(cur);
-    if (parent === cur) return null;
-    tail.push(path.basename(cur));
-    cur = parent;
-  }
 }
 
 function resolveRealDir(p) {
@@ -303,15 +286,6 @@ function isRealDirInside(child, parent, { home = os.homedir(), platform = proces
   return realChild;
 }
 
-function isHiddenForSnap(targetPath, { home = os.homedir(), platform = process.platform } = {}) {
-  if (platform !== "linux" || !targetPath) return false;
-  if (isSnapHiddenPath(targetPath, { home, platform })) return true;
-  const realTarget = resolvePathThroughExistingAncestor(targetPath);
-  if (!realTarget) return false;
-  const realHome = resolveRealDir(home) ?? home;
-  return isSnapHiddenPath(realTarget, { home: realHome, platform });
-}
-
 function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(), platform = process.platform } = {}) {
   if (!Array.isArray(args)) return args;
   const out = [];
@@ -322,14 +296,14 @@ function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(
     if (a === "--") { endOfOpts = true; out.push(a); continue; }
     if (a.startsWith("--user-data-dir=")) {
       const dir = a.slice("--user-data-dir=".length);
-      if (isHiddenForSnap(dir, { home, platform })) {
+      if (needsSnapUserDataDirRewrite(dir, { home, platform })) {
         out.push(`--user-data-dir=${ensureProfileDir()}`);
       } else {
         out.push(a);
       }
     } else if (a === "--user-data-dir" && i + 1 < args.length) {
       const dir = String(args[++i]);
-      if (isHiddenForSnap(dir, { home, platform })) {
+      if (needsSnapUserDataDirRewrite(dir, { home, platform })) {
         out.push("--user-data-dir", ensureProfileDir());
       } else {
         out.push(a, dir);
@@ -393,38 +367,14 @@ function shSingleQuote(s) {
 
 const SNAP_NAME_ALIASES = Object.freeze({ "chromium-browser": "chromium" });
 
-function extractSnapNameFromPath(p) {
-  const m = String(p ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
-  return m && m[1] !== "bin" ? m[1] : null;
-}
-
-/** Detect snap name from `/snap/<name>/...`, a symlink to `/snap/...`, or a wrapper script referencing `/snap/bin/<name>`, resolving snap aliases. */
+/** Detect snap name from `/snap/<name>/...`, a symlink to `/snap/...`, or a wrapper script header, sharing `resolveSnapNameFromBinary` with the worker shim. */
 export function resolveSnapName(
   exe,
   { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
 ) {
   const target = resolveShimTarget(exe, { platform, env, exists, readHead }) ?? exe;
-  let rawName = extractSnapNameFromPath(target);
-  if (!rawName && target) {
-    let cur = target;
-    for (let depth = 0; depth < 16; depth++) {
-      try {
-        if (!fs.lstatSync(cur).isSymbolicLink()) break;
-        const next = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-        rawName = extractSnapNameFromPath(next);
-        if (rawName) break;
-        cur = next;
-      } catch {
-        break;
-      }
-    }
-  }
-  if (!rawName) {
-    const head = readHead(target);
-    const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
-    if (fromHead) rawName = fromHead[1];
-  }
-  if (!rawName) return "chromium";
+  const rawName = resolveSnapNameFromBinary(target, { readHead });
+  if (!rawName) return null;
   if (exists) {
     if (exists(`/snap/${rawName}/current/bin/chromium.launcher`)) return rawName;
     const aliased = SNAP_NAME_ALIASES[rawName];
@@ -453,6 +403,7 @@ export function isRealSnapChromium(
   if (!isSnapBrowser(target, { readHead })) return false;
   if (!has(target) || !has(snapBin)) return false;
   const snapName = resolveSnapName(target, { platform, env, exists: has, readHead });
+  if (!snapName) return false;
   return has(`/snap/${snapName}/current/bin/chromium.launcher`);
 }
 
@@ -616,7 +567,7 @@ export function createBrowserIsolation({
   };
   const resolveUserDataDir = (userDataDir) => {
     if (!snap || !userDataDir) return userDataDir;
-    return isHiddenForSnap(userDataDir, { home, platform }) ? ensureProfileDir() : userDataDir;
+    return needsSnapUserDataDirRewrite(userDataDir, { home, platform }) ? ensureProfileDir() : userDataDir;
   };
   const applyOptions = (options = {}) => {
     const opts = { ...options };
@@ -1090,10 +1041,27 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         },
       });
     };
+    const beginClose = () => {
+      callerClosed = true;
+      closing = true;
+      activeCloseCount++;
+      const closeIso = currentIso;
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        activeCloseCount--;
+        if (activeCloseCount === 0) {
+          closing = false;
+          closeIso?.cleanup();
+        }
+      };
+    };
     const proxy = new Proxy(initial, {
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
+        if (p === BEGIN_BROWSER_CLOSE) return beginClose;
         if (p === CLEANUP_BROWSER_ISOLATION) return () => {
           if (activeCloseCount > 0) return;
           closing = false;
@@ -1138,12 +1106,10 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           const fn = Reflect.get(current, p, current);
           if (typeof fn !== "function") return fn;
           return async (...a) => {
-            callerClosed = true;
-            closing = true;
-            activeCloseCount++;
             const closeIso = currentIso;
             const closeBrowserRef = current;
             const closeCollector = currentCollector;
+            const endClose = beginClose();
             try {
               return await fn.apply(closeBrowserRef, a);
             } catch (err) {
@@ -1156,11 +1122,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               }
               throw err;
             } finally {
-              activeCloseCount--;
-              if (activeCloseCount === 0) {
-                closing = false;
-                closeIso?.cleanup();
-              }
+              endClose();
             }
           };
         }
@@ -1236,10 +1198,27 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       }
       iso.cleanup();
     });
+    const beginClose = () => {
+      callerClosed = true;
+      closing = true;
+      activeCloseCount++;
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        activeCloseCount--;
+        if (activeCloseCount === 0) {
+          closing = false;
+          stderrCapture.detach();
+          iso.cleanup();
+        }
+      };
+    };
     return new Proxy(res, {
       get(t, p) {
         if (p === RAW_BROWSER) return t;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
+        if (p === BEGIN_BROWSER_CLOSE) return beginClose;
         if (p === CLEANUP_BROWSER_ISOLATION) return () => {
           if (activeCloseCount > 0) return;
           closing = false;
@@ -1251,9 +1230,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           const fn = Reflect.get(t, p, t);
           if (typeof fn !== "function") return fn;
           return async (...a) => {
-            callerClosed = true;
-            closing = true;
-            activeCloseCount++;
+            const endClose = beginClose();
             try {
               return await fn.apply(t, a);
             } catch (err) {
@@ -1267,12 +1244,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               }
               throw err;
             } finally {
-              activeCloseCount--;
-              if (activeCloseCount === 0) {
-                closing = false;
-                stderrCapture.detach();
-                iso.cleanup();
-              }
+              endClose();
             }
           };
         }
@@ -1626,9 +1598,13 @@ function forceKillProc(proc) {
  * and any new ChildProcess handles captured across `chromium.launch`.
  */
 export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS, force = false, extraProcs = [] } = {}) {
-  browser?.[MARK_BROWSER_CLOSED]?.();
+  const endClose = browser?.[BEGIN_BROWSER_CLOSE]?.();
+  if (!endClose) browser?.[MARK_BROWSER_CLOSED]?.();
   const target = browser?.[RAW_BROWSER] ?? browser;
-  if (!target && !extraProcs.length) return;
+  if (!target && !extraProcs.length) {
+    endClose?.();
+    return;
+  }
   // A disposed Playwright channel can throw while resolving its internal process handle.
   // Keep the captured child handles available even when either lookup fails.
   let bp;
@@ -1659,7 +1635,8 @@ export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_
     }
     for (const p of procs) forceKillProc(p);
   } finally {
-    browser?.[CLEANUP_BROWSER_ISOLATION]?.();
+    if (endClose) endClose();
+    else browser?.[CLEANUP_BROWSER_ISOLATION]?.();
   }
 }
 

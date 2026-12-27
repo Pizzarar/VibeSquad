@@ -19,6 +19,7 @@ import {
   isSnapHiddenPath,
   isStageDirOwnerAlive,
   readStageDirOwnerPid,
+  resolveSnapNameFromBinary,
   SNAP_CDP_PREFIX,
   SNAP_COMMON_MAX_LEN,
   SNAP_OWNER_PID_FILE,
@@ -288,7 +289,7 @@ elif [ -n "$shot" ] && [ -z "$FAIL_EMPTY_SHOT" ]; then
 fi
 exit "\${FAKE_EXIT:-0}"
 `;
-  fs.writeFileSync(fakeSnap, "#!/bin/sh\n# marker for isSnapBrowser: /snap/bin/chromium\necho DIRECT_EXEC_BYPASS >&2\nexit 98\n", { mode: 0o755 });
+  fs.writeFileSync(fakeSnap, "#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const { fakeSnap: fakeSnapLauncher } = mkFakeSnapBin(fakeHome, fakeLauncherBody);
 
   const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
@@ -467,7 +468,7 @@ test("M5: browser shim CDP pipe mode uses separate vs-c- prefix + live owner PID
   fs.mkdirSync(realBin, { recursive: true });
 
   const fakeSnap = path.join(realBin, "chromium-browser");
-  fs.writeFileSync(fakeSnap, "#!/bin/sh\n# marker for isSnapBrowser: /snap/bin/chromium\necho DIRECT_EXEC_BYPASS >&2\nexit 98\n", { mode: 0o755 });
+  fs.writeFileSync(fakeSnap, "#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const { fakeSnap: fakeSnapLauncher } = mkFakeSnapBin(fakeHome, `#!/bin/sh
 printf 'TMPDIR=%s\\n' "$TMPDIR"
 printf 'PID=%s\\n' "$$"
@@ -568,26 +569,39 @@ test("L1: browser shim only shadows on Linux workers and prefers invoked command
   delete baseForAgent.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   const workerEnv = agentEnv("rn-l1", { role: "worker" }, baseForAgent);
   assert.equal(workerEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, path.join(BROWSER_SHIM_DIR, "chromium-browser"));
+  assert.equal(workerEnv.VS_BROWSER_SHIM_REAL, path.join(binDir, "chromium"));
 
-  // CLI mode with agentEnv intact
-  const cliC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--version"], { env: workerEnv, encoding: "utf8" });
+  // With VS_BROWSER_SHIM_REAL intact, the shim honors the exact binary workerBrowserEnv selected (M3 Solid573).
+  const cliWorker = spawnSync(workerEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, ["--version"], { env: workerEnv, encoding: "utf8" });
+  assert.equal(cliWorker.status, 0, cliWorker.stderr);
+  assert.equal(cliWorker.stdout.trim(), "REAL=chromium");
+
+  const cdpWorker = spawnSync(workerEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, ["--remote-debugging-pipe"], { env: workerEnv, encoding: "utf8" });
+  assert.equal(cdpWorker.status, 0, cdpWorker.stderr);
+  assert.equal(cdpWorker.stdout.trim(), "REAL=chromium");
+
+  // Without VS_BROWSER_SHIM_REAL, each shim alias prefers its matching real binary (CLI and CDP pipe modes).
+  const aliasEnv = { ...workerEnv };
+  delete aliasEnv.VS_BROWSER_SHIM_REAL;
+
+  const cliC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--version"], { env: aliasEnv, encoding: "utf8" });
   assert.equal(cliC.status, 0, cliC.stderr);
   assert.equal(cliC.stdout.trim(), "REAL=chromium");
 
-  const cliCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: workerEnv, encoding: "utf8" });
+  const cliCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: aliasEnv, encoding: "utf8" });
   assert.equal(cliCb.status, 0, cliCb.stderr);
   assert.equal(cliCb.stdout.trim(), "REAL=chromium-browser");
 
-  // CDP pipe mode with agentEnv intact
-  const cdpC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--remote-debugging-pipe"], { env: workerEnv, encoding: "utf8" });
+  const cdpC = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium"), ["--remote-debugging-pipe"], { env: aliasEnv, encoding: "utf8" });
   assert.equal(cdpC.status, 0, cdpC.stderr);
   assert.equal(cdpC.stdout.trim(), "REAL=chromium");
 
-  const cdpCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--remote-debugging-pipe"], { env: workerEnv, encoding: "utf8" });
+  const cdpCb = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--remote-debugging-pipe"], { env: aliasEnv, encoding: "utf8" });
   assert.equal(cdpCb.status, 0, cdpCb.stderr);
   assert.equal(cdpCb.stdout.trim(), "REAL=chromium-browser");
 
-  // Explicit user-pinned custom browser outside the chromium/chromium-browser alias pair is still honored.
+  // Explicit user-pinned custom browser outside the chromium/chromium-browser alias pair is still honored
+  // even when VS_BROWSER_SHIM_REAL from workerEnv is still present.
   const pinnedEnv = { ...workerEnv, PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: customChrome };
   const cliPinned = spawnSync(path.join(BROWSER_SHIM_DIR, "chromium-browser"), ["--version"], { env: pinnedEnv, encoding: "utf8" });
   assert.equal(cliPinned.status, 0, cliPinned.stderr);
@@ -733,7 +747,7 @@ printf 'VS_BROWSER_ISOLATED=%s\\n' "$VS_BROWSER_ISOLATED"
   const snapBin = path.join(snapHome, "bin");
   fs.mkdirSync(common, { recursive: true });
   fs.mkdirSync(snapBin, { recursive: true });
-  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\n# marker for isSnapBrowser: /snap/bin/chromium\necho DIRECT_EXEC_BYPASS >&2\nexit 98\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const { fakeSnap: snapLauncher } = mkFakeSnapBin(snapHome, `#!/bin/sh
 printf 'HOME=%s\\n' "$HOME"
 printf 'XDG_DATA_HOME=%s\\n' "$XDG_DATA_HOME"
@@ -817,9 +831,9 @@ test("H1 (Solid567): CDP shim detects symlinks to /usr/bin/snap and wrapper scri
   fs.mkdirSync(common, { recursive: true });
   const wrapper = path.join(realBin, "chromium-browser");
   fs.writeFileSync(wrapper, `#!/bin/sh
-# wrapper invoking: snap run chromium-alt
 echo "DIRECT_WRAPPER_BYPASS" >&2
 exit 42
+exec snap run chromium-alt "$@"
 `, { mode: 0o755 });
   assert.equal(isSnapBrowser(wrapper), true);
   const recordFile = path.join(fakeHome, "snap-args.txt");
@@ -948,8 +962,8 @@ test("H2 (Solid567): sweepStaleSnapRunDirs requires valid .vs-owner-pid and CLI 
   fs.utimesSync(callerStale, old, old);
 
   fs.writeFileSync(path.join(realBin, "chromium-browser"), `#!/bin/sh
-# marker for isSnapBrowser: /snap/bin/chromium
 exit 0
+exec /snap/bin/chromium "$@"
 `, { mode: 0o755 });
   const { fakeSnap: snapLauncher } = mkFakeSnapBin(fakeHome, "#!/bin/sh\nexit 0\n");
 
@@ -985,8 +999,8 @@ test("H3 (Solid567): CDP shim resists ancestor symlink snap sweep and replaced n
   fs.symlinkSync(outsideSnap, path.join(fakeHome, "snap"));
   fs.mkdirSync(realBin, { recursive: true });
   fs.writeFileSync(path.join(realBin, "chromium-browser"), `#!/bin/sh
-# marker for isSnapBrowser: /snap/bin/chromium
 exit 0
+exec /snap/bin/chromium "$@"
 `, { mode: 0o755 });
 
   const snapEnv = {
@@ -1048,7 +1062,6 @@ test("M2 (Solid567): inherited CHROME_CONFIG_HOME and CHROME_USER_DATA_DIR are o
   );
 
   const printScript = (isSnap) => `#!/bin/sh
-${isSnap ? "# marker for isSnapBrowser: /snap/bin/chromium" : ""}
 printf 'HOME=%s\\n' "$HOME"
 printf 'CHROME_CONFIG_HOME=%s\\n' "$CHROME_CONFIG_HOME"
 if [ -n "\${CHROME_USER_DATA_DIR+x}" ]; then
@@ -1056,6 +1069,7 @@ if [ -n "\${CHROME_USER_DATA_DIR+x}" ]; then
 else
   printf 'CHROME_USER_DATA_DIR=<UNSET>\\n'
 fi
+${isSnap ? 'exit 0\nexec /snap/bin/chromium "$@"' : ""}
 `;
 
   // Non-snap CLI & CDP
@@ -1103,7 +1117,7 @@ fi
   const snapBin = path.join(snapHome, "bin");
   fs.mkdirSync(common, { recursive: true });
   fs.mkdirSync(snapBin, { recursive: true });
-  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\n# marker for isSnapBrowser: /snap/bin/chromium\necho DIRECT_EXEC_BYPASS >&2\nexit 98\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const { fakeSnap: snapLauncher } = mkFakeSnapBin(snapHome, `#!/bin/sh
 printf 'HOME=%s\\n' "$HOME"
 printf 'CHROME_CONFIG_HOME=%s\\n' "$CHROME_CONFIG_HOME"
@@ -1152,7 +1166,7 @@ test("M2 (Solid570): CDP snap shim redirects TMPDIR=/var/tmp and rewrites /tmp a
   fs.mkdirSync(snapBin, { recursive: true });
   fs.mkdirSync(visibleProfile, { recursive: true });
   fs.symlinkSync("/tmp", linkToTmp);
-  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\n# marker for isSnapBrowser: /snap/bin/chromium\necho DIRECT_EXEC_BYPASS >&2\nexit 98\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), "#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
   const { fakeSnap: snapLauncher } = mkFakeSnapBin(snapHome, `#!/bin/sh
 printf 'TMPDIR=%s\\n' "$TMPDIR"
 for a in "$@"; do
@@ -1195,4 +1209,176 @@ done
     "--",
     "--user-data-dir=/tmp/after-dash",
   ]);
+});
+
+test("H1 (Solid573): quoted snap wrappers are detected and routed through snap run --shell while comments are ignored", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const fakeHome = mkShortSnapHome("vs573h1-");
+  const common = path.join(fakeHome, "snap", "chromium", "common");
+  const realBin = path.join(fakeHome, "bin");
+  fs.mkdirSync(common, { recursive: true });
+  fs.mkdirSync(realBin, { recursive: true });
+
+  // Comment-only snap reference must NOT trigger snap classification.
+  assert.equal(isSnapBrowser("/custom/bin/my-browser", { readHead: () => "#!/bin/sh\n# snap run chromium\necho hi\n" }), false);
+  assert.equal(isSnapBrowser("/custom/bin/my-browser", { readHead: () => "#!/bin/sh\n# /snap/bin/chromium\necho hi\n" }), false);
+
+  // Quoted snap / /usr/bin/snap / run / name forms are detected consistently by both helpers.
+  const cases = [
+    ['#!/bin/sh\nexec "snap" run chromium "$@"\n', "chromium"],
+    ["#!/bin/sh\nexec 'snap' run chromium \"$@\"\n", "chromium"],
+    ['#!/bin/sh\nexec "/usr/bin/snap" run chromium "$@"\n', "chromium"],
+    ["#!/bin/sh\nexec '/usr/bin/snap' 'run' 'chromium-alt' \"$@\"\n", "chromium-alt"],
+    ['#!/bin/sh\nexec "snap" "run" "chromium-alt" "$@"\n', "chromium-alt"],
+  ];
+  for (const [body, expectedName] of cases) {
+    assert.equal(isSnapBrowser("/custom/bin/my-browser", { readHead: () => body }), true, `expected isSnapBrowser=true for ${body}`);
+    assert.equal(resolveSnapNameFromBinary("/custom/bin/my-browser", { readHead: () => body }), expectedName, `expected snap name ${expectedName} for ${body}`);
+  }
+
+  // Real wrapper using `exec "snap" run chromium "$@"` (not in a comment) routes via snap run --shell in both CLI & CDP.
+  const wrapper = path.join(realBin, "chromium-browser");
+  fs.writeFileSync(wrapper, '#!/bin/sh\necho "DIRECT_QUOTED_BYPASS" >&2\nexit 43\nexec "snap" run chromium "$@"\n', { mode: 0o755 });
+  assert.equal(isSnapBrowser(wrapper), true);
+  assert.equal(resolveSnapNameFromBinary(wrapper), "chromium");
+
+  const recordFile = path.join(fakeHome, "snap-args.txt");
+  const { fakeSnap: snapLauncher } = mkFakeSnapBin(fakeHome, `#!/bin/sh
+printf 'SNAP_NAME=%s\\n' "$FAKE_SNAP_NAME"
+printf 'HOME=%s\\n' "$HOME"
+`, { recordArgsFile: recordFile });
+
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    TMPDIR: path.join(fakeHome, ".cache", "tmp"),
+    PATH: `${BROWSER_SHIM_DIR}:${realBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+    VS_TEST_SNAP_BIN: snapLauncher,
+  };
+  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete env.VS_BROWSER_ISOLATED;
+
+  for (const modeArgs of [["--version"], ["--remote-debugging-pipe"]]) {
+    const res = spawnSync(shimExe, modeArgs, { env, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(!res.stderr.includes("DIRECT_QUOTED_BYPASS"), "quoted snap wrapper must never execute directly");
+    assert.match(res.stdout, /SNAP_NAME=chromium/);
+    assert.equal(fs.readFileSync(recordFile, "utf8").trim(), "run\n--shell\nchromium");
+  }
+});
+
+test("M2 (Solid573): CLI snap shim rewrites /tmp and /var/tmp --user-data-dir into stage dir", { skip: process.platform !== "linux" }, () => {
+  const stageDir = "/home/u/snap/chromium/common/vs-pw-abc123";
+  const staged = stageSnapArgs([
+    "--headless",
+    "--user-data-dir=/tmp/cli-tmp-prof",
+    "--user-data-dir", "/var/tmp/cli-vartmp-prof",
+    "--user-data-dir=/home/u/visible-prof",
+    "--",
+    "--user-data-dir=/tmp/after-dash",
+  ], { stageDir, home: "/home/u", cwd: "/home/u", platform: "linux" });
+  assert.equal(staged.rewritten, true);
+  assert.deepEqual(staged.args, [
+    "--headless",
+    `--user-data-dir=${stageDir}/profile`,
+    "--user-data-dir", `${stageDir}/profile`,
+    "--user-data-dir=/home/u/visible-prof",
+    "--",
+    "--user-data-dir=/tmp/after-dash",
+  ]);
+
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const snapHome = mkShortSnapHome("vs573m2-");
+  const common = path.join(snapHome, "snap", "chromium", "common");
+  const snapBin = path.join(snapHome, "bin");
+  const visibleProfile = path.join(snapHome, "visible-profile");
+  fs.mkdirSync(common, { recursive: true });
+  fs.mkdirSync(snapBin, { recursive: true });
+  fs.mkdirSync(visibleProfile, { recursive: true });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), '#!/bin/sh\necho DIRECT_EXEC_BYPASS >&2\nexit 98\nexec /snap/bin/chromium "$@"\n', { mode: 0o755 });
+  const { fakeSnap: snapLauncher } = mkFakeSnapBin(snapHome, `#!/bin/sh
+printf 'TMPDIR=%s\\n' "$TMPDIR"
+for a in "$@"; do
+  printf 'ARG=%s\\n' "$a"
+done
+`);
+
+  const env = {
+    ...process.env,
+    HOME: snapHome,
+    TMPDIR: visibleProfile,
+    PATH: `${BROWSER_SHIM_DIR}:${snapBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+    VS_TEST_SNAP_BIN: snapLauncher,
+  };
+  delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete env.VS_BROWSER_ISOLATED;
+
+  const res = spawnSync(shimExe, [
+    "--version",
+    "--user-data-dir=/tmp/cli-snap-tmp",
+    "--user-data-dir", "/var/tmp/cli-snap-vartmp",
+    `--user-data-dir=${visibleProfile}`,
+    "--",
+    "--user-data-dir=/tmp/after-dash",
+  ], { env, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  const lines = res.stdout.trim().split("\n");
+  const args = lines.filter((l) => l.startsWith("ARG=")).map((l) => l.slice("ARG=".length));
+  assert.equal(args[0], "--version");
+  assert.match(args[1], new RegExp(`^--user-data-dir=${common.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${SNAP_RUN_PREFIX}[^/]+/profile$`));
+  const rewrittenProfile = args[1].slice("--user-data-dir=".length);
+  assert.equal(args[2], "--user-data-dir");
+  assert.equal(args[3], rewrittenProfile);
+  assert.equal(args[4], `--user-data-dir=${visibleProfile}`);
+  assert.equal(args[5], "--");
+  assert.equal(args[6], "--user-data-dir=/tmp/after-dash");
+});
+
+test("M3 (Solid573): shim executes the exact real binary selected by workerBrowserEnv", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s573-m3-");
+  const preferredBin = path.join(root, "preferred", "bin");
+  const secondaryBin = path.join(root, "secondary", "bin");
+  const home = path.join(root, "home");
+  const tmpDir = path.join(root, "tmp");
+  fs.mkdirSync(preferredBin, { recursive: true });
+  fs.mkdirSync(secondaryBin, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  const preferredChromium = path.join(preferredBin, "chromium");
+  const secondaryBrowser = path.join(secondaryBin, "chromium-browser");
+  fs.writeFileSync(preferredChromium, "#!/bin/sh\necho EXEC=PREFERRED\n", { mode: 0o755 });
+  fs.writeFileSync(secondaryBrowser, "#!/bin/sh\necho EXEC=SECONDARY\n", { mode: 0o755 });
+
+  const basePath = `${preferredBin}:${secondaryBin}`;
+  const defaults = workerBrowserEnv({ HOME: home, PATH: basePath }, { home, platform: "linux", shimDir: BROWSER_SHIM_DIR });
+  assert.equal(defaults.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, path.join(BROWSER_SHIM_DIR, "chromium-browser"));
+  assert.equal(defaults.VS_BROWSER_SHIM_REAL, preferredChromium);
+
+  const runEnv = {
+    ...process.env,
+    HOME: home,
+    TMPDIR: tmpDir,
+    VS_TEST_TMPDIR: tmpDir,
+    PATH: `${BROWSER_SHIM_DIR}:${basePath}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+    ...defaults,
+  };
+  delete runEnv.VS_BROWSER_ISOLATED;
+
+  for (const modeArgs of [["--version"], ["--remote-debugging-pipe"]]) {
+    const res = spawnSync(defaults.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, modeArgs, { env: runEnv, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), "EXEC=PREFERRED", `mode=${modeArgs[0]} must run preferred binary selected by workerBrowserEnv`);
+  }
+
+  // A carried path pointing at a browser shim itself is rejected safely (no recursion).
+  const badCarriedEnv = { ...runEnv, VS_BROWSER_SHIM_REAL: path.join(BROWSER_SHIM_DIR, "chromium") };
+  for (const modeArgs of [["--version"], ["--remote-debugging-pipe"]]) {
+    const res = spawnSync(defaults.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, modeArgs, { env: badCarriedEnv, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), "EXEC=SECONDARY");
+  }
 });

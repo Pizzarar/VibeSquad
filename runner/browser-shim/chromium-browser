@@ -8,6 +8,8 @@
 self_dir=${0%/*}
 invoked=${VS_BROWSER_SHIM_CMD:-${0##*/}}
 unset VS_BROWSER_SHIM_CMD
+carried_real=${VS_BROWSER_SHIM_REAL:-}
+unset VS_BROWSER_SHIM_REAL
 
 # Off Linux, pass through directly to the real browser matching the invoked command name.
 os_name=$(uname -s 2>/dev/null || echo "")
@@ -20,34 +22,43 @@ for a in "$@"; do
 done
 
 if [ "$os_name" = "Linux" ] && [ -z "$pipe_mode" ]; then
-  VS_BROWSER_SHIM_CMD="$invoked" NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
+  VS_BROWSER_SHIM_CMD="$invoked" VS_BROWSER_SHIM_REAL="$carried_real" NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
 fi
 
-# Find real browser executable, preferring the invoked command name across all dirs before falling back to aliases.
+# Honor a validated real binary path carried from workerBrowserEnv so discovery never drifts to an alternate alias.
+# Otherwise search preferring the invoked command name across all dirs before falling back to aliases.
 # Uses [ -f ] && [ -x ] so FIFOs/directories/non-executable files never block or mask the real browser.
 real=
-case $invoked in
-  chromium) search_names="chromium chromium-browser google-chrome google-chrome-stable microsoft-edge" ;;
-  chromium-browser) search_names="chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
-  *) search_names="$invoked chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
-esac
+pw_override=${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}
+if [ -n "$carried_real" ] && [ -f "$carried_real" ] && [ -x "$carried_real" ] && ! [ "$carried_real" -ef "$0" ] && ! head -c 512 "$carried_real" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+  if [ -z "$pw_override" ] || { [ -f "$pw_override" ] && head -c 512 "$pw_override" 2>/dev/null | grep -q 'vibesquad-browser-shim'; }; then
+    real=$carried_real
+  fi
+fi
+if [ -z "$real" ]; then
+  case $invoked in
+    chromium) search_names="chromium chromium-browser google-chrome google-chrome-stable microsoft-edge" ;;
+    chromium-browser) search_names="chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+    *) search_names="$invoked chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+  esac
 
-oldifs=$IFS
-set -f
-for n in $search_names; do
-  IFS=:
-  for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
-    [ -n "$d" ] || continue
-    cand="$d/$n"
-    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
-      real=$cand
-      break 2
-    fi
+  oldifs=$IFS
+  set -f
+  for n in $search_names; do
+    IFS=:
+    for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
+      [ -n "$d" ] || continue
+      cand="$d/$n"
+      if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+        real=$cand
+        break 2
+      fi
+    done
+    IFS=$oldifs
   done
+  set +f
   IFS=$oldifs
-done
-set +f
-IFS=$oldifs
+fi
 
 if [ -z "$real" ]; then
   echo "vs browser-shim: no real Chromium/Chrome executable found" >&2

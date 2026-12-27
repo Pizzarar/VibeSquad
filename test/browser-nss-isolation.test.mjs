@@ -15,6 +15,7 @@ import {
   isSnapBrowser,
   isSnapVisibleTmpdir,
   removeBoundDir,
+  resolveSnapNameFromBinary,
   SNAP_COMMON_MAX_LEN,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_PREFIX,
@@ -3661,4 +3662,173 @@ test("M1 (Solid570): concurrent close() calls keep browser.log intact until all 
     if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
     else process.env.VS_TEST_TMPDIR = prevTmp;
   }
+});
+
+test("M1 (Solid573): overlapping closeBrowser() calls share activeCloseCount and preserve browser.log", async () => {
+  const isoRoot = mkTmp("vs-s573-m1-");
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const origWarn = console.warn;
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  try {
+    // (a) wrapBrowser: second closeBrowser() resolves before first closeBrowser() rejects.
+    const warnsA = [];
+    let isoDirA = null;
+    let isoExistedDuringWarnA = false;
+    console.warn = (...a) => {
+      if (isoDirA && fs.existsSync(isoDirA)) isoExistedDuringWarnA = true;
+      warnsA.push(a.join(" "));
+    };
+    let rejectFirstA;
+    let callNumA = 0;
+    const modA = {
+      chromium: {
+        launch: async (opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirA = path.dirname(logFile);
+          fs.writeFileSync(logFile, "overlapping-closeBrowser-wrap-log\n");
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = () => {
+            callNumA++;
+            if (callNumA === 1) {
+              return new Promise((_res, rej) => { rejectFirstA = rej; });
+            }
+            return Promise.resolve();
+          };
+          return b;
+        },
+      },
+    };
+    const wrappedA = withDefaultBrowserExecutable(modA, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const browserA = await wrappedA.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+    const p1A = closeBrowser(browserA);
+    const p2A = closeBrowser(browserA);
+    await p2A;
+    assert.equal(fs.existsSync(isoDirA), true, "wrapBrowser isoDir must survive while first closeBrowser() is still pending");
+    rejectFirstA(new Error("first closeBrowser rejected"));
+    await p1A;
+    assert.equal(fs.existsSync(isoDirA), false, "wrapBrowser isoDir cleaned up after all overlapping closeBrowser() calls settle");
+    assert.equal(isoExistedDuringWarnA, true, "browser.log must still exist when warning fires");
+    const matchA = warnsA.find((w) => w.includes("overlapping-closeBrowser-wrap-log"));
+    assert.ok(matchA, `expected overlapping-closeBrowser-wrap-log in ${JSON.stringify(warnsA)}`);
+    const savedA = matchA.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedA && fs.readFileSync(savedA, "utf8").includes("overlapping-closeBrowser-wrap-log"));
+
+    // (b) bindIsolatedClose: second closeBrowser() resolves before first closeBrowser() rejects.
+    const warnsB = [];
+    let isoDirB = null;
+    let isoExistedDuringWarnB = false;
+    console.warn = (...a) => {
+      if (isoDirB && fs.existsSync(isoDirB)) isoExistedDuringWarnB = true;
+      warnsB.push(a.join(" "));
+    };
+    let rejectFirstB;
+    let callNumB = 0;
+    const modB = {
+      chromium: {
+        launch: async () => { throw new Error("unused"); },
+        launchPersistentContext: async (_dir, opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirB = path.dirname(logFile);
+          fs.writeFileSync(logFile, "overlapping-closeBrowser-persistent-log\n");
+          const ctx = new EventEmitter();
+          ctx.close = () => {
+            callNumB++;
+            if (callNumB === 1) {
+              return new Promise((_res, rej) => { rejectFirstB = rej; });
+            }
+            return Promise.resolve();
+          };
+          return ctx;
+        },
+      },
+    };
+    const wrappedB = withDefaultBrowserExecutable(modB, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const pctx = await wrappedB.chromium.launchPersistentContext(path.join(isoRoot, "prof"), { args: [] });
+    const p1B = closeBrowser(pctx);
+    const p2B = closeBrowser(pctx);
+    await p2B;
+    assert.equal(fs.existsSync(isoDirB), true, "bindIsolatedClose isoDir must survive while first closeBrowser() is still pending");
+    rejectFirstB(new Error("first persistent closeBrowser rejected"));
+    await p1B;
+    assert.equal(fs.existsSync(isoDirB), false, "bindIsolatedClose isoDir cleaned up after all overlapping closeBrowser() calls settle");
+    assert.equal(isoExistedDuringWarnB, true, "persistent browser.log must still exist when warning fires");
+    const matchB = warnsB.find((w) => w.includes("overlapping-closeBrowser-persistent-log"));
+    assert.ok(matchB, `expected overlapping-closeBrowser-persistent-log in ${JSON.stringify(warnsB)}`);
+    const savedB = matchB.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedB && fs.readFileSync(savedB, "utf8").includes("overlapping-closeBrowser-persistent-log"));
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("M2 (Solid573): Playwright snap isolation rewrites /tmp and /var/tmp --user-data-dir into isoDir/profile", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-s573-m2-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const visibleProf = path.join(fakeHome, "visible-prof");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(visibleProf, { recursive: true });
+
+  const iso = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: "/tmp" },
+    readHead: () => "",
+  });
+  assert.ok(iso);
+  try {
+    const expectedProfile = path.join(iso.isoDir, "profile");
+    assert.equal(iso.resolveUserDataDir("/tmp/pw-direct-tmp"), expectedProfile);
+    assert.equal(iso.resolveUserDataDir("/var/tmp/pw-direct-vartmp"), expectedProfile);
+    assert.equal(iso.resolveUserDataDir(visibleProf), visibleProf);
+
+    const opts = iso.applyOptions({
+      ignoreDefaultArgs: true,
+      args: [
+        "--user-data-dir=/tmp/pw-arg-tmp",
+        "--user-data-dir", "/var/tmp/pw-arg-vartmp",
+        `--user-data-dir=${visibleProf}`,
+        "--",
+        "--user-data-dir=/tmp/after-dash",
+      ],
+    });
+    assert.deepEqual(opts.args, [
+      `--user-data-dir=${expectedProfile}`,
+      "--user-data-dir", expectedProfile,
+      `--user-data-dir=${visibleProf}`,
+      "--",
+      "--user-data-dir=/tmp/after-dash",
+    ]);
+  } finally {
+    iso.cleanup();
+  }
+});
+
+test("M4 (Solid573): Playwright and worker shim resolve snap run chromium-alt identically", () => {
+  const wrapper = "/custom/bin/chromium-browser";
+  for (const head of [
+    '#!/bin/sh\nexec snap run chromium-alt "$@"\n',
+    '#!/bin/sh\nexec "snap" "run" "chromium-alt" "$@"\n',
+    '#!/bin/sh\nexec /usr/bin/snap run --beta chromium-alt "$@"\n',
+  ]) {
+    assert.equal(resolveSnapNameFromBinary(wrapper, { readHead: () => head }), "chromium-alt");
+    assert.equal(resolveSnapName(wrapper, { readHead: () => head }), "chromium-alt");
+  }
+  const existsWithLauncher = (p) =>
+    p === "/snap/chromium-alt/current/bin/chromium.launcher" || p === wrapper || p === "/usr/bin/snap";
+  assert.equal(
+    resolveSnapName(wrapper, { exists: existsWithLauncher, readHead: () => '#!/bin/sh\nexec snap run chromium-alt "$@"\n' }),
+    "chromium-alt",
+  );
+  // Unresolvable dynamic snap name fails closed instead of silently picking chromium.
+  assert.equal(
+    resolveSnapName(wrapper, { readHead: () => '#!/bin/sh\nexec snap run "$TARGET_SNAP" "$@"\n' }),
+    null,
+  );
 });

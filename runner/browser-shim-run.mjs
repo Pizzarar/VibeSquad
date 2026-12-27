@@ -12,6 +12,8 @@ import {
   createBoundDir,
   findRealBrowser,
   hasExplicitUserDataDirArg,
+  isBrowserShim,
+  isExecutableFile,
   isSnapBrowser,
   removeBoundDir,
   resolveSnapLaunch,
@@ -191,11 +193,20 @@ const cwd = process.cwd();
 const preferName = process.env.VS_BROWSER_SHIM_CMD || "";
 const runEnv = { ...process.env };
 delete runEnv.VS_BROWSER_SHIM_CMD;
+const carriedReal = runEnv.VS_BROWSER_SHIM_REAL || "";
+delete runEnv.VS_BROWSER_SHIM_REAL;
 const testSnapBin = runEnv.VS_TEST_SNAP_BIN || "";
 delete runEnv.VS_TEST_SNAP_BIN;
 const alreadyIsolated = runEnv.VS_BROWSER_ISOLATED === "1";
 
-const real = findRealBrowser({ env: runEnv, preferName });
+const override = runEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || "";
+const useCarried = Boolean(
+  carriedReal &&
+  (!override || isBrowserShim(override)) &&
+  isExecutableFile(carriedReal) &&
+  !isBrowserShim(carriedReal),
+);
+const real = useCarried ? carriedReal : findRealBrowser({ env: runEnv, preferName });
 if (!real) {
   process.stderr.write("vs browser-shim: no real Chromium/Chrome executable found on PATH or standard install dirs\n");
   process.exit(127);

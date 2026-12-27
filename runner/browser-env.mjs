@@ -150,15 +150,29 @@ export function isSymlinkToSnap(p) {
   }
 }
 
+function stripShellCommentLines(text) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+}
+
+const SNAP_CMD_RE = "(?:\"(?:\\/usr\\/bin\\/)?snap\"|'(?:\\/usr\\/bin\\/)?snap'|(?:\\/usr\\/bin\\/)?snap)";
+const SNAP_RUN_WORD_RE = "(?:\"run\"|'run'|run)";
+const SNAP_RUN_PREFIX_RE = new RegExp(`(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}(?=[\\s;&|\`)]|$)`);
+const SNAP_RUN_NAME_RE = new RegExp(
+  `(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}\\s+(?:--[a-z0-9-]+(?:=\\S+)?\\s+)*(?:"([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?"|'([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?'|([a-z0-9][a-z0-9-]*)(?:\\.[a-z0-9-]+)?)(?=[\\s;&|\`)]|$)`,
+);
+
 export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   if (!exe) return false;
   if (exe.startsWith("/snap/")) return true;
   if (isSymlinkToSnap(exe)) return true;
   try {
-    const head = readHead(exe);
+    const head = stripShellCommentLines(readHead(exe));
     if (head.includes("/snap/bin/")) return true;
     if (head.includes("/usr/bin/snap")) return true;
-    if (/(?:^|\s)snap\s+run\b/.test(head)) return true;
+    if (SNAP_RUN_PREFIX_RE.test(head)) return true;
     return false;
   } catch { return false; }
 }
@@ -189,21 +203,22 @@ export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {})
     }
   }
   let head = "";
-  try { head = String(readHead(exe) ?? ""); } catch {}
+  try { head = stripShellCommentLines(readHead(exe)); } catch {}
   if (head) {
     const binMatch = head.match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
     if (binMatch) {
       const normalized = normalizeSnapName(binMatch[1]);
       if (normalized) return normalized;
     }
-    const runMatch = head.match(/(?:^|[\s;&|`(])(?:\/usr\/bin\/)?snap\s+run\s+(?:--[a-z0-9-]+(?:=\S+)?\s+)*([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?\b/);
-    if (runMatch) {
-      const normalized = normalizeSnapName(runMatch[1]);
+    const runMatch = head.match(SNAP_RUN_NAME_RE);
+    const runName = runMatch ? (runMatch[1] || runMatch[2] || runMatch[3]) : null;
+    if (runName) {
+      const normalized = normalizeSnapName(runName);
       if (normalized) return normalized;
     }
   }
   const base = path.basename(exe);
-  const hasSnapRun = /(?:^|[\s;&|`(])(?:\/usr\/bin\/)?snap\s+run\b/.test(head);
+  const hasSnapRun = SNAP_RUN_PREFIX_RE.test(head);
   if (
     realResolved === "/usr/bin/snap" ||
     head.includes("/snap/chromium/") ||
@@ -430,6 +445,31 @@ export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = pr
   if (lexicalHidden || lexicalPrivateTmp || lexicalVarTmp) return false;
   const inspected = inspectSnapTmpdir(tmpdir, { home, platform, requireExisting: true });
   return !inspected.hidden && !inspected.privateTmp && !inspected.varTmp;
+}
+
+/**
+ * True when an explicit `--user-data-dir` (or Playwright `launchPersistentContext` userDataDir)
+ * must be rewritten into a snap-visible staging/isolation directory on Linux snap launches.
+ * Shared across CDP, CLI, and Playwright paths so hidden `$HOME`, `/tmp`, `/var/tmp`, symlinks
+ * resolving there, and non-directory/invisible existing paths are handled identically.
+ */
+export function needsSnapUserDataDirRewrite(
+  rawDir,
+  { home = os.homedir(), cwd = process.cwd(), platform = process.platform } = {},
+) {
+  if (platform !== "linux" || !rawDir) return false;
+  const absDir = path.resolve(cwd, rawDir);
+  if (isSnapHiddenPath(absDir, { home, cwd, platform })) return true;
+  const relHome = path.relative(home, absDir);
+  const underHome = !(relHome === ".." || relHome.startsWith(".." + path.sep) || path.isAbsolute(relHome));
+  if (!underHome && (isTmpOrInsideTmp(absDir) || isVarTmpOrInsideVarTmp(absDir))) return true;
+  const inspected = inspectSnapTmpdir(absDir, { home, platform, requireExisting: false });
+  if (inspected.hidden || inspected.privateTmp || inspected.varTmp) return true;
+  if (fs.existsSync(absDir) && !isSnapVisibleTmpdir(absDir, { home, platform })) return true;
+  try {
+    if (fs.lstatSync(absDir).isSymbolicLink()) return true;
+  } catch {}
+  return false;
 }
 
 /**
@@ -1165,13 +1205,13 @@ export function stageSnapArgs(argv, { stageDir, home = os.homedir(), cwd = proce
       args.push(stageOutput("--print-to-pdf", val, "output.pdf", ".pdf") ?? a);
     } else if (a.startsWith("--user-data-dir=")) {
       const dir = a.slice("--user-data-dir=".length);
-      if (isSnapHiddenPath(dir, { home, cwd, platform })) {
+      if (needsSnapUserDataDirRewrite(dir, { home, cwd, platform })) {
         args.push(`--user-data-dir=${path.join(stageDir, "profile")}`);
         rewritten = true;
       } else args.push(a);
     } else if (a === "--user-data-dir" && i + 1 < argv.length) {
       const dir = String(argv[++i]);
-      if (isSnapHiddenPath(dir, { home, cwd, platform })) {
+      if (needsSnapUserDataDirRewrite(dir, { home, cwd, platform })) {
         args.push("--user-data-dir", path.join(stageDir, "profile"));
         rewritten = true;
       } else args.push(a, dir);
@@ -1198,7 +1238,12 @@ export function workerBrowserEnv(env = {}, { home = env.HOME || os.homedir(), pl
     const real = findRealBrowser({ platform, env, exists, readHead });
     if (real) {
       const shim = platform === "linux" && shimDir ? path.join(shimDir, "chromium-browser") : null;
-      out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim && hasExec(shim) ? shim : real;
+      if (shim && hasExec(shim)) {
+        out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim;
+        if (!env.VS_BROWSER_SHIM_REAL) out.VS_BROWSER_SHIM_REAL = real;
+      } else {
+        out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = real;
+      }
     }
   }
   return out;

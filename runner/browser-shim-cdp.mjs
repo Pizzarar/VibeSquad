@@ -9,6 +9,7 @@ import {
   createBoundDir,
   isSnapBrowser,
   isSnapVisibleTmpdir,
+  needsSnapUserDataDirRewrite,
   removeBoundDir,
   resolveSnapLaunch,
   SNAP_CDP_PREFIX,
@@ -48,15 +49,8 @@ if (cmd === "safe-tmpdir") {
 }
 
 if (cmd === "needs-udd-rewrite") {
-  const [home = "", rawDir = "", stageDir = ""] = args;
-  if (!rawDir) process.exit(1);
-  const absDir = path.resolve(process.cwd(), rawDir);
-  const snapCommon = stageDir || snapCommonDir({ home }) || undefined;
-  const safe = snapSafeTmpdir({ tmpdir: absDir, home, snap: true, snapCommon });
-  if (safe !== null) process.exit(0);
-  if (fs.existsSync(absDir) && !isSnapVisibleTmpdir(absDir, { home })) process.exit(0);
-  try { if (fs.lstatSync(absDir).isSymbolicLink()) process.exit(0); } catch {}
-  process.exit(1);
+  const [home = "", rawDir = ""] = args;
+  process.exit(needsSnapUserDataDirRewrite(rawDir, { home, cwd: process.cwd() }) ? 0 : 1);
 }
 
 if (cmd === "snap-common") {
