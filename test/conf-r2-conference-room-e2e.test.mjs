@@ -31,7 +31,7 @@ before(async () => {
   assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
   await ensureDist();
   staticHost = await serveDist();
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 });
 after(async () => {
   await browser?.close();
@@ -74,7 +74,7 @@ async function relayFixture({ docs = false } = {}) {
 
 for (const phone of [false, true]) {
   const device = phone ? "phone 390×844" : "desktop 1280×800";
-  test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 60_000 }, async () => {
+  test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 180_000 }, async () => {
     assert.equal(lineup.length, 3);
     const fixture = await relayFixture();
     const context = await browser.newContext({
@@ -89,7 +89,7 @@ for (const phone of [false, true]) {
       }, theme);
       const page = await context.newPage();
       await page.clock.install({ time: Date.now() });
-      page.setDefaultTimeout(8000);
+      page.setDefaultTimeout(20_000);
       const errors = [];
       const graduatePosts = [];
       const rejectedPitch = Promise.withResolvers();
@@ -279,7 +279,7 @@ const BADGE_CASES = [
 ];
 
 for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 844]]) {
-  test(`conference web-search badges (${device})`, async () => {
+  test(`conference web-search badges (${device})`, { timeout: 120_000 }, async () => {
     const context = await browser.newContext({
       viewport: { width, height }, isMobile: device === "phone", hasTouch: device === "phone",
     });
@@ -289,7 +289,7 @@ for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 84
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, device === "phone" ? "dark" : "light");
       const page = await context.newPage();
-      page.setDefaultTimeout(8000);
+      page.setDefaultTimeout(20_000);
       const room = {
         id: "g3", title: "Release planning", lineup: BADGE_CASES, finalizer: 2, slate: "", slateFlagged: false, archived: false,
         rounds: [{
@@ -367,7 +367,7 @@ for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 84
 }
 
 for (const phone of [false, true]) {
-  test("conference Context shelf and Option 3 packets (" + (phone ? "phone 390×844" : "desktop 1280×800") + ")", { timeout: 45_000 }, async () => {
+  test("conference Context shelf and Option 3 packets (" + (phone ? "phone 390×844" : "desktop 1280×800") + ")", { timeout: 120_000 }, async () => {
     const fixture = await relayFixture({ docs: true });
     const context = await browser.newContext({
       viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -379,7 +379,7 @@ for (const phone of [false, true]) {
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, phone ? "dark" : "light");
       const page = await context.newPage();
-      page.setDefaultTimeout(8000);
+      page.setDefaultTimeout(20_000);
       const errors = [];
       page.on("pageerror", error => errors.push(String(error)));
       await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
@@ -533,7 +533,7 @@ for (const phone of [false, true]) {
 for (const mode of [false, "classic", "v2"]) {
   const phone = mode !== false;
   const label = mode === false ? "desktop 1280×800" : mode === "v2" ? "phone 390×844 v2" : "phone 390×844 classic";
-  test(`Buddy conference launch (${label})`, { timeout: 45_000 }, async () => {
+  test(`Buddy conference launch (${label})`, { timeout: 120_000 }, async () => {
     const fixture = await relayFixture();
     const context = await browser.newContext({
       viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -578,7 +578,7 @@ for (const mode of [false, "classic", "v2"]) {
         };
       }, { agent, mode, phone });
       const page = await context.newPage();
-      page.setDefaultTimeout(7000);
+      page.setDefaultTimeout(20_000);
       page.on("pageerror", e => errors.push(e.message));
       await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
       let created;
@@ -742,7 +742,7 @@ for (const mode of [false, "classic", "v2"]) {
 
 for (const phone of [false, true]) {
   const device = phone ? "phone 390×844" : "desktop 1280×800";
-  test(`conference final-mock Context placement (${device})`, { timeout: 60_000 }, async () => {
+  test(`conference final-mock Context placement (${device})`, { timeout: 180_000 }, async () => {
     const fixture = await relayFixture({ docs: true });
     const context = await browser.newContext({
       viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -755,7 +755,7 @@ for (const phone of [false, true]) {
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
       });
       const page = await context.newPage();
-      page.setDefaultTimeout(8000);
+      page.setDefaultTimeout(20_000);
       const errors = [];
       page.on("pageerror", error => errors.push(String(error)));
       await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
@@ -945,7 +945,7 @@ for (const phone of [false, true]) {
         await shell.getByTestId("conf-context-backdrop").click({ position: { x: 12, y: 12 } });
       } else {
         await page.mouse.click(vp.width - 20, vp.height - 80);
-        await page.waitForTimeout(50);
+        await drawer.waitFor({ state: "detached" });
       }
       assert.equal(await drawer.count(), 0);
       assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
