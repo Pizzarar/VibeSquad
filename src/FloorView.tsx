@@ -10,6 +10,7 @@ import {
   formatAccountFuelLine,
   formatLastActiveLabel,
   formatSyncAge,
+  formatUnblockAgeLabel,
   mapColsCount,
   type FloorChunk,
   type FloorInspectorTarget,
@@ -153,15 +154,15 @@ function shortChoiceLabel(item: ActionableItem): string {
   return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
 }
 
-function ChunkStrip({ chunks }: { chunks: readonly FloorChunk[] }) {
+function ChunkStrip({ chunks, title }: { chunks: readonly FloorChunk[]; title?: string | null }) {
   if (!chunks.length) return null;
   return (
-    <div className="floor-chunks" aria-hidden="true">
+    <div className="floor-chunks" title={title ?? undefined} aria-label={title ?? undefined} aria-hidden={!title}>
       {chunks.map(ch => (
         <span
           key={ch.key}
           className={`floor-chunk state-${ch.state}`}
-          title={ch.label}
+          title={title ?? ch.label}
           style={ch.weight ? { flexGrow: ch.weight, flexBasis: 0 } : undefined}
         >
           {ch.state === "rework" && (
@@ -521,8 +522,16 @@ export function FloorView({
   const [unblockExpanded, setUnblockExpanded] = useState(false);
   const [dismissTick, setDismissTick] = useState(0);
   const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
+  const [lastDismissed, setLastDismissed] = useState<{ dismissId: string; title: string; scrollTop: number } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
+  useEffect(() => () => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+  }, []);
   const [liveGroupExpanded, setLiveGroupExpanded] = useState(false);
   const liveGridRef = useRef<HTMLDivElement | null>(null);
   const mapScrollRef = useRef<HTMLDivElement | null>(null);
@@ -632,6 +641,11 @@ export function FloorView({
     setFeedOpen(false);
     setListDrawer(null);
     setUnblockExpanded(false);
+    setLastDismissed(null);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
   }, [projectId]);
 
   const minuteBucket = Math.floor(now / 60_000);
@@ -719,9 +733,16 @@ export function FloorView({
     setFeedOpen(o => !o);
   };
 
-  const handleDismissUnblock = (dismissId: string, dismissSignature: string, rowIdx: number, fromDrawer: boolean) => {
+  const handleDismissUnblock = (dismissId: string, dismissSignature: string, title: string, rowIdx: number, fromDrawer: boolean) => {
+    const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
     const res = dismissLocal(dismissId, dismissSignature);
     if (!res.persisted) setSessionOnlyDismissNotice(true);
+    setLastDismissed({ dismissId, title, scrollTop: savedScrollTop });
+    if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null;
+      setLastDismissed(null);
+    }, 12_000);
     setDismissTick(t => t + 1);
     if (fromDrawer) setSelectedKey(null);
     const focusAfter = () => {
@@ -748,9 +769,34 @@ export function FloorView({
     }
   };
 
+  const handleUndoDismiss = () => {
+    if (!lastDismissed) return;
+    const { dismissId, scrollTop } = lastDismissed;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setLastDismissed(null);
+    undismissLocal([dismissId]);
+    setDismissTick(t => t + 1);
+    const restoreScroll = () => {
+      if (workScrollRef.current) workScrollRef.current.scrollTop = scrollTop;
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(restoreScroll));
+    } else {
+      restoreScroll();
+    }
+  };
+
   const handleRestoreDismissed = () => {
     const ids = model.dismissedUnblock.map(u => u.dismissId).filter((x): x is string => !!x);
     if (ids.length === 0) return;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setLastDismissed(null);
     undismissLocal(ids);
     setDismissTick(t => t + 1);
   };
@@ -1142,6 +1188,13 @@ export function FloorView({
                       {!ultra && tile.stepText && (
                         <span className="floor-tile-step" title={tile.stepText}>{tile.stepText}</span>
                       )}
+                      {ultra && tile.stepRatio && (
+                        <span className="floor-tile-bot is-ultra-ratio">
+                          <span className={`floor-tile-status tone-${tile.tone}`} title={tile.stepRatio}>
+                            {tile.stepRatio}
+                          </span>
+                        </span>
+                      )}
                       {!ultra && (
                         <span className="floor-tile-bot">
                           <span className={`floor-tile-status tone-${tile.tone}`} title={tile.statusText || undefined}>
@@ -1326,7 +1379,7 @@ export function FloorView({
                         {visibleUnblock.map((ub, ubIdx) => {
                           const ageText = ub.kind === "stalled"
                             ? ub.ageText
-                            : formatLiveDuration(ub.ageSinceAt, ub.ageText, activityNow);
+                            : (formatUnblockAgeLabel(ub.kind, formatLiveDuration(ub.ageSinceAt, null, activityNow)) ?? ub.ageText);
                           const rowNeedsOwnTabStop = ub.actionKind === "decide";
                           return (
                             <div
@@ -1391,7 +1444,7 @@ export function FloorView({
                                     aria-label={`Dismiss ${ub.title}`}
                                     onClick={e => {
                                       e.stopPropagation();
-                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ubIdx, false);
+                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ub.title, ubIdx, false);
                                     }}
                                   >
                                     Dismiss
@@ -1462,8 +1515,8 @@ export function FloorView({
                                 }}
                               >
                                 <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
-                                <span className="floor-st-compact-step" title={[card.checkLoopLabel, card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}>
-                                  {[card.checkLoopLabel, card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}
+                                <span className="floor-st-compact-step" title={[card.checkLoopLabel, card.stepRatio ?? card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}>
+                                  {[card.checkLoopLabel, card.stepRatio ?? card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}
                                 </span>
                                 <span className="floor-st-right">
                                   {lastActiveText && (
@@ -1545,7 +1598,7 @@ export function FloorView({
                                 </div>
                               )}
 
-                              <ChunkStrip chunks={card.chunks} />
+                              <ChunkStrip chunks={card.chunks} title={card.chunksTitle} />
 
                               {showPieces && (
                                 <div className="floor-st-pieces">
@@ -1943,6 +1996,23 @@ export function FloorView({
           </button>
         )}
 
+        {/* Transient Undo bar after Dismiss (within thumb reach on phone, visible at every size) */}
+        {lastDismissed && (
+          <div className="floor-undo-bar" role="status" aria-live="polite" data-testid="floor-undo-bar">
+            <span className="floor-undo-text" title={`Dismissed ${lastDismissed.title}`}>
+              {`Dismissed ${lastDismissed.title}`}
+            </span>
+            <button
+              type="button"
+              className="floor-btn floor-btn-primary floor-undo-btn"
+              data-testid="floor-undo-btn"
+              onClick={handleUndoDismiss}
+            >
+              Undo
+            </button>
+          </div>
+        )}
+
         {/* Zone C: Slim Finish Strip (Checking -> Ready) */}
         <FinishStrip
           checking={model.checkingStrip}
@@ -1991,7 +2061,7 @@ export function FloorView({
               })()}
             </div>
 
-            {inspector.chunks.length > 0 && <ChunkStrip chunks={inspector.chunks} />}
+            {inspector.chunks.length > 0 && <ChunkStrip chunks={inspector.chunks} title={inspector.chunksTitle} />}
 
             {inspector.reason && (
               <div className="floor-insp-kv">
@@ -2106,7 +2176,7 @@ export function FloorView({
                   data-testid="floor-insp-dismiss"
                   onClick={() => {
                     const idx = model.unblock.findIndex(u => u.key === inspector.key);
-                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, idx >= 0 ? idx : 0, true);
+                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, inspector.title, idx >= 0 ? idx : 0, true);
                   }}
                 >
                   Dismiss
