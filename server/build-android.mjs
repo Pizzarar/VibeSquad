@@ -243,10 +243,11 @@ export function ensureAndroidPushKotlin(mainActivityDir, srcDir = PUSH_KOTLIN_DI
 }
 
 /**
- * When `tauri android init` is invoked via `node .../tauri.js`, Tauri CLI 2.x writes `executable = "/.../node"` and
- * `args = listOf("tauri", "android", "android-studio-script")` into the generated `BuildTask.kt`, which fails under Gradle
- * with MODULE_NOT_FOUND (`src-tauri/tauri`). Replaces the bare `"tauri"` arg with the resolved `tauri.js` path when
- * `executable` is a node binary. Idempotent: returns false when missing, not node, or already patched.
+ * When `tauri android init` is invoked via `node .../tauri.js`, Tauri CLI 2.x writes `executable = "/.../node"` (or on
+ * Windows `node.exe` / `node.cmd` / `node.bat`) and `args = listOf("tauri", "android", "android-studio-script")` into
+ * the generated `BuildTask.kt`, which fails under Gradle with MODULE_NOT_FOUND (`src-tauri/tauri`). Replaces the bare
+ * `"tauri"` arg with the resolved `tauri.js` path (Kotlin-escaped for backslashes, quotes, and `$`) when `executable`
+ * is a node binary or shim on any platform. Idempotent: returns false when missing, not node, or already patched.
  * Throws an actionable error if `BuildTask.kt` exists but no longer matches the expected Tauri CLI template.
  */
 export function ensureAndroidBuildTaskCli(buildTaskPath, tauriCliJs) {
@@ -259,7 +260,7 @@ export function ensureAndroidBuildTaskCli(buildTaskPath, tauriCliJs) {
         "Update ensureAndroidBuildTaskCli in server/build-android.mjs for this Tauri CLI version.",
     );
   }
-  if (!/(?:^|[\\/])node(?:\.exe)?$/i.test(exeMatch[1])) return false;
+  if (!/(?:^|[\\/])node(?:\.(?:exe|cmd|bat))?$/i.test(exeMatch[1].trim())) return false;
   const cliArg = JSON.stringify(tauriCliJs).replace(/\$/g, "\\$");
   const patched = `val args = listOf(${cliArg}, "android", "android-studio-script")`;
   if (src.includes(patched)) return false;
@@ -1167,7 +1168,7 @@ export function buildAndroidApk({
   ensureAndroidTrustKotlin(activityDir, undefined, { webDebug: sideload || plan.mode === "preview" });
   ensureAndroidPushKotlin(activityDir);
   const buildTask = join(genAndroidDir, "buildSrc", "src", "main", "java", "com", "vibesquad", "desktop", "kotlin", "BuildTask.kt");
-  if (platform !== "win32") ensureAndroidBuildTaskCli(buildTask, tauriCliJs);
+  ensureAndroidBuildTaskCli(buildTask, tauriCliJs);
 
   if (plan.mode === "preview") {
     // Preview: debug-signed by Gradle, one APK per ABI copied to the caller's scratch dir. Never touches dist-desktop/.
@@ -1216,7 +1217,7 @@ export function buildAndroidApk({
     runNode([...plan.steps[0].args, ...remap.cargoArgs], { env: remap.env });
   } catch (err) {
     const builtSo = builtSoCandidates(rootDir, targetTriple, androidEnv, { platform }).find((p) => existsSync(p));
-    if (process.platform !== "win32" || !builtSo) throw err;
+    if (platform !== "win32" || !builtSo) throw err;
     console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs/arm64-v8a and running Gradle (release)...`);
     const jniDir = join(genAndroidDir, "app", "src", "main", "jniLibs", "arm64-v8a");
     mkdirSync(jniDir, { recursive: true });

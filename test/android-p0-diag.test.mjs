@@ -1,11 +1,12 @@
 // unit-and-p0-white: blank white screen after pairing (BUG_INVENTORY theme 6). Diagnostics + the enter hop page.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
+import { deflateRawSync } from "node:zlib";
 import { handleEnter } from "../server/auth.mjs";
-import { ensureAndroidTrustKotlin } from "../server/build-android.mjs";
+import { buildAndroidApk, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin } from "../server/build-android.mjs";
 import { diagError, diagLines, installDiagOverlay } from "../src/diagOverlay.ts";
 import { isAndroidApkPath } from "../server/vibesquad-api.mjs";
 
@@ -116,5 +117,102 @@ describe("WebView remote debugging", () => {
 describe("idea-82 /vibesquad.apk", () => {
   test("route matcher is case-insensitive (query string is stripped by the callers)", () => {
     for (const p of ["/vibesquad.apk", "/VibeSquad.apk", "/VIBESQUAD.APK"]) assert.ok(isAndroidApkPath(p), p);
+  });
+});
+
+function makeTestApk(entryName, payload) {
+  const name = Buffer.from(entryName, "utf8");
+  const raw = Buffer.from(payload);
+  const comp = deflateRawSync(raw);
+  const lfh = Buffer.alloc(30);
+  lfh.writeUInt32LE(0x04034b50, 0);
+  lfh.writeUInt16LE(20, 4);
+  lfh.writeUInt16LE(8, 8);
+  lfh.writeUInt32LE(comp.length, 18);
+  lfh.writeUInt32LE(raw.length, 22);
+  lfh.writeUInt16LE(name.length, 26);
+  const cdh = Buffer.alloc(46);
+  cdh.writeUInt32LE(0x02014b50, 0);
+  cdh.writeUInt16LE(20, 4);
+  cdh.writeUInt16LE(20, 6);
+  cdh.writeUInt16LE(8, 10);
+  cdh.writeUInt32LE(comp.length, 20);
+  cdh.writeUInt32LE(raw.length, 24);
+  cdh.writeUInt16LE(name.length, 28);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdh.length + name.length, 12);
+  eocd.writeUInt32LE(lfh.length + name.length + comp.length, 16);
+  return Buffer.concat([lfh, name, comp, cdh, name, eocd]);
+}
+
+describe("idea-3769 BuildTask.kt patch on win32", () => {
+  const sampleWin = (exe) => [
+    `        val executable = """${exe}""";`,
+    `        val args = listOf("tauri", "android", "android-studio-script");`,
+  ].join("\r\n");
+
+  test("patches win32 node.exe, node.cmd, and node.bat shims with escaped backslashes and '$', preserving CRLF and idempotency", () => {
+    const cliPath = "C:\\Program Files\\$VS\\node_modules\\@tauri-apps\\cli\\tauri.js";
+    for (const exe of [
+      "C:\\Program Files\\nodejs\\node.exe",
+      "C:\\Users\\faketestuser\\AppData\\Roaming\\nvm\\node.cmd",
+      "C:\\Users\\faketestuser\\scoop\\shims\\node.bat",
+      "C:/Program Files/nodejs/NODE.EXE",
+    ]) {
+      const dir = mkdtempSync(join(tmpdir(), "vs-bt-win-"));
+      tmpDirs.push(dir);
+      const p = join(dir, "BuildTask.kt");
+      writeFileSync(p, sampleWin(exe), "utf8");
+      assert.equal(ensureAndroidBuildTaskCli(p, cliPath), true, exe);
+      const patched = readFileSync(p, "utf8");
+      assert.ok(patched.includes('val args = listOf("C:\\\\Program Files\\\\\\$VS\\\\node_modules\\\\@tauri-apps\\\\cli\\\\tauri.js", "android", "android-studio-script");'), exe);
+      assert.ok(patched.includes("\r\n"), exe);
+      assert.equal(ensureAndroidBuildTaskCli(p, cliPath), false, exe);
+    }
+  });
+
+  test("leaves non-node Windows shims (tauri.cmd, npx.cmd) untouched", () => {
+    for (const exe of ["C:\\Users\\faketestuser\\AppData\\Roaming\\npm\\tauri.cmd", "npx.cmd", "npm.bat"]) {
+      const dir = mkdtempSync(join(tmpdir(), "vs-bt-skip-"));
+      tmpDirs.push(dir);
+      const p = join(dir, "BuildTask.kt");
+      const src = sampleWin(exe);
+      writeFileSync(p, src, "utf8");
+      assert.equal(ensureAndroidBuildTaskCli(p, "C:\\repo\\node_modules\\@tauri-apps\\cli\\tauri.js"), false, exe);
+      assert.equal(readFileSync(p, "utf8"), src, exe);
+    }
+  });
+
+  test("buildAndroidApk patches BuildTask.kt even when platform is win32", () => {
+    const root = mkdtempSync(join(tmpdir(), "vs-bt-e2e-"));
+    tmpDirs.push(root);
+    const sdk = join(root, "sdk");
+    mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
+    const buildTask = join(root, "src-tauri", "gen", "android", "buildSrc", "src", "main", "java", "com", "vibesquad", "desktop", "kotlin", "BuildTask.kt");
+    mkdirSync(dirname(buildTask), { recursive: true });
+    writeFileSync(buildTask, sampleWin("C:\\Program Files\\nodejs\\node.exe"), "utf8");
+    const apkPath = join(root, "src-tauri", "gen", "android", "app", "build", "outputs", "apk", "universal", "release", "app-universal-release-unsigned.apk");
+    mkdirSync(dirname(apkPath), { recursive: true });
+    writeFileSync(apkPath, makeTestApk("lib/arm64-v8a/libvibesquad_desktop_lib.so", "/cargo/clean.rs"));
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      buildAndroidApk({
+        rootDir: root,
+        platform: "win32",
+        home: "C:\\Users\\faketestuser",
+        env: { PATH: "p", ANDROID_HOME: sdk },
+        unsigned: true,
+        exec: () => {},
+      });
+    } finally {
+      console.log = origLog;
+    }
+    const out = readFileSync(buildTask, "utf8");
+    assert.ok(!out.includes('listOf("tauri", "android"'));
+    assert.ok(out.includes("tauri.js"));
   });
 });
