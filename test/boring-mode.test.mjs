@@ -2643,3 +2643,21 @@ test("idea-1388: breadcrumb shrinks the first (project/Squad) ancestor crumb bef
   assert.match(css, /\.station-breadcrumb button,[\s\S]*?text-overflow: ellipsis/);
   assert.match(stationSource, /crumb.key === "project" && projectCrumb \? " station-project-crumb"/);
 });
+
+test("solid-w42 ui shell/rail polish: disabled Continue, Hold callout bounds, Bugs hits short header, chrome hairline, light rail-mint", () => {
+  const boringCss = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
+  const shellCss = readFileSync(resolve(import.meta.dirname, "..", "src", "boringShellV2.css"), "utf8");
+  const railCss = readFileSync(resolve(import.meta.dirname, "..", "src", "shellV2ProjectRail.css"), "utf8");
+  // idea-2470: disabled .btn.ok gets a distinct muted disabled visual state and not-allowed cursor.
+  assert.match(boringCss, /html\[data-vibe="boring"\] \.btn\.ok:disabled \{[^}]*color: var\(--muted\);[^}]*cursor: not-allowed;/);
+  // idea-3517 m3: 2px fixed hairline yields to Shell v2's chrome strip in the cockpit.
+  assert.match(boringCss, /\.boring-app\[data-shell="v2"\]\[data-cockpit\]:has\(\.shell-v2-slot-chrome\)::before \{ display: none; \}/);
+  // idea-3536: short window + open decision keeps the Bugs hits collapsed header visible and hides the body only.
+  assert.match(shellCss, /@media \(min-width: 1091px\) and \(max-height: 860px\) \{[\s\S]*?\.shell-v2-cockpit-grid:not\(\[data-build="true"\]\) \.shell-v2-right-panels\[data-decision-open\] > section\[aria-label="Bugs hits"\] \{ display: flex; \}/);
+  assert.match(shellCss, /section\[aria-label="Bugs hits"\]:has\(\.shell-v2-right-disclosure\[aria-expanded="false"\]\) > \.shell-v2-right-disclosure-body \{ display: none; \}/);
+  // idea-2846: header-mounted Hold callouts position against .shell-v2-header with header-bounded max-width.
+  assert.match(shellCss, /html\[data-vibe="boring"\] \.shell-v2-header \.shell-v2-hold \{ position: static; \}/);
+  assert.match(shellCss, /\.shell-v2-header \.shell-v2-hold > :is\(\.shell-v2-lift, \.shell-v2-hold-error\) \{[^}]*max-width: min\(40rem, calc\(100% - 16px\)\);/);
+  // idea-3067: light-theme --rail-mint darkened to #00694f (>= 4.5:1 vs #e4e1f1/#e3dff4/#fff).
+  assert.match(railCss, /html\[data-vibe="boring"\]\[data-theme="light"\][^{]*\{[^}]*--rail-mint: #00694f;/);
+});

@@ -442,6 +442,16 @@ html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]) .bt
 html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]):root:root .btn.ok:not(:disabled):hover,
 html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]):root:root .btn.ok:not(:disabled):active,
 html[data-vibe="boring"]:where([data-skin="final-mock"][data-theme="light"]):root:root .btn.ok:not(:disabled):focus-visible { color: var(--mock-ink); }
+/* idea-2470: disabled .btn.ok (e.g. first-run Continue) must look clearly disabled instead of identical to enabled (matches cfa-dialog .btn.ok:disabled in styles.css). */
+html[data-vibe="boring"] .btn.ok:disabled {
+  background: color-mix(in srgb, var(--muted) 16%, var(--panel));
+  background-image: none;
+  border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent);
+  color: var(--muted);
+  box-shadow: none;
+  text-shadow: none;
+  cursor: not-allowed;
+}
 html[data-vibe="boring"] .usage-crt,
 html[data-vibe="boring"] .inbox-card,
 html[data-vibe="boring"] .feed-entry,
@@ -706,6 +716,8 @@ html[data-vibe="boring"] :focus-visible { outline: 2px solid var(--focus); outli
 /* 1.1 flat canvas + 2px brand hairline (the only gradient on screen). */
 html[data-vibe="boring"] .boring-app { position: relative; background: var(--surface-0); }
 html[data-vibe="boring"] .boring-app::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 2px; background: var(--titlebar); z-index: 50; pointer-events: none; }
+/* idea-3517 m3: hide the 2px fixed hairline when Shell v2's chrome strip sits at the top edge so it never covers the strip's top rows. */
+html[data-vibe="boring"] .boring-app[data-shell="v2"][data-cockpit]:has(.shell-v2-slot-chrome)::before { display: none; }
 html[data-vibe="boring"] .boring-topbar { background: var(--surface-0); }
 
 /* Type: one scale. Messages + composer share --t-body. */

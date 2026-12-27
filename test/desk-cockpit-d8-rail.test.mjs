@@ -391,7 +391,7 @@ test("rail marks, badges, sleep treatment and new project action stay legible in
       const style = getComputedStyle(el);
       return [style.borderTopStyle, style.borderTopColor, style.color, style.width];
     }), ["dashed", "rgb(189, 184, 214)", "rgb(87, 84, 124)", "40px"]);
-    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(0, 138, 104\)/);
+    assert.match(await active.evaluate(el => getComputedStyle(el).boxShadow), /rgb\(0, 105, 79\)/);
     assert.notEqual(await active.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(227, 223, 244)");
     assert.equal(await activeIcon.evaluate(el => getComputedStyle(el).borderTopColor), "rgb(176, 124, 245)");
     assert.equal(await site.locator(".shell-v2-rail-icon").evaluate(el => getComputedStyle(el).opacity), "1");
