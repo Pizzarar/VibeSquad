@@ -146,7 +146,7 @@ export const TRANSIENT_RETRY_PROMPT = "Transient network/API error encountered; 
 const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
 
 // idea-4073: permanent TLS cert/authority errors are checked before every transient rule (googleapis/EOF/reset/no such host can co-occur).
-const PERMANENT_TLS_RE = /unknown\s+(?:ca\b|authority)|cert(?:ificate)?\s+(?:verify|not\s+yet\s+valid|signed\s+by\s+unknown|is\s+not\s+valid|revoked)|unable\s+to\s+verify\s+(?:the\s+)?(?:first|leaf)\s+certificate|unable\s+to\s+get\s+(?:local\s+)?issuer\s+certificate|self[- ]signed\s+certificate|x509:|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_ALTNAME_INVALID|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?|CERT_NOT_YET_VALID|CERT_REVOKED/i;
+const PERMANENT_TLS_RE = /unknown\s+(?:ca\b|authority)|cert(?:ificate)?\s+(?:verif(?:y|ication)\s+failed|verify|not\s+yet\s+valid|signed\s+by\s+unknown|is\s+not\s+(?:valid|trusted)|not\s+trusted|revoked|untrusted)|untrusted\s+cert(?:ificate)?|unable\s+to\s+verify\s+(?:the\s+)?(?:first|leaf)\s+certificate|unable\s+to\s+get\s+(?:local\s+)?issuer\s+certificate|self[- ]signed\s+certificate|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_ALTNAME_INVALID|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?|CERT_NOT_YET_VALID|CERT_REVOKED/i;
 
 export function classifyTransientError(agent: PaseoAgent): {
   retryable: boolean;

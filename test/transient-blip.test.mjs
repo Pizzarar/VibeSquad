@@ -128,12 +128,12 @@ test("idea-4073: permanent TLS errors are not transient even with googleapis/EOF
 });
 
 test("idea-4073 M1/M2: cert trust errors are permanent even behind HTTP 5xx or TLS handshake", () => {
-  for (const m of ["HTTP 502: upstream TLS handshake: cert verify failed","TLS handshake: unable to verify the first certificate","HTTP 502: TLS handshake: unable to verify the first certificate","HTTP 502: DEPTH_ZERO_SELF_SIGNED_CERT","TLS handshake: self-signed certificate in certificate chain","HTTP 503: ERR_TLS_CERT_ALTNAME_INVALID"]) {
+  for (const m of ["HTTP 502: upstream TLS handshake: cert verify failed","TLS handshake: unable to verify the first certificate","HTTP 502: TLS handshake: unable to verify the first certificate","HTTP 502: DEPTH_ZERO_SELF_SIGNED_CERT","TLS handshake: self-signed certificate in certificate chain","HTTP 503: ERR_TLS_CERT_ALTNAME_INVALID","HTTP 502: TLS handshake: certificate verification failed","HTTP 502: TLS handshake: certificate is not trusted","x509: certificate signed by unknown authority"]) {
     const c = classifyTransientError({ status: "error", lastError: m });
     assert.equal(c?.retryable, false, m);
     assert.equal(isTransientErrorText(m), false, m);
   }
-  for (const m of ["EOF", "ECONNRESET", "ETIMEDOUT", "socket hang up", "no such host", "TLS handshake timeout"]) {
+  for (const m of ["EOF", "ECONNRESET", "ETIMEDOUT", "socket hang up", "no such host", "TLS handshake timeout", "x509: certificate has expired"]) {
     assert.equal(isTransientErrorText(m), true, m);
   }
 });

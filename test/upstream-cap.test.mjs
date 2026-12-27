@@ -182,6 +182,6 @@ test('idea-4073: permanent TLS errors are excluded from UPSTREAM_FAILURE_RE, unk
 });
 
 test('idea-4073 M1/M2: cert trust errors never count as upstream, even behind HTTP 5xx', () => {
-  for (const m of ["HTTP 502: upstream TLS handshake: cert verify failed","TLS handshake: unable to verify the first certificate","HTTP 502: TLS handshake: unable to verify the first certificate","HTTP 502: DEPTH_ZERO_SELF_SIGNED_CERT","TLS handshake: self-signed certificate in certificate chain","HTTP 503: ERR_TLS_CERT_ALTNAME_INVALID"]) assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
-  for (const m of ['HTTP 502', 'HTTP 502: upstream connect error', 'TLS handshake timeout', 'HTTP 503 certificate has expired']) assert.match(m, UPSTREAM_FAILURE_RE, m);
+  for (const m of ["HTTP 502: upstream TLS handshake: cert verify failed","TLS handshake: unable to verify the first certificate","HTTP 502: TLS handshake: unable to verify the first certificate","HTTP 502: DEPTH_ZERO_SELF_SIGNED_CERT","TLS handshake: self-signed certificate in certificate chain","HTTP 503: ERR_TLS_CERT_ALTNAME_INVALID","HTTP 502: TLS handshake: certificate verification failed","HTTP 502: TLS handshake: certificate is not trusted","x509: certificate signed by unknown authority"]) assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
+  for (const m of ['HTTP 502', 'HTTP 502: upstream connect error', 'TLS handshake timeout', 'HTTP 503 certificate has expired', 'x509: certificate has expired']) assert.match(m, UPSTREAM_FAILURE_RE, m);
 });
