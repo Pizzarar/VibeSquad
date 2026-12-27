@@ -3832,3 +3832,45 @@ test("M4 (Solid573): Playwright and worker shim resolve snap run chromium-alt id
     null,
   );
 });
+
+test("H1 & M1 (Solid577): backslash-newline snap wrappers match and missing wrapper snap app fails closed", () => {
+  const wrapper = "/custom/bin/chromium-browser";
+  const contHead = '#!/bin/sh\nexec snap \\\n  run chromium "$@"\n';
+  assert.equal(resolveSnapNameFromBinary(wrapper, { readHead: () => contHead }), "chromium");
+  assert.equal(resolveSnapName(wrapper, { readHead: () => contHead }), "chromium");
+
+  // Even when the default `chromium` snap IS installed, a wrapper explicitly naming an uninstalled
+  // snap app must fail closed (return null) instead of substituting `chromium`.
+  const existsOnlyDefaultChromium = (p) =>
+    p === wrapper ||
+    p === "/usr/bin/snap" ||
+    p === "/snap/chromium/current/bin/chromium.launcher";
+
+  for (const head of [
+    '#!/bin/sh\nexec snap run chromium-missing "$@"\n',
+    '#!/bin/sh\nexec snap \\\n  run chromium-missing "$@"\n',
+    '#!/bin/sh\nexec /snap/bin/chromium-missing "$@"\n',
+  ]) {
+    assert.equal(resolveSnapNameFromBinary(wrapper, { readHead: () => head }), "chromium-missing");
+    assert.equal(
+      resolveSnapName(wrapper, { exists: existsOnlyDefaultChromium, readHead: () => head }),
+      null,
+      `expected null when wrapper snap app is missing for: ${head}`,
+    );
+    assert.equal(
+      isRealSnapChromium(wrapper, { platform: "linux", exists: existsOnlyDefaultChromium, readHead: () => head }),
+      false,
+    );
+    assert.equal(
+      createBrowserIsolation({
+        exe: wrapper,
+        isSnap: true,
+        platform: "linux",
+        baseDir: mkTmp("vs-s577-m1-"),
+        exists: existsOnlyDefaultChromium,
+        readHead: () => head,
+      }),
+      null,
+    );
+  }
+});

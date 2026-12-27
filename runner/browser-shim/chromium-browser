@@ -30,7 +30,9 @@ fi
 # Uses [ -f ] && [ -x ] so FIFOs/directories/non-executable files never block or mask the real browser.
 real=
 pw_override=${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}
-if [ -n "$carried_real" ] && [ -f "$carried_real" ] && [ -x "$carried_real" ] && ! [ "$carried_real" -ef "$0" ] && ! head -c 512 "$carried_real" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+if [ -n "$pw_override" ] && [ -f "$pw_override" ] && [ -x "$pw_override" ] && ! [ "$pw_override" -ef "$0" ] && ! head -c 512 "$pw_override" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+  real=$pw_override
+elif [ -n "$carried_real" ] && [ -f "$carried_real" ] && [ -x "$carried_real" ] && ! [ "$carried_real" -ef "$0" ] && ! head -c 512 "$carried_real" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
   if [ -z "$pw_override" ] || { [ -f "$pw_override" ] && head -c 512 "$pw_override" 2>/dev/null | grep -q 'vibesquad-browser-shim'; }; then
     real=$carried_real
   fi

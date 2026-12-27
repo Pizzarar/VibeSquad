@@ -379,10 +379,13 @@ export function resolveSnapName(
     if (exists(`/snap/${rawName}/current/bin/chromium.launcher`)) return rawName;
     const aliased = SNAP_NAME_ALIASES[rawName];
     if (aliased && exists(`/snap/${aliased}/current/bin/chromium.launcher`)) return aliased;
-    if (rawName !== "chromium" && !exists(`/snap/${rawName}/current`) && exists("/snap/chromium/current/bin/chromium.launcher")) {
+    // Only fall back to the default "chromium" snap for direct /snap/bin/<alias> paths (Solid540 H1);
+    // if a wrapper script explicitly names an uninstalled snap app, fail closed (null) to match the shim.
+    const isDirectSnapBinAlias = /^\/snap\/bin\//.test(target);
+    if (isDirectSnapBinAlias && rawName !== "chromium" && !exists(`/snap/${rawName}/current`) && exists("/snap/chromium/current/bin/chromium.launcher")) {
       return "chromium";
     }
-    return aliased ?? rawName;
+    return isDirectSnapBinAlias ? (aliased ?? rawName) : null;
   }
   return SNAP_NAME_ALIASES[rawName] ?? rawName;
 }
@@ -527,6 +530,7 @@ export function createBrowserIsolation({
   }
   const isoSubdirNames = ["home", "data", "config", "cache", "user-data"];
   const snapName = snap ? resolveSnapName(exe, { platform, env, exists: has, readHead }) : null;
+  if (snap && !snapName) return null;
   const createdIso = createBoundDir(parentId, "vs-b-", {
     ...idOpts,
     subdirs: isoSubdirNames,

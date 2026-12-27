@@ -150,11 +150,13 @@ export function isSymlinkToSnap(p) {
   }
 }
 
-function stripShellCommentLines(text) {
+function normalizeShellHeader(text) {
   return String(text ?? "")
     .split(/\r?\n/)
     .filter((line) => !/^\s*#/.test(line))
-    .join("\n");
+    .join("\n")
+    .replace(/\\\r?\n/g, " ")
+    .replace(/[ \t]+/g, " ");
 }
 
 const SNAP_CMD_RE = "(?:\"(?:\\/usr\\/bin\\/)?snap\"|'(?:\\/usr\\/bin\\/)?snap'|(?:\\/usr\\/bin\\/)?snap)";
@@ -169,7 +171,7 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   if (exe.startsWith("/snap/")) return true;
   if (isSymlinkToSnap(exe)) return true;
   try {
-    const head = stripShellCommentLines(readHead(exe));
+    const head = normalizeShellHeader(readHead(exe));
     if (head.includes("/snap/bin/")) return true;
     if (head.includes("/usr/bin/snap")) return true;
     if (SNAP_RUN_PREFIX_RE.test(head)) return true;
@@ -203,7 +205,7 @@ export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {})
     }
   }
   let head = "";
-  try { head = stripShellCommentLines(readHead(exe)); } catch {}
+  try { head = normalizeShellHeader(readHead(exe)); } catch {}
   if (head) {
     const binMatch = head.match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
     if (binMatch) {
