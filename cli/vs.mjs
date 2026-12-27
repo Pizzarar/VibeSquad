@@ -5590,7 +5590,7 @@ function commandWorktree(flags) {
     if (apply && !res.rosterKnown && !res.busy) process.stderr.write("Warning: agent roster unreadable; nothing archived (owner check fails closed).\n");
     if (res.busy) process.stderr.write("Warning: another worktree sweep holds the sanctuary lock; nothing archived.\n");
     process.stdout.write(JSON.stringify(flags.summary ? retentionReport(res, Number(flags.limit) || 10) : res, null, 2) + "\n");
-    return 0;
+    return res.busy ? remoteExec.EXIT_BUSY : 0; // same code as `vs worktree sweep` (75): nothing ran, retry later
   }
 
   if (sub === "restore") {

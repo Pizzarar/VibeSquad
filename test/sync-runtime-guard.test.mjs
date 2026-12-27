@@ -721,6 +721,23 @@ test("M2: syncRuntimeDir refuses leaf symlinks inside docs/skills (tracked regul
   }
 });
 
+test("idea-3113 L1: a stale leaf symlink with an absolute target outside runner/ is pruned, never followed", { skip: process.platform === "win32" }, () => {
+  const dir = trackedRepo();
+  put(dir, "server/keep.mjs", "export const keep = 1;\n");
+  commitAll(dir, "tracked file");
+  const { env, runtime } = fakeInstall();
+  const outside = tmp();
+  const outsideTarget = join(outside, "keep.md");
+  writeFileSync(outsideTarget, "do-not-prune\n");
+  const linkPath = join(runtime, "server/stale-abs-link.mjs");
+  mkdirSync(join(linkPath, ".."), { recursive: true });
+  symlinkSync(outsideTarget, linkPath);
+  const res = syncRuntimeDir(dir, { env });
+  assert.equal(res.synced, true, res.error);
+  assert.throws(() => lstatSync(linkPath), { code: "ENOENT" }, "stale link moved away");
+  assert.equal(readFileSync(outsideTarget, "utf8"), "do-not-prune\n", "target untouched");
+});
+
 test("syncRuntimeDir syncs and re-syncs legitimate repo-tracked symlinks like runner/source-shim/cp", { skip: process.platform === "win32" }, () => {
   const dir = trackedRepo();
   put(dir, "runner/source-shim/source-write", "#!/bin/sh\necho shim\n");

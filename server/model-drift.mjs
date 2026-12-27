@@ -192,6 +192,20 @@ export function needsYouFor(c) {
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
+/** idea-4053 L1: ids (under `team`) of the model-drift needs-you cards in that Squad's log stamped at `at` whose default-Squad id is `savedId` (so a same-run sibling card stays open). Best effort: [] when unreadable. */
+function legacyCardIds(file, team, at, savedId) {
+  if (!at) return [];
+  try {
+    const out = [];
+    for (const line of fs.readFileSync(path.join(path.dirname(file), "teams", team, "log.jsonl"), "utf8").split("\n")) {
+      if (!line.includes("model-drift")) continue;
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      if (e?.type === "needs-you" && e.agent === "model-drift" && Date.parse(e.ts) === Date.parse(at) && logItemId("vibesquad", e) === savedId) out.push(logItemId(team, e));
+    }
+    return out;
+  } catch { return []; }
+}
+
 /** @param {{ probe?: () => Promise<any>, log?: (e: any) => string | void, team?: string, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
 export async function runDriftCheck({ probe, log, team = "vibesquad", queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
   let lists = {};
@@ -200,6 +214,7 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
   const allRows = rows ?? modelRows();
   const changes = diffRegistry({ rows, lists, now });
   const live = new Map(changes.map((c) => [changeKey(c), c]));
+  const aliases = new Map(); // alt id -> saved id: while the saved id's card is still raised by another key, the alt stays open too
   const cleared = new Set(); // idea-3426: needs-you item ids whose condition cleared this run
   for (const k of Object.keys(st.raised)) {
     const [id, kind] = [k.slice(0, k.lastIndexOf("|")), k.slice(k.lastIndexOf("|") + 1)];
@@ -216,15 +231,24 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
     if (kind === "gone" ? goneVisible(lists[prov]) : lists[prov]?.loaded) {
       // a stored id closes as saved: new entries derived it under their own `team`; entries from before team scoping (no `team`)
       // keep the legacy "vibesquad"-derived id and never re-derive under the current team. No id at all: nothing to close.
-      const itemId = entryOf(st.raised[k]).itemId;
-      if (typeof itemId === "string" && itemId) cleared.add(itemId);
+      const ent = entryOf(st.raised[k]);
+      const itemId = ent.itemId;
+      if (typeof itemId === "string" && itemId) {
+        cleared.add(itemId);
+        // idea-4053 L1: a pre-team-scoping card in a non-default Squad was logged to THIS Squad's log but its saved id was derived
+        // under "vibesquad", so closing the saved id never matches the open card. Also close the id the card really has here.
+        if (!ent.team && team !== "vibesquad") for (const alt of legacyCardIds(file, team, ent.at, itemId)) { cleared.add(alt); aliases.set(alt, itemId); }
+      }
       delete st.raised[k];
     }
   }
   // a batched `new` card closes only once every id it listed has cleared; the closes log AFTER the state write below
   // (idea-3461), so a failed write retries without emitting a duplicate close.
   const stillRaised = new Set(Object.values(st.raised).map((v) => entryOf(v).itemId));
-  const closing = [...cleared].filter((itemId) => !stillRaised.has(itemId));
+  const closing = [...cleared].filter((itemId) => !stillRaised.has(itemId) && !stillRaised.has(aliases.get(itemId)));
+  // idea-4053 L2: closes are saved in the state BEFORE the write and removed only once appended, so a failed append retries next run.
+  const pending = new Set([...(Array.isArray(st.pendingCloses) ? st.pendingCloses.map(String) : []), ...closing]);
+  if (pending.size) st.pendingCloses = [...pending]; else delete st.pendingCloses;
   for (const k of Object.keys(st.off)) {
     const still = changes.some((c) => c.kind === "gone" && c.id.toLowerCase() === k);
     const row = allRows.find((r) => r.id.toLowerCase() === k);
@@ -277,9 +301,18 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
   else { st.lastRunAt = now; st.retryAfter = 0; }
   if (weekly && !failed) st.tick = (st.tick ?? 0) + 1;
   writeDriftState(file, st);
-  for (const itemId of closing) {
+  let closedAny = false;
+  for (const itemId of pending) {
     // closes through the same `log` sink (a decision entry by the card's own asker; the duties hook spreads the entry last)
-    try { log({ type: "decision", text: "Model drift cleared: the condition that raised this card no longer holds.", closes: [itemId] }); } catch { /* closing is best effort */ }
+    try {
+      log({ type: "decision", text: "Model drift cleared: the condition that raised this card no longer holds.", closes: [itemId] });
+      pending.delete(itemId);
+      closedAny = true;
+    } catch { /* kept in pendingCloses: the next run retries */ }
+  }
+  if (closedAny) {
+    if (pending.size) st.pendingCloses = [...pending]; else delete st.pendingCloses;
+    try { writeDriftState(file, st); } catch { /* a stale pending id only re-logs an idempotent close */ }
   }
   if (research.length) await queueResearch?.(research);
   return { raised, changes, tick: st.tick, failed };

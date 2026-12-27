@@ -133,7 +133,8 @@ export function quietHoursSwitchedOff(processEnv = process.env) {
   return ["off", "0", "false"].includes(String(processEnv?.VS_QUIET_HOURS ?? "").trim().toLowerCase());
 }
 
-const warned = new Map(); // config file -> the warning already logged for it (one entry per file, so it cannot grow past the files read)
+const WARNED_PER_FILE_MAX = 16;
+const warned = new Map(); // config file -> the distinct warnings already logged for it (idea-4046: A,B,A,B warns twice, not four times; capped per file)
 /**
  * The refusal text for a spawn from `squad` now, or "" when allowed. `exempt` is the caller check (owner, hub, lead
  * spawn) done by the caller. An unreadable config warns once per distinct message and allows (fail open).
@@ -143,8 +144,10 @@ export function quietHoursRefusal({ squad = "", exempt = false, nowMs = Date.now
   const key = file ?? settingsFile(env);
   const { config, warning } = readQuietHoursConfig({ env, ...(file ? { file } : {}) });
   if (!config) {
-    if (warning && warned.get(key) !== warning) {
-      warned.set(key, warning);
+    const seen = warned.get(key) ?? warned.set(key, new Set()).get(key);
+    if (warning && !seen.has(warning)) {
+      if (seen.size >= WARNED_PER_FILE_MAX) seen.clear();
+      seen.add(warning);
       try { warn(warning); } catch { /* a warning never blocks a spawn */ }
     }
     return "";

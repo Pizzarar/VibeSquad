@@ -341,6 +341,56 @@ test("idea-3461: an upgrade keeps a pre-team-scoping entry's saved id on close, 
   assert.equal(JSON.parse(fs.readFileSync(fresh, "utf8")).raised["a/fresh|new"].itemId, logItemId("squad-z", a.asks[0]));
 });
 
+test("idea-4053 L1: a pre-team-scoping card in a non-default Squad closes by the id it has in that Squad's log", async () => {
+  const c = cases.new;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drift-l1-"));
+  const file = path.join(dir, "d.json");
+  const at = "2026-12-01T00:00:00.000Z";
+  const entry = { ts: at, agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "new: a/fresh (2026-12-01)" };
+  fs.mkdirSync(path.join(dir, "teams", "squad-z"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "teams", "squad-z", "log.jsonl"), JSON.stringify(entry) + "\n");
+  const legacy = logItemId("vibesquad", entry);
+  fs.writeFileSync(file, JSON.stringify({ raised: { "a/fresh|new": { at, provider: "opencode", itemId: legacy } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const ok = await runClose(c.rows, c.off, file, { team: "squad-z" });
+  const closed = ok.closes.flatMap((e) => e.closes);
+  assert.ok(closed.includes(legacy), "still closes the saved id");
+  assert.ok(closed.includes(logItemId("squad-z", entry)), "also closes the id the card has in squad-z");
+});
+
+test("idea-4053 L1: two same-timestamp drift cards: clearing one closes only that card and its legacy id", async () => {
+  const c = cases.new;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drift-l1b-"));
+  const file = path.join(dir, "d.json");
+  const at = "2026-12-01T00:00:00.000Z";
+  const mk = (text) => ({ ts: at, agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text });
+  const a = mk("new: a/fresh (2026-12-01)"), b = mk("new: b/other (2026-12-01)");
+  fs.mkdirSync(path.join(dir, "teams", "squad-z"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "teams", "squad-z", "log.jsonl"), JSON.stringify(a) + "\n" + JSON.stringify(b) + "\n");
+  const idA = logItemId("vibesquad", a), idB = logItemId("vibesquad", b);
+  fs.writeFileSync(file, JSON.stringify({ raised: {
+    "a/fresh|new": { at, provider: "opencode", itemId: idA },
+    "b/other|new": { at, provider: "opencode", itemId: idB },
+  }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const ok = await runClose(c.rows, lists(["a/x", "b/other"]), file, { team: "squad-z" });
+  const closed = ok.closes.flatMap((e) => e.closes);
+  assert.ok(closed.includes(idA) && closed.includes(logItemId("squad-z", a)), "cleared card closes under both ids");
+  assert.ok(!closed.includes(idB) && !closed.includes(logItemId("squad-z", b)), "still-active sibling stays open");
+});
+
+test("idea-4053 L2: a close whose append throws is kept in the state and retried on the next run", async () => {
+  const file = tmp();
+  const c = cases.new;
+  const a = await runClose(c.rows, c.on, file, { team: "squad-z" });
+  const id = logItemId("squad-z", a.asks[0]);
+  const failing = await runDriftCheck({ rows: c.rows, probe: async () => c.off, log: () => { throw new Error("append failed"); }, now: NOW, file, team: "squad-z" });
+  assert.equal(failing.failed, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pendingCloses, [id]);
+  const retry = await runClose(c.rows, c.off, file, { team: "squad-z" });
+  assert.deepEqual(retry.closes.map((e) => e.closes), [[id]]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pendingCloses, undefined);
+  assert.equal((await runClose(c.rows, c.off, file, { team: "squad-z" })).closes.length, 0, "closed once");
+});
+
 test("a legacy raised entry with no item id re-arms without throwing or closing", async () => {
   const file = tmp();
   fs.writeFileSync(file, JSON.stringify({ raised: { "a/y|gone": { at: "2026-12-01T00:00:00Z", provider: "opencode" }, "a/z|new": "2026-12-01T00:00:00Z" }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));

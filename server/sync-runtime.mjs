@@ -574,8 +574,11 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       if (!existsSync(join(runtimeDir, dir))) continue;
       for (const rel of listFiles(join(runtimeDir, dir), runtimeDir, [], { skipVendored: true })) {
         if (!isVendored(rel) && !trackedKeys.has(pathKey(rel))) {
+          // idea-3113 L1: a stale leaf symlink is only ever moved to the backup (rename), never followed, so where it points
+          // does not matter; an absolute or escaping link used to fail every sync until someone deleted it by hand.
+          // dist/ and the builtin skills keep their strict refusal.
           assertSafeRuntimePath(runtimeDir, rel, realRuntime, {
-            allowContainedLeafSymlink: !rel.startsWith("dist/") && !isBuiltinSkillPath(rel),
+            allowLeafSymlink: !rel.startsWith("dist/") && !isBuiltinSkillPath(rel),
           });
           stale.push(rel);
         }
