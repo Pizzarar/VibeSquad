@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
 import { entryVerdict, evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
-import { linesFromEndSync } from "./log-tail.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
 import { briefRefOk, laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
@@ -10,7 +9,7 @@ import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
+import fs, { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
@@ -985,7 +984,38 @@ export function resolveHistoryWorkKinds(history, workRows, project = null) {
 }
 
 const SAFE_SQUAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const VERDICT_READ_CHUNK = 64 * 1024;
+const VERDICT_KEY_BYTES = Buffer.from('"verdict"');
 const reviewVerdictLogCache = new Map();
+
+function parseVerdictsSince(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  if (typeof raw === "string") {
+    if (!/^\d+$/.test(raw)) return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function processVerdictLine(rawLine, verdicts) {
+  let entry;
+  try { entry = JSON.parse(rawLine); } catch { return; }
+  const rv = entryVerdict(entry);
+  if (!rv) return;
+  const reviewer = rv.reviewer.trim();
+  if (!reviewer) return;
+  const v = rv.v;
+  const target = v.base ? `${v.base}..${v.hash}` : v.hash;
+  const counts = v.high !== null ? `${v.high}/${v.medium}/${v.low}` : v.severity;
+  const line = `${v.verdict} ${counts} ${target}`;
+  const ts = Date.parse(entry.ts ?? "");
+  const at = Number.isFinite(ts) && ts >= 0 ? ts : 0;
+  const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
+  // Forward scan: >= keeps the later line in the file on equal timestamps.
+  if (!prev || at >= prev.at) verdicts[reviewer] = { line, at };
+}
 
 function readSquadReviewVerdicts(file) {
   const stat = statSync(file, { throwIfNoEntry: false });
@@ -993,38 +1023,61 @@ function readSquadReviewVerdicts(file) {
     reviewVerdictLogCache.delete(file);
     return {};
   }
-  const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
   const hit = reviewVerdictLogCache.get(file);
-  if (hit && hit.key === key) return hit.verdicts;
-  const verdicts = {};
+  if (hit && hit.ino === stat.ino && hit.offset === stat.size) return hit.verdicts;
+  let isAppend = Boolean(hit && hit.ino === stat.ino && stat.size >= hit.offset);
+  let fd;
   try {
-    for (const rawLine of linesFromEndSync(file)) {
-      if (!rawLine.includes('"verdict"')) continue;
-      let entry;
-      try { entry = JSON.parse(rawLine); } catch { continue; }
-      const rv = entryVerdict(entry);
-      if (!rv) continue;
-      const reviewer = rv.reviewer.trim();
-      if (!reviewer) continue;
-      const v = rv.v;
-      const target = v.base ? `${v.base}..${v.hash}` : v.hash;
-      const counts = v.high !== null ? `${v.high}/${v.medium}/${v.low}` : v.severity;
-      const line = `${v.verdict} ${counts} ${target}`;
-      const ts = Date.parse(entry.ts ?? "");
-      const at = Number.isFinite(ts) && ts >= 0 ? ts : 0;
-      const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
-      if (!prev || at > prev.at) verdicts[reviewer] = { line, at };
+    fd = fs.openSync(file, "r");
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      reviewVerdictLogCache.delete(file);
+      return {};
     }
-  } catch {
+    isAppend = Boolean(hit && hit.ino === fstat.ino && fstat.size >= hit.offset);
+    const startOffset = isAppend ? hit.offset : 0;
+    const verdicts = isAppend ? { ...hit.verdicts } : {};
+    let offset = startOffset;
+    let pos = startOffset;
+    let carry = null;
+    const remaining = fstat.size - startOffset;
+    if (remaining > 0) {
+      const buf = Buffer.allocUnsafe(Math.min(VERDICT_READ_CHUNK, remaining));
+      while (pos < fstat.size) {
+        const want = Math.min(buf.length, fstat.size - pos);
+        const n = fs.readSync(fd, buf, 0, want, pos);
+        if (n <= 0) break;
+        pos += n;
+        const data = carry ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+        let from = 0;
+        let nl;
+        // Split strictly on 0x0a ("\n") so UTF-8 multibyte chars are never cut across chunks.
+        while ((nl = data.indexOf(0x0a, from)) !== -1) {
+          const lineEnd = nl > from && data[nl - 1] === 0x0d ? nl - 1 : nl;
+          if (lineEnd > from && data.subarray(from, lineEnd).includes(VERDICT_KEY_BYTES)) {
+            processVerdictLine(data.toString("utf8", from, lineEnd), verdicts);
+          }
+          offset += nl - from + 1;
+          from = nl + 1;
+        }
+        carry = from < data.length ? Buffer.from(data.subarray(from)) : null;
+      }
+    }
+    reviewVerdictLogCache.set(file, { ino: fstat.ino, offset, verdicts });
+    return verdicts;
+  } catch (err) {
+    if (err?.code !== "ENOENT" && isAppend && hit) return hit.verdicts;
     reviewVerdictLogCache.delete(file);
     return {};
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
   }
-  reviewVerdictLogCache.set(file, { key, verdicts });
-  return verdicts;
 }
 
-function readReviewVerdicts(ids, cfg, opts) {
-  const out = {};
+function readReviewVerdicts(ids, cfg, opts, verdictsSince) {
+  const merged = {};
   const seen = new Set();
   const baseHome = home(opts);
   const cfgTeams = Array.isArray(cfg?.teams) ? cfg.teams : [];
@@ -1037,9 +1090,14 @@ function readReviewVerdicts(ids, cfg, opts) {
     if (!SAFE_SQUAD_ID_RE.test(canonicalId)) continue;
     const perSquad = readSquadReviewVerdicts(join(baseHome, "teams", canonicalId, "log.jsonl"));
     for (const [reviewer, rec] of Object.entries(perSquad)) {
-      const prev = Object.hasOwn(out, reviewer) ? out[reviewer] : null;
-      if (!prev || rec.at > prev.at) out[reviewer] = rec;
+      const prev = Object.hasOwn(merged, reviewer) ? merged[reviewer] : null;
+      if (!prev || rec.at > prev.at) merged[reviewer] = rec;
     }
+  }
+  if (verdictsSince <= 0) return merged;
+  const out = {};
+  for (const [reviewer, rec] of Object.entries(merged)) {
+    if (rec.at >= verdictsSince) out[reviewer] = rec;
   }
   return out;
 }
@@ -1148,7 +1206,10 @@ export function schedulerStatus(opts = {}) {
         pending: Object.fromEntries(Object.entries(waveMigration.pending ?? {}).filter(([k]) => same(k, opts.project))),
       }
     : waveMigration;
-  const reviewVerdicts = safely(() => readReviewVerdicts(ids, cfg, opts), {});
+  const verdictsSince = parseVerdictsSince(opts.verdictsSince);
+  const reviewVerdicts = verdictsSince !== null
+    ? safely(() => readReviewVerdicts(ids, cfg, opts, verdictsSince), {})
+    : null;
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
@@ -1158,7 +1219,7 @@ export function schedulerStatus(opts = {}) {
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),
     ...(laneData.laneBlockedTotal ? { laneBlockedTotal: laneData.laneBlockedTotal } : {}),
-    ...(Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
+    ...(reviewVerdicts && Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,

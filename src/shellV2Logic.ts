@@ -257,6 +257,34 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
   return out;
 }
 
+export function mergeReviewVerdicts(
+  prev: Record<string, SchedulerReviewVerdict> | undefined,
+  incoming: Record<string, SchedulerReviewVerdict> | undefined,
+): Record<string, SchedulerReviewVerdict> {
+  const base = prev ?? {};
+  if (!incoming) return base;
+  const entries = Object.entries(incoming);
+  if (!entries.length) return base;
+  let next: Record<string, SchedulerReviewVerdict> | null = null;
+  for (const [id, rec] of entries) {
+    const existing = Object.hasOwn(base, id) ? base[id] : undefined;
+    if (!existing || rec.at >= existing.at) {
+      if (!next) next = { ...base };
+      next[id] = rec;
+    }
+  }
+  return next ?? base;
+}
+
+export function maxReviewVerdictAt(verdicts: Record<string, SchedulerReviewVerdict> | undefined): number {
+  if (!verdicts) return 0;
+  let max = 0;
+  for (const rec of Object.values(verdicts)) {
+    if (rec && typeof rec.at === "number" && Number.isFinite(rec.at) && rec.at > max) max = rec.at;
+  }
+  return max;
+}
+
 /** Tolerant read of a /scheduler/status body; null when it is not one. */
 export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const b = body as { projects?: unknown; work?: unknown } | null;

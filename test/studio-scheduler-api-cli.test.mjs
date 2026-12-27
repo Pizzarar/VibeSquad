@@ -261,3 +261,43 @@ test("scheduler agent reads are Squad-scoped except Overlord and owner", async t
     assert.equal((await fetch(base + "/work/" + otherWorkId, { headers: h })).status, 200);
   }
 });
+
+test("round 13b: GET /scheduler/status forwards verdictsSince only when explicitly requested and valid", async t => {
+  const root = mkdtempSync(join(tmpdir(), "scheduler-verdicts-"));
+  const cfg = { teams: [{ id: "site", lanes: [{ id: "art" }], folder: "Studio" }], folders: [{ name: "Studio", asleep: false }] };
+  writeFileSync(join(root, "teams.json"), JSON.stringify(cfg));
+  mkdirSync(join(root, "teams", "site"), { recursive: true });
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const t1 = Date.parse("2026-12-27T10:00:00.000Z");
+  const t2 = Date.parse("2026-12-27T10:05:00.000Z");
+  writeFileSync(join(root, "teams", "site", "log.jsonl"), [
+    { ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-old", line: `PASS 0/0/0 ${tip}` } },
+    { ts: new Date(t2).toISOString(), type: "done", verdict: { reviewer: "rv-new", line: `FAIL 1/0/0 ${tip}` } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+
+  const api = createVibesquadMiddleware(root, {
+    homeDir: root, backend: { listAgents: async () => [] },
+    verifyAgent: async () => { throw Object.assign(new Error("no"), { status: 403 }); },
+  });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/__vibesquad/scheduler/status`;
+  const headers = { "x-vibesquad-token": getLocalToken() };
+
+  const none = await (await fetch(`${base}?project=site`, { headers })).json();
+  assert.equal(none.reviewVerdicts, undefined);
+
+  const bad = await (await fetch(`${base}?project=site&verdictsSince=abc`, { headers })).json();
+  assert.equal(bad.reviewVerdicts, undefined);
+
+  const empty = await (await fetch(`${base}?project=site&verdictsSince=`, { headers })).json();
+  assert.equal(empty.reviewVerdicts, undefined);
+
+  const all = await (await fetch(`${base}?project=site&verdictsSince=0`, { headers })).json();
+  assert.deepEqual(Object.keys(all.reviewVerdicts).sort(), ["rv-new", "rv-old"]);
+
+  const inc = await (await fetch(`${base}?project=site&verdictsSince=${t2}`, { headers })).json();
+  assert.deepEqual(Object.keys(inc.reviewVerdicts), ["rv-new"]);
+});

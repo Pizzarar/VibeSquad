@@ -42,8 +42,8 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHi
 import { stampFor } from "./shellV2Stamp";
 import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
-  type CockpitSlot, type ProposedSlot, type SchedulerStatus, type SchedulerWork,
+  cockpitTrack, formatTokens, formatUsd, maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
+  type CockpitSlot, type ProposedSlot, type SchedulerReviewVerdict, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -365,23 +365,40 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
   return !card.blocked && ["queued", "planned"].includes(card.status);
 }
 
-function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
+function useTimelineScheduler(projectId: string, includeProjectParam: boolean, includeVerdicts = false) {
   const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
   const [attempt, setAttempt] = useState(0);
+  // Per-project merged verdict map sent incrementally via ?verdictsSince=<maxAt> (Floor only).
+  const verdictsRef = useRef<{ projectId: string; map: Record<string, SchedulerReviewVerdict> }>({ projectId: "", map: {} });
   // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
   const [startedAt, setStartedAt] = useState(() => Date.now());
   useEffect(() => {
     setStartedAt(Date.now());
+    if (verdictsRef.current.projectId !== projectId) {
+      verdictsRef.current = { projectId, map: {} };
+    }
     let current = true;
     let revision = 0;
     const load = async () => {
       const at = ++revision;
       try {
-        const url = includeProjectParam && projectId ? `${SCHEDULER_STATUS_PATH}?project=${encodeURIComponent(projectId)}` : SCHEDULER_STATUS_PATH;
+        const qs = new URLSearchParams();
+        if (includeProjectParam && projectId) qs.set("project", projectId);
+        if (includeVerdicts) qs.set("verdictsSince", String(maxReviewVerdictAt(verdictsRef.current.map)));
+        const query = qs.toString();
+        const url = query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH;
         const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
-        if (current && at === revision) setState({ status, error: false, loadedAt: Date.now(), loading: false });
+        if (current && at === revision) {
+          let nextStatus = status;
+          if (includeVerdicts) {
+            const merged = mergeReviewVerdicts(verdictsRef.current.map, status.reviewVerdicts);
+            verdictsRef.current.map = merged;
+            if (Object.keys(merged).length) nextStatus = { ...status, reviewVerdicts: merged };
+          }
+          setState({ status: nextStatus, error: false, loadedAt: Date.now(), loading: false });
+        }
       } catch {
         if (current && at === revision) setState(previous => ({ ...previous, error: true, loading: false }));
       }
@@ -394,7 +411,7 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean) {
     const onChanged = () => void load();
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
-  }, [projectId, includeProjectParam, attempt]);
+  }, [projectId, includeProjectParam, includeVerdicts, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
@@ -899,7 +916,7 @@ export function PhoneTimeline({
   const effectiveMode: "floor" | "map" | "donut" =
     savedMode === "map" || savedMode === "donut" ? savedMode : "floor";
   const floorActive = effectiveMode === "floor";
-  const scheduler = useTimelineScheduler(projectId, floorActive);
+  const scheduler = useTimelineScheduler(projectId, floorActive, floorActive);
   const pending = usePendingPromises(projectId && floorActive ? [projectId] : []);
   const openDecisions = useOpenDecisions();
   const [now, setNow] = useState(() => Date.now());
@@ -1036,7 +1053,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       ? viewSelection
       : null;
   const floorActive = promiseViewMode === "floor";
-  const scheduler = useTimelineScheduler(project, finalMock || floorActive);
+  const scheduler = useTimelineScheduler(project, finalMock || floorActive, floorActive);
   const promisesFeed = useTimelinePromises(project);
   const pending = usePendingPromises(project ? [project] : []);
   const openDecisions = useOpenDecisions();

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
+import { maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import {
   dismissLocal,
   isLocallyHidden,
@@ -4115,4 +4115,39 @@ test("round 13 M4: dismissing compiler error then adding another worker's fixtur
   } finally {
     resetAttentionLocal();
   }
+});
+
+test("round 13b: mergeReviewVerdicts keeps older entries, newest wins, never rolls back, and maxReviewVerdictAt tracks cursor", () => {
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  assert.equal(maxReviewVerdictAt(undefined), 0);
+  assert.equal(maxReviewVerdictAt({}), 0);
+
+  const initial = mergeReviewVerdicts(undefined, {
+    a: { line: `PASS 0/0/0 ${tip}`, at: 100 },
+    b: { line: `FAIL 1/0/0 ${tip}`, at: 200 },
+  });
+  assert.equal(maxReviewVerdictAt(initial), 200);
+
+  // Older entry for b must not roll back; missing c is added; a is kept.
+  const merged = mergeReviewVerdicts(initial, {
+    b: { line: `PASS 0/0/0 ${tip}`, at: 150 },
+    c: { line: `PASS 0/0/0 ${tip}`, at: 250 },
+  });
+  assert.deepEqual(merged, {
+    a: { line: `PASS 0/0/0 ${tip}`, at: 100 },
+    b: { line: `FAIL 1/0/0 ${tip}`, at: 200 },
+    c: { line: `PASS 0/0/0 ${tip}`, at: 250 },
+  });
+  assert.equal(maxReviewVerdictAt(merged), 250);
+
+  // Equal timestamp updates (later line wins); empty/undefined incoming preserves reference.
+  const tied = mergeReviewVerdicts(merged, { b: { line: `PASS 0/0/0 ${tip}`, at: 200 } });
+  assert.deepEqual(tied.b, { line: `PASS 0/0/0 ${tip}`, at: 200 });
+  assert.equal(mergeReviewVerdicts(tied, undefined), tied);
+  assert.equal(mergeReviewVerdicts(tied, {}), tied);
+
+  // Project switch reset starts fresh from empty map and cursor 0.
+  const reset = mergeReviewVerdicts({}, undefined);
+  assert.deepEqual(reset, {});
+  assert.equal(maxReviewVerdictAt(reset), 0);
 });
