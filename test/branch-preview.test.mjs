@@ -485,7 +485,8 @@ test("stopPreview clears launch fields without reviving a pruned version or re-q
 });
 
 test("Solid474 L4: deferred scratch cleanup retries re-validate containment with assertManagedScratchPath", async (t) => {
-  const { symlinkSync } = await import("node:fs");
+  const { symlinkSync, unlinkSync } = await import("node:fs");
+  const { basename } = await import("node:path");
   const { scratchNameOf } = await import("../server/managed-scratch.mjs");
   const { cancelDeferredScratchCleanup, flushDeferredScratchCleanups, pendingDeferredScratchCleanups } = await import("../server/team-worktrees.mjs");
 
@@ -501,9 +502,18 @@ test("Solid474 L4: deferred scratch cleanup retries re-validate containment with
     ];
     writeFileSync(file, events.map((event, seq) => JSON.stringify({ ts: Date.now(), ...event, seq })).join("\n") + "\n");
   };
-  const victim = join(f.base, "victim");
-  mkdirSync(victim, { recursive: true });
-  writeFileSync(join(victim, "keep.txt"), "do not delete");
+  // Swap <root>/<project> (not just the leaf unit dir) so removing assertManagedScratchPath
+  // makes rmSync follow the symlinked parent and delete the victim folder inside evil.
+  const projectDir = join(f.root, "demo");
+  const evil = join(f.base, "evil");
+  const swapProjectForEvilWith = (unit) => {
+    const victim = join(evil, unit);
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(join(victim, "keep.txt"), "do not delete");
+    rmSync(projectDir, { recursive: true, force: true });
+    symlinkSync(evil, projectDir, "dir");
+    return victim;
+  };
 
   // 1. branch-preview stopPreview deferred cleanup retry
   const o = { project: "demo", ref: "feat/x", repoRoot: f.repo, root: f.root, home: f.home, build: fakeBuild, registerOpts: f.opts };
@@ -512,27 +522,27 @@ test("Solid474 L4: deferred scratch cleanup retries re-validate containment with
   recordAgent("rn-474000000001", p.scratch, "idle");
   await stopPreview(o);
   assert.ok(pendingDeferredScratchCleanups().includes(p.scratch), "stopPreview should defer busy scratch cleanup");
-  rmSync(p.scratch, { recursive: true, force: true });
-  symlinkSync(victim, p.scratch, "dir");
+  const stopVictim = swapProjectForEvilWith(basename(p.scratch));
   recordAgent("rn-474000000001", p.scratch, "exited");
   flushDeferredScratchCleanups();
-  assert.equal(existsSync(join(victim, "keep.txt")), true, "stopPreview retry must not follow symlink outside scratch root");
+  assert.equal(existsSync(join(stopVictim, "keep.txt")), true, "stopPreview retry must not follow symlinked project folder outside scratch root");
   assert.equal(pendingDeferredScratchCleanups().includes(p.scratch), false, "stopPreview retry must drop entry after EESCAPE");
+  unlinkSync(projectDir);
 
   // 2. preview-hits verifyHit deferred cleanup retry
   git(f.repo, "checkout", "-q", "feat/x");
   const tip = commit(f.repo, "add ok repro", ["ok.mjs", "process.exit(0);\n"]);
   const hit = await addHit({ project: "demo", ref: "feat/x", sha: tip, text: "verify symlink", repro: ["node", "ok.mjs"], home: f.home });
-  const verifyScratch = join(f.root, "demo", scratchNameOf(`verify-${hit.id}`, "unit"));
+  const verifyUnit = scratchNameOf(`verify-${hit.id}`, "unit");
+  const verifyScratch = join(projectDir, verifyUnit);
   t.after(() => cancelDeferredScratchCleanup(verifyScratch));
   recordAgent("rn-474000000002", verifyScratch, "idle");
   const vr = await verifyHit({ project: "demo", id: hit.id, repoRoot: f.repo, root: f.root, home: f.home });
   assert.equal(vr.lastVerify?.passed, true);
   assert.ok(pendingDeferredScratchCleanups().includes(verifyScratch), "verifyHit should defer busy scratch cleanup");
-  rmSync(verifyScratch, { recursive: true, force: true });
-  symlinkSync(victim, verifyScratch, "dir");
+  const verifyVictim = swapProjectForEvilWith(verifyUnit);
   recordAgent("rn-474000000002", verifyScratch, "exited");
   flushDeferredScratchCleanups();
-  assert.equal(existsSync(join(victim, "keep.txt")), true, "verifyHit retry must not follow symlink outside scratch root");
+  assert.equal(existsSync(join(verifyVictim, "keep.txt")), true, "verifyHit retry must not follow symlinked project folder outside scratch root");
   assert.equal(pendingDeferredScratchCleanups().includes(verifyScratch), false, "verifyHit retry must drop entry after EESCAPE");
 });
