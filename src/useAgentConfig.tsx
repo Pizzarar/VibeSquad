@@ -92,7 +92,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       // Only an owner model pick may change the effort, and only when that model's own catalog entry lists options without it.
       const currentThinking = staged.thinkingOptionId ?? agent.thinkingOptionId ?? "";
       const ownLevels = providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) ? undefined : catalogEntryFor(liveModels, next)?.thinkingOptions?.map((o) => o.id);
-      const clampThinking = Boolean(currentThinking) && !!ownLevels && !ownLevels.includes(currentThinking);
+      const baseModel = (id: string) => id.replace(/\[[^\]]*\]$/, "").trim();
+      const modelChanged = !staged.model || baseModel(staged.model) !== baseModel(next); // same model re-submitted: effort stays as is
+      const clampThinking = modelChanged && Boolean(currentThinking) && !!ownLevels && !ownLevels.includes(currentThinking);
       stageSwitch({
         ...staged,
         model: next,

@@ -621,3 +621,20 @@ test("11. Solid784: a cold catalog that then loads changes nothing", async (t) =
   mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
   assert.equal(calls.at(-1).thinkingOptionId, "xhigh");
 });
+
+test("12. Solid792: custom model field blur/Enter with the staged model unchanged keeps the effort", async (t) => {
+  const cache = new Map([["codex", [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "max" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+  ]]]);
+  const { mount, calls } = await stagedCodexHarness(t, cache);
+  // Luna lacks max in its own entry; re-submitting the same staged model must not lower it.
+  for (const model of ["gpt-6-luna", "gpt-6-luna[max]"]) {
+    const cfg = mount({ provider: "codex", model, thinkingOptionId: "max" });
+    cfg.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+    assert.equal(calls.at(-1).thinkingOptionId, "max", `same model ${model} keeps max`);
+  }
+  // A different model whose entry lacks the level still resets to medium.
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "medium");
+});
