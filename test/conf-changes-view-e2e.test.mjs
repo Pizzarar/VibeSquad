@@ -3858,3 +3858,192 @@ test("Conf92 L1: Pin a hit is disabled in What's changing and clears pin mode on
     await ctx.close();
   }
 });
+
+test("Conf96 M1: failed GET /changes after Context doc save keeps marking locked until Retry succeeds", { timeout: 60_000 }, async () => {
+  let room = makeRoom();
+  let serverMarks = { cards: {}, questions: {} };
+  let docSaved = false;
+  let refreshAttempt = 0;
+  const patchStatuses = [];
+
+  const makeInitialChanges = () => ({
+    ...makeModelChanges(serverMarks),
+    sourceRevision: "rev-initial",
+    final: true,
+  });
+  const makeFreshChanges = () => {
+    const next = makeModelChanges(serverMarks);
+    next.generatedAt = "2026-12-26T22:25:00.000Z";
+    next.sourceRevision = "rev-with-doc";
+    next.cards[0].change = "Fresh card after Retry succeeded.";
+    next.cards[0].fingerprint = "fp-card-camp-doc-retry";
+    next.final = true;
+    return next;
+  };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const method = req.method();
+      if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+        const { rounds, ...rest } = room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+        return route.fulfill({ json: { ok: true, room } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/docs` && method === "POST") {
+        const body = JSON.parse(req.postData() || "{}");
+        const doc = {
+          id: "doc-m1-retry",
+          name: body.name,
+          text: body.text,
+          chars: String(body.text ?? "").length,
+          addedAt: "2026-12-26T22:21:00.000Z",
+          enabled: true,
+          pinned: false,
+          sentInRound: null,
+        };
+        room = { ...room, docs: [...room.docs, doc] };
+        docSaved = true;
+        return route.fulfill({ json: { ok: true, room, doc } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+        if (!docSaved) {
+          return route.fulfill({ json: { ok: true, generating: false, needsGenerate: false, changes: makeInitialChanges() } });
+        }
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          return route.fulfill({ status: 503, json: { ok: false, error: "Temporary changes outage" } });
+        }
+        return route.fulfill({ json: { ok: true, generating: false, needsGenerate: false, changes: makeFreshChanges() } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (body.fingerprint !== "fp-card-camp-doc-retry") {
+          patchStatuses.push(409);
+          return route.fulfill({ status: 409, json: { ok: false, error: "Stale card mark", changes: makeFreshChanges() } });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        patchStatuses.push(200);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.getByTestId("conf-mark-keep").waitFor();
+
+    // Save a doc in Context -> GET /changes returns 503.
+    await page.getByTestId("conf-context-toggle").click();
+    await page.getByLabel("Document name").fill("Outage Note.md");
+    await page.getByLabel("Document text").fill("Fresh doc text while GET /changes returns 503.");
+    await page.getByRole("button", { name: "Add doc" }).click();
+
+    await page.getByTestId("conf-changes-error").waitFor();
+    const errorText = await page.getByTestId("conf-changes-error").innerText();
+    assert.match(errorText, /Temporary changes outage/);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "Making cards must not stay stuck on 503");
+    assert.equal(await campCard.getByTestId("conf-mark-keep").count(), 0, "stale Keep control must stay locked/hidden on 503");
+    assert.equal(await campCard.getByTestId("conf-mark-talk").count(), 0);
+    assert.equal(await campCard.getByTestId("conf-mark-cut").count(), 0);
+    assert.equal(await campCard.getByTestId("conf-card-note").count(), 0);
+    assert.equal(await page.getByTestId("conf-question-answer").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-room-note").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-retry").count(), 1);
+    assert.deepEqual(patchStatuses, []);
+
+    // Retry succeeds -> fresh cards load, marking re-enables, Keep sends fresh fingerprint (200, no 409).
+    await page.getByTestId("conf-changes-retry").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Fresh card after Retry succeeded."));
+    await campCard.getByTestId("conf-mark-keep").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+    assert.deepEqual(patchStatuses, [200]);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf96 L1: POST /changes/generate HTTP 500 clears Making cards, displays error, and keeps Retry available", { timeout: 60_000 }, async () => {
+  const room = makeRoom();
+  let generateAttempt = 0;
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const method = req.method();
+      if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+        const { rounds, ...rest } = room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+        return route.fulfill({ json: { ok: true, room } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+        return route.fulfill({
+          json: {
+            ok: true,
+            generating: false,
+            needsGenerate: true,
+            changes: { ...makeFallbackChanges(), final: false },
+          },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+        generateAttempt += 1;
+        if (generateAttempt === 1) {
+          return route.fulfill({ status: 500, json: { ok: false, error: "Extractor crashed on server" } });
+        }
+        return route.fulfill({ json: { ok: true, changes: { ...makeModelChanges(), final: true } } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-error").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "Making cards must clear after HTTP 500");
+    assert.match(await page.getByTestId("conf-changes-error").innerText(), /Extractor crashed on server/);
+    assert.equal(await page.getByTestId("conf-changes-retry").count(), 1, "Retry button must stay visible after HTTP 500");
+    assert.equal(generateAttempt, 1);
+
+    // Retry re-runs extraction and clears the error banner.
+    await page.getByTestId("conf-changes-retry").click();
+    await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    assert.equal(generateAttempt, 2);
+  } finally {
+    await ctx.close();
+  }
+});

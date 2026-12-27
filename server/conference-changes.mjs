@@ -1206,11 +1206,17 @@ function latestRoundId(room) {
   return typeof latest?.roundId === "string" && latest.roundId ? latest.roundId : null;
 }
 
+export const TERMINAL_ROUND_STATUSES = new Set(["done", "stopped", "interrupted", "error"]);
+
 function latestCompletedRound(room) {
   const rounds = Array.isArray(room?.rounds) ? room.rounds : [];
   for (let i = rounds.length - 1; i >= 0; i--) {
     const r = rounds[i];
-    if (Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim())) {
+    if (
+      TERMINAL_ROUND_STATUSES.has(r?.status)
+      && Array.isArray(r?.replies)
+      && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim())
+    ) {
       return r;
     }
   }

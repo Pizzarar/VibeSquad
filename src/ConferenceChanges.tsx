@@ -496,14 +496,20 @@ function isRecoverableGenerateError(err: unknown): boolean {
   return err instanceof TypeError || err instanceof SyntaxError;
 }
 
+const TERMINAL_ROUND_STATUSES = new Set(["done", "stopped", "interrupted", "error"]);
+
+function hasOkReplyText(round: Room["rounds"][number] | null | undefined): boolean {
+  return Boolean(
+    Array.isArray(round?.replies)
+    && round.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim().length > 0),
+  );
+}
+
 function latestCompletedRoundForChanges(roomRounds: Room["rounds"]) {
   const rounds = Array.isArray(roomRounds) ? roomRounds : [];
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     const r = rounds[i];
-    if (
-      r?.status === "done"
-      || (Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))
-    ) {
+    if (r?.status === "done" || (TERMINAL_ROUND_STATUSES.has(r?.status ?? "") && hasOkReplyText(r))) {
       return r;
     }
   }
@@ -543,7 +549,7 @@ function hasExtractableRoomContent(room: Room): boolean {
     return true;
   }
   return Array.isArray(room.rounds) && room.rounds.some(r =>
-    Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim().length > 0),
+    TERMINAL_ROUND_STATUSES.has(r?.status ?? "") && hasOkReplyText(r),
   );
 }
 
@@ -597,9 +603,14 @@ export function ConferenceChanges({
     () => roomSourceInputsKey(room.rounds, room.slate, room.docs, room.pendingImages),
     [room.rounds, room.slate, room.docs, room.pendingImages],
   );
+  const [loadedSourceRoomId, setLoadedSourceRoomId] = useState<string | null>(null);
+  const [loadedSourceInputsKey, setLoadedSourceInputsKey] = useState<string | null>(null);
   const prevRoomIdRef = useRef(room.id);
   const prevSourceInputsKeyRef = useRef(sourceInputsKey);
+  const sourceInputsKeyRef = useRef(sourceInputsKey);
+  sourceInputsKeyRef.current = sourceInputsKey;
   const isSourceInputChange = prevRoomIdRef.current === room.id && prevSourceInputsKeyRef.current !== sourceInputsKey;
+  const isSourceStale = loadedSourceRoomId !== room.id || loadedSourceInputsKey !== sourceInputsKey;
 
   const syncInFlightCount = (roomId = roomIdRef.current): number => {
     let total = 0;
@@ -971,9 +982,9 @@ export function ConferenceChanges({
   const questions = changes?.questions ?? [];
   const isFallback = changes?.source === "fallback";
   const hasRoomContent = hasExtractableRoomContent(room);
-  const isEmptyRoom = Boolean(changes && !loading && !generating && !isSourceInputChange && !loadError && !hasRoomContent && cards.length === 0 && questions.length === 0);
+  const isEmptyRoom = Boolean(changes && !loading && !generating && !isSourceInputChange && !isSourceStale && !loadError && !hasRoomContent && cards.length === 0 && questions.length === 0);
   const isGenerating = generating || isSourceInputChange || (changes?.final === false && !loadError);
-  const editsAllowed = Boolean(changes && !loading && !generating && !isSourceInputChange && changes.final !== false && !isEmptyRoom);
+  const editsAllowed = Boolean(changes && !loading && !generating && !isSourceInputChange && !isSourceStale && changes.final !== false && !isEmptyRoom);
   const editsLocked = locked || !editsAllowed;
 
   function scheduleTextPatch(fieldKey: string, _value: string, patch: SaveChangeMarksInput) {
@@ -1121,8 +1132,16 @@ export function ConferenceChanges({
     if (!pollActive) return;
     const abort = new AbortController();
     const activeRoomId = room.id;
+    const pollSourceInputsKey = sourceInputsKeyRef.current;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let pollAttempts = 0;
+
+    const markSourceLoaded = (loadedRoomId: string, loadedKey: string) => {
+      if (loadedRoomId === roomIdRef.current && loadedKey === sourceInputsKeyRef.current) {
+        setLoadedSourceRoomId(loadedRoomId);
+        setLoadedSourceInputsKey(loadedKey);
+      }
+    };
 
     const schedulePoll = () => {
       if (abort.signal.aborted || pollAttempts >= POLL_MAX_ATTEMPTS) {
@@ -1139,6 +1158,7 @@ export function ConferenceChanges({
           .then(pollRes => {
             if (abort.signal.aborted) return;
             applyServerState(pollRes.changes, undefined, { preserveConflictDrafts: true });
+            markSourceLoaded(activeRoomId, pollSourceInputsKey);
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
@@ -1156,6 +1176,7 @@ export function ConferenceChanges({
                   if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
                   recoveryPollRef.current = false;
                   applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+                  markSourceLoaded(activeRoomId, pollSourceInputsKey);
                   if (genRes.changes.final === false) {
                     setGenerating(true);
                     setPollActive(true);
@@ -1171,6 +1192,7 @@ export function ConferenceChanges({
                     setPollActive(true);
                     return;
                   }
+                  setLoadError(err instanceof Error ? err.message : String(err));
                   setGenerating(false);
                 });
             } else {
@@ -1205,6 +1227,7 @@ export function ConferenceChanges({
   useEffect(() => {
     const abort = new AbortController();
     const activeRoomId = room.id;
+    const requestSourceInputsKey = sourceInputsKey;
     const isSourceReload = prevRoomIdRef.current === activeRoomId && prevSourceInputsKeyRef.current !== sourceInputsKey;
     prevRoomIdRef.current = activeRoomId;
     prevSourceInputsKeyRef.current = sourceInputsKey;
@@ -1224,6 +1247,10 @@ export function ConferenceChanges({
       .then(res => {
         if (!res || abort.signal.aborted) return;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
+          setLoadedSourceRoomId(activeRoomId);
+          setLoadedSourceInputsKey(requestSourceInputsKey);
+        }
         setLoading(false);
 
         if (res.generating) {
@@ -1236,6 +1263,10 @@ export function ConferenceChanges({
               if (abort.signal.aborted) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              if (requestSourceInputsKey === sourceInputsKeyRef.current) {
+                setLoadedSourceRoomId(activeRoomId);
+                setLoadedSourceInputsKey(requestSourceInputsKey);
+              }
               if (genRes.changes.final === false) {
                 setGenerating(true);
                 setPollActive(true);
@@ -1251,6 +1282,7 @@ export function ConferenceChanges({
                 setPollActive(true);
                 return;
               }
+              setLoadError(err instanceof Error ? err.message : String(err));
               setGenerating(false);
             });
         } else {
@@ -1278,12 +1310,17 @@ export function ConferenceChanges({
     const abort = new AbortController();
     retryAbortRef.current = abort;
     const activeRoomId = roomIdRef.current;
+    const requestSourceInputsKey = sourceInputsKeyRef.current;
     setLoading(true);
     setLoadError("");
     void conference.getChanges(activeRoomId, abort.signal)
       .then(res => {
         if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
+          setLoadedSourceRoomId(activeRoomId);
+          setLoadedSourceInputsKey(requestSourceInputsKey);
+        }
         setLoading(false);
         if (res.generating) {
           setGenerating(true);
@@ -1295,6 +1332,10 @@ export function ConferenceChanges({
               if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              if (requestSourceInputsKey === sourceInputsKeyRef.current) {
+                setLoadedSourceRoomId(activeRoomId);
+                setLoadedSourceInputsKey(requestSourceInputsKey);
+              }
               if (genRes.changes.final === false) {
                 setGenerating(true);
                 setPollActive(true);
@@ -1323,6 +1364,7 @@ export function ConferenceChanges({
         if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
         setLoadError(err instanceof Error ? err.message : String(err));
         setLoading(false);
+        setGenerating(false);
       });
   }
 
@@ -1331,11 +1373,16 @@ export function ConferenceChanges({
     setGenerating(true);
     setLoadError("");
     const activeRoomId = roomIdRef.current;
+    const requestSourceInputsKey = sourceInputsKeyRef.current;
     void conference.generateChanges(activeRoomId)
       .then(res => {
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         recoveryPollRef.current = false;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
+          setLoadedSourceRoomId(activeRoomId);
+          setLoadedSourceInputsKey(requestSourceInputsKey);
+        }
         if (res.changes.final === false) {
           setGenerating(true);
           setPollActive(true);
@@ -1430,7 +1477,7 @@ export function ConferenceChanges({
           <p className="cc-subtitle">
             {isGenerating
               ? "Making cards from the room’s outcome and docs. Read-only until they finish."
-              : loadError && changes?.final === false
+              : loadError && (changes?.final === false || isSourceStale)
                 ? "Couldn’t check card status. Read-only until cards finish loading — click Retry."
                 : isEmptyRoom
                   ? "Nothing to compare yet — run a round or add a Slate or doc in the Room view."

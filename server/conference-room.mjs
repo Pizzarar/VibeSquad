@@ -20,6 +20,7 @@ import {
   hasStructuredSourceContent,
   mergeChangeMarks,
   normalizeMarks,
+  TERMINAL_ROUND_STATUSES,
   withCardFingerprints,
 } from "./conference-changes.mjs";
 import {
@@ -531,7 +532,12 @@ export function createConferenceRoom(opts = {}) {
     const rounds = Array.isArray(room?.rounds) ? room.rounds : [];
     for (let i = rounds.length - 1; i >= 0; i--) {
       const r = rounds[i];
-      if (r?.status === "done" || (Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))) {
+      if (
+        r?.status === "done"
+        || (TERMINAL_ROUND_STATUSES.has(r?.status)
+          && Array.isArray(r?.replies)
+          && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))
+      ) {
         return r;
       }
     }

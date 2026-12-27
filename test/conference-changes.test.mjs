@@ -3379,3 +3379,123 @@ test("Conf89 M2: removing a staged image mid-extraction changes sourceRevision a
   });
   assert.equal(imgRes.status, 404);
 });
+
+test("Conf96 M2: running rounds with ok replies do not change sourceRevision or trigger extraction until terminal", async () => {
+  const room = await service.create({
+    title: "Running Round Gate",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Initial baseline plan",
+  });
+  const initialState = service.getChanges(room.id);
+  const initialRev = initialState.changes.sourceRevision;
+  const generated = await service.generateChanges(room.id);
+  assert.equal(generated.sourceRevision, initialRev);
+  assert.equal(generated.final, true);
+
+  // Save a running round with 1 ok reply directly into the room store.
+  const file = join(opts.baseHome, "conference-rooms.json");
+  const mutateRooms = fn => {
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    fn(data.rooms.find(r => r.id === room.id));
+    writeFileSync(file, JSON.stringify(data, null, 2));
+  };
+
+  mutateRooms(r => {
+    r.rounds.push({
+      roundId: "r-running-1",
+      ts: "2026-12-27T01:00:00.000Z",
+      owner: "Pitch round 1",
+      status: "running",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "RUNNING_ONLY_REPLY_ONE" }],
+    });
+  });
+
+  const runningOne = service.getChanges(room.id);
+  assert.equal(runningOne.changes.sourceRevision, initialRev, "running round with 1 ok reply must not change sourceRevision");
+  assert.equal(runningOne.changes.sourceRoundId, null);
+  assert.notEqual(runningOne.needsGenerate, true, "running round must not trigger needsGenerate");
+  assert.equal(runningOne.changes.final, true);
+  assert.doesNotMatch(buildChangesPacket(stored()[0]), /RUNNING_ONLY_REPLY_ONE/);
+
+  // Adding a second ok reply while still running still must not shift sourceRevision or trigger extraction.
+  mutateRooms(r => {
+    r.rounds[0].replies.push({ seatIndex: 1, seat: seatB, status: "ok", text: "RUNNING_ONLY_REPLY_TWO" });
+  });
+  const runningTwo = service.getChanges(room.id);
+  assert.equal(runningTwo.changes.sourceRevision, initialRev, "running round with 2 ok replies must not change sourceRevision");
+  assert.notEqual(runningTwo.needsGenerate, true);
+  assert.doesNotMatch(buildChangesPacket(stored()[0]), /RUNNING_ONLY_REPLY_TWO/);
+
+  // Transitioning the round to "done" updates sourceRevision once and requests extraction once.
+  mutateRooms(r => {
+    r.rounds[0].status = "done";
+    r.rounds[0].completedAt = "2026-12-27T01:02:00.000Z";
+  });
+  const doneState = service.getChanges(room.id);
+  assert.notEqual(doneState.changes.sourceRevision, initialRev, "done round must advance sourceRevision");
+  assert.equal(doneState.changes.sourceRoundId, "r-running-1");
+  assert.equal(doneState.needsGenerate, true, "done round must trigger needsGenerate");
+  assert.equal(doneState.changes.final, false);
+  assert.match(buildChangesPacket(stored()[0]), /Completed round replies \(excerpts\):/);
+  assert.match(buildChangesPacket(stored()[0]), /Sonnet: RUNNING_ONLY_/);
+  assert.match(buildChangesPacket(stored()[0]), /Sol: RUNNING_ONLY_REPLY_TWO/);
+
+  // Also verify live relay invokes extractor only ONCE (after the final seat marks the round done).
+  let extractCalls = 0;
+  const extractSnapshots = [];
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-m2-live-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => ({
+      ok: true,
+      text: `${seat.label} pitch reply`,
+    }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      const onDisk = JSON.parse(readFileSync(join(liveOpts.baseHome, "conference-rooms.json"), "utf8")).rooms[0];
+      extractSnapshots.push(onDisk.rounds.at(-1)?.status);
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: "Terminal round card",
+          today: "Not stated",
+          change: "Ship after round completes.",
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const liveRoom = await liveService.create({ title: "Live Relay Gate", squad: "efi", lineup });
+  await liveService.round(liveRoom.id, { message: "Go" });
+  // Give the detached fire-and-forget generateChanges promise a moment to settle.
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "automatic extraction must run exactly once after the round finishes");
+  assert.deepEqual(extractSnapshots, ["done"]);
+  const liveDone = liveService.getChanges(liveRoom.id);
+  assert.equal(liveDone.changes.final, true);
+  assert.equal(liveDone.changes.sourceRoundId, liveService.get(liveRoom.id).rounds[0].roundId);
+
+  // Verify terminal "stopped" round with an ok reply also becomes the latest completed round.
+  const stoppedRoom = await service.create({ title: "Stopped Round", squad: "efi", lineup });
+  const stoppedBefore = service.getChanges(stoppedRoom.id);
+  assert.equal(stoppedBefore.needsGenerate, false);
+  mutateRooms(() => {});
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const target = data.rooms.find(r => r.id === stoppedRoom.id);
+  target.rounds.push({
+    roundId: "r-stopped-1",
+    ts: "2026-12-27T01:05:00.000Z",
+    owner: "Stopped pitch",
+    status: "stopped",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "STOPPED_WITH_REPLY" }],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+  const stoppedAfter = service.getChanges(stoppedRoom.id);
+  assert.equal(stoppedAfter.changes.sourceRoundId, "r-stopped-1");
+  assert.equal(stoppedAfter.needsGenerate, true);
+});
