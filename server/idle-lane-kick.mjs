@@ -20,7 +20,7 @@ import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolv
 import { isHubLane } from "./lane-pure.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { watchesPath } from "./watch-sets.mjs";
-import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
+import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext, safeSegment } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { capKin, normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
@@ -91,10 +91,31 @@ export function openPlanBlocks(briefText) {
   if (fl) text = text.slice(fl.index + fl[0].length).split(/^##[ \t]/m)[0];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*[-*]\s*\**([A-Z]{1,3}\d+[a-z]?)\b/.exec(line);
-    if (!m || /\bPASS\b/.test(line) || !/\b(todo|open|pending|not started|queued|running|in progress)\b/i.test(line)) continue;
+    if (!m || /\bPASS\b/.test(line)) continue;
+    // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
+    // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
+    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);
+    if (!first?.[2]) continue;
     out.push(`plan block ${m[1]}`);
   }
   return out;
+}
+
+/** idea-2871: agents still turning that this lane's lead owns: spawned by the target (any worker role; digest agents are filtered out
+ * earlier) or labelled with this lane's team and lane, whoever the parent is. Team and lane compare as findOpenWorkersForLead does
+ * (safeSegment, lower case). A worker with no team label counts only through its parent: the same lane name can exist in another
+ * squad. Status decides, so an errored or finished one never hides an idle lane. */
+export function runningLaneWorkers(agents, target, teamId, laneId) {
+  const norm = (x) => safeSegment(x).toLowerCase();
+  return (agents ?? []).filter((a) => {
+    if (!a || a.id === target.id || a.archivedAt || isDigestAgent(a)) return false;
+    if (effectiveAgentRole(a) !== "worker" || !BUSY.has(String(a.status ?? "").toLowerCase())) return false;
+    const l = a.labels ?? {};
+    if ((l["vs.parent"] || a.parentAgentId) === target.id) return true;
+    const blank = (x) => !String(x ?? "").trim();
+    const aLane = blank(l.lane) ? l.lead : l.lane;
+    return !blank(aLane) && !blank(l.team) && norm(l.team) === norm(teamId) && norm(aLane) === norm(laneId);
+  });
 }
 
 /** Tail of one file (last LOG_TAIL_BYTES), async. */
@@ -730,7 +751,7 @@ export function createIdleLaneKick({
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
       episode.set(k, ep);
       // A Reject restores context only. It can coexist with running WF1 workers.
-      const busyWorkers = findOpenWorkersForLead(agents.filter((a) => a.id !== target.id), target, lane.teamId, lane.laneId).some((w) => BUSY.has(String(w.status ?? "").toLowerCase()));
+      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId).length > 0;
       if (busyWorkers || (target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS)) {
         laneWorkAt.set(k, t0);
         endRun(k);

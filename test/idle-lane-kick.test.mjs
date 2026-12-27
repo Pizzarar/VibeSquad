@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
@@ -574,4 +574,96 @@ test("idea-2609: idle-lane-kick reads scheduler state once per tick across multi
   t += 11 * MIN;
   assert.deepEqual(await kick.tick(), []);
   assert.equal(reads, 2, "expected 1 fresh read on the next tick even when state.json is corrupt");
+});
+
+test("openPlanBlocks (idea-1233): a LANDED/DONE/MERGED line and a hyphenated board-open token are not open blocks", () => {
+  const md = [
+    "- M1 LANDED abc123 board-open -> raid_prep fix",
+    "- M2 DONE: was open",
+    "- M3 merged, todo cleanup",
+    "- M4 board-open -> raid_prep fix",
+    "- M5 reopen path",
+    "- M6 still open",
+    "- M7 not-started",
+  ].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block M6"]);
+});
+
+test("openPlanBlocks (idea-1233): the first state word after the block id decides", () => {
+  const md = [
+    "- M1 LANDED abc123 board-open -> raid_prep fix",
+    "- M2 open: update docs once X landed",
+    "- M3 not done, still running",
+    "- M4 queued after X merged",
+    "- M5 not merged yet, open",
+    "- M6 not landed, todo",
+    "- M7 open until the tests pass",
+  ].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block M2", "plan block M3", "plan block M4", "plan block M5", "plan block M6", "plan block M7"]);
+});
+
+for (const [name, worker] of [
+  ["a Review spawned by the lead with no lane labels", { id: "R", labels: { role: "review", "vs.parent": "L" }, status: "running" }],
+  ["a worker from the lead's predecessor, tagged with this lane", { id: "W", labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "OLD" }, status: "running" }],
+]) {
+  test(`idea-2871: ${name} keeps the lane from going idle`, async () => {
+    const s = setup({ agents: [ag("L", "lead", "bug"), worker] });
+    await s.kick.tick();
+    s.advance(30 * MIN);
+    await s.kick.tick();
+    assert.equal(s.sent.length, 0);
+  });
+}
+
+test("idea-2871: a worker labelled with a lane's code does not hold the lane", async () => {
+  const teams = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug-chaser", code: "bug" }] }];
+  const worker = { id: "W", labels: { role: "worker", team: "vs", lane: "bug" }, status: "running" };
+  const s = setup({ deps: { teams: () => teams }, agents: [ag("L", "lead", "bug-chaser"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});
+
+test("idea-2871: team and lane labels with stray whitespace still hold their lane", async () => {
+  const teams = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug-chaser" }] }];
+  const worker = { id: "W", labels: { role: "worker", team: " vs ", lane: " bug-chaser " }, status: "running" };
+  const s = setup({ deps: { teams: () => teams }, agents: [ag("L", "lead", "bug-chaser"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 0);
+});
+
+test("idea-2871: a lane-labelled worker with no team does not hide another squad's lane of that name", async () => {
+  const worker = { id: "W", labels: { role: "worker", lane: "bug" }, status: "running" };
+  const s = setup({ agents: [ag("L", "lead", "bug"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});
+
+test("idea-2871: an errored or finished worker does not hide an idle lane", async () => {
+  const done = (id, status) => ({ id, labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "L" }, status });
+  const s = setup({ agents: [ag("L", "lead", "bug"), done("W1", "error"), done("W2", "idle"), done("W3", "closed")] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});
+
+test("openPlanBlocks (idea-1233): 'not yet landed/merged/done' is no state word", () => {
+  const md = ["- N1 not yet landed, still running", "- N2 not yet merged todo", "- N3 not yet done; open"].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block N1", "plan block N2", "plan block N3"]);
+});
+
+test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label counts as no label", async () => {
+  const { safeSegment } = await import("../server/lead-handoff.mjs");
+  const mk = (labels) => ({ id: "w1", role: "worker", status: "running", labels });
+  const target = { id: "lead1" };
+  const blankTeam = safeSegment("   ");
+  assert.equal(runningLaneWorkers([mk({ team: "   ", lane: "solid" })], target, blankTeam, "solid").length, 0);
+  assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
+  assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
 });

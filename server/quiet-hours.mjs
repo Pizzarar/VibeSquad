@@ -133,21 +133,23 @@ export function quietHoursSwitchedOff(processEnv = process.env) {
   return ["off", "0", "false"].includes(String(processEnv?.VS_QUIET_HOURS ?? "").trim().toLowerCase());
 }
 
-const warned = new Set();
+const warned = new Map(); // config file -> the warning already logged for it (one entry per file, so it cannot grow past the files read)
 /**
  * The refusal text for a spawn from `squad` now, or "" when allowed. `exempt` is the caller check (owner, hub, lead
  * spawn) done by the caller. An unreadable config warns once per distinct message and allows (fail open).
  */
 export function quietHoursRefusal({ squad = "", exempt = false, nowMs = Date.now(), env = process.env, file, warn = (m) => console.warn(m), processEnv = process.env } = {}) {
   if (exempt || quietHoursSwitchedOff(processEnv)) return "";
+  const key = file ?? settingsFile(env);
   const { config, warning } = readQuietHoursConfig({ env, ...(file ? { file } : {}) });
   if (!config) {
-    if (warning && !warned.has(warning)) {
-      warned.add(warning);
+    if (warning && warned.get(key) !== warning) {
+      warned.set(key, warning);
       try { warn(warning); } catch { /* a warning never blocks a spawn */ }
     }
     return "";
   }
+  warned.delete(key); // a good read of this file ends its problem: the same breakage later is reported again (idea-2247)
   if (!quietHoursActive(config, nowMs).active) return "";
   if (config.exemptSquads.includes(String(squad ?? "").trim().toLowerCase())) return "";
   return quietHoursText(config, { squad, nowMs });
