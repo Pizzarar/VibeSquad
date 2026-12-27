@@ -2841,11 +2841,16 @@ test("idea-673: a control abort ends the idle wait at once: nothing stopped, no 
     assert.equal(existsSync(path.join(w.configDir, "server.restarting")), false, "marker cleared");
     // rn-01a55ab3f1bf minor: the 'finished' write in finally keeps the abort's nonce, so vs restart abort's ack poll (500 ms,
     // long after finally ran) still sees its own abort read instead of a false "left its idle wait" alarm.
-    const { PROGRESS_FILE } = await import("../scripts/restart-runtime.mjs");
+    const { PROGRESS_FILE, CONTROL_ACK_FILE } = await import("../scripts/restart-runtime.mjs");
     const p = JSON.parse(readFileSync(path.join(w.outDir, PROGRESS_FILE), "utf8"));
     assert.equal(p.phase, "finished");
     assert.equal(p.control?.nonce, "n1");
     assert.equal(p.control?.kind, "abort");
+    const ack = JSON.parse(readFileSync(path.join(w.outDir, CONTROL_ACK_FILE), "utf8"));
+    assert.equal(ack.pid, process.pid);
+    assert.equal(ack.nonce, "n1");
+    assert.equal(ack.kind, "abort");
+    assert.equal(ack.by, "owner");
   } finally { await w.cleanup(); }
 });
 

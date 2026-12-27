@@ -344,12 +344,18 @@ test('idea-653: vs restart status shows the firing script\'s phase, wait deadlin
 
 // ---- idea-673: vs restart extend; abort reaches a waiting script; the drain hook stops lagging an abort ----
 const OWNER = { hasOwnerProof: () => true, teams: [{ id: 'vibesquad', name: 'VibeSquad', hub: 'vibesquad', lanes: [{ id: 'vibesquad' }] }] };
-async function vsRestart(home, args, opts = {}) {
+async function vsRestartRc(home, args, opts = {}) {
   const { commandRestartRequest } = await import('../cli/vs.mjs');
   const out = [];
   const orig = process.stdout.write.bind(process.stdout);
   process.stdout.write = (c) => { out.push(String(c)); return true; };
-  try { await commandRestartRequest({ _: args, ...(opts.flags ?? {}) }, { env: { VIBESQUAD_HOME: home }, ...OWNER, now: () => FIRED + 60_000, ackMs: 0, ...opts }); return out.join(''); } finally { process.stdout.write = orig; }
+  try {
+    const code = await commandRestartRequest({ _: args, ...(opts.flags ?? {}) }, { env: { VIBESQUAD_HOME: home }, ...OWNER, now: () => FIRED + 60_000, ackMs: 0, ...opts });
+    return { code, out: out.join('') };
+  } finally { process.stdout.write = orig; }
+}
+async function vsRestart(home, args, opts = {}) {
+  return (await vsRestartRc(home, args, opts)).out;
 }
 const setState = (home, patch) => { const f = path.join(home, 'restart-request.json'); const doc = JSON.parse(readFileSync(f, 'utf8')); Object.assign(doc.current, patch); writeFileSync(f, JSON.stringify(doc)); };
 const CONTROL = 'vs-restart-control.json';
@@ -435,9 +441,11 @@ test('idea-673: vs restart extend / abort on a firing request write the control 
   // acknowledged: the script read it (its nonce in progress) and the CLI says the new deadline
   const acked = await vsRestart(home, ['extend', '5'], { ackMs: 2000, sleep: async () => { const n = readControl(home).nonce; writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: '2026-11-23T16:40:05.000Z', control: { nonce: n } }); } });
   assert.match(acked, /now waits for runner idle until 2026-11-23T16:40:05.000Z \(rr-test-0001\)/);
-  const ab = await vsRestart(home, ['abort'], { flags: { reason: 'wrong tip' } });
+  const ab = await vsRestartRc(home, ['abort'], { flags: { reason: 'wrong tip' } });
   assert.deepEqual(readControl(home).abort, { reason: 'wrong tip' });
-  assert.match(ab, /abort written for vs restart pid/);
+  assert.equal(ab.code, 1, 'unacknowledged abort must exit non-zero');
+  assert.match(ab.out, /could not confirm cancel; restart may still run/);
+  assert.doesNotMatch(ab.out, /stops nothing/);
   assert.equal(readRestartRequest(home).state, 'firing', 'the request ends when the script\'s result lands, not before');
   writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'restarting' });
   await assert.rejects(vsRestart(home, ['abort']), /past its idle wait \(restarting\); a stop or relaunch is never cut halfway/);
@@ -457,8 +465,25 @@ test('idea-673 (rn-01a55ab3f1bf minor): vs restart abort reports the abort when 
   const out = await vsRestart(home, ['abort'], { ackMs: 2000, sleep: finished(true) });
   assert.match(out, /aborted in its idle wait: nothing was stopped; rr-test-0001 ends as aborted/);
   writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: new Date(FIRED + 600_000).toISOString() });
-  const lost = await vsRestart(home, ['abort'], { ackMs: 2000, sleep: finished(false) });
-  assert.match(lost, /left its idle wait before reading the abort \(finished\)/, 'without the nonce (the pre-fix finally) it reads as missed');
+  const lost = await vsRestartRc(home, ['abort'], { ackMs: 2000, sleep: finished(false) });
+  assert.equal(lost.code, 1, 'left idle wait without ack must exit non-zero');
+  assert.match(lost.out, /left its idle wait before reading the abort \(finished\)/, 'without the nonce (the pre-fix finally) it reads as missed');
+  assert.match(lost.out, /could not confirm cancel; restart may still run/);
+  // H1 (idea-4011): positive ack marker confirms cancel even if progress stayed stale 'waiting'; stale progress alone never succeeds.
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: new Date(FIRED + 600_000).toISOString() });
+  const staleNoAck = await vsRestartRc(home, ['abort'], { ackMs: 500, sleep: async () => {} });
+  assert.equal(staleNoAck.code, 1);
+  assert.match(staleNoAck.out, /could not confirm cancel; restart may still run/);
+  assert.doesNotMatch(staleNoAck.out, /stops nothing/);
+  const ackMarker = await vsRestartRc(home, ['abort'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const n = readControl(home).nonce;
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: n, kind: 'abort', by: 'owner', at: new Date(FIRED + 61_000).toISOString() }));
+    },
+  });
+  assert.equal(ackMarker.code, 0);
+  assert.match(ackMarker.out, /aborted in its idle wait: nothing was stopped/);
 });
 
 test('idea-673: with no open request, abort/extend reach a direct vs restart still waiting; with none waiting the old error stands', async () => {

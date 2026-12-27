@@ -4728,11 +4728,16 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
       let res;
       try { res = await scriptControl({ kind: "abort", reason: flags.reason ?? "", req: e.req ?? null }); } catch (e2) { throw e.code === "NONE" ? e : e2; } // no request and no waiting script: the old error
       const p = res.ack.progress;
-      process.stdout.write(res.ack.acked && p?.control?.nonce === res.ctl.nonce
-        ? `vs restart (pid ${res.ctl.pid}) aborted in its idle wait: nothing was stopped${e.req ? `; ${e.req.id} ends as aborted on the server's next tick` : ""}.\n`
-        : res.ack.acked ? `vs restart (pid ${res.ctl.pid}) left its idle wait before reading the abort (${p?.phase ?? "exited"}); see vs restart status.\n`
-          : `abort written for vs restart pid ${res.ctl.pid}; it reads it on its next 2 s poll and stops nothing (vs restart status).\n`);
-      return 0;
+      if (res.ack.confirmed) {
+        process.stdout.write(`vs restart (pid ${res.ctl.pid}) aborted in its idle wait: nothing was stopped${e.req ? `; ${e.req.id} ends as aborted on the server's next tick` : ""}.\n`);
+        return 0;
+      }
+      if (p && p.pid === res.ctl.pid && p.phase !== "waiting") {
+        process.stdout.write(`vs restart (pid ${res.ctl.pid}) left its idle wait before reading the abort (${p.phase}); could not confirm cancel; restart may still run (see vs restart status).\n`);
+        return 1;
+      }
+      process.stdout.write(`vs restart (pid ${res.ctl.pid}): could not confirm cancel; restart may still run (abort control written, no acknowledgment received; see vs restart status).\n`);
+      return 1;
     }
     process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;

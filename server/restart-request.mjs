@@ -498,6 +498,8 @@ export function readScriptProgress(home, { alive = pidAlive } = {}) {
 
 /** scripts/restart-runtime.mjs CONTROL_FILE: read on each poll of its idle wait, for its own pid only. */
 export const CONTROL_FILE = "vs-restart-control.json";
+/** scripts/restart-runtime.mjs CONTROL_ACK_FILE: positive ack written when the helper consumes a control before the point of no return. */
+export const CONTROL_ACK_FILE = "vs-restart-control-ack.json";
 /**
  * scripts/restart-runtime.mjs EXTEND_MAX_MS: how far after the script's start its wait may be pushed. Anchored to the start
  * (not now), so repeated extends stay well under FIRING_TIMEOUT_MS from the fire and the request never times out on a script
@@ -529,14 +531,30 @@ export function controlWaitingScript(home, { kind, by = "owner", minutes, reason
     if (!(rec.extendUntil > from)) throw new Error(`vs restart extend: the vs restart script (pid ${p.pid}) already waits to ${p.waitDeadline ?? "?"}, the ${SCRIPT_EXTEND_MAX_MS / 60_000} min cap from its start ${iso(cap - SCRIPT_EXTEND_MAX_MS)}.`);
   }
   writeFileAtomic(path.join(vsHomeOf(home), CONTROL_FILE), JSON.stringify(rec));
-  return { pid: p.pid, nonce, ...(rec.extendUntil ? { extendUntil: rec.extendUntil } : {}) };
+  return { pid: p.pid, nonce, kind, ...(rec.extendUntil ? { extendUntil: rec.extendUntil } : {}) };
 }
 
-/** idea-673: whether the script read a control (its nonce in progress), moved past the wait, or exited. */
+/** Read the helper's positive control acknowledgment marker (written when it reads a control before leaving idle wait). */
+export function readControlAck(home) {
+  try {
+    const a = JSON.parse(fs.readFileSync(path.join(vsHomeOf(home), CONTROL_ACK_FILE), "utf8"));
+    return a && typeof a === "object" && Number.isInteger(a.pid) && typeof a.nonce === "string" ? a : null;
+  } catch { return null; }
+}
+
+/**
+ * idea-673: whether the script acknowledged a control (`confirmed: true` only when the helper wrote the matching nonce
+ * in CONTROL_ACK_FILE or progress.control), or moved past the wait / exited (`acked: true, confirmed: false`).
+ */
 export function controlAcked(home, ctl, { alive = pidAlive } = {}) {
   const p = readScriptProgress(home, { alive });
-  if (!p || p.pid !== ctl.pid) return { acked: true, progress: p };
-  return { acked: p.control?.nonce === ctl.nonce || !p.alive || p.phase !== "waiting", progress: p };
+  const ackRec = readControlAck(home);
+  const kindOk = (k) => !ctl.kind || !k || k === ctl.kind;
+  const ackMatches = Boolean(ackRec && ackRec.pid === ctl.pid && ackRec.nonce === ctl.nonce && kindOk(ackRec.kind));
+  const progMatches = Boolean(p && p.pid === ctl.pid && p.control?.nonce === ctl.nonce && kindOk(p.control?.kind));
+  if (ackMatches || progMatches) return { acked: true, confirmed: true, progress: p, ack: ackRec };
+  if (!p || p.pid !== ctl.pid) return { acked: true, confirmed: false, progress: p, ack: ackRec };
+  return { acked: !p.alive || p.phase !== "waiting", confirmed: false, progress: p, ack: ackRec };
 }
 
 // ---- inputs ---------------------------------------------------------------------------------------------------------

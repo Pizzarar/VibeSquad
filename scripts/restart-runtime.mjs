@@ -70,6 +70,14 @@ export function writeProgress(outDir, rec) {
 // file: { pid, nonce, by, at, extendUntil (ms) | abort: { reason } }. Read (and consumed) on each 2 s poll of the wait, for
 // this pid only; past the wait (phase 'restarting') nothing reads it, so an abort never cuts a stop or relaunch halfway.
 export const CONTROL_FILE = 'vs-restart-control.json';
+// Positive acknowledgment written when this script reads and applies a control before leaving its idle wait.
+// The CLI only reports cancel success when this ack (or progress.control with the matching nonce) is present.
+export const CONTROL_ACK_FILE = 'vs-restart-control-ack.json';
+export function writeControlAck(outDir, rec) {
+  const file = path.join(outDir, CONTROL_ACK_FILE);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try { writeFileSync(tmp, JSON.stringify(rec)); renameSync(tmp, file); return true; } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+}
 /**
  * The furthest a wait may be pushed out to, from this run's start (not from now: repeated extends are bounded, and the wait
  * stays well under server/restart-request.mjs FIRING_TIMEOUT_MS, 3 h after the fire).
@@ -1925,6 +1933,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         const reason = String(c.abort.reason ?? '').replace(/[\r\n]+/g, ' ').slice(0, 200);
         result.controlAbort = { by, reason, at: new Date(d.now()).toISOString() };
         lastControl = { nonce: c.nonce ?? null, kind: 'abort', by, at: result.controlAbort.at };
+        if (lastControl.nonce) writeControlAck(outDir, { pid: process.pid, nonce: lastControl.nonce, kind: 'abort', by, at: lastControl.at });
         step('aborted while waiting', result.controlAbort);
         result.errors.unshift(`aborted by ${by} while waiting for ${target}${reason ? `: ${reason}` : ''}; nothing was stopped`);
         progress('aborted', { control: lastControl });
@@ -1944,6 +1953,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         }
       }
       lastControl = { nonce: c.nonce ?? null, kind: 'extend', by, at: new Date(d.now()).toISOString(), waitDeadline: new Date(getDeadline()).toISOString() };
+      if (lastControl.nonce) writeControlAck(outDir, { pid: process.pid, nonce: lastControl.nonce, kind: 'extend', by, at: lastControl.at, waitDeadline: lastControl.waitDeadline });
       result.waitExtended = [...(result.waitExtended ?? []), lastControl];
       step('wait extended', lastControl);
     };
