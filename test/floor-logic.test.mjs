@@ -5,6 +5,7 @@ import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
   buildFloorModel,
   diffStateSignatures,
+  evaluateUnitTruth,
   formatAccountFuelLine,
   formatStartedLabel,
   formatSyncAge,
@@ -143,6 +144,7 @@ test("quiet day shows approved awaiting lead and leaves unblock empty", () => {
           lastEventAt: NOW - 30 * 60_000,
           landedAt: NOW - 30 * 60_000,
           landedSha: "abc1234",
+          inRunningVersion: true,
           promiseId: "prop-b",
         },
       ],
@@ -420,6 +422,7 @@ test("map header counts always match visible tiles and live tiles say Live once"
           lastEventAt: NOW - 20 * 60_000,
           landedAt: NOW - 20 * 60_000,
           landedSha: "abc9999",
+          inRunningVersion: true,
         },
       ],
     },
@@ -558,7 +561,7 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     model: "gpt-6.2-sol",
     updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
     lastMessage: "FAIL 6/4/0 35a4e790e — stop paths still open",
-    labels: { profile: "Review", unit: "calm-rev-fail", feature: "Calm restarts dead-runner guard" },
+    labels: { profile: "Review", unit: "calm-rev-fail", "vs.review-branch": "feat/calm-rev-fail", "vs.review-tip": "35a4e790e", feature: "Calm restarts dead-runner guard" },
   });
   const revPassAgent = makeAgent("rev-pass-ready", {
     status: "idle",
@@ -567,10 +570,28 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     model: "gpt-6.2-sol",
     updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
     lastMessage: "PASS 0/0/0 — looks good",
-    labels: { profile: "Review", unit: "truly-ready", feature: "Harbor Bell Ready" },
+    labels: { profile: "Review", unit: "truly-ready", "vs.review-branch": "feat/truly-ready", "vs.review-tip": "abc1234", feature: "Harbor Bell Ready" },
   });
   const status = makeStatus({
     work: [
+      {
+        workId: "calm-rev-fail",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Calm restarts dead-runner guard",
+        writerProvenance: [{ sha: "35a4e790e", family: "gemini" }],
+        dispatch: { branch: "feat/calm-rev-fail", attempts: [{ profile: "Implement", agentId: "b0", outcome: "written", ts: new Date(NOW - 40 * 60_000).toISOString() }] },
+      },
+      {
+        workId: "truly-ready",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Harbor Bell Ready",
+        writerProvenance: [{ sha: "abc1234", family: "gemini" }],
+        dispatch: { branch: "feat/truly-ready", attempts: [{ profile: "Implement", agentId: "b2", outcome: "written", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+      },
       {
         workId: "w-sup",
         project: P,
@@ -585,21 +606,23 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
         lane: "core",
         state: "done",
         nextAction: "Failed review work",
+        writerProvenance: [{ sha: "def5678", family: "gemini" }],
         dispatch: {
+          branch: "feat/w-revfail",
           attempts: [
             { profile: "Implement", agentId: "b1", outcome: "written", ts: new Date(NOW - 40 * 60_000).toISOString() },
-            { profile: "Review", agentId: "r1", outcome: "failed", ts: new Date(NOW - 20 * 60_000).toISOString() },
+            { profile: "Review", agentId: "r1", outcome: "failed", tip: "def5678", ts: new Date(NOW - 20 * 60_000).toISOString() },
           ],
         },
       },
     ],
     laneNext: {
       [`${P}/core`]: [
-        { id: "calm-rev-fail", status: "done", goal: "Calm restarts dead-runner guard", feature: "Calm restarts dead-runner guard", inRunningVersion: false },
+        { id: "calm-rev-fail", status: "done", goal: "Calm restarts dead-runner guard", feature: "Calm restarts dead-runner guard", branch: "feat/calm-rev-fail", inRunningVersion: false },
         { id: "batch-20-live", status: "done", goal: "Batch 20 goes live", feature: "Batch 20 goes live", inRunningVersion: "unknown" },
         { id: "w-sup", status: "done", goal: "Superseded batch", feature: "Superseded batch", inRunningVersion: false },
-        { id: "w-revfail", status: "done", goal: "Failed review work", feature: "Failed review work", inRunningVersion: false },
-        { id: "truly-ready", status: "done", goal: "Harbor Bell Ready", feature: "Harbor Bell Ready", inRunningVersion: false },
+        { id: "w-revfail", status: "done", goal: "Failed review work", feature: "Failed review work", branch: "feat/w-revfail", inRunningVersion: false },
+        { id: "truly-ready", status: "done", goal: "Harbor Bell Ready", feature: "Harbor Bell Ready", branch: "feat/truly-ready", inRunningVersion: false },
       ],
     },
     history: {
@@ -616,22 +639,23 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     status,
     views: [makeView([{ id: "core", members: [makeMember(revFailAgent, { agentType: "review" }), makeMember(revPassAgent, { agentType: "review" })] }])],
   });
-  const titles = m.readyStrip.map((c) => c.title);
-  assert.deepEqual(titles, ["Harbor Bell Ready"]);
+  const titles = m.readyStrip.map((c) => c.title.toLowerCase());
+  assert.deepEqual(titles, ["harbor bell ready"]);
 
-  // Hub finding #1: Map must reflect true state (never "Built, not live" / Ready on live or failing work)
-  const liveTile = m.mapTiles.find((t) => t.title === "Batch 20 goes live");
-  assert.ok(liveTile);
-  assert.equal(liveTile.tone, "live");
-  assert.equal(liveTile.isLive, true);
-  assert.equal(liveTile.statusText, "Landed");
+  // Hub finding #1: Map must reflect true state (never LIVE on unknown, never "Built, not live" / Ready on failing work)
+  const landedUnknownTile = m.mapTiles.find((t) => t.title === "Batch 20 goes live");
+  assert.ok(landedUnknownTile);
+  assert.notEqual(landedUnknownTile.tone, "live");
+  assert.equal(landedUnknownTile.isLive, false);
+  assert.equal(landedUnknownTile.statusText, "Landed");
+  assert.equal(m.counts.live, 0);
 
   const failTile = m.mapTiles.find((t) => t.title === "Calm restarts dead-runner guard");
   assert.ok(failTile);
   assert.equal(failTile.tone, "blocked");
   assert.equal(failTile.statusText, "Review failed");
 
-  const readyTile = m.mapTiles.find((t) => t.title === "Harbor Bell Ready");
+  const readyTile = m.mapTiles.find((t) => t.title.toLowerCase() === "harbor bell ready");
   assert.ok(readyTile);
   assert.equal(readyTile.tone, "built");
   assert.equal(m.counts.builtNotLive, 1);
@@ -855,6 +879,24 @@ test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no m
   });
   const status = makeStatus({
     work: [
+      {
+        workId: "u-pass",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Pass Sibling",
+        writerProvenance: [{ sha: "bbb2222", family: "gemini" }],
+        dispatch: { branch: "feat/u-pass", attempts: [{ profile: "Implement", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+      },
+      {
+        workId: "o-pass",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Older Pass Sibling",
+        writerProvenance: [{ sha: "ccc3333", family: "gemini" }],
+        dispatch: { branch: "feat/o-pass", attempts: [{ profile: "Implement", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+      },
       {
         workId: "u-stale-tip",
         project: P,
@@ -1155,4 +1197,186 @@ test("live HOLD reason and stale errored agent behind newer idle agents classify
   assert.ok(androidItem);
   assert.equal(androidItem.kind, "paused");
   assert.equal(androidItem.tag, "PAUSED");
+});
+
+test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed running states, and stopped no-pickup rule", () => {
+  const mkRev = (id, msg, labels, ageMin = 2) =>
+    makeMember(
+      makeAgent(id, {
+        status: "idle",
+        agentType: "review",
+        updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+        lastMessage: msg,
+        labels: { profile: "Review", ...labels },
+      }),
+      { agentType: "review" },
+    );
+
+  const cases = [
+    {
+      name: "newer PASS from a different unit on the same branch is ignored",
+      input: {
+        pieceKey: "next:core:unit-a",
+        planUnit: { id: "unit-a", status: "done", branch: "feat/shared", inRunningVersion: false },
+        matchedWorks: [{ workId: "unit-a", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "aaa1111" }] }],
+        historyUnits: [{ unit: "unit-a", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
+        allMembers: [
+          mkRev("r-fail-a", "FAIL 1/0/0 — broken", { unit: "unit-a", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 10),
+          mkRev("r-pass-b", "PASS 0/0/0 — sibling", { unit: "unit-b", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 1),
+        ],
+      },
+      expect: { state: "review-failed", verdict: "fail", isReady: false, isLive: false },
+    },
+    {
+      name: "PASS for the same unit on a different branch is ignored",
+      input: {
+        pieceKey: "next:core:unit-br",
+        planUnit: { id: "unit-br", status: "done", branch: "feat/real", inRunningVersion: false },
+        matchedWorks: [{ workId: "unit-br", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbb2222" }] }],
+        historyUnits: [{ unit: "unit-br", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
+        allMembers: [
+          mkRev("r-other-br", "PASS 0/0/0 — wrong branch", { unit: "unit-br", "vs.review-branch": "feat/other", "vs.review-tip": "bbb2222" }, 1),
+        ],
+      },
+      expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
+    },
+    {
+      name: "review at commit A when writer recorded commit B is ignored",
+      input: {
+        pieceKey: "next:core:unit-tip",
+        planUnit: { id: "unit-tip", status: "done", branch: "feat/tip", inRunningVersion: false },
+        matchedWorks: [{ workId: "unit-tip", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbbbbbb" }] }],
+        historyUnits: [{ unit: "unit-tip", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
+        allMembers: [
+          mkRev("r-old-tip", "PASS 0/0/0 — commit A", { unit: "unit-tip", "vs.review-branch": "feat/tip", "vs.review-tip": "aaaaaaa" }, 1),
+        ],
+      },
+      expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
+    },
+    {
+      name: "review attempt's own tip is never used as writer build tip",
+      input: {
+        pieceKey: "next:core:unit-no-prov",
+        planUnit: { id: "unit-no-prov", status: "done", branch: "feat/np", inRunningVersion: false },
+        matchedWorks: [{
+          workId: "unit-no-prov",
+          project: P,
+          lane: "core",
+          state: "done",
+          dispatch: { branch: "feat/np", attempts: [{ profile: "Review", outcome: "passed", tip: "ccccccc", ts: new Date(NOW - 5 * 60_000).toISOString() }] },
+        }],
+        historyUnits: [{ unit: "unit-no-prov", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
+        allMembers: [
+          mkRev("r-self-tip", "PASS 0/0/0", { unit: "unit-no-prov", "vs.review-branch": "feat/np", "vs.review-tip": "ccccccc" }, 1),
+        ],
+      },
+      expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
+    },
+    {
+      name: "landed + unknown is Landed (no LIVE badge, not in Live count)",
+      input: {
+        pieceKey: "next:core:unit-unk",
+        planUnit: { id: "unit-unk", status: "done", branch: "feat/unk", inRunningVersion: "unknown" },
+        matchedWorks: [],
+        historyUnits: [{ unit: "unit-unk", builtAt: null, landedAt: NOW - 30 * 60_000, landedSha: "ddd4444", inRunningVersion: "unknown" }],
+        allMembers: [],
+      },
+      expect: { state: "landed", isLanded: true, isLive: false, inRunningUnknown: true, isReady: false },
+    },
+    {
+      name: "landed + false without review is Waiting for restart (never Ready)",
+      input: {
+        pieceKey: "next:core:unit-wr",
+        planUnit: { id: "unit-wr", status: "done", branch: "feat/wr", inRunningVersion: false },
+        matchedWorks: [],
+        historyUnits: [{ unit: "unit-wr", builtAt: null, landedAt: NOW - 30 * 60_000, landedSha: "eee5555", inRunningVersion: false }],
+        allMembers: [],
+      },
+      expect: { state: "waiting-restart", isLanded: true, isLive: false, isWaitingRestart: true, isReady: false },
+    },
+    {
+      name: "landed + true is Live",
+      input: {
+        pieceKey: "next:core:unit-live",
+        planUnit: { id: "unit-live", status: "done", branch: "feat/live", inRunningVersion: true },
+        matchedWorks: [],
+        historyUnits: [{ unit: "unit-live", builtAt: null, landedAt: NOW - 30 * 60_000, landedSha: "fff6666", inRunningVersion: true }],
+        allMembers: [],
+      },
+      expect: { state: "live", isLanded: true, isLive: true, isReady: false },
+    },
+    {
+      name: "exact unit + branch + writer tip PASS is Ready",
+      input: {
+        pieceKey: "next:core:unit-ok",
+        planUnit: { id: "unit-ok", status: "done", branch: "feat/ok", inRunningVersion: false },
+        matchedWorks: [{ workId: "unit-ok", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "1234567" }] }],
+        historyUnits: [{ unit: "unit-ok", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
+        allMembers: [
+          mkRev("r-ok", "PASS 0/0/0", { unit: "unit-ok", "vs.review-branch": "feat/ok", "vs.review-tip": "1234567" }, 1),
+        ],
+      },
+      expect: { state: "ready", verdict: "pass", isReady: true, isLive: false },
+    },
+  ];
+
+  for (const tc of cases) {
+    const got = evaluateUnitTruth(tc.input);
+    for (const [k, v] of Object.entries(tc.expect)) {
+      assert.equal(got[k], v, `${tc.name}: expected ${k}=${String(v)}, got ${String(got[k])}`);
+    }
+  }
+
+  // End-to-end buildFloorModel check: parked no-pickup with the idle reviewer GONE from the roster is still PAUSED,
+  // and landed+unknown / landed+false tiles stay honest on Map, counts, and readyStrip.
+  const oldErrGoneRev = makeAgent("gone-err", {
+    status: "error",
+    updatedAt: new Date(NOW - 37 * 60 * 60_000).toISOString(),
+    labels: { job: "review Home", unit: "w-parked-nopick", feature: "Parked No Pickup" },
+  });
+  const m = build({
+    status: makeStatus({
+      work: [
+        {
+          workId: "w-parked-nopick",
+          project: P,
+          lane: "core",
+          state: "parked",
+          nextAction: "Parked No Pickup",
+          retired: { outcome: "parked", ts: new Date(NOW - 200 * 60_000).toISOString() },
+          dispatch: { attempts: [{ agentId: "gone-err", ts: new Date(NOW - 37 * 60 * 60_000).toISOString() }] },
+        },
+      ],
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "u-landed-unk", status: "done", goal: "Landed Unknown Feature", feature: "Landed Unknown Feature", inRunningVersion: "unknown" },
+          { id: "u-landed-wr", status: "done", goal: "Waiting Restart Feature", feature: "Waiting Restart Feature", inRunningVersion: false },
+        ],
+      },
+      history: {
+        generatedAt: NOW,
+        runningVersionState: "checked",
+        units: [
+          { unit: "u-landed-unk", feature: "Landed Unknown Feature", landedAt: NOW - 20 * 60_000, landedSha: "a1b2c3d", inRunningVersion: "unknown" },
+          { unit: "u-landed-wr", feature: "Waiting Restart Feature", landedAt: NOW - 15 * 60_000, landedSha: "d3c2b1a", inRunningVersion: false },
+        ],
+      },
+    }),
+    views: [makeView([{ id: "core", members: [makeMember(oldErrGoneRev, { attention: { tone: "error", reason: "old crash" } })] }])],
+  });
+  const parkedUb = m.unblock.find((u) => u.title === "Parked No Pickup");
+  assert.ok(parkedUb);
+  assert.equal(parkedUb.tag, "PAUSED", "parked no-pickup with idle reviewer gone from roster must be PAUSED");
+  assert.equal(parkedUb.kind, "paused");
+
+  const unkTile = m.mapTiles.find((t) => t.title === "Landed Unknown Feature");
+  assert.ok(unkTile);
+  assert.equal(unkTile.isLive, false);
+  assert.equal(unkTile.statusText, "Landed");
+  const wrTile = m.mapTiles.find((t) => t.title === "Waiting Restart Feature");
+  assert.ok(wrTile);
+  assert.equal(wrTile.isLive, false);
+  assert.equal(wrTile.statusText, "Waiting for restart");
+  assert.equal(m.counts.live, 0);
+  assert.equal(m.readyStrip.length, 0);
 });

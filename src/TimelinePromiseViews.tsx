@@ -97,9 +97,23 @@ export function PromiseViewSwitch({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRef = useRef<"checked" | "first" | "last" | null>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
+    const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+    if (buttons.length > 0) {
+      const intent = pendingFocusRef.current ?? "checked";
+      pendingFocusRef.current = null;
+      if (intent === "first") {
+        buttons[0]?.focus();
+      } else if (intent === "last") {
+        buttons[buttons.length - 1]?.focus();
+      } else {
+        const checked = buttons.find((b) => b.getAttribute("aria-checked") === "true");
+        (checked ?? buttons[0])?.focus();
+      }
+    }
     const onPointerDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
@@ -215,7 +229,21 @@ export function PromiseViewSwitch({
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-pressed={!isFloor}
-          onClick={() => setMenuOpen((o) => !o)}
+          onClick={() => {
+            if (!menuOpen) pendingFocusRef.current = "checked";
+            setMenuOpen((o) => !o);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              pendingFocusRef.current = "checked";
+              setMenuOpen(true);
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              pendingFocusRef.current = "last";
+              setMenuOpen(true);
+            }
+          }}
         >
           <span>{isFloor ? "Other views" : `Other views · ${OTHER_VIEW_LABELS[currentSelection]}`}</span>
           <span className="pv-other-caret" aria-hidden="true">▾</span>

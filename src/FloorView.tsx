@@ -509,6 +509,10 @@ export function FloorView({
   const [rightColRef, rightColSize] = useElementSize<HTMLDivElement>();
   const [leftColRef, leftColSize] = useElementSize<HTMLDivElement>();
   const [unblockSecRef, unblockSecSize] = useElementSize<HTMLElement>();
+  const workScrollRef = useRef<HTMLDivElement | null>(null);
+  const belowNextRef = useRef<HTMLElement | null>(null);
+  const belowDoneRef = useRef<HTMLElement | null>(null);
+  const [showBelowCue, setShowBelowCue] = useState(false);
   const isWide = rootSize.w >= 1750;
   const is4k = rootSize.w >= 2400;
   const isStackedWork = rootSize.w > 0 && rootSize.w <= 760;
@@ -717,7 +721,10 @@ export function FloorView({
 
   const nextGap = is4k ? 10 : 6;
   const nextPad = is4k ? 24 : 18;
-  const nextRowMin = nextDensity === "is-compact" ? (is4k ? 44 : 34) : (isWide ? 56 : 48);
+  const nextStackedHead = !isStackedWork && rootSize.w > 0 && rootSize.w <= 1200;
+  const nextRowMin = nextStackedHead
+    ? 66
+    : nextDensity === "is-compact" ? (is4k ? 44 : 34) : (isWide ? 56 : 48);
   const doneGap = is4k ? 10 : 5;
   const donePad = is4k ? 24 : 18;
   const doneRowMin = model.finished.length >= 12 ? (is4k ? 52 : isWide ? 44 : 42) : (is4k ? 60 : isWide ? 50 : 44);
@@ -796,6 +803,39 @@ export function FloorView({
         : "";
 
   const blockedTileTotal = model.counts.blocked + model.counts.needs;
+
+  const hasBelowSections = model.nextUp.length > 0 || model.finished.length > 0;
+  const belowCueLabel = model.nextUp.length > 0 && model.finished.length > 0
+    ? "↓ Next up / What finished below"
+    : model.nextUp.length > 0
+      ? "↓ Next up below"
+      : "↓ What finished below";
+
+  const updateBelowCue = useCallback(() => {
+    const scroller = workScrollRef.current;
+    if (!isStackedWork || !scroller || !hasBelowSections) {
+      setShowBelowCue(false);
+      return;
+    }
+    const scrollerRect = scroller.getBoundingClientRect();
+    const canScrollMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 16;
+    const nextHidden = belowNextRef.current ? belowNextRef.current.getBoundingClientRect().top > scrollerRect.bottom - 72 : false;
+    const doneHidden = belowDoneRef.current ? belowDoneRef.current.getBoundingClientRect().top > scrollerRect.bottom - 36 : false;
+    setShowBelowCue(canScrollMore && (nextHidden || doneHidden));
+  }, [isStackedWork, hasBelowSections]);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(updateBelowCue);
+    return () => window.cancelAnimationFrame(id);
+  }, [updateBelowCue, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.unblock.length, model.moving.length]);
+
+  const scrollToBelow = () => {
+    const scroller = workScrollRef.current;
+    const target = belowNextRef.current ?? belowDoneRef.current;
+    if (!scroller || !target) return;
+    const top = Math.max(0, target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
+    scroller.scrollTo({ top, behavior: "smooth" });
+  };
 
   return (
     <section
@@ -1022,7 +1062,11 @@ export function FloorView({
 
         {/* Zone B: Work area */}
         {!model.isEmpty && (
-          <div className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}`}>
+          <div
+            ref={workScrollRef}
+            onScroll={updateBelowCue}
+            className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}`}
+          >
             {!model.isQuiet ? (
               <>
                 <div ref={leftColRef} className="floor-work-col is-left">
@@ -1316,6 +1360,7 @@ export function FloorView({
 
                   {oneMovingFillLeft && (
                     <section
+                      ref={belowNextRef}
                       className="floor-next is-under-solo"
                       aria-label="Next up"
                       data-testid="floor-next"
@@ -1368,6 +1413,7 @@ export function FloorView({
                 <div ref={rightColRef} className="floor-work-col is-right">
                   {!oneMovingFillLeft && model.nextUp.length > 0 && (
                     <section
+                      ref={belowNextRef}
                       className="floor-next"
                       aria-label="Next up"
                       data-testid="floor-next"
@@ -1416,6 +1462,7 @@ export function FloorView({
                   )}
 
                   <section
+                    ref={belowDoneRef}
                     className="floor-done"
                     aria-label="What finished"
                     data-testid="floor-done"
@@ -1487,7 +1534,7 @@ export function FloorView({
               <>
                 <div ref={leftColRef} className="floor-work-col">
                   {model.nextUp.length > 0 ? (
-                    <section className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
+                    <section ref={belowNextRef} className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
@@ -1545,7 +1592,7 @@ export function FloorView({
                 </div>
 
                 <div ref={rightColRef} className="floor-work-col">
-                  <section className="floor-done" aria-label="What finished" data-testid="floor-done">
+                  <section ref={belowDoneRef} className="floor-done" aria-label="What finished" data-testid="floor-done">
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
                       <span className="floor-sec-meta">{doneHeaderMeta}</span>
@@ -1610,6 +1657,17 @@ export function FloorView({
               </>
             )}
           </div>
+        )}
+
+        {!model.isEmpty && isStackedWork && showBelowCue && (
+          <button
+            type="button"
+            className="floor-below-cue"
+            data-testid="floor-below-cue"
+            onClick={scrollToBelow}
+          >
+            {belowCueLabel}
+          </button>
         )}
 
         {/* Zone C: Slim Finish Strip (Checking -> Ready) */}

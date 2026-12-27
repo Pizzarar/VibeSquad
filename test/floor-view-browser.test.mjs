@@ -235,6 +235,7 @@ function makeFixtures(mode) {
             lastEventAt: msAgo(20 + i * 18),
             landedAt: msAgo(20 + i * 18),
             landedSha: `one000${i}`,
+            inRunningVersion: true,
           })),
         },
       },
@@ -357,6 +358,7 @@ function makeFixtures(mode) {
             lastEventAt: msAgo(10 + i * 9),
             landedAt: msAgo(10 + i * 9),
             landedSha: `bsy0${String(i).padStart(2, "0")}`,
+            inRunningVersion: true,
           })),
         },
       },
@@ -415,6 +417,7 @@ function makeFixtures(mode) {
             lastEventAt: msAgo(15 + i * 12),
             landedAt: msAgo(15 + i * 12),
             landedSha: `abc000${i}`,
+            inRunningVersion: true,
           })),
         },
       },
@@ -574,6 +577,7 @@ function makeFixtures(mode) {
           lastEventAt: msAgo(20 + i * 15),
           landedAt: msAgo(20 + i * 15),
           landedSha: `def000${i}`,
+          inRunningVersion: true,
         })),
       },
     },
@@ -806,20 +810,50 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         assert.equal(await page.getByTestId(`pv-switch-${id}`).isVisible(), true, `Other views menu lists ${id}`);
       }
 
-      // Switch to Map via menu
+      // Switch to Map via menu — verify toolbar sizing metrics match base outside Floor
       await page.getByTestId("pv-switch-map").click();
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "map");
+      const mapSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(mapSwitchMetrics, {
+        gap: "1px",
+        padding: "2px",
+        pressedBorderTop: "0px",
+        pressedFontWeight: "400",
+        inactiveBorderTop: "0px",
+      }, `Map switch metrics unchanged outside Floor: ${JSON.stringify(mapSwitchMetrics)}`);
 
-      // Switch to Donut via menu
+      // Switch to Donut via menu — verify toolbar sizing metrics match Map
       await page.getByTestId("pv-other-views-btn").click();
       await page.getByTestId("pv-switch-donut").click();
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 10_000 });
+      const donutSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(donutSwitchMetrics, mapSwitchMetrics, `Donut switch metrics unchanged outside Floor: ${JSON.stringify(donutSwitchMetrics)}`);
 
-      // Switch to Timeline via menu
+      // Switch to Timeline via menu — verify toolbar sizing metrics match Map
       await page.getByTestId("pv-other-views-btn").click();
       await page.getByTestId("pv-switch-timeline").click();
       await page.waitForTimeout(150);
+      const timelineSwitchMetrics = await readSwitchMetrics(page);
+      assert.deepEqual(timelineSwitchMetrics, mapSwitchMetrics, `Timeline switch metrics unchanged outside Floor: ${JSON.stringify(timelineSwitchMetrics)}`);
+
+      // Verify Other views menu keyboard use: ArrowDown opens, focus lands on checked item, arrows/Home/End move, Escape returns focus
+      const otherBtn = page.getByTestId("pv-other-views-btn");
+      await otherBtn.focus();
+      await page.keyboard.press("ArrowDown");
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-switch-timeline", "Opening menu focuses checked item");
+      await page.keyboard.press("Home");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-switch-map", "Home moves focus to first item");
+      await page.keyboard.press("End");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-switch-waves", "End moves focus to last item");
+      await page.keyboard.press("ArrowUp");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-switch-board", "ArrowUp moves focus backward");
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-switch-waves", "ArrowDown moves focus forward");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.getByTestId("pv-other-views-menu").count(), 0, "Escape closes menu");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-other-views-btn", "Escape returns focus to trigger");
 
       // Switch back to Floor — Floor-scoped switch style applies
       await page.getByTestId("pv-switch-floor").click();
@@ -1335,6 +1369,7 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
         status: "done",
         goal: `Ready Feature ${i + 1}`,
         feature: `Ready Feature ${i + 1}`,
+        branch: `feat/strip-${String(i).padStart(2, "0")}`,
         inRunningVersion: false,
       }));
       return {
@@ -1361,7 +1396,16 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
             createdAt: min(20),
             updatedAt: min(5),
             lastMessage: "PASS 0/0/0 — verified",
-            labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: u.id, feature: u.feature },
+            labels: {
+              team: P,
+              lane: "dock",
+              role: "worker",
+              profile: "Review",
+              unit: u.id,
+              "vs.review-branch": u.branch,
+              "vs.review-tip": `aaa00${String(i).padStart(2, "0")}`,
+              feature: u.feature,
+            },
           })),
         ],
         runnerUp: true,
@@ -1385,6 +1429,18 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
                 ],
               },
             },
+            ...readyUnits.map((u, i) => ({
+              workId: u.id,
+              project: P,
+              lane: "dock",
+              state: "done",
+              nextAction: u.feature,
+              writerProvenance: [{ sha: `aaa00${String(i).padStart(2, "0")}`, family: "gemini" }],
+              dispatch: {
+                branch: u.branch,
+                attempts: [{ profile: "Implement", agentId: `b-${i}`, outcome: "written", ts: min(25) }],
+              },
+            })),
           ],
           promises: [],
           laneNext: { [`${P}/dock`]: readyUnits },
@@ -1514,9 +1570,20 @@ test("M3: with new look off, choosing Board then Timeline switches to Features i
 
 test("What finished shows all 5 real finished items when there is room at 1920x1080, shrinks cleanly in a short viewport, and header count matches the list", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
-    const now = Date.now();
+    // Pin to 3:00 PM ET so timestamps stay within the same Eastern calendar day even at 12:10 AM ET.
+    const now = Date.parse("2026-12-26T20:00:00Z");
     const min = (m) => new Date(now - m * 60_000).toISOString();
     const msAgo = (m) => now - m * 60_000;
+    const clockShim = `(() => {
+      const __OrigDate = Date;
+      const __base = ${now};
+      const __t0 = __OrigDate.now();
+      class __FixedDate extends __OrigDate {
+        constructor(...args) { super(...(args.length === 0 ? [__base + (__OrigDate.now() - __t0)] : args)); }
+        static now() { return __base + (__OrigDate.now() - __t0); }
+      }
+      globalThis.Date = __FixedDate;
+    })();`;
     const fx = {
       agents: [
         { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
@@ -1560,7 +1627,7 @@ test("What finished shows all 5 real finished items when there is room at 1920x1
       },
     };
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
-    const init = makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`);
+    const init = makeInitScript(fx.agents, `${clockShim} localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`);
 
     const wide = await openPage({ contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
     await wide.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
