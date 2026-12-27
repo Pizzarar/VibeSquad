@@ -64,6 +64,8 @@ export type FloorChunk = {
   label: string;
   state: FloorChunkState;
   reworkCount?: number;
+  /** Optional relative flex weight for proportional fill bars when a row has > 12 pieces. */
+  weight?: number;
 };
 
 export type FloorMapTile = {
@@ -1083,20 +1085,41 @@ function lastMeaningfulLineForRow(
   return null;
 }
 
+const STEP_LIST_MAX_PIECES = 12;
+
+/**
+ * Keep plain-language activity wording (e.g. "Running tests") and omit raw tool
+ * identifiers (e.g. "execute", "read_file", "Bash").
+ */
+function plainStepActivity(raw: string | null | undefined): string | null {
+  const s = clean(raw);
+  if (!s) return null;
+  if (/^[a-z0-9_.:/-]+$/i.test(s) && !/\s/.test(s)) return null;
+  return s;
+}
+
+/**
+ * Format piece progress: rows with <= 12 pieces keep "Step N/M" (or "M/M done"),
+ * while larger backlogs (> 12 pieces) show "<done> done · <left> left".
+ */
+function formatProgressRatio(done: number, total: number): string | null {
+  if (total < 2) return null;
+  if (total > STEP_LIST_MAX_PIECES) {
+    const left = Math.max(0, total - done);
+    return `${done} done · ${left} left`;
+  }
+  return done >= total ? `${done}/${total} done` : `Step ${Math.min(total, done + 1)}/${total}`;
+}
+
 function stepTextForRow(
   row: FeatureRow,
-  chunks: readonly FloorChunk[],
+  counts: { done: number; total: number },
 ): string | null {
-  const toolName = clean(row.tool?.name);
-  const doneCount = chunks.filter(c => c.state === "done").length;
-  const ratio = chunks.length >= 2
-    ? (doneCount >= chunks.length
-        ? `${doneCount}/${chunks.length} done`
-        : `Step ${doneCount + 1}/${chunks.length}`)
-    : null;
-  if (ratio && toolName) return `${ratio} · ${toolName}`;
+  const activity = plainStepActivity(row.tool?.name);
+  const ratio = formatProgressRatio(counts.done, counts.total);
+  if (ratio && activity) return `${ratio} · ${activity}`;
   if (ratio) return ratio;
-  if (toolName) return toolName;
+  if (activity) return activity;
   return null;
 }
 
@@ -1135,6 +1158,27 @@ function chunksForPieces(
     } else {
       pending.push({ key: p.key, label, state: "pending" });
     }
+  }
+  // For large backlogs (> 12 pieces), render a single proportional bar (at most 3 weighted segments)
+  // instead of dozens or hundreds of tiny slivers.
+  if (pieces.length > STEP_LIST_MAX_PIECES) {
+    const summary: FloorChunk[] = [];
+    if (done.length > 0) {
+      summary.push({ key: "done", label: `${done.length} done`, state: "done", weight: done.length });
+    }
+    if (active.length > 0) {
+      summary.push({
+        key: "active",
+        label: `${active.length} active`,
+        state: rowState === "stalled" ? "stalled" : reworkCount ? "rework" : "now",
+        weight: active.length,
+        ...(reworkCount ? { reworkCount } : {}),
+      });
+    }
+    if (pending.length > 0) {
+      summary.push({ key: "pending", label: `${pending.length} left`, state: "pending", weight: pending.length });
+    }
+    return summary;
   }
   // Order filled bars first, then active, then pending so bars always agree with "Step (done+1)/total".
   return [...done, ...active, ...pending];
@@ -1177,7 +1221,7 @@ function tileStatusText(
   }
   if (tone === "checking") return total >= 2 ? `Checking · ${built}/${total}` : "Checking";
   if (tone === "rework") return reworkCount ? `Rework r${reworkCount}` : "Rework";
-  if (tone === "building") return total >= 2 ? `Step ${Math.min(total, built + 1)}/${total}` : "Building";
+  if (tone === "building") return total >= 2 ? (formatProgressRatio(built, total) ?? "Building") : "Building";
   if (tone === "built") return total >= 2 ? `${built}/${total} built` : "Built, not live";
   if (tone === "approved") return "Approved";
   const holdOnly = group.pieces.length > 0 && group.pieces.every(p => p.hold);
@@ -1714,7 +1758,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       }
     }
 
-    const stepRatio = total >= 2 && !isTileLive ? `Step ${Math.min(total, builtCount + 1)}/${total}` : null;
+    const stepRatio = total >= 2 && !isTileLive ? formatProgressRatio(builtCount, total) : null;
     const progress = total >= 2 ? Math.max(0, Math.min(1, builtCount / total)) : isTileLive ? 1 : null;
 
     // Optional step line only when backed by real tool/active piece name or recorded finish time.
@@ -1741,8 +1785,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     } else if (tone === "building" || tone === "checking" || tone === "rework") {
       const activePiece = g.pieces.find(p => p.state === "checking" || p.state === "building");
       const activeRow = activePiece?.rowKey ? rowByKey.get(activePiece.rowKey) : undefined;
-      const toolName = clean(activeRow?.tool?.name);
-      stepText = toolName || (activePiece && activePiece.title !== g.title ? activePiece.title : null);
+      const activity = plainStepActivity(activeRow?.tool?.name);
+      stepText = activity || (activePiece && activePiece.title !== g.title ? activePiece.title : null);
     } else if (tone === "needs") {
       stepText = isHumanText(actionableItems[0]?.text) ?? null;
     } else if (tone === "blocked") {
@@ -1937,7 +1981,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           badge,
           tone,
           workerLabel: workerLabelForAgent(agentsById.get(row.agentIds[0] ?? ""), rt?.providers ?? []),
-          stepText: clean(row.tool?.name) || null,
+          stepText: plainStepActivity(row.tool?.name),
           startedAt: typeof rt?.startedAt === "number" && Number.isFinite(rt.startedAt) ? rt.startedAt : null,
           elapsedText: rt?.startedAt ? formatDurationShort(Math.max(0, activityNow - rt.startedAt)) : null,
           lastLine: lastMeaningfulLineForRow(row, agentsById, worksById),
@@ -2090,7 +2134,10 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
     const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true);
-    const stepText = stepTextForRow(row, chunks);
+    const ownDoneCount = hasStepList
+      ? ownPiecesRaw.filter(p => p.state === "built" || p.state === "live" || p.state === "doneNoCode").length
+      : 0;
+    const stepText = stepTextForRow(row, { done: ownDoneCount, total: hasStepList ? ownPiecesRaw.length : 0 });
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;

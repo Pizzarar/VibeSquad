@@ -149,7 +149,12 @@ function ChunkStrip({ chunks }: { chunks: readonly FloorChunk[] }) {
   return (
     <div className="floor-chunks" aria-hidden="true">
       {chunks.map(ch => (
-        <span key={ch.key} className={`floor-chunk state-${ch.state}`} title={ch.label}>
+        <span
+          key={ch.key}
+          className={`floor-chunk state-${ch.state}`}
+          title={ch.label}
+          style={ch.weight ? { flexGrow: ch.weight, flexBasis: 0 } : undefined}
+        >
           {ch.state === "rework" && (
             <span className="floor-rework-badge">{`r${ch.reworkCount ?? 2}`}</span>
           )}

@@ -2377,3 +2377,87 @@ test("round 7 L1: GET /__vibesquad/runner/agents/:id decorates the agent via bac
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("round 7 backlog counts: 176-piece row with 73 done shows counts, omits raw tool name, and uses proportional fill (<=12 keeps Step N/M)", () => {
+  const mkBacklog = (feature, promiseId, total, doneCount, toolName) => {
+    const workItems = [];
+    for (let i = 0; i < total; i++) {
+      const id = `${promiseId}-p-${String(i).padStart(3, "0")}`;
+      workItems.push({
+        workId: id,
+        project: P,
+        lane: "core",
+        promiseRef: promiseId,
+        state: i < doneCount ? "done" : i === doneCount ? "active" : "queued",
+        nextAction: `Part ${i + 1}`,
+        ...(i === doneCount
+          ? { dispatch: { attempts: [{ agentId: `${promiseId}-worker`, ts: new Date(NOW - 60_000).toISOString() }] } }
+          : {}),
+        ...(i < doneCount ? { publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } } : {}),
+      });
+    }
+    const activeWorker = makeAgent(`${promiseId}-worker`, {
+      status: "running",
+      activeTurn: { turnId: "t1", startedAt: new Date(NOW - 60_000).toISOString() },
+      openToolName: toolName,
+      openToolSince: NOW - 10_000,
+      labels: { role: "worker", lane: "core", team: P, unit: `${promiseId}-p-${String(doneCount).padStart(3, "0")}` },
+    });
+    const status = makeStatus({
+      promises: [
+        {
+          proposalId: promiseId,
+          project: P,
+          lane: "core",
+          title: feature,
+          state: "in-progress",
+          workIds: workItems.map((w) => w.workId),
+        },
+      ],
+      work: workItems,
+      history: {
+        generatedAt: NOW,
+        runningVersionState: "checked",
+        units: workItems.slice(0, doneCount).map((w) => ({
+          unit: w.workId,
+          landedAt: NOW - 5_000,
+          inRunningVersion: true,
+        })),
+      },
+    });
+    return build({ status, views: [makeView([{ id: "core", members: [makeMember(activeWorker)] }])] });
+  };
+
+  // 176 pieces, 73 done, raw tool name "execute"
+  const big = mkBacklog("Huge Backlog", "prom-176", 176, 73, "execute");
+  const bigTile = big.mapTiles.find((t) => t.title === "Huge Backlog");
+  assert.ok(bigTile, "176-piece tile must exist");
+  assert.equal(bigTile.pieceCount, 176);
+  assert.equal(bigTile.builtCount, 73);
+  assert.equal(bigTile.stepRatio, "73 done · 103 left");
+  assert.equal(bigTile.statusText, "73 done · 103 left");
+  assert.doesNotMatch(bigTile.stepText ?? "", /\bexecute\b/i);
+  const bigCard = big.moving.find((c) => c.workIds.includes("prom-176-p-073"));
+  assert.ok(bigCard, `176-piece moving card must exist; got ${JSON.stringify(big.moving.map((c) => c.title))}`);
+  assert.equal(bigCard.stepText, "73 done · 103 left");
+  assert.doesNotMatch(bigCard.stepText ?? "", /Step \d+\/\d+/);
+  assert.doesNotMatch(bigCard.stepText ?? "", /\bexecute\b/i);
+  assert.ok(bigCard.chunks.length <= 3, `expected proportional fill (<=3 chunks), got ${bigCard.chunks.length}`);
+  assert.equal(bigCard.chunks.reduce((sum, ch) => sum + (ch.weight ?? 1), 0), 176);
+  const doneChunk = bigCard.chunks.find((ch) => ch.state === "done");
+  assert.equal(doneChunk?.weight, 73);
+  const bigInspChunks = big.inspectors[bigTile.key]?.chunks ?? [];
+  assert.ok(bigInspChunks.length <= 3, `tile inspector must not draw 176 slivers, got ${bigInspChunks.length}`);
+  assert.equal(bigInspChunks.reduce((sum, ch) => sum + (ch.weight ?? 1), 0), 176);
+
+  // 12 pieces, 5 done, plain activity wording "Running tests" -> keeps "Step 6/12" and plain activity
+  const small = mkBacklog("Small Track", "prom-12", 12, 5, "Running tests");
+  const smallTile = small.mapTiles.find((t) => t.title === "Small Track");
+  assert.ok(smallTile, "12-piece tile must exist");
+  assert.equal(smallTile.stepRatio, "Step 6/12");
+  assert.equal(smallTile.statusText, "Step 6/12");
+  const smallCard = small.moving.find((c) => c.workIds.includes("prom-12-p-005"));
+  assert.ok(smallCard, `12-piece moving card must exist; got ${JSON.stringify(small.moving.map((c) => c.title))}`);
+  assert.equal(smallCard.stepText, "Step 6/12 · Running tests");
+  assert.equal(smallCard.chunks.length, 12, "12-piece row keeps individual chunks");
+});
