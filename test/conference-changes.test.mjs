@@ -2161,3 +2161,111 @@ test("Conf58 M1: Setext headings and fenced code blocks cannot leak proposal tex
   assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
   assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
 });
+
+test("Conf61 M1: multi-line Setext heading paragraphs classify full paragraph title", () => {
+  // Multi-line Setext proposal heading (--- and ===) after a baseline section separated by a blank line.
+  for (const underline of ["---", "==="]) {
+    const room = {
+      title: `Multiline Setext Proposal (${underline})`,
+      lineup,
+      slate: [
+        "Existing material",
+        "===",
+        "The camp is closed on night one.",
+        "",
+        "Proposed changes for",
+        "the interface",
+        underline,
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("camp is closed on night one"));
+    assert.ok(!corpus.includes("camp opens on the first night"));
+    assert.ok(!corpus.includes("Proposed changes for"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Camp",
+          title: "Multiline Setext proposal rejected",
+          today: "The camp opens on the first night.",
+          todayQuote: "The camp opens on the first night.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Camp",
+          title: "Preceding baseline preserved",
+          today: "The camp is closed on night one.",
+          todayQuote: "The camp is closed on night one.",
+          change: "Open camp on night one.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+    assert.equal(parsed.cards[1].today, "The camp is closed on night one.");
+    assert.equal(parsed.cards[1].todayQuote, "The camp is closed on night one.");
+  }
+
+  // Adjacent Setext headings with no blank line between them must not swallow the prior heading underline.
+  const adjacentRoom = {
+    title: "Adjacent Multiline Setext",
+    lineup,
+    slate: [
+      "Existing material",
+      "===",
+      "Proposed changes for",
+      "the interface",
+      "---",
+      "The camp opens on the first night.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const adjacentPacket = buildChangesPacket(adjacentRoom);
+  const adjacentCorpus = buildTodayBaselineCorpus(adjacentRoom, adjacentPacket);
+  assert.ok(!adjacentCorpus.includes("camp opens on the first night"));
+  assert.ok(!adjacentCorpus.includes("Proposed changes for"));
+
+  // Multi-line Setext baseline heading preceded by a list item and fence boundary.
+  const baselineRoom = {
+    title: "Multiline Setext Baseline",
+    lineup,
+    slate: [
+      "Proposed changes",
+      "---",
+      "- Temporary proposal bullet.",
+      "```",
+      "ignored fenced block",
+      "```",
+      "Existing material for",
+      "the interface",
+      "===",
+      "The camp is closed on night one.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const baselinePacket = buildChangesPacket(baselineRoom);
+  const baselineCorpus = buildTodayBaselineCorpus(baselineRoom, baselinePacket);
+  assert.ok(!baselineCorpus.includes("Temporary proposal bullet"));
+  assert.ok(baselineCorpus.includes("camp is closed on night one"));
+  const baselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Multiline Setext baseline kept",
+      today: "The camp is closed on night one.",
+      todayQuote: "The camp is closed on night one.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), baselineRoom, baselinePacket);
+  assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
+  assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
+});

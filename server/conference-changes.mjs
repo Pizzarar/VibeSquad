@@ -548,6 +548,11 @@ function parseAtxHeading(line) {
   return { level: m[1].length, title };
 }
 
+function isFenceBoundary(line) {
+  const m = FENCE_OPEN_RE.exec(line);
+  return Boolean(m && !(m[1][0] === "`" && m[2].includes("`")));
+}
+
 function isFenceClose(line, fence) {
   const m = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
   return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len);
@@ -564,6 +569,7 @@ function scanMarkdownSections(rawText) {
   const lines = cleaned.split("\n");
   const sections = [];
   let current = { level: 0, title: "", lines: [] };
+  let bodyStart = 0;
   let fence = null;
   let canBeSetext = false;
 
@@ -581,8 +587,8 @@ function scanMarkdownSections(rawText) {
       continue;
     }
 
-    const fenceMatch = FENCE_OPEN_RE.exec(line);
-    if (fenceMatch && !(fenceMatch[1][0] === "`" && fenceMatch[2].includes("`"))) {
+    if (isFenceBoundary(line)) {
+      const fenceMatch = FENCE_OPEN_RE.exec(line);
       fence = { char: fenceMatch[1][0], len: fenceMatch[1].length };
       current.lines.push(line);
       canBeSetext = false;
@@ -593,6 +599,7 @@ function scanMarkdownSections(rawText) {
     if (atx) {
       flush();
       current = { level: atx.level, title: atx.title, lines: [line] };
+      bodyStart = 1;
       canBeSetext = false;
       continue;
     }
@@ -600,12 +607,24 @@ function scanMarkdownSections(rawText) {
     if (canBeSetext) {
       const setextMatch = SETEXT_UNDERLINE_RE.exec(line);
       if (setextMatch) {
-        const titleLine = current.lines.pop();
-        flush();
-        const level = setextMatch[1][0] === "=" ? 1 : 2;
-        current = { level, title: titleLine.trim(), lines: [titleLine, line] };
-        canBeSetext = false;
-        continue;
+        let startIdx = current.lines.length;
+        while (startIdx > bodyStart) {
+          const prevLine = current.lines[startIdx - 1];
+          if (!prevLine.trim() || parseAtxHeading(prevLine) || isFenceBoundary(prevLine) || NON_PARAGRAPH_START_RE.test(prevLine)) {
+            break;
+          }
+          startIdx -= 1;
+        }
+        if (startIdx < current.lines.length) {
+          const headingLines = current.lines.splice(startIdx);
+          flush();
+          const level = setextMatch[1][0] === "=" ? 1 : 2;
+          const title = headingLines.map(l => l.trim()).join(" ");
+          current = { level, title, lines: [...headingLines, line] };
+          bodyStart = current.lines.length;
+          canBeSetext = false;
+          continue;
+        }
       }
     }
 

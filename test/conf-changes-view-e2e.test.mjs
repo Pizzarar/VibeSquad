@@ -1385,9 +1385,15 @@ test("Conf41 H2: delayed 409 does not erase newer local edit (same rev retries, 
     await page.waitForTimeout(550);
     assert.equal(patchesB.length, 1, "draft must wait for review before saving against new fingerprint");
 
-    // Once user reviews and blurs again, the preserved draft saves cleanly against the new revision & fingerprint.
+    // Focusing and blurring the unchanged conflict draft must NOT autosave it.
     await noteInput.focus();
     await noteInput.blur();
+    await page.waitForTimeout(300);
+    assert.equal(patchesB.length, 1, "blurring unchanged conflict draft must NOT PATCH");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+
+    // Once user clicks "Save preserved changes", the preserved draft saves cleanly against the new revision & fingerprint.
+    await page.getByTestId("conf-changes-save-preserved").click();
     await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
     assert.equal(patchesB.length, 2);
     assert.equal(patchesB[1].note, "edit 2 precious draft");
@@ -1559,12 +1565,19 @@ test("Conf44 H2: 409 preserving Keep + note stays unresolved until Save preserve
     assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
     assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
 
-    // Blur the note alone: note saves, but Keep is STILL unresolved so status must NOT say "Saved".
+    // Focusing and blurring the unchanged conflict draft must NOT autosave it; both stay pending.
     await noteInput.focus();
     await noteInput.blur();
+    await page.waitForTimeout(300);
+    assert.equal(patches.length, 1, "blurring unchanged preserved note must NOT send a PATCH");
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
+
+    // Editing the note fresh and blurring saves the note, while Keep is STILL unresolved so status must NOT say "Saved".
+    await noteInput.fill("edited note draft");
+    await noteInput.blur();
     await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-conflict-banner"]')?.textContent?.includes("1 pending change"));
-    assert.equal(serverMarks.cards["card-camp"]?.note, "preserved note draft");
-    assert.equal(serverMarks.cards["card-camp"]?.mark, undefined, "Keep must not have been sent by blurring note");
+    assert.equal(serverMarks.cards["card-camp"]?.note, "edited note draft");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, undefined, "Keep must not have been sent by editing note");
     const statusAfterNote = await page.getByTestId("conf-changes-save-status").textContent();
     assert.notEqual(statusAfterNote?.trim(), "Saved", "status must NOT claim Saved while preserved Keep is unresolved");
     assert.match(statusAfterNote, /Cards updated — review and save your draft/);
@@ -2754,6 +2767,195 @@ test("Conf58 H1: orphaned rejected note stays recoverable in conflict banner whe
     assert.ok(await page.getByTestId("conf-changes-discard-preserved").isVisible());
 
     // Clicking Discard clears the orphaned draft and banner.
+    await page.getByTestId("conf-changes-discard-preserved").click();
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-orphaned-drafts").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-save-status").count(), 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf61 H1: tabbing out of unchanged preserved card note or room note sends no PATCH", { timeout: 60_000 }, async () => {
+  let releaseEdit1;
+  const edit1Started = new Promise(resolve => { releaseEdit1 = resolve; });
+  let finishEdit1;
+  const edit1Gate = new Promise(resolve => { finishEdit1 = resolve; });
+  const patches = [];
+  let serverMarks = { cards: {}, questions: {} };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patches.push(body);
+        if (patches.length === 1 && body.note === "trigger v4 409") {
+          releaseEdit1();
+          await edit1Gate;
+          const updated = makeModelChanges({ cards: {}, questions: {} });
+          updated.generatedAt = "2026-12-27T07:10:00.000Z";
+          updated.cards[0].change = "Regenerated camp proposal v4.";
+          updated.cards[0].fingerprint = "fp-card-camp-v4";
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards changed after you loaded them.",
+              changes: { ...updated, final: true },
+            },
+          });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    const roomNote = page.getByTestId("conf-changes-room-note");
+    await campNote.waitFor();
+
+    // Queue a card note + room note draft while PATCH 1 hits 409 returning fp-card-camp-v4.
+    await campNote.fill("trigger v4 409");
+    await campNote.blur();
+    await edit1Started;
+    await roomNote.fill("preserved room note draft");
+    finishEdit1();
+
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Regenerated camp proposal v4."));
+    assert.equal(patches.length, 1);
+    assert.equal(await campNote.inputValue(), "trigger v4 409");
+    assert.equal(await roomNote.inputValue(), "preserved room note draft");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
+
+    // Focus and Tab out of BOTH unchanged conflict drafts -> NO PATCH may be sent.
+    await campNote.focus();
+    await page.keyboard.press("Tab");
+    await roomNote.focus();
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(550);
+    assert.equal(patches.length, 1, "tabbing out of unchanged preserved drafts must NOT send PATCHes");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
+    assert.equal(serverMarks.cards["card-camp"]?.note, undefined);
+    assert.equal(serverMarks.roomNote, undefined);
+
+    // Explicitly clicking Save preserved changes persists both against fp-card-camp-v4.
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(serverMarks.cards["card-camp"]?.note, "trigger v4 409");
+    assert.equal(serverMarks.roomNote, "preserved room note draft");
+    const campPatch = patches.slice(1).find(p => p.cardId === "card-camp");
+    assert.equal(campPatch?.fingerprint, "fp-card-camp-v4");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf61 M2: removed question choice is orphaned in conflict banner and never submitted", { timeout: 60_000 }, async () => {
+  const patches = [];
+  const serverMarks = { cards: {}, questions: {} };
+
+  const withChangedChoices = () => {
+    const next = makeModelChanges({ cards: {}, questions: {} });
+    next.generatedAt = "2026-12-27T07:15:00.000Z";
+    next.questions = next.questions.map(q => q.id === "q-floors"
+      ? { ...q, choices: ["Six floors", "Twelve floors"] }
+      : q);
+    return { ...next, final: true };
+  };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patches.push(body);
+        if (patches.length === 1 && body.questionId === "q-floors" && body.choice === "Ten floors") {
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards changed after you loaded them.",
+              changes: withChangedChoices(),
+            },
+          });
+        }
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const qFloors = page.locator('[data-question-id="q-floors"]');
+    await qFloors.waitFor();
+
+    // Select "Ten floors"; server returns 409 with q-floors still present but options replaced.
+    await qFloors.getByRole("button", { name: "Ten floors" }).click();
+    await page.waitForFunction(() => document.querySelector('[data-question-id="q-floors"]')?.textContent?.includes("Six floors"));
+
+    // Old choice must appear in conf-changes-orphaned-drafts, not be selected, and hide Save preserved changes.
+    const banner = page.getByTestId("conf-changes-conflict-banner");
+    await banner.waitFor();
+    assert.ok(await banner.isVisible());
+    assert.match(await banner.textContent(), /1 pending change/);
+    const orphanedList = page.getByTestId("conf-changes-orphaned-drafts");
+    assert.ok(await orphanedList.isVisible());
+    assert.match(await orphanedList.textContent(), /option removed/i);
+    assert.match(await orphanedList.textContent(), /Ten floors/);
+    assert.equal(await page.getByTestId("conf-changes-save-preserved").count(), 0, "hide Save preserved changes when only orphaned choice remains");
+    assert.ok(await page.getByTestId("conf-changes-discard-preserved").isVisible());
+    assert.equal(patches.length, 1);
+
+    // Clicking Discard clears the orphaned choice and banner.
     await page.getByTestId("conf-changes-discard-preserved").click();
     assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
     assert.equal(await page.getByTestId("conf-changes-orphaned-drafts").count(), 0);

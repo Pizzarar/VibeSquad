@@ -382,7 +382,22 @@ function buildPatchForFieldKey(fieldKey: string, currentMarks: OwnerChangeMarks)
   return null;
 }
 
-function canApplyFieldKeyToState(nextChanges: RoomChangesState, fieldKey: string): boolean {
+function isValidChoiceForQuestion(
+  question: { choices?: string[] },
+  rawChoice: unknown,
+): boolean {
+  if (rawChoice === undefined || rawChoice === null) return true;
+  if (typeof rawChoice !== "string") return false;
+  const trimmedChoice = rawChoice.trim();
+  if (!trimmedChoice) return true;
+  return Array.isArray(question.choices) && question.choices.includes(trimmedChoice);
+}
+
+function canApplyFieldKeyToState(
+  nextChanges: RoomChangesState,
+  fieldKey: string,
+  patch?: SaveChangeMarksInput,
+): boolean {
   if (fieldKey === "room-note") return true;
   if (fieldKey.startsWith("card-mark:")) {
     const cardId = fieldKey.slice("card-mark:".length);
@@ -394,7 +409,9 @@ function canApplyFieldKeyToState(nextChanges: RoomChangesState, fieldKey: string
   }
   if (fieldKey.startsWith("q-choice:")) {
     const questionId = fieldKey.slice("q-choice:".length);
-    return nextChanges.questions.some(q => q.id === questionId);
+    const question = nextChanges.questions.find(q => q.id === questionId);
+    if (!question) return false;
+    return patch ? isValidChoiceForQuestion(question, patch.choice) : true;
   }
   if (fieldKey.startsWith("q-answer:")) {
     const questionId = fieldKey.slice("q-answer:".length);
@@ -415,8 +432,9 @@ function hasDraftContent(patch: SaveChangeMarksInput): boolean {
 function describeOrphanedDraft(
   fieldKey: string,
   patch: SaveChangeMarksInput,
-  isIntermediate: boolean,
+  currentChanges: RoomChangesState | null,
 ): { label: string; value: string } {
+  const isIntermediate = currentChanges?.final === false;
   const cardSuffix = isIntermediate ? " (updating)" : " (card removed)";
   const qSuffix = isIntermediate ? " (updating)" : " (question removed)";
   if (fieldKey.startsWith("card-note:") && typeof patch.note === "string") {
@@ -429,7 +447,14 @@ function describeOrphanedDraft(
     return { label: `Answer${qSuffix}`, value: patch.answer };
   }
   if (fieldKey.startsWith("q-choice:") && typeof patch.choice === "string") {
-    return { label: `Choice${qSuffix}`, value: patch.choice };
+    const questionId = fieldKey.slice("q-choice:".length);
+    const questionStillExists = Boolean(currentChanges?.questions.some(q => q.id === questionId));
+    const choiceSuffix = isIntermediate
+      ? " (updating)"
+      : questionStillExists
+        ? " (option removed)"
+        : " (question removed)";
+    return { label: `Choice${choiceSuffix}`, value: patch.choice };
   }
   if (fieldKey === "room-note" && typeof patch.roomNote === "string") {
     return { label: "Conference note", value: patch.roomNote };
@@ -540,7 +565,7 @@ export function ConferenceChanges({
     const isIntermediate = nextChanges.final === false;
     const candidatePatches = new Map<string, SaveChangeMarksInput>();
     const currentPatchFor = (key: string, fallback?: SaveChangeMarksInput): SaveChangeMarksInput | null => {
-      const targetVisible = prevChanges ? canApplyFieldKeyToState(prevChanges, key) : false;
+      const targetVisible = prevChanges ? canApplyFieldKeyToState(prevChanges, key, storedDrafts?.get(key) ?? fallback) : false;
       const livePatch = targetVisible ? buildPatchForFieldKey(key, prevMarks) : null;
       return livePatch ?? storedDrafts?.get(key) ?? fallback ?? null;
     };
@@ -588,7 +613,7 @@ export function ConferenceChanges({
     let mergedMarks = serverMarks;
     const nextPreservedPatches = new Map<string, SaveChangeMarksInput>();
     for (const [key, patch] of candidatePatches.entries()) {
-      if (canApplyFieldKeyToState(nextChanges, key)) {
+      if (canApplyFieldKeyToState(nextChanges, key, patch)) {
         mergedMarks = applyMarkPatch(mergedMarks, patch);
         const bumpedSeq = seqMap.get(key) ?? 1;
         dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
@@ -795,10 +820,13 @@ export function ConferenceChanges({
   function flushTextPatch(fieldKey: string, value: string, patch: SaveChangeMarksInput) {
     if (locked || !editsAllowed) return;
     const hadTimer = timersRef.current.has(fieldKey);
+    const drafts = roomConflictDrafts.get(roomIdRef.current);
+    const hasUnreviewedConflictDraft = Boolean(drafts?.has(fieldKey));
+    const isFailedRetry = failedKeysRef.current.has(fieldKey);
+    if (!hadTimer && hasUnreviewedConflictDraft && !isFailedRetry) return;
     const lastSent = lastSentValuesRef.current.get(fieldKey);
     if (!hadTimer && lastSent === value) return;
     const seq = nextFieldSeq(fieldKey);
-    const drafts = roomConflictDrafts.get(roomIdRef.current);
     if (drafts?.has(fieldKey)) {
       drafts.set(fieldKey, patch);
     }
@@ -833,9 +861,11 @@ export function ConferenceChanges({
     const currentMarks = marksRef.current;
     const currentChanges = changesRef.current;
     for (const fieldKey of keys) {
-      if (currentChanges && !canApplyFieldKeyToState(currentChanges, fieldKey)) continue;
-      const patch = buildPatchForFieldKey(fieldKey, currentMarks) ?? drafts.get(fieldKey);
+      const storedPatch = drafts.get(fieldKey);
+      if (currentChanges && storedPatch && !canApplyFieldKeyToState(currentChanges, fieldKey, storedPatch)) continue;
+      const patch = buildPatchForFieldKey(fieldKey, currentMarks) ?? storedPatch;
       if (!patch) continue;
+      if (currentChanges && !canApplyFieldKeyToState(currentChanges, fieldKey, patch)) continue;
       const seq = nextFieldSeq(fieldKey);
       void sendPatchNow(fieldKey, patch, seq);
     }
@@ -1147,7 +1177,7 @@ export function ConferenceChanges({
     const applicable: Array<{ fieldKey: string; patch: SaveChangeMarksInput }> = [];
     const orphaned: Array<{ fieldKey: string; patch: SaveChangeMarksInput }> = [];
     for (const [fieldKey, patch] of conflictDrafts) {
-      if (!changes || canApplyFieldKeyToState(changes, fieldKey)) {
+      if (!changes || canApplyFieldKeyToState(changes, fieldKey, patch)) {
         applicable.push({ fieldKey, patch });
       } else if (hasDraftContent(patch)) {
         orphaned.push({ fieldKey, patch });
@@ -1210,7 +1240,7 @@ export function ConferenceChanges({
           {orphanedDrafts.length > 0 && (
             <ul className="cc-orphaned-drafts" data-testid="conf-changes-orphaned-drafts">
               {orphanedDrafts.map(({ fieldKey, patch }) => {
-                const desc = describeOrphanedDraft(fieldKey, patch, changes?.final === false);
+                const desc = describeOrphanedDraft(fieldKey, patch, changes);
                 return (
                   <li key={fieldKey} className="cc-orphaned-draft-item">
                     <span className="cc-orphaned-draft-label">{desc.label}:</span>{" "}
