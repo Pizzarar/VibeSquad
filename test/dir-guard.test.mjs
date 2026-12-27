@@ -595,3 +595,104 @@ test("Solid621 H1: mktemp -d checks the resolved parent dir and does not skip ex
     assert.match(check(`mktemp -d ${fw(symParent)}/foo.XXXXXX`) ?? "", /VibeSquad internal state/);
   }
 });
+
+test("Solid624 H1: unquoted redirection operators attached to -d split cleanly", () => {
+  const sHome = join(root, "h624");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-624");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const vsEnv = { HOME: sHome, TMPDIR: vsDir, VS_AGENT_ID: "rn-624-h1" };
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-624-h1" };
+  const checkVs = (command) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: vsEnv });
+  const checkSafe = (command) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: safeEnv });
+
+  // Attached and separated redirections targeting default $TMPDIR
+  for (const cmd of [
+    "mktemp -d>/dev/null",
+    "mktemp -d >/dev/null",
+    "mktemp -d2>/dev/null",
+    "mktemp -d 2>/dev/null",
+    "mktemp -d2>&1",
+    "mktemp -d 2>&1",
+    "mktemp -d</dev/null",
+    "mktemp -d>>/dev/null",
+    "mktemp -d&>/dev/null",
+    "mktemp -d&>>/dev/null",
+    "mktemp -d>|/dev/null",
+    "mktemp -d<>/dev/null",
+    "mktemp -d<<<foo",
+    "TMPDIR=~/.vibesquad>/dev/null mktemp -d",
+    ">/dev/null mktemp -d",
+  ]) {
+    assert.deepEqual(dirsCreatedBy(cmd, { cwd: repo, env: vsEnv }), [join(vsDir, "tmp.XXXXXX")], cmd);
+    assert.match(checkVs(cmd) ?? "", /VibeSquad internal state/, cmd);
+  }
+
+  // Attached redirection followed by an explicit ~/.vibesquad template operand
+  assert.deepEqual(
+    dirsCreatedBy("mktemp -d>/dev/null ~/.vibesquad/x.XXXXXX", { cwd: repo, env: safeEnv }),
+    [join(vsDir, "x.XXXXXX")],
+  );
+  assert.match(checkSafe("mktemp -d>/dev/null ~/.vibesquad/x.XXXXXX") ?? "", /VibeSquad internal state/);
+  assert.match(checkSafe("mktemp -d >/dev/null ~/.vibesquad/x.XXXXXX") ?? "", /VibeSquad internal state/);
+  assert.match(checkSafe("mktemp -d</dev/null ~/.vibesquad/x.XXXXXX") ?? "", /VibeSquad internal state/);
+  assert.match(checkSafe("mktemp -d&>/dev/null ~/.vibesquad/x.XXXXXX") ?? "", /VibeSquad internal state/);
+
+  // Quoted '>' stays literal (not treated as a redirection operator)
+  assert.deepEqual(
+    dirsCreatedBy('mktemp -d ">/dev/null"', { cwd: repo, env: safeEnv }),
+    [join(repo, ">/dev/null")],
+  );
+  assert.equal(checkSafe("mktemp -d>/dev/null"), null);
+  assert.equal(checkSafe("mktemp -d >/dev/null"), null);
+});
+
+test("Solid624 H2: short-circuited export/unset/bare assignments keep reachable environments", () => {
+  const sHome = join(root, "h624-env");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-624-env");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const vsEnv = { HOME: sHome, TMPDIR: vsDir, VS_AGENT_ID: "rn-624-h2" };
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-624-h2" };
+  const check = (command, curEnv) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: curEnv });
+
+  // Short-circuited && after non-env command keeps initial env alongside assigned env
+  assert.deepEqual(
+    dirsCreatedBy("false && export TMPDIR=/fixture/unused; mktemp -d", { cwd: repo, env: { HOME: sHome, TMPDIR: "/fixture/initial" } }),
+    ["/fixture/initial/tmp.XXXXXX", "/fixture/unused/tmp.XXXXXX"],
+  );
+  assert.match(check("false && export TMPDIR=/fixture/unused; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("false && unset TMPDIR; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("false && TMPDIR=/fixture/unused; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("false && export TMPDIR=/fixture/a && export TMPDIR=/fixture/b; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check('false && export TMPDIR=/fixture/unused; mktemp -d "$TMPDIR/x.XXXXXX"', vsEnv) ?? "", /VibeSquad internal state/);
+  // Also catches newline continuation after &&
+  assert.match(check("false &&\n  export TMPDIR=/fixture/unused; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+
+  // Short-circuited || keeps both initial env and fallback env
+  assert.match(check("true || export TMPDIR=/safe; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("cmd || export TMPDIR=~/.vibesquad; mktemp -d", safeEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("cmd || unset TMPDIR; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+  assert.match(check("cmd || TMPDIR=~/.vibesquad; mktemp -d", safeEnv) ?? "", /VibeSquad internal state/);
+
+  // Pure env-op followed by && runs unconditionally (existing behavior stays exact)
+  assert.deepEqual(
+    dirsCreatedBy("export TMPDIR=~/.vibesquad && unset TMPDIR && mktemp -d", { cwd: repo, env: safeEnv }),
+    [join("/tmp", "tmp.XXXXXX")],
+  );
+  assert.equal(check("export TMPDIR=~/.vibesquad && unset TMPDIR && mktemp -d", safeEnv), null);
+
+  // Pure env-op with a command substitution may fail, so a subsequent && export stays conditional
+  assert.match(check('export X="$(false)" && export TMPDIR=/safe; mktemp -d', vsEnv) ?? "", /VibeSquad internal state/);
+  // Subshell exit code is unknown, so subsequent && export stays conditional
+  assert.match(check("(false) && export TMPDIR=/safe; mktemp -d", vsEnv) ?? "", /VibeSquad internal state/);
+
+  // Unreachable-env cap stays bounded and preserves the initial env
+  const many = Array.from({ length: 20 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ") + "; mktemp -d";
+  const manyDirs = dirsCreatedBy(many, { cwd: repo, env: vsEnv });
+  assert.ok(manyDirs.length <= 16, `expected <= 16 dirs, got ${manyDirs.length}`);
+  assert.ok(manyDirs.includes(join(vsDir, "tmp.XXXXXX")), "initial TMPDIR must be preserved");
+  assert.match(check(many, vsEnv) ?? "", /VibeSquad internal state/);
+});

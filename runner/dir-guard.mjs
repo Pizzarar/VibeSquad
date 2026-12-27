@@ -39,8 +39,11 @@ const exists = (p) => { try { statSync(p); return true; } catch { return false; 
 const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
 
 const MAX_SYMLINK_HOPS = 40;
-const REDIR_STANDALONE = /^(?:\d*(?:>>?|>\||<>|>&|<&|<{1,3})|&>>?)$/;
-const REDIR_ANY = /^(?:\d*(?:>>?|>\||<>|>&|<&|<{1,3})|&>>?)/;
+const MAX_TRACKED_ENVS = 16;
+const REDIR_STANDALONE = /^(?:\d*(?:>>|>\||>&|<>|<&|<<<|<<|>|<)|&>>?)$/;
+const REDIR_ANY = /^(?:\d*(?:>>|>\||>&|<>|<&|<<<|<<|>|<)|&>>?)/;
+const REDIR_OPS_BASH = ['&>>', '&>', '<<<', '<<', '>>', '>&', '<&', '<>', '>|', '>', '<'];
+const REDIR_OPS_PS = ['>>', '>&', '>'];
 
 function defaultTmpBase(env, dir, at) {
   if (env.TMPDIR === null) return null; // dynamic TMPDIR=... prefix on the command
@@ -62,7 +65,7 @@ function mktempTargets(args, dir, env, at) {
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     const t = w.text;
-    if (REDIR_ANY.test(t)) {
+    if (!w.quoted && REDIR_ANY.test(t)) {
       if (REDIR_STANDALONE.test(t)) i++;
       continue;
     }
@@ -133,17 +136,32 @@ function operands(words, valueOpts = new Set()) {
   const out = [];
   let literal = false;
   for (let i = 0; i < words.length; i++) {
-    const t = words[i].text;
+    const w = words[i];
+    const t = w.text;
     if (!literal && t === '--') literal = true;
     else if (!literal && t.length > 1 && t.startsWith('-')) { if (valueOpts.has(t)) i++; }
-    else if (/^\d?>>?/.test(t) || t === '<') { if (/^(\d?>>?|<)$/.test(t)) i++; }
-    else out.push(words[i]);
+    else if (!w.quoted && REDIR_ANY.test(t)) { if (REDIR_STANDALONE.test(t)) i++; }
+    else out.push(w);
   }
   return out;
 }
 
 const TRACKED_ENV_VARS = new Set(['TMPDIR', 'TEMP', 'TMP', 'VIBESQUAD_HOME']);
 const RAW_OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
+const envKey = (envObj) => JSON.stringify(['TMPDIR', 'TEMP', 'TMP', 'VIBESQUAD_HOME'].map((k) => (envObj[k] === undefined ? ['U'] : envObj[k] === null ? ['D'] : ['S', envObj[k]])));
+function mergeEnvs(listA, listB) {
+  const seen = new Set();
+  const out = [];
+  for (const e of [...listA, ...listB]) {
+    const k = envKey(e);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(e);
+    if (out.length >= MAX_TRACKED_ENVS) break;
+  }
+  return out;
+}
+const dedupeEnvs = (list) => mergeEnvs(list, []);
 const assignTrackedEnv = (target, word) => {
   const m = /^([A-Za-z_]\w*)=(.*)$/.exec(word.text);
   if (!m || !TRACKED_ENV_VARS.has(m[1])) return target;
@@ -280,14 +298,20 @@ function splitRawSegments(src, { powershell = false } = {}) {
       i++;
       continue;
     }
+    const redirOp = (powershell ? REDIR_OPS_PS : REDIR_OPS_BASH).find((o) => s.startsWith(o, i));
+    if (redirOp) {
+      if (!redirOp.startsWith('&') && word !== null && /^\d+$/.test(word)) {
+        words.push(word + redirOp);
+        word = null;
+      } else {
+        flushWord();
+        words.push(redirOp);
+      }
+      i += redirOp.length;
+      continue;
+    }
     const op = RAW_OPS.find((o) => s.startsWith(o, i));
     if (op) {
-      if (op === '&' && (s[i - 1] === '>' || s[i + 1] === '>')) {
-        start();
-        word += c;
-        i++;
-        continue;
-      }
       flushWord();
       flushSeg(op);
       i += op.length;
@@ -309,104 +333,157 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   const segs = splitRawSegments(command, { powershell });
   const expandWord = (raw, envObj) => tokenize(raw, { env: tokenizeEnv(envObj), powershell }).tokens.filter((t) => t.type === 'word');
   let dir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
-  let curEnv = env;
+  let envs = [env];
+  let prevOp = null;
+  let prevPureEnv = false;
   const stack = [];
   const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
-  const add = (p) => { if (p && !exists(p)) out.push(p); };
   for (const { words: rawWords, op } of segs) {
-    let idx = 0;
-    let segEnv = curEnv;
-    const prefixWords = [];
-    while (idx < rawWords.length) {
-      const toks = expandWord(rawWords[idx], segEnv);
-      if (!toks.length) { idx++; continue; }
-      const w = toks[0];
-      if (!/^[A-Za-z_]\w*=/.test(w.text) && !WRAPPERS.has(w.text)) break;
-      if (dir && w.subs?.length) {
-        for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
+    if (!rawWords.length) {
+      if (op === '(') {
+        stack.push({ dir, envs });
+        prevPureEnv = false;
+        prevOp = op;
+      } else if (op === ')' && stack.length) {
+        ({ dir, envs } = stack.pop());
+        prevPureEnv = false;
+        prevOp = op;
+      } else if (op !== '\n' || (prevOp !== '&&' && prevOp !== '||')) {
+        prevPureEnv = false;
+        prevOp = op;
       }
-      segEnv = assignTrackedEnv(segEnv, w);
-      prefixWords.push(w);
-      idx++;
+      continue;
     }
-    const cmdToks = idx < rawWords.length ? expandWord(rawWords[idx], curEnv) : [];
-    const name = cmdToks.length ? path.basename(cmdToks[0].text).toLowerCase().replace(/\.exe$/, '') : '';
-    const ws = [...cmdToks];
-    for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
-    if (dir) {
+    const conditional = prevOp === '||' || (prevOp === '&&' && !prevPureEnv);
+    const nextEnvs = [];
+    let allPureEnv = true;
+    let nextDir = dir;
+    let updatedDir = false;
+    const segSeen = new Set();
+    const emit = (p) => { if (p && !segSeen.has(p)) { segSeen.add(p); out.push(p); } };
+    const add = (p) => { if (p && !exists(p)) emit(p); };
+    for (const curEnv of envs) {
+      let idx = 0;
+      let segEnv = curEnv;
+      let hasSubs = false;
+      const prefixWords = [];
+      while (idx < rawWords.length) {
+        const toks = expandWord(rawWords[idx], segEnv);
+        if (!toks.length) { idx++; continue; }
+        const w = toks[0];
+        if (!w.quoted && REDIR_ANY.test(w.text)) { idx += REDIR_STANDALONE.test(w.text) ? 2 : 1; continue; }
+        if (!/^[A-Za-z_]\w*=/.test(w.text) && !WRAPPERS.has(w.text)) break;
+        if (w.subs?.length) {
+          hasSubs = true;
+          if (dir) for (const sub of w.subs) for (const p of dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp })) emit(p);
+        }
+        segEnv = assignTrackedEnv(segEnv, w);
+        prefixWords.push(w);
+        idx++;
+      }
+      const cmdToks = idx < rawWords.length ? expandWord(rawWords[idx], curEnv) : [];
+      const name = cmdToks.length ? path.basename(cmdToks[0].text).toLowerCase().replace(/\.exe$/, '') : '';
+      const ws = [...cmdToks];
+      for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
       for (const w of ws) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
-      }
-    }
-    let args = ws.slice(1);
-    if (!name) {
-      if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) curEnv = segEnv;
-    } else if (name === 'export') {
-      // In Bash, all export operands expand against the pre-command environment before any assignment applies.
-      let nextEnv = curEnv;
-      for (const w of args) {
-        if (/^[A-Za-z_]\w*=/.test(w.text)) nextEnv = assignTrackedEnv(nextEnv, w);
-      }
-      curEnv = nextEnv;
-    } else if (name === 'unset') {
-      let unsetFuncs = false;
-      let literal = false;
-      for (const w of args) {
-        if (!literal && w.text === '--') { literal = true; continue; }
-        if (!literal && w.text === '-f') { unsetFuncs = true; continue; }
-        if (!literal && w.text === '-v') { unsetFuncs = false; continue; }
-        if (!unsetFuncs && TRACKED_ENV_VARS.has(w.text)) {
-          const next = { ...curEnv };
-          delete next[w.text];
-          curEnv = next;
+        if (w.subs?.length) {
+          hasSubs = true;
+          if (dir) for (const sub of w.subs) for (const p of dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp })) emit(p);
         }
       }
-    } else if (CD.has(name)) {
-      const target = operands(args)[0];
-      dir = target ? at(dir, target) : curEnv.HOME || os.homedir();
-    } else if (name === 'mktemp') {
-      // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
-      if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) if (p) out.push(p);
-    } else if (SHELLS.has(name)) {
-      const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
-      if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
-    } else if (mktemp !== 'only') {
-      if (name === 'mkdir' || name === 'md') {
-        for (const w of operands(args, VALUE_OPTS.mkdir)) if (!/^-/.test(w.text)) add(at(dir, w));
-      } else if (name === 'git') {
-        let base = dir;
-        while (args.length && args[0].text.startsWith('-')) {
-          if (args[0].text === '-C') { base = at(base, args[1]); args = args.slice(2); } else if (args[0].text === '-c') args = args.slice(2);
-          else args = args.slice(1);
+      let args = ws.slice(1);
+      let branchEnv = curEnv;
+      let branchPureEnv = false;
+      if (!name) {
+        if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) {
+          branchEnv = segEnv;
+          branchPureEnv = !hasSubs;
         }
-        if (args[0]?.text === 'clone') {
-          const [url, dest] = operands(args.slice(1), VALUE_OPTS.clone);
-          const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
-          add(at(base, dest ?? (derived ? { text: derived } : null)));
+      } else if (name === 'export') {
+        // In Bash, all export operands expand against the pre-command environment before any assignment applies.
+        let expEnv = curEnv;
+        for (const w of args) {
+          if (/^[A-Za-z_]\w*=/.test(w.text)) expEnv = assignTrackedEnv(expEnv, w);
         }
-      } else if (name === 'cp' || name === 'copy-item') {
-        const recursive = args.some((w) => (name === 'cp' ? /^(-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/.test(w.text) : /^-rec/i.test(w.text)));
-        if (recursive) {
-          const flag = args.findIndex((w) => /^(-t|--target-directory|-Destination)$/i.test(w.text));
-          const eq = args.find((w) => w.text.startsWith('--target-directory='));
-          let dest = eq ? { ...eq, text: eq.text.slice('--target-directory='.length) } : flag >= 0 ? args[flag + 1] : null;
-          if (flag >= 0) args = args.filter((_, i) => i !== flag && i !== flag + 1);
-          const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
-          if (!dest) dest = ops.pop();
-          const to = at(dir, dest);
-          if (to && !exists(to)) add(to);
-          else if (to) for (const src of ops) {
-            const from = at(dir, src);
-            try { if (statSync(from).isDirectory() && !/[\\/]\.?$/.test(src.text)) add(path.join(to, path.basename(from))); } catch { /* unknown source */ }
+        branchEnv = expEnv;
+        branchPureEnv = !hasSubs;
+      } else if (name === 'unset') {
+        let unsetFuncs = false;
+        let literal = false;
+        let expEnv = curEnv;
+        for (const w of args) {
+          if (!literal && w.text === '--') { literal = true; continue; }
+          if (!literal && w.text === '-f') { unsetFuncs = true; continue; }
+          if (!literal && w.text === '-v') { unsetFuncs = false; continue; }
+          if (!unsetFuncs && TRACKED_ENV_VARS.has(w.text)) {
+            const next = { ...expEnv };
+            delete next[w.text];
+            expEnv = next;
           }
         }
-      } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
-        const i = args.findIndex((w) => /^-path$/i.test(w.text));
-        add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
+        branchEnv = expEnv;
+        branchPureEnv = !hasSubs;
+      } else if (CD.has(name)) {
+        if (!updatedDir) {
+          const target = operands(args)[0];
+          nextDir = target ? at(dir, target) : curEnv.HOME || os.homedir();
+          updatedDir = true;
+        }
+      } else if (name === 'mktemp') {
+        // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
+        if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) if (p) emit(p);
+      } else if (SHELLS.has(name)) {
+        const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
+        if (i >= 0 && args[i + 1] && dir) for (const p of dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1, mktemp })) emit(p);
+      } else if (mktemp !== 'only') {
+        if (name === 'mkdir' || name === 'md') {
+          for (const w of operands(args, VALUE_OPTS.mkdir)) if (!/^-/.test(w.text)) add(at(dir, w));
+        } else if (name === 'git') {
+          let base = dir;
+          while (args.length && args[0].text.startsWith('-')) {
+            if (args[0].text === '-C') { base = at(base, args[1]); args = args.slice(2); } else if (args[0].text === '-c') args = args.slice(2);
+            else args = args.slice(1);
+          }
+          if (args[0]?.text === 'clone') {
+            const [url, dest] = operands(args.slice(1), VALUE_OPTS.clone);
+            const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
+            add(at(base, dest ?? (derived ? { text: derived } : null)));
+          }
+        } else if (name === 'cp' || name === 'copy-item') {
+          const recursive = args.some((w) => (name === 'cp' ? /^(-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/.test(w.text) : /^-rec/i.test(w.text)));
+          if (recursive) {
+            const flag = args.findIndex((w) => /^(-t|--target-directory|-Destination)$/i.test(w.text));
+            const eq = args.find((w) => w.text.startsWith('--target-directory='));
+            let dest = eq ? { ...eq, text: eq.text.slice('--target-directory='.length) } : flag >= 0 ? args[flag + 1] : null;
+            if (flag >= 0) args = args.filter((_, i) => i !== flag && i !== flag + 1);
+            const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
+            if (!dest) dest = ops.pop();
+            const to = at(dir, dest);
+            if (to && !exists(to)) add(to);
+            else if (to) for (const src of ops) {
+              const from = at(dir, src);
+              try { if (statSync(from).isDirectory() && !/[\\/]\.?$/.test(src.text)) add(path.join(to, path.basename(from))); } catch { /* unknown source */ }
+            }
+          }
+        } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
+          const i = args.findIndex((w) => /^-path$/i.test(w.text));
+          add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
+        }
       }
+      if (!branchPureEnv) allPureEnv = false;
+      nextEnvs.push(branchEnv);
     }
-    if (op === '(') stack.push({ dir, curEnv });
-    else if (op === ')' && stack.length) ({ dir, curEnv } = stack.pop());
+    dir = nextDir;
+    envs = conditional ? mergeEnvs(envs, nextEnvs) : dedupeEnvs(nextEnvs);
+    prevPureEnv = !conditional && allPureEnv;
+    if (op === '(') {
+      stack.push({ dir, envs });
+      prevPureEnv = false;
+    } else if (op === ')' && stack.length) {
+      ({ dir, envs } = stack.pop());
+      prevPureEnv = false;
+    }
+    prevOp = op;
   }
   return out;
 }
