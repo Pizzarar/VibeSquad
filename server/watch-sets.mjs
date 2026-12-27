@@ -607,7 +607,10 @@ export function classifyItem(item, set, ctx) {
     // if it finished after arming; a died one if its run started after arming or is the run this item already tracks.
     const last = ctx.suite?.result;
     const cand = [last, last?.lastFull].find(mine) ?? null;
-    const rec = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || timeOf(item.phaseSince) === timeOf(cand.startedAt) : timeOf(cand.finishedAt) >= created) ? cand : null;
+    const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || timeOf(item.phaseSince) === timeOf(cand.startedAt) : timeOf(cand.finishedAt) >= created);
+    // A saved verdict is replaced only by the same run or a run that started later (an older run's record never overwrites it).
+    const replaces = !item.run || sameRun(item.run, cand ?? {}) || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
+    const rec = counts && replaces ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
     // already published its record.
     const lock = ctx.suite?.lock;
@@ -1479,7 +1482,9 @@ export function createWatchEngine({
   /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
   function readSuite(dir) {
     if (checkTestLockDir(dir)) return {};
-    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
+    // Lock first, then the record: a finish or a death writes the record before it removes the lock, so a lock seen gone comes with its record.
+    const lock = readJson(path.join(dir, SUITE_LOCK_FILE));
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock };
   }
 
   function readRestarts() {

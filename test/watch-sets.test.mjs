@@ -1,6 +1,7 @@
 // Watch sets (docs/PLAN_COMPLETION_DIGEST_RELAY.md W1): registry, state machine, one-shot fire, persistence across a restart,
 // stall pings, retired-owner reroute, and the hold-back of watched items from the normal per-event wakes.
 import assert from "node:assert/strict";
+import fsDefault from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5191,6 +5192,50 @@ test("idea-3467: a mid-read input event that cleared lastSnap is not re-throttle
     await engine.tick();
     assert.equal(reads, 2, "input-cleared lastSnap must stay deleted for immediate reread");
   } finally {
+    sb.cleanup();
+  }
+});
+
+test("solid794 H1: a saved FAIL is not replaced by an older run's PASS; a later run's result does replace it", () => {
+  const created = NOW - 10 * MIN;
+  const item = { kind: "suite", ref: "rn-a", phase: "finished", state: "fail", report: "FAIL 2/3 pass, 1 fail", run: { agentId: "rn-a", pid: 22, startedAt: new Date(NOW - 4 * MIN).toISOString() } };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const ctx = (result) => ({ now: NOW, startedAt: created, agents: new Map(), reports: new Map(), suite: { result, lock: null }, restarts: [], alive: () => false });
+  const older = FULL(11, { startedAt: NOW - 8 * MIN, finishedAt: NOW - 7 * MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  const r = classifyItem(item, set, ctx({ ...PART(33), lastFull: older }));
+  assert.equal(r.state, "fail");
+  assert.equal(r.report, item.report);
+  const later = FULL(44, { startedAt: NOW - 2 * MIN, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  assert.equal(classifyItem(item, set, ctx(later)).state, "done");
+  const same = FULL(22, { startedAt: new Date(NOW - 4 * MIN).toISOString(), finishedAt: NOW - MIN, tests: 3, pass: 2, fail: 1, failingFiles: [] });
+  assert.equal(classifyItem(item, set, ctx(same)).state, "fail");
+});
+
+test("solid794 M1: the lock is read before the record, so a death published during the snapshot is not lost", async () => {
+  const sb = sandbox();
+  const orig = fsDefault.readFileSync;
+  try {
+    const paths = suitePaths(sb.tmp);
+    const run = FULL(111);
+    writeFileSync(paths.lock, JSON.stringify(run));
+    const w = await suiteWatch(sb, NOW);
+    assert.equal(w.item().phase, "running");
+    // The next snapshot: right after the lock is read, the stealer writes the died record and removes the lock.
+    fsDefault.readFileSync = function (f, ...rest) {
+      const out = orig.call(this, f, ...rest);
+      if (String(f) === paths.lock) {
+        fsDefault.readFileSync = orig;
+        recordDied(paths, run);
+        rmSync(paths.lock, { force: true });
+      }
+      return out;
+    };
+    w.clock.t += MIN;
+    await w.engine.tick();
+    assert.notEqual(w.item().phase, "queued", "a lock seen gone must come with its record");
+    assert.equal(w.item().phase, "died");
+  } finally {
+    fsDefault.readFileSync = orig;
     sb.cleanup();
   }
 });
