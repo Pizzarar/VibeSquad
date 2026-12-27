@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "409a8caeca2afe1588ff60ffcb2fe942c7e88f7251e6c91f802c15dcbd109078"); // floor-doing: added doing to `{job, ord, feature, doing}` in leadFallbackPack spawn_worker rule. Before: 3e670dbc9a00e95b47d7591ed5732819e2bf04e107515e07956193884ae570a1 (hub-false-hold r6)
+  assert.equal(hash.digest("hex"), "452b73b35309c12929cf645ba14ef792e7627a10c693239795351a3f66d9bbd2"); // floor-doing: shortened "Spawn workers with `spawn_worker`" to "Spawn with `spawn_worker`" and "Pass the `profile`; send no `features`." to "Pass `profile`, no `features`." in leadFallbackPack. Before: 409a8caeca2afe1588ff60ffcb2fe942c7e88f7251e6c91f802c15dcbd109078 (floor-doing)
 });
 
 const eligible = {
