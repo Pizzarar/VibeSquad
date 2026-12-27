@@ -28,7 +28,7 @@ export const BRAINSTORM_RESTART_DEFAULT = 150_000;
 export const BRIEF_WAIT_MS = 300_000; // longest a Buddy's compaction/restart waits for its brief-update turn to end
 export const WARN_LABEL = "vs.token-warned";
 export const BRAINSTORM_WARN_NUDGE =
-  "Context check: you are past the warn threshold. Update your brief now (docs/brainstorm/<lane>.md, short diff: Decided / Open / In flight). At the hard limit VS retires you and the next pin click starts a fresh Brainstorm from the brief.";
+  "Context check: you are past the warn threshold. Automatic VibeSquad notice (not from the owner, not a hold): update your brief now (docs/brainstorm/<lane>.md, short diff: Decided / Open / In flight). At the hard limit VS retires you and the next pin click starts a fresh Brainstorm from the brief.";
 
 export function loadBrainstormThresholds(agent, rootDir = REPO_ROOT) {
   const cfg = loadTeamsConfig(rootDir);

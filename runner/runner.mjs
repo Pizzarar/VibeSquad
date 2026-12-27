@@ -71,6 +71,12 @@ export function droppedSteerSeqs(events) {
 // prompt's first token. Joined to other text (either side) it reaches the model as plain text. A path ("/home/x") is not one.
 const SLASH_RE = /^\s*\/[A-Za-z][\w:.-]*(?=\s|$)/;
 export const isSlashText = (text) => typeof text === 'string' && SLASH_RE.test(text);
+export const SERVER_PING_PREFIX = '[VibeSquad automatic message, not from the owner]';
+export function formatServerPingForModel(text) {
+  if (typeof text !== 'string' || !text.trim() || isSlashText(text)) return text;
+  if (text.startsWith(SERVER_PING_PREFIX)) return text;
+  return `${SERVER_PING_PREFIX} ${text}`;
+}
 
 // idea-869: texts (in order) grouped into turns: plain texts join with a blank line (one turn, as a coalesced queue job always
 // did), a slash command is always a turn of its own. Returns [{ text, slash }]. An item may be { text, seq, own, resume } (a
@@ -2643,9 +2649,12 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
+    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}), ...(e.serverPing === true ? { serverPing: true } : {}) })) : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
-    return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)];
+    return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)].map((it) => ({
+      ...it,
+      text: it.serverPing ? formatServerPingForModel(it.text) : it.text,
+    }));
   }
 
   // idea-869: the delivery bookkeeping of one turn group's job. A job that is a turn of its own (ownTurn), or that carries an
@@ -2682,7 +2691,7 @@ export class Runner {
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
     return {
-      items: own.map((p) => ({ text: p.text, seq: p.seq, own: true })),
+      items: own.map((p) => ({ text: p.serverPing === true ? formatServerPingForModel(p.text) : p.text, seq: p.seq, own: true })),
       upTo: Math.max(...own.map((p) => p.seq)),
       owner: own.some((p) => p.owner === true),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
@@ -3315,6 +3324,7 @@ export class Runner {
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id);
     const owner = opts.owner === true;
+    const modelText = provenance.serverPing === true ? formatServerPingForModel(text) : text;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
@@ -3323,7 +3333,7 @@ export class Runner {
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
       const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
-      queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
+      queued.text = queued.text ? `${queued.text}\n\n${modelText}` : modelText;
       queued.needsTurn = true; // a create without a prompt now has one
       queued.images = [...(queued.images ?? []), ...images];
       if (owner && !queued.owner) {
@@ -3342,7 +3352,7 @@ export class Runner {
     // idea-869: one job per turn: plain texts join as always, a slash command is a job of its own (images ride with this text).
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
-    const groups = turnGroups([...lead, text]);
+    const groups = turnGroups([...lead, modelText]);
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
@@ -3387,8 +3397,9 @@ export class Runner {
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
     const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(opts.owner === false ? { owner: false } : {}), steerOnly: true, ...provenance }).seq;
+    const modelText = provenance.serverPing === true ? formatServerPingForModel(text) : text;
     let joined;
-    try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
+    try { joined = live.handle.send(modelText, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });
       return drop('send-failed');
     }

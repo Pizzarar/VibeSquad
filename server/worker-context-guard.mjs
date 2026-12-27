@@ -35,11 +35,11 @@ export const WORKER_REVIEWER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Read-only role: do NOT commit or edit files; keep your notes concise and prepare to finish your report at the soft limit.";
 
 export const WORKER_WRAP_NUDGE_NO_RESUME =
-  "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
+  "Context check: you are past the worker soft limit (automatic VibeSquad notice, not from the owner). Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
   "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step).";
 
 export const WORKER_REVIEWER_WRAP_NUDGE =
-  "Context check: you are past the worker soft limit. Wrap up now: start no new work, make NO commits (read-only role), " +
+  "Context check: you are past the worker soft limit (automatic VibeSquad notice, not from the owner). Wrap up now: start no new work, make NO commits (read-only role), " +
   "finish your report with your findings and verdict (or what remains unchecked), then end your turn.";
 
 export const WORKER_WRAP_NUDGE =

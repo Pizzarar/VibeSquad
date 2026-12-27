@@ -1096,7 +1096,7 @@ async function sendTool(ctx, args = {}) {
   // carries senderId instead (the runner sets owner/senderId from the verified caller anyway); no proof = no opts.
   const sender = callerAgentId(ctx);
   const opts = sender ? { senderId: sender } : (await hasOwnerProof(ctx))
-    ? { owner: true, ...(args.serverPing === true ? { serverPing: true } : {}) }
+    ? (args.serverPing === true ? { serverPing: true } : { owner: true })
     : undefined;
   const res = await ctx.withBackend({ id }, (b) => b.sendAgentPrompt(id, text, opts));
   if (clean(ctx.identity.role).toLowerCase() === "brainstorm" && planPathInText(text) && (await isOwnLaneLead(ctx, res?.redirectedTo || id))) await logPlanHandoff(ctx, text, "send");

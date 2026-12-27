@@ -369,7 +369,7 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
     if (!e || typeof e !== "object") continue;
     const seq = Number(e.seq);
     if (Number.isFinite(seq)) lastSeq = Math.max(lastSeq, seq);
-    if (e.type === "input" && e.owner === true && typeof e.text === "string" && e.text.trim()) {
+    if (e.type === "input" && e.owner === true && e.serverPing !== true && typeof e.text === "string" && e.text.trim()) {
       pending.push({ seq, text: e.text.trim() });
       turnHadOwner = true;
     } else if (e.type === "error") {

@@ -99,7 +99,7 @@ export const STALE_PREDECESSOR_MS =
 
 export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch };
 export const SOFT_FLAG_NUDGE =
-  "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
+  "VibeSquad automatic context-limit notice (not from the owner): this chat is near its size limit. Start no new block in THIS chat; running workers carry on. This is NOT a hold: your successor picks up all open work straight away. Run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
 // The keys a retire write owns (role, ord, handoff-successor). Retire paths build them on top of a label snapshot; only these
 // are sent, so a snapshot read before awaits never reverts a label written since (labels merge per key in the runner).
 const RETIRE_KEYS = ["role", "ord", "handoff-successor"];
@@ -210,7 +210,7 @@ export function scheduleTokenFlagSweep(runSweep, {
 }
 
 export const WRITE_HANDOFF_PROMPT =
-  "Write handoff now: run 'vs handoff --judgment-file <file>' (or '--judgment -') and finish your turn so VS can auto-handoff. Never edit ~/.vibesquad files by hand.";
+  "Write handoff now: run 'vs handoff --judgment-file <file>' (or '--judgment -') and finish your turn so VS can auto-handoff (VibeSquad automatic context-limit notice, not from the owner, not a hold — running workers carry on and your successor picks up open work). Never edit ~/.vibesquad files by hand.";
 export const TAKEOVER_CONFIRM_INSTRUCTION =
   "Reply confirming takeover so the previous lead can be retired.";
 
@@ -895,7 +895,7 @@ function createOwnerLogLineHandler(remaining, recovered) {
     let ev;
     try { ev = JSON.parse(line); } catch { return true; }
     if (ev?.type !== "input" || typeof ev.text !== "string") return true;
-    if (ev.owner !== true && !ev.pilotReceipt) return true;
+    if ((ev.owner !== true || ev.serverPing === true) && !ev.pilotReceipt) return true;
     const hit = matchOwnerTextByHash(ev.text, remaining);
     if (hit) {
       recovered.set(hit.hash, hit.text);
@@ -1768,6 +1768,127 @@ function dropPacketSummary(packet, b) {
   return packet.slice(0, b.start) + SUMMARY_OMITTED + packet.slice(b.end);
 }
 
+export const HANDOFF_NO_HOLD_LINE =
+  "A handoff never pauses work. Treat something as an owner hold only if the packet quotes the owner's own words with the time.";
+export const UNSUPPORTED_OWNER_CLAIM_NOTE =
+  "[UNVERIFIED: no owner:true message in the input log supports this]";
+
+const HANDOFF_TRIGGER_FACTS = Object.freeze({
+  "auto-250": "size limit (auto-250)",
+  "hard-300": "size limit (hard-300)",
+  "turn-rotation": "size limit (turn-rotation)",
+  capped: "provider cap (capped)",
+  owner: "owner button (owner)",
+  self: "the lead's own choice (self)",
+  buddy: "Buddy request (buddy)",
+  overlord: "Overlord request (overlord)",
+});
+
+export function handoffTriggerFact(trigger) {
+  const key = String(trigger ?? "").trim();
+  return HANDOFF_TRIGGER_FACTS[key] ?? (key || "unknown");
+}
+
+const OWNER_CLAIM_RE =
+  /\bowner\b[^.\n]{0,40}\b(?:explicitly\s+)?(?:request(?:ed|s)?|ask(?:ed|s)?|order(?:ed|s)?|told|said|want(?:ed|s)?|hold|pause[ds]?|stop(?:ped)?|wrap(?:[- ]?up)?)\b|\b(?:requested|ordered|directed|hold|pause[ds]?|stop(?:ped)?|wrap(?:[- ]?up)?)\s+(?:by|per|from)\s+(?:the\s+)?owner\b/i;
+const OWNER_STOP_CLAIM_RE = /\b(?:wrap(?:[- ]?up)?|stop(?:ped)?|pause[ds]?|hold|halt|freeze|wait|hand\s*off)\b/i;
+const OWNER_STOP_MSG_RE = /\b(?:wrap(?:\s*-?\s*up)?|stop|pause|hold|halt|freeze|hand\s*off|shut\s*down|wait)\b/i;
+
+export function claimsOwnerRequest(text) {
+  const s = String(text ?? "");
+  if (!s.trim() || s.includes(HANDOFF_NO_HOLD_LINE)) return false;
+  return OWNER_CLAIM_RE.test(s);
+}
+
+function readRealOwnerInputsFromLog(agentId, baseHome) {
+  const file = agentLogPath(agentId, baseHome);
+  if (!file) return { checked: false, messages: [] };
+  let fd;
+  const messages = [];
+  try {
+    const opened = openRegularLogSync(file);
+    fd = opened.fd;
+    const size = opened.size;
+    if (size <= 0) return { checked: true, messages };
+    const stopAt = Math.max(0, size - OWNER_LOG_SCAN_MAX_BYTES);
+    const CHUNK = 256 * 1024;
+    let pos = size;
+    let carry = Buffer.alloc(0);
+    const handleLine = (lineBuf) => {
+      if (!lineBuf.length) return;
+      const line = lineBuf.toString("utf8");
+      if (!line.includes('"input"') || !line.includes('"owner"')) return;
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev?.type === "input" && ev.owner === true && ev.serverPing !== true && typeof ev.text === "string" && ev.text.trim()) {
+        messages.push(ev.text);
+      }
+    };
+    while (pos > stopAt) {
+      const readStart = Math.max(stopAt, pos - CHUNK);
+      const len = pos - readStart;
+      const buf = Buffer.allocUnsafe(len);
+      let got = 0;
+      while (got < len) {
+        const n = readSync(fd, buf, got, len - got, readStart + got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got <= 0) break;
+      const chunk = got === len ? buf : buf.subarray(0, got);
+      const combined = carry.length ? Buffer.concat([chunk, carry]) : chunk;
+      let end = combined.length;
+      while (end > 0) {
+        const nl = combined.lastIndexOf(0x0a, end - 1);
+        if (nl === -1) break;
+        handleLine(combined.subarray(nl + 1, end));
+        end = nl;
+      }
+      carry = Buffer.from(combined.subarray(0, end));
+      pos = readStart;
+    }
+    if (stopAt === 0 && carry.length) handleLine(carry);
+    return { checked: true, messages };
+  } catch {
+    return { checked: false, messages };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function checkOwnerInputSupport({ agentId, baseHome, events, claimText = "" } = {}) {
+  let checked = false;
+  let messages = [];
+  if (Array.isArray(events)) {
+    checked = true;
+    messages = events
+      .filter((ev) => ev?.type === "input" && ev.owner === true && ev.serverPing !== true && typeof ev.text === "string" && ev.text.trim())
+      .map((ev) => ev.text);
+  } else if (agentId) {
+    const res = readRealOwnerInputsFromLog(agentId, baseHome);
+    checked = res.checked;
+    messages = res.messages;
+  }
+  const wantsStop = OWNER_STOP_CLAIM_RE.test(String(claimText ?? ""));
+  const supported = checked
+    ? (wantsStop ? messages.some((m) => OWNER_STOP_MSG_RE.test(m)) : messages.length > 0)
+    : false;
+  return { checked, supported, ownerMessageCount: messages.length };
+}
+
+export function annotateUnsupportedOwnerClaims(text, ownerSupport) {
+  if (!ownerSupport?.checked || ownerSupport.supported) return String(text ?? "");
+  return String(text ?? "")
+    .split("\n")
+    .map((line) => {
+      if (line.trimStart().startsWith(">") || line.includes(UNSUPPORTED_OWNER_CLAIM_NOTE)) return line;
+      return claimsOwnerRequest(line) ? `${line} ${UNSUPPORTED_OWNER_CLAIM_NOTE}` : line;
+    })
+    .join("\n");
+}
+
 export function buildSuccessorPrompt({
   laneId,
   laneName,
@@ -1776,6 +1897,8 @@ export function buildSuccessorPrompt({
   oldLead,
   oldTitle,
   trigger,
+  reason = "",
+  ownerInputCheck = null,
   packetPath,
   packetContent,
   summaryPath,
@@ -1808,10 +1931,20 @@ export function buildSuccessorPrompt({
     ? `The previous lead (${oldLead?.title || oldLead?.id}) has already been retired to "${oldTitle}".`
     : `The previous lead (${oldLead?.title || oldLead?.id}) will be retired to "${oldTitle}" once you confirm takeover.`;
 
+  const cleanReason = String(reason ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 240);
+  const reasonLine = cleanReason
+    ? `- **Lead reason:** ${cleanReason}${claimsOwnerRequest(cleanReason) && ownerInputCheck?.checked && !ownerInputCheck.supported ? ` ${UNSUPPORTED_OWNER_CLAIM_NOTE}` : ""}`
+    : "";
+  const rawPacket = (clipped ? dropPacketSummary(String(packetContent ?? ""), bounds) : String(packetContent ?? "")).trim();
+  const renderedPacket = annotateUnsupportedOwnerClaims(defangPromptFences(rawPacket), ownerInputCheck);
+
   return [
     `You are ${newTitle || `★ ${laneUpper} ord${nextOrd}`}, the successor lead for lane \`${laneId}\` (handoff trigger=${trigger} from ${oldLead?.id || oldTitle}).`,
     retirementLine,
     "",
+    `- **Trigger (server record):** ${handoffTriggerFact(trigger)}`,
+    `- **Hold status:** ${HANDOFF_NO_HOLD_LINE}`,
+    ...(reasonLine ? [reasonLine] : []),
     `- **Handoff packet:** \`${packetPath}\``,
     `- **Brainstorm summary:** \`${summaryPath}\``,
     `- **Latest plan:** \`${latestPlan}\``,
@@ -1822,7 +1955,7 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences((clipped ? dropPacketSummary(String(packetContent ?? ""), bounds) : String(packetContent ?? "")).trim()),
+    renderedPacket,
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
@@ -2697,6 +2830,15 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // E2 (@per): lead-boot arm, off unless VS_LEAD_BOOT_ARM is set (exp-lead-boot.mjs); the label carries it down the lead chain.
     const leadBoot = decideLeadBoot({ mode: deps.leadBootMode ?? process.env.VS_LEAD_BOOT_ARM, oldLead, agents: allAgents, lane: laneId, team: teamId });
+    const claimSource = [String(reason ?? ""), String(packetContent ?? "")].filter(Boolean).join("\n");
+    const ownerInputCheck = claimSource.split("\n").some((l) => !l.trimStart().startsWith(">") && claimsOwnerRequest(l))
+      ? checkOwnerInputSupport({
+          agentId: oldLead?.id,
+          baseHome: getBase(),
+          events: typeof deps.readEvents === "function" ? (() => { try { return deps.readEvents(oldLead?.id); } catch { return undefined; } })() : undefined,
+          claimText: claimSource,
+        })
+      : null;
     const prompt = buildSuccessorPrompt({
       inheritedQuestions,
       laneId,
@@ -2706,6 +2848,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       oldLead,
       oldTitle,
       trigger,
+      reason,
+      ownerInputCheck,
       packetPath,
       packetContent,
       summarySection,

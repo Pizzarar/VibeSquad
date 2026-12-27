@@ -121,7 +121,7 @@ export function foldEvent(st, e) {
       if (typeof e.text === 'string') {
         const seq = Number.isSafeInteger(e.seq) ? { seq: e.seq } : {};
         // idea-869: `resume` marks a cut turn's continue (CONTINUE_PROMPT): recovery keeps it first and its own turn (turnGroups).
-        st.pending.push({ text: e.text, owner: e.owner, ts: e.ts, ...seq, ...(e.ownTurn === true && seq.seq !== undefined ? { own: true } : {}), ...(e.resume === true ? { resume: true } : {}) });
+        st.pending.push({ text: e.text, owner: e.owner, ts: e.ts, ...seq, ...(e.ownTurn === true && seq.seq !== undefined ? { own: true } : {}), ...(e.resume === true ? { resume: true } : {}), ...(e.serverPing === true ? { serverPing: true } : {}) });
       }
     }
   }

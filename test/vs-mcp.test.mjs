@@ -799,7 +799,7 @@ test('X1b: send with an empty id and no owner proof passes no opts; with the loc
   assert.deepEqual(seen[2], { senderId: 'rn-lead1' }, 'an agent with a token never sends owner');
   const owner = tokenCtx({ id: '', token: '', backend: b, env: { VIBESQUAD_HOME: env.VIBESQUAD_HOME } }).ctx;
   await runAgentVerb('send', parseArgs(['rn-lead1', 'restart done', '--server-ping']), owner);
-  assert.deepEqual(seen[3], { owner: true, serverPing: true });
+  assert.deepEqual(seen[3], { serverPing: true });
 });
 
 test('X1b: report goes through POST /vs-log with agent headers only; a worker decision is 403, a worker done is logged with refs [self]', async () => {
