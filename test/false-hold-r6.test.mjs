@@ -1413,7 +1413,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     }
   });
 
-  await t.test("recheck replays with ONE fresh read while holding busy: read 1 says 255k restarts once without a second fetch", async () => {
+  await t.test("replay read 255k then restart-stage read 80k: no restart (r17 reads runner last)", async () => {
     const c = await runControlled({
       fetchImpl: async ({ n, buddy }) => ({
         agent: {
@@ -1423,11 +1423,11 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
         },
       }),
     });
-    assert.deepEqual(c.afterSettle, [["manual", 150_000], ["restart", 255_000]], "r16: single fresh read of 255k decides restart");
-    assert.equal(c.fetchCount, 1);
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "r17: restart-stage read of 80k overrides replay read of 255k");
+    assert.equal(c.fetchCount, 2);
   });
 
-  await t.test("fresh read 255k then evaluateBuddy's fetch throws: restarts once using verified 255k", async () => {
+  await t.test("replay read 255k then restart-stage runner read throws: restarts once using 255k from the first read", async () => {
     const c = await runControlled({
       fetchImpl: async ({ n, buddy }) => {
         if (n === 1) return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 255_000 } } };
@@ -1544,7 +1544,7 @@ test("r16: event only says look; runner read inside evaluation decides", async (
     h.releaseCompact();
     await tick(60);
     assert.deepEqual(h.restarts(), [["restart", 255_000]]);
-    assert.equal(h.fetchCount(), 1);
+    assert.equal(h.fetchCount(), 2);
   });
 
   await t.test("delayed 255k upsert during read; read 1 says 80k and read 2 says 80k: no restart, reads stop at 2", async () => {
@@ -1615,7 +1615,7 @@ test("r16: event only says look; runner read inside evaluation decides", async (
     read1Release.resolve();
     await tick(60);
     assert.deepEqual(h.restarts(), [["restart", 255_000]]);
-    assert.equal(h.fetchCount(), 2);
+    assert.equal(h.fetchCount(), 3);
   });
 
   await t.test("stop during the first read: no restart, no further reads", async () => {
@@ -1720,5 +1720,207 @@ test("r16: event only says look; runner read inside evaluation decides", async (
       await tick(60);
       assert.deepEqual(h.restarts(), [], label);
     }
+  });
+});
+
+test("r17: restart stage reads runner last and re-checks wake eligibility", async (t) => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const awaitRef = async (promise, ms = 500) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out waiting for unref timer")), ms); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const makeHarness = ({ initialTokens = 155_000, lane = "vibesquad", fetchImpl, listAgentsImpl, restartImpl, restartRetryMs = 20, isAsleepImpl } = {}) => {
+    const rootDir = mkTmp("r17-root-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    const calls = [];
+    const compactDone = deferred();
+    const heldLanes = new Set();
+    let currentTokens = initialTokens;
+    let currentLane = lane;
+    let fetchCount = 0;
+    let listCount = 0;
+    const buddy = {
+      id: "rn-buddy-r17",
+      provider: "claude",
+      status: "idle",
+      queued: false,
+      labels: { team: "vibesquad", lane: currentLane, role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: currentTokens },
+    };
+    const snap = (tok = currentTokens, ln = currentLane) => ({
+      ...buddy,
+      labels: { ...buddy.labels, lane: ln },
+      lastUsage: { contextWindowUsedTokens: tok },
+    });
+    const emit = (tok = currentTokens, { status = "idle", ln = currentLane } = {}) => {
+      currentTokens = tok;
+      currentLane = ln;
+      buddy.status = status;
+      buddy.labels = { ...buddy.labels, lane: ln };
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      for (const fn of listeners) fn({ kind: "agent", agent: snap(tok, ln) });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => {
+        listCount += 1;
+        return listAgentsImpl ? listAgentsImpl({ n: listCount, snap }) : [];
+      },
+      fetchAgent: async (id) => {
+        fetchCount += 1;
+        return fetchImpl ? fetchImpl({ n: fetchCount, id, snap }) : { agent: snap() };
+      },
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = {
+      run: async (_a, opts) => {
+        calls.push(["manual", opts.cap]);
+        if (opts.labels) buddy.labels = { ...buddy.labels, ...opts.labels };
+        await compactDone.promise;
+        return { outcome: "ok", after: 80_000 };
+      },
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartRetryMs,
+      isAsleep: isAsleepImpl ?? ((a) => heldLanes.has(a?.labels?.lane)),
+      restartBuddy: async (body) => {
+        calls.push(["restart", body.usedTokens]);
+        return restartImpl ? restartImpl(body, calls) : { ok: true };
+      },
+    });
+    t.after(() => w.stop());
+    const restarts = () => calls.filter(([k]) => k === "restart");
+    return { emit, heldLanes, releaseCompact: () => compactDone.resolve(), restarts, fetchCount: () => fetchCount, listCount: () => listCount };
+  };
+
+  await t.test("M1: first restart fails, retry roster request held, usage drops to 80k meanwhile -> no second restart", async () => {
+    const rosterStarted = deferred();
+    const rosterRelease = deferred();
+    let restartCalls = 0;
+    const h = makeHarness({
+      initialTokens: 255_000,
+      listAgentsImpl: async () => {
+        rosterStarted.resolve();
+        await rosterRelease.promise;
+        return [];
+      },
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        return { ok: true };
+      },
+    });
+    h.emit(255_000);
+    await awaitRef(rosterStarted.promise);
+    h.emit(80_000);
+    rosterRelease.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [["restart", 255_000]], "retry must not restart once runner and event both report 80k");
+  });
+
+  await t.test("M1 control: first restart fails, retry roster request held, still 255k after -> exactly one retry", async () => {
+    const rosterStarted = deferred();
+    const rosterRelease = deferred();
+    let restartCalls = 0;
+    const h = makeHarness({
+      initialTokens: 255_000,
+      listAgentsImpl: async () => {
+        rosterStarted.resolve();
+        await rosterRelease.promise;
+        return [];
+      },
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        return { ok: true };
+      },
+    });
+    h.emit(255_000);
+    await awaitRef(rosterStarted.promise);
+    rosterRelease.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [["restart", 255_000], ["restart", 255_000]]);
+    assert.equal(h.listCount(), 1);
+  });
+
+  await t.test("M2: hold set while replay read is pending, read returns 255k idle -> no restart until hold clears", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const h = makeHarness({
+      initialTokens: 155_000,
+      fetchImpl: async ({ n, snap }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+        }
+        return { agent: snap(255_000) };
+      },
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    await read1Started.promise;
+    h.heldLanes.add("vibesquad");
+    read1Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [], "lane hold set during replay read must block restart");
+
+    h.heldLanes.delete("vibesquad");
+    h.emit(255_000);
+    await tick(60);
+    assert.deepEqual(h.restarts(), [["restart", 255_000]], "after hold clears, a new over-cap event restarts once");
+  });
+
+  await t.test("M2: fresh snapshot in a held lane while event names the old lane -> no restart", async () => {
+    const h = makeHarness({
+      initialTokens: 155_000,
+      lane: "old-lane",
+      fetchImpl: async ({ snap }) => ({ agent: snap(255_000, "held-lane") }),
+    });
+    h.heldLanes.add("held-lane");
+    h.emit(155_000, { ln: "old-lane" });
+    await tick(20);
+    h.emit(255_000, { ln: "old-lane" });
+    h.releaseCompact();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [], "fresh snapshot in a held lane must block restart");
+  });
+
+  await t.test("normal path: hold set while its read is pending -> no restart", async () => {
+    const readStarted = deferred();
+    const readRelease = deferred();
+    const h = makeHarness({
+      initialTokens: 255_000,
+      fetchImpl: async ({ snap }) => {
+        readStarted.resolve();
+        await readRelease.promise;
+        return { agent: snap(255_000) };
+      },
+    });
+    h.emit(255_000);
+    await readStarted.promise;
+    h.heldLanes.add("vibesquad");
+    readRelease.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [], "lane hold set during normal read must block restart");
   });
 });

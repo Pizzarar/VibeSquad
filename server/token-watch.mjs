@@ -184,6 +184,7 @@ export function startTokenWatcher({
       if (!prefetched && afterCompactBelowCap) return { compactedBelowCap: true };
       agent = prefetched ?? live.get(agent.id) ?? agent;
       if (!prefetched && !isLiveBuddy(agent)) return;
+      if (isAsleep(agent)) { restartWaiting.delete(agent.id); return; }
       labels = agent.labels ?? {};
     }
     const used = leadUsedTokens(agent);
@@ -248,31 +249,27 @@ export function startTokenWatcher({
     }
 
     // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
-    const nowSnap = isRecheck ? prefetched : (isBusyForRestart(agent) ? null : await readFreshAgent(agent.id));
-    if (goneOrStopped()) return;
-    if (nowSnap && !isLiveBuddy(nowSnap)) { liveStop(); return; }
-    if (isBusyForRestart(agent) || isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) {
-      restartWaiting.add(agent.id);
-      return;
-    }
-    const freshUsed = nowSnap ? leadUsedTokens(nowSnap) : 0;
-    if (freshUsed > 0 && freshUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
+    if (isBusyForRestart(agent) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     if (restartRetried.has(agent.id)) {
-      if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
       let otherLive = false;
       try {
-        otherLive = await hasOtherLiveBuddy(nowSnap ?? agent);
+        otherLive = await hasOtherLiveBuddy(agent);
       } catch (e) {
         restarted.add(agent.id);
         console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
         return;
       }
-      if (goneOrStopped() || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { restartWaiting.delete(agent.id); return; }
       if (otherLive) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
-      if (isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     }
+    const nowSnap = await readFreshAgent(agent.id);
+    if (goneOrStopped()) return;
+    if ((nowSnap && !isLiveBuddy(nowSnap)) || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { liveStop(); return; }
+    if (isAsleep(nowSnap ?? live.get(agent.id) ?? agent)) { restartWaiting.delete(agent.id); return; }
+    if (isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
+    const freshUsed = nowSnap ? leadUsedTokens(nowSnap) : 0;
+    if (freshUsed > 0 && freshUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
+    if (restartRetried.has(agent.id) && typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
     restartWaiting.delete(agent.id);
-    if (goneOrStopped() || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) return;
     restarted.add(agent.id);
     let res;
     let err = null;
