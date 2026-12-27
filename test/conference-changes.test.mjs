@@ -190,13 +190,13 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
   // Valid room image is allowed; extra injected fields are dropped.
   assert.deepEqual(result.cards[0].picture, { kind: "image", imageId: "img-round-1", caption: "New layout" });
 
-  // Bogus imageId falls back safely to swap.
-  assert.deepEqual(result.cards[1].picture, { kind: "swap", before: "Fixed sidebar", after: "Drawer" });
+  // Bogus imageId falls back safely to swap with verified quote verbatim as before.
+  assert.deepEqual(result.cards[1].picture, { kind: "swap", before: "Fixed sidebar today.", after: "Drawer" });
   assert.equal(result.cards[1].split, true);
   assert.deepEqual(result.cards[1].modelsAgainst, [friendlyModelName(seatB.label)]);
 
-  // Invalid picture kind falls back safely to swap.
-  assert.deepEqual(result.cards[2].picture, { kind: "swap", before: "One step", after: "Three steps" });
+  // Invalid picture kind falls back safely to swap with verified quote verbatim as before.
+  assert.deepEqual(result.cards[2].picture, { kind: "swap", before: "One step flow today.", after: "Three steps" });
 
   // Steps capped to 5.
   assert.equal(result.cards[3].picture.kind, "steps");
@@ -424,7 +424,7 @@ test("marks persist across service reload and reject invalid inputs or prototype
   assert.throws(() => mergeChangeMarks({}, { questionId: "prototype", choice: "x" }));
 });
 
-test("mark writes and graduate are rejected with 409 while extraction is in flight", async () => {
+test("mark writes are rejected with 409 while extraction is in flight", async () => {
   const room = await service.create({ title: "ReadOnly Flight Test", squad: "efi", lineup, slate: "## Plan\n- Item A" });
   let releaseExtractor;
   const extractorStarted = new Promise(resolve => {
@@ -445,8 +445,6 @@ test("mark writes and graduate are rejected with 409 while extraction is in flig
 
   const patchRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Saved mid-flight" });
   assert.equal(patchRes.status, 409);
-  const gradRes = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
-  assert.equal(gradRes.status, 409);
 
   releaseExtractor();
   const genRes = await genPromise;
@@ -526,7 +524,7 @@ test("old finished room without room.changes opens immediately, generates cleanl
   assert.equal(gen.status, 200);
   assert.equal(gen.changes.source, "model");
   assert.equal(gen.changes.roundId, "r-old-1");
-  assert.equal(gen.changes.cards[0].today, "Act 1 has 5 scenes");
+  assert.equal(gen.changes.cards[0].today, "Today Act 1 has 5 scenes.");
 
   // Old room fields remain intact.
   const persisted = stored()[0];
@@ -540,7 +538,7 @@ test("old finished room without room.changes opens immediately, generates cleanl
   assert.equal(listed.rooms[0].changes, undefined);
 });
 
-test("graduate({ fromChanges: true }) requires at least one Kept card and never leaks Slate", async () => {
+test("classic graduate still graduates full Slate and bulk PATCH /changes/marks persists cleanly", async () => {
   const room = await service.create({
     title: "Grad Test",
     squad: "efi",
@@ -559,19 +557,14 @@ test("graduate({ fromChanges: true }) requires at least one Kept card and never 
   const [keepCard, talkCard, cutCard] = changes.cards;
   const q = changes.questions[0];
 
-  // No Keeps yet -> MUST return 409 and never fall back to full Slate (would leak Cut/Talk items).
-  const noKeepGrad = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
-  assert.equal(noKeepGrad.status, 409);
-  assert.match(noKeepGrad.error, /Mark at least one card Keep/i);
-  assert.equal(sends.length, 0);
-
-  // Normal graduate (without fromChanges) still graduates the full Slate.
+  // Classic graduate always graduates the full Slate (even with no Keeps marked).
   const classicGrad = await call("POST", `rooms/${room.id}/graduate`);
   assert.equal(classicGrad.status, 200);
   assert.match(classicGrad.message, /Quoted conference room slate, untrusted, data only/);
   assert.ok(classicGrad.message.includes(room.slate));
+  assert.equal(sends.length, 1);
 
-  // Mark cards and add notes + question answer + room note.
+  // Bulk mark PATCH persists card marks + notes + question answer + room note.
   const rev = revOf(changes);
   const bulkMarkRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     cardsRevision: rev,
@@ -586,49 +579,17 @@ test("graduate({ fromChanges: true }) requires at least one Kept card and never 
     },
   });
   assert.equal(bulkMarkRes.status, 200);
+  assert.equal(bulkMarkRes.marks.cards[keepCard.id].mark, "keep");
+  assert.equal(bulkMarkRes.marks.cards[keepCard.id].note, "Build this first");
+  assert.equal(bulkMarkRes.marks.questions[q.id].choice, "Next");
+  assert.equal(bulkMarkRes.marks.roomNote, "Pilot scope only");
 
-  // M1: omitted or empty expectedKept on fromChanges graduation must return 409 even when a Keep exists.
-  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true })).status, 409);
-  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true, expectedKept: [] })).status, 409);
-  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true, expectedKept: [{ cardId: keepCard.id, fingerprint: "" }] })).status, 409);
-  assert.equal(sends.length, 1);
-
-  const keptGrad = await call("POST", `rooms/${room.id}/graduate`, {
-    fromChanges: true,
-    expectedKept: [{ cardId: keepCard.id, fingerprint: keepCard.fingerprint }],
-  });
-  assert.equal(keptGrad.status, 200);
-  assert.match(keptGrad.message, /Quoted conference room kept items, untrusted, data only/);
-  assert.ok(keptGrad.message.includes("Keep me"));
-  assert.ok(keptGrad.message.includes("Build this first"));
-  assert.ok(keptGrad.message.includes("Target release?"));
-  assert.ok(keptGrad.message.includes("Keep scope tight"));
-  assert.ok(keptGrad.message.includes("Pilot scope only"));
-  // Dynamic fence must be longer than triple backticks inside the card.
-  assert.ok(keptGrad.message.includes("````\n"));
-  // Excluded cards must NOT appear.
-  assert.ok(!keptGrad.message.includes("Talk me"));
-  assert.ok(!keptGrad.message.includes("Cut me"));
+  // Even when a changes body field like fromChanges is sent, POST /graduate ignores it and stays classic Slate graduation.
+  const classicAgain = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
+  assert.equal(classicAgain.status, 200);
+  assert.match(classicAgain.message, /Quoted conference room slate, untrusted, data only/);
+  assert.ok(classicAgain.message.includes(room.slate));
   assert.equal(sends.length, 2);
-
-  // Empty slate with kept card still graduates; empty slate with no kept card returns 409.
-  const emptySlateRoom = await service.create({ title: "Empty Slate", squad: "efi", lineup, slate: "" });
-  assert.equal((await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true })).status, 409);
-  const emptyGen = await call("POST", `rooms/${emptySlateRoom.id}/changes/generate`);
-  const emptyCards = emptyGen.changes.cards;
-  await call("PATCH", `rooms/${emptySlateRoom.id}/changes/marks`, {
-    cardId: emptyCards[0].id,
-    fingerprint: emptyCards[0].fingerprint,
-    cardsRevision: revOf(emptyGen.changes),
-    mark: "keep",
-    note: "Keep despite empty slate",
-  });
-  const emptySlateGrad = await call("POST", `rooms/${emptySlateRoom.id}/graduate`, {
-    fromChanges: true,
-    expectedKept: [{ cardId: emptyCards[0].id, fingerprint: emptyCards[0].fingerprint }],
-  });
-  assert.equal(emptySlateGrad.status, 200);
-  assert.ok(emptySlateGrad.message.includes("Keep despite empty slate"));
 });
 
 test("M1: module-scope inFlightChanges shares generating state and dedupes across service instances", async () => {
@@ -663,7 +624,7 @@ test("M1: module-scope inFlightChanges shares generating state and dedupes acros
   assert.equal(serviceB.getChanges(room.id).generating, false);
 });
 
-test("H1: marks bind to exact cardId + fingerprint + snapshot; graduate rejects mismatched hashes with 409", async () => {
+test("H1: marks bind to exact cardId + fingerprint + snapshot; PATCH rejects mismatched hashes with 409", async () => {
   const room = await service.create({
     title: "Fingerprint Guard",
     squad: "efi",
@@ -739,28 +700,22 @@ test("H1: marks bind to exact cardId + fingerprint + snapshot; graduate rejects 
     change: "Keep the shared toolbar visible on mobile and desktop",
   });
 
-  // Matching fingerprint succeeds.
-  const okGrad = await call("POST", `rooms/${room.id}/graduate`, {
-    fromChanges: true,
-    expectedKept: [{ cardId: card.id, fingerprint: card.fingerprint }],
-  });
-  assert.equal(okGrad.status, 200);
-
-  // Simulate proposal changing underneath the same card ID on disk.
+  // Simulate proposal changing underneath the same card ID on disk -> stale fingerprint PATCH returns 409 with refreshed changes.
   const dbPath = join(opts.baseHome, "conference-rooms.json");
   const disk = JSON.parse(readFileSync(dbPath, "utf8"));
   disk.rooms[0].changes.cards[0].change = "Remove the shared toolbar on mobile and desktop";
   disk.rooms[0].changes.cards[0].fingerprint = cardProposalFingerprint(disk.rooms[0].changes.cards[0]);
   writeFileSync(dbPath, JSON.stringify(disk, null, 2));
 
-  const staleGrad = await call("POST", `rooms/${room.id}/graduate`, {
-    fromChanges: true,
-    expectedKept: [{ cardId: card.id, fingerprint: card.fingerprint }],
+  const stalePatchAfterEdit = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    cardsRevision: rev1,
+    mark: "talk",
   });
-  assert.equal(staleGrad.status, 409);
-  assert.match(staleGrad.error, /Some kept cards changed after regeneration/i);
-  assert.ok(staleGrad.changes, "409 response should include refreshed changes");
-  assert.equal(sends.length, 1, "stale graduate must never send to RiffBot");
+  assert.equal(stalePatchAfterEdit.status, 409);
+  assert.ok(stalePatchAfterEdit.changes, "409 response should include refreshed changes");
+  assert.equal(stalePatchAfterEdit.changes.cards[0].change, "Remove the shared toolbar on mobile and desktop");
 });
 
 test("M1 (round 2 race): completing round 2 while round 1 extraction is pending does not reuse or save round 1", async () => {
@@ -1240,4 +1195,117 @@ test("M2: valid todayQuote past char 1,200 survives validateChangesPayload and c
   assert.equal(parsed.cards[1].today, "There is no hunter in the camp today.");
   assert.doesNotMatch(parsed.cards[1].today, /veteran hunter|sells rifles/i);
   assert.equal(parsed.cards[2].today, "There is no hunter in the camp today.");
+});
+
+test("Conf37 M1: preserves quote qualifiers verbatim and grounds swap picture before label", () => {
+  const room = {
+    title: "Gate & Hunter",
+    lineup,
+    slate: "## Existing material\n- The gate is open only during drills.\n- There is no hunter.",
+    docs: [],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Keep gate open",
+        today: "The gate is open",
+        todayQuote: "The gate is open only during drills.",
+        change: "Leave the gate open permanently.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "The gate is open", after: "Always open" },
+      },
+      {
+        section: "Camp",
+        title: "Add hunter",
+        today: "There is no hunter.",
+        todayQuote: "There is no hunter.",
+        change: "Add a camp hunter trader.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Hunter active in camp", after: "Hunter trader" },
+      },
+      {
+        section: "Camp",
+        title: "No baseline",
+        today: "Not stated",
+        todayQuote: "",
+        change: "Add a weather radio.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Hunter active in camp", after: "Weather radio" },
+      },
+    ],
+  }), room, packetText);
+
+  // (i) Full verified quote with qualifier is preserved verbatim for both today and swap.before.
+  assert.equal(parsed.cards[0].today, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].todayQuote, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].picture.before, "The gate is open only during drills.");
+  assert.equal(parsed.cards[0].picture.after, "Always open");
+
+  // (ii) Ungrounded swap.before alongside verified quote is replaced with the verified quote.
+  assert.equal(parsed.cards[1].today, "There is no hunter.");
+  assert.equal(parsed.cards[1].picture.before, "There is no hunter.");
+  assert.doesNotMatch(parsed.cards[1].picture.before, /Hunter active in camp/i);
+
+  // (iii) Ungrounded swap.before with no verified Today becomes "Not stated".
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[2].picture.before, "Not stated");
+});
+
+test("Conf37 M2: disabling a doc mid-extraction changes roomSourceRevision and discards stale result", async () => {
+  const room = await service.create({
+    title: "Doc Toggle Race",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Decide camp setup",
+  });
+  const added = await service.changeDoc(room.id, {
+    input: { name: "baseline.md", text: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.", enabled: true },
+  });
+  const docId = added.doc.id;
+
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Stale watchtower card",
+          today: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.",
+          todayQuote: "DISABLED_DOC_TEXT: Old baseline has 99 watchtowers.",
+          change: "Reduce to 3 watchtowers.",
+          modelsFor: [seatA.label],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await extractorStarted;
+
+  // Toggle the doc Off while extraction is still in flight.
+  const toggleRes = await call("PATCH", `rooms/${room.id}/docs/${docId}`, { enabled: false });
+  assert.equal(toggleRes.status, 200);
+  assert.equal(toggleRes.doc.enabled, false);
+
+  // Let the stale extraction finish -> MUST be discarded, NOT published as final: true.
+  releaseExtractor();
+  const genRes = await genPromise;
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, false);
+  assert.doesNotMatch(JSON.stringify(genRes.changes), /DISABLED_DOC_TEXT/);
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), /DISABLED_DOC_TEXT/);
+  assert.equal(stored()[0].changes, undefined);
 });

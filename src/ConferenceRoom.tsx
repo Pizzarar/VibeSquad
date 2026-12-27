@@ -2,7 +2,7 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type ExpectedKeptCard, type Reply, type Room, type RoomChangesState, type RoomDoc, type RoomImage, type RoomEdit, type RoomSummary, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type RoomSummary, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import { watchSeats } from "./seatWatch";
 import { clearDraft, clearDraftTouched, draftEditGen, getDraft, isDraftTouched, markDraftTouched, setDraft, useDraft } from "./drafts";
 import { seedConferenceDraft } from "./conferenceDraftSeed";
@@ -1080,45 +1080,22 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     }
   }
 
-  async function graduate(options?: { fromChanges?: boolean; expectedKept?: ExpectedKeptCard[] }): Promise<{ ok: boolean; error?: string; conflictChanges?: RoomChangesState }> {
-    if ((options?.fromChanges ? locked : !canGraduate) || lock.current) return { ok: false };
+  async function graduate() {
+    if (!canGraduate || lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");
     setGraduated(false);
     try {
-      await conference.graduate(id, options);
+      await conference.graduate(id);
       setGraduated(true);
-      return { ok: true };
-    } catch (error) {
-      const msg = errorText(error);
-      setError(msg);
-      const data = error && typeof error === "object" && "data" in error
-        ? (error as { status?: number; data?: Record<string, unknown> })
-        : undefined;
-      if (data?.status === 409 && data.data?.changes && typeof data.data.changes === "object") {
-        return { ok: false, error: msg, conflictChanges: data.data.changes as RoomChangesState };
-      }
-      return { ok: false, error: msg };
-    }
+    } catch (error) { setError(errorText(error)); }
     finally { setBusy(false); lock.current = false; }
   }
 
   function changeViewMode(next: ConferenceViewMode) {
     setViewMode(next);
     writeConferenceViewMode(next);
-  }
-
-  function handleAnotherRound(pitchText: string) {
-    const key = conferenceDraftKey(id);
-    const existing = getDraft(key);
-    const next = existing.trim() && existing.trim() !== pitchText.trim()
-      ? `${existing.trimEnd()}\n\n${pitchText}`
-      : pitchText;
-    markDraftTouched(key);
-    setDraft(key, next);
-    setComposerOpen(true);
-    changeViewMode("classic");
   }
 
   async function edit(patch: RoomEdit) {
@@ -1712,16 +1689,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
         )}
 
         {viewMode === "changes" ? (
-          <ConferenceChanges
-            room={room}
-            locked={locked}
-            canGraduate={canGraduate}
-            graduated={graduated}
-            busy={busy}
-            mock
-            onAnotherRound={handleAnotherRound}
-            onBuildIt={expectedKept => graduate({ fromChanges: true, expectedKept })}
-          />
+          <ConferenceChanges room={room} locked={locked} mock />
         ) : (
         <div className="conf-mock-body" data-pinning={pinning || undefined} onClickCapture={event => {
           if (!pinning || !(event.target instanceof Element)) return;
@@ -2016,15 +1984,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       {archiveAsk}
       {error && <p className="conf-warning" role="alert">{error}</p>}
       {viewMode === "changes" ? (
-        <ConferenceChanges
-          room={room}
-          locked={locked}
-          canGraduate={canGraduate}
-          graduated={graduated}
-          busy={busy}
-          onAnotherRound={handleAnotherRound}
-          onBuildIt={expectedKept => graduate({ fromChanges: true, expectedKept })}
-        />
+        <ConferenceChanges room={room} locked={locked} />
       ) : (
       <div className="conf-layout">
         <aside className="conf-panel conf-tray">

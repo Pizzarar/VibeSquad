@@ -17,8 +17,6 @@ import {
   cardProposalFingerprint,
   ChangesError,
   extractRoomChanges,
-  formatGraduateFromChangesMessage,
-  hasKeptChangeCards,
   mergeChangeMarks,
   normalizeMarks,
   withCardFingerprints,
@@ -541,10 +539,15 @@ export function createConferenceRoom(opts = {}) {
   const roomSourceRevision = room => {
     const latest = latestCompletedRoundForChanges(room);
     const slateHash = hashSlate(room?.slate ?? "").slice(0, 12);
-    if (!latest) return `none::${slateHash}`;
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = hashSlate(activeDocs).slice(0, 12);
+    if (!latest) return `none::${slateHash}:${docsHash}`;
     const stamp = latest.completedAt || latest.updatedAt || latest.ts || "";
     const okCount = Array.isArray(latest.replies) ? latest.replies.filter(r => r?.status === "ok").length : 0;
-    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}`;
+    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}:${docsHash}`;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
   const hasAnyMarks = marks => Boolean(
@@ -1150,76 +1153,24 @@ export function createConferenceRoom(opts = {}) {
     return { marks: saved.changes.marks, changes: { ...withCardFingerprints(saved.changes), final: true } };
   }
 
-  function graduationRoom(id, { fromChanges = false, expectedKept } = {}) {
+  function graduationRoom(id) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
-    if (fromChanges) {
-      const currentRevision = roomSourceRevision(room);
-      const savedRoundId = room.changes?.sourceRoundId ?? room.changes?.roundId ?? null;
-      const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
-      const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
-      const isFinal = Boolean(room.changes && room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);
-      if (!isFinal || generating) {
-        throw new ChangesError(409, "Cards are still being made for this round. Wait until they finish before building.", {
-          changes: { ...(isFinal ? withCardFingerprints(room.changes) : buildFallbackChanges(room)), sourceRevision: currentRevision, sourceRoundId: currentRoundId, final: false },
-          marks: { cards: {}, questions: {} },
-        });
-      }
-      const activeChanges = { ...withCardFingerprints(room.changes), final: true };
-      const cardById = new Map((activeChanges.cards ?? []).map(c => [c.id, c]));
-      const cardMarks = activeChanges.marks?.cards ?? {};
-      const currentKeptIds = new Set(
-        (activeChanges.cards ?? []).filter(c => cardMarks[c.id]?.mark === "keep").map(c => c.id),
-      );
-      if (expectedKept === undefined && !hasKeptChangeCards(room)) {
-        throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
-      }
-      const conflict = () => {
-        throw new ChangesError(409, "Some kept cards changed after regeneration. Review them and click Build it again.", {
-          changes: activeChanges,
-          marks: normalizeMarks(activeChanges.marks),
-        });
-      };
-      if (!Array.isArray(expectedKept) || !expectedKept.length) conflict();
-      const seen = new Set();
-      for (const item of expectedKept) {
-        if (!item || typeof item !== "object"
-          || typeof item.cardId !== "string" || !item.cardId.trim()
-          || typeof item.fingerprint !== "string" || !item.fingerprint.trim()) {
-          conflict();
-        }
-        if (seen.has(item.cardId)) conflict();
-        seen.add(item.cardId);
-        const card = cardById.get(item.cardId);
-        const entry = cardMarks[item.cardId];
-        if (!card || entry?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
-          conflict();
-        }
-        if (entry.fingerprint && entry.fingerprint !== item.fingerprint) conflict();
-      }
-      if (seen.size !== currentKeptIds.size) conflict();
-      return room;
-    }
     if (!room.slate.trim()) {
       throw new RoomError(400, "room slate is empty");
     }
     return room;
   }
 
-  async function graduate(id, { backend, rootDir, fromChanges = false, expectedKept } = {}) {
-    graduationRoom(id, { fromChanges, expectedKept });
+  async function graduate(id, { backend, rootDir } = {}) {
+    graduationRoom(id);
     const agents = opts.agents ?? await backend.listAgents();
     const teams = opts.teams ?? loadTeamsRegistry(rootDir);
-    // A round may have started or cards may have changed while the runner was listing agents.
-    const room = graduationRoom(id, { fromChanges, expectedKept });
+    // A round may have started while the runner was listing agents.
+    const room = graduationRoom(id);
     const riffBot = agents.find(agent => council.riffBotOf(agent, teams)?.teamId === room.squad);
     if (!riffBot) throw new RoomError(404, "no live RiffBot found for this Squad");
-    const docNames = (room.docs ?? []).map(doc => graduateLabel(stripDocTags(doc.name)));
-    const imageNamesSent = (room.rounds ?? []).flatMap(r => r.images ?? []).map(image => graduateLabel(stripDocTags(String(image.name ?? ""))) || "image");
-    const message = fromChanges
-      ? formatGraduateFromChangesMessage(room, { docNames, imageNames: imageNamesSent })
-      : formatGraduateMessage(room);
-    if (!message) throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
+    const message = formatGraduateMessage(room);
     const sendToAgent = opts.sendToAgent ?? ((id, text) => backend.sendAgentPrompt(id, text, { serverPing: true }));
     const result = await sendToAgent(riffBot.id, message);
     if (result?.ok === false) throw new RoomError(502, "RiffBot delivery failed");
@@ -1373,18 +1324,7 @@ export async function handleConference(req, res, ctx) {
     if (docs?.[2] && req.method === "DELETE") return ok(await service.changeDoc(docs[1], { docId: docs[2], remove: true }));
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");
-    if (graduate) {
-      let body;
-      if (ctx.readBody) {
-        try { body = await ctx.readBody(req); }
-        catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
-      }
-      const fromChanges = Boolean(body && typeof body === "object" && !Array.isArray(body) && body.fromChanges === true);
-      const expectedKept = fromChanges && body && typeof body === "object" && !Array.isArray(body) && body.expectedKept !== undefined
-        ? body.expectedKept
-        : undefined;
-      return ok(await service.graduate(graduate[1], { ...ctx, fromChanges, expectedKept }));
-    }
+    if (graduate) return ok(await service.graduate(graduate[1], ctx));
     if (retryFinalizer) {
       const { room, round, roundId } = await service.startRetryFinalizer(retryFinalizer[1]);
       return ctx.sendJson(res, 202, { ok: true, roundId, room, round });

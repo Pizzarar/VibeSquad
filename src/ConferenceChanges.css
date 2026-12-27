@@ -878,42 +878,15 @@ html[data-skin="final-mock"] .cc-action-bar {
   font-weight: 700;
 }
 
-.cc-build-hint {
+.cc-summary-note {
   font-size: 12px;
   font-weight: 500;
   color: var(--cc-muted);
-  opacity: 0.85;
 }
 
 .cc-count.is-keep { color: var(--cc-keep-ink); }
 .cc-count.is-talk { color: var(--cc-talk-ink); }
 .cc-count.is-cut { color: var(--cc-cut-ink); }
-
-.cc-graduated-note {
-  padding: 2px 8px;
-  font-size: 12px;
-  background: var(--cc-keep-bg);
-  border: 1px solid var(--cc-keep-line);
-  color: var(--cc-keep-ink);
-}
-
-.cc-action-btns {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.cc-action-btns button:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-
-.cc-btn-primary {
-  background: var(--conf-primary-bg, #51337a);
-  color: var(--conf-primary-ink, #ffffff);
-  border-color: transparent;
-}
 
 .cc-btn-secondary {
   background: var(--conf-control, #ffffff);
@@ -1008,7 +981,6 @@ html[data-skin="final-mock"] .cc-action-bar {
   .cc-mark-btn,
   .cc-choice-btn,
   .cc-pager button,
-  .cc-action-btns button,
   .cc-banner button,
   .cc-empty button {
     min-height: 44px;
@@ -1134,16 +1106,10 @@ html[data-skin="final-mock"] .cc-action-bar {
     padding: 10px 12px;
     border: 1px solid var(--cc-line);
     border-radius: 0;
+    gap: 4px 10px;
   }
 
-  .cc-action-btns {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .cc-build-hint {
-    margin-left: auto;
+  .cc-summary-note {
     font-size: 11px;
   }
 }

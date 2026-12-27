@@ -41,11 +41,6 @@ export type ChangeCardSnapshot = {
   change: string;
 };
 
-export type ExpectedKeptCard = {
-  cardId: string;
-  fingerprint: string;
-};
-
 export type ChangeQuestion = {
   id: string;
   prompt: string;
@@ -504,17 +499,8 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
-  graduate: (id: string, options?: { fromChanges?: boolean; expectedKept?: ExpectedKeptCard[] }) =>
-    request<{ agentId: string; roomId: string; message: string }>(
-      `${roomPath(id)}/graduate`,
-      "POST",
-      options?.fromChanges
-        ? {
-            fromChanges: true,
-            ...(options.expectedKept !== undefined ? { expectedKept: options.expectedKept } : {}),
-          }
-        : undefined,
-    ),
+  graduate: (id: string) =>
+    request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
   getChanges: (id: string, signal?: AbortSignal) =>
     request<{ changes: RoomChangesState; generating?: boolean; needsGenerate?: boolean }>(`${roomPath(id)}/changes`, "GET", undefined, signal),
   generateChanges: (id: string, signal?: AbortSignal) =>

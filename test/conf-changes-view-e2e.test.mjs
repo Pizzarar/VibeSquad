@@ -270,7 +270,7 @@ after(async () => {
   await staticHost?.close();
 });
 
-test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS defense, marks, Another round, Build it", { timeout: 90_000 }, async () => {
+test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS defense, marks, notes", { timeout: 90_000 }, async () => {
   const state = {
     room: makeRoom(),
     mode: "model",
@@ -325,11 +325,12 @@ test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS d
     assert.equal(await phoneCard.locator(".cc-compare-cell").count(), 1);
     assert.match(await phoneCard.textContent(), /Today:\s*not stated/i);
 
-    // Verify Build it is disabled with zero Keeps even though room.slate is non-empty, with on-screen hint
-    const buildItBtn = page.getByTestId("conf-changes-build-it");
-    assert.equal(await buildItBtn.isDisabled(), true);
-    assert.equal(await buildItBtn.getAttribute("title"), "Mark at least one card Keep first");
-    assert.match(await page.getByTestId("conf-changes-build-hint").textContent(), /Mark a Keep to build/i);
+    // Slice 1A: Build it & Another round are deferred to Slice 2; show clean read-only counts + subtle Room hint.
+    assert.equal(await page.getByTestId("conf-changes-build-it").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-another-round").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-build-hint").count(), 0);
+    assert.match(await page.getByTestId("conf-changes-summary").textContent(), /0 Keep.*0 Talk.*0 Cut/);
+    assert.match(await page.getByTestId("conf-changes-room-hint").textContent(), /Switch to Room/i);
 
     // Verify Split badge and friendly modelsFor / modelsAgainst
     const floorsCard = page.locator('[data-card-id="card-floors"]');
@@ -396,28 +397,10 @@ test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS d
     assert.equal(await page.locator('[data-question-id="q-floors"]').getByTestId("conf-question-answer").inputValue(), "With shortcuts unlocked.");
     assert.equal(await page.getByTestId("conf-changes-room-note").inputValue(), "Keep scope tight for Slice 1.");
 
-    // Hint disappears once a Keep is marked, and Build it triggers graduate with { fromChanges: true, expectedKept }
-    assert.equal(await page.getByTestId("conf-changes-build-hint").count(), 0);
-    await page.getByTestId("conf-changes-build-it").click();
-    await page.getByTestId("conf-changes-graduate-status").waitFor();
-    assert.deepEqual(state.graduateBodies, [{
-      fromChanges: true,
-      expectedKept: [{ cardId: "card-camp", fingerprint: "fp-card-camp" }],
-    }]);
-
-    // Another round fills normal pitch composer and does NOT auto-send
-    await page.getByTestId("conf-changes-another-round").click();
-    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
-    await pitchBox.waitFor();
-    const draft = await pitchBox.inputValue();
-    assert.match(draft, /Talk more about:/);
-    assert.match(draft, /Ten floors vs four maps — Compare map traversal time\./);
-    assert.match(draft, /Keep \(settled\):/);
-    assert.match(draft, /Camp opens on night one — Ship this first\./);
-    assert.match(draft, /Cut \(out\):/);
-    assert.match(draft, /Keep scope tight for Slice 1\./);
-    assert.match(draft, /Ten floors — With shortcuts unlocked\./);
-    assert.equal(state.roundCalls, 0, "Another round must never auto-send");
+    // Verify summary counts updated cleanly after reload, and classic Room controls remain available.
+    assert.match(await page.getByTestId("conf-changes-summary").textContent(), /1 Keep.*1 Talk.*1 Cut/);
+    assert.equal(state.roundCalls, 0);
+    assert.equal(state.graduateBodies.length, 0);
 
     // Verify zero console page errors and zero horizontal overflow on desktop
     assert.deepEqual(errors, []);
@@ -472,15 +455,15 @@ test("fallback state, needsGenerate background upgrade, and Retry button", { tim
     assert.equal(await fbCard.getByTestId("conf-card-note").count(), 0, "read-only while generating");
     assert.equal(await page.getByTestId("conf-question-answer").count(), 0, "question answers hidden while generating");
     assert.equal(await page.getByTestId("conf-changes-room-note").count(), 0, "room note hidden while generating");
-    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true);
-    assert.equal(await page.getByTestId("conf-changes-build-it").isDisabled(), true);
+    assert.equal(await page.getByTestId("conf-changes-build-it").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-another-round").count(), 0);
     assert.match(await page.getByTestId("conf-changes-updating").textContent(), /Making cards/i);
 
     // Background generate completes and opens marking on final cards
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
     assert.equal(state.generateCalls, 1);
     assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
-    assert.equal(await page.getByTestId("conf-changes-build-hint").textContent(), "Mark a Keep to build");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").isEnabled(), true);
   } finally {
     await context.close();
   }
@@ -572,8 +555,6 @@ test("phone 390×844: single card pager, 44px touch targets, zero horizontal ove
       '[data-testid="conf-changes-prev"]',
       '[data-testid="conf-changes-next"]',
       '[data-testid="conf-mark-keep"]',
-      '[data-testid="conf-changes-another-round"]',
-      '[data-testid="conf-changes-build-it"]',
       '[data-testid="conf-view-changes"]',
     ]) {
       const box = await page.locator(selector).first().boundingBox();
@@ -594,7 +575,7 @@ test("phone 390×844: single card pager, 44px touch targets, zero horizontal ove
   }
 });
 
-test("real server end-to-end: fallback -> generate, save/clear marks, reload from disk, Another round, graduate { fromChanges: true }", { timeout: 90_000 }, async () => {
+test("real server end-to-end: fallback -> generate, save/clear marks, reload from disk, classic Room graduate untouched", { timeout: 90_000 }, async () => {
   const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-real-e2e-"));
   const rootDir = mkdtempSync(join(tmpdir(), "conf-changes-real-root-"));
   const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", name: "Hub", isHub: true }] }];
@@ -706,9 +687,9 @@ test("real server end-to-end: fallback -> generate, save/clear marks, reload fro
     const crossingId = await crossingCard.getAttribute("data-card-id");
     assert.ok(campId && phoneId && floorsId && crossingId);
 
-    // Build it is disabled before any Keep is marked, even when Slate is non-empty.
-    assert.equal(await page.getByTestId("conf-changes-build-it").isDisabled(), true);
-    assert.equal(await page.getByTestId("conf-changes-build-it").getAttribute("title"), "Mark at least one card Keep first");
+    // Build it & Another round are deferred to Slice 2; verify classic Room graduate remains intact.
+    assert.equal(await page.getByTestId("conf-changes-build-it").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-another-round").count(), 0);
 
     // Keep, Talk, Cut, plus toggling a mark OFF (sends null to real server).
     await campCard.getByTestId("conf-mark-keep").click();
@@ -762,29 +743,16 @@ test("real server end-to-end: fallback -> generate, save/clear marks, reload fro
     assert.equal(await page.locator(`[data-question-id="${qFloorsId}"]`).getByTestId("conf-question-answer").inputValue(), "With elevator shortcuts.");
     assert.equal(await page.getByTestId("conf-changes-room-note").inputValue(), "Real server persistence check.");
 
-    // Build it sends graduate { fromChanges: true } to the real server and RiffBot receives only Kept cards + notes.
-    await page.getByTestId("conf-changes-build-it").click();
-    await page.getByTestId("conf-changes-graduate-status").waitFor();
+    // Summary counts match persisted marks; switching to Room keeps classic Send to RiffBot working.
+    assert.match(await page.getByTestId("conf-changes-summary").textContent(), /1 Keep.*1 Talk.*1 Cut/);
+    assert.equal(sentToRiffBot.length, 0);
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-room-menu-btn").click();
+    await page.getByTestId("conf-graduate-btn").click();
+    await page.getByTestId("conf-graduate-status").waitFor();
     assert.equal(sentToRiffBot.length, 1);
     assert.equal(sentToRiffBot[0].agentId, "rn-vs-riff");
-    const msg = sentToRiffBot[0].message;
-    assert.match(msg, /Quoted conference room kept items, untrusted, data only/);
-    assert.match(msg, /Camp opens on night one/);
-    assert.match(msg, /Ship camp first\./);
-    assert.match(msg, /Ten floors/);
-    assert.match(msg, /With elevator shortcuts\./);
-    assert.match(msg, /Real server persistence check\./);
-    assert.doesNotMatch(msg, /Ten floors vs four maps/);
-    assert.doesNotMatch(msg, /Crossing control/);
-
-    // Another round populates composer without auto-sending.
-    await page.getByTestId("conf-changes-another-round").click();
-    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
-    await pitchBox.waitFor();
-    const draft = await pitchBox.inputValue();
-    assert.match(draft, /Talk more about:/);
-    assert.match(draft, /Ten floors vs four maps — Time both layouts\./);
-    assert.match(draft, /Real server persistence check\./);
+    assert.match(sentToRiffBot[0].message, /Quoted conference room slate, untrusted, data only/);
     assert.equal(JSON.parse(readFileSync(join(baseHome, "conference-rooms.json"), "utf8")).rooms[0].rounds.length, 1);
 
     assert.deepEqual(errors, []);
@@ -794,7 +762,7 @@ test("real server end-to-end: fallback -> generate, save/clear marks, reload fro
   }
 });
 
-test("M1 & M3: polls while generating=true, serializes/flushes saves before Build it, and aborts Build it on save failure", { timeout: 60_000 }, async () => {
+test("Conf37 H1: polls while generating=true, and failed edit 1 never replays or overwrites edit 2", { timeout: 60_000 }, async () => {
   // Part A: polling while server reports generating=true
   let getCount = 0;
   const pollState = { room: makeRoom(), marks: { cards: {}, questions: {} } };
@@ -843,18 +811,16 @@ test("M1 & M3: polls while generating=true, serializes/flushes saves before Buil
     await ctxPoll.close();
   }
 
-  // Part B: flush debounced note before Build it, and abort Build it when save fails
-  const saveEvents = [];
-  let failNextNote = false;
-  let graduateCalls = 0;
-  const ctxSave = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  // Part B (Conf37 H1): edit 1 fails -> edit 2 succeeds -> "Saved" shown -> edit 1 NEVER replays or overwrites edit 2.
+  const sentNotes = [];
+  const ctxH1 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
-    await ctxSave.addInitScript(() => {
+    await ctxH1.addInitScript(() => {
       localStorage.setItem("vs.skin", "on");
       localStorage.setItem("vs.vibePicked", "1");
       localStorage.setItem("vs.conf.viewMode", "changes");
     });
-    const page = await ctxSave.newPage();
+    const page = await ctxH1.newPage();
     page.setDefaultTimeout(8000);
     let marks = { cards: {}, questions: {} };
     await page.route("**/api/**", route => {
@@ -875,49 +841,110 @@ test("M1 & M3: polls while generating=true, serializes/flushes saves before Buil
       }
       if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
         const body = JSON.parse(req.postData() || "{}");
-        saveEvents.push({ type: "patch", body });
-        if (failNextNote && "note" in body) {
-          return route.fulfill({ status: 500, json: { ok: false, error: "disk full" } });
+        if ("note" in body) {
+          sentNotes.push(body.note);
+          if (body.note === "edit 1 bad") {
+            return route.fulfill({ status: 500, json: { ok: false, error: "disk full" } });
+          }
         }
-        await new Promise(r => setTimeout(r, 80));
         marks = applyServerPatch(marks, body);
         return route.fulfill({ json: { ok: true, marks } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
-        graduateCalls += 1;
-        saveEvents.push({ type: "graduate" });
-        return route.fulfill({ json: { ok: true, agentId: "riffbot", roomId: ROOM_ID, message: "ok" } });
       }
       return route.fulfill({ json: { ok: true } });
     });
 
     await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
-    const campCard = page.locator('[data-card-id="card-camp"]');
-    await campCard.waitFor();
-    await campCard.getByTestId("conf-mark-keep").click();
+    const noteInput = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await noteInput.waitFor();
 
-    // Failing note save + immediate Build it must abort graduate and show error.
-    failNextNote = true;
-    await campCard.getByTestId("conf-card-note").fill("Failing note");
-    await page.getByTestId("conf-changes-build-it").click();
+    // Edit 1 fails with 500 -> shows "Save failed: disk full"
+    await noteInput.fill("edit 1 bad");
+    await noteInput.blur();
     await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("disk full"));
-    assert.equal(graduateCalls, 0, "Build it must abort when flushing a save fails");
 
-    // Retrying with working save flushes note BEFORE calling graduate.
-    failNextNote = false;
-    await campCard.getByTestId("conf-card-note").fill("Saved before graduate");
-    await page.getByTestId("conf-changes-build-it").click();
-    await page.getByTestId("conf-changes-graduate-status").waitFor();
-    assert.equal(graduateCalls, 1);
-    const notePatchIdx = saveEvents.findIndex(e => e.type === "patch" && e.body.note === "Saved before graduate");
-    const gradIdx = saveEvents.findIndex(e => e.type === "graduate");
-    assert.ok(notePatchIdx >= 0 && gradIdx > notePatchIdx, "debounced note must flush before graduate");
+    // Edit 2 succeeds -> shows "Saved" and edit 1 NEVER replays or overwrites edit 2.
+    await noteInput.fill("edit 2 good");
+    await noteInput.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    await page.waitForTimeout(600);
+    assert.deepEqual(sentNotes, ["edit 1 bad", "edit 2 good"], "failed edit 1 must never replay");
+    assert.equal(marks.cards["card-camp"].note, "edit 2 good");
+    assert.equal(await noteInput.inputValue(), "edit 2 good");
+    assert.equal(await page.getByTestId("conf-changes-save-status").textContent(), "Saved");
   } finally {
-    await ctxSave.close();
+    await ctxH1.close();
+  }
+
+  // Part C: edit 1 is in-flight (fails later) while edit 2 is typed -> stale failure is ignored, edit 2 wins.
+  let releaseEdit1;
+  const edit1Started = new Promise(resolve => { releaseEdit1 = resolve; });
+  let finishEdit1;
+  const edit1Gate = new Promise(resolve => { finishEdit1 = resolve; });
+  const raceNotes = [];
+  const ctxRace = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxRace.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxRace.newPage();
+    page.setDefaultTimeout(8000);
+    let marks = { cards: {}, questions: {} };
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if ("note" in body) {
+          raceNotes.push(body.note);
+          if (body.note === "slow bad edit 1") {
+            releaseEdit1();
+            await edit1Gate;
+            return route.fulfill({ status: 500, json: { ok: false, error: "stale error" } });
+          }
+        }
+        marks = applyServerPatch(marks, body);
+        return route.fulfill({ json: { ok: true, marks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const noteInput = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    await noteInput.fill("slow bad edit 1");
+    await noteInput.blur();
+    await edit1Started;
+
+    // Supersede edit 1 while it is still in flight.
+    await noteInput.fill("fresh edit 2");
+    await noteInput.blur();
+    finishEdit1();
+
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.deepEqual(raceNotes, ["slow bad edit 1", "fresh edit 2"]);
+    assert.equal(marks.cards["card-camp"].note, "fresh edit 2");
+  } finally {
+    await ctxRace.close();
   }
 });
 
-test("H1/M3 client regressions: read-only while generating, flush lock, post-flush handoff, and 409 refresh", { timeout: 60_000 }, async () => {
+test("H1/M3 client regressions: read-only while generating and 409 refresh on PATCH", { timeout: 60_000 }, async () => {
   // Part A: Read-only plain cards while generating=true (no mark buttons/notes), then final model cards open marking
   let getCount = 0;
   let serverMarks = { cards: {}, questions: {} };
@@ -962,27 +989,21 @@ test("H1/M3 client regressions: read-only while generating, flush lock, post-flu
     // Wait for poll to deliver final model cards; marking opens cleanly with empty marks.
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
     assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "false");
-    assert.equal(await page.getByTestId("conf-changes-build-hint").textContent(), "Mark a Keep to build");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").isEnabled(), true);
   } finally {
     await ctxReadOnly.close();
   }
 
-  // Part B: M3 flush lock disables controls while slow save settles & H1 409 refreshes view on Build it
-  let releaseSlowSave;
-  const slowSaveStarted = new Promise(resolve => { releaseSlowSave = resolve; });
-  let finishSlowSave;
-  const slowSaveGate = new Promise(resolve => { finishSlowSave = resolve; });
-  let graduateAttempt = 0;
-  let marks = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
-
-  const ctxM3 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  // Part B: 409 conflict on PATCH /changes/marks refreshes the view with server cards + conflict message.
+  const marks = { cards: {}, questions: {} };
+  const ctxConflict = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
-    await ctxM3.addInitScript(() => {
+    await ctxConflict.addInitScript(() => {
       localStorage.setItem("vs.skin", "on");
       localStorage.setItem("vs.vibePicked", "1");
       localStorage.setItem("vs.conf.viewMode", "changes");
     });
-    const page = await ctxM3.newPage();
+    const page = await ctxConflict.newPage();
     page.setDefaultTimeout(8000);
     await page.route("**/api/**", route => {
       const path = new URL(route.request().url()).pathname;
@@ -1001,20 +1022,12 @@ test("H1/M3 client regressions: read-only while generating, flush lock, post-flu
         return route.fulfill({ json: { ok: true, changes: makeModelChanges(marks) } });
       }
       if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
-        const body = JSON.parse(req.postData() || "{}");
-        releaseSlowSave();
-        await slowSaveGate;
-        marks = applyServerPatch(marks, body);
-        return route.fulfill({ json: { ok: true, marks } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
-        graduateAttempt += 1;
         const updated = makeModelChanges(marks);
         updated.cards[0].change = "Updated proposal after regeneration.";
         updated.cards[0].fingerprint = "fp-card-camp-v2";
         return route.fulfill({
           status: 409,
-          json: { ok: false, error: "Some kept cards changed after regeneration. Review them and click Build it again.", changes: updated },
+          json: { ok: false, error: "Cards changed after you loaded them. Review the updated cards and try again.", changes: updated },
         });
       }
       return route.fulfill({ json: { ok: true } });
@@ -1023,102 +1036,15 @@ test("H1/M3 client regressions: read-only while generating, flush lock, post-flu
     await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
     const campCard = page.locator('[data-card-id="card-camp"]');
     await campCard.waitFor();
-
-    // Queue a note edit and immediately click Build it -> controls must lock while flushing!
-    await campCard.getByTestId("conf-card-note").fill("Flush-locked note");
-    await page.getByTestId("conf-changes-build-it").click();
-    await slowSaveStarted;
-    assert.equal(await campCard.getByTestId("conf-mark-keep").isDisabled(), true, "mark buttons must be disabled during flush");
-    assert.equal(await campCard.getByTestId("conf-card-note").isDisabled(), true, "note input must be disabled during flush");
-    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true, "Another round must be disabled during flush");
-
-    finishSlowSave();
-    // 409 response must refresh cards and show conflict error.
+    await campCard.getByTestId("conf-mark-keep").click();
     await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Updated proposal after regeneration."));
-    assert.equal(graduateAttempt, 1);
-    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Some kept cards changed/i);
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards changed after you loaded them/i);
   } finally {
-    await ctxM3.close();
+    await ctxConflict.close();
   }
 });
 
-test("Conf34 regressions: H1 cross-tab Keep swap, M3 retry after transient failure, M4 Another round guard, M5 draft preserve, L1 single Retry", { timeout: 60_000 }, async () => {
-  // H1 + M4: cross-tab Keep swap before Build it GET & provisional/changed revision on Another round
-  let marks = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
-  let swapOnNextGet = false;
-  let provisionalOnNextGet = false;
-  let revVersion = "v1";
-  let graduateCalls = 0;
-  let getCount = 0;
-  const ctxH1M4 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  try {
-    await ctxH1M4.addInitScript(() => {
-      localStorage.setItem("vs.skin", "on");
-      localStorage.setItem("vs.vibePicked", "1");
-      localStorage.setItem("vs.conf.viewMode", "changes");
-    });
-    const page = await ctxH1M4.newPage();
-    page.setDefaultTimeout(8000);
-    await page.route("**/api/**", route => {
-      const path = new URL(route.request().url()).pathname;
-      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
-    });
-    await page.route("**/__vibesquad/**", async route => {
-      const req = route.request();
-      const url = new URL(req.url());
-      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
-      if (url.pathname === "/__vibesquad/conference/rooms") {
-        const { rounds, ...rest } = makeRoom();
-        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
-        getCount += 1;
-        if (swapOnNextGet) {
-          swapOnNextGet = false;
-          marks = { cards: { "card-phone": { mark: "keep" } }, questions: {} };
-        }
-        const payload = makeModelChanges(marks);
-        payload.generatedAt = `2026-12-26T22:12:00.${revVersion === "v1" ? "000" : "999"}Z`;
-        if (provisionalOnNextGet) {
-          provisionalOnNextGet = false;
-          payload.final = false;
-        }
-        return route.fulfill({ json: { ok: true, changes: payload } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
-        graduateCalls += 1;
-        return route.fulfill({ json: { ok: true, agentId: "riffbot", roomId: ROOM_ID, message: "ok" } });
-      }
-      return route.fulfill({ json: { ok: true } });
-    });
-
-    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
-    await page.locator('[data-card-id="card-camp"]').waitFor();
-
-    // H1: another tab swaps Keep A -> Keep B before post-flush GET
-    swapOnNextGet = true;
-    await page.getByTestId("conf-changes-build-it").click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Kept cards changed in another tab"));
-    assert.equal(graduateCalls, 0, "Build it must not send the other tab's Keep");
-
-    // M4a: Another round refuses when revision changes underneath
-    revVersion = "v2";
-    await page.getByTestId("conf-changes-another-round").click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Cards changed in another tab"));
-    assert.equal(await page.getByTestId("conf-changes-view").count(), 1, "must stay on changes view when revision drifted");
-
-    // M4b: Another round refuses when post-flush GET returns final: false and locks controls
-    provisionalOnNextGet = true;
-    await page.getByTestId("conf-changes-another-round").click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("still being made"));
-    assert.equal(await page.getByTestId("conf-changes-view").count(), 1, "must stay on changes view when final: false");
-    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true, "provisional state must lock Another round");
-    assert.ok(getCount >= 4);
-  } finally {
-    await ctxH1M4.close();
-  }
-
+test("Conf34 regressions: M3 retry after transient failure, L1 single Retry", { timeout: 60_000 }, async () => {
   // M3: transient text-save failure retries cleanly on blur (same unchanged text)
   let patchAttempts = 0;
   let marksM3 = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
@@ -1174,49 +1100,6 @@ test("Conf34 regressions: H1 cross-tab Keep swap, M3 retry after transient failu
     assert.equal(marksM3.cards["card-camp"].note, "Retry me note");
   } finally {
     await ctxM3Retry.close();
-  }
-
-  // M5: Another round preserves existing unsent room draft
-  const ctxM5 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  try {
-    await ctxM5.addInitScript(() => {
-      localStorage.setItem("vs.skin", "on");
-      localStorage.setItem("vs.vibePicked", "1");
-      localStorage.setItem("vs.conf.viewMode", "changes");
-    });
-    const page = await ctxM5.newPage();
-    page.setDefaultTimeout(8000);
-    const roomWithDraft = { ...makeRoom(), draftPitch: "My existing unsent draft" };
-    const marksM5 = { cards: { "card-camp": { mark: "keep", note: "Keep note" } }, questions: {} };
-    await page.route("**/api/**", route => {
-      const path = new URL(route.request().url()).pathname;
-      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
-    });
-    await page.route("**/__vibesquad/**", async route => {
-      const req = route.request();
-      const url = new URL(req.url());
-      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
-      if (url.pathname === "/__vibesquad/conference/rooms") {
-        const { rounds, ...rest } = roomWithDraft;
-        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: roomWithDraft } });
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
-        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marksM5) } });
-      }
-      return route.fulfill({ json: { ok: true } });
-    });
-
-    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
-    await page.getByTestId("conf-changes-view").waitFor();
-    await page.getByTestId("conf-changes-another-round").click();
-    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
-    await pitchBox.waitFor();
-    const combined = await pitchBox.inputValue();
-    assert.ok(combined.startsWith("My existing unsent draft\n\n"), `expected existing draft preserved, got: ${JSON.stringify(combined)}`);
-    assert.match(combined, /Keep \(settled\):/);
-  } finally {
-    await ctxM5.close();
   }
 
   // L1: empty fallback renders exactly 1 Retry button
