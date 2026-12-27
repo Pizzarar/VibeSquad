@@ -1493,6 +1493,7 @@ function splitBaselineSectionsLegacy(rawText) {
 }
 
 const MIN_CLIPPED_BODY_BUDGET = 30;
+const MIN_CLIPPED_HEADING_BUDGET = 40;
 const HEADING_SHARE_RATIO = 0.4;
 
 function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
@@ -1521,18 +1522,18 @@ function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
 
 function minUsablePieceShare(piece) {
   if (!piece.hasBody) return piece.heading.length;
+  const headingNeed = Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
   const bodyNeed = Math.min(piece.body.length, MIN_CLIPPED_BODY_BUDGET);
-  return Math.min(piece.text.length, piece.heading.length + 1 + bodyNeed, Math.ceil((bodyNeed + 1) / (1 - HEADING_SHARE_RATIO)));
+  return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
 }
 
 function formatBaselinePiece(piece, share) {
   if (piece.text.length <= share) return piece.text;
-  if (!piece.hasBody) return clipForPrompt(piece.heading, share, true);
-  if (!piece.heading) return clipForPrompt(piece.body, share, true);
-  const headingCap = Math.min(piece.heading.length, Math.floor(share * HEADING_SHARE_RATIO));
+  const headingNeed = Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
+  const headingCap = Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
-  const hPart = clipForPrompt(piece.heading, hLimit, true) || clipForPrompt(piece.heading, hLimit, false);
+  const hPart = clipForPrompt(piece.heading, hLimit, true);
   if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   let bPart = clipForPrompt(piece.body, bodyBudget, true);
@@ -1673,7 +1674,8 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       // M3: reserve packet budget for non-priority sections (proposals/remaining Slate, docs, replies)
       // before allocating the priority-baseline pool, while preserving up to 2400 chars for baseline when needed.
       const nonPriorityReserve = sections.reduce((sum, s) => sum + Math.min(s.rawLen, s.cap) + 2, 0);
-      const priorityFloor = Math.min(rawPriorityTotalLen, 2400);
+      const minGroupsTotalLen = groups.reduce((sum, g, i) => sum + (i ? 2 : 0) + g.minCost, 0);
+      const priorityFloor = Math.min(maxAvailForPriority, rawPriorityTotalLen, Math.max(2400, minGroupsTotalLen));
       const effectiveReserve = Math.min(nonPriorityReserve, Math.max(0, maxAvailForPriority - priorityFloor));
       const availForPriority = Math.max(0, maxAvailForPriority - effectiveReserve);
 

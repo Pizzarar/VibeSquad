@@ -6798,3 +6798,200 @@ test("Conf134 M1: prior v2 packet variants 1 and 2 remain byte-for-byte identica
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Conf137 M1: cut headings always carry …(cut) marker in ATX and Setext forms and across matrix", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const baseRoom = {
+    title: "Dose",
+    lineup: [seat],
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const CUT = " …(cut)";
+
+  // Exact reviewer M1 input in ATX (nested) and Setext forms.
+  for (const count of [140, 160, 800]) {
+    for (const format of ["nested", "setext"]) {
+      const headings = Array.from({ length: count }, (_, i) =>
+        format === "nested"
+          ? `### 100000 mg only in the old equipment ${i}`
+          : `100000 mg only in the old equipment ${i}\n---`,
+      );
+      const room = {
+        ...baseRoom,
+        slate: [
+          format === "nested" ? "## Existing material" : "# Existing material",
+          ...headings.map(h => `${h}\nMax dose`),
+          "## Proposals\n" + "Plan. ".repeat(1000),
+        ].join("\n\n"),
+      };
+      const result = buildChangesPacketWithBaseline(room);
+      assert.ok(result.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${format}/${count} exceeded cap`);
+      assert.ok(result.baselineParts.length > 0, `${format}/${count} must emit baseline parts`);
+      const slateParts = result.baselineParts.filter(p => p.includes("100000") || p.startsWith("### ") || p.endsWith("\nMax dose"));
+      assert.ok(slateParts.length > 0, `${format}/${count} must emit Slate baseline parts`);
+      for (const part of slateParts) {
+        const nl = part.lastIndexOf("\nMax dose");
+        assert.ok(nl > 0, `${format}/${count}: expected heading + Max dose body, got ${JSON.stringify(part)}`);
+        const emittedHeading = part.slice(0, nl);
+        if (emittedHeading.endsWith(CUT)) {
+          assert.ok(
+            emittedHeading.length >= 39,
+            `${format}/${count}: clipped heading shorter than 40-char budget: ${JSON.stringify(emittedHeading)}`,
+          );
+          const prefix = emittedHeading.slice(0, -CUT.length);
+          assert.ok(
+            headings.some(h => h.startsWith(prefix)),
+            `${format}/${count}: clipped heading prefix not from source: ${JSON.stringify(emittedHeading)}`,
+          );
+        } else {
+          assert.ok(
+            headings.includes(emittedHeading),
+            `${format}/${count}: unmarked cut heading emitted: ${JSON.stringify(emittedHeading)}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Matrix over format, heading length, body length, and count: never emit an unmarked heading or body prefix.
+  const formats = {
+    atx: { root: "## Existing material", heading: (h) => `### ${h}` },
+    setext: { root: "# Existing material", heading: (h) => `${h}\n---` },
+    mixed: { root: "Existing material\n===", heading: (h) => `### ${h}` },
+  };
+  for (const [format, spec] of Object.entries(formats)) {
+    for (const count of [1, 10, 40, 80, 150]) {
+      for (const hPad of [0, 10, 20, 40, 60, 120, 250]) {
+        for (const bodyLen of [4, 8, 12, 30, 95, 600]) {
+          const sources = Array.from({ length: count }, (_, i) => ({
+            heading: spec.heading(hPad ? `Slot ${i} ${"h".repeat(hPad)}` : `Slot ${i}`),
+            body: `S_${i} fact. ${"b".repeat(bodyLen)}`.slice(0, bodyLen).trimEnd(),
+          }));
+          const room = {
+            ...baseRoom,
+            slate: [
+              spec.root,
+              ...sources.map(s => `${s.heading}\n${s.body}`),
+              "## Proposals\n" + "Plan. ".repeat(1000),
+            ].join("\n\n"),
+          };
+          const result = buildChangesPacketWithBaseline(room);
+          assert.ok(result.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${format}/${count}/${hPad}/${bodyLen}`);
+          const emitted = result.baselineParts.filter(p => p.startsWith("### Slot ") || p.startsWith("Slot "));
+          for (const part of emitted) {
+            const match = /^((?:### )?Slot (\d+)[\s\S]*?)\n(S_[\s\S]*)$/.exec(part);
+            assert.ok(match, `${format}/${count}/${hPad}/${bodyLen}: unexpected emitted part ${JSON.stringify(part)}`);
+            const [, emittedHeading, idxStr, emittedBody] = match;
+            const src = sources[Number(idxStr)];
+            assert.ok(src, `unknown source index ${idxStr}`);
+            if (emittedHeading !== src.heading) {
+              assert.ok(
+                emittedHeading.endsWith(CUT),
+                `${format}/${count}/${hPad}/${bodyLen}: unmarked heading cut ${JSON.stringify(emittedHeading)} of ${JSON.stringify(src.heading)}`,
+              );
+              assert.ok(
+                emittedHeading.length >= 39,
+                `${format}/${count}/${hPad}/${bodyLen}: clipped heading below 40-char budget: ${emittedHeading.length}`,
+              );
+              assert.ok(src.heading.startsWith(emittedHeading.slice(0, -CUT.length)));
+            }
+            if (emittedBody !== src.body) {
+              assert.ok(
+                emittedBody.endsWith(CUT),
+                `${format}/${count}/${hPad}/${bodyLen}: unmarked body cut ${JSON.stringify(emittedBody)} of ${JSON.stringify(src.body)}`,
+              );
+              assert.ok(src.body.startsWith(emittedBody.slice(0, -CUT.length)));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Indented body fallback never emits an unmarked cut of a fact.
+  const indentedRoom = {
+    ...baseRoom,
+    slate: [
+      "## Existing material",
+      ...Array.from({ length: 60 }, (_, i) => `### Indented section ${i} with long heading padding here\n${" ".repeat(50)}IndentedFact_${i}: steady operational note for sector ${i}.`),
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+  };
+  const indentedResult = buildChangesPacketWithBaseline(indentedRoom);
+  assert.ok(indentedResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  for (const part of indentedResult.baselineParts.filter(p => p.startsWith("### Indented "))) {
+    const nl = part.indexOf("\n");
+    const emittedBody = part.slice(nl + 1);
+    if (!emittedBody.endsWith(CUT)) {
+      assert.ok(
+        emittedBody.includes("steady operational note"),
+        `unmarked cut of indented body: ${JSON.stringify(emittedBody)}`,
+      );
+    }
+  }
+});
+
+test("Conf137 M2: every baseline source gets one usable excerpt before non-priority sections reserve room", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const baseRoom = {
+    title: "Dose",
+    lineup: [seat],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const docs = [
+    { name: "notes.md", text: "Notes. ".repeat(500) },
+    ...Array.from({ length: 23 }, (_, i) => ({
+      name: `rules-${i}-${"x".repeat(105)}.md`,
+      text: `## Existing material\nAttachment fact ${i} holds. ` + "Extra. ".repeat(10),
+    })),
+  ];
+  const slateLead = "## Existing material\n### Slate basics\nSite is stable. ";
+
+  // Exact reviewer M2 input with short Slate: all 23 full facts survive.
+  const shortResult = buildChangesPacketWithBaseline({ ...baseRoom, docs, slate: slateLead });
+  assert.ok(shortResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  for (let i = 0; i < 23; i++) {
+    assert.ok(shortResult.baselineCorpus.includes(`Attachment fact ${i} holds.`), `short Slate missing full fact ${i}`);
+  }
+
+  // Exact reviewer M2 input with large Slate: all 23 attachments keep one usable excerpt (none dropped).
+  // Note: with MIN_CLIPPED_BODY_BUDGET = 30 and clipForPrompt reserving 8 chars for " …(cut)",
+  // each minimum-budget excerpt carries 22 body chars + " …(cut)" (e.g. "Attachment fact 0 hold …(cut)").
+  const largeResult = buildChangesPacketWithBaseline({
+    ...baseRoom,
+    docs,
+    slate: `${slateLead}${"Extra. ".repeat(5000)}\n\n## Proposals\n${"Plan. ".repeat(1000)}`,
+  });
+  assert.ok(largeResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(largeResult.packetText.includes("[Slate baseline]"), "Slate baseline must remain present");
+  for (let i = 0; i < 23; i++) {
+    assert.ok(
+      largeResult.packetText.includes(`[Doc baseline: rules-${i}-`),
+      `large Slate dropped attachment ${i}`,
+    );
+    assert.ok(
+      largeResult.baselineCorpus.includes(`Attachment fact ${i} `),
+      `large Slate dropped body excerpt for attachment ${i}`,
+    );
+    const part = largeResult.baselineParts.find(p => p.includes(`Attachment fact ${i} `));
+    assert.ok(part, `missing baseline part for attachment ${i}`);
+    assert.ok(
+      part.includes(`Attachment fact ${i} holds.`) || part.endsWith(" …(cut)"),
+      `attachment ${i} emitted unmarked cut: ${JSON.stringify(part)}`,
+    );
+  }
+
+  // When even the sum of all groups' minCost exceeds available packet space, cap is still respected.
+  const overflowDocs = Array.from({ length: 100 }, (_, i) => ({
+    name: `rules-${i}-${"x".repeat(105)}.md`,
+    text: `## Existing material\nOverflow fact ${i} holds. ` + "Extra. ".repeat(10),
+  }));
+  const overflowResult = buildChangesPacketWithBaseline({
+    ...baseRoom,
+    docs: overflowDocs,
+    slate: `${slateLead}${"Extra. ".repeat(5000)}\n\n## Proposals\n${"Plan. ".repeat(1000)}`,
+  });
+  assert.ok(overflowResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(overflowResult.baselineParts.length > 0);
+});
