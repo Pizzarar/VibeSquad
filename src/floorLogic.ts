@@ -13,6 +13,7 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
+import { GATE_EXIT, evaluateVerdictGate, reviewVerdict } from "../server/verdict.mjs";
 import {
   groupCategory,
   groupFeatures,
@@ -422,12 +423,76 @@ function isReviewerMember(m: Member | undefined): boolean {
   return low(labels.profile) === "review" || Boolean(clean(labels["vs.review-tip"]));
 }
 
-function verdictFromMessage(raw: unknown): "pass" | "fail" | null {
-  const s = clean(raw);
-  if (!s) return null;
-  if (/^(?:verdict:\s*)?FAIL\b/i.test(s)) return "fail";
-  if (/^(?:verdict:\s*)?PASS\b/i.test(s)) return "pass";
+const NON_BUILDER_ROLE_RE = /^(?:(?:former|old)-)?(?:lead|brainstorm|buddy|overlord|digest|ux-review(?:er)?)$/i;
+
+function isBuilderMember(m: Member | undefined): boolean {
+  if (!m || isReviewerMember(m)) return false;
+  const labels = (m.agent.labels ?? {}) as Record<string, string>;
+  const role = low(labels.role);
+  const profile = low(labels.profile);
+  if (NON_BUILDER_ROLE_RE.test(role) || NON_BUILDER_ROLE_RE.test(profile)) return false;
+  if (profile === "ux review" || profile === "ux reviewer" || /^ux[\s_-]+review/i.test(profile)) return false;
+  return true;
+}
+
+function memberBranchOf(m: Member): string {
+  const labels = (m.agent.labels ?? {}) as Record<string, string>;
+  return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
+}
+
+function verdictFromMember(m: Member, expectedTip: string, branch: string): "pass" | "fail" | null {
+  if (m.agent.status === "error") return "fail";
+  const labels = (m.agent.labels ?? {}) as Record<string, string>;
+  const tip = low(expectedTip);
+  if (!tip) return null;
+  const res = evaluateVerdictGate({
+    agent: {
+      id: m.agent.id,
+      title: m.agent.title,
+      profile: labels.profile ?? null,
+      role: labels.role ?? null,
+      labels,
+    },
+    lastMessage: m.agent.lastMessage,
+    tip,
+    branch,
+  });
+  if (res.code === GATE_EXIT.pass) return "pass";
+  if (res.code === GATE_EXIT.fail) return "fail";
   return null;
+}
+
+function hasBuildAttemptAfterReview(
+  unitBranch: string,
+  reviewStartAt: number,
+  allMembers: readonly Member[],
+  matchedWorks: readonly SchedulerWork[],
+  matchingHistory: readonly NonNullable<NonNullable<FeatureGroupsExtra["history"]>["units"]>[number][],
+): boolean {
+  for (const h of matchingHistory) {
+    if (typeof h.builtAt === "number" && Number.isFinite(h.builtAt) && h.builtAt > reviewStartAt) return true;
+  }
+  for (const w of matchedWorks) {
+    const wb = low((w.dispatch as { branch?: string } | undefined)?.branch);
+    if (wb && wb !== unitBranch) continue;
+    for (const att of w.dispatch?.attempts ?? []) {
+      const prof = low(att?.profile);
+      if (prof !== "implement" && prof !== "write") continue;
+      const attTs = parseMsOrNull(att.ts);
+      if (attTs === null || attTs > reviewStartAt) return true;
+    }
+  }
+  for (const m of allMembers) {
+    if (!isBuilderMember(m)) continue;
+    const labels = (m.agent.labels ?? {}) as Record<string, string>;
+    const mb = low(labels.branch) || low(labels["vs.branch"]);
+    if (!mb || mb !== unitBranch) continue;
+    const started = parseMsOrNull(m.agent.createdAt);
+    const finished = parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull((m.agent as { lastActivityAt?: unknown }).lastActivityAt);
+    if (started === null || started > reviewStartAt) return true;
+    if (finished !== null && finished > reviewStartAt) return true;
+  }
+  return false;
 }
 
 function tipsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -624,33 +689,81 @@ export type UnitTruthInput = {
   planUnit?: { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" };
   matchedWorks: readonly SchedulerWork[];
   historyUnits: readonly NonNullable<NonNullable<FeatureGroupsExtra["history"]>["units"]>[number][];
+  workRunning?: Readonly<Record<string, boolean | "unknown">>;
   allMembers: readonly Member[];
   worksById?: ReadonlyMap<string, SchedulerWork>;
+  branchUnitCount?: number;
+  pieceAgentIds?: readonly string[];
 };
 
 export function extractUnitKey(pieceKey: string): string {
   return low(/(?:#|unit:|work:|next:[^:]*:|wt:[^/]+\/)([^#/]+)$/i.exec(pieceKey)?.[1] ?? pieceKey);
 }
 
-/** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, and finish strip. */
+/** Single strict summary for Map tiles, Live counts, Ready, What finished, and inspectors. */
+export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
+  allLive: boolean;
+  allLanded: boolean;
+  hasWaitingRestart: boolean;
+  hasUnknown: boolean;
+  hasFailedReview: boolean;
+  hasBlocked: boolean;
+  isLive: boolean;
+  label: "Live" | "Waiting for restart" | "Landed" | "Review failed" | "Blocked" | "Built, not live";
+  tone: FloorTileTone;
+} {
+  const allLive = truths.length > 0 && truths.every(u => u.state === "live");
+  const allLanded = truths.length > 0 && truths.every(u => u.isLanded);
+  const hasWaitingRestart = truths.some(u => u.isWaitingRestart);
+  const hasUnknown = truths.some(u => u.inRunningUnknown);
+  const hasFailedReview = truths.some(u => u.state === "review-failed");
+  const hasBlocked = truths.some(u => u.state === "blocked");
+  if (allLive) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: true, label: "Live", tone: "live" };
+  if (hasWaitingRestart && allLanded) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Waiting for restart", tone: "planned" };
+  if (allLanded) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Landed", tone: "planned" };
+  if (hasFailedReview) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Review failed", tone: "blocked" };
+  if (hasBlocked) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Blocked", tone: "blocked" };
+  if (hasWaitingRestart) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Waiting for restart", tone: "planned" };
+  if (hasUnknown) return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Landed", tone: "planned" };
+  return { allLive, allLanded, hasWaitingRestart, hasUnknown, hasFailedReview, hasBlocked, isLive: false, label: "Built, not live", tone: "built" };
+}
+
+/** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, allMembers, worksById } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, workRunning, allMembers, worksById, branchUnitCount, pieceAgentIds } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
-  const unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
-  const matchingHistory = historyUnits.filter(u => (low(u.unit) !== "" && exactIds.has(low(u.unit))) || (low(u.workId) !== "" && exactIds.has(low(u.workId))));
+  let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
+  const shaKey = /^sha:([0-9a-f]{7,40})$/i.exec(pieceKey)?.[1];
+  const shaLow = shaKey ? low(shaKey) : "";
+  const matchingHistory = historyUnits.filter(u =>
+    (low(u.unit) !== "" && exactIds.has(low(u.unit)))
+    || (low(u.workId) !== "" && exactIds.has(low(u.workId)))
+    || (shaLow !== "" && low(u.landedSha) !== "" && tipsMatch(u.landedSha, shaLow)),
+  );
   const maxLandedAt = Math.max(0, ...matchingHistory.map(u => u.landedAt ?? 0));
   const maxBuiltAt = Math.max(0, ...matchingHistory.map(u => u.builtAt ?? 0));
   const hasUnmergedCommit = maxBuiltAt > maxLandedAt;
   const landingRecs = maxLandedAt > 0 ? matchingHistory.filter(u => (u.landedAt ?? 0) === maxLandedAt) : [];
   const workMerged = matchedWorks.length > 0 && matchedWorks.every(w => w.publish?.state === "published" || w.retired?.outcome === "merged");
   const isLanded = !hasUnmergedCommit && (maxLandedAt > 0 || workMerged || pieceState === "live");
+  const workRunValues: (boolean | "unknown")[] = [];
+  if (workRunning) {
+    for (const [k, v] of Object.entries(workRunning)) {
+      if (exactIds.has(low(k)) && (v === true || v === false || v === "unknown")) workRunValues.push(v);
+    }
+  }
   const planRun = planUnit?.inRunningVersion;
-  const runningState: true | false | "unknown" = planRun === false || landingRecs.some(u => u.inRunningVersion === false)
+  const hasFalseRun = planRun === false || workRunValues.includes(false) || landingRecs.some(u => u.inRunningVersion === false);
+  const hasUnknownRun = planRun === "unknown" || workRunValues.includes("unknown") || landingRecs.some(u => u.inRunningVersion === "unknown");
+  const hasTrueWorkRun = workRunValues.length > 0 && workRunValues.every(v => v === true);
+  const runningState: true | false | "unknown" = hasFalseRun
     ? false
-    : planRun === true || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === true))
-      ? true
-      : "unknown";
+    : hasUnknownRun
+      ? "unknown"
+      : planRun === true || hasTrueWorkRun || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === true))
+        ? true
+        : "unknown";
   const isLive = isLanded && runningState === true;
   const isWaitingRestart = isLanded && runningState === false;
   const inRunningUnknown = isLanded && runningState === "unknown";
@@ -675,7 +788,8 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   }
   if (!writerTip) writerTip = lastWriterTip;
 
-  // Strict binding: unit AND branch AND writer build tip must ALL be present and match.
+  // Strict binding when writerTip exists: unit AND branch AND writer build tip must ALL match.
+  // Canonical verdict parser (evaluateVerdictGate) rejects mismatched or missing commit SHAs.
   const verdicts: { verdict: "pass" | "fail"; at: number }[] = [];
   if (unitKey && unitBranch && writerTip) {
     for (const w of matchedWorks) {
@@ -698,10 +812,46 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
       const candBranch = lblRevBr || lblBr;
       if (low(labels.unit) !== unitKey || !candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
-      if (!tipsMatch(labels["vs.review-tip"], writerTip)) continue;
+      const stampTip = low(labels["vs.review-tip"]);
+      if (!tipsMatch(stampTip, writerTip)) continue;
       const at = parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull(m.agent.createdAt) ?? 0;
-      const v = m.agent.status === "error" ? "fail" : verdictFromMessage(m.agent.lastMessage);
+      const v = verdictFromMember(m, stampTip, candBranch);
       if (v) verdicts.push({ verdict: v, at });
+    }
+  } else if (!writerTip && unitKey) {
+    // H2 narrow fallback ONLY when no writer tip exists:
+    // accept a branch-matched review without a unit label only when its branch matches exactly,
+    // that branch belongs to just one unit, the verdict is valid for its own stamped commit,
+    // and no build attempt on that branch started or finished after the review started.
+    if (!unitBranch) {
+      const linkedIds = new Set([...(pieceAgentIds ?? []), ...(row?.agentIds ?? [])]);
+      const branchCands = new Set<string>();
+      for (const m of allMembers) {
+        if (!linkedIds.has(m.agent.id)) continue;
+        const mb = memberBranchOf(m);
+        if (mb) branchCands.add(mb);
+      }
+      if (branchCands.size === 1) unitBranch = [...branchCands][0];
+    }
+    if (unitBranch && branchUnitCount === 1) {
+      for (const m of allMembers) {
+        if (!isReviewerMember(m)) continue;
+        const labels = (m.agent.labels ?? {}) as Record<string, string>;
+        if (low(labels.unit)) continue;
+        const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
+        const candBranch = lblRevBr || lblBr;
+        if (!candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
+        const stampTip = low(labels["vs.review-tip"]);
+        if (!stampTip) continue;
+        const reviewStartAt = parseMsOrNull(m.agent.createdAt);
+        if (reviewStartAt === null) continue;
+        if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory)) continue;
+        const v = verdictFromMember(m, stampTip, candBranch);
+        if (v) {
+          const at = parseMsOrNull(m.agent.updatedAt) ?? reviewStartAt;
+          verdicts.push({ verdict: v, at });
+        }
+      }
     }
   }
   verdicts.sort((a, b) => (b.at !== a.at ? b.at - a.at : a.verdict === "fail" ? -1 : 1));
@@ -742,7 +892,7 @@ function reviewLoopForRow(
     });
     if (matchedReviewers.length > 0) {
       reviewAttempts = matchedReviewers.length;
-      failedReviews = matchedReviewers.filter(m => verdictFromMessage(m.agent.lastMessage) === "fail").length;
+      failedReviews = matchedReviewers.filter(m => m.agent.status === "error" || reviewVerdict(m.agent.lastMessage)?.verdict === "FAIL").length;
     }
   }
 
@@ -1134,6 +1284,49 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const stateSignatures: Record<string, string> = {};
 
   const historyUnits = Array.isArray(groupsExtra.history?.units) ? groupsExtra.history!.units : [];
+  const workRunning = groupsExtra.history?.workRunning;
+
+  const pieceBranchOf = (p: FeaturePiece): string => {
+    const unitKey = extractUnitKey(p.key);
+    const pu = planUnitsById.get(unitKey);
+    if (low(pu?.branch)) return low(pu!.branch);
+    const w = worksById.get(unitKey);
+    const wb = low((w?.dispatch as { branch?: string } | undefined)?.branch);
+    if (wb) return wb;
+    const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
+    if (row && (row.workIds?.length ?? 0) === 1) {
+      const rw = worksById.get(low(row.workIds![0]));
+      const rwb = low((rw?.dispatch as { branch?: string } | undefined)?.branch);
+      if (rwb) return rwb;
+    }
+    const linkedIds = new Set([...p.agentIds, ...(row?.agentIds ?? [])]);
+    const branches = new Set<string>();
+    for (const id of linkedIds) {
+      const m = agentsById.get(id);
+      if (!m) continue;
+      const mb = memberBranchOf(m);
+      if (mb) branches.add(mb);
+    }
+    return branches.size === 1 ? [...branches][0] : "";
+  };
+
+  const unitsByBranch = new Map<string, Set<string>>();
+  const recordBranchUnit = (branch: string | undefined, unitId: string | undefined) => {
+    const br = low(branch);
+    const uid = low(unitId);
+    if (!br || !uid) return;
+    let set = unitsByBranch.get(br);
+    if (!set) { set = new Set(); unitsByBranch.set(br, set); }
+    set.add(uid);
+  };
+  for (const pu of planUnitsById.values()) recordBranchUnit(pu.branch, pu.id);
+  for (const w of worksById.values()) recordBranchUnit((w.dispatch as { branch?: string } | undefined)?.branch, w.workId);
+  for (const g of allGroupsForMap) {
+    for (const p of g.pieces) recordBranchUnit(pieceBranchOf(p), extractUnitKey(p.key));
+  }
+  const branchUnitCounts = new Map<string, number>();
+  for (const [br, set] of unitsByBranch) branchUnitCounts.set(br, set.size);
+
   const truthForPiece = (p: FeaturePiece): UnitTruth => {
     const unitKey = extractUnitKey(p.key);
     const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
@@ -1145,6 +1338,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const rw = worksById.get(low(row.workIds![0]));
       if (rw && !matchedWorks.includes(rw)) matchedWorks.push(rw);
     }
+    const branch = pieceBranchOf(p);
     return evaluateUnitTruth({
       pieceKey: p.key,
       pieceState: p.state,
@@ -1152,8 +1346,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       planUnit,
       matchedWorks,
       historyUnits,
+      workRunning,
       allMembers,
       worksById,
+      branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
+      pieceAgentIds: p.agentIds,
     });
   };
 
@@ -1189,27 +1386,30 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const total = g.pieces.length;
     const builtCount = g.builtCount;
 
-    // Derive honest state on built/live groups strictly from evaluateUnitTruth.
-    if ((tone === "built" || tone === "live") && unitTruths.length > 0) {
-      const allLive = unitTruths.every(u => u.state === "live");
-      const allLanded = unitTruths.every(u => u.isLanded);
+    // Derive honest state strictly from evaluateUnitTruth.
+    // A failed review on ANY unit must show on the tile (even when a planned sibling is present).
+    const failedUnits = unitTruths.filter(u => u.state === "review-failed");
+    const readyUnits = unitTruths.filter(u => u.state === "ready");
+    const summary = summarizeUnitTruths(unitTruths);
+    if (failedUnits.length > 0 && tone !== "needs") {
+      tone = "blocked";
+      isTileLive = false;
+      statusText = readyUnits.length > 0
+        ? `${readyUnits.length} ready, ${failedUnits.length} failed`
+        : "Review failed";
+    } else if (failedUnits.length > 0 && tone === "needs") {
+      statusText = statusText ? `${statusText} · Review failed` : "Review failed";
+    } else if (unitTruths.length > 0 && summary.allLive && tone !== "needs") {
+      tone = "live";
+      isTileLive = true;
+      statusText = reworkCount ? `r${reworkCount} pass` : "";
+    } else if ((tone === "built" || tone === "live") && unitTruths.length > 0) {
       const nonLive = unitTruths.filter(u => u.state !== "live");
-      const readyUnits = unitTruths.filter(u => u.state === "ready");
-      const failedUnits = unitTruths.filter(u => u.state === "review-failed");
       const blockedUnits = unitTruths.filter(u => u.state === "blocked");
       isTileLive = false;
-      if (allLive) {
-        tone = "live";
-        isTileLive = true;
-        statusText = reworkCount ? `r${reworkCount} pass` : "";
-      } else if (allLanded) {
+      if (summary.allLanded) {
         tone = "planned";
-        statusText = nonLive.some(u => u.isWaitingRestart) ? "Waiting for restart" : "Landed";
-      } else if (failedUnits.length > 0) {
-        tone = "blocked";
-        statusText = readyUnits.length > 0
-          ? `${readyUnits.length} ready, ${failedUnits.length} failed`
-          : "Review failed";
+        statusText = summary.label;
       } else if (blockedUnits.length > 0) {
         tone = "blocked";
         statusText = stoppedLabel || "Blocked";
@@ -1870,15 +2070,60 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   }
   finishedRaw.sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
 
+  const truthsForFinishedRow = (f: FeatureFinishedRow): UnitTruth[] => {
+    const group = groupByRowKey.get(f.key);
+    if (group) {
+      const gTruths = unitTruthsByGroup.get(group.key) ?? [];
+      const pairs = group.pieces.map((piece, i) => ({ piece, truth: gTruths[i] })).filter(x => x.truth);
+      const byRow = pairs.filter(x => x.piece.rowKey === f.key).map(x => x.truth);
+      if (byRow.length > 0) return byRow;
+      const partIds = new Set((f.parts ?? []).map(p => low(p.workId)).filter(Boolean));
+      if (partIds.size > 0) {
+        const byPart = pairs.filter(x => partIds.has(x.truth.unitKey) || partIds.has(extractUnitKey(x.piece.key))).map(x => x.truth);
+        if (byPart.length > 0) return byPart;
+      }
+      if (gTruths.length > 0) return gTruths;
+    }
+    const row = rowByKey.get(f.key);
+    const wIds = [...new Set((row?.workIds ?? f.parts?.map(p => p.workId) ?? []).map(low).filter(Boolean))];
+    const keys = wIds.length > 1 ? wIds : [f.key];
+    return keys.map(k => {
+      const uk = extractUnitKey(k);
+      const planUnit = planUnitsById.get(uk);
+      const matchedWorks: SchedulerWork[] = [];
+      const ownWork = worksById.get(uk);
+      if (ownWork) matchedWorks.push(ownWork);
+      for (const wid of (wIds.length > 1 ? [k] : wIds)) {
+        const rw = worksById.get(wid);
+        if (rw && !matchedWorks.includes(rw)) matchedWorks.push(rw);
+      }
+      const branch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
+      return evaluateUnitTruth({
+        pieceKey: k,
+        pieceState: f.liveWord === "Live since" ? "live" : "built",
+        row,
+        planUnit,
+        matchedWorks,
+        historyUnits,
+        workRunning,
+        allMembers,
+        worksById,
+        branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
+      });
+    });
+  };
+
   const finished: FloorFinishedItem[] = finishedRaw.map((f): FloorFinishedItem => {
-    const isLive = f.liveWord === "Live since";
+    const summary = summarizeUnitTruths(truthsForFinishedRow(f));
+    const isLive = summary.isLive;
     const rt = timing.rows[f.key];
     const providerText = rt?.providers?.length ? joinProviderNames(rt.providers) : null;
     const wIds = rowByKey.get(f.key)?.workIds ?? f.parts?.map(p => p.workId) ?? [];
     const reworkCount = reworkCountForWorks(wIds, worksById);
     const subParts: string[] = [];
-    if (reworkCount) subParts.push(`r${reworkCount} pass`);
-    else subParts.push(isLive ? "Live" : "Built, not live");
+    if (isLive && reworkCount) subParts.push(`r${reworkCount} pass`);
+    else subParts.push(summary.label);
+    if (reworkCount && !isLive) subParts.push(`r${reworkCount}`);
     if (providerText) subParts.push(providerText);
     const timeLabel = typeof f.endedAt === "number" && Number.isFinite(f.endedAt)
       ? formatEtTime(f.endedAt)
@@ -1887,15 +2132,17 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     inspectors[key] = {
       key,
       title: f.name,
-      badge: isLive ? "Live" : "Built, not live",
-      tone: isLive ? "live" : "built",
+      badge: summary.label,
+      tone: summary.tone,
       workerLabel: providerText,
       stepText: null,
       startedAt: null,
       elapsedText: null,
       lastLine: null,
       reason: null,
-      detail: timeLabel ? `${isLive ? "Live since" : "Finished"} ${timeLabel}` : null,
+      detail: timeLabel
+        ? `${isLive ? "Live since" : summary.label === "Landed" ? "Landed" : "Finished"} ${timeLabel}`
+        : null,
       chunks: [],
       pieces: [],
       waitsOn: [],

@@ -560,7 +560,7 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     provider: "codex",
     model: "gpt-6.2-sol",
     updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
-    lastMessage: "FAIL 6/4/0 35a4e790e — stop paths still open",
+    lastMessage: "FAIL 6/4/0 35a4e790e\nstop paths still open",
     labels: { profile: "Review", unit: "calm-rev-fail", "vs.review-branch": "feat/calm-rev-fail", "vs.review-tip": "35a4e790e", feature: "Calm restarts dead-runner guard" },
   });
   const revPassAgent = makeAgent("rev-pass-ready", {
@@ -569,7 +569,7 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     provider: "codex",
     model: "gpt-6.2-sol",
     updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
-    lastMessage: "PASS 0/0/0 — looks good",
+    lastMessage: "PASS 0/0/0 abc1234",
     labels: { profile: "Review", unit: "truly-ready", "vs.review-branch": "feat/truly-ready", "vs.review-tip": "abc1234", feature: "Harbor Bell Ready" },
   });
   const status = makeStatus({
@@ -846,35 +846,35 @@ test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no m
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 10 * 60_000).toISOString(),
-    lastMessage: "FAIL 1/0/0 — broken check",
+    lastMessage: "FAIL 1/0/0 aaa1111",
     labels: { profile: "Review", unit: "u-fail", branch: "feat/u-fail", "vs.review-tip": "aaa1111", feature: "Twin Feature" },
   });
   const passNewSibling = makeAgent("rev-sib-pass", {
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 2 * 60_000).toISOString(),
-    lastMessage: "PASS 0/0/0 — verified",
+    lastMessage: "PASS 0/0/0 bbb2222",
     labels: { profile: "Review", unit: "u-pass", branch: "feat/u-pass", "vs.review-tip": "bbb2222", feature: "Twin Feature" },
   });
   const failNewerOther = makeAgent("rev-other-fail", {
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 1 * 60_000).toISOString(),
-    lastMessage: "FAIL 2/0/0 — regression",
+    lastMessage: "FAIL 2/0/0 ddd4444",
     labels: { profile: "Review", unit: "o-fail", branch: "feat/o-fail", "vs.review-tip": "ddd4444", feature: "Other Twin" },
   });
   const passOlderOther = makeAgent("rev-other-pass", {
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 8 * 60_000).toISOString(),
-    lastMessage: "PASS 0/0/0 — clean",
+    lastMessage: "PASS 0/0/0 ccc3333",
     labels: { profile: "Review", unit: "o-pass", branch: "feat/o-pass", "vs.review-tip": "ccc3333", feature: "Other Twin" },
   });
   const staleTipRev = makeAgent("rev-stale-tip", {
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
-    lastMessage: "PASS 0/0/0 — old tip",
+    lastMessage: "PASS 0/0/0 1111111",
     labels: { profile: "Review", unit: "u-stale-tip", branch: "feat/stale", "vs.review-tip": "1111111", feature: "Stale Tip Feature" },
   });
   const status = makeStatus({
@@ -1221,8 +1221,8 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-a", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "aaa1111" }] }],
         historyUnits: [{ unit: "unit-a", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-fail-a", "FAIL 1/0/0 — broken", { unit: "unit-a", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 10),
-          mkRev("r-pass-b", "PASS 0/0/0 — sibling", { unit: "unit-b", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 1),
+          mkRev("r-fail-a", "FAIL 1/0/0 aaa1111", { unit: "unit-a", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 10),
+          mkRev("r-pass-b", "PASS 0/0/0 aaa1111", { unit: "unit-b", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 1),
         ],
       },
       expect: { state: "review-failed", verdict: "fail", isReady: false, isLive: false },
@@ -1235,7 +1235,7 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-br", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbb2222" }] }],
         historyUnits: [{ unit: "unit-br", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-other-br", "PASS 0/0/0 — wrong branch", { unit: "unit-br", "vs.review-branch": "feat/other", "vs.review-tip": "bbb2222" }, 1),
+          mkRev("r-other-br", "PASS 0/0/0 bbb2222", { unit: "unit-br", "vs.review-branch": "feat/other", "vs.review-tip": "bbb2222" }, 1),
         ],
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
@@ -1248,7 +1248,7 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-tip", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbbbbbb" }] }],
         historyUnits: [{ unit: "unit-tip", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-old-tip", "PASS 0/0/0 — commit A", { unit: "unit-tip", "vs.review-branch": "feat/tip", "vs.review-tip": "aaaaaaa" }, 1),
+          mkRev("r-old-tip", "PASS 0/0/0 aaaaaaa", { unit: "unit-tip", "vs.review-branch": "feat/tip", "vs.review-tip": "aaaaaaa" }, 1),
         ],
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
@@ -1267,7 +1267,7 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         }],
         historyUnits: [{ unit: "unit-no-prov", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-self-tip", "PASS 0/0/0", { unit: "unit-no-prov", "vs.review-branch": "feat/np", "vs.review-tip": "ccccccc" }, 1),
+          mkRev("r-self-tip", "PASS 0/0/0 ccccccc", { unit: "unit-no-prov", "vs.review-branch": "feat/np", "vs.review-tip": "ccccccc" }, 1),
         ],
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
@@ -1313,7 +1313,7 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-ok", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "1234567" }] }],
         historyUnits: [{ unit: "unit-ok", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-ok", "PASS 0/0/0", { unit: "unit-ok", "vs.review-branch": "feat/ok", "vs.review-tip": "1234567" }, 1),
+          mkRev("r-ok", "PASS 0/0/0 1234567", { unit: "unit-ok", "vs.review-branch": "feat/ok", "vs.review-tip": "1234567" }, 1),
         ],
       },
       expect: { state: "ready", verdict: "pass", isReady: true, isLive: false },
@@ -1379,4 +1379,291 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
   assert.equal(wrTile.statusText, "Waiting for restart");
   assert.equal(m.counts.live, 0);
   assert.equal(m.readyStrip.length, 0);
+});
+
+test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () => {
+  const mkRev = (id, msg, labels, createdMinAgo = 15, updatedMinAgo = 5) =>
+    makeMember(
+      makeAgent(id, {
+        status: "idle",
+        agentType: "review",
+        createdAt: new Date(NOW - createdMinAgo * 60_000).toISOString(),
+        updatedAt: new Date(NOW - updatedMinAgo * 60_000).toISOString(),
+        lastMessage: msg,
+        labels: { profile: "Review", ...labels },
+      }),
+      { agentType: "review" },
+    );
+  const mkBuilder = (id, branch, createdMinAgo, updatedMinAgo) =>
+    makeMember(
+      makeAgent(id, {
+        status: "idle",
+        createdAt: new Date(NOW - createdMinAgo * 60_000).toISOString(),
+        updatedAt: new Date(NOW - updatedMinAgo * 60_000).toISOString(),
+        labels: { profile: "Implement", role: "worker", branch },
+      }),
+    );
+
+  // Build one model containing every round-4 case and assert agreement across:
+  // Ready strip, Project Map tile, Live count, Unblock, What finished, and inspectors.
+  const cases = [
+    {
+      name: "H1: landed + inRunningVersion=false is Waiting for restart across Map, Live count, What finished, and inspector",
+      feature: "H1 Waiting Restart",
+      tileStatus: "Waiting for restart",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: false,
+      finishedSub: "Waiting for restart",
+      inspBadge: "Waiting for restart",
+      unblockTag: null,
+    },
+    {
+      name: "H1: landed + inRunningVersion=unknown is Landed across Map, Live count, What finished, and inspector",
+      feature: "H1 Landed Unknown",
+      tileStatus: "Landed",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: false,
+      finishedSub: "Landed",
+      inspBadge: "Landed",
+      unblockTag: null,
+    },
+    {
+      name: "H1: landed + inRunningVersion=true is Live across Map, Live count, What finished, and inspector",
+      feature: "H1 Truly Live",
+      tileStatus: "",
+      tileLive: true,
+      inReady: false,
+      finishedIsLive: true,
+      finishedSub: "Live",
+      inspBadge: "Live",
+      unblockTag: null,
+    },
+    {
+      name: "M2: published work with history.workRunning=true and no landing record is Live and counted in Live",
+      feature: "M2 WorkRunning Live",
+      tileStatus: "",
+      tileLive: true,
+      inReady: false,
+      finishedIsLive: true,
+      finishedSub: "Live",
+      inspBadge: "Live",
+      unblockTag: null,
+    },
+    {
+      name: "H3: reviewer stamped for A saying PASS 0/0/0 B is unusable (stays Needs review, never Ready)",
+      feature: "H3 Mismatched Sha",
+      tileStatus: "Needs review",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "H3: reviewer with valid PASS 0/0/0 matching stamp is Ready",
+      feature: "H3 Matching Sha",
+      tileStatus: "Built, not live",
+      tileLive: false,
+      inReady: true,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "H2: no writer tip, no unit label, unique branch, valid FAIL, no newer build -> Review failed",
+      feature: "H2 Calm Dead Runner Fail",
+      tileStatus: "Review failed",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "H2: no writer tip, no unit label, unique branch, valid PASS, no newer build -> Ready",
+      feature: "H2 Branch Pass Ready",
+      tileStatus: "Built, not live",
+      tileLive: false,
+      inReady: true,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "H2: build started after review started -> stays Needs review",
+      feature: "H2 Rebuilt After Review",
+      tileStatus: "Needs review",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "H2: branch shared by two units -> stays Needs review",
+      feature: "H2 Shared Branch",
+      tileStatus: "Needs review",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "M1: planned sibling does not hide failed review on tile",
+      feature: "M1 Planned Sibling Fail",
+      tileStatus: "Review failed",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: null,
+    },
+    {
+      name: "Unblock parity: parked row with no failure code is PAUSED",
+      feature: "Unblock Paused Feature",
+      tileStatus: "Paused",
+      tileLive: false,
+      inReady: false,
+      finishedIsLive: null,
+      unblockTag: "PAUSED",
+    },
+  ];
+
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-m2-pub",
+        project: P,
+        lane: "core",
+        state: "done",
+        promiseRef: "prop-m2-live",
+        nextAction: "M2 WorkRunning Live",
+        publish: { state: "published", finishedAt: new Date(NOW - 10 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-h3-bad",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "H3 Mismatched Sha",
+        writerProvenance: [{ sha: "aaaaaaa1111111" }],
+        dispatch: { branch: "feat/h3-bad", attempts: [{ profile: "Implement", ts: new Date(NOW - 40 * 60_000).toISOString() }] },
+      },
+      {
+        workId: "w-h3-good",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "H3 Matching Sha",
+        writerProvenance: [{ sha: "ccccccc3333333" }],
+        dispatch: { branch: "feat/h3-good", attempts: [{ profile: "Implement", ts: new Date(NOW - 40 * 60_000).toISOString() }] },
+      },
+      {
+        workId: "w-m1-fail",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "M1 Failed Piece",
+        writerProvenance: [{ sha: "ddddddd4444444" }],
+        dispatch: { branch: "feat/m1-fail", attempts: [{ profile: "Implement", ts: new Date(NOW - 40 * 60_000).toISOString() }] },
+      },
+      {
+        workId: "w-ub-paused",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "Unblock Paused Feature",
+        retired: { outcome: "parked", ts: new Date(NOW - 60 * 60_000).toISOString() },
+      },
+    ],
+    promises: [
+      { proposalId: "prop-m2-live", project: P, lane: "core", title: "M2 WorkRunning Live", state: "landed", workIds: ["w-m2-pub"] },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "w-h3-bad", status: "done", goal: "H3 Mismatched Sha", feature: "H3 Mismatched Sha", branch: "feat/h3-bad", inRunningVersion: false },
+        { id: "w-h3-good", status: "done", goal: "H3 Matching Sha", feature: "H3 Matching Sha", branch: "feat/h3-good", inRunningVersion: false },
+        { id: "solid-w39-calm-dead-runner", status: "done", goal: "H2 Calm Dead Runner Fail", feature: "H2 Calm Dead Runner Fail", branch: "solid-w39-calm-dead-runner", inRunningVersion: false },
+        { id: "h2-pass-u", status: "done", goal: "H2 Branch Pass Ready", feature: "H2 Branch Pass Ready", branch: "feat/h2-pass", inRunningVersion: false },
+        { id: "h2-rebuilt-u", status: "done", goal: "H2 Rebuilt After Review", feature: "H2 Rebuilt After Review", branch: "feat/h2-rebuilt", inRunningVersion: false },
+        { id: "h2-shared-a", status: "done", goal: "H2 Shared Branch", feature: "H2 Shared Branch", branch: "feat/h2-shared", inRunningVersion: false },
+        { id: "h2-shared-b", status: "todo", goal: "H2 Shared Branch Other", feature: "Other Shared", branch: "feat/h2-shared" },
+        { id: "w-m1-fail", status: "done", goal: "M1 Failed Piece", feature: "M1 Planned Sibling Fail", branch: "feat/m1-fail", inRunningVersion: false },
+        { id: "m1-todo", status: "todo", goal: "M1 Planned Sibling", feature: "M1 Planned Sibling Fail" },
+      ],
+    },
+    laneFeatureUnits: {
+      [`${P}/core`]: [
+        { id: "h1-wr", status: "done", goal: "H1 Waiting Restart", feature: "H1 Waiting Restart", inRunningVersion: false },
+        { id: "h1-unk", status: "done", goal: "H1 Landed Unknown", feature: "H1 Landed Unknown", inRunningVersion: "unknown" },
+        { id: "h1-live", status: "done", goal: "H1 Truly Live", feature: "H1 Truly Live", inRunningVersion: true },
+        { id: "w-ub-paused", status: "blocked", goal: "Unblock Paused Feature", feature: "Unblock Paused Feature" },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      workRunning: { "w-m2-pub": true },
+      units: [
+        { unit: "h1-wr", feature: "H1 Waiting Restart", writerStartAt: NOW - 40 * 60_000, lastEventAt: NOW - 20 * 60_000, landedAt: NOW - 20 * 60_000, landedSha: "1110001", inRunningVersion: false },
+        { unit: "h1-unk", feature: "H1 Landed Unknown", writerStartAt: NOW - 38 * 60_000, lastEventAt: NOW - 18 * 60_000, landedAt: NOW - 18 * 60_000, landedSha: "1110002", inRunningVersion: "unknown" },
+        { unit: "h1-live", feature: "H1 Truly Live", writerStartAt: NOW - 36 * 60_000, lastEventAt: NOW - 16 * 60_000, landedAt: NOW - 16 * 60_000, landedSha: "1110003", inRunningVersion: true },
+        { unit: "w-h3-bad", feature: "H3 Mismatched Sha", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "w-h3-good", feature: "H3 Matching Sha", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "solid-w39-calm-dead-runner", feature: "H2 Calm Dead Runner Fail", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "h2-pass-u", feature: "H2 Branch Pass Ready", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "h2-rebuilt-u", feature: "H2 Rebuilt After Review", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "h2-shared-a", feature: "H2 Shared Branch", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "w-m1-fail", feature: "M1 Planned Sibling Fail", writerStartAt: NOW - 50 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
+      ],
+    },
+  });
+
+  const members = [
+    mkRev("r-h3-bad", "PASS 0/0/0 bbbbbbb2222222", { unit: "w-h3-bad", "vs.review-branch": "feat/h3-bad", "vs.review-tip": "aaaaaaa1111111" }, 10, 5),
+    mkRev("r-h3-good", "PASS 0/0/0 ccccccc3333333", { unit: "w-h3-good", "vs.review-branch": "feat/h3-good", "vs.review-tip": "ccccccc3333333" }, 10, 5),
+    // H2 real case: no unit label, exact branch, valid FAIL for stamped commit, earlier build finished before review started.
+    mkBuilder("b-calm-old", "solid-w39-calm-dead-runner", 60, 40),
+    mkRev("rn-0e4ec29c62ff", "FAIL 1/0/0 7dd1e0016c1bb3cda6c86d68ce34bbff3b1a7023", { "vs.review-branch": "solid-w39-calm-dead-runner", "vs.review-tip": "7dd1e0016c1bb3cda6c86d68ce34bbff3b1a7023" }, 20, 15),
+    // H2 PASS case
+    mkBuilder("b-h2-pass", "feat/h2-pass", 60, 40),
+    mkRev("r-h2-pass", "PASS 0/0/0 9999999", { "vs.review-branch": "feat/h2-pass", "vs.review-tip": "9999999abcdef0" }, 20, 15),
+    // H2 rebuilt after review started -> invalidates review
+    mkRev("r-h2-rebuilt", "FAIL 1/0/0 8888888", { "vs.review-branch": "feat/h2-rebuilt", "vs.review-tip": "8888888abcdef0" }, 20, 15),
+    mkBuilder("b-h2-newer", "feat/h2-rebuilt", 10, 5),
+    // H2 shared branch -> two units share feat/h2-shared -> stays Needs review
+    mkRev("r-h2-shared", "FAIL 1/0/0 7777777", { "vs.review-branch": "feat/h2-shared", "vs.review-tip": "7777777abcdef0" }, 20, 15),
+    // M1 failed review on built sibling beside planned sibling
+    mkRev("r-m1-fail", "FAIL 1/0/0 ddddddd4444444", { unit: "w-m1-fail", "vs.review-branch": "feat/m1-fail", "vs.review-tip": "ddddddd4444444" }, 10, 5),
+  ];
+
+  const m = build({ status, views: [makeView([{ id: "core", members }])] });
+  const expectedLiveCount = cases.filter(c => c.tileLive).length;
+  assert.equal(m.counts.live, expectedLiveCount, `counts.live should be ${expectedLiveCount}`);
+  assert.equal(m.mapTiles.filter(t => t.tone === "live").length, expectedLiveCount);
+
+  for (const tc of cases) {
+    const wantLow = tc.feature.toLowerCase();
+    const tile = m.mapTiles.find(t => t.title.toLowerCase() === wantLow);
+    assert.ok(tile, `${tc.name}: missing map tile for ${tc.feature} (have: ${m.mapTiles.map(t => t.title).join(", ")})`);
+    assert.equal(tile.statusText, tc.tileStatus, `${tc.name}: tile.statusText`);
+    assert.equal(tile.isLive, tc.tileLive, `${tc.name}: tile.isLive`);
+
+    const inReady = m.readyStrip.some(r => r.targetKey === tile.key);
+    assert.equal(inReady, tc.inReady, `${tc.name}: readyStrip`);
+
+    if (tc.finishedIsLive !== null) {
+      const fn = m.finished.find(f => f.title.toLowerCase() === wantLow);
+      assert.ok(fn, `${tc.name}: missing What finished item for ${tc.feature}`);
+      assert.equal(fn.isLive, tc.finishedIsLive, `${tc.name}: finished.isLive`);
+      assert.equal(fn.subLabel, tc.finishedSub, `${tc.name}: finished.subLabel`);
+      const fnInsp = m.inspectors[fn.key];
+      assert.ok(fnInsp, `${tc.name}: missing finished inspector`);
+      assert.equal(fnInsp.badge, tc.inspBadge, `${tc.name}: finished inspector badge`);
+    }
+
+    const ub = m.unblock.find(u => u.title.toLowerCase() === wantLow);
+    if (tc.unblockTag) {
+      assert.ok(ub, `${tc.name}: missing unblock item`);
+      assert.equal(ub.tag, tc.unblockTag, `${tc.name}: unblock tag`);
+    } else {
+      assert.equal(ub, undefined, `${tc.name}: unexpected unblock item`);
+    }
+  }
 });

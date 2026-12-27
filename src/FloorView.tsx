@@ -827,9 +827,9 @@ export function FloorView({
     }
     const scrollerRect = scroller.getBoundingClientRect();
     const canScrollMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 16;
-    const nextHidden = belowNextRef.current ? belowNextRef.current.getBoundingClientRect().top > scrollerRect.bottom - 72 : false;
-    const doneHidden = belowDoneRef.current ? belowDoneRef.current.getBoundingClientRect().top > scrollerRect.bottom - 36 : false;
-    setShowBelowCue(canScrollMore && (nextHidden || doneHidden));
+    const cueTarget = belowNextRef.current ?? belowDoneRef.current;
+    const targetHidden = cueTarget ? cueTarget.getBoundingClientRect().top > scrollerRect.bottom - 72 : false;
+    setShowBelowCue(canScrollMore && targetHidden);
   }, [isStackedWork, hasBelowSections]);
 
   useEffect(() => {
@@ -1073,7 +1073,7 @@ export function FloorView({
           <div
             ref={workScrollRef}
             onScroll={updateBelowCue}
-            className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}`}
+            className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}${isStackedWork && showBelowCue ? " has-below-cue" : ""}`}
           >
             {!model.isQuiet ? (
               <>
@@ -1772,8 +1772,8 @@ export function FloorView({
                 {inspector.unblocks.length > 0 && <span>{`Unblocks: ${inspector.unblocks.join(", ")}`}</span>}
               </div>
             )}
-
-            <div className="floor-insp-actions">
+          </div>
+          <div className="floor-insp-actions">
               {inspector.canDecide && onOpenDecide && (
                 (inspector.actionableItems?.length ?? 0) > 1 ? (
                   inspector.actionableItems!.map(item => (
@@ -1845,7 +1845,6 @@ export function FloorView({
                     : "Ask Overlord"}
                 </button>
               )}
-            </div>
           </div>
         </aside>
       )}

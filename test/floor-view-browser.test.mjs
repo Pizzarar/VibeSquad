@@ -1395,7 +1395,7 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
             status: "idle",
             createdAt: min(20),
             updatedAt: min(5),
-            lastMessage: "PASS 0/0/0 — verified",
+            lastMessage: `PASS 0/0/0 aaa00${String(i).padStart(2, "0")}`,
             labels: {
               team: P,
               lane: "dock",
@@ -1716,5 +1716,109 @@ test("Floor parity: multi-ask rows never pick one silently and blocked rows offe
     assert.equal(await insp.getByRole("button", { name: "Ask what happened" }).count(), 1);
 
     await context.close();
+  });
+});
+
+test("Paused inspector keeps Ask what happened visible without scrolling at 1280x800 and 390x844", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const manyUnits = Array.from({ length: 16 }, (_, i) => ({
+      id: `p-piece-${i}`,
+      status: i < 4 ? "done" : "todo",
+      goal: `Paused feature piece number ${i + 1} with a long wrapping description to push the body taller than the viewport`,
+      feature: "Long Paused Feature",
+      ...(i < 4 ? { inRunningVersion: true } : {}),
+    }));
+    const fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        projects: {},
+        work: [
+          {
+            workId: "w-long-paused",
+            project: P,
+            lane: "dock",
+            state: "parked",
+            nextAction: "Long Paused Feature",
+            retired: { outcome: "parked", ts: min(30) },
+          },
+        ],
+        promises: [],
+        laneNext: { [`${P}/dock`]: manyUnits },
+        laneBlocked: {
+          [`${P}/dock`]: [{ id: "w-long-paused", goal: "Long Paused Feature", reason: "HOLD: wrap-up hold active", feature: "Long Paused Feature" }],
+        },
+        history: {
+          generatedAt: now,
+          runningVersionState: "checked",
+          units: Array.from({ length: 4 }, (_, i) => ({
+            unit: `p-piece-${i}`,
+            feature: "Long Paused Feature",
+            landedAt: now - (40 + i) * 60_000,
+            landedSha: `aaa000${i}`,
+            inRunningVersion: true,
+          })),
+        },
+      },
+    };
+
+    for (const vp of [
+      { name: "1280x800", width: 1280, height: 800, url: `${baseUrl}/?team=${P}&agent=station%3Atimeline`, phoneTab: false },
+      { name: "390x844", width: 390, height: 844, url: `${baseUrl}/?team=${P}`, phoneTab: true, isMobile: true, hasTouch: true },
+    ]) {
+      const { page, context } = await openPage({
+        contextOptions: {
+          viewport: { width: vp.width, height: vp.height },
+          colorScheme: "dark",
+          isMobile: vp.isMobile ?? false,
+          hasTouch: vp.hasTouch ?? false,
+        },
+        initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+        routeHandlers: routeListOnly(makeRoutes(fx)),
+        url: vp.url,
+      });
+      if (vp.phoneTab) {
+        const tab = page.getByRole("tab", { name: "Timeline" });
+        await tab.waitFor({ state: "visible", timeout: 15_000 });
+        await tab.click();
+      }
+      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      const row = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Long Paused Feature" }).first();
+      await row.getByRole("button", { name: "Inspect" }).click();
+      const insp = page.getByTestId("floor-inspector");
+      await insp.waitFor({ state: "visible", timeout: 5_000 });
+      const ask = insp.getByTestId("floor-insp-ask");
+      await ask.waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal((await ask.textContent())?.trim(), "Ask what happened");
+
+      const boxes = await page.evaluate(() => {
+        const a = document.querySelector('[data-testid="floor-insp-ask"]')?.getBoundingClientRect();
+        const d = document.querySelector('[data-testid="floor-inspector"]')?.getBoundingClientRect();
+        const body = document.querySelector(".floor-drawer-body");
+        const tabBar = document.querySelector(".shell-v2-phone-tabs, .phone-tabs")?.getBoundingClientRect() ?? null;
+        return {
+          ask: a ? { top: a.top, bottom: a.bottom, left: a.left, right: a.right } : null,
+          drawer: d ? { top: d.top, bottom: d.bottom } : null,
+          bodyScrolls: body ? body.scrollHeight > body.clientHeight : false,
+          tabTop: tabBar ? tabBar.top : null,
+          vh: window.innerHeight,
+        };
+      });
+      assert.ok(boxes.ask && boxes.drawer, `${vp.name}: missing ask or drawer box`);
+      assert.ok(boxes.ask.top >= boxes.drawer.top, `${vp.name}: ask button above drawer`);
+      assert.ok(boxes.ask.bottom <= boxes.drawer.bottom + 1, `${vp.name}: ask button below drawer (${boxes.ask.bottom} > ${boxes.drawer.bottom})`);
+      assert.ok(boxes.ask.bottom <= boxes.vh, `${vp.name}: ask button below viewport (${boxes.ask.bottom} > ${boxes.vh})`);
+      if (boxes.tabTop !== null) {
+        assert.ok(boxes.ask.bottom <= boxes.tabTop + 1, `${vp.name}: ask button behind phone tab bar (${boxes.ask.bottom} > ${boxes.tabTop})`);
+      }
+      await context.close();
+    }
   });
 });

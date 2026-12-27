@@ -2056,6 +2056,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 10px;
+  background: var(--fl-panel-hi);
+  border-top: 2px solid var(--fl-line);
 }
 
 .floor-feed-list {
@@ -2138,6 +2142,10 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
     gap: var(--fl-gap);
     padding-bottom: 4px;
     scroll-padding-bottom: 8px;
+  }
+  .floor-work.has-below-cue {
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
   }
   .floor-below-cue {
     display: flex;
