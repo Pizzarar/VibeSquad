@@ -1,0 +1,447 @@
+import "./helpers/clean-env.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Runner } from "../runner/runner.mjs";
+import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
+import { createAcpAdapter } from "../runner/adapters/acp.mjs";
+import { newFold, foldEvent, saveFold, loadFold } from "../runner/fold-index.mjs";
+import { newFoldState, feedFoldLine, saveFoldState, loadFoldState, toAgent } from "../server/backend/runner-backend.mjs";
+import { modelContextWindow, validateModelRegistry } from "../server/provider-registry.mjs";
+import { compactSpendFromLog } from "../server/compact-step.mjs";
+import { createCrossingTracker } from "../server/compact-crossing.mjs";
+
+const tmpDirs = [];
+test.after(() => {
+  for (const d of tmpDirs) {
+    try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
+  }
+});
+const tmp = () => {
+  const d = mkdtempSync(path.join(os.tmpdir(), "vs-cw3937-"));
+  tmpDirs.push(d);
+  return d;
+};
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+function makeChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.written = [];
+  child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+  child.kill = () => { setImmediate(() => child.emit("exit", null, "SIGTERM")); };
+  return child;
+}
+
+function replayRosterLog(file) {
+  const st = newFoldState();
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  for (const line of lines) feedFoldLine(st, line);
+  return st;
+}
+
+function rosterAgent(id, recModel, st, provider = "claude") {
+  return toAgent({
+    id,
+    provider,
+    model: recModel,
+    cwd: ".",
+    meta: st.meta,
+    status: "idle",
+    usage: st.usage,
+    lastSeq: st.lastSeq,
+  });
+}
+
+test("provider-registry seeds verified contextWindow values and validates positive integers", () => {
+  assert.equal(modelContextWindow("claude-sonnet-5-5"), 1_000_000);
+  assert.equal(modelContextWindow("claude-haiku-5-5"), 1_000_000);
+  assert.equal(modelContextWindow("gpt-6.2-sol"), 475_000);
+  assert.equal(modelContextWindow("gpt-6.3-astra"), 258_400);
+  assert.equal(modelContextWindow("gemini-4-neon"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-4-carbon"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-helium"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-helium-medium"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-helium-high"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-4-hydrogen"), 1_048_576);
+  assert.equal(modelContextWindow("gemini-4-hydrogen-medium"), 1_048_576);
+  assert.equal(modelContextWindow("claude-opus-5-5-high"), 1_000_000);
+  assert.equal(modelContextWindow("claude-sonnet-5-5-medium"), 1_000_000);
+  assert.equal(modelContextWindow("opencode-go/deepseek-v4.1-flash"), 1_000_000);
+  assert.equal(modelContextWindow("opencode-go/kimi-k3.1-pro"), 1_048_576);
+  // Unseeded and unknown models stay null.
+  assert.equal(modelContextWindow("claude-opus-5-6"), null);
+  assert.equal(modelContextWindow("no-such-model"), null);
+
+  assert.deepEqual(validateModelRegistry({ warn: () => {} }).filter((s) => s.includes("contextWindow")), []);
+  const badZero = validateModelRegistry({
+    warn: () => {},
+    rows: [{ id: "m1", provider: "claude", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "t", contextWindow: 0 }],
+  });
+  assert.ok(badZero.some((s) => s.includes("contextWindow must be a positive integer")), JSON.stringify(badZero));
+  const badFloat = validateModelRegistry({
+    warn: () => {},
+    rows: [{ id: "m1", provider: "claude", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "t", contextWindow: 12.5 }],
+  });
+  assert.ok(badFloat.some((s) => s.includes("contextWindow must be a positive integer")), JSON.stringify(badFloat));
+});
+
+test("Bug885 H1: park/resume Opus->Sonnet publishes Sonnet 1M window and 2040 used in both folds", async () => {
+  const home = tmp();
+  let spawnCount = 0;
+  const spawnImpl = () => {
+    spawnCount += 1;
+    const child = makeChild();
+    const run = spawnCount;
+    child.stdin.on("data", () => {
+      if (run === 1) {
+        child.push({ type: "system", subtype: "init", session_id: "sess-1", model: "claude-opus-5-6" });
+        child.push({ type: "assistant", message: { usage: { input_tokens: 1000, output_tokens: 40 }, content: [{ type: "text", text: "ok1" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, modelUsage: { "claude-opus-5-6": { contextWindow: 200_000 } } });
+      } else {
+        child.push({ type: "system", subtype: "init", session_id: "sess-1", model: "claude-sonnet-5-5" });
+        child.push({ type: "assistant", message: { usage: { input_tokens: 2000, output_tokens: 40 }, content: [{ type: "text", text: "ok2" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.02, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1_000_000 } } });
+      }
+    });
+    return child;
+  };
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "claude", model: "claude-opus-5-6", cwd: home, meta: { role: "worker" } });
+  runner.send(id, "first turn");
+  await tick(60);
+
+  assert.equal(runner.status(id).usage.model, "claude-opus-5-6");
+  assert.equal(runner.status(id).usage.contextTokens, 1040);
+  assert.equal(runner.status(id).usage.contextMax, 200_000);
+
+  runner.park(id);
+  await tick(40);
+  runner.send(id, "second turn after resume");
+  await tick(60);
+
+  const stRunner = runner.status(id);
+  assert.equal(stRunner.usage.model, "claude-sonnet-5-5");
+  assert.equal(stRunner.usage.contextTokens, 2040);
+  assert.equal(stRunner.usage.contextMax, 1_000_000);
+  assert.equal(stRunner.usage.inputTokens, 2000);
+  assert.equal(stRunner.usage.outputTokens, 40);
+
+  const logFile = path.join(home, "agents", `${id}.jsonl`);
+  const stRoster = replayRosterLog(logFile);
+  assert.equal(stRoster.usage.model, "claude-sonnet-5-5");
+  assert.equal(stRoster.usage.contextTokens, 2040);
+  assert.equal(stRoster.usage.contextMax, 1_000_000);
+  const agent = rosterAgent(id, stRoster.meta.model ?? stRoster.created.model, stRoster, "claude");
+  assert.equal(agent.lastUsage.model, "claude-sonnet-5-5");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 2040);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_000_000);
+  assert.equal(agent.lastUsage.inputTokens, 2000);
+  assert.equal(agent.lastUsage.outputTokens, 40);
+  runner.shutdown?.();
+});
+
+test("Bug882 H1: idle admin model update keeps old reading tagged to old model and next unseeded model reading has no max", () => {
+  const rFold = newFold();
+  const sFold = newFoldState();
+  const feed = (ev) => {
+    foldEvent(rFold, ev);
+    feedFoldLine(sFold, JSON.stringify(ev));
+  };
+  feed({ type: "created", provider: "claude", model: "claude-sonnet-5-5", cwd: ".", ts: 1 });
+  feed({ type: "usage", model: "claude-sonnet-5-5", contextTokens: 2000, contextMax: 1_000_000, inputTokens: 1900, outputTokens: 100, ts: 2 });
+  // Idle admin changes configured model to unseeded Opus 5.6.
+  feed({ type: "meta", patch: { model: "claude-opus-5-6" }, ts: 3 });
+  // Old Sonnet child emits one more reading tagged with its actual serving model.
+  feed({ type: "usage", model: "claude-sonnet-5-5", contextTokens: 2500, contextMax: 1_000_000, inputTokens: 2400, outputTokens: 100, ts: 4 });
+
+  assert.equal(rFold.usage.model, "claude-sonnet-5-5");
+  assert.equal(sFold.usage.model, "claude-sonnet-5-5");
+  const afterOld = rosterAgent("rn-1", sFold.meta.model, sFold, "claude");
+  assert.equal(afterOld.model, "claude-opus-5-6");
+  assert.equal(afterOld.lastUsage.model, "claude-sonnet-5-5");
+  assert.equal(afterOld.lastUsage.contextWindowMaxTokens, 1_000_000);
+
+  // New Opus 5.6 child emits usage with no max: takes latest wholesale, never inherits Sonnet's 1M.
+  feed({ type: "usage", model: "claude-opus-5-6", contextTokens: 1000, inputTokens: 900, outputTokens: 100, ts: 5 });
+  assert.equal(rFold.usage.model, "claude-opus-5-6");
+  assert.equal(rFold.usage.contextMax, undefined);
+  assert.equal(sFold.usage.model, "claude-opus-5-6");
+  assert.equal(sFold.usage.contextMax, undefined);
+  const afterNew = rosterAgent("rn-1", sFold.meta.model, sFold, "claude");
+  assert.equal(afterNew.lastUsage.model, "claude-opus-5-6");
+  assert.equal(afterNew.lastUsage.contextWindowUsedTokens, 1000);
+  assert.equal(afterNew.lastUsage.contextWindowMaxTokens, undefined);
+});
+
+test("Bug882 M1: same-model session change never keys on sessionId and replaces wholesale", () => {
+  const rFold = newFold();
+  const sFold = newFoldState();
+  const feed = (ev) => {
+    foldEvent(rFold, ev);
+    feedFoldLine(sFold, JSON.stringify(ev));
+  };
+  feed({ type: "created", provider: "claude", model: "claude-opus-5-6", cwd: ".", ts: 1 });
+  feed({ type: "session", sessionId: "sess-a", model: "claude-opus-5-6", ts: 2 });
+  feed({ type: "usage", model: "claude-opus-5-6", contextTokens: 5000, contextMax: 200_000, inputTokens: 5000, outputTokens: 0, ts: 3 });
+
+  // Save/load round-trip preserves exact wholesale state (no hidden contextWindow or sessionId map).
+  rFold.offset = 100;
+  const rLoaded = loadFold(saveFold(rFold));
+  const sLoaded = loadFoldState(saveFoldState(sFold));
+  assert.equal(rLoaded.usage.contextMax, 200_000);
+  assert.equal(sLoaded.usage.contextMax, 200_000);
+
+  // Same model, new sessionId, reading with no max: never inherits 200k.
+  foldEvent(rLoaded, { type: "session", sessionId: "sess-b", model: "claude-opus-5-6", ts: 4 });
+  feedFoldLine(sLoaded, JSON.stringify({ type: "session", sessionId: "sess-b", model: "claude-opus-5-6", ts: 4 }));
+  foldEvent(rLoaded, { type: "usage", model: "claude-opus-5-6", contextTokens: 1200, inputTokens: 1200, outputTokens: 0, ts: 5 });
+  feedFoldLine(sLoaded, JSON.stringify({ type: "usage", model: "claude-opus-5-6", contextTokens: 1200, inputTokens: 1200, outputTokens: 0, ts: 5 }));
+
+  assert.equal(rLoaded.usage.contextMax, undefined);
+  assert.equal(sLoaded.usage.contextMax, undefined);
+  const agent = rosterAgent("rn-2", sLoaded.meta.model ?? sLoaded.created.model, sLoaded, "claude");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 1200);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, undefined);
+});
+
+test("Bug885 M1: ACP alias resolution gemini-helium-medium -> gemini-helium keeps reported 500000 window", async () => {
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", (buf) => {
+      for (const line of String(buf).split("\n").filter(Boolean)) {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "acp-alias",
+              models: { currentModelId: "gemini-helium", availableModels: [{ modelId: "gemini-helium" }] },
+            },
+          });
+        } else if (m.method === "session/set_model") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+        } else if (m.method === "session/prompt") {
+          child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-alias", update: { sessionUpdate: "usage_update", used: 12_000, size: 500_000 } } });
+          child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 200 } } });
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "antigravity-cli", model: "gemini-helium-medium", cwd: home, meta: { role: "worker" } });
+  runner.send(id, "hello");
+  await tick(80);
+
+  const stRunner = runner.status(id);
+  assert.equal(stRunner.usage.model, "gemini-helium");
+  assert.equal(stRunner.usage.contextTokens, 12_000);
+  assert.equal(stRunner.usage.contextMax, 500_000);
+
+  const stRoster = replayRosterLog(path.join(home, "agents", `${id}.jsonl`));
+  assert.equal(stRoster.usage.model, "gemini-helium");
+  assert.equal(stRoster.usage.contextMax, 500_000);
+  const agent = rosterAgent(id, stRoster.meta.model ?? stRoster.created.model, stRoster, "antigravity-cli");
+  assert.equal(agent.lastUsage.model, "gemini-helium");
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 500_000);
+  runner.shutdown?.();
+});
+
+test("Bug882 M2: Gemini Neon usage event without contextMax projects registry default 1048576 in toAgent", () => {
+  const st = newFoldState();
+  feedFoldLine(st, JSON.stringify({ type: "created", provider: "antigravity-cli", model: "gemini-4-neon", cwd: ".", ts: 1 }));
+  feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, inputTokens: 49_000, outputTokens: 1_000, ts: 2 }));
+  const agent = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
+  assert.equal(agent.lastUsage.model, "gemini-4-neon");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 50_000);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_048_576);
+
+  // Explicit non-positive max suppresses registry fallback.
+  feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, contextMax: 0, ts: 3 }));
+  const suppressed = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
+  assert.equal(suppressed.lastUsage.contextWindowMaxTokens, undefined);
+});
+
+test("Bug882 M3: ACP busy model change keeps live used token readings", async () => {
+  let releasePrompt = null;
+  let promptChild = null;
+  const spawnImpl = () => {
+    const child = makeChild();
+    promptChild = child;
+    child.stdin.on("data", (buf) => {
+      for (const line of String(buf).split("\n").filter(Boolean)) {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "acp-busy",
+              models: { currentModelId: "gemini-4-neon", availableModels: [{ modelId: "gemini-4-neon" }, { modelId: "gemini-4-carbon" }] },
+            },
+          });
+        } else if (m.method === "session/prompt") {
+          child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-busy", update: { sessionUpdate: "usage_update", used: 20_000, size: 200_000 } } });
+          releasePrompt = () => child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+  runner.send(id, "work");
+  await tick(50);
+
+  // Busy model change while turn is running.
+  runner.setConfig(id, { model: "gemini-4-carbon" });
+  promptChild.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-busy", update: { sessionUpdate: "usage_update", used: 60_000, size: 200_000 } } });
+  await tick(30);
+  releasePrompt();
+  await tick(40);
+
+  assert.equal(runner.status(id).usage.contextTokens, 60_000);
+  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
+  assert.equal(runner.status(id).usage.contextMax, 200_000);
+
+  const stRoster = replayRosterLog(path.join(home, "agents", `${id}.jsonl`));
+  assert.equal(stRoster.usage.contextTokens, 60_000);
+  assert.equal(stRoster.usage.model, "gemini-4-neon");
+  assert.equal(stRoster.usage.contextMax, 200_000);
+  runner.shutdown?.();
+});
+
+test("Bug885 M2: legacy replay usage event with no model tag keeps its own contextMax", () => {
+  const home = tmp();
+  const rFold = newFold();
+  const sFold = newFoldState();
+  const created = { type: "created", provider: "opencode", model: "custom/unlisted-model", cwd: home, ts: 1 };
+  const legacy = { type: "usage", contextTokens: 60_000, contextMax: 200_000, ts: 2 };
+  foldEvent(rFold, created);
+  foldEvent(rFold, legacy);
+  feedFoldLine(sFold, JSON.stringify(created));
+  feedFoldLine(sFold, JSON.stringify(legacy));
+
+  assert.equal(rFold.usage.contextTokens, 60_000);
+  assert.equal(rFold.usage.contextMax, 200_000);
+  assert.equal(rFold.usage.model, undefined);
+  assert.equal(sFold.usage.contextTokens, 60_000);
+  assert.equal(sFold.usage.contextMax, 200_000);
+  const agent = rosterAgent("rn-legacy", "custom/unlisted-model", sFold, "opencode");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 60_000);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 200_000);
+  assert.equal(agent.lastUsage.model, undefined);
+});
+
+test("Bug885 M3: real reading equal to prior compact estimate is not marked compactEstimate and re-arms crossing", () => {
+  const rFold = newFold();
+  const sFold = newFoldState();
+  const feed = (ev) => {
+    foldEvent(rFold, ev);
+    feedFoldLine(sFold, JSON.stringify(ev));
+  };
+  feed({ type: "created", provider: "antigravity-cli", model: "gemini-4-neon", cwd: ".", ts: 1 });
+  feed({ type: "usage", model: "gemini-4-neon", contextTokens: 60_000, estimated: true, compacted: true, ts: 2 });
+
+  assert.equal(rFold.usage.compacted, true);
+  assert.equal(rosterAgent("rn-c", "gemini-4-neon", sFold, "antigravity-cli").lastUsage.compactEstimate, true);
+
+  // Real reading at the exact same 60,000 tokens without compacted flag.
+  feed({ type: "usage", model: "gemini-4-neon", contextTokens: 60_000, contextMax: 500_000, ts: 3 });
+
+  assert.equal(rFold.usage.compacted, undefined);
+  assert.equal(sFold.usage.compacted, undefined);
+  const realAgent = rosterAgent("rn-c", "gemini-4-neon", sFold, "antigravity-cli");
+  assert.equal(realAgent.lastUsage.compactEstimate, undefined);
+  assert.equal(realAgent.lastUsage.contextWindowMaxTokens, 500_000);
+
+  const tracker = createCrossingTracker();
+  const cap = 150_000;
+  const est = { id: "rn-c", labels: {}, lastUsage: { contextWindowUsedTokens: 60_000, compactEstimate: true } };
+  const p = tracker.decide(est, cap + 1, [cap]);
+  tracker.record("rn-c", p.cap, p.count);
+  assert.equal(tracker.decide(est, 60_000, [cap]).action, "none");
+  assert.equal(tracker.decide({ id: "rn-c", labels: {}, lastUsage: realAgent.lastUsage }, 60_000, [cap]).action, "rearm");
+});
+
+test("Claude adapter: ignores mismatched Haiku result on Opus, supports untagged native Claude, preserves breakdown without double-counting", async () => {
+  // Case 1: configured Opus must not adopt Haiku-only modelUsage.
+  {
+    const child = makeChild();
+    const events = [];
+    const adapter = createClaudeAdapter({ spawnImpl: () => child, mcp: false });
+    const handle = adapter.start({ id: "a1", model: "claude-opus-5-6", cwd: tmp(), emit: (t, d) => events.push({ type: t, ...d }), onExit: () => {} });
+    handle.send("hi");
+    child.push({ type: "assistant", message: { usage: { input_tokens: 1200, output_tokens: 50 }, content: [{ type: "text", text: "hi" }] } });
+    child.push({ type: "result", subtype: "success", is_error: false, modelUsage: { "claude-haiku-5-5": { contextWindow: 200_000 } } });
+    await tick(30);
+    assert.ok(events.filter((e) => e.type === "usage").every((e) => e.contextMax === undefined));
+    handle.kill();
+  }
+
+  // Case 2: native Claude with no explicit model keeps reported model and contextMax, preserving input/output without double-count.
+  {
+    const child = makeChild();
+    const events = [];
+    const adapter = createClaudeAdapter({ spawnImpl: () => child, mcp: false });
+    const handle = adapter.start({ id: "a2", model: undefined, cwd: tmp(), emit: (t, d) => events.push({ type: t, ...d }), onExit: () => {} });
+    handle.send("hi");
+    child.push({ type: "assistant", message: { usage: { input_tokens: 1200, output_tokens: 50 }, content: [{ type: "text", text: "hi" }] } });
+    child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1_000_000 } } });
+    await tick(30);
+    const usages = events.filter((e) => e.type === "usage");
+    const last = usages.at(-1);
+    assert.equal(last.model, "claude-sonnet-5-5");
+    assert.equal(last.contextMax, 1_000_000);
+    assert.equal(last.inputTokens, 1200);
+    assert.equal(last.outputTokens, 50);
+    assert.equal(last.windowOnly, true);
+
+    const log = [
+      { type: "input", text: "/compact", ts: 1 },
+      ...usages.map((u, i) => ({ ...u, ts: i + 2 })),
+      { type: "compacted", before: 1250, after: 500, ts: 10 },
+      { type: "turn_done", costUsd: 0.01, ts: 11 },
+    ];
+    assert.equal(compactSpendFromLog(log).tokens, 1250, "windowOnly usage re-emission must not double-count tokens");
+
+    const sFold = newFoldState();
+    feedFoldLine(sFold, JSON.stringify({ type: "created", provider: "claude", cwd: ".", ts: 1 }));
+    for (const u of usages) feedFoldLine(sFold, JSON.stringify(u));
+    const a = rosterAgent("a2", undefined, sFold, "claude");
+    assert.equal(a.lastUsage.model, "claude-sonnet-5-5");
+    assert.equal(a.lastUsage.contextWindowMaxTokens, 1_000_000);
+    assert.equal(a.lastUsage.inputTokens, 1200);
+    assert.equal(a.lastUsage.outputTokens, 50);
+    handle.kill();
+  }
+});
