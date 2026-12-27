@@ -471,12 +471,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (!levels.length) throw new Error(`${name}: thinking level is not supported by this session`);
         throw new Error(`${name}: reasoning effort "${effort}" is not offered (one of ${levels.join(', ')})`);
       }
-      let ctxNow = 0; // latest usage_update.used (context size)
+      let ctxNow = 0; // latest usage_update.used in the current turn (context size)
+      let ctxPrev = resume ? null : 0; // context size at the end of the previous turn; null = unknown (resumed session restored an unseen history)
       let ctxMax = null; // { model: string | null, max: number } — live window reported for activeModel in this session
       const normModel = (m) => { const s = typeof m === 'string' ? m.trim().toLowerCase() : ''; return s || null; };
       const servingModel = () => (typeof activeModel === 'string' && activeModel.trim() ? activeModel.trim() : null);
+      const resetCtxState = () => {
+        ctxMax = null;
+        ctxNow = 0;
+        if (sessionReady) ctxPrev = null;
+      };
       const setActiveModel = (next) => {
-        if (ctxMax && normModel(next) !== normModel(activeModel)) ctxMax = null;
+        if (normModel(next) !== normModel(activeModel)) resetCtxState();
         activeModel = next;
       };
       const readingFields = (used, size, extra) => {
@@ -490,7 +496,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           ...extra,
         };
       };
-      let ctxPrev = resume ? null : 0; // context size at the end of the previous turn; null = unknown (resumed session restored an unseen history)
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
@@ -575,7 +580,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'config_option_update':
               if (sessionId && m.params.sessionId !== sessionId) break;
               if (Array.isArray(u.configOptions)) {
+                const prevEffort = effortOption(configOptions)?.currentValue;
+                const prevModel = configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
                 configOptions = u.configOptions;
+                const nextEffort = effortOption(configOptions)?.currentValue;
+                const nextModel = configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+                if (sessionReady && (nextEffort !== prevEffort || normModel(nextModel) !== normModel(prevModel))) resetCtxState();
                 publishEffortUpdate();
               }
               break;
@@ -653,7 +663,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactStarted = false;
                 compactReArmed = true;
                 if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
-                emit('compacted', { before: ctxNow || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
+                emit('compacted', { before: (ctxNow || ctxPrev) || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
               }
               break;
             }
@@ -1000,10 +1010,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           while (effortChanges.length) {
             const { effort, resolve, reject } = effortChanges.shift();
             try {
+              const prevEffort = effortOption(configOptions)?.currentValue;
               const [method, params] = effortRequest(effort);
               const response = await request(method, params);
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
+              const nextEffort = effortOption(configOptions)?.currentValue;
               if (params.modelId) setActiveModel(params.modelId);
+              else if (method === 'session/set_config_option' && (nextEffort !== prevEffort || effort !== prevEffort)) resetCtxState();
               resolve();
             } catch (error) { reject(error); }
           }
@@ -1044,6 +1057,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('stderr', { line: 'agent does not advertise promptCapabilities.image; images dropped' });
         }
         const prompt = [{ type: 'text', text }, ...(imageCapable ? images.map((i) => ({ type: 'image', data: i.data, mimeType: i.mimeType })) : [])];
+        ctxNow = 0;
         compacting = compactPrompt;
         compactSeen = false;
         compactHeld = null;
@@ -1109,7 +1123,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               after = plannerOutputSince(agyTranscriptPath(sessionId), transcriptStart);
               if (after !== undefined) afterSource = 'transcript';
             }
-            if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
+            if (!compactSeen) emit('compacted', { before: (ctxNow || ctxPrev) || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
             if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
             compactReArmed = true;
             compactStarted = false;

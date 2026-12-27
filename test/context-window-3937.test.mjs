@@ -584,3 +584,148 @@ test("Bug890 H1: native Claude never relabels previous turn tokens on a later er
   runner.shutdown?.();
   await tick(20);
 });
+
+test("Bug890 M1: ACP clears ctxNow across an in-place effort change and at turn start", async () => {
+  // Case 1: session/set_model variant effort switch (gemini-4-neon[medium] -> gemini-4-neon[high]).
+  {
+    let promptTurn = 0;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-effort-m1",
+                models: {
+                  currentModelId: "gemini-4-neon[medium]",
+                  availableModels: [
+                    { modelId: "gemini-4-neon[medium]" },
+                    { modelId: "gemini-4-neon[high]" },
+                  ],
+                },
+              },
+            });
+          } else if (m.method === "session/set_model") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-effort-m1", update: { sessionUpdate: "usage_update", used: 125_000, size: 1_048_576 } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100_000, outputTokens: 25_000 } } });
+            } else {
+              // No usage_update on the new effort route; only prompt-response tokens (11,000).
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 10_000, outputTokens: 1_000 } } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon[medium]", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "turn 1");
+    await tick(80);
+    assert.equal(runner.status(id).usage.contextTokens, 125_000);
+    assert.equal(runner.status(id).usage.model, "gemini-4-neon[medium]");
+    assert.equal(runner.status(id).usage.contextMax, 1_048_576);
+
+    runner.setConfig(id, { thinkingOptionId: "high" });
+    await tick(30);
+    runner.send(id, "turn 2");
+    await tick(80);
+
+    const stRunner = runner.status(id);
+    const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+    assert.equal(stRunner.usage.model, "gemini-4-neon[high]");
+    assert.equal(stRunner.usage.contextTokens, 11_000);
+    assert.equal(stRunner.usage.contextMax, 1_048_576);
+    assert.equal(stRoster.usage.model, "gemini-4-neon[high]");
+    assert.equal(stRoster.usage.contextTokens, 11_000);
+    const agent = rosterAgent(id, stRoster.created.model, stRoster, "antigravity-cli");
+    assert.equal(agent.lastUsage.model, "gemini-4-neon[high]");
+    assert.equal(agent.lastUsage.contextWindowUsedTokens, 11_000);
+    assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_048_576);
+    runner.shutdown?.();
+    await tick(20);
+  }
+
+  // Case 2: session/set_config_option effort change clears ctxNow/ctxMax even when model id string is unchanged.
+  {
+    let promptTurn = 0;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-effort-cfg",
+                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
+                configOptions: [{ id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "high" }] }],
+              },
+            });
+          } else if (m.method === "session/set_config_option") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                configOptions: [{ id: "reasoning_effort", category: "thought_level", currentValue: m.params.value, options: [{ value: "medium" }, { value: "high" }] }],
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-effort-cfg", update: { sessionUpdate: "usage_update", used: 90_000, size: 200_000 } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 80_000, outputTokens: 10_000 } } });
+            } else {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 7_000, outputTokens: 500 } } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "turn 1");
+    await tick(80);
+    assert.equal(runner.status(id).usage.contextTokens, 90_000);
+    assert.equal(runner.status(id).usage.contextMax, 200_000);
+
+    runner.setConfig(id, { thinkingOptionId: "high" });
+    await tick(30);
+    runner.send(id, "turn 2");
+    await tick(80);
+
+    const stRunner = runner.status(id);
+    assert.equal(stRunner.usage.contextTokens, 7_500);
+    assert.equal(stRunner.usage.contextMax, undefined);
+    runner.shutdown?.();
+    await tick(20);
+  }
+});
