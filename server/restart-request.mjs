@@ -442,10 +442,11 @@ function foldInto(cur, { tip, by, team, needs, autoBuild = false, forceFull = fa
 }
 
 /** `vs restart abort`: an open request that has not fired yet ends as aborted; the server loop tells the asked leads. */
-export function abortRestartRequest(home, { by = "owner", reason = "", now = Date.now() } = {}) {
+export function abortRestartRequest(home, { by = "owner", reason = "", id = null, now = Date.now() } = {}) {
   return mutateSync(home, (doc) => {
     const cur = doc.current;
     if (!cur || TERMINAL.has(cur.state)) throw Object.assign(new Error("vs restart abort: no open restart request."), { code: "NONE", status: 409 });
+    if (id && cur.id !== id) throw Object.assign(new Error("vs restart abort: that restart already ended."), { code: "MISMATCH", status: 409, req: cur });
     // idea-673: the CLI then aborts the fired script if it is still in its idle wait (controlWaitingScript).
     if (cur.state === "firing") throw Object.assign(new Error(`vs restart abort: ${cur.id} already fired vs restart at ${cur.firedAt}; it cannot be called back.`), { code: "FIRING", status: 409, req: cur });
     finishRequest(doc, cur, { state: "aborted", reason: `aborted by ${by}${reason ? `: ${clean(reason, 200)}` : ""}` }, { now, notify: false });
