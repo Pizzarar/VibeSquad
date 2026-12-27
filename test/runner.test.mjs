@@ -164,3 +164,40 @@ test('status of a log with no live child is "lost" (runner restarted)', () => {
   assert.equal(runner.status('zz').status, 'lost');
   assert.equal(runner.status('nope'), null);
 });
+
+test('idea-4003 r6: real Runner passes currentMeta and it follows a label change made after start', async () => {
+  let capturedCurrentMeta;
+  const fakeAdapter = {
+    name: 'antigravity-cli',
+    canPark: true,
+    start(opts) {
+      capturedCurrentMeta = opts.currentMeta;
+      return {
+        ready: Promise.resolve(),
+        send() { return true; },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+  const runner = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter } });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: '.',
+    prompt: 'hi',
+    meta: { role: 'lead', labels: { role: 'lead' } },
+  });
+  assert.equal(typeof capturedCurrentMeta, 'function', 'runner must pass currentMeta callback to adapter.start');
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'lead');
+
+  runner.updateMeta(id, { labels: { role: 'former-lead' } });
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'former-lead', 'currentMeta must reflect labels.role change after start');
+
+  runner.updateMeta(id, { role: 'former-lead' });
+  assert.equal(capturedCurrentMeta()?.role, 'former-lead', 'currentMeta must reflect role change after start');
+
+  runner.updateMeta(id, { role: 'lead', labels: { role: 'lead' } });
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'lead');
+});

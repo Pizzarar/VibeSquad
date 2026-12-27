@@ -943,7 +943,7 @@ const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(
 // ServerName='vibesquad' + plain ToolName across every present input slot, with no command field. Never inspects title.
 export function isVibesquadMcpToolCall(tool) {
   if (!isPlainObj(tool)) return false;
-  if (tool.kind !== undefined && tool.kind !== 'execute') return false;
+  if (tool.kind !== 'execute') return false;
   if (tool.name !== 'call_mcp_tool') return false;
   if (Object.hasOwn(tool, 'tool_name') && tool.tool_name !== undefined && tool.tool_name !== 'call_mcp_tool') return false;
   if (Object.keys(tool).some((k) => MCP_COMMAND_KEYS.has(k.toLowerCase()))) return false;

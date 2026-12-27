@@ -23,6 +23,7 @@ import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, isVibesquadMcp
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { mktempStateRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, isLeadAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { isRetiredRole } from '../../server/identity.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -496,7 +497,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact, resendRules, resendPrimer }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, currentMeta, budgetHome, afterCompact, resendRules, resendPrimer }) {
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
@@ -865,7 +866,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
                 && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
                 && typeof m.params?.toolCall?.toolCallId === 'string' && m.params.toolCall.toolCallId.trim().length > 0
-                && isVibesquadMcpToolCall(m.params?.toolCall);
+                && isVibesquadMcpToolCall(m.params?.toolCall)
+                && (() => {
+                  try {
+                    const cur = typeof currentMeta === 'function' ? currentMeta() : undefined;
+                    return isLeadAgent(cur, {}) && !isRetiredRole(cur?.role) && !isRetiredRole(cur?.labels?.role);
+                  } catch { return false; }
+                })();
               const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
                 ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
                   '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
