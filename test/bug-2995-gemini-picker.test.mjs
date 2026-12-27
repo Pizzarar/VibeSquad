@@ -618,7 +618,7 @@ test("10. Solid756 M2: staged Codex picker clamps unsupported effort when switch
   );
 });
 
-test("11. staged Codex effort is not clamped until the catalog loads and finds the model", async (t) => {
+test("11. staged Codex effort is not clamped until the catalog loads", async (t) => {
   const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
   const codexLive = [
     { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
@@ -699,7 +699,7 @@ test("11. staged Codex effort is not clamped until the catalog loads and finds t
   assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
   assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh", "must not overwrite thinkingOptionId while catalog is loading");
 
-  // Once catalog loads and contains other models (but not the selected one), still do not clamp.
+  // Once catalog loads and contains other models (but not the selected one), clamp to thinkingLevelsFor's fallback.
   liveCache.set("codex", [{ id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] }]);
   stagedCalls.length = 0;
   const missingModelCfg = useAgentConfig({
@@ -711,8 +711,66 @@ test("11. staged Codex effort is not clamped until the catalog loads and finds t
     onStageSwitch: (t) => stagedCalls.push(t),
   });
   for (const fn of effects.splice(0)) fn();
-  assert.equal(missingModelCfg.thinkingSelect.props.value, "xhigh");
-  assert.deepEqual(stagedCalls, [], "must not clamp when selected model is absent from catalog");
+  assert.equal(missingModelCfg.thinkingSelect.props.value, "medium", "loaded catalog without selected model clamps display to fallback default");
+  assert.deepEqual(
+    missingModelCfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value),
+    ["low", "medium", "high"],
+    "loaded catalog without selected model offers fallback levels only",
+  );
+  assert.equal(stagedCalls.at(-1)?.thinkingOptionId, "medium", "loaded catalog without selected model clamps staged effort via effect");
+
+  // Reviewer probe: loaded catalog has Astra (xhigh) but not settings-only Luna.
+  liveCache.set("codex", [{ id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] }]);
+  stagedCalls.length = 0;
+  const astraOnlyCfg = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(astraOnlyCfg.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(
+    astraOnlyCfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+  astraOnlyCfg.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium", "switching from Astra xhigh to settings-only Luna clamps to medium");
+
+  // Stale xhigh on settings-only Luna with loaded catalog clamps display, options, and staged switch.
+  stagedCalls.length = 0;
+  const staleSettingsLuna = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(staleSettingsLuna.thinkingSelect.props.value, "medium");
+  assert.deepEqual(
+    staleSettingsLuna.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value),
+    ["low", "medium", "high"],
+  );
+  assert.equal(stagedCalls.at(-1)?.thinkingOptionId, "medium");
+
+  // Low is preserved when switching Astra low -> settings-only Luna.
+  stagedCalls.length = 0;
+  const astraOnlyLow = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "low" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  astraOnlyLow.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "low");
 
   // Once catalog loads with Astra advertising xhigh and Luna advertising low/medium:
   liveCache.set("codex", codexLive);

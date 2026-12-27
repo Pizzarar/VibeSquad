@@ -257,7 +257,11 @@ test("DrawerHeader modeSelect/thinkingSelect update stagedSwitch in place withou
   const thinkingBlock = drawerSrc.slice(thinkingStart, modelStart);
   assert.match(
     drawerSrc,
-    /const stagedThinking = usesThinkingSuffixes\s*\?\s*\(staged\s*\?\s*\(staged\.thinkingOptionId \?\? parsedModel\.effort \?\? defaultThinking\)\s*:\s*\(parsedModel\.effort \?\? agent\.thinkingOptionId \?\? defaultThinking\)\)\s*:\s*\(staged \? staged\.thinkingOptionId \?\? agent\.thinkingOptionId \?\? "" : agent\.thinkingOptionId \?\? ""\);/,
+    /const rawStagedThinking = usesThinkingSuffixes\s*\?\s*\(staged\s*\?\s*\(staged\.thinkingOptionId \?\? parsedModel\.effort \?\? defaultThinking\)\s*:\s*\(parsedModel\.effort \?\? agent\.thinkingOptionId \?\? defaultThinking\)\)\s*:\s*\(staged \? staged\.thinkingOptionId \?\? agent\.thinkingOptionId \?\? "" : agent\.thinkingOptionId \?\? ""\);/,
+  );
+  assert.match(
+    drawerSrc,
+    /const stagedThinking = staged && !usesThinkingSuffixes && thinkingLevelsLoaded && rawStagedThinking && thinkingLevels\.length > 0 && !thinkingLevels\.includes\(rawStagedThinking\)\s*\?\s*defaultThinking\s*:\s*rawStagedThinking;/,
   );
   const suffixedStaged = thinkingBlock.match(/if \(staged\) \{\s*stageSwitch\(\{ \.\.\.staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true \}\);\s*return;\s*\}/);
   const suffixedLive = thinkingBlock.match(/submitModel\(resolved\)/);
