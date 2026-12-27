@@ -2673,3 +2673,150 @@ test("idea-4011 r5 L1: matching helper result abort during idle wait drops 'did 
   }, w.nowMs + 5000);
   assert.doesNotMatch(legacyStatus, /did not confirm/i);
 });
+
+test("idea-4072: releaseDrain stops retrying when DELETE response shows drain is gone, keeps retrying while same id is held", async () => {
+  const makeLoop = ({ clearFn, healthFn }) => {
+    const home = tmp("vs-4072-home-");
+    const runtimeDir = tmp("vs-4072-rt-");
+    const env = { ...process.env, VIBESQUAD_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
+    const logs = [];
+    const setCalls = [];
+    let nowMs = T0;
+    const req = createRestartRequest(home, {
+      tip: TARGET_SHA.slice(0, 7),
+      needs: "server-restart",
+      requestedBy: "rn-lead",
+      team: "vibesquad",
+      lane: "bug-chaser",
+      deadlineMin: 15,
+      now: nowMs,
+    });
+    const loop = createRestartRequestLoop({
+      home,
+      env,
+      platform: "linux",
+      now: () => nowMs,
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      listAgents: async () => [
+        { id: "rn-lead", status: "running", title: "Lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" } },
+        { id: "rn-other", status: "running", title: "Hub", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+      ],
+      heldList: async () => null,
+      runnerHealth: healthFn ?? (async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, drain: null })),
+      runnerState: async () => ({ alive: true, present: true, state: "running", pid: 5001 }),
+      runnerCheck: () => ({ needed: true, reason: "full" }),
+      stampOf: () => ({ commit: TARGET_SHA }),
+      sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } }),
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      drain: {
+        set: async (r) => { setCalls.push(r.id); return { ok: true }; },
+        clear: clearFn,
+      },
+      conferencesOf: () => [],
+      log: (line) => logs.push(line),
+    });
+    return { home, req, loop, logs, setCalls, tick: () => { nowMs += 1000; return loop.tick(); }, now: () => nowMs };
+  };
+
+  // (1) Unprobed: held drain A, runner already lost it (cleared:false, drain:null) -> one DELETE, no retry logs over 5 ticks.
+  const goneCalls = [];
+  const wGone = makeLoop({
+    clearFn: async (id) => { goneCalls.push(id); return { ok: true, status: 200, cleared: false, drain: null }; },
+  });
+  await wGone.tick();
+  assert.equal(readRestartRequest(wGone.home).state, "draining");
+  assert.deepEqual(wGone.setCalls, [wGone.req.id]);
+  abortRestartRequest(wGone.home, { by: "owner", reason: "cancel A", now: wGone.now() });
+  for (let i = 0; i < 6; i++) await wGone.tick();
+  assert.deepEqual(goneCalls, [wGone.req.id], "unprobed drain:null must send exactly one DELETE");
+  assert.equal(wGone.logs.filter((l) => /will retry|not confirmed/i.test(l)).length, 0, `unexpected retry logs: ${JSON.stringify(wGone.logs)}`);
+
+  // (2) Unprobed: held drain A, runner holds a different drain id -> one DELETE, no retry logs over 5 ticks.
+  const otherCalls = [];
+  const wOther = makeLoop({
+    clearFn: async (id) => {
+      otherCalls.push(id);
+      return { ok: true, status: 200, cleared: false, drain: { kind: "request", request: { id: "rr-other-9999", tip: "deadbee" } } };
+    },
+  });
+  await wOther.tick();
+  abortRestartRequest(wOther.home, { by: "owner", reason: "cancel A", now: wOther.now() });
+  for (let i = 0; i < 6; i++) await wOther.tick();
+  assert.deepEqual(otherCalls, [wOther.req.id], "unprobed different drain id must send exactly one DELETE");
+  assert.equal(wOther.logs.filter((l) => /will retry|not confirmed/i.test(l)).length, 0, `unexpected retry logs: ${JSON.stringify(wOther.logs)}`);
+
+  // (3) Unprobed: held drain A, runner still holds A with cleared:false -> still retries until gone.
+  const heldCalls = [];
+  let runnerStillHoldsA = true;
+  const wHeld = makeLoop({
+    clearFn: async (id) => {
+      heldCalls.push(id);
+      return {
+        ok: true,
+        status: 200,
+        cleared: false,
+        drain: runnerStillHoldsA ? { kind: "request", request: { id: wHeld.req.id, tip: TARGET_SHA.slice(0, 7) } } : null,
+      };
+    },
+  });
+  await wHeld.tick();
+  abortRestartRequest(wHeld.home, { by: "owner", reason: "cancel A", now: wHeld.now() });
+  await wHeld.tick();
+  const heldAfterTick1 = heldCalls.length;
+  assert.ok(heldAfterTick1 >= 1, "must attempt DELETE on abort tick");
+  await wHeld.tick();
+  assert.equal(heldCalls.length, heldAfterTick1 + 1, "must keep retrying on next tick while runner still holds exact id A");
+  assert.ok(heldCalls.every((id) => id === wHeld.req.id));
+  const retryLogsWhileHeld = wHeld.logs.filter((l) => /will retry/i.test(l)).length;
+  assert.equal(retryLogsWhileHeld, heldCalls.length, "must log retry for each unconfirmed DELETE while runner still holds A");
+  runnerStillHoldsA = false;
+  const heldBeforeGone = heldCalls.length;
+  for (let i = 0; i < 5; i++) await wHeld.tick();
+  assert.equal(heldCalls.length, heldBeforeGone + 1, "must stop retrying after runner reports drain:null");
+  assert.equal(wHeld.logs.filter((l) => /will retry/i.test(l)).length, retryLogsWhileHeld, "no further retry logs after drain:null");
+
+  // (4) Probed: health reports A, DELETE returns cleared:false and drain:null -> one DELETE, no retry logs over 5 ticks.
+  const probedCalls = [];
+  let probedHealthReads = 0;
+  const wProbed = makeLoop({
+    healthFn: async () => {
+      probedHealthReads += 1;
+      return { ok: true, pid: 5001, bootCommit: BOOT_SHA, drain: { kind: "request", request: { id: wProbed.req.id, tip: TARGET_SHA.slice(0, 7) } } };
+    },
+    clearFn: async (id) => { probedCalls.push(id); return { ok: true, status: 200, cleared: false, drain: null }; },
+  });
+  abortRestartRequest(wProbed.home, { by: "owner", reason: "cancel A", now: wProbed.now() });
+  for (let i = 0; i < 6; i++) await wProbed.tick();
+  assert.deepEqual(probedCalls, [wProbed.req.id], "probed drain:null must send exactly one DELETE");
+  assert.equal(probedHealthReads, 1, "probed drain:null must mark drainHeld=null and stop re-probing");
+  assert.equal(wProbed.logs.filter((l) => /will retry|not confirmed/i.test(l)).length, 0, `unexpected retry logs: ${JSON.stringify(wProbed.logs)}`);
+
+  // (5) Probed: health reports A, DELETE returns cleared:false with different holder B -> re-probes and clears B.
+  const swapCalls = [];
+  let currentHolder = null;
+  const wSwap = makeLoop({
+    healthFn: async () => ({
+      ok: true,
+      pid: 5001,
+      bootCommit: BOOT_SHA,
+      drain: currentHolder ? { kind: "request", request: { id: currentHolder, tip: TARGET_SHA.slice(0, 7) } } : null,
+    }),
+    clearFn: async (id) => {
+      swapCalls.push(id);
+      if (swapCalls.length === 1) {
+        currentHolder = "rr-orphan-b";
+        return { ok: true, status: 200, cleared: false, drain: { kind: "request", request: { id: currentHolder, tip: TARGET_SHA.slice(0, 7) } } };
+      }
+      currentHolder = null;
+      return { ok: true, status: 200, cleared: true, drain: null };
+    },
+  });
+  currentHolder = wSwap.req.id;
+  abortRestartRequest(wSwap.home, { by: "owner", reason: "cancel A", now: wSwap.now() });
+  await wSwap.tick();
+  await wSwap.tick();
+  await wSwap.tick();
+  assert.deepEqual(swapCalls, [wSwap.req.id, "rr-orphan-b"], "probed holder swap must re-probe and clear orphaned B");
+});
