@@ -96,6 +96,7 @@ export function resolveTeamAndLane(
 export function parseLeadOrd(lead: any): number;
 export function leadUsedTokens(lead: any, overrideTokens?: number): number;
 export function leadTurns(lead: any, overrideTurns?: number): number;
+export function isAgentNotFoundError(err: unknown): boolean;
 export function isStalePredecessor(
   lead: any,
   opts?: { now?: number; staleMs?: number },
