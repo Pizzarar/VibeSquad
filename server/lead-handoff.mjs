@@ -608,6 +608,15 @@ export function isStalePredecessor(
   return now - promptTs >= staleMs;
 }
 
+/** idea-3054: a packet older than this lead's own creation is a predecessor's leftover, so it counts as missing. */
+export function handoffPacketIsCurrent(packetPath, lead) {
+  try {
+    const { mtimeMs } = statSync(packetPath);
+    const createdMs = Date.parse(lead?.createdAt ?? "");
+    return Number.isNaN(createdMs) || mtimeMs >= createdMs;
+  } catch { return false; }
+}
+
 export function getHandoffPacketPath(teamId, laneId, baseHome) {
   const home = getBaseHome(baseHome);
   return join(home, "teams", safeSegment(teamId), `packet-${safeSegment(laneId)}.md`);
@@ -4125,7 +4134,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
-      const hasPacket = pilotLane || existsSync(packetPath);
+      const hasPacket = pilotLane || handoffPacketIsCurrent(packetPath, lead);
 
       if (!stalePred && !pilotLane && (isRunning || !hasPacket)) {
         if (writePrompted250.has(lead.id) || labels["handoff-write-prompted"] === "1") {

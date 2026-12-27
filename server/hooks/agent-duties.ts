@@ -641,7 +641,19 @@ export const WORKER_PACK = [
 const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
 export const CONFERENCE_FENCE_RULE =
-  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.";
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: Fable 5.2 -> gemini-4-carbon -> gpt-6.3-astra (exact seat labels or models, last seat finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.";
+
+/** idea-3113 L2: earlier shipped copies of the rule, verbatim (never a prefix match: a project's own customised line must survive). */
+export const CONFERENCE_FENCE_RULE_HISTORY: ReadonlySet<string> = new Set([
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional pitch: |.",
+  "- Conference Room: ```vs:conference with separate lines for title:, seats: A -> B (last finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.",
+]);
+
+/** idea-3113 L2: the shared rule itself, or a verbatim older shipped copy of it, already in the pack above. */
+export function isConferenceFenceRuleLine(line: string): boolean {
+  const t = String(line ?? "").trim();
+  return t === CONFERENCE_FENCE_RULE.trim() || CONFERENCE_FENCE_RULE_HISTORY.has(t);
+}
 
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
@@ -2273,7 +2285,7 @@ export function rolePack(
       if (raw) {
         const cleaned = raw
           .split(/\r?\n/)
-          .filter((l) => l.trim() !== CONFERENCE_FENCE_RULE.trim())
+          .filter((l) => !isConferenceFenceRuleLine(l))
           .join("\n")
           .trim();
         if (cleaned) {

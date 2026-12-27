@@ -918,6 +918,8 @@ metric, or done/blocker as a self-report (refs = itself); the ${DIGEST_PROFILE} 
 record, never --digest) writes done/metric for the worker it digests; a schedule-spawned worker
 (runner-verified schedule label) may also write needs-you.`;
 
+export const isOverrideAuthorityStamped = (entry) => entry?.reviewOverrideAuthority === "owner" || entry?.reviewOverrideAuthority === "overlord";
+
 async function commandLog(flags) {
   const identity = resolveIdentity(flags);
 
@@ -1041,8 +1043,14 @@ async function commandLog(flags) {
     ...(dupOf ? { duplicateOf: dupOf } : {}),
   });
   process.stdout.write(JSON.stringify(entry) + "\n");
-  if (overrideCallerAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (the caller passes --override-auth-ref ${entry.ts} within 15 minutes)\n`);
-  if (overrideWindowAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (matching lanes pass --override-auth-ref ${entry.ts} until ${overrideWindowUntil})\n`);
+  // idea-2958: print the ref only when the server stamped the row with verified owner/Overlord authority; the Review-pin gate
+  // refuses any other issuer, so a ref for an ordinary lead's record would only fail later.
+  if ((overrideCallerAuth || overrideWindowAuth) && entry?.ts && !isOverrideAuthorityStamped(entry)) {
+    process.stderr.write(`warning: no override-auth-ref: this record was not stamped with owner/Overlord authority (only the owner or the Squad Overlord can issue one), so the Review-pin gate will refuse it\n`);
+  } else {
+    if (overrideCallerAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (the caller passes --override-auth-ref ${entry.ts} within 15 minutes)\n`);
+    if (overrideWindowAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (matching lanes pass --override-auth-ref ${entry.ts} until ${overrideWindowUntil})\n`);
+  }
   if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
   if (entry?.close) {
     const c = entry.close;

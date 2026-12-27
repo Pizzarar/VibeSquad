@@ -55,6 +55,9 @@ function fakeAdapter() {
 const runnerHome = path.join(HOME, "runner");
 const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
 const mk = (meta) => runner.create({ provider: "claude", cwd: HOME, meta });
+/** The Squad Overlord (hub lead): its override records are stamped, so the CLI prints an override-auth-ref (idea-2958). */
+let overlordId;
+const OVERLORD = () => (overlordId ??= mk({ team: "sq", lane: "sq", role: "lead", labels: {} }));
 const ids = {
   lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
   buddy: mk({ team: "sq", lane: "art", role: "brainstorm", labels: {} }),
@@ -288,13 +291,18 @@ test("G2: the delivered answer prompt names the decision id", () => {
 // idea-2947: `vs log decision ["<note>"] --override-caller <id> --override-lane <lane>` emits the typed Review-pin record.
 test("idea-2947: vs log decision --override-caller/--override-lane writes the typed record and prints its ref", async () => {
   const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");
-  const r = await vs(["log", "decision", "for B delta", "--override-caller", ids.worker, "--override-lane", "art"], { who: ids.lead });
+  const r = await vs(["log", "decision", "for B delta", "--override-caller", ids.worker, "--override-lane", "art"], { who: OVERLORD() });
   assert.equal(r.status, 0, r.stderr);
   const entry = r.json();
   assert.equal(entry.text, `review-override-auth caller=${ids.worker} lane=art; for B delta`);
   assert.deepEqual(parseReviewOverrideAuth(entry.text), { caller: ids.worker, lane: "art", note: "for B delta" });
   assert.ok(r.stderr.includes(`override-auth-ref: ${entry.ts}`), r.stderr);
   assert.ok(teamLog().some((e) => e.ts === entry.ts && e.type === "decision" && e.text === entry.text));
+  // idea-2958: an ordinary lane lead's record is unstamped, so it gets the warning and no ref.
+  const lead = await vs(["log", "decision", "lead try", "--override-caller", ids.worker, "--override-lane", "art"], { who: ids.lead });
+  assert.equal(lead.status, 0, lead.stderr);
+  assert.ok(lead.stderr.includes("warning: no override-auth-ref:"), lead.stderr);
+  assert.ok(!lead.stderr.includes("override-auth-ref: " + lead.json().ts), lead.stderr);
   const bare = await vs(["log", "decision", "--override-caller", ids.worker, "--override-lane", "art"], { who: ids.lead });
   assert.equal(bare.status, 0, bare.stderr);
   assert.equal(bare.json().text, `review-override-auth caller=${ids.worker} lane=art`);
@@ -314,7 +322,7 @@ test("idea-2947: vs log decision --override-caller/--override-lane writes the ty
 
 // M1 (idea-2992): write-time verified authority stamp on review-override-auth decisions.
 test("idea-2992 M1: /vs-log stamps verified authority for owner and Overlord only, never ordinary leads or forged bodies", async () => {
-  const hubLead = mk({ team: "sq", lane: "sq", role: "lead", labels: {} });
+  const hubLead = OVERLORD();
   // 1. Overlord (hub lead) gets reviewOverrideAuthority: "overlord".
   const rHub = await vs(["log", "decision", "hub-win", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: hubLead });
   assert.equal(rHub.status, 0, rHub.stderr);
@@ -361,7 +369,7 @@ test("idea-2992 M1: /vs-log stamps verified authority for owner and Overlord onl
 // idea-2992: `vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]`.
 test("idea-2992: vs log decision --override-lanes/--override-until/--override-model writes the standing window record and prints its ref", async () => {
   const { parseReviewOverrideAuth } = await import("../server/route-override.mjs");
-  const r = await vs(["log", "decision", "bake-off", "--override-lanes", "bk-*", "--override-until", "+4h", "--override-model", "gpt-6.2-sol"], { who: ids.lead });
+  const r = await vs(["log", "decision", "bake-off", "--override-lanes", "bk-*", "--override-until", "+4h", "--override-model", "gpt-6.2-sol"], { who: OVERLORD() });
   assert.equal(r.status, 0, r.stderr);
   const entry = r.json();
   const parsed = parseReviewOverrideAuth(entry.text);
@@ -371,6 +379,9 @@ test("idea-2992: vs log decision --override-lanes/--override-until/--override-mo
   assert.equal(parsed.note, "bake-off");
   assert.ok(r.stderr.includes(`override-auth-ref: ${entry.ts}`), r.stderr);
   assert.ok(r.stderr.includes(`until ${parsed.until}`), r.stderr);
+  const plain = await vs(["log", "decision", "lead window", "--override-lanes", "bk-*", "--override-until", "+4h"], { who: ids.lead });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(plain.stderr.includes("warning: no override-auth-ref:"), plain.stderr);
 
   const bare = await vs(["log", "decision", "--override-lanes", "bk-*", "--override-until", "+30m"], { who: ids.lead });
   assert.equal(bare.status, 0, bare.stderr);
