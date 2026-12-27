@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
@@ -29,6 +29,7 @@ function writeGrokAuth(home) {
  */
 async function runAcpPermissions(t, {
   provider = 'opencode',
+  mcp = false,
   roleModes = undefined,
   meta = { role: 'worker', profile: 'Review' },
   env = undefined,
@@ -106,7 +107,7 @@ async function runAcpPermissions(t, {
   const adapter = createAcpAdapter({
     spawnImpl,
     provider,
-    mcp: false,
+    mcp,
     resolved: { file: '/bin/fake', args: [] },
     ...(roleModes !== undefined ? { roleModes } : {}),
   });
@@ -1495,19 +1496,40 @@ function agyMcpToolCall(toolName, { serverName = 'vibesquad', toolCallId = `call
   };
 }
 
-test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; refuses spoofs and restricted roles', async (t) => {
-  // 1. agy lead: captured frame shape for spawn_worker, send, and list -> allowed once (never allow_always).
+test('idea-4003: agy lead with MCP registered allows structured VibeSquad MCP execute frames once; refuses spoofs, other providers, missing MCP, and restricted roles', async (t) => {
+  // Static check: the permission path must not import or require server/mcp/tools.mjs (H1).
+  for (const rel of ['runner/source-guard.mjs', 'runner/adapters/acp.mjs']) {
+    const src = readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.doesNotMatch(src, /mcp\/tools\.mjs/, `${rel} must not load server/mcp/tools.mjs`);
+  }
+
+  // 1. agy lead with MCP registered: captured frame shape for spawn_worker, send, and list -> allowed once (never allow_always).
+  //    Also same slots with different key order, and an extra top-level note field on toolCall.
   const lead = await runAcpPermissions(t, {
     provider: 'antigravity-cli',
+    mcp: true,
     meta: { role: 'lead', profile: 'Lead - Gemini' },
     env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-4003' },
     requests: [
       { toolCall: agyMcpToolCall('spawn_worker') },
       { toolCall: agyMcpToolCall('send') },
       { toolCall: agyMcpToolCall('list') },
+      {
+        toolCall: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_mcp_keyorder',
+          name: 'call_mcp_tool',
+          args: { ServerName: 'vibesquad', ToolName: 'list', Arguments: { a: 1, nested: { x: 2, y: 3 } } },
+          status: 'pending',
+          kind: 'execute',
+          title: 'MCP Tool list',
+          rawInput: { ToolName: 'list', Arguments: { nested: { y: 3, x: 2 }, a: 1 }, ServerName: 'vibesquad' },
+        },
+      },
+      { toolCall: agyMcpToolCall('list', { overrides: { note: 'extra agy field' } }) },
     ],
   });
-  for (const [id, name] of [[100, 'spawn_worker'], [101, 'send'], [102, 'list']]) {
+  for (const [id, name] of [[100, 'spawn_worker'], [101, 'send'], [102, 'list'], [103, 'reordered keys'], [104, 'extra top-level note']]) {
     assert.equal(lead.byId.get(id)?.outcome?.optionId, 'ao', `agy lead must allow_once VibeSquad MCP ${name}`);
   }
   assert.equal(lead.warnings.length, 0, `unexpected warnings: ${lead.warnings.join('; ')}`);
@@ -1515,11 +1537,23 @@ test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; r
   // meta.permissionMode === 'deny' is still honored for VibeSquad MCP calls.
   const leadDeny = await runAcpPermissions(t, {
     provider: 'antigravity-cli',
+    mcp: true,
     meta: { role: 'lead', profile: 'Lead - Gemini', permissionMode: 'deny' },
     env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-deny-4003' },
     requests: [{ toolCall: agyMcpToolCall('spawn_worker') }],
   });
   assert.equal(leadDeny.byId.get(100)?.outcome?.optionId, 'ro', 'permissionMode=deny must still reject');
+
+  // M1: refused on OpenCode / another provider even with MCP registered, and on antigravity-cli without MCP registered.
+  const wrongContext = [
+    ['opencode lead with mcp', { provider: 'opencode', mcp: true, meta: { role: 'lead', profile: 'Lead' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-opencode-lead-4003' } }],
+    ['antigravity-cli lead without mcp', { provider: 'antigravity-cli', mcp: false, meta: { role: 'lead', profile: 'Lead - Gemini' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-nomcp-4003' } }],
+  ];
+  for (const [label, opts] of wrongContext) {
+    const res = await runAcpPermissions(t, { ...opts, requests: [{ toolCall: agyMcpToolCall('spawn_worker') }] });
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `must refuse: ${label}`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `denyReason for ${label}`);
+  }
 
   // Direct helper checks: right fields plus any known non-empty command field are never classified as a VibeSquad MCP call.
   // (In acp.mjs, non-empty command requests follow the existing sourceToolRefusal path unchanged from 7cbae2e21.)
@@ -1534,8 +1568,11 @@ test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; r
     );
   }
 
-  // 2. Still refused on agy lead: empty shell cmd, title-only spoof, command fields (empty/mixed/top-level), other server,
-  //    unknown/prototype tool, malformed/mixed shapes, and wrong/missing sessionId.
+  // 2. Still refused on agy lead with MCP registered: empty shell cmd, title-only spoof, command fields (empty/mixed/top-level),
+  //    other server, invalid tool name (chars/empty/non-string/length), disagreeing slots (incl. nested Arguments),
+  //    malformed/mixed shapes, and wrong/missing sessionId.
+  //    (The old unknown-tool assertions for 'exec_shell' and 'constructor' were removed per ORDER-r2.md H1:
+  //    the guard now checks only ^[a-z][a-z0-9_]{0,63}$ and does not load the tool catalog; server/mcp/server.mjs:31 owns lookup.)
   const refusedCases = [
     ['empty run_command', { toolCall: { sessionUpdate: 'tool_call', toolCallId: 's0', name: 'run_command', args: { CommandLine: '' }, status: 'pending', kind: 'execute', title: 'echo ok', rawInput: { CommandLine: '' } } }],
     ['bare execute', { toolCall: { toolCallId: 's1', kind: 'execute' } }],
@@ -1546,10 +1583,16 @@ test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; r
     ['other server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'other' }) }],
     ['case-mismatch server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'VibeSquad' }) }],
     ['padded server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'vibesquad ' }) }],
-    ['unknown tool', { toolCall: agyMcpToolCall('exec_shell') }],
+    ['disagreeing nested Arguments', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: { nested: { a: 1 } } }, rawInputOverrides: { Arguments: { nested: { a: 2 } } } }) }],
+    ['tool name with hyphen', { toolCall: agyMcpToolCall('spawn-worker') }],
+    ['tool name with uppercase', { toolCall: agyMcpToolCall('SpawnWorker') }],
+    ['tool name with slash', { toolCall: agyMcpToolCall('a/b') }],
     ['prototype tool toString', { toolCall: agyMcpToolCall('toString') }],
-    ['prototype tool constructor', { toolCall: agyMcpToolCall('constructor') }],
+    ['dunder tool __proto__', { toolCall: agyMcpToolCall('__proto__') }],
     ['empty tool name', { toolCall: agyMcpToolCall('') }],
+    ['non-string tool name (number)', { toolCall: agyMcpToolCall(123) }],
+    ['non-string tool name (null)', { toolCall: agyMcpToolCall(null) }],
+    ['overlong tool name (65 chars)', { toolCall: agyMcpToolCall('a'.repeat(65)) }],
     ['wrong toolCall.name', { toolCall: agyMcpToolCall('list', { overrides: { name: 'run_command' } }) }],
     ['wrong toolCall.tool_name', { toolCall: agyMcpToolCall('list', { overrides: { tool_name: 'execute' } }) }],
     ['disagreeing ToolName', { toolCall: agyMcpToolCall('list', { rawInputOverrides: { ToolName: 'spawn_worker' } }) }],
@@ -1563,6 +1606,7 @@ test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; r
   ];
   const refused = await runAcpPermissions(t, {
     provider: 'antigravity-cli',
+    mcp: true,
     meta: { role: 'lead', profile: 'Lead - Gemini' },
     env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-refused-4003' },
     requests: refusedCases.map(([, req]) => req),
@@ -1575,13 +1619,13 @@ test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; r
   assert.match(refused.byId.get(100 + refusedCases.length - 2)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
   assert.match(refused.byId.get(100 + refusedCases.length - 1)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
 
-  // 3. Worker, Review, read-only, and strict-mode sessions refuse the exact same frame as on the start tip.
+  // 3. Worker, Review, read-only, and strict-mode sessions refuse the exact same frame even when MCP is enabled.
   const restricted = [
-    ['opencode Implement worker', { provider: 'opencode', meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
-    ['agy Implement worker', { provider: 'antigravity-cli', meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
-    ['opencode Review worker', { provider: 'opencode', meta: { role: 'worker', profile: 'Review' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
-    ['grok read-only Review', { provider: 'grok', roleModes: { review: 'default' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /no readable command/],
-    ['grok strict-mode Review', { provider: 'grok', roleModes: { review: 'ask' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'ask', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /cannot grant ACP tool permissions/],
+    ['opencode Implement worker', { provider: 'opencode', mcp: true, meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['agy Implement worker', { provider: 'antigravity-cli', mcp: true, meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['opencode Review worker', { provider: 'opencode', mcp: true, meta: { role: 'worker', profile: 'Review' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['grok read-only Review', { provider: 'grok', mcp: true, roleModes: { review: 'default' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /no readable command/],
+    ['grok strict-mode Review', { provider: 'grok', mcp: true, roleModes: { review: 'ask' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'ask', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /cannot grant ACP tool permissions/],
   ];
   for (const [label, opts, reasonRe] of restricted) {
     const res = await runAcpPermissions(t, {

@@ -5,6 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
 import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, withoutEnvGitConfig, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
@@ -931,17 +932,15 @@ export function toolCommandText(tool) {
   return typeof raw === 'string' && raw.trim() ? raw : null;
 }
 
-let vsMcpToolNames;
-const vibesquadMcpTools = () => (vsMcpToolNames ??= new Set(Object.keys(createRequire(import.meta.url)('../server/mcp/tools.mjs').ALL_TOOLS)));
+const MCP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const MCP_CALL_TOOL_KEYS = new Set(['ServerName', 'ToolName', 'Arguments']);
 const MCP_INPUT_SLOTS = ['tool_input', 'args', 'rawInput'];
 const MCP_COMMAND_KEYS = new Set(['command', 'cmd', 'commandline', 'script', 'shell']);
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
   && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-// Exact agy ACP MCP call shape (captured in idea-4003): kind 'execute', name 'call_mcp_tool', and structured
-// ServerName='vibesquad' + known ToolName in every present input slot, with no command or unexpected field.
-// Never inspects title or other free text.
+// Exact agy ACP MCP call shape (captured in idea-4003): kind 'execute', name 'call_mcp_tool', and deeply equal structured
+// ServerName='vibesquad' + plain ToolName across every present input slot, with no command field. Never inspects title.
 export function isVibesquadMcpToolCall(tool) {
   if (!isPlainObj(tool)) return false;
   if (tool.kind !== undefined && tool.kind !== 'execute') return false;
@@ -949,23 +948,14 @@ export function isVibesquadMcpToolCall(tool) {
   if (Object.hasOwn(tool, 'tool_name') && tool.tool_name !== undefined && tool.tool_name !== 'call_mcp_tool') return false;
   if (Object.keys(tool).some((k) => MCP_COMMAND_KEYS.has(k.toLowerCase()))) return false;
   if (toolCommandText(tool) !== null) return false;
-  let seen = 0;
-  let toolName = null;
-  for (const slot of MCP_INPUT_SLOTS) {
-    if (!Object.hasOwn(tool, slot) || tool[slot] === undefined) continue;
-    const input = tool[slot];
-    if (!isPlainObj(input)) return false;
-    for (const k of Object.keys(input)) {
-      if (!MCP_CALL_TOOL_KEYS.has(k)) return false;
-    }
-    if (!Object.hasOwn(input, 'ServerName') || input.ServerName !== 'vibesquad') return false;
-    if (!Object.hasOwn(input, 'ToolName') || typeof input.ToolName !== 'string') return false;
-    if (Object.hasOwn(input, 'Arguments') && input.Arguments !== undefined && !isPlainObj(input.Arguments)) return false;
-    if (toolName === null) toolName = input.ToolName;
-    else if (input.ToolName !== toolName) return false;
-    seen++;
-  }
-  return seen > 0 && toolName !== null && vibesquadMcpTools().has(toolName);
+  const slots = MCP_INPUT_SLOTS.filter((k) => Object.hasOwn(tool, k) && tool[k] !== undefined).map((k) => tool[k]);
+  if (!slots.length) return false;
+  const first = slots[0];
+  if (!isPlainObj(first) || Object.keys(first).some((k) => !MCP_CALL_TOOL_KEYS.has(k))) return false;
+  if (!Object.hasOwn(first, 'ServerName') || first.ServerName !== 'vibesquad') return false;
+  if (!Object.hasOwn(first, 'ToolName') || typeof first.ToolName !== 'string' || !MCP_TOOL_NAME_RE.test(first.ToolName)) return false;
+  if (Object.hasOwn(first, 'Arguments') && first.Arguments !== undefined && !isPlainObj(first.Arguments)) return false;
+  return slots.slice(1).every((s) => isPlainObj(s) && isDeepStrictEqual(first, s));
 }
 
 export const MOVE_SOURCE_FIELDS = Object.freeze([

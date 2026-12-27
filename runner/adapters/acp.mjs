@@ -11,7 +11,7 @@ import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-e
 export { redactStderr };
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
-import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
+import { MCP_SERVER_NAME, mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { leadLaunchGuard } from "../../server/lead-model-guard.mjs";
@@ -484,6 +484,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
   const explicitLeadAllowed = Boolean(allowExplicitLead ?? PROVIDERS[id]?.allowExplicitLead);
   const grok = def === ACP_PROVIDERS.grok;
+  const agy = def === ACP_PROVIDERS['antigravity-cli'];
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -601,6 +602,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         });
         write({ id, method, params });
       });
+      const sessionMcpServers = mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [];
       let sessionId = null;
       let sessionReady = false;
       const handshakeRulesPending = resume
@@ -854,7 +856,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const onceOnly = sessionBound || editGuarded || execGuarded;
             const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
             const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
-            const vsMcpCall = toolKind === 'execute' && !execCmd && !worker && !reviewPolicy && !readOnly && !strictMode
+            const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
+              && toolKind === 'execute' && !execCmd && !worker && !reviewPolicy && !readOnly && !strictMode
               && isVibesquadMcpToolCall(m.params?.toolCall);
             const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
               ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
@@ -953,7 +956,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (listing !== undefined) verifyCodexHookTrust(env, listing);
         }
         imageCapable = !!init?.agentCapabilities?.promptCapabilities?.image;
-        const sessionParams = { cwd, mcpServers: mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
+        const sessionParams = { cwd, mcpServers: sessionMcpServers };
         const caps = init?.agentCapabilities ?? {};
         let s = null;
         if (resume) {
