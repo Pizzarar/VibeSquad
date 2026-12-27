@@ -755,6 +755,27 @@ function splitRawSegments(src, { powershell = false } = {}) {
 
 const BENIGN_DEPTH_CMDS = new Set(['echo', 'true', 'false', 'printf', ':']);
 const DIR_CREATING_CMDS = new Set(['mktemp', 'mkdir', 'md', 'git', 'cp', 'copy-item', 'new-item']);
+const GIT_DIR_CREATING_SUBCMDS = new Set(['clone', 'init', 'submodule']);
+const GIT_WORKTREE_SAFE_ACTIONS = new Set(['list', 'lock', 'unlock', 'prune', 'repair', 'remove']);
+const GIT_GLOBAL_VAL_OPTS_SHORT = new Set(['C', 'c']);
+const GIT_GLOBAL_EXIT_OPTS_SHORT = new Set(['v', 'h']);
+const GIT_GLOBAL_NOVAL_OPTS_SHORT = new Set(['p', 'P', 'v', 'h']);
+const GIT_GLOBAL_VAL_OPTS_LONG = new Set([
+  'git-dir', 'work-tree', 'namespace', 'super-prefix', 'config-env', 'attr-source', 'list-cmds',
+]);
+const GIT_GLOBAL_EXIT_OPTS_LONG = new Set([
+  'version', 'help', 'html-path', 'man-path', 'info-path',
+]);
+const GIT_GLOBAL_NOVAL_OPTS_LONG = new Set([
+  'paginate', 'no-pager', 'no-replace-objects', 'no-lazy-fetch', 'no-optional-locks', 'no-advice',
+  'bare', 'literal-pathspecs', 'glob-pathspecs', 'noglob-pathspecs', 'icase-pathspecs',
+]);
+const CP_DIR_CREATING_LONG_PREFIXES = [['--rec', '--recursive'], ['--ar', '--archive'], ['--pa', '--parents']];
+function isCpDirCreatingFlag(flag) {
+  if (/^-[A-Za-z]*[rRa][A-Za-z]*$/.test(flag)) return true;
+  const opt = flag.split('=', 1)[0];
+  return CP_DIR_CREATING_LONG_PREFIXES.some(([min, full]) => opt.startsWith(min) && full.startsWith(opt));
+}
 const MAX_BENIGN_DEPTH_STEPS = 64;
 
 const MAX_WRAPPER_STATES = 64;
@@ -781,6 +802,110 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
     const nr = nextNonRedir(from);
     if (nr.bad) return null;
     return nr.done ? rawWords.length : nr.k + 1;
+  };
+  const tokenHasExp = (raw, t) => rawWordHasExpansion(raw, { powershell }) || Boolean(t.dynamic || t.arith || t.paramOp || t.subs?.length);
+  const gitArgsCanCreateDirs = (from) => {
+    let k = from;
+    while (true) {
+      const nr = nextNonRedir(k);
+      if (nr.bad) return true;
+      if (nr.done) return false;
+      const { k: cur, raw, first } = nr;
+      if (tokenHasExp(raw, first)) return true;
+      const ft = first.text;
+      if (ft.startsWith('-') && ft !== '-') {
+        if (ft === '--') return true;
+        if (ft.startsWith('--')) {
+          const eq = ft.indexOf('=');
+          const flagName = eq >= 0 ? ft.slice(2, eq) : ft.slice(2);
+          if (eq < 0 && (GIT_GLOBAL_EXIT_OPTS_LONG.has(flagName) || flagName === 'exec-path')) return false;
+          if (eq >= 0 && flagName === 'exec-path') { k = cur + 1; continue; }
+          if (GIT_GLOBAL_NOVAL_OPTS_LONG.has(flagName)) {
+            if (eq >= 0) return true;
+            k = cur + 1;
+            continue;
+          }
+          if (GIT_GLOBAL_VAL_OPTS_LONG.has(flagName)) {
+            if (eq >= 0) { k = cur + 1; continue; }
+            const val = nextNonRedir(cur + 1);
+            if (val.bad) return true;
+            if (val.done) return false;
+            if (tokenHasExp(val.raw, val.first)) return true;
+            k = val.k + 1;
+            continue;
+          }
+          return true;
+        }
+        let nextK = cur + 1;
+        for (let j = 1; j < ft.length; j++) {
+          const ch = ft[j];
+          if (GIT_GLOBAL_EXIT_OPTS_SHORT.has(ch)) return false;
+          if (GIT_GLOBAL_NOVAL_OPTS_SHORT.has(ch)) continue;
+          if (GIT_GLOBAL_VAL_OPTS_SHORT.has(ch)) {
+            if (j + 1 === ft.length) {
+              const val = nextNonRedir(cur + 1);
+              if (val.bad) return true;
+              if (val.done) return false;
+              if (tokenHasExp(val.raw, val.first)) return true;
+              nextK = val.k + 1;
+            }
+            break;
+          }
+          return true;
+        }
+        k = nextK;
+        continue;
+      }
+      if (GIT_DIR_CREATING_SUBCMDS.has(ft)) return true;
+      if (ft === 'worktree') {
+        const sub = nextNonRedir(cur + 1);
+        if (sub.bad) return true;
+        if (sub.done) return false;
+        if (tokenHasExp(sub.raw, sub.first)) return true;
+        const action = sub.first.text;
+        return action !== '-h' && action !== '--help' && !GIT_WORKTREE_SAFE_ACTIONS.has(action);
+      }
+      return false;
+    }
+  };
+  const mktempArgsCanCreateDirs = (from) => {
+    const argTokens = [];
+    let literal = false;
+    let k = from;
+    while (true) {
+      const nr = nextNonRedir(k);
+      if (nr.bad) return true;
+      if (nr.done) break;
+      const { k: cur, raw, first } = nr;
+      if (!literal && tokenHasExp(raw, first)) return true;
+      if (!literal && first.text === '--') literal = true;
+      argTokens.push({ ...first, raw });
+      k = cur + 1;
+    }
+    const parsed = parseMktempArgs(argTokens, tokEnv, { powershell });
+    return parsed.isDir && !parsed.skip;
+  };
+  const cpArgsCanCreateDirs = (from) => {
+    let k = from;
+    while (true) {
+      const nr = nextNonRedir(k);
+      if (nr.bad) return true;
+      if (nr.done) return false;
+      const { k: cur, raw, first } = nr;
+      if (tokenHasExp(raw, first)) return true;
+      const ft = first.text;
+      if (ft === '--') return false;
+      if (isCpDirCreatingFlag(ft)) return true;
+      k = cur + 1;
+    }
+  };
+  const candidateCmdCanCreateDirs = (base, argStart) => {
+    if (SHELLS.has(base)) return true;
+    if (Object.hasOwn(WRAPPER_SPECS, base) && !WRAPPER_SPECS[base].keyword) return true;
+    if (base === 'git') return gitArgsCanCreateDirs(argStart);
+    if (base === 'mktemp') return mktempArgsCanCreateDirs(argStart);
+    if (base === 'cp') return cpArgsCanCreateDirs(argStart);
+    return DIR_CREATING_CMDS.has(base);
   };
   const initPos = !skipPositional && spec?.positional ? spec.positional : 0;
   const visited = new Set();
@@ -895,10 +1020,10 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
     if (hasExp) return true;
     for (const t of res.tokens) {
       if (t.type !== 'word') continue;
+      if (isRedirToken(t)) break;
       if (t.dynamic || t.arith || t.paramOp || t.subs?.length) return true;
       const base = path.basename(t.text).toLowerCase().replace(/\.exe$/, '');
-      if (DIR_CREATING_CMDS.has(base) || SHELLS.has(base)) return true;
-      if (Object.hasOwn(WRAPPER_SPECS, base) && !WRAPPER_SPECS[base].keyword) return true;
+      if (candidateCmdCanCreateDirs(base, k + 1)) return true;
     }
   }
   return false;

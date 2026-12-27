@@ -1981,3 +1981,65 @@ test("Solid662 M1: unknown wrapper option only checks candidate command position
     "M1 trailing subshell targeting protected dir"
   );
 });
+
+test("Solid665 M1: unknown wrapper options inspect git, mktemp, and cp args before refusing", () => {
+  const sHome = join(root, "h665-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-665-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-665-m1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+
+  // Read-only git, non-directory mktemp, and non-recursive cp must NOT be refused.
+  for (const cmd of [
+    "timeout --verb 1 git --version",
+    "timeout --verb 1 git -v",
+    "timeout --verb 1 git status",
+    "timeout --verb 1 git log -n 1",
+    "timeout --verb 1 git diff",
+    "timeout --verb 1 git worktree list",
+    "env --unknown-opt=1 git rev-parse HEAD",
+    "timeout --verb 1 git -C /some/repo status",
+    "timeout --verb 1 git -c color.ui=false diff",
+    "timeout --verb 1 git --git-dir=/tmp/x --work-tree=/tmp/y --no-pager status",
+    "timeout --verb 1 git --git-dir /tmp/x --work-tree /tmp/y status",
+    "timeout --verb 1 git --exec-path",
+    "timeout --verb 1 git -pC /some/repo status",
+    "timeout --verb 1 mktemp /tmp/foo.XXXXXX",
+    "timeout --verb 1 mktemp -u -d",
+    "timeout --verb 1 mktemp --suffix=-d",
+    "timeout --verb 1 cp a b",
+    "timeout --verb 1 cp -- -r b",
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `Solid665 M1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `Solid665 M1 hook allow: ${cmd}`);
+  }
+
+  // Genuine dir-creating, dynamic, or ambiguous invocations MUST fail closed.
+  for (const cmd of [
+    "timeout --verb 1 git clone https://example.com/repo dest",
+    "timeout --verb 1 git worktree add /tmp/wt",
+    "timeout --verb 1 git -C /some/repo worktree add /tmp/wt",
+    "timeout --verb 1 git init /tmp/new",
+    "timeout --verb 1 git submodule add https://example.com/sub",
+    'timeout --verb 1 git "$SUBCMD"',
+    "timeout --verb 1 git $(echo status)",
+    'timeout --verb 1 git worktree "$ACT"',
+    "timeout --verb 1 git --unknown-flag status",
+    'timeout --verb 1 git --git-dir "$DIR" status',
+    "timeout --verb 1 git >/dev/null clone https://example.com/repo dest",
+    "timeout --verb 1 mktemp -d",
+    "timeout --verb 1 mktemp --directory",
+    'timeout --verb 1 mktemp "$FLAG" foo.XXXXXX',
+    "timeout --verb 1 cp -r src dst",
+    "timeout --verb 1 cp --parents a/b dst",
+    'timeout --verb 1 cp "$FLAG" a b',
+    "timeout --verb 1 sh -c 'mktemp -d'",
+  ]) {
+    const refusal = checkMktemp(cmd) ?? "";
+    assert.match(refusal, /could not be checked safely/, `Solid665 M1 refuse: ${cmd}`);
+    assert.doesNotMatch(refusal, /exceeded the state limit/, `Solid665 M1 must not report state limit: ${cmd}`);
+  }
+});
