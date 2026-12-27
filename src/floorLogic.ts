@@ -13,7 +13,7 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
-import { GATE_EXIT, evaluateVerdictGate, isReviewerAgent, reviewVerdict } from "../server/verdict.mjs";
+import { reviewVerdict } from "../server/verdict.mjs";
 // @ts-expect-error Zero-dep shared redactor has no declarations.
 import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 import {
@@ -496,10 +496,16 @@ function parseMsOrNull(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+const isUxReviewProfile = (raw: unknown): boolean => {
+  const p = low(typeof raw === "string" ? raw : "");
+  return Boolean(p) && (p === "ux review" || p === "ux reviewer" || /^ux[\s_-]*review/i.test(p));
+};
+
 function isReviewerMember(m: Member | undefined): boolean {
   if (!m) return false;
-  if (m.agentType === "review") return true;
   const labels = (m.agent.labels ?? {}) as Record<string, string>;
+  if (isUxReviewProfile(labels.profile) || isUxReviewProfile(labels.role)) return false;
+  if (m.agentType === "review") return true;
   return low(labels.profile) === "review" || Boolean(clean(labels["vs.review-tip"]));
 }
 
@@ -599,62 +605,91 @@ function memberBranchOf(m: Member): string {
   return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
 }
 
-type BranchVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number; unit?: string };
+export type ReviewEvidenceEntry = {
+  key: string;
+  verdict: "pass" | "fail" | "unknown";
+  branch: string;
+  unit?: string;
+  tip: string;
+  assignedTip?: string;
+  startedAt?: number;
+  at: number;
+  note?: string;
+};
 
-function indexBranchVerdictsByBranch(
-  reviewVerdicts: SchedulerStatus["reviewVerdicts"] | undefined,
-  unitLabeledReviewerIds: { has(id: string): boolean },
-): Map<string, BranchVerdictRecord[]> {
-  const byBranch = new Map<string, BranchVerdictRecord[]>();
-  if (!reviewVerdicts) return byBranch;
-  for (const [id, rec] of Object.entries(reviewVerdicts)) {
-    // Only skip live reviewers carrying a unit label (the unit path judges those); branch-only reviewers act identically before and after archiving.
-    if (!rec || unitLabeledReviewerIds.has(id)) continue;
-    const br = low(rec.branch);
-    const prof = clean(rec.profile);
-    if (!br || !prof || !isReviewerAgent({ profile: prof })) continue;
-    const rv = reviewVerdict(rec.line);
-    if (!rv || rv.kind !== "code") continue;
-    const tip = low(rv.sha);
-    if (!tip) continue;
-    const unit = low(rec.unit) || undefined;
-    let list = byBranch.get(br);
-    if (!list) { list = []; byBranch.set(br, list); }
-    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: reviewVerdictDoneAt(rec), ...(unit ? { unit } : {}) });
+type Draft = ReviewEvidenceEntry & { hasVerdict: boolean; fromAtt: boolean; hasRecAt: boolean; conflict: boolean };
+
+/** One evidence entry per review (keyed by attempt id, else reviewer id). Verdict: settled attempt > recorded verdict > listed reviewer. */
+export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; allMembers: readonly Member[]; reviewVerdicts?: SchedulerStatus["reviewVerdicts"]; unitBranch?: string }): ReviewEvidenceEntry[] {
+  const { matchedWorks, allMembers, reviewVerdicts, unitBranch } = input;
+  const byKey = new Map<string, Draft>();
+  const memberById = new Map(allMembers.map(m => [m.agent.id, m]));
+  const attemptByAgent = new Map<string, string | null>();
+  const get = (k: string): Draft => byKey.get(k) ?? (byKey.set(k, { key: k, verdict: "unknown", branch: "", tip: "", at: 0, hasVerdict: false, fromAtt: false, hasRecAt: false, conflict: false }), byKey.get(k)!);
+  const addMember = (e: Draft, m: Member) => {
+    const l = (m.agent.labels ?? {}) as Record<string, string>;
+    const rb = low(l["vs.review-branch"]), b = low(l.branch);
+    if (rb && b && rb !== b) e.conflict = true;
+    e.branch ||= rb || b;
+    if (!e.unit && low(l.unit)) e.unit = low(l.unit);
+    if (!e.assignedTip && low(l["vs.review-tip"])) e.assignedTip = low(l["vs.review-tip"]);
+    const st = e.startedAt === undefined ? parseMsOrNull(m.agent.createdAt) : null;
+    if (st !== null && st >= 0) e.startedAt = st;
+  };
+  for (const w of matchedWorks) {
+    const wId = low(w.workId), wBr = low((w.dispatch as { branch?: string } | undefined)?.branch) || low(unitBranch);
+    for (const [i, raw] of (w.dispatch?.attempts ?? []).entries()) {
+      const att = raw as WorkDispatchAttempt & { id?: string; unit?: string; branch?: string; tip?: string; truncated?: boolean };
+      if (!att || low(att.profile) !== "review") continue;
+      const attId = clean(att.id), aid = clean(att.agentId);
+      if (aid && attId) attemptByAgent.set(aid, attemptByAgent.has(aid) ? null : attId);
+      const e = get(attId || aid || `attempt:${wId}:${i}`);
+      e.branch ||= low(att.branch) || wBr;
+      if (!e.unit) e.unit = low(att.unit) || wId;
+      e.tip ||= low(att.tip);
+      const attTs = parseMsOrNull(att.ts) ?? 0;
+      if (!e.at && attTs > 0) e.at = attTs;
+      const out = low(att.outcome), trunc = att.truncated === true || out === "truncated";
+      if (trunc || out === "passed" || out === "failed" || out === "unparseable") {
+        e.hasVerdict = e.fromAtt = true;
+        e.verdict = out === "passed" ? "pass" : out === "failed" ? "fail" : "unknown";
+        e.note = trunc ? "Latest review was too long to read — still in review" : out === "unparseable" ? "Latest review verdict could not be read — still in review" : undefined;
+      }
+    }
   }
-  return byBranch;
-}
-
-function verdictFromMember(
-  m: Member,
-  expectedTip: string,
-  branch: string,
-  reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
-): { verdict: "pass" | "fail"; at?: number } | null {
-  if (m.agent.status === "error") return { verdict: "fail" };
-  if (m.agent.status === "running") return null;
-  const tip = low(expectedTip);
-  if (!tip) return null;
-  const rec = reviewVerdicts?.[m.agent.id];
-  if (!rec || typeof rec.line !== "string" || !rec.line.trim()) return null;
-  const labels = (m.agent.labels ?? {}) as Record<string, string>;
-  const res = evaluateVerdictGate({
-    agent: {
-      id: m.agent.id,
-      title: m.agent.title,
-      profile: labels.profile ?? null,
-      role: labels.role ?? null,
-      labels,
-    },
-    lastMessage: rec.line,
-    tip,
-    branch,
-  });
-  const rawDoneAt = reviewVerdictDoneAt(rec);
-  const at = typeof rawDoneAt === "number" && Number.isFinite(rawDoneAt) && rawDoneAt >= 0 ? rawDoneAt : undefined;
-  if (res.code === GATE_EXIT.pass) return { verdict: "pass", ...(at !== undefined ? { at } : {}) };
-  if (res.code === GATE_EXIT.fail) return { verdict: "fail", ...(at !== undefined ? { at } : {}) };
-  return null;
+  const seen = new Set<string>();
+  for (const [id, rec] of Object.entries(reviewVerdicts ?? {})) {
+    if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile)) continue;
+    const rv = reviewVerdict(rec.line);
+    if (!rv || rv.kind !== "code" || !low(rv.sha)) continue;
+    const m = memberById.get(id), ml = (m?.agent.labels ?? {}) as Record<string, string>;
+    if (m && (isUxReviewProfile(ml.profile) || isUxReviewProfile(ml.role))) continue;
+    const e = get(clean(rec.attempt) || clean(ml["vs.scheduler-attempt"]) || (attemptByAgent.get(id) ?? "") || id);
+    if (m) { seen.add(id); addMember(e, m); }
+    e.branch ||= low(rec.branch);
+    if (!e.unit && low(rec.unit)) e.unit = low(rec.unit);
+    e.tip ||= low(rv.sha);
+    if (!e.assignedTip && low(rec.assignedTip)) e.assignedTip = low(rec.assignedTip);
+    if (e.startedAt === undefined && typeof rec.startedAt === "number" && Number.isFinite(rec.startedAt) && rec.startedAt >= 0) e.startedAt = rec.startedAt;
+    const doneAt = reviewVerdictDoneAt(rec);
+    if (typeof doneAt === "number" && Number.isFinite(doneAt) && doneAt >= 0 && (e.fromAtt || !e.hasRecAt || doneAt >= e.at)) { e.at = doneAt; e.hasRecAt = true; }
+    if (!e.hasVerdict) { e.hasVerdict = true; e.verdict = rv.verdict === "PASS" ? "pass" : "fail"; e.note = undefined; }
+  }
+  for (const m of allMembers) {
+    if (seen.has(m.agent.id) || !isReviewerMember(m)) continue;
+    const ml = (m.agent.labels ?? {}) as Record<string, string>;
+    const e = get(clean(ml["vs.scheduler-attempt"]) || (attemptByAgent.get(m.agent.id) ?? "") || m.agent.id);
+    addMember(e, m);
+    e.tip ||= e.assignedTip ?? "";
+    if (!e.hasVerdict) {
+      e.hasVerdict = true;
+      e.at ||= reviewAttemptStartedAt(m);
+      e.verdict = m.agent.status === "error" ? "fail" : "unknown";
+      e.note = e.verdict === "unknown" ? "Latest review verdict is unknown — still in review" : undefined;
+    }
+  }
+  return [...byKey.values()].filter(e => !e.conflict).map(({ hasVerdict, fromAtt: _, hasRecAt: __, conflict: ___, ...rest }) =>
+    hasVerdict ? rest : { ...rest, verdict: "unknown" as const, note: "Latest review verdict is unknown — still in review" });
 }
 
 function memberFailedReview(m: Member, reviewVerdicts?: SchedulerStatus["reviewVerdicts"]): boolean {
@@ -1138,14 +1173,11 @@ export type UnitTruthInput = {
   workRunning?: Readonly<Record<string, boolean | "unknown">>;
   workRunningByKey?: ReadonlyMap<string, boolean | "unknown">;
   allMembers: readonly Member[];
-  reviewersByUnit?: ReadonlyMap<string, Member[]>;
-  reviewersByBranchNoUnit?: ReadonlyMap<string, Member[]>;
   buildersByBranch?: ReadonlyMap<string, Member[]>;
   worksById?: ReadonlyMap<string, SchedulerWork>;
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"];
-  branchVerdictsByBranch?: ReadonlyMap<string, readonly BranchVerdictRecord[]>;
 };
 
 export function extractUnitKey(pieceKey: string): string {
@@ -1182,7 +1214,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts, branchVerdictsByBranch } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1244,113 +1276,44 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   }
   if (!writerTip) writerTip = lastWriterTip;
 
-  // Strict binding when writerTip exists: unit AND branch AND writer build tip must ALL match.
-  // Canonical verdict parser (evaluateVerdictGate) rejects mismatched or missing commit SHAs.
-  // H1: newest review for the same unit, branch, and tip always decides; a truncated or unknown
-  // review is recorded as "unknown" so it never falls back to an older PASS.
-  const getBranchVerdictsForBranch = (br: string): readonly BranchVerdictRecord[] => {
-    if (!br || !reviewVerdicts) return [];
-    if (branchVerdictsByBranch) return branchVerdictsByBranch.get(br) ?? [];
-    const unitLabeledReviewerIds = new Set(
-      allMembers
-        .filter(m => isReviewerMember(m) && Boolean(low(((m.agent.labels ?? {}) as Record<string, string>).unit)))
-        .map(m => m.agent.id),
-    );
-    return indexBranchVerdictsByBranch(reviewVerdicts, unitLabeledReviewerIds).get(br) ?? [];
-  };
+  if (!writerTip && !unitBranch && unitKey) {
+    const linkedIds = new Set([...(pieceAgentIds ?? []), ...(row?.agentIds ?? [])]);
+    const branchCands = new Set<string>();
+    for (const id of linkedIds) {
+      const m = allMembers.find(x => x.agent.id === id);
+      const mb = m ? memberBranchOf(m) : "";
+      if (mb) branchCands.add(mb);
+    }
+    if (branchCands.size === 1) unitBranch = [...branchCands][0];
+  }
+
   const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
   let hasSharedBranchFail = false;
-  if (unitKey && unitBranch && writerTip) {
-    for (const w of matchedWorks) {
-      const wId = low(w.workId), wBranch = low((w.dispatch as { branch?: string } | undefined)?.branch) || unitBranch;
-      if (wId !== unitKey || wBranch !== unitBranch) continue;
-      for (const att of w.dispatch?.attempts ?? []) {
-        if (!att || low(att.profile) !== "review") continue;
-        const attUnit = low((att as { unit?: string }).unit) || wId;
-        const attBranch = low((att as { branch?: string }).branch) || wBranch;
-        const attTip = low((att as { tip?: string }).tip);
-        if (attUnit !== unitKey || attBranch !== unitBranch || !attTip || !tipsMatch(attTip, writerTip)) continue;
-        const out = low(att.outcome), at = parseMsOrNull(att.ts) ?? 0;
-        const isTruncated = (att as { truncated?: boolean }).truncated === true || out === "truncated";
-        if (isTruncated) verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
-        else if (out === "passed") verdicts.push({ verdict: "pass", at });
-        else if (out === "failed") verdicts.push({ verdict: "fail", at });
-        else if (out === "unparseable") verdicts.push({ verdict: "unknown", at, note: "Latest review verdict could not be read — still in review" });
-        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
-      }
-    }
-    const unitReviewers = reviewersByUnit ? (reviewersByUnit.get(unitKey) ?? []) : allMembers;
-    for (const m of unitReviewers) {
-      if (!reviewersByUnit && !isReviewerMember(m)) continue;
-      const labels = (m.agent.labels ?? {}) as Record<string, string>;
-      const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
-      const candBranch = lblRevBr || lblBr;
-      if (low(labels.unit) !== unitKey || !candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
-      const stampTip = low(labels["vs.review-tip"]);
-      if (!tipsMatch(stampTip, writerTip)) continue;
-      const attemptAt = reviewAttemptStartedAt(m);
-      const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
-      if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
-      else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
-    }
-    for (const rec of getBranchVerdictsForBranch(unitBranch)) {
-      if (!tipsMatch(rec.tip, writerTip)) continue;
-      if (rec.unit) {
-        if (rec.unit === unitKey) verdicts.push({ verdict: rec.verdict, at: rec.at });
-      } else if (branchUnitCount === 1) {
-        verdicts.push({ verdict: rec.verdict, at: rec.at });
-      } else if (rec.verdict === "fail") {
-        hasSharedBranchFail = true;
-      }
-    }
-  } else if (!writerTip && unitKey) {
-    // H2 narrow fallback ONLY when no writer tip exists:
-    // accept a branch-matched review without a unit label only when its branch matches exactly,
-    // that branch belongs to just one unit, the verdict is valid for its own stamped commit,
-    // and no build attempt on that branch started or finished after the review started.
-    if (!unitBranch) {
-      const linkedIds = new Set([...(pieceAgentIds ?? []), ...(row?.agentIds ?? [])]);
-      const branchCands = new Set<string>();
-      for (const id of linkedIds) {
-        const m = allMembers.find(x => x.agent.id === id);
-        if (!m) continue;
-        const mb = memberBranchOf(m);
-        if (mb) branchCands.add(mb);
-      }
-      if (branchCands.size === 1) unitBranch = [...branchCands][0];
-    }
-    if (unitBranch && branchUnitCount === 1) {
-      const brReviewers = reviewersByBranchNoUnit ? (reviewersByBranchNoUnit.get(unitBranch) ?? []) : allMembers;
-      const evaluatedNoUnitIds = new Set<string>();
-      for (const m of brReviewers) {
-        if (!reviewersByBranchNoUnit && !isReviewerMember(m)) continue;
-        const labels = (m.agent.labels ?? {}) as Record<string, string>;
-        if (low(labels.unit)) continue;
-        const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
-        const candBranch = lblRevBr || lblBr;
-        if (!candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
-        evaluatedNoUnitIds.add(m.agent.id);
-        const stampTip = low(labels["vs.review-tip"]);
-        if (!stampTip) continue;
-        const reviewStartAt = parseMsOrNull(m.agent.createdAt);
-        if (reviewStartAt === null) continue;
-        if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
-        const attemptAt = reviewAttemptStartedAt(m) || reviewStartAt;
-        const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
-        if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
-        else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
-      }
-      const offRecs = getBranchVerdictsForBranch(unitBranch).filter(rec => !evaluatedNoUnitIds.has(rec.id) && (!rec.unit || rec.unit === unitKey));
-      if (offRecs.length > 0) {
-        let newest: BranchVerdictRecord | null = null;
-        for (const rec of offRecs) {
-          if (!newest || rec.at > newest.at || (rec.at === newest.at && rec.verdict === "fail" && newest.verdict !== "fail")) {
-            newest = rec;
-          }
+  if (unitKey && unitBranch) {
+    for (const entry of reviewEvidence({ matchedWorks, allMembers, reviewVerdicts, unitBranch })) {
+      if (!entry.branch || entry.branch !== unitBranch) continue;
+      if (entry.unit && entry.unit !== unitKey) continue;
+      if (!entry.tip || (entry.assignedTip && !tipsMatch(entry.assignedTip, entry.tip))) continue;
+      if (writerTip && !tipsMatch(entry.tip, writerTip)) continue;
+      if (!entry.unit && branchUnitCount !== 1) {
+        if (entry.verdict === "fail" && (writerTip || !hasBuildAttemptAfterReview(unitBranch, entry.at, allMembers, matchedWorks, matchingHistory, buildersByBranch))) {
+          hasSharedBranchFail = true;
         }
-        if (newest && newest.verdict === "fail" && !hasBuildAttemptAfterReview(unitBranch, newest.at, allMembers, matchedWorks, matchingHistory, buildersByBranch)) {
-          verdicts.push({ verdict: "unknown", at: newest.at, note: "Latest recorded verdict failed — still in review" });
+        continue;
+      }
+      if (!writerTip) {
+        if (entry.verdict === "pass") {
+          if (entry.startedAt === undefined || hasBuildAttemptAfterReview(unitBranch, entry.startedAt, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
+          verdicts.push({ verdict: "pass", at: entry.at });
+        } else if (entry.verdict === "fail") {
+          if (hasBuildAttemptAfterReview(unitBranch, entry.at, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
+          verdicts.push({ verdict: "unknown", at: entry.at, note: "Latest recorded verdict failed — still in review" });
+        } else {
+          if (hasBuildAttemptAfterReview(unitBranch, entry.startedAt ?? entry.at, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
+          verdicts.push({ verdict: "unknown", at: entry.at, note: entry.note });
         }
+      } else {
+        verdicts.push({ verdict: entry.verdict, at: entry.at, ...(entry.note ? { note: entry.note } : {}) });
       }
     }
   }
@@ -1360,8 +1323,8 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   if (hasSharedBranchFail && (!latest || latest.verdict === "pass")) {
     latest = { verdict: "unknown", at: 0, note: "Latest recorded verdict on this shared branch failed — still in review" };
   }
-  const reviewNote = latest?.verdict === "unknown" ? (latest.note ?? "Latest review verdict is unknown — still in review") : undefined;
-  const verdict: "pass" | "fail" | "none" = !latest
+  let reviewNote = latest?.verdict === "unknown" ? (latest.note ?? "Latest review verdict is unknown — still in review") : undefined;
+  let verdict: "pass" | "fail" | "none" = !latest
     ? "none"
     : latest.verdict === "fail"
       ? "fail"
@@ -1370,6 +1333,11 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         : latest.at > 0 && latestWriterAt > latest.at
           ? "none"
           : "pass";
+  if (reviewVerdicts === undefined && !isLanded && !isClosedOrBlocked && verdict !== "fail") {
+    verdict = "none";
+    const nonReviewState = pieceState === "notStarted" || pieceState === "neverStarted" || pieceState === "frozen" || pieceState === "waiting" || pieceState === "doneNoCode";
+    if (!reviewNote && !nonReviewState) reviewNote = "Review results unavailable right now";
+  }
   const isReady = !isLanded && !isClosedOrBlocked && verdict === "pass";
   const state: UnitTruthState = isLive ? "live" : isWaitingRestart ? "waiting-restart" : inRunningUnknown ? "landed" : isClosedOrBlocked ? "blocked" : verdict === "fail" ? "review-failed" : isReady ? "ready" : "needs-review";
   return { unitKey, branch: unitBranch, writerTip, isLanded, isLive, inRunningUnknown, isWaitingRestart, isClosedOrBlocked, verdict, isReady, state, ...(reviewNote ? { reviewNote } : {}) };
@@ -1784,11 +1752,9 @@ function describeInspectorPiece(
   } else {
     displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 12;
   }
-  const displayGoal = truth.reviewNote
-    ? cleanFn(truth.reviewNote)
-    : (displayState === "Blocked" || displayState === "Paused"
-        ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle, cleanFn)
-        : null);
+  const displayGoal = (displayState === "Blocked" || displayState === "Paused")
+    ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle, cleanFn)
+    : (truth.reviewNote ? cleanFn(truth.reviewNote) : null);
   return { ...p, displayTitle, displayState, displayTone, displayGoal, urgency };
 }
 
@@ -1899,8 +1865,6 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     for (const m of lane.members) agentsById.set(m.agent.id, m);
   }
   const allMembers = [...agentsById.values()];
-  const reviewersByUnit = new Map<string, Member[]>();
-  const reviewersByBranchNoUnit = new Map<string, Member[]>();
   const buildersByBranch = new Map<string, Member[]>();
   const pushMember = (map: Map<string, Member[]>, key: string, m: Member) => {
     if (!key) return;
@@ -1908,24 +1872,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (!list) { list = []; map.set(key, list); }
     list.push(m);
   };
-  const unitLabeledReviewerIds = new Set<string>();
   for (const m of allMembers) {
+    if (!isBuilderMember(m)) continue;
     const labels = (m.agent.labels ?? {}) as Record<string, string>;
-    if (isReviewerMember(m)) {
-      const u = low(labels.unit);
-      if (u) {
-        unitLabeledReviewerIds.add(m.agent.id);
-        pushMember(reviewersByUnit, u, m);
-      } else {
-        const br = low(labels["vs.review-branch"]) || low(labels.branch);
-        if (br) pushMember(reviewersByBranchNoUnit, br, m);
-      }
-    } else if (isBuilderMember(m)) {
-      const br = low(labels.branch) || low(labels["vs.branch"]);
-      if (br) pushMember(buildersByBranch, br, m);
-    }
+    const br = low(labels.branch) || low(labels["vs.branch"]);
+    if (br) pushMember(buildersByBranch, br, m);
   }
-  const branchVerdictsByBranch = indexBranchVerdictsByBranch(status?.reviewVerdicts, unitLabeledReviewerIds);
   const worksById = new Map<string, SchedulerWork>();
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
@@ -2167,14 +2119,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       workRunning,
       workRunningByKey,
       allMembers,
-      reviewersByUnit,
-      reviewersByBranchNoUnit,
       buildersByBranch,
       worksById,
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
       reviewVerdicts: status?.reviewVerdicts,
-      branchVerdictsByBranch,
     });
   };
 
@@ -3238,13 +3187,10 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         workRunning,
         workRunningByKey,
         allMembers,
-        reviewersByUnit,
-        reviewersByBranchNoUnit,
         buildersByBranch,
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
         reviewVerdicts: status?.reviewVerdicts,
-        branchVerdictsByBranch,
       });
     });
   };

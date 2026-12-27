@@ -182,16 +182,26 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
-export type SchedulerReviewVerdict = { line: string; at: number; doneAt?: number; branch?: string; profile?: string; unit?: string };
+export type SchedulerReviewVerdict = {
+  line: string;
+  at: number;
+  doneAt?: number;
+  branch?: string;
+  profile?: string;
+  unit?: string;
+  assignedTip?: string;
+  attempt?: string;
+  startedAt?: number;
+};
 
 export type ReviewVerdictCache = {
   projectId: string;
   rev: string;
-  map: Record<string, SchedulerReviewVerdict>;
+  map: Record<string, SchedulerReviewVerdict> | undefined;
 };
 
 export function emptyReviewVerdictCache(projectId = ""): ReviewVerdictCache {
-  return { projectId, rev: "", map: {} };
+  return { projectId, rev: "", map: undefined };
 }
 
 export function reviewVerdictDoneAt(rec: Pick<SchedulerReviewVerdict, "at" | "doneAt">): number {
@@ -285,10 +295,10 @@ export function applyReviewVerdictsResponse(
     const cache: ReviewVerdictCache = { projectId, rev, map: status.reviewVerdicts };
     return { cache, statusPatch: { reviewVerdicts: cache.map } };
   }
-  if (base.rev && status.reviewVerdictsRev === base.rev) {
+  if (base.rev && status.reviewVerdictsRev === base.rev && base.map !== undefined) {
     return { cache: base, statusPatch: { reviewVerdicts: base.map } };
   }
-  // Missing map with missing or mismatched rev (e.g. older server): keep existing map and ask for full map next time.
+  // Missing map with missing or mismatched rev (e.g. older server or failed read): keep existing map (undefined if never received) and ask for full map next time.
   const cache: ReviewVerdictCache = base.rev ? { projectId, rev: "", map: base.map } : base;
   return { cache, statusPatch: { reviewVerdicts: cache.map } };
 }
@@ -352,13 +362,16 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     const rawEntries = Object.entries(rawReviewVerdicts);
     for (const [id, entry] of rawEntries) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown };
+      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown; assignedTip?: unknown; attempt?: unknown; startedAt?: unknown };
       if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
       if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
       const doneAt = typeof e.doneAt === "number" && Number.isFinite(e.doneAt) && e.doneAt >= 0 && e.doneAt !== e.at ? e.doneAt : undefined;
       const branch = typeof e.branch === "string" && e.branch.trim() ? e.branch.trim() : undefined;
       const profile = typeof e.profile === "string" && e.profile.trim() ? e.profile.trim() : undefined;
       const unit = typeof e.unit === "string" && e.unit.trim() ? e.unit.trim() : undefined;
+      const assignedTip = typeof e.assignedTip === "string" && e.assignedTip.trim() ? e.assignedTip.trim().toLowerCase() : undefined;
+      const attempt = typeof e.attempt === "string" && e.attempt.trim() ? e.attempt.trim() : undefined;
+      const startedAt = typeof e.startedAt === "number" && Number.isFinite(e.startedAt) && e.startedAt >= 0 ? e.startedAt : undefined;
       reviewVerdicts[id] = {
         line: e.line,
         at: e.at,
@@ -366,6 +379,9 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
         ...(branch ? { branch } : {}),
         ...(profile ? { profile } : {}),
         ...(unit ? { unit } : {}),
+        ...(assignedTip ? { assignedTip } : {}),
+        ...(attempt ? { attempt } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
       };
     }
     if (rawEntries.length > 0 && Object.keys(reviewVerdicts).length === 0) droppedAllInvalidVerdicts = true;

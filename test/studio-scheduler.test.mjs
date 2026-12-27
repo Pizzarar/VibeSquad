@@ -1,13 +1,14 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { getJudgingSession, getVersion, pinJudgingSession, registerVersion, updateReviewPosition } from "../server/playable-versions.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
+import { attestedVerdict, entryVerdict } from "../server/verdict.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { applyFolderOp } from "../server/teams-file.mjs";
 import { startRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
@@ -764,4 +765,91 @@ test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when comp
   const stale = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "stale" });
   assert.equal(stale.reviewVerdictsRev, full.reviewVerdictsRev);
   assert.equal(stale.reviewVerdicts["rv-pass"].doneAt, t105);
+});
+
+test("round 18 M1 & fields: attestedVerdict/entryVerdict/schedulerStatus carry assigned_tip, attempt, started_at; EACCES keeps warm or omits cold; multi-Squad unavailable if any fails; ENOENT empty", () => {
+  const opts = setup();
+  const cfg = JSON.parse(readFileSync(join(opts.homeDir, "teams.json"), "utf8"));
+  cfg.teams.push({ id: "app", lanes: [{ id: "core" }], folder: "Studio" });
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip0 = "0000aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const t1 = Date.parse("2026-12-27T10:00:00.000Z");
+  const startedIso = "2026-12-27T09:50:00.000Z";
+  const siteDir = join(opts.homeDir, "teams", "site");
+  const appDir = join(opts.homeDir, "teams", "app");
+  mkdirSync(siteDir, { recursive: true });
+  mkdirSync(appDir, { recursive: true });
+
+  // Missing file (ENOENT) = real empty map + rev.
+  const enoent = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(enoent.reviewVerdicts, {});
+  assert.equal(typeof enoent.reviewVerdictsRev, "string");
+  assert.ok(enoent.reviewVerdictsRev.length > 0);
+
+  // attestedVerdict + entryVerdict carry assigned_tip, attempt, started_at (and leave existing callers unchanged when absent).
+  const att = attestedVerdict({
+    worker: {
+      id: "rv-fields",
+      profile: "Review",
+      createdAt: startedIso,
+      labels: { profile: "Review", unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip, "vs.scheduler-attempt": "att-42" },
+    },
+    workerText: `FAIL 1/0/0 ${tip}`,
+  });
+  assert.equal(att.unit, "crane");
+  assert.equal(att.assigned_tip, tip);
+  assert.equal(att.attempt, "att-42");
+  assert.equal(att.started_at, startedIso);
+  const ev = entryVerdict({ type: "done", verdict: att });
+  assert.equal(ev.unit, "crane");
+  assert.equal(ev.assignedTip, tip);
+  assert.equal(ev.attempt, "att-42");
+  assert.equal(ev.startedAt, startedIso);
+
+  // Cold EACCES on app (never cached): omits both reviewVerdicts and reviewVerdictsRev, never throws.
+  writeFileSync(join(appDir, "log.jsonl"), JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `FAIL 1/0/0 ${tip}` } }) + "\n");
+  chmodSync(appDir, 0o000);
+  try {
+    const coldErr = scheduler.schedulerStatus({ ...opts, project: "app", verdictsRev: "" });
+    assert.equal("reviewVerdicts" in coldErr, false);
+    assert.equal("reviewVerdictsRev" in coldErr, false);
+  } finally {
+    chmodSync(appDir, 0o755);
+  }
+
+  // Write attested entry to site; verify schedulerStatus carries fields and hashes them.
+  const siteLog = join(siteDir, "log.jsonl");
+  writeFileSync(siteLog, JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: att }) + "\n");
+  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(warm.reviewVerdicts["rv-fields"], {
+    line: `FAIL 1/0/0 ${tip}`,
+    at: t1,
+    branch: "feat/r18",
+    profile: "Review",
+    unit: "crane",
+    assignedTip: tip,
+    attempt: "att-42",
+    startedAt: Date.parse(startedIso),
+  });
+
+  // Warm EACCES on site keeps last good snapshot; multi-Squad query with cold EACCES app is unavailable.
+  chmodSync(siteDir, 0o000);
+  chmodSync(appDir, 0o000);
+  try {
+    const warmErr = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+    assert.equal(warmErr.reviewVerdicts["rv-fields"].line, `FAIL 1/0/0 ${tip}`);
+    const multiErr = scheduler.schedulerStatus({ ...opts, verdictsRev: "" });
+    assert.equal("reviewVerdicts" in multiErr, false);
+    assert.equal("reviewVerdictsRev" in multiErr, false);
+  } finally {
+    chmodSync(siteDir, 0o755);
+    chmodSync(appDir, 0o755);
+  }
+
+  // Recovery works and changing assigned_tip changes rev.
+  writeFileSync(siteLog, JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: { ...att, assigned_tip: tip0 } }) + "\n");
+  const recovered = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: warm.reviewVerdictsRev });
+  assert.notEqual(recovered.reviewVerdictsRev, warm.reviewVerdictsRev);
+  assert.equal(recovered.reviewVerdicts["rv-fields"].assignedTip, tip0);
 });

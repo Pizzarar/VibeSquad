@@ -51,6 +51,9 @@ export type AttestedVerdict = {
   branch: string | null;
   writer_family: string | null;
   unit?: string;
+  assigned_tip?: string;
+  attempt?: string;
+  started_at?: string;
   mode?: "pair";
   reviewer_family?: string | null;
   review_base?: string | null;
@@ -64,7 +67,7 @@ export type AttestedVerdict = {
   }>;
 };
 export function attestedVerdict(args: {
-  worker: { id?: string; provider?: string | null; model?: string | null; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
+  worker: { id?: string; provider?: string | null; model?: string | null; title?: string | null; profile?: string | null; role?: string | null; createdAt?: string | number | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
 }): AttestedVerdict | null;
 export function entryVerdict(entry: unknown): {
@@ -75,6 +78,9 @@ export function entryVerdict(entry: unknown): {
   v: NonNullable<ReturnType<typeof parseVerdictLine>>;
   branch?: string;
   unit?: string;
+  assignedTip?: string;
+  attempt?: string;
+  startedAt?: string;
   mode?: "pair";
   reviewerFamily?: string;
   writers?: string[];

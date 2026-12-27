@@ -1503,9 +1503,9 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
       unblockTag: null,
     },
     {
-      name: "H3: reviewer stamped for A saying PASS 0/0/0 B is unusable (stays In review, never Ready)",
+      name: "H3: reviewer stamped for A saying PASS 0/0/0 B is unusable (ignored -> Needs review, never Ready)",
       feature: "H3 Mismatched Sha",
-      tileStatus: "In review",
+      tileStatus: "Needs review",
       tileLive: false,
       inReady: false,
       finishedIsLive: null,
@@ -1521,9 +1521,9 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
       unblockTag: null,
     },
     {
-      name: "H2: no writer tip, no unit label, unique branch, valid FAIL, no newer build -> Review failed",
+      name: "H2: no writer tip, no unit label, unique branch, valid FAIL, no newer build -> In review",
       feature: "H2 Calm Dead Runner Fail",
-      tileStatus: "Review failed",
+      tileStatus: "In review",
       tileLive: false,
       inReady: false,
       finishedIsLive: null,
@@ -1548,9 +1548,9 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
       unblockTag: null,
     },
     {
-      name: "H2: branch shared by two units -> stays Needs review",
+      name: "H2: branch shared by two units -> stays In review (shared branch failed)",
       feature: "H2 Shared Branch",
-      tileStatus: "Needs review",
+      tileStatus: "In review",
       tileLive: false,
       inReady: false,
       finishedIsLive: null,
@@ -4171,11 +4171,12 @@ test("round 17 M1: applyReviewVerdictsResponse keeps ref on same rev, replaces o
   assert.equal(emptied.cache.rev, "rev-empty");
   assert.deepEqual(emptied.cache.map, {});
 
-  // Project switch never leaks previous project's map under the new project.
+  // Project switch never leaks previous project's map under the new project; never received = undefined (unavailable).
   const switched = applyReviewVerdictsResponse(step1.cache, "proj-b", {});
   assert.equal(switched.cache.projectId, "proj-b");
   assert.equal(switched.cache.rev, "");
-  assert.deepEqual(switched.cache.map, {});
+  assert.equal(switched.cache.map, undefined);
+  assert.equal(switched.statusPatch.reviewVerdicts, undefined);
 });
 
 test("round 14 M1 / round 17 M2: parseSchedulerStatus preserves optional branch, profile, and unit and tolerates their absence", () => {
@@ -4270,7 +4271,6 @@ test("round 14 M1: archiving a reviewer preserves recorded verdicts without lett
       "r-other-br": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 3 * 60_000, branch: "feat/other", profile: "Review" },
       "r-no-br": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 2 * 60_000, profile: "Review" },
       "r-ux": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 1 * 60_000, branch: "feat/m1-ign", profile: "UX Review" },
-      "r-impl": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 30_000, branch: "feat/m1-ign", profile: "Implement" },
     },
   });
   assert.equal(ignoredFails.state, "ready", "ignored archived FAILs must not override PASS");
@@ -4395,7 +4395,7 @@ test("round 14 M2: recorded verdict orders by rec.at, not follow-up prompt time;
   });
   assert.equal(cancelledFollowUp.state, "review-failed", "follow-up prompt without new verdict must not let old PASS outrank newer FAIL");
 
-  // Running follow-up on r-pass-1: reads in review (needs-review, reviewNote present)
+  // Under r18, a listed reviewer never gets a different verdict from its recorded verdict: r-pass-1 keeps PASS at -10m, so r-fail-2 at -5m wins.
   const runningFollowUp = evaluateUnitTruth({
     pieceKey: "next:core:u-m2",
     planUnit: { id: "u-m2", status: "done", branch: "feat/m2", inRunningVersion: false },
@@ -4405,9 +4405,8 @@ test("round 14 M2: recorded verdict orders by rec.at, not follow-up prompt time;
     branchUnitCount: 1,
     reviewVerdicts: verdicts,
   });
-  assert.equal(runningFollowUp.state, "needs-review", "running follow-up must read in review");
+  assert.equal(runningFollowUp.state, "review-failed", "recorded verdicts decide identically regardless of live member status");
   assert.equal(runningFollowUp.isReady, false);
-  assert.match(runningFollowUp.reviewNote ?? "", /in review/i);
 
   // Fallback branch (no writer tip): same ordering by rec.at
   const fbCancelled = evaluateUnitTruth({
@@ -4422,7 +4421,9 @@ test("round 14 M2: recorded verdict orders by rec.at, not follow-up prompt time;
     branchUnitCount: 1,
     reviewVerdicts: verdicts,
   });
-  assert.equal(fbCancelled.state, "review-failed", "fallback branch must also order recorded verdicts by rec.at");
+  assert.equal(fbCancelled.state, "needs-review", "fallback branch orders recorded verdicts by rec.at with the unified needs-review fail note");
+  assert.equal(fbCancelled.isReady, false);
+  assert.equal(fbCancelled.reviewNote, "Latest recorded verdict failed — still in review");
 });
 
 test("round 17 M1: timelineSchedulerQuery sends verdictsRev only when project is set and sent", () => {
@@ -4832,10 +4833,11 @@ test("round 17 M2: two units on shared branch keep unit-labeled PASS/FAIL scoped
     }),
     { agentType: "review" },
   );
+  // Under r18, a listed reviewer never gets a different verdict from its recorded verdict.
   const runVerdicts = {
     "r-a-run": { line: `PASS 0/0/0 ${tip}`, at: NOW - 1 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
   };
-  assert.equal(evalUnit("u-a", [runningPassA], runVerdicts).isReady, false, "running unit-labeled reviewer must not be Ready via recorded map");
+  assert.equal(evalUnit("u-a", [runningPassA], runVerdicts).isReady, true, "listed reviewer uses the same verdict as its record");
 });
 
 test("round 16 M2: live branch-only FAIL matches archived behavior on shared branch; unit-labeled stays scoped; no-tip fallback avoids double count", () => {
@@ -4920,6 +4922,242 @@ test("round 16 M2: live branch-only FAIL matches archived behavior on shared bra
       "r-notip-fail": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/r16-notip", profile: "Review" },
     },
   });
-  assert.equal(noTip.state, "review-failed");
-  assert.equal(noTip.reviewNote, undefined, "live branch-only reviewer must not be counted twice by off-roster fallback");
+  // No-writer-tip fallback on a 1-unit branch: FAIL uses the same needs-review note whether listed or archived (r18 M2).
+  assert.equal(noTip.state, "needs-review");
+  assert.equal(noTip.isReady, false);
+  assert.equal(noTip.reviewNote, "Latest recorded verdict failed — still in review");
+});
+
+test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm client", () => {
+  const tip1 = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip0 = "0000aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const mkRev = (id, labels, ageMin, extra = {}) => makeMember(
+    makeAgent(id, {
+      status: extra.status ?? "idle",
+      title: extra.title ?? id,
+      agentType: extra.agentType ?? "review",
+      createdAt: new Date(NOW - (ageMin + 5) * 60_000).toISOString(),
+      updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      labels: { ...(extra.noProfile ? {} : { profile: "Review" }), ...labels },
+    }),
+    { agentType: extra.agentType ?? "review" },
+  );
+  const work = (id, br, sha, attempts = []) => ({
+    workId: id, project: P, lane: "core", state: "done",
+    writerProvenance: sha ? [{ sha }] : [],
+    dispatch: { branch: br, attempts },
+  });
+  const baseHist = (id, builtMin = 25) => [{ unit: id, builtAt: NOW - builtMin * 60_000, landedAt: null, inRunningVersion: false }];
+
+  const rows = [
+    {
+      name: "unit PASS",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "ready", isReady: true, reviewNote: undefined },
+    },
+    {
+      name: "unit FAIL",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
+        reviewVerdicts: { "r1": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "review-failed", isReady: false, reviewNote: undefined },
+    },
+    {
+      name: "branch-only PASS on one-unit branch",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-one", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-one", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { "vs.review-branch": "feat/r18-one", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "ready", isReady: true, reviewNote: undefined },
+    },
+    {
+      name: "branch-only FAIL on one-unit branch",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-one", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-one", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
+        reviewVerdicts: { "r1": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { "vs.review-branch": "feat/r18-one", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "review-failed", isReady: false, reviewNote: undefined },
+    },
+    {
+      name: "branch-only PASS on two-unit branch",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-two", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-two", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-two", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { "vs.review-branch": "feat/r18-two", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "needs-review", isReady: false, reviewNote: undefined },
+    },
+    {
+      name: "branch-only FAIL on two-unit branch",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-two", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-two", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
+        reviewVerdicts: { "r1": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-two", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { "vs.review-branch": "feat/r18-two", "vs.review-tip": tip1 }, 5)],
+      expect: { state: "needs-review", isReady: false, reviewNote: "Latest recorded verdict on this shared branch failed — still in review" },
+    },
+    {
+      name: "title-qualified reviewer PASS (M3a)",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-title", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-title", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
+        reviewVerdicts: { "r-title": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-title", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000 } },
+      },
+      members: [mkRev("r-title", { unit: "crane", "vs.review-branch": "feat/r18-title", "vs.review-tip": tip1 }, 5, { title: "Review - Gemini", noProfile: true })],
+      expect: { state: "ready", isReady: true, reviewNote: undefined },
+    },
+    {
+      name: "wrong assigned tip PASS ignored",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-at", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-at", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
+        reviewVerdicts: { "r-bad": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip0, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r-bad", { unit: "crane", "vs.review-branch": "feat/r18-at", "vs.review-tip": tip0 }, 5)],
+      expect: { state: "needs-review", isReady: false, reviewNote: undefined },
+    },
+    {
+      name: "wrong assigned tip FAIL ignored (M3b)",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-at", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-at", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
+        reviewVerdicts: {
+          "r-good": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review" },
+          "r-bad": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip0, startedAt: NOW - 10 * 60_000, profile: "Review" },
+        },
+      },
+      members: [
+        mkRev("r-good", { unit: "crane", "vs.review-branch": "feat/r18-at", "vs.review-tip": tip1 }, 10),
+        mkRev("r-bad", { unit: "crane", "vs.review-branch": "feat/r18-at", "vs.review-tip": tip0 }, 5),
+      ],
+      expect: { state: "ready", isReady: true, reviewNote: undefined },
+    },
+    {
+      name: "older branch-only PASS + newer unit FAIL without writer tip (M2)",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-m2", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-m2", "")], historyUnits: baseHist("crane"), branchUnitCount: 1,
+        reviewVerdicts: {
+          "r-pass": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 15 * 60_000, branch: "feat/r18-m2", assignedTip: tip1, startedAt: NOW - 20 * 60_000, profile: "Review" },
+          "r-fail": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-m2", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" },
+        },
+      },
+      members: [
+        mkRev("r-pass", { "vs.review-branch": "feat/r18-m2", "vs.review-tip": tip1 }, 15),
+        mkRev("r-fail", { unit: "crane", "vs.review-branch": "feat/r18-m2", "vs.review-tip": tip1 }, 5),
+      ],
+      expect: { state: "needs-review", isReady: false, reviewNote: "Latest recorded verdict failed — still in review" },
+    },
+    {
+      name: "build after review clears PASS (with writer tip)",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-b", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-b", tip1, [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 2 * 60_000).toISOString() }])],
+        historyUnits: baseHist("crane", 2), branchUnitCount: 1,
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-b", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18-b", "vs.review-tip": tip1 }, 10)],
+      expect: { state: "needs-review", isReady: false, reviewNote: undefined },
+    },
+    {
+      name: "build after review clears FAIL (no writer tip)",
+      input: {
+        pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-b2", inRunningVersion: false },
+        matchedWorks: [work("crane", "feat/r18-b2", "", [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 2 * 60_000).toISOString() }])],
+        historyUnits: baseHist("crane", 25), branchUnitCount: 1,
+        reviewVerdicts: { "r1": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-b2", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review" } },
+      },
+      members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18-b2", "vs.review-tip": tip1 }, 10)],
+      expect: { state: "needs-review", isReady: false, reviewNote: undefined },
+    },
+  ];
+
+  for (const row of rows) {
+    const listed = evaluateUnitTruth({ ...row.input, allMembers: row.members });
+    const archived = evaluateUnitTruth({ ...row.input, allMembers: [] });
+    assert.equal(listed.state, row.expect.state, `${row.name} (listed state)`);
+    assert.equal(listed.isReady, row.expect.isReady, `${row.name} (listed isReady)`);
+    assert.equal(listed.reviewNote, row.expect.reviewNote, `${row.name} (listed reviewNote)`);
+    assert.equal(archived.state, listed.state, `${row.name} (archived === listed state)`);
+    assert.equal(archived.isReady, listed.isReady, `${row.name} (archived === listed isReady)`);
+    assert.equal(archived.reviewNote, listed.reviewNote, `${row.name} (archived === listed reviewNote)`);
+  }
+
+  // Old record without startedAt (no writer tip): roster supplies createdAt -> ready; archived lacks startedAt -> needs-review.
+  const oldNoStart = {
+    pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-old", inRunningVersion: false },
+    matchedWorks: [work("crane", "feat/r18-old", "")], historyUnits: baseHist("crane"), branchUnitCount: 1,
+    reviewVerdicts: { "r-old": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-old", unit: "crane", profile: "Review" } },
+  };
+  assert.equal(evaluateUnitTruth({ ...oldNoStart, allMembers: [mkRev("r-old", { unit: "crane", "vs.review-branch": "feat/r18-old", "vs.review-tip": tip1 }, 5)] }).state, "ready");
+  assert.equal(evaluateUnitTruth({ ...oldNoStart, allMembers: [] }).state, "needs-review");
+
+  // M4: managed PASS 0/1/0 settled as failed (OPEN_FINDINGS) + its own record -> Review failed, listed and archived (with completion time from record).
+  const m4Base = {
+    pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-m4", inRunningVersion: false },
+    matchedWorks: [work("crane", "feat/r18-m4", tip1, [
+      { id: "att-1", agentId: "r-m4", profile: "Review", branch: "feat/r18-m4", tip: tip1, outcome: "failed", reason: "OPEN_FINDINGS", ts: new Date(NOW - 10 * 60_000).toISOString() },
+    ])],
+    historyUnits: baseHist("crane"), branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-m4": { line: `PASS 0/1/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-m4", unit: "crane", attempt: "att-1", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" },
+    },
+  };
+  const m4Rev = mkRev("r-m4", { unit: "crane", "vs.review-branch": "feat/r18-m4", "vs.review-tip": tip1, "vs.scheduler-attempt": "att-1" }, 5);
+  assert.equal(evaluateUnitTruth({ ...m4Base, allMembers: [m4Rev] }).state, "review-failed");
+  assert.equal(evaluateUnitTruth({ ...m4Base, allMembers: [] }).state, "review-failed");
+  // Same M4 with old record lacking `attempt`, matched via unique agentId.
+  const m4Legacy = { ...m4Base, reviewVerdicts: { "r-m4": { line: `PASS 0/1/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-m4", unit: "crane", profile: "Review" } } };
+  assert.equal(evaluateUnitTruth({ ...m4Legacy, allMembers: [m4Rev] }).state, "review-failed");
+  assert.equal(evaluateUnitTruth({ ...m4Legacy, allMembers: [] }).state, "review-failed");
+
+  // M4 completion time: failed attempt started at -10m, finished at -4m (from record) beats an unrelated PASS completed at -6m.
+  const m4Time = {
+    ...m4Base,
+    reviewVerdicts: {
+      "r-m4": { line: `PASS 0/1/0 ${tip1}`, at: NOW - 4 * 60_000, branch: "feat/r18-m4", unit: "crane", attempt: "att-1", assignedTip: tip1, profile: "Review" },
+      "r-other": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 6 * 60_000, branch: "feat/r18-m4", unit: "crane", assignedTip: tip1, profile: "Review" },
+    },
+  };
+  assert.equal(evaluateUnitTruth({ ...m4Time, allMembers: [] }).state, "review-failed");
+
+  // M1: cold client (reviewVerdicts undefined) is never Ready and shows unavailable note; warm client through omitted response keeps Review failed.
+  const cold = applyReviewVerdictsResponse(emptyReviewVerdictCache(P), P, {});
+  assert.equal(cold.statusPatch.reviewVerdicts, undefined);
+  const coldTruth = evaluateUnitTruth({
+    pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-m1", inRunningVersion: false },
+    matchedWorks: [work("crane", "feat/r18-m1", tip1, [{ id: "att-p", profile: "Review", branch: "feat/r18-m1", tip: tip1, outcome: "passed", ts: new Date(NOW - 5 * 60_000).toISOString() }])],
+    historyUnits: baseHist("crane"), branchUnitCount: 1, allMembers: [],
+    reviewVerdicts: cold.statusPatch.reviewVerdicts,
+  });
+  assert.equal(coldTruth.isReady, false);
+  assert.equal(coldTruth.state, "needs-review");
+  assert.equal(coldTruth.reviewNote, "Review results unavailable right now");
+
+  const warm1 = applyReviewVerdictsResponse(emptyReviewVerdictCache(P), P, {
+    reviewVerdictsRev: "rev-1",
+    reviewVerdicts: { "r-fail": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-m1", unit: "crane", assignedTip: tip1 } },
+  });
+  const warmErr = applyReviewVerdictsResponse(warm1.cache, P, {});
+  const warmTruth = evaluateUnitTruth({
+    pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-m1", inRunningVersion: false },
+    matchedWorks: [work("crane", "feat/r18-m1", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1, allMembers: [],
+    reviewVerdicts: warmErr.statusPatch.reviewVerdicts,
+  });
+  assert.equal(warmTruth.state, "review-failed");
+  assert.equal(warmTruth.isReady, false);
 });

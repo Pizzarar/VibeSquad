@@ -1502,6 +1502,7 @@ export interface InlineDigestWorker {
   profile?: string | null;
   role?: string | null;
   model?: string | null;
+  createdAt?: string | null;
   labels?: Labels;
 }
 
@@ -8624,6 +8625,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           profile: fresh?.profile ?? worker.profile ?? null,
           role: fresh?.role ?? worker.role ?? null,
           model: fresh?.model ?? worker.model ?? null,
+          createdAt: fresh?.createdAt ?? worker.createdAt ?? null,
           labels,
         };
         const isRev = isReviewerAgent(workerDesc);
