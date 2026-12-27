@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { builtinModules } from "node:module";
+import { dirname, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { classifyRisk, effectiveStakes, reviewRisk, STAKES_VALUES } from "../server/risk-classifier.mjs";
 
 for (const [capability, floor, paths] of [
@@ -114,4 +117,61 @@ test("risk-classifier stays browser-safe (no node: imports; imported by client v
   const src = readFileSync(new URL("../server/risk-classifier.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src, /\bfrom\s+["']node:/);
   assert.doesNotMatch(src, /\bimport\s+["']node:/);
+});
+
+// idea-3656 M1: every file reachable from src/main.tsx ends up in the browser bundle.
+test("idea-3656: nothing reachable from src/main.tsx imports a Node builtin", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const builtins = new Set(builtinModules.flatMap(m => [m, m.replace(/^node:/, "")]));
+  const exts = ["", ".ts", ".tsx", ".js", ".mjs", ".jsx"];
+  const resolveLocal = (fromFile, spec) => {
+    const base = resolve(dirname(fromFile), spec);
+    const candidates = [
+      ...exts.map(e => base + e),
+      ...exts.slice(1).map(e => join(base, "index" + e)),
+    ];
+    return candidates.find(c => existsSync(c) && statSync(c).isFile());
+  };
+  // Matches: import x from "s"; import "s"; export ... from "s"; import("s"). `import type` / `export type` are skipped.
+  const importRe = /(?:^|[\s;])(?:import|export)\s+(type\s+)?(?:[^"'`;]*?\s+from\s+)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
+  const seen = new Set();
+  const queue = [join(root, "src/main.tsx")];
+  const offenders = [];
+  while (queue.length) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    if (!/\.(?:[cm]?[jt]sx?)$/.test(file)) continue;
+    const src = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    for (const m of src.matchAll(importRe)) {
+      if (m[1]) continue;
+      const spec = m[2] ?? m[3];
+      if (spec.startsWith("node:") || builtins.has(spec)) {
+        offenders.push(`${relative(root, file)} -> ${spec}`);
+      } else if (spec.startsWith(".") || spec.startsWith("/")) {
+        const target = resolveLocal(file, spec);
+        if (target) queue.push(target);
+      }
+    }
+  }
+  assert.ok(seen.size > 20, `walk looked too small (${seen.size} files)`);
+  assert.deepEqual(offenders, []);
+});
+
+// idea-3656 L1: normalizePosix is private; load its source so it can be diffed against path.posix.normalize.
+test("idea-3656: normalizePosix matches path.posix.normalize", () => {
+  const src = readFileSync(new URL("../server/risk-classifier.mjs", import.meta.url), "utf8");
+  const body = src.match(/function normalizePosix\(p\) \{[\s\S]*?\n\}\n/)?.[0];
+  assert.ok(body, "normalizePosix source not found");
+  const normalizePosix = new Function(`${body}; return normalizePosix;`)();
+  const cases = [
+    "", "/", "//", "///", ".", "./", "..", "../", "/..", "/../..", "a", "a/", "/a", "/a/", "a//b", "//a//b//",
+    "a/./b", "./a", "a/.", "a/b/..", "a/b/../..", "a/b/../../..", "a/../..", "../a", "../../a/b", "a/../../b",
+    "/a/../..", "/a/b/../c/", "a/b/./c/../d", "src/../server/x.mjs", "docs/..//scripts/release.mjs", "...", "a/.../b", "a/..b/c",
+  ];
+  for (const c of cases) assert.equal(normalizePosix(c), posix.normalize(c), JSON.stringify(c));
+  for (const c of ["src\\components\\X.tsx", "src\\..\\server\\usage.mjs", "\\a\\b\\", "a\\\\b", "..\\a", ".\\a\\.\\b"]) {
+    const converted = c.replaceAll("\\", "/");
+    assert.equal(normalizePosix(converted), posix.normalize(converted), JSON.stringify(c));
+  }
 });
