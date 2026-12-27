@@ -1584,19 +1584,57 @@ function pieceNumberKey(title: string): number | null {
   return digits ? Number(digits) : null;
 }
 
+function slugWords(v: string): string {
+  return clean(v)
+    .replace(/^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)/i, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isRawIdText(v: string): boolean {
+  const s = clean(v);
+  return Boolean(s) && !/\s/.test(s) && /[-_]/.test(s);
+}
+
+function worktreeUnitFromCwd(cwd: unknown): string {
+  const s = clean(cwd);
+  const m = /[\\/]worktrees[\\/][^\\/]+[\\/]([^\\/]+)$/i.exec(s);
+  return m ? m[1] : "";
+}
+
 /** Real piece entries ordered identically to the bar (never proportional summary segments like "7 left").
  *  For features with > 4 pieces, lists the current piece first, then the next ones by number,
  *  leaving finished pieces out while others remain. */
 function orderedOwnPiecesForList(
   pieces: readonly FeaturePiece[],
   rowState: "building" | "checking" | "rework" | "stalled",
+  nameOpts?: { featureTitle?: string | null; idSlugs?: ReadonlySet<string> },
 ): { key: string; title: string; state: FloorChunkState }[] {
   const done: { key: string; title: string; state: FloorChunkState; num: number | null }[] = [];
   const active: { key: string; title: string; state: FloorChunkState; num: number | null }[] = [];
   const pending: { key: string; title: string; state: FloorChunkState; num: number | null }[] = [];
   const sorted = [...pieces].sort((a, b) => compareNumeric(a.key, b.key));
   for (const p of sorted) {
-    const title = plainStepTitle(p.title);
+    let title = plainStepTitle(p.title);
+    const unitKey = extractUnitKey(p.key);
+    if (unitKey && !/^sha:/i.test(unitKey)) {
+      const tSlug = slugWords(title);
+      const uSlug = slugWords(unitKey);
+      const hSlug = slugWords(humanizeUnitId(unitKey));
+      const isIdTitle = Boolean(tSlug) && (
+        tSlug === uSlug
+        || tSlug === hSlug
+        || (nameOpts?.idSlugs?.has(tSlug) ?? false)
+      );
+      if (isIdTitle) {
+        const cleanFeat = clean(nameOpts?.featureTitle);
+        title = (cleanFeat && !isRawIdText(cleanFeat))
+          ? cleanFeat
+          : humanizeUnitId(unitKey);
+      }
+    }
     const num = pieceNumberKey(title) ?? pieceNumberKey(p.key);
     if (isDonePiece(p)) done.push({ key: p.key, title, state: "done", num });
     else if (p.state === "frozen" && rowState === "stalled") active.push({ key: p.key, title, state: "stalled", num });
@@ -1675,7 +1713,8 @@ function sentenceCase(s: string): string {
 function humanizeUnitId(unitKey: string): string {
   const raw = clean(unitKey)
     .replace(/^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)/i, "")
-    .replace(/^(?:bug|solid|hub|rif|dra|sb|perf|vs)-/i, "");
+    .replace(/^(?:bug|solid|hub|rif|dra|sb|perf|vs)-/i, "")
+    .replace(/^w\d+-/i, "");
   const words = raw.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
   return words ? sentenceCase(words) : unitKey;
 }
@@ -2786,6 +2825,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
   // Moving now cards: active building / checking rows.
   const moving: FloorMovingCard[] = [];
+  const movingUnitIdByKey = new Map<string, string>();
   for (const row of timing.timeline.shown) {
     if (isFinishedPromiseNoOpenWork(row.key, row)) continue;
     const rt: FeatureRowTiming | undefined = timing.rows[row.key];
@@ -2879,11 +2919,65 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;
     const waitsOn = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unblocks = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
-    const orderedPieces = hasStepList ? orderedOwnPiecesForList(featurePieces, state) : [];
-    const cleanedMovingTitle = row.name;
+    const rowAgents = row.agentIds
+      .map(id => agentsById.get(id))
+      .filter((m): m is Member => !!m);
+    const featureLabelByLow = new Map<string, string>();
+    const rawIdCandidates: string[] = [];
+    for (const wid of workIds) {
+      const c = clean(wid);
+      if (c) rawIdCandidates.push(c);
+    }
+    for (const m of rowAgents) {
+      const labels = (m.agent.labels ?? {}) as Record<string, string>;
+      const feat = clean(labels.feature);
+      if (feat && !featureLabelByLow.has(low(feat))) featureLabelByLow.set(low(feat), feat);
+      const u = clean(labels.unit);
+      if (u) rawIdCandidates.push(u);
+      const br = clean(labels.branch);
+      if (br) rawIdCandidates.push(br);
+      const wt = worktreeUnitFromCwd(m.agent.cwd);
+      if (wt) rawIdCandidates.push(wt);
+    }
+    const rowIdSlugs = new Set<string>();
+    const slugToRawId = new Map<string, string>();
+    for (const rawId of rawIdCandidates) {
+      const stripped = rawId.replace(/^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)/i, "");
+      const variants = [stripped, stripped.replace(/-r\d+$/i, ""), humanizeUnitId(stripped)];
+      for (const v of variants) {
+        const sw = slugWords(v);
+        if (!sw) continue;
+        rowIdSlugs.add(sw);
+        if (!slugToRawId.has(sw)) slugToRawId.set(sw, stripped);
+      }
+    }
+    const primaryUnitId = rawIdCandidates.find(id => /[-_]/.test(id)) ?? rawIdCandidates[0] ?? "";
+    const sharedFeatureLabel = featureLabelByLow.size === 1 ? [...featureLabelByLow.values()][0] : null;
     const cleanedFeatureTitle = group ? group.title : null;
+    const rowNameSlug = slugWords(row.name);
+    const nameMatchedRawId = rowNameSlug ? slugToRawId.get(rowNameSlug) ?? null : null;
+    const nameIsFromId = Boolean(nameMatchedRawId) && (
+      row.nameSource === "unit"
+      || row.nameSource === "work"
+      || row.nameSource === "job"
+      || /[-_]/.test(nameMatchedRawId!)
+    );
+    const titleFallback = sharedFeatureLabel
+      || (group && group.key !== "unmapped" && cleanedFeatureTitle && !isRawIdText(cleanedFeatureTitle)
+        ? cleanedFeatureTitle
+        : null);
+    const cleanedMovingTitle = nameIsFromId
+      ? (titleFallback && !isRawIdText(titleFallback)
+        ? titleFallback
+        : humanizeUnitId(nameMatchedRawId!))
+      : row.name;
+    const pieceFeatureTitle = titleFallback && !isRawIdText(titleFallback) ? titleFallback : null;
+    const orderedPieces = hasStepList
+      ? orderedOwnPiecesForList(featurePieces, state, { featureTitle: pieceFeatureTitle, idSlugs: rowIdSlugs })
+      : [];
     const stalledReason = stalled ? (cachedRowReason(row, "stalled") ?? "Worker has been quiet") : null;
     const cleanedRowActions = (row.actionableItems ?? []).map(cleanActionItem);
+    movingUnitIdByKey.set(key, primaryUnitId);
 
     moving.push({
       key,
@@ -2953,6 +3047,30 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       canDecide: cleanedRowActions.length > 0 || !!row.ask,
       decideKind: cleanedRowActions.length > 0 || row.ask ? "actionable" : null,
     };
+  }
+
+  // Never let two different moving cards end up with the same name: add unit words after " · ".
+  {
+    const titleBuckets = new Map<string, FloorMovingCard[]>();
+    for (const m of moving) {
+      const k = low(m.title);
+      if (!k) continue;
+      const bucket = titleBuckets.get(k);
+      if (bucket) bucket.push(m);
+      else titleBuckets.set(k, [m]);
+    }
+    for (const bucket of titleBuckets.values()) {
+      if (bucket.length < 2) continue;
+      for (const m of bucket) {
+        const rawUnit = movingUnitIdByKey.get(m.key) ?? "";
+        const unitWords = rawUnit ? humanizeUnitId(rawUnit) : "";
+        if (unitWords && low(unitWords) !== low(m.title)) {
+          m.title = `${m.title} · ${unitWords}`;
+          const insp = inspectors[m.key];
+          if (insp) insp.title = m.title;
+        }
+      }
+    }
   }
 
   // Prioritize owner asks in Unblock first, and highest-attention workers in Moving now.

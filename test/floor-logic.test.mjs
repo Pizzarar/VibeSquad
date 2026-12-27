@@ -5410,3 +5410,140 @@ test("round 19: three independent sources, one evaluation path, and stale/unread
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("floor-reachable item 5: branch/unit-id moving names prefer shared feature label, strip w<digits>-, and disambiguate duplicates", () => {
+  // 1. Real cases from owner screenshots 4.png with shared feature labels (exact casing kept).
+  const withFeat = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-agy", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/agy-mcp-guard`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "agy-mcp-guard", branch: "agy-mcp-guard", feature: "MCP Tool Guard" },
+            })),
+            makeMember(makeAgent("rev-mutex", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", feature: "One restart at a time" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    status: makeStatus({
+      work: [
+        { workId: "agy-mcp-guard", project: P, lane: "dock", state: "review", nextAction: "agy-mcp-guard", dispatch: { attempts: [{ agentId: "rev-agy", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-mutex", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+      laneNext: {
+        [`${P}/dock`]: [
+          { id: "solid-w42-restart-mutex-part1", status: "done", goal: "Part 1 of One restart at a time", feature: "One restart at a time" },
+          { id: "solid-w42-restart-mutex", status: "running", goal: "solid-w42-restart-mutex", feature: "One restart at a time" },
+        ],
+      },
+    }),
+  });
+  const agyCard = withFeat.moving.find(m => m.agentId === "rev-agy");
+  const mutexCard = withFeat.moving.find(m => m.agentId === "rev-mutex");
+  assert.equal(agyCard?.title, "MCP Tool Guard");
+  assert.equal(mutexCard?.title, "One restart at a time");
+  assert.equal(withFeat.inspectors[agyCard.key]?.title, "MCP Tool Guard");
+  assert.equal(withFeat.inspectors[mutexCard.key]?.title, "One restart at a time");
+  assert.deepEqual(
+    withFeat.checkingStrip.map(c => c.title).sort(),
+    ["MCP Tool Guard", "One restart at a time"],
+  );
+  assert.ok(mutexCard.pieces.every(p => !/solid w42/i.test(p.title)), `piece chips must not leak branch id: ${JSON.stringify(mutexCard.pieces)}`);
+  assert.ok(mutexCard.pieces.some(p => p.title === "One restart at a time"), `expected branch piece chip lifted to feature title: ${JSON.stringify(mutexCard.pieces)}`);
+
+  // 2. When no title/feature exists at all, drop leading w<digits>- after solid-.
+  const noFeat = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-agy-2", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/agy-mcp-guard`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "agy-mcp-guard", branch: "agy-mcp-guard" },
+            })),
+            makeMember(makeAgent("rev-mutex-2", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    status: makeStatus({
+      work: [
+        { workId: "agy-mcp-guard", project: P, lane: "dock", state: "review", nextAction: "agy-mcp-guard", dispatch: { attempts: [{ agentId: "rev-agy-2", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-mutex-2", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  assert.equal(noFeat.moving.find(m => m.agentId === "rev-agy-2")?.title, "Agy mcp guard");
+  assert.equal(noFeat.moving.find(m => m.agentId === "rev-mutex-2")?.title, "Restart mutex");
+  assert.deepEqual(
+    noFeat.checkingStrip.map(c => c.title).sort(),
+    ["Agy mcp guard", "Restart mutex"],
+  );
+
+  // 3. Two distinct cards resolving to the same title get disambiguated with unit words after " · ".
+  const dupes = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-dup-a", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", feature: "Restart Safety" },
+            })),
+            makeMember(makeAgent("rev-dup-b", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-lock-order`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-lock-order", branch: "solid-w42-lock-order", "vs.promise-ref": "prop-rs" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    promises: [
+      { id: "prop-rs", title: "Restart Safety", detail: "Keep lock ordering safe.", order: 1, updatedAt: new Date(NOW - 5 * 60_000).toISOString(), groups: [], parts: [] },
+    ],
+    status: makeStatus({
+      promises: [
+        { proposalId: "prop-rs", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-lock-order"] },
+      ],
+      work: [
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-dup-a", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-lock-order", project: P, lane: "dock", state: "review", promiseRef: "prop-rs", nextAction: "solid-w42-lock-order", dispatch: { attempts: [{ agentId: "rev-dup-b", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  const dupTitles = dupes.moving.map(m => m.title).sort();
+  assert.deepEqual(dupTitles, ["Restart Safety · Lock order", "Restart Safety · Restart mutex"]);
+  assert.deepEqual(dupes.checkingStrip.map(c => c.title).sort(), dupTitles);
+});

@@ -661,9 +661,13 @@ async function checkFloorLayout(page, label) {
       [".floor-next-box", ".floor-next-item"],
       [".floor-done-box", ".floor-fin-item"],
     ];
+    const scrollableBoxes = new Set([".floor-stations-box", ".floor-next-box", ".floor-done-box"]);
     for (const [cSel, iSel] of containers) {
       const c = document.querySelector(cSel);
       if (!c) continue;
+      const cs = getComputedStyle(c);
+      const isScrollable = scrollableBoxes.has(cSel) && (cs.overflowY === "auto" || cs.overflowY === "scroll");
+      if (isScrollable) continue;
       const cr = c.getBoundingClientRect();
       for (const el of c.querySelectorAll(iSel)) {
         const r = el.getBoundingClientRect();
@@ -1140,7 +1144,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
           assert.ok(ubRows === 5 || hasMore === 1, `Busy day must show all 5 unblock items or +N more (rows=${ubRows}, more=${hasMore})`);
           if (vp.width === 1920) {
             const compactStations = await page.locator('.floor-station[data-compact="true"]').count();
-            assert.ok(compactStations >= 1, `1920x1080 busy day must collapse overflowing moving cards to 1-row compact (got ${compactStations})`);
+            assert.equal(compactStations, 0, `1920x1080 busy day must keep full moving cards and scroll instead of collapsing (got ${compactStations})`);
             const busyDoneCheck = await page.evaluate(() => {
               const box = document.querySelector(".floor-done-box");
               const items = Array.from(box?.querySelectorAll(".floor-fin-item") ?? []);
@@ -1668,14 +1672,19 @@ test("What finished shows all 5 real finished items when there is room at 1920x1
 
     const tight = await openPage({ contextOptions: { viewport: { width: 1280, height: 520 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
     await tight.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
-    const tightRes = await tight.page.evaluate(() => ({
-      meta: document.querySelector('[data-testid="floor-done"] .floor-sec-meta')?.textContent?.trim(),
-      shown: document.querySelectorAll('[data-testid^="floor-fin-"]').length,
-      more: document.querySelectorAll('[data-testid="floor-done-more"]').length,
-    }));
+    const tightRes = await tight.page.evaluate(() => {
+      const box = document.querySelector(".floor-done-box");
+      return {
+        meta: document.querySelector('[data-testid="floor-done"] .floor-sec-meta')?.textContent?.trim(),
+        shown: document.querySelectorAll('[data-testid^="floor-fin-"]').length,
+        more: document.querySelectorAll('[data-testid="floor-done-more"]').length,
+        overflowY: box ? getComputedStyle(box).overflowY : null,
+      };
+    });
     assert.equal(tightRes.meta, "5 finished today");
-    assert.ok(tightRes.shown >= 1 && tightRes.shown < 5, `short viewport should shrink cleanly down toward 1 item, got ${tightRes.shown}`);
-    assert.equal(tightRes.more, 1, "short viewport shows +N more finished button");
+    assert.equal(tightRes.shown, 5, "all 5 real finished items render and scroll in short viewport");
+    assert.equal(tightRes.more, 0, "short desktop viewport uses scrolling instead of +N more finished button");
+    assert.ok(tightRes.overflowY === "auto" || tightRes.overflowY === "scroll", `expected scrollable done box, got ${tightRes.overflowY}`);
     await tight.context.close();
   });
 });
@@ -2389,9 +2398,9 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
       url,
     });
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
-    const bigCard = page.locator('.floor-station.is-compact').filter({ hasText: "Port the tide tables" }).first();
+    const bigCard = page.locator('.floor-station').filter({ hasText: "Port the tide tables" }).first();
     await bigCard.waitFor({ state: "visible", timeout: 10_000 });
-    const bigStep = bigCard.locator(".floor-st-compact-step");
+    const bigStep = bigCard.locator(".floor-st-step");
     const bigCheck = await bigStep.evaluate((el) => ({
       text: el.textContent?.trim() ?? "",
       title: el.getAttribute("title") ?? "",
@@ -2400,14 +2409,14 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
     }));
     assert.match(bigCheck.text, /Full Harbor Rewrite/);
     assert.match(bigCheck.title, /Full Harbor Rewrite/);
-    assert.ok(bigCheck.scrollW <= bigCheck.clientW + 1, `compact feature name clipped: ${JSON.stringify(bigCheck)}`);
+    assert.ok(bigCheck.scrollW <= bigCheck.clientW + 1, `feature name clipped: ${JSON.stringify(bigCheck)}`);
 
-    const stallCard = page.locator('.floor-station.is-compact').filter({ hasText: "Second Drift" }).first();
+    const stallCard = page.locator('.floor-station').filter({ hasText: "Second Drift" }).first();
     await stallCard.waitFor({ state: "visible", timeout: 10_000 });
     const stallReason = stallCard.getByTestId("floor-st-reason");
     await stallReason.waitFor({ state: "visible", timeout: 5_000 });
-    assert.ok((await stallReason.textContent())?.trim().length > 0, "stalled compact card must show reason");
-    assert.ok((await stallReason.getAttribute("title"))?.trim().length > 0, "stalled compact card reason must have hover title");
+    assert.ok((await stallReason.textContent())?.trim().length > 0, "stalled card must show reason");
+    assert.ok((await stallReason.getAttribute("title"))?.trim().length > 0, "stalled card reason must have hover title");
 
     await context.close();
   });

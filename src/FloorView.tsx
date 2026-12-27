@@ -430,62 +430,6 @@ function FinishStrip({
   );
 }
 
-/** Compute how many moving cards fit as full cards vs compact 1-row cards (never half-cut). */
-function computeMovingFit(
-  total: number,
-  containerH: number,
-  isWide: boolean,
-  is4k = false,
-): { fullCount: number; visibleCount: number; allFull: boolean } {
-  if (total === 0) return { fullCount: 0, visibleCount: 0, allFull: true };
-  if (total === 1) return { fullCount: 1, visibleCount: 1, allFull: true };
-  if (containerH <= 0) return { fullCount: total, visibleCount: total, allFull: true };
-
-  const pad = is4k ? 22 : isWide ? 18 : 14;
-  const gap = isWide ? 10 : 6;
-  const fullMin = total === 1 ? 180 : is4k ? 220 : isWide ? 176 : 132;
-  const compactRow = is4k ? 48 : isWide ? 44 : 36;
-  const moreBtnReserve = isWide ? 36 : 30;
-  const usable = Math.max(0, containerH - pad);
-
-  const neededAllFull = total * fullMin + Math.max(0, total - 1) * gap;
-  if (neededAllFull <= usable) {
-    return { fullCount: total, visibleCount: total, allFull: true };
-  }
-
-  for (let k = total - 1; k >= 0; k--) {
-    const comp = total - k;
-    const needed = k * fullMin + comp * compactRow + Math.max(0, total - 1) * gap;
-    if (needed <= usable) {
-      return { fullCount: k, visibleCount: total, allFull: false };
-    }
-  }
-
-  // Even all compact rows exceed height: show whole rows + "+N more" button.
-  const fit = Math.max(1, Math.floor((usable - moreBtnReserve + gap) / (compactRow + gap)));
-  return { fullCount: 0, visibleCount: Math.min(total, fit), allFull: false };
-}
-
-/** Compute how many whole grid rows fit in a container (never half-cut). */
-function computeGridFit(
-  total: number,
-  cols: number,
-  containerH: number,
-  rowMinH: number,
-  gap: number,
-  pad: number,
-  moreBtnReserve: number,
-): number {
-  if (total === 0 || containerH <= 0) return total;
-  const safeCols = Math.max(1, cols);
-  const totalRows = Math.ceil(total / safeCols);
-  const usable = Math.max(0, containerH - pad);
-  const fullNeeded = totalRows * rowMinH + Math.max(0, totalRows - 1) * gap;
-  if (fullNeeded <= usable) return total;
-  const fitRows = Math.max(1, Math.floor((usable - moreBtnReserve + gap) / (rowMinH + gap)));
-  return Math.min(total, fitRows * safeCols);
-}
-
 export function FloorView({
   timing,
   groupsExtra,
@@ -552,10 +496,13 @@ export function FloorView({
   const drawerRef = useRef<HTMLElement | null>(null);
   const drawerOpenerRef = useRef<unknown>(null);
   const prevDrawerKeyRef = useRef<string | null>(null);
-  const [movingBoxRef, movingSize] = useElementSize<HTMLDivElement>();
   const [rightColRef, rightColSize] = useElementSize<HTMLDivElement>();
-  const [leftColRef, leftColSize] = useElementSize<HTMLDivElement>();
   const [unblockSecRef, unblockSecSize] = useElementSize<HTMLElement>();
+  const movingScrollRef = useRef<HTMLDivElement | null>(null);
+  const nextScrollRef = useRef<HTMLDivElement | null>(null);
+  const doneScrollRef = useRef<HTMLDivElement | null>(null);
+  const [scrollHidden, setScrollHidden] = useState({ moving: 0, next: 0, done: 0 });
+  const [rightSplit, setRightSplit] = useState<{ nextH: number | null; doneH: number | null }>({ nextH: null, doneH: null });
   const workScrollRef = useRef<HTMLDivElement | null>(null);
   const belowNextRef = useRef<HTMLElement | null>(null);
   const belowDoneRef = useRef<HTMLElement | null>(null);
@@ -563,10 +510,8 @@ export function FloorView({
   const [phoneMovingExpanded, setPhoneMovingExpanded] = useState(false);
   const [phoneCapState, setPhoneCapState] = useState<{ key: string; cap: number } | null>(null);
   const isWide = rootSize.w >= 1750;
-  const is4k = rootSize.w >= 2400;
   const isStackedWork = rootSize.w > 0 && rootSize.w <= 760;
   const isPhone = rootSize.w > 0 && rootSize.w <= 480;
-  const secHeadH = 26;
   const colGap = isWide ? 10 : 8;
 
   // Build model ONLY when data changes (NOT on every 1s clock tick).
@@ -903,17 +848,13 @@ export function FloorView({
       : [...questionUnblock, ...otherUnblock.slice(0, Math.max(0, 4 - questionUnblock.length))];
   const hiddenUnblockCount = Math.max(0, model.unblock.length - visibleUnblock.length);
 
-  // Moving now fit calculation (never half-cut; overflowing cards collapse to 1 row).
-  // Use the stable column container height (not the shrink-wrapped stations box) to prevent resize oscillation.
-  const movingAvailH = isStackedWork
-    ? 0
-    : Math.max(0, leftColSize.h - (showUnblock ? unblockSecSize.h + colGap : 0) - secHeadH);
-  const movingFit = computeMovingFit(model.moving.length, movingAvailH, isWide, is4k);
+  // Moving now renders every card in full on desktop; the box scrolls vertically when taller than its space.
+  // Phone keeps its collapsed summary cap until expanded.
   const phoneCapKey = `${rootSize.w}x${rootSize.h}:${model.unblock.length}:${model.moving.length}:${dismissTick}:${Math.round(unblockSecSize.h)}`;
   const activePhoneCap = isPhone && !phoneMovingExpanded && phoneCapState?.key === phoneCapKey ? phoneCapState.cap : null;
   const visibleMoving = activePhoneCap !== null
     ? model.moving.slice(0, activePhoneCap)
-    : model.moving.slice(0, movingFit.visibleCount);
+    : model.moving;
   const hiddenMovingCount = Math.max(0, model.moving.length - visibleMoving.length);
 
   useEffect(() => {
@@ -960,70 +901,143 @@ export function FloorView({
   const nextDensity = densityClass(model.nextUp.length, nextCols);
   const doneDensity = densityClass(model.finished.length, doneCols);
 
-  const nextGap = is4k ? 10 : 6;
-  const nextPad = is4k ? 24 : 18;
-  const nextStackedHead = !isStackedWork && rootSize.w > 0 && rootSize.w <= 1200;
-  const nextRowMin = nextStackedHead
-    ? 66
-    : nextDensity === "is-compact" ? (is4k ? 44 : 34) : (isWide ? 56 : 48);
-  const doneGap = is4k ? 10 : 5;
-  const donePad = is4k ? 24 : 18;
-  const doneRowMin = model.finished.length >= 12 ? (is4k ? 52 : isWide ? 44 : 42) : (is4k ? 60 : isWide ? 50 : 44);
-
-  // Derive available heights from the STABLE column containers (never from shrink-wrapped boxes) to avoid resize feedback loops.
-  const nextRowsTotal = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
-  const doneRowsTotal = Math.max(1, Math.ceil(model.finished.length / doneCols));
-  const nextNeedH = model.nextUp.length > 0 ? secHeadH + nextPad + nextRowsTotal * nextRowMin + Math.max(0, nextRowsTotal - 1) * nextGap : 0;
-  const doneNeedH = model.finished.length > 0 ? secHeadH + donePad + doneRowsTotal * doneRowMin + Math.max(0, doneRowsTotal - 1) * doneGap : 0;
-
-  let nextAvailH = 0;
-  let doneAvailH = 0;
-  if (!isStackedWork) {
-    if (model.isQuiet) {
-      nextAvailH = Math.max(0, leftColSize.h - secHeadH);
-      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
-    } else if (oneMovingFillLeft) {
-      nextAvailH = Math.max(0, leftColSize.h - unblockSecSize.h - movingSize.h - secHeadH * 2 - colGap);
-      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
-    } else if (rightColSize.h > 0) {
-      const avail = Math.max(0, rightColSize.h - (model.nextUp.length > 0 && model.finished.length > 0 ? colGap : 0));
-      if (model.nextUp.length === 0) {
-        doneAvailH = Math.max(0, avail - secHeadH);
-      } else if (model.finished.length === 0) {
-        nextAvailH = Math.max(0, avail - secHeadH);
-      } else if (nextNeedH + doneNeedH <= avail) {
-        nextAvailH = nextNeedH - secHeadH;
-        doneAvailH = doneNeedH - secHeadH;
-      } else if (doneNeedH <= avail / 2) {
-        doneAvailH = Math.max(0, doneNeedH - secHeadH);
-        nextAvailH = Math.max(0, avail - doneNeedH - secHeadH);
-      } else if (nextNeedH <= avail / 2) {
-        nextAvailH = Math.max(0, nextNeedH - secHeadH);
-        doneAvailH = Math.max(0, avail - nextNeedH - secHeadH);
-      } else {
-        // Split evenly, then pass any leftover row slack from Next up to What finished so real finished items use the spare room.
-        const nextShare = Math.max(0, Math.floor(avail / 2) - secHeadH);
-        const estNextCount = computeGridFit(model.nextUp.length, nextCols, nextShare, nextRowMin, nextGap, nextPad, 30);
-        const estNextRows = Math.max(1, Math.ceil(estNextCount / nextCols));
-        const estNextMore = estNextCount < model.nextUp.length ? 30 + nextGap : 0;
-        const estNextUsedH = secHeadH + nextPad + estNextRows * nextRowMin + Math.max(0, estNextRows - 1) * nextGap + estNextMore;
-        nextAvailH = nextShare;
-        doneAvailH = Math.max(0, avail - Math.min(avail / 2, estNextUsedH) - secHeadH);
-      }
-    }
-  }
-
-  const nextVisibleCount = isStackedWork
-    ? Math.min(model.nextUp.length, 6)
-    : computeGridFit(model.nextUp.length, nextCols, nextAvailH, nextRowMin, nextGap, nextPad, 30);
-  const visibleNext = model.nextUp.slice(0, nextVisibleCount);
+  const visibleNext = isStackedWork
+    ? model.nextUp.slice(0, Math.min(model.nextUp.length, 6))
+    : model.nextUp;
   const hiddenNextCount = Math.max(0, model.nextUp.length - visibleNext.length);
 
-  const doneVisibleCount = isStackedWork
-    ? Math.min(model.finished.length, 6)
-    : computeGridFit(model.finished.length, doneCols, doneAvailH, doneRowMin, doneGap, donePad, 30);
-  const visibleDone = model.finished.slice(0, doneVisibleCount);
+  const visibleDone = isStackedWork
+    ? model.finished.slice(0, Math.min(model.finished.length, 6))
+    : model.finished;
   const hiddenDoneCount = Math.max(0, model.finished.length - visibleDone.length);
+
+  const measureScrollHidden = useCallback((el: HTMLElement | null, itemSel: string): number => {
+    if (!el) return 0;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop <= 2) return 0;
+    const viewBottom = el.getBoundingClientRect().bottom;
+    let hidden = 0;
+    for (const child of el.querySelectorAll<HTMLElement>(itemSel)) {
+      const r = child.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > viewBottom + 2) hidden += 1;
+    }
+    return hidden;
+  }, []);
+
+  const updateScrollCues = useCallback(() => {
+    if (isStackedWork) {
+      setScrollHidden(prev => (prev.moving === 0 && prev.next === 0 && prev.done === 0 ? prev : { moving: 0, next: 0, done: 0 }));
+      return;
+    }
+    const nextState = {
+      moving: measureScrollHidden(movingScrollRef.current, ".floor-station"),
+      next: measureScrollHidden(nextScrollRef.current, ".floor-next-item"),
+      done: measureScrollHidden(doneScrollRef.current, ".floor-fin-item"),
+    };
+    setScrollHidden(prev => (
+      prev.moving === nextState.moving && prev.next === nextState.next && prev.done === nextState.done
+        ? prev
+        : nextState
+    ));
+  }, [isStackedWork, measureScrollHidden]);
+
+  const scrollBoxDown = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    el.scrollBy({ top: Math.max(60, el.clientHeight - 40), behavior: "smooth" });
+  }, []);
+
+  const shareRightCol = !isStackedWork && !model.isQuiet && !oneMovingFillLeft && model.nextUp.length > 0 && model.finished.length > 0;
+
+  useLayoutEffect(() => {
+    if (!shareRightCol || rightColSize.h <= 0) {
+      setRightSplit(prev => (prev.nextH === null && prev.doneH === null ? prev : { nextH: null, doneH: null }));
+      updateScrollCues();
+      return;
+    }
+    const nextSec = belowNextRef.current;
+    const doneSec = belowDoneRef.current;
+    const nextBox = nextScrollRef.current;
+    const doneBox = doneScrollRef.current;
+    if (!nextSec || !doneSec || !nextBox || !doneBox) {
+      updateScrollCues();
+      return;
+    }
+    const naturalOf = (sec: HTMLElement, box: HTMLElement) => {
+      const head = sec.querySelector<HTMLElement>(".floor-sec-head");
+      const headH = head ? head.getBoundingClientRect().height : 0;
+      const scs = getComputedStyle(sec);
+      const secGap = parseFloat(scs.rowGap || scs.gap || "0") || 0;
+      const bcs = getComputedStyle(box);
+      const borderV = (parseFloat(bcs.borderTopWidth) || 0) + (parseFloat(bcs.borderBottomWidth) || 0);
+      const cue = sec.querySelector<HTMLElement>(".floor-scroll-more-cue");
+      const cueH = cue ? cue.getBoundingClientRect().height : 0;
+      return {
+        headH,
+        secGap,
+        borderV,
+        cueH,
+        nat: Math.ceil(headH + secGap + box.scrollHeight + borderV),
+      };
+    };
+    const twoRowsOf = (box: HTMLElement, itemSel: string, info: { headH: number; secGap: number; borderV: number; cueH: number }) => {
+      const bcs = getComputedStyle(box);
+      const padTop = parseFloat(bcs.paddingTop) || 0;
+      const padBot = parseFloat(bcs.paddingBottom) || 0;
+      const items = [...box.querySelectorAll<HTMLElement>(itemSel)];
+      if (items.length === 0) return 0;
+      const rowTops: number[] = [];
+      const firstTop = items[0].getBoundingClientRect().top;
+      let lastBottom = firstTop;
+      for (const el of items) {
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0) continue;
+        const t = Math.round(r.top);
+        if (rowTops.length === 0 || Math.abs(t - rowTops[rowTops.length - 1]) > 4) {
+          if (rowTops.length === 2) break;
+          rowTops.push(t);
+        }
+        if (r.bottom > lastBottom) lastBottom = r.bottom;
+      }
+      const cueReserve = info.cueH > 0 ? info.cueH : 24;
+      return Math.ceil(info.headH + info.secGap + info.borderV + padTop + (lastBottom - firstTop) + padBot + cueReserve);
+    };
+
+    const avail = Math.max(0, Math.floor(rightColSize.h - colGap));
+    const n = naturalOf(nextSec, nextBox);
+    const d = naturalOf(doneSec, doneBox);
+    let nextH: number | null = null;
+    let doneH: number | null = null;
+
+    if (n.nat + d.nat > avail) {
+      if (d.nat <= avail / 2) {
+        nextH = Math.max(0, avail - d.nat);
+      } else if (n.nat <= avail / 2) {
+        doneH = Math.max(0, avail - n.nat);
+      } else {
+        nextH = Math.ceil(avail / 2);
+        doneH = avail - nextH;
+        const nTwo = twoRowsOf(nextBox, ".floor-next-item", n);
+        const dTwo = twoRowsOf(doneBox, ".floor-fin-item", d);
+        if (doneH < dTwo && avail - dTwo >= nTwo) {
+          doneH = Math.min(d.nat, dTwo);
+          nextH = avail - doneH;
+        } else if (nextH < nTwo && avail - nTwo >= dTwo) {
+          nextH = Math.min(n.nat, nTwo);
+          doneH = avail - nextH;
+        }
+      }
+    }
+
+    setRightSplit(prev => (prev.nextH === nextH && prev.doneH === doneH ? prev : { nextH, doneH }));
+    updateScrollCues();
+  }, [shareRightCol, rightColSize.h, rootSize.w, rootSize.h, colGap, model.nextUp.length, model.finished.length, model.moving.length, nextCols, doneCols, updateScrollCues]);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(updateScrollCues);
+    return () => window.cancelAnimationFrame(id);
+  }, [updateScrollCues, rightSplit.nextH, rightSplit.doneH, model.moving.length, model.nextUp.length, model.finished.length, model.unblock.length, rootSize.w, rootSize.h]);
+
+  const rightNextStyle = shareRightCol && rightSplit.nextH !== null ? { maxHeight: `${rightSplit.nextH}px`, flexShrink: 1 } : undefined;
+  const rightDoneStyle = shareRightCol && rightSplit.doneH !== null ? { maxHeight: `${rightSplit.doneH}px`, flexShrink: 1 } : undefined;
   const doneHeaderMeta = model.finished.length === 0
     ? "0 finished today"
     : model.finishedTodayCount === model.finished.length
@@ -1402,7 +1416,7 @@ export function FloorView({
                 >
                   {!model.isQuiet ? (
                     <>
-                      <div ref={leftColRef} className="floor-work-col is-left">
+                      <div className="floor-work-col is-left">
                         {/* Unblock first — takes zero space when empty */}
                         {(showUnblock || restoreDismissedBtn || sessionDismissNoticeEl) && (
                           <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
@@ -1514,89 +1528,27 @@ export function FloorView({
 
                   {/* Moving now */}
                   <section
-                    className={`floor-moving${soloCompactBox && oneMovingFillLeft ? " is-solo-tight" : ""}`}
+                    className={`floor-moving${soloCompactBox && oneMovingFillLeft ? " is-solo-tight" : ""}${oneMovingFillLeft ? " is-solo-left-share" : ""}`}
                     aria-label="Moving now"
                     data-testid="floor-moving"
                   >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">Moving now</span>
-                      <span className="floor-sec-meta">
-                        {`${model.moving.length} active${!movingFit.allFull && hiddenMovingCount === 0 ? " · compact rows" : ""}`}
-                      </span>
+                      <span className="floor-sec-meta">{`${model.moving.length} active`}</span>
                     </div>
                     {model.moving.length > 0 ? (
-                      <div
-                        ref={movingBoxRef}
-                        className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}${soloCompactBox ? " is-solo-sparse" : ""}`}
-                      >
-                        {visibleMoving.map((card, idx) => {
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.moving > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={movingScrollRef}
+                          onScroll={updateScrollCues}
+                          className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}${soloCompactBox ? " is-solo-sparse" : ""}`}
+                        >
+                        {visibleMoving.map((card) => {
                           const isSelected = selectedKey === card.key;
                           const isChanged = changedKeys.has(card.key);
-                          const isCompact = idx >= movingFit.fullCount;
-                          const isSolo = !isCompact && model.moving.length === 1;
-                          const isSpacious = !isCompact && model.moving.length === 2;
+                          const isSolo = model.moving.length === 1;
+                          const isSpacious = model.moving.length === 2;
                           const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
-
-                          if (isCompact) {
-                            const countText = card.stepRatio ?? card.stepText ?? card.pillLabel;
-                            const showFeat = Boolean(
-                              card.stepRatio
-                              && card.featureTitle
-                              && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
-                            );
-                            const metaPrefix = [card.checkLoopLabel, countText, showFeat ? card.featureTitle : null]
-                              .filter(Boolean)
-                              .join(" · ");
-                            const compactMeta = card.stalled && card.reason
-                              ? (metaPrefix ? `${metaPrefix} · ${card.reason}` : card.reason)
-                              : metaPrefix;
-                            return (
-                              <div
-                                key={card.key}
-                                role="button"
-                                tabIndex={0}
-                                data-testid={`floor-station-${card.rowKey}`}
-                                data-compact="true"
-                                data-changed={isChanged ? "true" : undefined}
-                                className={`floor-station is-compact state-${card.state}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
-                                aria-pressed={isSelected}
-                                onClick={() => openInspector(card.key)}
-                                onKeyDown={e => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    openInspector(card.key);
-                                  }
-                                }}
-                              >
-                                <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
-                                <span className="floor-st-compact-step" title={compactMeta}>
-                                  {metaPrefix}
-                                  {card.stalled && card.reason && (
-                                    <span data-testid="floor-st-reason" title={card.reason}>
-                                      {metaPrefix ? ` · ${card.reason}` : card.reason}
-                                    </span>
-                                  )}
-                                </span>
-                                <span className="floor-st-right">
-                                  {lastActiveText && (
-                                    <span className={`floor-st-last-active is-compact state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
-                                      {lastActiveText}
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`floor-hb is-sm state-${card.state}${card.stalled ? " is-flat" : ""}`}
-                                    aria-hidden="true"
-                                  >
-                                    <span />
-                                    <span />
-                                    <span />
-                                    <span />
-                                  </span>
-                                </span>
-                              </div>
-                            );
-                          }
-
                           const showPieces = card.pieces.length >= 2;
                           const showDeps = (isSolo || isSpacious) && (card.waitsOn.length > 0 || card.unblocks.length > 0);
                           const hasSparseSoloContent = isSolo && !showPieces && !showDeps;
@@ -1647,10 +1599,13 @@ export function FloorView({
                               </div>
 
                               {(card.workerLabel || card.stepText) && (() => {
+                                const titleLow = card.title.trim().toLowerCase();
+                                const featLow = card.featureTitle?.trim().toLowerCase() ?? "";
                                 const showFeat = Boolean(
                                   card.stepRatio
-                                  && card.featureTitle
-                                  && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
+                                  && featLow
+                                  && featLow !== titleLow
+                                  && !titleLow.startsWith(`${featLow} · `),
                                 );
                                 const stepWithFeat = card.stepText && showFeat
                                   ? `${card.stepText} · ${card.featureTitle}`
@@ -1757,6 +1712,17 @@ export function FloorView({
                             Collapse active list
                           </button>
                         )}
+                        </div>
+                        {!isStackedWork && scrollHidden.moving > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-moving-more-below"
+                            onClick={() => scrollBoxDown(movingScrollRef.current)}
+                          >
+                            {`${scrollHidden.moving} more below`}
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="floor-empty-box is-grow">
@@ -1776,9 +1742,12 @@ export function FloorView({
                         <span className="floor-sec-label">Next up</span>
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
-                      <div
-                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
-                      >
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={nextScrollRef}
+                          onScroll={updateScrollCues}
+                          className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
+                        >
                         {visibleNext.map(item => (
                           <button
                             type="button"
@@ -1809,6 +1778,17 @@ export function FloorView({
                             onClick={() => openListDrawer("next")}
                           >
                             {`+${hiddenNextCount} more queued`}
+                          </button>
+                        )}
+                        </div>
+                        {!isStackedWork && scrollHidden.next > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-next-more-below"
+                            onClick={() => scrollBoxDown(nextScrollRef.current)}
+                          >
+                            {`${scrollHidden.next} more below`}
                           </button>
                         )}
                       </div>
@@ -1822,6 +1802,7 @@ export function FloorView({
                     <section
                       ref={belowNextRef}
                       className="floor-next"
+                      style={rightNextStyle}
                       aria-label="Next up"
                       data-testid="floor-next"
                     >
@@ -1829,9 +1810,12 @@ export function FloorView({
                         <span className="floor-sec-label">Next up</span>
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
-                      <div
-                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
-                      >
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={nextScrollRef}
+                          onScroll={updateScrollCues}
+                          className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
+                        >
                         {visibleNext.map(item => (
                           <button
                             type="button"
@@ -1864,6 +1848,17 @@ export function FloorView({
                             {`+${hiddenNextCount} more queued`}
                           </button>
                         )}
+                        </div>
+                        {!isStackedWork && scrollHidden.next > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-next-more-below"
+                            onClick={() => scrollBoxDown(nextScrollRef.current)}
+                          >
+                            {`${scrollHidden.next} more below`}
+                          </button>
+                        )}
                       </div>
                     </section>
                   )}
@@ -1871,6 +1866,7 @@ export function FloorView({
                   <section
                     ref={belowDoneRef}
                     className="floor-done"
+                    style={rightDoneStyle}
                     aria-label="What finished"
                     data-testid="floor-done"
                   >
@@ -1879,9 +1875,12 @@ export function FloorView({
                       <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
-                      <div
-                        className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
-                      >
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.done > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={doneScrollRef}
+                          onScroll={updateScrollCues}
+                          className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
+                        >
                         {visibleDone.map(fn => (
                           <button
                             type="button"
@@ -1927,6 +1926,17 @@ export function FloorView({
                             {`+${hiddenDoneCount} more finished`}
                           </button>
                         )}
+                        </div>
+                        {!isStackedWork && scrollHidden.done > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-done-more-below"
+                            onClick={() => scrollBoxDown(doneScrollRef.current)}
+                          >
+                            {`${scrollHidden.done} more below`}
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="floor-empty-box is-grow">
@@ -1939,16 +1949,19 @@ export function FloorView({
             ) : (
               /* Quiet layout: balanced full-height Next up | What finished */
               <>
-                <div ref={leftColRef} className="floor-work-col">
+                <div className="floor-work-col">
                   {model.nextUp.length > 0 ? (
                     <section ref={belowNextRef} className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
-                      <div
-                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
-                      >
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={nextScrollRef}
+                          onScroll={updateScrollCues}
+                          className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
+                        >
                         {visibleNext.map(item => (
                           <button
                             type="button"
@@ -1988,6 +2001,17 @@ export function FloorView({
                             {`+${hiddenNextCount} more queued`}
                           </button>
                         )}
+                        </div>
+                        {!isStackedWork && scrollHidden.next > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-next-more-below"
+                            onClick={() => scrollBoxDown(nextScrollRef.current)}
+                          >
+                            {`${scrollHidden.next} more below`}
+                          </button>
+                        )}
                       </div>
                     </section>
                   ) : (
@@ -2005,9 +2029,12 @@ export function FloorView({
                       <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
-                      <div
-                        className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
-                      >
+                      <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.done > 0 ? " has-more-cue" : ""}`}>
+                        <div
+                          ref={doneScrollRef}
+                          onScroll={updateScrollCues}
+                          className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
+                        >
                         {visibleDone.map(fn => (
                           <button
                             type="button"
@@ -2051,6 +2078,17 @@ export function FloorView({
                             onClick={() => openListDrawer("done")}
                           >
                             {`+${hiddenDoneCount} more finished`}
+                          </button>
+                        )}
+                        </div>
+                        {!isStackedWork && scrollHidden.done > 0 && (
+                          <button
+                            type="button"
+                            className="floor-scroll-more-cue"
+                            data-testid="floor-done-more-below"
+                            onClick={() => scrollBoxDown(doneScrollRef.current)}
+                          >
+                            {`${scrollHidden.done} more below`}
                           </button>
                         )}
                       </div>

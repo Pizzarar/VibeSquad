@@ -1,0 +1,558 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createServer } from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
+import { PROMISE_VIEW_KEY_V2 } from "../src/timelinePromiseLogic.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+
+const DIST_DIR = path.join(REPO_ROOT, "dist");
+const DIST_FONTS_DIR = path.join(DIST_DIR, "fonts");
+const SHOTS_DIR = process.env.FLOOR_SHOTS_DIR || "";
+const SHOT_PREFIX = process.env.FLOOR_SHOT_PREFIX || "";
+
+async function maybeShot(page, name) {
+  if (!SHOTS_DIR) return;
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SHOTS_DIR, `${SHOT_PREFIX}${name}`) });
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".svg": "image/svg+xml",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+async function serveDist() {
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    let filePath = path.join(DIST_DIR, pathname === "/" ? "index.html" : pathname);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) filePath = path.join(DIST_DIR, "index.html");
+    res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
+    fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => {
+      server.closeAllConnections?.();
+      server.close(() => r());
+    }),
+  };
+}
+
+const P = "harborworks";
+const DEMO_TEAMS = [
+  {
+    id: P,
+    name: "HarborWorks",
+    color: "#4fd6cf",
+    lanes: [
+      { id: "hub", name: "Hub", hub: true },
+      { id: "dock", name: "Dock" },
+    ],
+  },
+];
+
+function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
+  const now = Date.now();
+  const min = (m) => new Date(now - m * 60_000).toISOString();
+  const msAgo = (m) => now - m * 60_000;
+
+  const movingSpecs = [
+    { id: "mv-1", feat: "Tide Lock Controls", unit: "tide-lock-controls", profile: "review", pieces: 0 },
+    { id: "mv-2", feat: "Restart Safety Mutex", unit: "solid-w42-restart-mutex", profile: "review", pieces: 2 },
+    { id: "mv-3", feat: "Work through the saved ideas", unit: "saved-ideas-sweep", profile: "implement", pieces: 9 },
+    { id: "mv-4", feat: "Beacon Mirror Calibration", unit: "beacon-mirror-cal", profile: "implement", pieces: 9 },
+    { id: "mv-5", feat: "Channel Buoy Telemetry", unit: "channel-buoy-tel", profile: "implement", pieces: 4 },
+    { id: "mv-6", feat: "Dock Crane Counterweight", unit: "crane-counterweight", profile: "implement", pieces: 3 },
+    { id: "mv-7", feat: "Fog Horn Acoustic Gate", unit: "fog-horn-gate", profile: "review", pieces: 2 },
+    { id: "mv-8", feat: "Storm Gate Backup Latch", unit: "storm-gate-latch", profile: "implement", pieces: 5 },
+  ].slice(0, movingCount);
+
+  const agents = [
+    {
+      id: "hw-overlord",
+      provider: "gemini",
+      title: "Overlord",
+      status: "idle",
+      cwd: `/workspace/${P}`,
+      labels: { team: P, lane: "hub", role: "lead" },
+    },
+    ...movingSpecs.map((spec, idx) => ({
+      id: `hw-m-${idx + 1}`,
+      provider: spec.profile === "review" ? "codex" : "gemini",
+      model: spec.profile === "review" ? "gpt-5" : "gemini-pro",
+      title: spec.profile === "review" ? "Reviewer" : "Builder",
+      status: "running",
+      cwd: `/home/u/.vibesquad/worktrees/${P}/${spec.unit}`,
+      activeTurn: { turnId: `t-${idx}`, startedAt: min(2 + idx) },
+      lastActivityAt: min(0.1),
+      updatedAt: min(0.1),
+      openToolName: spec.profile === "review" ? "Inspect diff" : "Edit module",
+      openToolSince: msAgo(1),
+      lastMessage: `Working on ${spec.feat}`,
+      labels: {
+        team: P,
+        lane: "dock",
+        role: "worker",
+        profile: spec.profile,
+        unit: spec.unit,
+        feature: spec.feat,
+      },
+    })),
+  ];
+
+  const laneNextItems = [];
+  for (const spec of movingSpecs) {
+    if (spec.pieces >= 2) {
+      for (let p = 0; p < spec.pieces; p++) {
+        laneNextItems.push({
+          id: `${spec.unit}-p${p + 1}`,
+          status: p === 0 ? "done" : p === 1 ? "running" : "todo",
+          goal: `Part ${p + 1} of ${spec.feat}`,
+          feature: spec.feat,
+        });
+      }
+    }
+  }
+  const nextNames = [
+    "Try/Ship release gate checks for desktop",
+    "One Chat composer focus restore after modal",
+    "Timeline like the live desk with sticky headers",
+    "Try/Ship + swapper controls on narrow panes",
+    "Part B: a lead's own .md commits count for Review",
+    "Revamp verification badges for queued items",
+    "VS Promise links open the exact revision drawer",
+    "One Chat W2: keyboard jump between squads",
+    "Rules owed after a runner crash derived from logs",
+    "Skip a -rNN name whose folder already exists",
+    "Backoff on repeated unknown landing checks",
+    "Page action for an unsaved edit in a skipped branch",
+    "Floor scrollbar styling across dark and light",
+    "Batch summary export with clean commit ranges",
+    "Archive stale worktree metadata on merge sweep",
+  ];
+  for (let i = 0; i < nextCount; i++) {
+    laneNextItems.push({
+      id: `q-item-${i + 1}`,
+      status: "todo",
+      goal: nextNames[i % nextNames.length],
+      feature: `Queue Feature ${i + 1}`,
+    });
+  }
+
+  const finishedNames = Array.from({ length: doneCount }, (_, i) => [
+    `d-item-${i + 1}`,
+    i % 3 === 0 ? `Agents keep focus ${i + 1}` : i % 3 === 1 ? `Floor is reachable ${i + 1}` : `Storybook speed ${i + 1}`,
+  ]);
+
+  const promises = [
+    {
+      id: "prom-crane",
+      title: "Tide Lock Controls",
+      detail: "Automated sluice lock control with manual safety override.",
+      order: 1,
+      updatedAt: min(10),
+      groups: [{ id: "g1", title: "Locks" }],
+      parts: [{ id: "p1", title: "Gate loop", groupId: "g1", image: null, pieces: [{ id: "pc1", text: "Loop", done: false }], ready: false, working: [] }],
+    },
+  ];
+
+  const status = {
+    ok: true,
+    projects: { [P]: { waveNumber: 9 } },
+    work: [
+      ...movingSpecs.map((spec, idx) => ({
+        workId: spec.unit,
+        project: P,
+        lane: "dock",
+        state: spec.profile === "review" ? "review" : "active",
+        nextAction: spec.unit,
+        dispatch: {
+          attempts: [{ ts: min(20 + idx), agentId: `hw-m-${idx + 1}` }],
+        },
+      })),
+      ...finishedNames.map(([id, title], i) => ({
+        workId: id,
+        project: P,
+        lane: "dock",
+        state: "done",
+        nextAction: title,
+        publish: { state: "published", finishedAt: min(10 + i * 9) },
+      })),
+    ],
+    promises: [],
+    laneNext: {
+      [`${P}/dock`]: [
+        ...laneNextItems,
+        ...finishedNames.map(([id, title]) => ({ id, status: "done", goal: title, feature: title })),
+      ],
+    },
+    history: {
+      generatedAt: now,
+      runningVersionState: "checked",
+      units: finishedNames.map(([id, title], i) => ({
+        unit: id,
+        feature: title,
+        kind: "feature",
+        writerStartAt: msAgo(45 + i * 10),
+        lastEventAt: msAgo(15 + i * 10),
+        landedAt: msAgo(15 + i * 10),
+        landedSha: `abc${String(i).padStart(4, "0")}`,
+        inRunningVersion: i % 5 !== 0,
+      })),
+    },
+  };
+
+  return {
+    agents,
+    status,
+    promisesPayload: { promises },
+    limits: { providers: [] },
+    runnerUp: true,
+    schedulerFail: false,
+  };
+}
+
+function makeRoutes(fx) {
+  return [
+    ["**/fonts/*.woff2", (r) => {
+      const fname = path.basename(new URL(r.request().url()).pathname);
+      const fpath = path.join(DIST_FONTS_DIR, fname);
+      if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
+      return r.continue();
+    }],
+    ["**/api/teams", (r) => r.fulfill({ json: { teams: DEMO_TEAMS, folders: [] } })],
+    [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
+    ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: [P] } })],
+    ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: fx.runnerUp } })],
+    [/\/__vibesquad\/scheduler\/status(?:\?|$)/, (r) => r.fulfill({ json: fx.status })],
+    [/\/__vibesquad\/providers\/usage-limits(?:\?|$)/, (r) => r.fulfill({ json: fx.limits })],
+    [/\/__vibesquad\/bugs\/hits(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+    [/\/__vibesquad\/leave(?:\?|$)/, (r) => r.fulfill({ json: { projects: [{ id: P, keepBuilding: false }] } })],
+    [/\/__vibesquad\/inbox(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, cards: [] } })],
+    ["**/__vibesquad/decisions", (r) => r.fulfill({ json: { items: [] } })],
+    [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, (r) => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+    ["**/__vibesquad/proposals/find?*", (r) => r.fulfill({ json: { ok: true, items: [] } })],
+    [/\/runner\/agents\/[^/]+\/timeline\?/, (r) => r.fulfill({ json: { entries: [], hasOlder: false } })],
+    [/\/__vibesquad\/timeline-promises(?:\?|$)/, (r) => r.fulfill({ json: fx.promisesPayload })],
+  ];
+}
+
+function makeInitScript(agents, theme = "dark") {
+  return `
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
+    localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");
+    window.__floorEventSources = [];
+    window.EventSource = class {
+      constructor() {
+        window.__floorEventSources.push(this);
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+          this.onmessage && this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+        }, 0);
+      }
+      close() {}
+    };
+  `;
+}
+
+async function auditBox(page, boxSel, itemSel, expectedCount, { label, checkMoreCue = true, requireFullCards = false }) {
+  const res = await page.evaluate(async ({ boxSel, itemSel, expectedCount, checkMoreCue, requireFullCards }) => {
+    const box = document.querySelector(boxSel);
+    if (!box) return { error: `missing box ${boxSel}` };
+    const items = [...box.querySelectorAll(itemSel)];
+    const issues = [];
+    if (items.length !== expectedCount) {
+      issues.push(`expected ${expectedCount} items in ${boxSel}, found ${items.length}`);
+    }
+    if (requireFullCards) {
+      const compacts = items.filter((el) => el.getAttribute("data-compact") === "true" || el.classList.contains("is-compact")).length;
+      if (compacts > 0) issues.push(`${compacts} compact moving card(s) in ${boxSel}`);
+    }
+    const cs = getComputedStyle(box);
+    const scrolls = box.scrollHeight > box.clientHeight + 2;
+    if (scrolls && cs.overflowY !== "auto" && cs.overflowY !== "scroll") {
+      issues.push(`${boxSel} overflows (${box.scrollHeight} > ${box.clientHeight}) but overflow-y is ${cs.overflowY}`);
+    }
+
+    // Check overlap between sibling items at top.
+    const rects = items.map((el) => el.getBoundingClientRect());
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i], b = rects[j];
+        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (ox > 2 && oy > 2) issues.push(`overlap between ${i} and ${j} in ${boxSel}`);
+      }
+    }
+
+    // Check cue visibility when scrolling is needed.
+    const section = box.parentElement;
+    const cue = section?.querySelector(".floor-scroll-more-cue") ?? null;
+    if (scrolls && checkMoreCue) {
+      if (!cue) {
+        issues.push(`${boxSel} overflows but has no .floor-scroll-more-cue`);
+      } else {
+        const cr = cue.getBoundingClientRect();
+        // Cue must not overlap the visible portion of any button inside the box.
+        const boxRect = box.getBoundingClientRect();
+        for (const btn of box.querySelectorAll("button")) {
+          const br = btn.getBoundingClientRect();
+          if (br.width === 0 || br.height === 0) continue;
+          const vt = Math.max(br.top, boxRect.top);
+          const vb = Math.min(br.bottom, boxRect.bottom);
+          const vl = Math.max(br.left, boxRect.left);
+          const vr = Math.min(br.right, boxRect.right);
+          if (vb <= vt || vr <= vl) continue;
+          const ox = Math.min(cr.right, vr) - Math.max(cr.left, vl);
+          const oy = Math.min(cr.bottom, vb) - Math.max(cr.top, vt);
+          if (ox > 2 && oy > 2) issues.push(`cue overlaps button in ${boxSel}`);
+        }
+      }
+    }
+
+    // Verify cue click actually scrolls down when overflowing.
+    if (scrolls && checkMoreCue && cue) {
+      const topBefore = box.scrollTop;
+      cue.click();
+      await new Promise((r) => setTimeout(r, 300));
+      if (box.scrollTop <= topBefore) {
+        issues.push(`clicking cue in ${boxSel} did not scroll down (${topBefore} -> ${box.scrollTop})`);
+      }
+      box.scrollTop = 0;
+      box.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+
+    // Verify every item can be scrolled into view inside the box.
+    const unreachable = [];
+    for (let i = 0; i < items.length; i++) {
+      const el = items[i];
+      el.scrollIntoView({ block: "nearest", behavior: "instant" });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const br = box.getBoundingClientRect();
+      const ir = el.getBoundingClientRect();
+      if (ir.bottom > br.bottom + 3 || ir.top < br.top - 3) {
+        unreachable.push({
+          idx: i,
+          text: (el.textContent ?? "").slice(0, 28),
+          itemTop: Math.round(ir.top),
+          itemBottom: Math.round(ir.bottom),
+          boxTop: Math.round(br.top),
+          boxBottom: Math.round(br.bottom),
+        });
+      }
+    }
+    if (unreachable.length > 0) {
+      issues.push(`${unreachable.length} unreachable item(s) in ${boxSel}: ${JSON.stringify(unreachable.slice(0, 3))}`);
+    }
+
+    // Scroll to bottom and verify cue is gone.
+    if (scrolls && checkMoreCue) {
+      box.scrollTop = box.scrollHeight;
+      box.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cueAfter = section?.querySelector(".floor-scroll-more-cue") ?? null;
+      if (cueAfter) issues.push(`cue still visible at bottom of ${boxSel}`);
+    }
+
+    // Reset back to top.
+    box.scrollTop = 0;
+    box.dispatchEvent(new Event("scroll"));
+    return {
+      count: items.length,
+      scrollH: box.scrollHeight,
+      clientH: box.clientHeight,
+      overflowY: cs.overflowY,
+      hasCue: Boolean(cue),
+      issues,
+    };
+  }, { boxSel, itemSel, expectedCount, checkMoreCue, requireFullCards });
+
+  if (res.error) assert.fail(`${label}: ${res.error}`);
+  assert.deepEqual(res.issues, [], `${label}: ${res.issues.join("; ")}`);
+  return res;
+}
+
+const VIEWPORTS = [
+  { name: "1244x880", width: 1244, height: 880, dpr: 1 },
+  { name: "1920x1080", width: 1920, height: 1080, dpr: 1 },
+  { name: "2560x1440", width: 2560, height: 1440, dpr: 1 },
+  { name: "3840x2160", width: 3840, height: 2160, dpr: 1 },
+  { name: "1920x1080-z125", width: 1536, height: 864, dpr: 1.25 },
+  { name: "1920x1080-z150", width: 1280, height: 720, dpr: 1.5 },
+];
+
+test("Floor reachable: all moving, next, and finished items reachable with no desktop hiding or page scroll", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const movingCounts = [1, 3, 8];
+
+    for (const vp of VIEWPORTS) {
+      for (const mvCount of movingCounts) {
+        const fx = makeReachFixtures(mvCount, 15, 22);
+        const { page, context } = await openPage({
+          contextOptions: {
+            viewport: { width: vp.width, height: vp.height },
+            deviceScaleFactor: vp.dpr,
+            colorScheme: "dark",
+          },
+          initScript: makeInitScript(fx.agents, "dark"),
+          routeHandlers: makeRoutes(fx),
+          url,
+        });
+        await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+        await page.waitForTimeout(200);
+
+        const label = `${vp.name} mv=${mvCount}`;
+        const pageScroll = await page.evaluate(() => ({
+          sh: document.documentElement.scrollHeight,
+          ih: window.innerHeight,
+          sw: document.documentElement.scrollWidth,
+          iw: window.innerWidth,
+          desktopMoreBtns: document.querySelectorAll('[data-testid="floor-moving-more"], [data-testid="floor-next-more"], [data-testid="floor-done-more"]').length,
+        }));
+        assert.ok(pageScroll.sh <= pageScroll.ih + 1, `${label}: vertical page scroll (${pageScroll.sh} > ${pageScroll.ih})`);
+        assert.ok(pageScroll.sw <= pageScroll.iw + 1, `${label}: horizontal page scroll (${pageScroll.sw} > ${pageScroll.iw})`);
+        assert.equal(pageScroll.desktopMoreBtns, 0, `${label}: no desktop +N more buttons allowed`);
+
+        // When mv=3 and viewport is 1244x880 or 1920x1080, capture dark shot if requested.
+        if (mvCount === 3 && (vp.name === "1244x880" || vp.name === "1920x1080")) {
+          await maybeShot(page, `${vp.name}-dark.png`);
+        }
+
+        // Moving cards must never collapse to compact 1-row on desktop.
+        const queuedMeta = await page.locator('[data-testid="floor-next"] .floor-sec-meta').textContent();
+        const expectedNext = Number.parseInt(queuedMeta ?? "0", 10);
+        assert.ok(expectedNext >= 15, `${label}: expected >= 15 queued items, got ${queuedMeta}`);
+        await auditBox(page, ".floor-stations-box", ".floor-station", mvCount, { label, requireFullCards: true });
+        await auditBox(page, ".floor-next-box", ".floor-next-item", expectedNext, { label });
+        await auditBox(page, ".floor-done-box", ".floor-fin-item", 22, { label });
+
+        // Check Next up names allow up to 2 lines and never clip single-line only.
+        const nextWrapIssues = await page.evaluate(() => {
+          const issues = [];
+          for (const el of document.querySelectorAll(".floor-next-item .floor-next-name")) {
+            const cs = getComputedStyle(el);
+            if (cs.whiteSpace === "nowrap") {
+              issues.push(`nowrap on ${el.textContent?.slice(0, 24)}`);
+            }
+          }
+          return issues;
+        });
+        assert.deepEqual(nextWrapIssues, [], `${label}: Next up wrapping issues: ${nextWrapIssues.join(", ")}`);
+
+        // Check card names use the shared feature title (exact casing) when name came from branch/unit id.
+        if (mvCount >= 2) {
+          const namesText = await page.locator(".floor-st-name").allTextContents();
+          assert.ok(namesText.includes("Tide Lock Controls"), `${label}: expected "Tide Lock Controls" in ${JSON.stringify(namesText)}`);
+          assert.ok(!namesText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in card title: ${JSON.stringify(namesText)}`);
+          const chkText = await page.locator(".floor-fs-chip.is-chk").allTextContents();
+          assert.ok(!chkText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in CHECKING strip: ${JSON.stringify(chkText)}`);
+          const pieceText = await page.locator(".floor-st-piece").allTextContents();
+          assert.ok(!pieceText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in piece chips: ${JSON.stringify(pieceText)}`);
+        }
+
+        // Check right column share when mv >= 2 (Next up gets at least half when both long, both keep >= 2 full rows).
+        if (mvCount >= 2) {
+          const share = await page.evaluate(() => {
+            const col = document.querySelector(".floor-work-col.is-right");
+            const next = document.querySelector(".floor-next");
+            const done = document.querySelector(".floor-done");
+            const nextBox = document.querySelector(".floor-next-box");
+            const doneBox = document.querySelector(".floor-done-box");
+            if (!col || !next || !done || !nextBox || !doneBox) return null;
+            const colH = col.getBoundingClientRect().height;
+            const nextH = next.getBoundingClientRect().height;
+            const doneH = done.getBoundingClientRect().height;
+            const fullRowsVisible = (box, sel) => {
+              const br = box.getBoundingClientRect();
+              const tops = new Set();
+              for (const el of box.querySelectorAll(sel)) {
+                const r = el.getBoundingClientRect();
+                if (r.top >= br.top - 1 && r.bottom <= br.bottom + 2) {
+                  tops.add(Math.round(r.top / 4) * 4);
+                }
+              }
+              return tops.size;
+            };
+            return {
+              colH: Math.round(colH),
+              nextH: Math.round(nextH),
+              doneH: Math.round(doneH),
+              nextFullRows: fullRowsVisible(nextBox, ".floor-next-item"),
+              doneFullRows: fullRowsVisible(doneBox, ".floor-fin-item"),
+            };
+          });
+          assert.ok(share, `${label}: missing right column sections`);
+          assert.ok(share.nextH >= Math.floor(share.colH / 2) - 16, `${label}: Next up should get >= half of right col (${JSON.stringify(share)})`);
+          assert.ok(share.nextFullRows >= 2, `${label}: Next up should show >= 2 full rows (${JSON.stringify(share)})`);
+          assert.ok(share.doneFullRows >= 2, `${label}: What finished should show >= 2 full rows (${JSON.stringify(share)})`);
+        }
+
+        await context.close();
+      }
+    }
+  });
+});
+
+test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeReachFixtures(3, 15, 22);
+
+    for (const vp of [
+      { name: "1244x880", width: 1244, height: 880 },
+      { name: "1920x1080", width: 1920, height: 1080 },
+      { name: "390x844", width: 390, height: 844 },
+    ]) {
+      for (const theme of ["dark", "light"]) {
+        const isPhone = vp.name === "390x844";
+        const { page, context } = await openPage({
+          contextOptions: {
+            viewport: { width: vp.width, height: vp.height },
+            colorScheme: theme,
+            ...(isPhone ? { isMobile: true, hasTouch: true } : {}),
+          },
+          initScript: makeInitScript(fx.agents, theme),
+          routeHandlers: makeRoutes(fx),
+          url: isPhone ? `${baseUrl}/?team=${P}` : url,
+        });
+        if (isPhone) {
+          const tab = page.getByRole("tab", { name: "Timeline" });
+          await tab.waitFor({ state: "visible", timeout: 15_000 });
+          await tab.click();
+        }
+        await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+        await page.waitForTimeout(200);
+        await maybeShot(page, `${vp.name}-${theme}.png`);
+        if (isPhone) {
+          const sw = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          assert.ok(sw <= 1, `390x844 ${theme}: horizontal overflow ${sw}px`);
+        }
+        await context.close();
+      }
+    }
+  });
+});
