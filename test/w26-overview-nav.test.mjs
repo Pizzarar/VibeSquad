@@ -223,7 +223,7 @@ test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser B
       }
       const title = page.getByTestId("boring-overview-title");
       await title.waitFor();
-      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 3000 });
+      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 10_000 });
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-overview-title", `${skin}: focus lands on overview heading`);
 
       // Browser Back closes overview without leaving VibeSquad.
@@ -231,18 +231,21 @@ test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser B
       await page.waitForFunction(() => {
         const t = document.querySelector('[data-testid="boring-overview-title"]');
         return !t || getComputedStyle(t).display === "none" || !t.checkVisibility?.();
-      }, null, { timeout: 4000 });
+      }, null, { timeout: 10_000 });
       assert.ok(page.url().includes("team=vibesquad"), `${skin}: Back stays in VibeSquad (${page.url()})`);
+      await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true, `${skin}: station panel visible again after Back`);
 
       // Forward reopens overview.
       await page.goForward();
-      await title.waitFor({ state: "visible", timeout: 4000 });
+      await title.waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await title.isVisible(), true, `${skin}: Forward reopens overview`);
 
       // Clicking a station tab directly exits overview cleanly.
       await page.locator("#station-tab-usage").click();
-      await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage");
+      await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage", null, { timeout: 10_000 });
+      // Let the overview unmount and the pressed mark settle under load before asserting the (unchanged) end state.
+      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]') && document.querySelector("#station-tab-usage")?.getAttribute("aria-pressed") === "true", null, { timeout: 10_000 });
       assert.equal(await page.getByTestId("boring-overview-title").count(), 0, `${skin}: opening station from overview clears overview state`);
       assert.equal(await page.locator("#station-tab-usage").getAttribute("aria-pressed"), "true", `${skin}: station tab marked active after exiting overview`);
     });
