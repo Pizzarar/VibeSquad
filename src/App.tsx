@@ -2505,29 +2505,35 @@ export function App() {
           role="alert"
         >
           <div>
-            <strong>{`${droppedQueued.length} unsent queued ${droppedQueued.length === 1 ? "message" : "messages"} (agent left roster)`}</strong>
-            <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+            <strong>{`${droppedQueued.length} unsent queued ${droppedQueued.length === 1 ? "message" : "messages"} (${droppedQueued.length === 1 ? "chat closed" : "chats closed"})`}</strong>
+            <div className="dropped-queued-list">
               {droppedQueued.map((item) => (
-                <div key={`${item.agentId}:${item.id}`} data-testid={`dropped-queued-item-${item.id}`} style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-                  <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", flex: 1, fontFamily: "inherit" }}>{item.text}</pre>
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    data-testid={`copy-dropped-queued-${item.id}`}
-                    aria-label="Copy unsent message"
-                    onClick={() => void navigator.clipboard?.writeText(item.text).catch(() => {})}
-                  >
-                    Copy
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    data-testid={`dismiss-dropped-queued-${item.id}`}
-                    aria-label="Dismiss unsent message"
-                    onClick={() => dismissDroppedQueued(item.id)}
-                  >
-                    ✕
-                  </button>
+                <div
+                  key={`${item.agentId}:${item.id}`}
+                  className="dropped-queued-item"
+                  data-testid={`dropped-queued-item-${item.id}`}
+                >
+                  <div className="dropped-queued-actions">
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      data-testid={`copy-dropped-queued-${item.id}`}
+                      aria-label="Copy unsent message"
+                      onClick={() => void navigator.clipboard?.writeText(item.text).catch(() => {})}
+                    >
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      data-testid={`dismiss-dropped-queued-${item.id}`}
+                      aria-label="Dismiss unsent message"
+                      onClick={() => dismissDroppedQueued(item.id)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <pre className="dropped-queued-text">{item.text}</pre>
                 </div>
               ))}
             </div>

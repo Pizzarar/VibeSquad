@@ -1162,6 +1162,7 @@ function agentRow(a) {
     lastUsage: a.lastUsage ?? null,
     resumable: a.resumable === true,
     lost: a.lost === true,
+    exited: a.exited === true,
     createdAt: a.createdAt ?? null,
     updatedAt: a.updatedAt ?? null,
   };
@@ -1708,7 +1709,7 @@ async function commandWho(flags) {
     const hit = whoCandidate(a, { teams: TEAM_DEFS, wantTeamId, wantLane, squadWide, removedLanes });
     if (!hit) continue;
     const { teamId, lane, role } = hit;
-    const status = a.lost ? "lost" : String(a.status ?? "unknown").trim();
+    const status = a.lost ? "lost" : a.exited ? "exited" : String(a.status ?? "unknown").trim();
     const title = String(a.title ?? a.name ?? "").trim();
 
     if (target === "lead" && role !== "lead") continue;
@@ -1977,7 +1978,7 @@ async function commandWhoami(flags) {
       const lead = winner;
       const { tokens, tokensLabel } = extractAgentTokens(lead);
       const title = String(lead.title ?? lead.name ?? lead.id).trim();
-      const status = lead.lost ? "lost" : String(lead.status ?? "unknown").trim();
+      const status = lead.lost ? "lost" : lead.exited ? "exited" : String(lead.status ?? "unknown").trim();
       const line = formatWhoLine({ id: lead.id, title, status, tokensLabel });
       currentLead = {
         id: lead.id,
@@ -2351,6 +2352,11 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const resolvedBaseHome = path.resolve(
     baseHome || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"),
   );
+  const defaultBaseHome = path.resolve(os.homedir(), ".vibesquad");
+  const hasExplicitBinDirs = Array.isArray(binDirs) && binDirs.length > 0;
+  const sameBaseHome = process.platform === "win32"
+    ? resolvedBaseHome.toLowerCase() === defaultBaseHome.toLowerCase()
+    : resolvedBaseHome === defaultBaseHome;
   const ownRoot = path.resolve(import.meta.dirname, "..");
   // A linked worktree must never be pinned into a shim: point at the main checkout instead (--force opts out).
   const mainRoot = resolveMainCheckout(ownRoot);
@@ -2358,11 +2364,15 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const repoRoot = inLinkedWorktree && !force ? mainRoot : ownRoot;
   const runtimeDir = path.join(resolvedBaseHome, "runtime");
   // The default global shim is the machine's `vs`: a linked worktree (a unit branch) must not rewrite it.
-  if (inLinkedWorktree && !force && !(Array.isArray(binDirs) && binDirs.length)) {
+  if (inLinkedWorktree && !force && !hasExplicitBinDirs) {
     throw new Error(`refusing to write the default global shim from a linked worktree (${ownRoot}); run install-shim from the main checkout (${mainRoot}), or pass --bin-dir <dir> or --force`);
   }
+  // Default global bin dirs must only be written for the default VS home (~/.vibesquad), never an overridden clone home.
+  if (!hasExplicitBinDirs && !force && !sameBaseHome) {
+    throw new Error(`refusing to write the default global shim with a non-default VS home (${resolvedBaseHome}); expected ${defaultBaseHome}, or pass --bin-dir <dir> or --force`);
+  }
   // Default global bin dirs must not get a fallback runtime that lives under the temp dir (test HOME leak).
-  if (!(Array.isArray(binDirs) && binDirs.length) && !force) {
+  if (!hasExplicitBinDirs && !force) {
     const rel = path.relative(path.resolve(os.tmpdir()), runtimeDir);
     if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
       throw new Error(`refusing to write the default global shim with a runtime under the temp dir (${runtimeDir}); pass --bin-dir <dir> or --force`);
@@ -2374,7 +2384,6 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
   const fallbackScript = path.join(runtimeDir, "cli", "vs.mjs");
   const ownTargets = targetScript ? [primaryScript] : [primaryScript, mainRepoScript];
 
-  const hasExplicitBinDirs = Array.isArray(binDirs) && binDirs.length > 0;
   const resolvedBinDirs = hasExplicitBinDirs
     ? binDirs.map((d) => path.resolve(String(d)))
     : platform === "win32"
@@ -5529,6 +5538,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "retention") {
+    if (apply) assertOwnerShell("vs worktree retention --apply");
     // R1 (PLAN_DISK_LIFECYCLE_1121): unmerged worktrees whose owner is archived or lost and untouched for --days (7).
     // Dry run by default (report only). --apply archives WIP to refs/vs-archive/<unit> (branch kept) and removes the tree;
     // the first real apply needs the owner's OK. The roster includes archived agents; unreadable roster = nothing archived.
@@ -5561,6 +5571,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "cleanup-projects") {
+    if (apply) assertOwnerShell("vs worktree cleanup-projects --apply");
     const projectsDir = flags.projectsDir ? path.resolve(String(flags.projectsDir)) : path.dirname(repoRoot);
     const res = cleanupProjectsFolder(projectsDir, { apply });
     process.stdout.write(JSON.stringify(res, null, 2) + "\n");

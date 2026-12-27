@@ -739,3 +739,259 @@ for (const mode of [false, "classic", "v2"]) {
     }
   });
 }
+
+for (const phone of [false, true]) {
+  const device = phone ? "phone 390×844" : "desktop 1280×800";
+  test(`conference final-mock Context placement (${device})`, { timeout: 60_000 }, async () => {
+    const fixture = await relayFixture({ docs: true });
+    const context = await browser.newContext({
+      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      isMobile: phone, hasTouch: phone,
+    });
+    try {
+      await context.addInitScript(() => {
+        localStorage.setItem("vs.skin", "final-mock");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const errors = [];
+      page.on("pageerror", error => errors.push(String(error)));
+      await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
+      await page.route("**/__vibesquad/**", async route => {
+        const { pathname, search } = new URL(route.request().url());
+        if (!pathname.startsWith("/__vibesquad/conference/")) {
+          return route.fulfill({ json: pathname.endsWith("/council/seats") ? { ok: true, seats } : { ok: true } });
+        }
+        const request = route.request();
+        const response = await fetch(fixture.url + pathname + search, {
+          method: request.method(), body: request.postData() ?? undefined,
+          headers: { "Content-Type": "application/json", "x-vibesquad-token": getLocalToken() },
+        });
+        return route.fulfill({ status: response.status, json: await response.json() });
+      });
+
+      const created = await fixture.service.create({
+        squad: "vibesquad",
+        title: "Context placement check",
+        lineup: [seats.find(seat => seat.available && seat.provider === "claude"), seats.find(seat => seat.available && seat.provider === "codex")],
+      });
+      await fixture.service.changeDoc(created.id, { input: { name: "Architecture brief", text: "Key constraints for the rollout. ".repeat(12) } });
+      fixture.firstSeat.resolve();
+      const started = await fixture.service.startRound(created.id, { message: "Compare option A and option B with these constraints." });
+      await started.done;
+
+      await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${created.id}`, { waitUntil: "domcontentloaded" });
+      const shell = page.getByTestId("conference-mock-shell");
+      await shell.waitFor();
+      await shell.getByTestId("conf-round").first().waitFor();
+      const toggle = shell.getByTestId("conf-context-toggle");
+      const relay = shell.locator(".conf-mock-relay");
+      const slate = shell.locator(".conf-mock-slate");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+
+      const relayBefore = await relay.boundingBox();
+      const slateBefore = await slate.boundingBox();
+      const roundBefore = await shell.getByTestId("conf-round").first().boundingBox();
+
+      await toggle.click();
+      const drawer = shell.getByTestId("conf-context-drawer");
+      await drawer.waitFor();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      const panelId = await drawer.getAttribute("id");
+      assert.ok(panelId, "context panel must have an id");
+      assert.equal(await toggle.getAttribute("aria-controls"), panelId);
+      assert.equal(await drawer.getAttribute("role"), "dialog");
+      assert.equal(await drawer.getAttribute("data-placement"), phone ? "sheet" : "popover");
+
+      // Immediate visibility: attached doc and controls are visible without a second nested expand button.
+      const shelf = drawer.getByRole("region", { name: "Context", exact: true });
+      assert.equal(await shelf.locator("button.conf-slate-toggle").count(), 0, "nested Context toggle must be hidden inside the panel");
+      await shelf.getByRole("listitem", { name: "Architecture brief", exact: true }).waitFor();
+      await shelf.getByTestId("conf-doc-cost").waitFor();
+      await shelf.getByText("Docs are sent to every model's provider", { exact: false }).waitFor();
+
+      // Zero layout shift on Outcome, Relay Chat, and rounds when Context opens.
+      const relayOpen = await relay.boundingBox();
+      const slateOpen = await slate.boundingBox();
+      const roundOpen = await shell.getByTestId("conf-round").first().boundingBox();
+      assert.equal(Math.round(relayOpen.y), Math.round(relayBefore.y), "Relay top must not shift");
+      assert.equal(Math.round(relayOpen.height), Math.round(relayBefore.height), "Relay height must not shift");
+      assert.equal(Math.round(slateOpen.y), Math.round(slateBefore.y), "Outcome top must not shift");
+      assert.equal(Math.round(roundOpen.y), Math.round(roundBefore.y), "Round top must not shift");
+
+      // Viewport placement & bounds.
+      const toggleBox = await toggle.boundingBox();
+      const drawerBox = await drawer.boundingBox();
+      const vp = page.viewportSize();
+      assert.ok(drawerBox.x >= 0 && drawerBox.x + drawerBox.width <= vp.width + 0.5, "drawer must stay within viewport width");
+      assert.ok(drawerBox.y >= 0 && drawerBox.y + drawerBox.height <= vp.height + 0.5, "drawer must stay within viewport height");
+      if (phone) {
+        await shell.getByTestId("conf-context-backdrop").waitFor();
+        assert.ok(Math.abs((drawerBox.y + drawerBox.height) - vp.height) <= 1, "sheet must anchor to bottom edge");
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no horizontal overflow on phone");
+      } else {
+        assert.equal(await shell.getByTestId("conf-context-backdrop").count(), 0);
+        assert.ok(drawerBox.y >= toggleBox.y + toggleBox.height - 1, "desktop panel must anchor below toggle");
+        const expectedX = Math.max(12, Math.min(toggleBox.x, vp.width - drawerBox.width - 12));
+        assert.ok(
+          Math.abs(drawerBox.x - expectedX) <= 2,
+          `desktop panel x (${drawerBox.x}) must match clamped toggle anchor (${expectedX})`,
+        );
+      }
+
+      // Preview screenshot hook (when VS_TEST_CONF_CONTEXT_SHOTS is set).
+      if (process.env.VS_TEST_CONF_CONTEXT_SHOTS) {
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: join(process.env.VS_TEST_CONF_CONTEXT_SHOTS, phone ? "context-sheet-390x844.png" : "context-popover-1280x800.png") });
+      }
+
+      // Add, rename, toggle enabled, pin every round, and remove inside the panel/sheet.
+      await shelf.getByLabel("Document name").fill("Notes");
+      await shelf.getByLabel("Document text").fill("Extra context paragraph. ".repeat(10));
+      await shelf.getByRole("button", { name: "Add doc" }).click();
+      const notesRow = shelf.getByRole("listitem", { name: "Notes", exact: true });
+      await notesRow.waitFor();
+      await notesRow.getByRole("button", { name: "Rename" }).click();
+      await notesRow.getByLabel("New document name").fill("Notes v2");
+      await notesRow.getByRole("button", { name: "Save name" }).click();
+      const renamedRow = shelf.getByRole("listitem", { name: "Notes v2", exact: true });
+      await renamedRow.waitFor();
+      const pinBtn = renamedRow.getByRole("button", { name: "Send every round" });
+      await pinBtn.click();
+      await renamedRow.getByText("Every round · ", { exact: false }).waitFor();
+      assert.equal(await pinBtn.getAttribute("aria-pressed"), "true");
+      const enabledBtn = renamedRow.getByRole("button", { name: "Enabled" });
+      await enabledBtn.click();
+      await renamedRow.getByText("Off · ", { exact: false }).waitFor();
+      assert.equal(await enabledBtn.getAttribute("aria-pressed"), "false");
+      await enabledBtn.click();
+      await renamedRow.getByText("Every round · ", { exact: false }).waitFor();
+      assert.equal(await enabledBtn.getAttribute("aria-pressed"), "true");
+
+      // Internal vertical scroll when list grows tall.
+      for (let i = 0; i < 6; i += 1) {
+        await fixture.service.changeDoc(created.id, { input: { name: `Extra ${i + 1}`, text: `Doc ${i + 1} body `.repeat(20) } });
+      }
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await toggle.click();
+      await drawer.waitFor();
+      const bodyScroll = await drawer.locator(".conf-mock-context-body").evaluate(el => ({
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        overflowY: getComputedStyle(el).overflowY,
+      }));
+      assert.equal(bodyScroll.overflowY, "auto");
+      assert.ok(bodyScroll.scrollHeight > bodyScroll.clientHeight, "long doc list must scroll inside the panel body");
+
+      // Remove one doc.
+      const extraRow = drawer.getByRole("listitem", { name: "Extra 6", exact: true });
+      await extraRow.getByRole("button", { name: "Remove" }).click();
+      await extraRow.waitFor({ state: "hidden" });
+
+      // Close via Close button -> focus restored to toggle.
+      await drawer.getByTestId("conf-context-close").click();
+      assert.equal(await drawer.count(), 0);
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "Close button must restore focus to toggle");
+
+      // Close via Escape -> focus restored to toggle.
+      await toggle.click();
+      await drawer.waitFor();
+      await page.keyboard.press("Escape");
+      assert.equal(await drawer.count(), 0);
+      assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "Escape must restore focus to toggle");
+
+      // Close via backdrop (phone) or click-outside (desktop) -> focus restored to toggle.
+      await toggle.click();
+      await drawer.waitFor();
+      if (phone) {
+        // M1: phone sheet is aria-modal="true" and must trap Tab / Shift+Tab inside the drawer.
+        const closeBtn = drawer.getByTestId("conf-context-close");
+        await closeBtn.focus();
+        let sawWrapToFirst = false;
+        const seen = new Set();
+        for (let step = 0; step < 80; step += 1) {
+          await page.keyboard.press("Tab");
+          const state = await drawer.evaluate(el => {
+            const active = document.activeElement;
+            return {
+              inside: active instanceof Node && el.contains(active),
+              tag: active?.tagName ?? "",
+              text: (active?.getAttribute("aria-label") || active?.textContent || "").trim().slice(0, 40),
+              isClose: active?.getAttribute("data-testid") === "conf-context-close",
+            };
+          });
+          assert.equal(state.inside, true, `Tab step ${step + 1} escaped phone Context sheet to <${state.tag}> "${state.text}"`);
+          if (state.isClose && seen.size > 1) {
+            sawWrapToFirst = true;
+            break;
+          }
+          seen.add(`${state.tag}:${state.text}`);
+        }
+        assert.equal(sawWrapToFirst, true, "repeated Tab in phone Context sheet must wrap back to first control");
+        await closeBtn.focus();
+        await page.keyboard.press("Shift+Tab");
+        const shiftWrapped = await drawer.evaluate(el => {
+          const active = document.activeElement;
+          return {
+            inside: active instanceof Node && el.contains(active),
+            isClose: active?.getAttribute("data-testid") === "conf-context-close",
+          };
+        });
+        assert.equal(shiftWrapped.inside, true, "Shift+Tab from first control must stay inside phone Context sheet");
+        assert.equal(shiftWrapped.isClose, false, "Shift+Tab from first control must wrap to last control inside sheet");
+        await shell.getByTestId("conf-context-backdrop").click({ position: { x: 12, y: 12 } });
+      } else {
+        await page.mouse.click(vp.width - 20, vp.height - 80);
+        await page.waitForTimeout(50);
+      }
+      assert.equal(await drawer.count(), 0);
+      assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
+
+      if (!phone) {
+        // M2: Escape closes ONLY the highest-priority overlay (Context before Make Inbox to-dos preview).
+        const toInboxBtn = shell.getByTestId("conf-to-inbox-btn");
+        await toInboxBtn.waitFor();
+        assert.equal(await toInboxBtn.isEnabled(), true, "Make Inbox to-dos button must be enabled with a completed round");
+        await toInboxBtn.click();
+        const preview = shell.getByTestId("conf-to-inbox-preview");
+        await preview.waitFor();
+        await toggle.click();
+        await drawer.waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await drawer.count(), 0, "first Escape must close Context");
+        assert.equal(await preview.count(), 1, "first Escape must leave Make Inbox to-dos preview open");
+        assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "first Escape must restore focus to Context toggle");
+        await page.keyboard.press("Escape");
+        assert.equal(await preview.count(), 0, "second Escape must close Make Inbox to-dos preview");
+        assert.equal(await toInboxBtn.evaluate(el => el === document.activeElement), true, "second Escape must restore focus to Make Inbox to-dos button");
+
+        // L1: on a very short viewport (1280×150), popover maxHeight clamps to viewport bounds (no 160px floor overflow).
+        await page.setViewportSize({ width: 1280, height: 150 });
+        await toggle.click();
+        await drawer.waitFor();
+        const shortBox = await drawer.boundingBox();
+        assert.ok(shortBox.y >= 11.5, `short viewport drawer y (${shortBox.y}) must be >= 12px margin`);
+        assert.ok(
+          shortBox.y + shortBox.height <= 150.5,
+          `short viewport drawer bottom (${shortBox.y + shortBox.height}) must fit inside 150px viewport`,
+        );
+        await page.keyboard.press("Escape");
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+
+      // Zero layout shift after close.
+      const relayAfter = await relay.boundingBox();
+      assert.equal(Math.round(relayAfter.y), Math.round(relayBefore.y), "Relay top must match after closing");
+      assert.equal(Math.round(relayAfter.height), Math.round(relayBefore.height), "Relay height must match after closing");
+
+      assert.deepEqual(errors, []);
+    } finally {
+      fixture.firstSeat.resolve();
+      await context.close();
+      await fixture.close();
+    }
+  });
+}

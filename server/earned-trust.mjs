@@ -6,8 +6,10 @@ import { closeSync, openSync, readFileSync, readdirSync, readSync } from "node:f
 import { basename, join, posix, resolve } from "node:path";
 import { Worker, parentPort, workerData } from "node:worker_threads";
 import { resolveProjectPath } from "./brief-path.mjs";
+import { readInboxCards } from "./inbox.mjs";
 import { classifyRisk, STAKES_VALUES } from "./risk-classifier.mjs";
 import { branchWriterRuns, familyModelKeyOf, reviewBranchesOf, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS } from "./review-writer.mjs";
+import { clearConfigWarning, recordConfigWarning } from "./user-settings.mjs";
 import { entryVerdict, isDocsTarget, isReviewerAgent, parseVerdictLine, reviewVerdict } from "./verdict.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 
@@ -38,7 +40,14 @@ export async function readEarnedTrust(home, { fresh = false } = {}) {
         resolveScan(snapshot());
         void worker.terminate();
       }, 120_000);
-      worker.once("message", resolveScan);
+      worker.once("message", msg => {
+        if (msg?.warning && msg?.snapshot) {
+          recordConfigWarning(msg.warning.file, msg.warning.label, msg.warning.message);
+          resolveScan(msg.snapshot);
+          return;
+        }
+        resolveScan(msg);
+      });
       worker.once("error", () => resolveScan(snapshot()));
       worker.once("exit", () => {
         clearTimeout(timer);
@@ -46,8 +55,10 @@ export async function readEarnedTrust(home, { fresh = false } = {}) {
       });
     });
     inflight.set(home, scan.then(value => {
-      if (value.asOf) recent = { home, value, until: Date.now() + 60_000 };
-      else if (recent?.home === home) recent = undefined;
+      if (value.asOf) {
+        clearConfigWarning(join(home, "inbox.json"));
+        recent = { home, value, until: Date.now() + 60_000 };
+      } else if (recent?.home === home) recent = undefined;
       return value;
     }).finally(() => inflight.delete(home)));
   }
@@ -409,7 +420,9 @@ function evidence(unit, repository, attest) {
 // origin references in the inbox to an original unit, branch or commit.
 // The ledger supplies merge SHA aliases only, never PASS or streak evidence.
 function linkBugs(home, rows) {
-  const inbox = json(join(home, "inbox.json"), []);
+  // Missing inbox.json yields []. Damaged or unreadable inbox.json throws
+  // EINBOX_UNREADABLE so the scan fails closed instead of ignoring linked bugs.
+  const inbox = readInboxCards(home, { rewriteBom: false });
   if (!inbox.length) return;
   const merges = new Map();
   optional(() => {
@@ -421,7 +434,7 @@ function linkBugs(home, rows) {
     }
   });
   for (const bug of inbox) {
-    if (!bug.id) continue;
+    if (!bug?.id) continue;
     const links = [...String(bug.text ?? "").matchAll(/\b(?:bug-of|introduced by|caused by|regression (?:from|in))[:\s]+[^\w]*([\w./-]+)/gi)];
     for (const target of unique([bug.originUnitId, bug.originBranch, bug.originTip, ...links.map(m => m[1].replace(/\.$/, ""))])) {
       const hits = rows.filter(({ team, record: r, tips }) => {
@@ -520,4 +533,17 @@ function scan(home) {
   return snapshot(new Date().toISOString(), rows.map(row => row.record), replay(rows));
 }
 
-if (parentPort && workerData?.earnedTrustHome) parentPort.postMessage(scan(workerData.earnedTrustHome));
+if (parentPort && workerData?.earnedTrustHome) {
+  try {
+    parentPort.postMessage(scan(workerData.earnedTrustHome));
+  } catch (err) {
+    if (err?.code === "EINBOX_UNREADABLE") {
+      parentPort.postMessage({
+        snapshot: snapshot(),
+        warning: { file: join(workerData.earnedTrustHome, "inbox.json"), label: "inbox.json", message: err.message },
+      });
+    } else {
+      throw err;
+    }
+  }
+}

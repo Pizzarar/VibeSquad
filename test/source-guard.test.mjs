@@ -16,7 +16,7 @@ import { gitArgvViolation, isScratchRepo } from '../runner/git-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { codexHookDecision } from '../runner/codex-hook.mjs';
 import { agyHookDecision } from '../runner/agy-hook.mjs';
-import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal, workerToolRefusal } from '../runner/source-guard.mjs';
+import { grokLeadToolRefusal, sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal, workerToolRefusal } from '../runner/source-guard.mjs';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'vs-source-')));
 const main = join(root, 'main repo');
@@ -252,6 +252,19 @@ test('B1 direct edits, patches, shell composition, destination checkout and merg
     { tool_name: 'apply_patch', tool_input: { input: '*** Move to: src/x' } }]) {
     assert.match(sourceToolRefusal(tool, main), /R17/);
     assert.equal(sourceToolRefusal(tool, linked), null);
+  }
+  if (posix) {
+    const safeNote = join(linked, 'note.txt');
+    const spaceLink = join(linked, 'note.txt ');
+    const leadLink = join(linked, ' note.txt');
+    writeFileSync(safeNote, 'ok');
+    symlinkSync(join(main, 'src/a'), spaceLink);
+    symlinkSync(join(main, 'src/a'), leadLink);
+    assert.match(grokLeadToolRefusal({ kind: 'move', rawInput: { source: safeNote, destination: spaceLink } }, linked) ?? '', /R17/);
+    assert.match(grokLeadToolRefusal({ kind: 'move', rawInput: { source: safeNote, destination: ' note.txt' } }, linked) ?? '', /R17/);
+    assert.match(sourceToolRefusal({ tool_name: 'apply_patch', tool_input: { input: `*** Update File: ${spaceLink}\n` } }, linked) ?? '', /R17/);
+    assert.equal(grokLeadToolRefusal({ kind: 'move', rawInput: { source: safeNote, destination: join(linked, 'note2.txt') } }, linked), null);
+    assert.equal(sourceToolRefusal({ tool_name: 'apply_patch', tool_input: { input: `*** Update File: ${safeNote}\r\n` } }, linked), null);
   }
 });
 

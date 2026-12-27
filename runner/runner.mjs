@@ -24,11 +24,12 @@ import { buildCacheEnv } from '../server/build-caches.mjs';
 import { isOwnerInputRow } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
+import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { liveQuotaUsage } from '../server/limits-read.mjs';
 import { normalizeProviderFamily, quotaWindowCaps } from '../server/provider-failover.mjs';
-import { customProviders, poolOfKey, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
+import { customProviders, poolOfKey, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, resolveUsageContextMax, splitThinkingSuffix } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -252,7 +253,7 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // fallback stood in for) and vs.route-override (an explicit provider/model pin) are written by the VS server (lead-handoff,
 // brainstorm, failover respawn, the spawn hook) and the owner UI. vs.route-override on a Lead may come only from the owner or the
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
-export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner'];
+export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner', LEAD_MODEL_PICK_LABEL];
 const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
@@ -276,7 +277,7 @@ const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-
 const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
-const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName']);
+const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL]);
 
 export function secretEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
@@ -784,9 +785,18 @@ export function providerFamily(provider) {
   return PROVIDERS[providerOfRouteName(String(id))]?.family ?? 'other';
 }
 
+// Project raw folded usage through the shared context-window resolver so runner and roster agree without baking registry defaults into fold-index.json.
+function projectUsage(u) {
+  if (!u || typeof u !== 'object') return u;
+  const contextMax = resolveUsageContextMax(u);
+  if (contextMax !== null) return u.contextMax === contextMax ? u : { ...u, contextMax };
+  // Preserve explicit non-positive contextMax (e.g. 0) so HTTP toAgent() stays suppressed instead of falling back.
+  return u;
+}
+
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: st.usage, lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -3565,9 +3575,10 @@ export class Runner {
     source = sanitizeSource(source);
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
+    const isLead = String(f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role ?? '').trim().toLowerCase() === 'lead';
     // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
     // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
-    if (model !== undefined && isLeadHydrogen(model) && (f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role) === 'lead') {
+    if (model !== undefined && isLeadHydrogen(model) && isLead) {
       if (!ownerPin) throw Object.assign(new Error(`a Lead runs ${model} only on an owner pin (the default Lead chain is Opus -> Sol -> Neon)`), { status: 403 });
       this.store.append(id, 'meta', { patch: { labels: { [LEAD_PIN_LABEL]: String(model).split('/').pop() } }, source });
     }
@@ -3619,6 +3630,12 @@ export class Runner {
         if (this.live.get(id) === e && this._parkable(e)) this._scheduleParkAfterTurn(id, e);
       });
       return { appliesFrom: 'next-turn', busy };
+    }
+    if (isLead && ownerPin && source !== 'profile-enforce' && patch.model !== undefined) {
+      const pick = patch.model.split('/').pop();
+      if (pick.startsWith('claude-')) {
+        this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: pick } }, source });
+      }
     }
     this.store.append(id, 'meta', { patch, source });
     if (handle) {

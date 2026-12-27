@@ -831,7 +831,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       setViewMode(isNarrow ? "list" : "map");
     }
   }, [stage.width, isNarrow]);
-  const showListView = skinOn && isNarrow && viewMode === "list" && !isFolderPickerStart && !pickingTarget;
+  const showListView = Boolean(graph) && skinOn && isNarrow && viewMode === "list" && !isFolderPickerStart && !pickingTarget;
   const allSwitchFolders = useMemo(() => [...new Set([
     ...rootFolders,
     ...(graph?.folders ?? []),
@@ -1268,7 +1268,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     }
   }
   const hideEmptyPhoneInspector = skinOn && isNarrow && !selectedNode && !selectedEdge && !draft
-    && (isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0));
+    && (!graph || isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0));
   const deadCount = counts.dead;
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
@@ -1602,11 +1602,11 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
                 </ul>
               </section>
             );
-          })() : showListView ? (
+          })() : showListView && graph ? (
             <section className="bp-list-view" aria-label="Blueprint list view">
               {!map.nodes.length ? (
                 <p className="bp-empty">
-                  {!data.nodes.length ? noMapReason(graph ?? emptyGraph)
+                  {!data.nodes.length ? noMapReason(graph)
                     : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
                     : "Nothing matches. Clear the search or pick Everything in Filters."}
                 </p>

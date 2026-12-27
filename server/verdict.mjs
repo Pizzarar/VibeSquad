@@ -44,8 +44,8 @@ export const EMPHASIS_CHARS = Object.freeze(["*", "_"]);
 const reEsc = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const BOLD_MARK = `(?:${EMPHASIS_CHARS.map((c) => reEsc(c + c)).join("|")})`;
 const BOLD = BOLD_MARK + "?";
-/** Any marker the FAIL-attempt check tolerates: a superset of BOLD_MARK (doubled first, so `**` is one marker). */
-const EMPH_MARK = `(?:${EMPHASIS_CHARS.map((c) => `${reEsc(c + c)}|${reEsc(c)}`).join("|")})`;
+/** Any marker the FAIL-attempt check tolerates: a superset of BOLD_MARK (up to 3 chars for bold-italic `***`/`___`). */
+const EMPH_MARK = `(?:${EMPHASIS_CHARS.map((c) => `${reEsc(c)}{1,3}`).join("|")})`;
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 // rn-41e0d915d4a8 M2: an optional marker owns the whitespace run after it (`(?:**[ \\t]*)?`), never `[ \\t]*(?:**)?[ \\t]*`, so
 // each whitespace run is consumed once and a long near-miss line cannot backtrack polynomially. Callers put `[ \\t]*` first.
@@ -101,14 +101,22 @@ const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 /** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
 const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 // rn-f1a71bf4c7cd M1: FAIL may run straight into a closing marker (`__FAIL__`): a marker, not a word character, ends the word.
-const FAIL_END = `(?:${EMPH_MARK}(?![A-Za-z0-9_])|(?![A-Za-z0-9_]))`;
-const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefix(EMPH_MARK) + "FAIL" + FAIL_END, "i");
+// idea-3848 (Solid498 M1/L1): only the fixed lowercase English compounds (`-closed`, `-safe`, `-open`, `-fast`, `-soft`,
+// `-over`, `-back`) exempt a hyphenated Fail-* prose/heading from being a FAIL attempt, so `FAIL-high: ...`, `FAIL-H/M/L`,
+// and `FAIL-Closed: ...` still block. Consume 1–3 emphasis chars atomically (`{1,3}(?!...)`) so `**FAIL**-closed` and
+// `***FAIL***-closed` cannot backtrack and leave a trailing `*` as the word boundary.
+const EMPH_MARK_ATOMIC = `(?:${EMPHASIS_CHARS.map((c) => { const e = reEsc(c); return `${e}{1,3}(?!${e})`; }).join("|")})`;
+const FAIL_COMPOUND_RE = "-(?:closed|safe|open|fast|soft|over|back)(?![A-Za-z0-9_])";
+const NOT_WORD_OR_HYPHEN_COMPOUND = `(?![A-Za-z0-9_]|${FAIL_COMPOUND_RE})`;
+const FAIL_END = `(?:${EMPH_MARK_ATOMIC}${NOT_WORD_OR_HYPHEN_COMPOUND}|(?!${EMPH_MARK})${NOT_WORD_OR_HYPHEN_COMPOUND})`;
+const verdictPrefixCi = (mark) => `(?:${mark}[ \\t]*)?(?:${ci("verdict")}[ \\t]*:[ \\t]*(?:${mark}[ \\t]*)?)?`;
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefixCi(EMPH_MARK) + ci("fail") + FAIL_END);
 // idea-3627/3558: behind a markdown lead (LEAD_SRC, non-empty) a FAIL is an attempt when it is verdict-shaped: after a
 // `VERDICT:` label, or followed by counts, a key=value count, a letter severity and sha, a sha, or nothing. A findings
 // bullet such as `- fail-closed when ...` stays prose.
 const LEAD_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*(?=[-*+#\\d])" + LEAD_SRC + `(?:${EMPH_MARK}[ \\t]*)?` +
-  `(?:verdict[ \\t]*:[ \\t]*(?:${EMPH_MARK}[ \\t]*)?FAIL${FAIL_END}|FAIL(?:${EMPH_MARK})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)` +
-  `(?:\\d+\\/\\d|[a-z]+=\\d|[HML][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b)|FAIL(?:${EMPH_MARK})?[ \\t]*[.!]?[ \\t]*$)`, "i");
+  `(?:${ci("verdict")}[ \\t]*:[ \\t]*(?:${EMPH_MARK}[ \\t]*)?${ci("fail")}${FAIL_END}|${ci("fail")}(?:${EMPH_MARK})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)` +
+  `(?:\\d+\\/\\d|[A-Za-z]+=\\d|[HhMmLl][ \\t]+[0-9a-fA-F]{7}|[0-9a-fA-F]{7,}\\b)|${ci("fail")}(?:${EMPH_MARK})?[ \\t]*[.!]?[ \\t]*$)`);
 // idea-3710: a leading PASS/FAIL word label before a nested verdict (`PASS: Verdict: FAIL 0/1/0 <sha>`).
 // Solid91/118 M1: closing emphasis may sit after the colon/dash (`**PASS:** Verdict: FAIL 0/1/0 <sha>`); match the opening marker
 // via `\1` so `PASS: **Verdict: FAIL 0/1/0 <sha>**` keeps its balanced inner bold.
@@ -436,7 +444,7 @@ function scanVerdicts(text) {
 }
 
 /** The legacy uppercase failure words (agent-duties' archive sweep and watch-sets' coverage check used this alone). */
-const FAILURE_WORD_RE = /\b(?:FAIL(?:ED)?|NO-VERDICT)\b/;
+const FAILURE_WORD_RE = new RegExp(`\\b(?:FAIL(?:ED)?|NO-VERDICT)${FAIL_END}`);
 /** rn-f1a71bf4c7cd L1: a report that names a failure, for the archive sweep and watch coverage: the uppercase FAIL / FAILED /
  * NO-VERDICT word anywhere, or any line the gate reads as a FAIL (a parsed FAIL, a lowercase or garbled compact FAIL, an
  * emphasis-wrapped FAIL, a PASS reporting crit/major findings), also after an `UNVERIFIED (...):` digest prefix. */

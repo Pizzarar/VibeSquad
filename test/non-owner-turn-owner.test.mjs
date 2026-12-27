@@ -579,15 +579,25 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     kickNow += 20 * 60_000;
     await kick.tick();
 
-    // 4. server/compact-step.mjs
+    // 4. server/compact-step.mjs (include role: "lead" so updateLabelsIf precondition matches the runner agent)
     const compactor = createCompactor({
       runner: backend,
       log: () => {},
       timeoutMs: 200,
     });
-    await compactor.run({ id: leadId, provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "bug-chaser" } });
+    const compactRes = await compactor.run({
+      id: leadId,
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" },
+    });
+    assert.notEqual(compactRes.outcome, "skipped", `compact-step skipped unexpectedly: ${compactRes.reason}`);
 
     // 5. server/token-watch.mjs (Buddy 150k compaction sends /compact with serverPing: true; no 80k warning after r5 H3)
+    // Pass a short-timeout compactor: idea-3849 removed the lead compaction life cap (Infinity), and
+    // step 4 stamps vs.compacted-at on leadId (0 tokens), which token-watch's roster replay re-arms in
+    // memory. Without a short timeoutMs, step 6's evaluateLead would wait COMPACT_TIMEOUT_MS (240s) for
+    // a compacted boundary fakeAdapter never emits before falling through to lead-handoff.
     const tw = startTokenWatcher({
       runner: backend,
       rootDir: root,

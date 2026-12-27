@@ -105,6 +105,7 @@ export type VaultStaleMark = {
   newText: string | null;
   reason: "text-changed" | "row-missing" | "ambiguous" | "edit-needs-look";
   sourceBranch?: string;
+  contentHash?: string;
 };
 
 export type VaultStatus = {
@@ -605,15 +606,17 @@ export function StorybookVault({
     [ready, unchecked],
   );
 
-  const pickedApplyCount = useMemo(() => {
-    let n = 0;
+  const { pickedApplyCount, pickedKeepGameCount } = useMemo(() => {
+    let applyN = 0;
+    let keepN = 0;
     for (const c of conflicts) {
       const p = picks[c.id];
       if (!p) continue;
-      if (c.kind === "duplicate" && "source" in p) n++;
-      if (c.kind === "three_way" && "action" in p && p.action === "keep-mine") n++;
+      if (c.kind === "duplicate" && "source" in p) applyN++;
+      if (c.kind === "three_way" && "action" in p && p.action === "keep-mine") applyN++;
+      if (c.kind === "three_way" && "action" in p && p.action === "keep-game") keepN++;
     }
-    return n;
+    return { pickedApplyCount: applyN, pickedKeepGameCount: keepN };
   }, [conflicts, picks]);
 
   const unpickedConflictCount = useMemo(
@@ -621,8 +624,8 @@ export function StorybookVault({
     [conflicts, picks],
   );
 
-  const totalToApply = selectedReadyIds.length + pickedApplyCount;
-  const totalAvailable = ready.length + pickedApplyCount;
+  const totalToApply = selectedReadyIds.length + pickedApplyCount + pickedKeepGameCount;
+  const totalAvailable = ready.length + pickedApplyCount + pickedKeepGameCount;
   const hasAnything = ready.length > 0 || conflicts.length > 0 || seen.length > 0 || staleMarks.length > 0;
 
   const toggleReady = (id: string) => {
@@ -720,11 +723,17 @@ export function StorybookVault({
         lastShownReady: {},
         lastShownConflicts: {},
       }));
-      const count = Number(r.body?.appliedCount ?? totalToApply);
+      const count = Number(r.body?.appliedCount ?? 0);
+      const settledCount = Number(r.body?.settledCount ?? 0);
       const branch = typeof r.body?.branch === "string" ? r.body.branch : null;
+      const okText = count > 0 && settledCount > 0
+        ? `Saved ${count} change${count === 1 ? "" : "s"} for review and kept ${settledCount} game line${settledCount === 1 ? "" : "s"}. Not in the main game yet.`
+        : count === 0 && settledCount > 0
+          ? `Saved ${settledCount} choice${settledCount === 1 ? "" : "s"}. Kept what the game says now.`
+          : `Saved ${count || totalToApply} change${(count || totalToApply) === 1 ? "" : "s"} for review. Not in the main game yet.`;
       setMessage({
         kind: "ok",
-        text: `Saved ${count} change${count === 1 ? "" : "s"} for review. Not in the main game yet.`,
+        text: okText,
         branch,
       });
       onAfterMutate?.();
@@ -781,7 +790,7 @@ export function StorybookVault({
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sourceBranch: sb, key: m.key }),
+          body: JSON.stringify(m.contentHash ? { sourceBranch: sb, key: m.key, contentHash: m.contentHash } : { sourceBranch: sb, key: m.key }),
         },
         VAULT_WRITE_TIMEOUT_MS,
       );
@@ -824,6 +833,9 @@ export function StorybookVault({
 
   const applyButtonLabel = (() => {
     if (busy === "apply") return "Applying…";
+    if (selectedReadyIds.length + pickedApplyCount === 0 && pickedKeepGameCount > 0) {
+      return `Save ${pickedKeepGameCount} choice${pickedKeepGameCount === 1 ? "" : "s"}`;
+    }
     if (ready.length > 1 || (ready.length > 0 && selectedReadyIds.length < ready.length)) {
       return `Apply ${totalToApply} of ${totalAvailable}`;
     }
@@ -898,6 +910,16 @@ export function StorybookVault({
                 {showErrorDetails ? "Hide details" : "Details"}
               </button>
             )}
+          </div>
+        )}
+
+        {!unreachable && status?.warnings && status.warnings.length > 0 && (
+          <div className="sb-vault-banner sb-vault-banner-warn" role="status" data-testid="sb-vault-warnings">
+            <div className="sb-vault-banner-text">
+              {status.warnings.map((w, idx) => (
+                <div key={idx}>{w}</div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1168,7 +1190,7 @@ export function StorybookVault({
                     >
                       <div className="sb-vault-row-label">
                         <span>{c.label}</span>
-                        <span className="sb-vault-row-tag">also changed in game</span>
+                        <span className="sb-vault-row-tag">Both changed</span>
                         {changedMark && (
                           <span
                             className="sb-vault-row-tag sb-vault-row-tag-warn"
@@ -1178,6 +1200,7 @@ export function StorybookVault({
                           </span>
                         )}
                       </div>
+                      <div className="sb-vault-file">You and the game both changed this line. Pick which version to use.</div>
                       <div className="sb-vault-options">
                         <label className={`sb-vault-option${mineSelected ? " sb-vault-option-selected" : ""}`}>
                           <input
@@ -1195,7 +1218,8 @@ export function StorybookVault({
                             }
                           />
                           <span className="sb-vault-option-body">
-                            <span className="sb-vault-option-head">Keep yours ({c.relPath})</span>
+                            <span className="sb-vault-option-head">Use your note ({c.relPath})</span>
+                            <span className="sb-vault-file">Replaces the game&apos;s line with your note.</span>
                             <span className="sb-vault-new">{c.text}</span>
                           </span>
                         </label>
@@ -1215,7 +1239,8 @@ export function StorybookVault({
                             }
                           />
                           <span className="sb-vault-option-body">
-                            <span className="sb-vault-option-head">Keep game text</span>
+                            <span className="sb-vault-option-head">Keep what the game says now</span>
+                            <span className="sb-vault-file">Leaves the game as it is. Your note isn&apos;t applied.</span>
                             <span className="sb-vault-new">{c.liveText}</span>
                           </span>
                         </label>

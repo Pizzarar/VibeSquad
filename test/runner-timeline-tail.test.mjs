@@ -529,3 +529,120 @@ test('idea-3196: same-turn duplicate open tool call ids pair results FIFO withou
     assert.equal(calls[1].seqEnd, lateSeq);
   }
 });
+
+test('Solid327 L1: turn_done while status queued is not a clean window boundary', async () => {
+  // Case A: status: queued is inside the initial 400-event tail window before turn_done, with an earlier error before the window.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'old', owner: true });
+    add('output', { text: 'old reply' });
+    add('turn_done');
+    add('input', { text: 'owner q', owner: true });
+    add('error', { message: 'boom' }); // sits before the 400-event tail window; makes untagged parked NOT owed
+    const startSeq = ev.length;
+    add('status', { status: 'queued' });
+    add('turn_done');
+    add('input', { text: 'agent q', senderId: 'rn-agent-x' });
+    add('status', { status: 'parked' }); // untagged parked
+    while (ev.length < startSeq + 397) add('tool', { phase: 'call', id: `q${ev.length}`, name: 'x' });
+    add('output', { text: 'reply after park' });
+    add('turn_done');
+
+    const b = backendFor(ev);
+    const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 2 });
+    assert.deepEqual(got, full(ev, 2));
+    assert.ok(b.calls.length > 1, 'must regrow past turn_done while queued');
+  }
+  // Case B: status: queued sits just before the 400-event tail window; window starts at turn_done followed by untagged parked.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'old', owner: true });
+    add('output', { text: 'old reply' });
+    add('turn_done');
+    add('input', { text: 'owner q', owner: true });
+    add('status', { status: 'queued' }); // sits just before the 400-event tail window
+    const startSeq = ev.length;
+    add('turn_done');
+    add('input', { text: 'agent q', senderId: 'rn-agent-x' });
+    add('status', { status: 'parked' }); // untagged parked (owed in full fold because isQueued survived turn_done)
+    while (ev.length < startSeq + 397) add('tool', { phase: 'call', id: `r${ev.length}`, name: 'x' });
+    add('output', { text: 'owed reply' });
+    add('turn_done');
+
+    const b = backendFor(ev);
+    const got = await b.fetchAgentTimeline('a', { direction: 'tail', limit: 2 });
+    const reply = got.entries.find((e) => e.item.text === 'owed reply');
+    assert.equal(reply?.turnOwner, 'rn-agent-x');
+    assert.deepEqual(got, full(ev, 2));
+    assert.ok(b.calls.length > 1, 'must regrow when pre-window queued could make untagged park owed');
+  }
+});
+
+test('Solid327 L2: owed park clears tool pairing state so a new process call receives its own result', () => {
+  // Single open call before owed park, then same id after owed park: result lands on the new call.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'dead-proc-call' });
+    add('status', { status: 'parked', queued: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'new-proc-call' });
+    add('tool', { phase: 'result', id: 'dup', status: 'completed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].item.name, 'dead-proc-call');
+    assert.equal(calls[0].item.status, 'running');
+    assert.equal(calls[1].item.name, 'new-proc-call');
+    assert.equal(calls[1].item.status, 'completed');
+  }
+  // Pre-existing collision queue before owed park is also cleared.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'dead-1' });
+    add('tool', { phase: 'call', id: 'dup', name: 'dead-2' });
+    add('status', { status: 'parked', queued: true });
+    add('tool', { phase: 'call', id: 'dup', name: 'alive' });
+    add('tool', { phase: 'result', id: 'dup', status: 'completed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].item.status, 'running');
+    assert.equal(calls[1].item.status, 'running');
+    assert.equal(calls[2].item.name, 'alive');
+    assert.equal(calls[2].item.status, 'completed');
+  }
+});
+
+test('Solid327 L3: repeated terminal update on a finished tool call does not overwrite its status or error', () => {
+  // Completed call followed by a stray failed update stays completed without an error.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'c1', name: 'run' });
+    add('tool', { phase: 'result', id: 'c1', status: 'completed' });
+    const dupSeq = ev.length;
+    add('tool', { phase: 'update', id: 'c1', status: 'failed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].item.status, 'completed');
+    assert.equal(calls[0].item.error, undefined);
+    assert.equal(calls[0].seqEnd, dupSeq);
+  }
+  // Failed call followed by a stray completed update stays failed with its error intact.
+  {
+    const { ev, add } = mk();
+    add('input', { text: 'q', owner: true });
+    add('tool', { phase: 'call', id: 'c2', name: 'run' });
+    add('tool', { phase: 'update', id: 'c2', status: 'failed' });
+    const dupSeq = ev.length;
+    add('tool', { phase: 'update', id: 'c2', status: 'completed' });
+    add('turn_done');
+    const calls = toTimeline(ev).filter((e) => e.item.type === 'tool_call');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].item.status, 'failed');
+    assert.equal(calls[0].item.error, 'tool failed');
+    assert.equal(calls[0].seqEnd, dupSeq);
+  }
+});

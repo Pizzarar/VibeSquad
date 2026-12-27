@@ -727,6 +727,8 @@ function foldEvent(st, ev) {
       st.curTurnDispatched = true;
     }
   } else if (ev.type === "usage") {
+    // Window-only re-emission from Claude result.modelUsage repeats the latest breakdown for fold projection; never double-count it.
+    if (ev.windowOnly === true) return;
     // Adapter usage events (claude: per-call input/output tokens). ACP's contextTokens is a running size, not a delta: ignored.
     const inT = tokenCount(ev.inputTokens);
     const outT = tokenCount(ev.outputTokens);

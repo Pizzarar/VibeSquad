@@ -69,7 +69,7 @@ export function useGrantKeyGuard() {
   };
 }
 
-export function PhoneActionConfirmation({ title, label, children, disabled, onConfirm, onCancel, cancelRef }: {
+export function PhoneActionConfirmation({ title, label, children, disabled, onConfirm, onCancel, cancelRef, onSlideActiveChange }: {
   title: string;
   label: string;
   children: ReactNode;
@@ -77,6 +77,7 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
   onConfirm: () => void;
   onCancel: () => void;
   cancelRef: Ref<HTMLButtonElement>;
+  onSlideActiveChange?: (active: boolean) => void;
 }) {
   const heading = useId();
   const track = useRef<HTMLDivElement>(null);
@@ -87,10 +88,27 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
   disabledRef.current = disabled;
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
+  const onSlideActiveChangeRef = useRef(onSlideActiveChange);
+  onSlideActiveChangeRef.current = onSlideActiveChange;
   usePhoneBackLayer(true, () => {
     if (disabledRef.current) return false;
     onCancelRef.current();
   });
+
+  useEffect(() => {
+    if (disabled && drag.current) {
+      drag.current = null;
+      setOffset(0);
+      onSlideActiveChangeRef.current?.(false);
+    }
+  }, [disabled]);
+
+  useEffect(() => () => {
+    if (drag.current) {
+      drag.current = null;
+      onSlideActiveChangeRef.current?.(false);
+    }
+  }, []);
 
   const start = (event: PointerEvent<HTMLSpanElement>) => {
     if (disabled || drag.current || !event.isPrimary || event.button !== 0 || !track.current) return;
@@ -98,6 +116,7 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
     if (travel <= 0) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { id: event.pointerId, start: event.clientX, travel };
+    onSlideActiveChangeRef.current?.(true);
   };
 
   const move = (event: PointerEvent<HTMLSpanElement>) => {
@@ -111,6 +130,7 @@ export function PhoneActionConfirmation({ title, label, children, disabled, onCo
     if (!active || active.id !== event.pointerId) return;
     drag.current = null;
     setOffset(0);
+    onSlideActiveChangeRef.current?.(false);
     const progress = slideProgress(event.clientX - active.start, active.travel);
     if (shouldConfirmSlide(progress, event.type === "pointerup", disabled)) onConfirm();
   };

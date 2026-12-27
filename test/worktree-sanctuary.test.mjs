@@ -654,11 +654,16 @@ test("w27-l4: linkNodeModulesAsync and createManagedWorktreeAsync wait for the d
     assert.ok(ticks >= 5, `expected event loop to keep ticking during 200ms async lock wait, got ${ticks} ticks`);
     assert.ok(warnings.some((w) => /timed out|dependency lock/i.test(w)), JSON.stringify(warnings));
 
-    // 2. createManagedWorktreeAsync waits asynchronously and succeeds as soon as the lock is released mid-wait.
-    // Release only after the worktree checkout exists AND >= 5 separate 10ms timer turns have fired after it,
-    // so heavy CPU load cannot release the lock prematurely while a blocking lock wait still times out.
+    // 2. createManagedWorktreeAsync runs prepareManagedWorktreeCheckoutAsync and waits asynchronously on the lock,
+    // succeeding as soon as the lock is released mid-wait.
+    // Guard both phases:
+    // - prepare phase must yield to the event loop before `.git` is created (catches reverting prepare to sync
+    //   without relying on wall-clock timing under CPU load).
+    // - lock-wait phase releases only after the worktree checkout exists AND >= 5 separate 10ms timer turns have fired
+    //   after it, so heavy CPU load cannot release the lock prematurely while a blocking lock wait still times out.
     const expectedWtGit = join(resolveManagedWorktreePath(repo, "unit-l4-async", env), ".git");
     let wtCreatedSeen = false;
+    let preCreateImmediate = false;
     let postCreateTicks = 0;
     let released = false;
     const iv2 = setInterval(() => {
@@ -674,11 +679,19 @@ test("w27-l4: linkNodeModulesAsync and createManagedWorktreeAsync wait for the d
       }
     }, 10);
     let wt;
+    let imm;
     try {
-      wt = await createManagedWorktreeAsync(repo, "unit-l4-async", { env, lockDir, lockTimeoutMs: 5000, warn: () => {} });
+      const wtPromise = createManagedWorktreeAsync(repo, "unit-l4-async", { env, lockDir, lockTimeoutMs: 5000, warn: () => {} });
+      assert.equal(existsSync(expectedWtGit), false, "expected createManagedWorktreeAsync prepare step not to create .git synchronously");
+      imm = setImmediate(() => {
+        if (!existsSync(expectedWtGit)) preCreateImmediate = true;
+      });
+      wt = await wtPromise;
     } finally {
+      clearImmediate(imm);
       clearInterval(iv2);
     }
+    assert.equal(preCreateImmediate, true, "expected event loop to turn before createManagedWorktreeAsync created .git");
     assert.equal(released, true, `expected lock to stay held until >= 5 post-checkout ticks fired, got ${postCreateTicks}`);
     assert.equal(wt.nodeModules, "hardlinked");
     assert.ok(postCreateTicks >= 5, `expected event loop to tick while createManagedWorktreeAsync waited for lock, got ${postCreateTicks} ticks`);

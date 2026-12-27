@@ -47,6 +47,12 @@ const STATE_FILE = "vault-state.json";
 const CACHE_DIR = "vault-cache";
 const HISTORY_DIR = "vault-history";
 const STORY_TODO_RE = /^STORY-TODO:\s*/;
+const MAX_PENDING_APPLIED = 500;
+const MAX_LANDED_PICKAXE_COMMITS = 200;
+const MAX_COUNT_NEUTRAL_COMMITS = 50;
+const LANDED_PICKAXE_TIMEOUT_MS = 15_000;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
+const MISSING_OBJ_OR_PATH_RE = /does not exist in|exists on disk, but not in|bad object|not a valid object name|unknown revision|ambiguous argument|invalid object|does not point to a commit/i;
 
 const stripStoryTodo = (s) => normalizeBlockText(s).replace(STORY_TODO_RE, "");
 
@@ -416,10 +422,11 @@ async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date()
     branch: null, ref: null, sha: null, rowsById: new Map(), sheetText: null, reviewExists: false,
     fromWorktree: false, worktreePath: null, compareKind: "main", compareSummary: "Latest game",
     behindMain: 0, hasAppliedEdits: false, appliedFiles: [], staleMarks: [], carryMarkCount: 0,
-    sourceReviewBranch: null,
+    sourceReviewBranch: null, warnings: [],
   };
   if (!repoPath) return empty;
   const ses = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
+  const warnings = Array.isArray(ses.warnings) ? ses.warnings : [];
   const staleMarks = Array.isArray(ses.staleMarks) ? ses.staleMarks : [];
   const carryMarkCount = Number(ses.carryMarkCount ?? 0);
   const behindMain = Number(ses.behindMain ?? 0);
@@ -438,7 +445,7 @@ async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date()
         branch: ses.branch, ref: ses.branch, sha: head, rowsById: indexSheetById(sheetText), sheetText,
         reviewExists: true, fromWorktree: true, worktreePath: ses.path, compareKind,
         compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
-        behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+        behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch, warnings,
       };
     }
   }
@@ -453,7 +460,7 @@ async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date()
           branch: sourceReviewBranch, ref: sourceReviewBranch, sha, rowsById: indexSheetById(sheetText), sheetText,
           reviewExists: true, fromWorktree: false, worktreePath: null, compareKind,
           compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits, carryMarkCount, staleCount: staleMarks.length }),
-          behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch,
+          behindMain, hasAppliedEdits, appliedFiles, staleMarks, carryMarkCount, sourceReviewBranch, warnings,
         };
       }
     }
@@ -477,7 +484,7 @@ async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date()
       ...empty,
       branch: ses.branch, compareKind,
       compareSummary: buildCompareSummary({ compareKind, behindMain, hasAppliedEdits: false, carryMarkCount, staleCount: staleMarks.length }),
-      behindMain, staleMarks, carryMarkCount, sourceReviewBranch,
+      behindMain, staleMarks, carryMarkCount, sourceReviewBranch, warnings,
     };
   }
   const sheetText = await gitReadFile(repoPath, sha, SHEET);
@@ -498,6 +505,7 @@ async function readLiveReviewSheet(repoPath, { allowedGitRoots, now = new Date()
     staleMarks,
     carryMarkCount,
     sourceReviewBranch,
+    warnings,
   };
 }
 
@@ -510,6 +518,406 @@ function indexSheetById(sheetText) {
     if (id) map.set(id, r);
   }
   return map;
+}
+
+async function resolveMainCommitSha(repoPath) {
+  if (!repoPath) return null;
+  const def = await defaultBranch(repoPath);
+  const remoteRef = `origin/${def}`;
+  try {
+    return { ref: remoteRef, sha: await resolveRef(repoPath, remoteRef) };
+  } catch {
+    try {
+      return { ref: def, sha: await resolveRef(repoPath, def) };
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function readFileAtRefChecked(repoPath, sha, file) {
+  const r = await runGit(repoPath, ["show", `${sha}:${file}`]);
+  if (r.ok) return { ok: true, missing: false, text: r.out };
+  const missing = r.code === 128 && MISSING_OBJ_OR_PATH_RE.test(r.err || "");
+  return { ok: false, missing, text: null, err: r.err || `git show failed (${r.code ?? "error"})` };
+}
+
+async function readJsonFieldAtRefChecked(repoPath, sha, file, segs, jsonCache) {
+  const key = `${sha}\0${file}`;
+  let entry = jsonCache.get(key);
+  if (entry === undefined) {
+    const rawRes = await readFileAtRefChecked(repoPath, sha, file);
+    if (!rawRes.ok) {
+      if (!rawRes.missing) return { ok: false, reason: "git-error", value: null };
+      entry = { status: "missing" };
+    } else {
+      try {
+        entry = { status: "ok", parsed: JSON.parse(rawRes.text) };
+      } catch {
+        entry = { status: "parse" };
+      }
+    }
+    jsonCache.set(key, entry);
+  }
+  if (entry.status !== "ok") return { ok: false, reason: entry.status, value: null };
+  const found = getAtPath(entry.parsed, segs);
+  if (!found.ok || typeof found.value !== "string") return { ok: false, reason: "missing", value: null };
+  return { ok: true, reason: null, value: stripStoryTodo(found.value) };
+}
+
+function jsonEscapeVariants(text) {
+  const utf8 = JSON.stringify(text).slice(1, -1);
+  const ascii = utf8.replace(/[^\x00-\x7F]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  const out = [];
+  if (utf8) out.push(utf8);
+  if (ascii && ascii !== utf8) out.push(ascii);
+  return out;
+}
+
+async function isAncestorCommit(repoPath, ancestorSha, sha, ancestorCache) {
+  const k = `${ancestorSha}\0${sha}`;
+  if (ancestorCache.has(k)) return ancestorCache.get(k);
+  const r = await runGit(repoPath, ["merge-base", "--is-ancestor", ancestorSha, sha]);
+  const res = r.ok ? true : (r.code === 1 ? false : null);
+  if (res !== null) ancestorCache.set(k, res);
+  return res;
+}
+
+/**
+ * Determine whether `entry.text` landed in `mainSha` at `entry.file` / `entry.dataPath`.
+ * Returns `"landed"`, `"not_landed"`, or `"unknown"` (never guesses when a search can't finish).
+ * Uses `git log --first-parent -m -S` so there is no fixed commit-count cap.
+ */
+async function didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache, baseTextCache = null }) {
+  if (!entry || typeof entry.file !== "string" || !entry.file) return "not_landed";
+  if (!Array.isArray(entry.dataPath) || !entry.dataPath.length) return "not_landed";
+  if (typeof entry.text !== "string") return "not_landed";
+  if (entry.baseHash && entry.hash === entry.baseHash) return "not_landed";
+
+  const headField = await readJsonFieldAtRefChecked(repoPath, mainSha, entry.file, entry.dataPath, jsonCache);
+  if (headField.ok && headField.value === entry.text) return "landed";
+  if (!headField.ok && headField.reason === "git-error") return "unknown";
+
+  const baseSha = typeof entry.appliedMainSha === "string" && COMMIT_SHA_RE.test(entry.appliedMainSha)
+    ? entry.appliedMainSha
+    : null;
+  if (!baseSha) return "unknown";
+  if (baseSha === mainSha) return "not_landed";
+
+  // L2: Skip if already confirmed not landed at this exact mainSha; otherwise narrow range incrementally.
+  let searchBase = baseSha;
+  if (typeof entry.checkedMainSha === "string" && COMMIT_SHA_RE.test(entry.checkedMainSha)) {
+    if (entry.checkedMainSha === mainSha) return "not_landed";
+    const isAnc = await isAncestorCommit(repoPath, entry.checkedMainSha, mainSha, ancestorCache);
+    if (isAnc === true) searchBase = entry.checkedMainSha;
+  }
+
+  const needles = jsonEscapeVariants(entry.text);
+  let sawUnknown = false;
+  if (!needles.length) {
+    // Empty string cannot be passed to -S; use a bounded first-parent log check and return unknown if truncated.
+    const r = await runGit(repoPath, [
+      "log", "--first-parent", "-m", "--no-renames", `--max-count=${MAX_LANDED_PICKAXE_COMMITS}`,
+      "--format=%H", `${searchBase}..${mainSha}`, "--", entry.file,
+    ], { literalPathspecs: true, timeoutMs: LANDED_PICKAXE_TIMEOUT_MS });
+    if (!r.ok) return "unknown";
+    const commits = r.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s));
+    for (const cSha of commits) {
+      if (cSha === mainSha) continue;
+      const f = await readJsonFieldAtRefChecked(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
+      if (f.ok && f.value === entry.text) return "landed";
+      if (!f.ok && f.reason === "git-error") sawUnknown = true;
+    }
+    if (commits.length >= MAX_LANDED_PICKAXE_COMMITS) return "unknown";
+    return sawUnknown ? "unknown" : "not_landed";
+  }
+
+  const checkedCommits = new Set();
+  let sawPickaxeHit = false;
+  for (const needle of needles) {
+    const cacheKey = `${searchBase}\0${mainSha}\0${entry.file}\0${needle}`;
+    let commits = pickaxeCache.get(cacheKey);
+    if (commits === undefined) {
+      const r = await runGit(repoPath, [
+        "log", "--first-parent", "-m", "--no-renames", `--max-count=${MAX_LANDED_PICKAXE_COMMITS}`,
+        "--format=%H", `-S${needle}`, `${searchBase}..${mainSha}`, "--", entry.file,
+      ], { literalPathspecs: true, timeoutMs: LANDED_PICKAXE_TIMEOUT_MS });
+      if (!r.ok) {
+        sawUnknown = true;
+        continue;
+      }
+      commits = r.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s));
+      pickaxeCache.set(cacheKey, commits);
+    }
+    if (commits.length > 0) sawPickaxeHit = true;
+    for (const cSha of commits) {
+      if (cSha === mainSha) continue;
+      checkedCommits.add(cSha);
+      const f = await readJsonFieldAtRefChecked(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
+      if (f.ok && f.value === entry.text) return "landed";
+      if (!f.ok && f.reason === "git-error") sawUnknown = true;
+    }
+    if (commits.length >= MAX_LANDED_PICKAXE_COMMITS) {
+      sawUnknown = true;
+    }
+  }
+  if (sawUnknown) return "unknown";
+
+  // L2: A count-neutral move (added at this path while the same string was removed elsewhere in the file)
+  // is invisible to `git log -S`. It is only possible if the string already existed in the file at
+  // searchBase or appeared in a pickaxe hit above; when possible, run a small bounded log check.
+  let possibleCountNeutral = sawPickaxeHit;
+  if (!possibleCountNeutral) {
+    const baseKey = `${searchBase}\0${entry.file}`;
+    let baseRaw = baseTextCache?.get(baseKey);
+    if (baseRaw === undefined) {
+      baseRaw = await readFileAtRefChecked(repoPath, searchBase, entry.file);
+      baseTextCache?.set(baseKey, baseRaw);
+    }
+    if (!baseRaw.ok) {
+      if (!baseRaw.missing) return "unknown";
+    } else if (needles.some((n) => baseRaw.text.includes(n))) {
+      possibleCountNeutral = true;
+    }
+  }
+  if (!possibleCountNeutral) return "not_landed";
+
+  const scanRes = await runGit(repoPath, [
+    "log", "--first-parent", "-m", "--no-renames", `--max-count=${MAX_COUNT_NEUTRAL_COMMITS}`,
+    "--format=%H", `${searchBase}..${mainSha}`, "--", entry.file,
+  ], { literalPathspecs: true, timeoutMs: LANDED_PICKAXE_TIMEOUT_MS });
+  if (!scanRes.ok) return "unknown";
+  const scanCommits = scanRes.out.split("\n").map((s) => s.trim()).filter((s) => COMMIT_SHA_RE.test(s));
+  for (const cSha of scanCommits) {
+    if (cSha === mainSha || checkedCommits.has(cSha)) continue;
+    const f = await readJsonFieldAtRefChecked(repoPath, cSha, entry.file, entry.dataPath, jsonCache);
+    if (f.ok && f.value === entry.text) return "landed";
+    if (!f.ok && f.reason === "git-error") sawUnknown = true;
+  }
+  if (scanCommits.length >= MAX_COUNT_NEUTRAL_COMMITS) return "unknown";
+  return sawUnknown ? "unknown" : "not_landed";
+}
+
+function needsLegacyLastApplySeed(state) {
+  const la = state?.lastApply;
+  if (!la || !la.afterHead || !COMMIT_SHA_RE.test(la.afterHead) || la.undoneAt) return false;
+  if (!Array.isArray(la.appliedIds) || !la.appliedIds.length) return false;
+  if (state.legacyLastApplySeededFor === la.afterHead) return false;
+  const pending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+  if (pending.some((e) => e?.commit === la.afterHead)) return false;
+  return true;
+}
+
+/**
+ * M2: Seed pendingApplied once from a live-version `lastApply` record, reading exact text from `lastApply.afterHead`.
+ * Never guesses when the commit or its text cannot be read; retries later on transient git errors.
+ */
+async function seedLegacyLastApply(state, repoPath, mainSha) {
+  if (!needsLegacyLastApplySeed(state) || !mainSha || !state?.files) {
+    return { state, changed: false };
+  }
+  const la = state.lastApply;
+  const sheetRes = await readFileAtRefChecked(repoPath, la.afterHead, SHEET);
+  if (!sheetRes.ok) {
+    if (sheetRes.missing) {
+      return { state: { ...state, legacyLastApplySeededFor: la.afterHead }, changed: true };
+    }
+    return { state, changed: false };
+  }
+
+  let appliedMainSha = null;
+  if (typeof la.beforeHead === "string" && COMMIT_SHA_RE.test(la.beforeHead)) {
+    const mb = await runGit(repoPath, ["merge-base", la.beforeHead, mainSha]);
+    if (mb.ok && COMMIT_SHA_RE.test(mb.out.trim())) {
+      appliedMainSha = mb.out.trim();
+    } else if (mb.code === null) {
+      return { state, changed: false };
+    }
+  }
+  if (!appliedMainSha) {
+    const mb = await runGit(repoPath, ["merge-base", la.afterHead, mainSha]);
+    if (mb.ok && COMMIT_SHA_RE.test(mb.out.trim())) {
+      appliedMainSha = mb.out.trim();
+      if (appliedMainSha === la.afterHead) {
+        const p = await runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${la.afterHead}~1^{commit}`]);
+        if (p.ok && COMMIT_SHA_RE.test(p.out.trim())) appliedMainSha = p.out.trim();
+      }
+    } else if (mb.code === null) {
+      return { state, changed: false };
+    } else {
+      // Unrelated or unreadable history; record seeded so we don't retry forever and never guess.
+      return { state: { ...state, legacyLastApplySeededFor: la.afterHead }, changed: true };
+    }
+  }
+
+  const rowsById = indexSheetById(sheetRes.text);
+  const jsonCache = new Map();
+  const seeded = [];
+  for (const id of la.appliedIds) {
+    if (typeof id !== "string" || !id) continue;
+    const baseEntry = getBaselineBlock(state.files, id);
+    if (!baseEntry) continue;
+    const row = rowsById.get(baseEntry.block.targetId);
+    if (!row || row.source !== "data") continue;
+    let segs;
+    try {
+      segs = JSON.parse(row.data_path);
+      if (!Array.isArray(segs) || !segs.length) continue;
+    } catch {
+      continue;
+    }
+    const afterField = await readJsonFieldAtRefChecked(repoPath, la.afterHead, row.file, segs, jsonCache);
+    if (!afterField.ok) {
+      if (afterField.reason === "git-error") return { state, changed: false };
+      continue;
+    }
+    let baseHash = baseEntry.block.hash ?? hashBlockText(normalizeBlockText(baseEntry.block.text));
+    if (typeof la.beforeHead === "string" && COMMIT_SHA_RE.test(la.beforeHead)) {
+      const beforeField = await readJsonFieldAtRefChecked(repoPath, la.beforeHead, row.file, segs, jsonCache);
+      if (!beforeField.ok && beforeField.reason === "git-error") return { state, changed: false };
+      if (beforeField.ok) {
+        if (beforeField.value === afterField.value) continue; // this commit did not change this line
+        baseHash = hashBlockText(beforeField.value);
+      }
+    }
+    seeded.push({
+      id,
+      targetId: baseEntry.block.targetId,
+      relPath: baseEntry.rel,
+      file: row.file,
+      dataPath: segs,
+      text: afterField.value,
+      hash: hashBlockText(afterField.value),
+      baseHash,
+      branch: la.branch ?? null,
+      commit: la.afterHead,
+      appliedMainSha,
+      appliedAt: la.at ?? null,
+      seededFromLastApply: true,
+    });
+  }
+
+  const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+  const pendingApplied = [...prevPending, ...seeded].slice(-MAX_PENDING_APPLIED);
+  return {
+    state: {
+      ...state,
+      pendingApplied,
+      legacyLastApplySeededFor: la.afterHead,
+    },
+    changed: true,
+  };
+}
+
+/**
+ * Advance baseline text in VS's vault state for any previously applied line that has now landed in main.
+ * Only ever inspects main (`origin/<default>`, falling back to `<default>`), never a review branch,
+ * and never writes to the owner's vault. Older state files without `pendingApplied` keep working as-is.
+ */
+async function advanceLandedBaselines(state, repoPath, mainSha) {
+  const pending = Array.isArray(state?.pendingApplied) ? state.pendingApplied : [];
+  if (!pending.length || !mainSha || !state?.files) {
+    return { state, changed: false, landedCount: 0, droppedCount: 0, unknownCount: 0 };
+  }
+  const jsonCache = new Map();
+  const pickaxeCache = new Map();
+  const ancestorCache = new Map();
+  const baseTextCache = new Map();
+  const landedIndices = new Set();
+  const dropIndices = new Set();
+  const maxLandedIdxById = new Map();
+  let files = null;
+  let nextPending = null;
+  let landedCount = 0;
+  let droppedCount = 0;
+  let unknownCount = 0;
+  let metaChanged = false;
+
+  for (let i = 0; i < pending.length; i++) {
+    const entry = pending[i];
+    if (!entry || typeof entry.id !== "string" || !entry.id) {
+      dropIndices.add(i);
+      droppedCount++;
+      continue;
+    }
+    const baseEntryCheck = getBaselineBlock(files ?? state.files, entry.id);
+    if (!baseEntryCheck) {
+      // L2: safe drop — ID is no longer in the seeded baseline.
+      dropIndices.add(i);
+      droppedCount++;
+      continue;
+    }
+    const text = normalizeBlockText(entry.text);
+    const hash = typeof entry.hash === "string" && entry.hash ? entry.hash : hashBlockText(text);
+    if (baseEntryCheck.block.hash === hash) {
+      // L2: safe drop — baseline already holds this exact applied text.
+      dropIndices.add(i);
+      droppedCount++;
+      continue;
+    }
+
+    const result = await didTextLandInMain(repoPath, mainSha, entry, { jsonCache, pickaxeCache, ancestorCache, baseTextCache });
+    if (result === "unknown") {
+      unknownCount++;
+      continue;
+    }
+    if (result !== "landed") {
+      // L2: cache negative result at mainSha so subsequent reads on the same main do zero git calls.
+      if (entry.checkedMainSha !== mainSha) {
+        if (!nextPending) nextPending = pending.map((e) => (e ? { ...e } : e));
+        nextPending[i].checkedMainSha = mainSha;
+        metaChanged = true;
+      }
+      continue;
+    }
+
+    if (!files) {
+      files = structuredClone(state.files);
+    }
+    const baseEntry = getBaselineBlock(files, entry.id);
+    if (baseEntry) {
+      files[baseEntry.rel].blocks[entry.id] = {
+        ...baseEntry.block,
+        text,
+        hash,
+      };
+      // Clear whole-file fast-path hash so computeVaultDiff always checks blocks for this file.
+      files[baseEntry.rel].fileHash = null;
+    }
+    if (entry.relPath && entry.relPath !== baseEntry?.rel && files[entry.relPath]?.blocks?.[entry.id]) {
+      files[entry.relPath].blocks[entry.id] = {
+        ...files[entry.relPath].blocks[entry.id],
+        text,
+        hash,
+      };
+      files[entry.relPath].fileHash = null;
+    }
+    landedIndices.add(i);
+    maxLandedIdxById.set(entry.id, i);
+    landedCount++;
+  }
+
+  if (!landedCount && !droppedCount && !metaChanged) {
+    return { state, changed: false, landedCount: 0, droppedCount: 0, unknownCount };
+  }
+  const source = nextPending ?? pending;
+  // Drop landed/safe-dropped entries and any older unlanded entries for the same line superseded by a newer landed apply.
+  const remaining = source.filter((entry, idx) => {
+    if (landedIndices.has(idx) || dropIndices.has(idx)) return false;
+    const maxIdx = entry?.id ? maxLandedIdxById.get(entry.id) : undefined;
+    return maxIdx === undefined || idx > maxIdx;
+  });
+  return {
+    state: {
+      ...state,
+      ...(files ? { files } : {}),
+      pendingApplied: remaining,
+    },
+    changed: true,
+    landedCount,
+    droppedCount,
+    unknownCount,
+  };
 }
 
 function getBaselineBlock(baselineFiles, id) {
@@ -544,7 +952,7 @@ function shortDiffLabel(kind) {
  * Pure diff between baseline state, parsed live vault files, and live game `text_review.csv` rows.
  * Exported for direct unit testing.
  */
-export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Map(), unreadableRels = new Set(), skippedInfo = null, truncatedReason = null }) {
+export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Map(), unreadableRels = new Set(), skippedInfo = null, truncatedReason = null, keptGame = null }) {
   const ready = [];
   const conflicts = [];
   const seen = [];
@@ -859,6 +1267,11 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
 
     // Also check if game text changed since the baseline export (3-way conflict)
     if (liveText !== baseText) {
+      const vaultTextHash = hashBlockText(vaultText);
+      const kept = keptGame && typeof keptGame === "object" ? keptGame[id] : null;
+      if (kept && kept.liveHash === liveHash && kept.vaultTextHash === vaultTextHash) {
+        continue;
+      }
       conflicts.push({
         id,
         targetId: baseEntry.block.targetId,
@@ -872,7 +1285,7 @@ export function computeVaultDiff({ baselineFiles, parsedFiles, rowsById = new Ma
         liveText,
         liveHash,
         text: vaultText,
-        textHash: hashBlockText(vaultText),
+        textHash: vaultTextHash,
       });
       continue;
     }
@@ -912,11 +1325,47 @@ function undoStatusFor(state, currentBranch, currentHead) {
   return { canUndo: true, undoUnavailableReason: null };
 }
 
+function storedUndoState(la) {
+  if (!la || !la.afterHead || !la.beforeHead || la.undoneAt) {
+    return { canUndo: false, undoUnavailableReason: null };
+  }
+  return {
+    canUndo: typeof la.canUndo === "boolean" ? la.canUndo : true,
+    undoUnavailableReason: la.undoUnavailableReason ?? null,
+  };
+}
+
+async function resolveFreshLastApply(initial, { key, home, repoPath, allowedGitRoots, now, readFreshSheetFn = readLiveReviewSheet, beforeFreshSheetReadFn }) {
+  let current = initial ?? null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (typeof beforeFreshSheetReadFn === "function") await beforeFreshSheetReadFn(attempt);
+    let fresh = null;
+    try {
+      fresh = await readFreshSheetFn(repoPath, { allowedGitRoots, now });
+    } catch {
+      const afterErrState = readState(key, home);
+      if (afterErrState) current = afterErrState.lastApply ?? null;
+      return current ? { ...current, ...storedUndoState(current) } : null;
+    }
+    const afterState = readState(key, home);
+    const after = afterState ? (afterState.lastApply ?? null) : current;
+    if (hashJson(after ?? null) === hashJson(current ?? null)) {
+      return current ? { ...current, ...undoStatusFor({ lastApply: current }, fresh.branch, fresh.sha) } : null;
+    }
+    current = after;
+    if (!current) return null;
+    if (current.undoneAt) {
+      return { ...current, ...storedUndoState(current) };
+    }
+  }
+  return current ? { ...current, ...storedUndoState(current) } : null;
+}
+
 /**
  * Read the vault (or fall back to cached copy if unreachable), diff against baseline + live game sheet,
  * and snapshot changed reads into `vault-history/`.
  */
-export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault } = {}) {
+export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault, afterSheetReadFn, beforeFreshSheetReadFn, readFreshSheetFn } = {}) {
   const key = String(projectKey ?? "").trim().toLowerCase();
   const cfg = await resolveVaultConfig(key, { rootDir, teams, settings, vaultConfig });
   if (!cfg) {
@@ -996,6 +1445,12 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
 
   const parsed = parseVaultFiles(readRes.files, { formatId: cfg.format });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
+  if (typeof afterSheetReadFn === "function") await afterSheetReadFn(sheetInfo);
+  if (Array.isArray(sheetInfo.warnings)) {
+    for (const w of sheetInfo.warnings) {
+      if (w && !warnings.includes(w)) warnings.push(w);
+    }
+  }
 
   if (!state?.files) {
     return {
@@ -1029,12 +1484,27 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     };
   }
 
+  const hasPending = Array.isArray(state.pendingApplied) && state.pendingApplied.length > 0;
+  const needsSeed = needsLegacyLastApplySeed(state);
+  const mainInfo = (hasPending || needsSeed) ? await resolveMainCommitSha(repoPath) : null;
+  const seeded = mainInfo
+    ? await seedLegacyLastApply(state, repoPath, mainInfo.sha)
+    : { state, changed: false };
+  const landed = mainInfo
+    ? await advanceLandedBaselines(seeded.state, repoPath, mainInfo.sha)
+    : { state: seeded.state, changed: false, landedCount: 0, droppedCount: 0, unknownCount: 0 };
+  if (landed.unknownCount > 0) {
+    warnings.push("Could not finish checking whether an earlier applied edit landed in the main game; will try again next refresh.");
+  }
+  const activeState = landed.state;
+
   const diff = computeVaultDiff({
-    baselineFiles: state.files,
+    baselineFiles: activeState.files,
     parsedFiles: parsed.files,
     rowsById: sheetInfo.rowsById,
     skippedInfo,
     truncatedReason,
+    keptGame: activeState.keptGame,
   });
 
   const nowIso = new Date(now).toISOString();
@@ -1042,9 +1512,8 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
   const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
 
-  let nextState = { ...state, lastReadAt: nowIso };
+  let snapshotCommitted = false;
   if (reachable) {
-    nextState.lastReachableAt = nowIso;
     try {
       replaceCacheDir(cacheDir, readRes.files, skippedInfo, { preserveAllMissing: Boolean(truncatedReason) });
     } catch {
@@ -1059,19 +1528,66 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
           { preserveSkipped: skippedInfo, preserveAllMissing: Boolean(truncatedReason) },
         );
         if (snap.committed && !partialRead) {
-          nextState.lastSnapshotHash = contentHash;
-          nextState.lastSnapshotAt = nowIso;
+          snapshotCommitted = true;
         }
       } catch {
         warnings.push("Could not save vault history snapshot.");
       }
     }
   }
-  try { writeState(key, nextState, home); } catch { warnings.push("Could not update vault state."); }
+  const derivedChanged = seeded.changed || landed.changed;
+  let lastApplyChanged = false;
+  let nextState = {
+    ...activeState,
+    lastReadAt: nowIso,
+    ...(reachable ? { lastReachableAt: nowIso } : {}),
+    ...(snapshotCommitted ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+  };
+  try {
+    // Re-read synchronously and merge only refresh-owned fields so an interleaved Apply/Undo/re-seed is never overwritten.
+    const latest = readState(key, home);
+    if (latest) {
+      const sameSeed = (latest.seededAt ?? null) === (state.seededAt ?? null);
+      lastApplyChanged = hashJson(latest.lastApply ?? null) !== hashJson(state.lastApply ?? null);
+      const canPersistDerived = derivedChanged && sameSeed &&
+        !lastApplyChanged &&
+        hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
+        (latest.legacyLastApplySeededFor ?? null) === (state.legacyLastApplySeededFor ?? null) &&
+        hashJson(latest.files ?? null) === hashJson(state.files ?? null);
+      nextState = {
+        ...latest,
+        ...(canPersistDerived ? {
+          files: activeState.files,
+          pendingApplied: activeState.pendingApplied,
+          ...(activeState.legacyLastApplySeededFor !== undefined
+            ? { legacyLastApplySeededFor: activeState.legacyLastApplySeededFor }
+            : {}),
+        } : {}),
+        lastReadAt: nowIso,
+        ...(reachable ? { lastReachableAt: nowIso } : {}),
+        ...(snapshotCommitted && sameSeed ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+      };
+      writeState(key, nextState, home);
+    }
+  } catch { warnings.push("Could not update vault state."); }
 
-  const lastApply = nextState.lastApply
-    ? { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) }
-    : null;
+  let lastApply = null;
+  if (nextState.lastApply) {
+    if (lastApplyChanged && !nextState.lastApply.undoneAt) {
+      // Do not judge a newer interleaved lastApply against the stale sheetInfo HEAD read earlier.
+      lastApply = await resolveFreshLastApply(nextState.lastApply, {
+        key,
+        home,
+        repoPath,
+        allowedGitRoots,
+        now,
+        readFreshSheetFn,
+        beforeFreshSheetReadFn,
+      });
+    } else {
+      lastApply = { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) };
+    }
+  }
 
   return {
     configured: true,
@@ -1125,6 +1641,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
   const conflictsById = new Map(status.conflicts.map((c) => [c.id, c]));
   const changedItems = [];
   const toApply = [];
+  const toKeepGame = [];
 
   for (const id of selectedIds) {
     const item = readyById.get(id);
@@ -1143,7 +1660,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
       changedItems.push({ id: item.id, label: item.label, reason: "changed since you looked" });
       continue;
     }
-    toApply.push({ id: item.id, targetId: item.targetId, text: item.text, label: item.label });
+    toApply.push({
+      id: item.id,
+      targetId: item.targetId,
+      relPath: item.relPath,
+      baseHash: hashBlockText(normalizeBlockText(item.baseText ?? "")),
+      text: item.text,
+      label: item.label,
+    });
   }
 
   for (const [pickId, pick] of Object.entries(picks)) {
@@ -1175,7 +1699,14 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
         changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
         continue;
       }
-      toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(opt.text), label: c.label });
+      toApply.push({
+        id: c.id,
+        targetId: c.targetId,
+        relPath: opt.relPath,
+        baseHash: c.baseHash,
+        text: normalizeBlockText(opt.text),
+        label: c.label,
+      });
     } else if (c.kind === "three_way") {
       if (pick.action === "keep-mine") {
         const hasBaseHash = typeof pick.baseHash === "string" && pick.baseHash.length > 0;
@@ -1189,9 +1720,34 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
           changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
           continue;
         }
-        toApply.push({ id: c.id, targetId: c.targetId, text: normalizeBlockText(c.text), label: c.label });
+        toApply.push({
+          id: c.id,
+          targetId: c.targetId,
+          relPath: c.relPath,
+          baseHash: c.baseHash,
+          text: normalizeBlockText(c.text),
+          label: c.label,
+        });
+      } else if (pick.action === "keep-game") {
+        const hasBaseHash = typeof pick.baseHash === "string" && pick.baseHash.length > 0;
+        const hasLiveHash = typeof pick.liveHash === "string" && pick.liveHash.length > 0;
+        const hasTextHash = typeof pick.textHash === "string" && pick.textHash.length > 0;
+        if (!hasBaseHash || !hasLiveHash || !hasTextHash) {
+          changedItems.push({ id: c.id, label: c.label, reason: "missing text hash" });
+          continue;
+        }
+        if (pick.baseHash !== c.baseHash || pick.liveHash !== c.liveHash || pick.textHash !== c.textHash) {
+          changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
+          continue;
+        }
+        toKeepGame.push({
+          id: c.id,
+          liveHash: c.liveHash,
+          vaultTextHash: c.textHash,
+          label: c.label,
+        });
       }
-      // keep-game / skip -> intentionally do not apply
+      // skip -> intentionally do not apply or settle
     }
   }
 
@@ -1204,8 +1760,31 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     throw new VaultMismatchError(msg, changedItems);
   }
 
-  if (!toApply.length) {
+  if (!toApply.length && !toKeepGame.length) {
     throw new MarkError("Nothing selected to apply.", 400);
+  }
+
+  // Only "Keep what the game says now" choices: persist in vault state without touching git or creating a branch.
+  if (!toApply.length && toKeepGame.length > 0) {
+    const state = readState(key, home);
+    const at = new Date(now).toISOString();
+    if (state) {
+      const keptGame = { ...(state.keptGame && typeof state.keptGame === "object" ? state.keptGame : {}) };
+      for (const kg of toKeepGame) {
+        keptGame[kg.id] = { liveHash: kg.liveHash, vaultTextHash: kg.vaultTextHash, at };
+      }
+      writeState(key, { ...state, keptGame }, home);
+    }
+    const n = toKeepGame.length;
+    return {
+      ok: true,
+      appliedCount: 0,
+      settledCount: n,
+      settledIds: toKeepGame.map((k) => k.id),
+      canUndo: false,
+      inMainGame: false,
+      message: `Saved ${n} choice${n === 1 ? "" : "s"}. Kept what the game says now.`,
+    };
   }
 
   // Preflight every selected row BEFORE creating a review worktree or writing text_review.csv,
@@ -1223,6 +1802,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
 
   const jsonCache = new Map();
   const marksToWrite = [];
+  const appliedMeta = [];
   for (const item of toApply) {
     if (item.text.length > MAX_TEXT) {
       throw new MarkError(`"${item.label}" is too long to apply (${item.text.length} characters; max ${MAX_TEXT}). Nothing was recorded.`, 400);
@@ -1297,8 +1877,19 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
       action: "edit",
       text: item.text,
     });
+    appliedMeta.push({
+      id: item.id,
+      targetId: item.targetId,
+      relPath: item.relPath ?? null,
+      file: row.file,
+      dataPath: segs,
+      text: item.text,
+      hash: hashBlockText(item.text),
+      baseHash: item.baseHash ?? hashBlockText(stripStoryTodo(sheetText)),
+    });
   }
 
+  const mainAtApply = await resolveMainCommitSha(repoPath);
   const api = marksFor(repoPath, { allowedGitRoots, now: () => now, autoCommitMs: 0, ...marksOpts });
   const applied = await api.applyAtomic(marksToWrite);
   const beforeHead = applied.beforeHead;
@@ -1322,11 +1913,28 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
     undoneAt: null,
   };
   if (state) {
-    writeState(key, { ...state, lastApply }, home);
+    const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+    const newEntries = appliedMeta.map((meta) => ({
+      ...meta,
+      branch: applied.branch,
+      commit: afterHead,
+      appliedMainSha: mainAtApply?.sha ?? null,
+      appliedAt: at,
+    }));
+    const pendingApplied = [...prevPending, ...newEntries].slice(-MAX_PENDING_APPLIED);
+    let keptGame = state.keptGame && typeof state.keptGame === "object" ? { ...state.keptGame } : undefined;
+    if (toKeepGame.length > 0) {
+      keptGame = keptGame ?? {};
+      for (const kg of toKeepGame) {
+        keptGame[kg.id] = { liveHash: kg.liveHash, vaultTextHash: kg.vaultTextHash, at };
+      }
+    }
+    writeState(key, { ...state, lastApply, pendingApplied, ...(keptGame ? { keptGame } : {}) }, home);
   }
   return {
     ok: true,
     ...lastApply,
+    ...(toKeepGame.length ? { settledCount: toKeepGame.length, settledIds: toKeepGame.map((k) => k.id) } : {}),
     canUndo: Boolean(lastApply.beforeHead && lastApply.afterHead),
     inMainGame: false,
     message: `Saved ${applied.appliedCount} change${applied.appliedCount === 1 ? "" : "s"} for review on ${applied.branch}. Not in the main game yet.`,
@@ -1400,7 +2008,13 @@ export async function undoVaultApply(projectKey, { repoPath, home, allowedGitRoo
       clearStagedTx(txGitDir);
       txGitDir = null;
       const undoneAt = new Date(now).toISOString();
-      writeState(key, { ...state, lastApply: { ...la, undoneAt, undoCommit: committed } }, home);
+      const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+      const pendingApplied = prevPending.filter((entry) => entry?.commit !== la.afterHead);
+      writeState(key, {
+        ...state,
+        lastApply: { ...la, undoneAt, undoCommit: committed },
+        ...(prevPending.length ? { pendingApplied } : {}),
+      }, home);
       return {
         ok: true,
         branch: la.branch,

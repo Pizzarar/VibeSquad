@@ -3061,6 +3061,66 @@ test(
   }),
 );
 
+test(
+  "Solid199 M1 + L1 (w27-observe-lows): U+FFFD in S paths and stdin-dropping check-rules wrappers fail closed",
+  withRepo(async ({ dir, repo }) => {
+    mkdirSync(join(repo, "docs", "shots"), { recursive: true });
+    writeFileSync(join(repo, "docs", "shots", "a.png"), "png\n");
+    writeFileSync(join(repo, "app.txt"), "hello\n");
+    git(repo, ["add", "."], T0 - 40 * MIN);
+    git(repo, ["commit", "-q", "-m", "media"], T0 - 40 * MIN);
+
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(dir, "sanctuary") };
+    const wt = createManagedWorktree(repo, UNIT, { env, baseRef: "master", warn: () => {} });
+    const commonGitDir = join(repo, ".git");
+    const check = async (gitFn = defaultGit) => {
+      ageWorktreeRefs(wt.path, commonGitDir, UNIT, T0 - 20 * MIN);
+      return observeWorktree(wt.path, gitFn, { branch: UNIT });
+    };
+    assert.equal((await check())?.clean, true, "baseline sparse worktree clean");
+
+    // M1 (stubbed): S path containing U+FFFD (lossy UTF-8 decode) -> null (fail closed).
+    const fffdLsFiles = async (cwd, args, opts) => (
+      args.includes("ls-files") ? "H app.txt\0S docs/shots/bad-\uFFFD.png\0" : defaultGit(cwd, args, opts)
+    );
+    assert.equal(await check(fffdLsFiles), null, "U+FFFD in S path must fail closed");
+
+    // L1: git wrapper that drops opts/stdin -> sparse-checkout check-rules receives empty stdin and outputs "" -> null.
+    const dropStdinGit = async (cwd, args) => defaultGit(cwd, args);
+    assert.equal(await check(dropStdinGit), null, "stdin-dropping git wrapper must fail closed on clean sparse worktree");
+
+    // L1: stdin-dropping git wrapper with an in-pattern S file (hiding deletion) must ALSO fail closed (not misclassify as clean).
+    rmSync(join(wt.path, "app.txt"));
+    git(wt.path, ["update-index", "--skip-worktree", "app.txt"]);
+    assert.equal(await check(dropStdinGit), null, "stdin-dropping git wrapper must fail closed on in-pattern S entry");
+    git(wt.path, ["update-index", "--no-skip-worktree", "app.txt"]);
+    git(wt.path, ["checkout", "-q", "--", "app.txt"]);
+
+    // L1: stub returning "" for check-rules unconditionally -> null.
+    const emptyCheckRulesGit = async (cwd, args, opts) => (args.includes("check-rules") ? "" : defaultGit(cwd, args, opts));
+    assert.equal(await check(emptyCheckRulesGit), null, "empty check-rules stub must fail closed");
+
+    // L1: index with only S entries (no H positive-control probe) -> null.
+    const onlySLsFiles = async (cwd, args, opts) => (
+      args.includes("ls-files") ? "S docs/shots/a.png\0" : defaultGit(cwd, args, opts)
+    );
+    assert.equal(await check(onlySLsFiles), null, "S-only index without H probe must fail closed");
+
+    // M1 (real git on POSIX): non-UTF-8 byte in a tracked excluded filename decodes to U+FFFD -> null.
+    if (process.platform === "linux") {
+      const rawName = Buffer.concat([Buffer.from(join(repo, "docs", "shots", "bad-")), Buffer.from([0xff]), Buffer.from(".png")]);
+      writeFileSync(rawName, "png\n");
+      git(repo, ["add", "."], T0 - 30 * MIN);
+      git(repo, ["commit", "-q", "-m", "non-utf8"], T0 - 30 * MIN);
+      const nonUtf8Wt = createManagedWorktree(repo, `${UNIT}-nonutf8`, { env, baseRef: "master", warn: () => {} });
+      ageWorktreeRefs(nonUtf8Wt.path, commonGitDir, `${UNIT}-nonutf8`, T0 - 20 * MIN);
+      const lsOut = await defaultGit(nonUtf8Wt.path, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z", "--sparse"]);
+      assert.equal(lsOut.includes("\uFFFD"), true, "expected git ls-files UTF-8 decode to contain U+FFFD");
+      assert.equal(await observeWorktree(nonUtf8Wt.path, defaultGit, { branch: `${UNIT}-nonutf8` }), null, "real non-UTF-8 S path must fail closed");
+    }
+  }),
+);
+
 test("idea-2719 / idea-3175: zero-commit atUpstream worktree gets non-code scope at normal stakes; Tier A and verifyReview still refuse",
   withRepo(async ({ dir, repo }) => {
     commitFile(repo, "tokens.ts", T0);

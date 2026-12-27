@@ -754,7 +754,7 @@ function statusIsClean(out) {
 }
 
 function validSkippedPath(p) {
-  if (!p || p.startsWith("/") || p.includes("\\")) return false;
+  if (!p || p.startsWith("/") || p.includes("\\") || p.includes("\uFFFD")) return false;
   const clean = p.endsWith("/") ? p.slice(0, -1) : p;
   if (!clean || clean.endsWith("/")) return false;
   for (const seg of clean.split("/")) {
@@ -764,13 +764,15 @@ function validSkippedPath(p) {
 }
 
 /**
- * `git ls-files -v -z --sparse` output: returns `{ skipped }` (the `S` paths, empty when none) when no entry is hidden
- * by a lowercase assume-unchanged tag and every record is well-formed (rn-1db3cb58c13a H3); `false` on any lowercase
- * assume-unchanged tag; `null` when it is not ls-files output or a record is malformed.
+ * `git ls-files -v -z --sparse` output: returns `{ skipped, probe }` (`skipped`: the `S` paths, empty when none;
+ * `probe`: one valid non-skipped `H` file path used as a positive control for `sparse-checkout check-rules`) when no
+ * entry is hidden by a lowercase assume-unchanged tag and every record is well-formed (rn-1db3cb58c13a H3, Solid199 M1);
+ * `false` on any lowercase assume-unchanged tag; `null` when it is not ls-files output or a record is malformed.
  */
 function parseIndexVisibility(out) {
   if (typeof out !== "string") return null;
   const skipped = [];
+  let probe = "";
   for (const rec of out.split("\0")) {
     if (!rec) continue;
     if (!/^[A-Za-z?] /.test(rec)) return null;
@@ -781,22 +783,27 @@ function parseIndexVisibility(out) {
     if (tag === "S") {
       if (!validSkippedPath(file)) return null;
       skipped.push(file);
+    } else if (!probe && tag === "H" && !file.endsWith("/") && validSkippedPath(file)) {
+      probe = file;
     }
   }
-  return { skipped };
+  return { skipped, probe };
 }
 
 /**
- * Solid151 M1: an `S` (skip-worktree) entry cannot hide a working-tree edit only when sparse checkout is active for
- * this worktree (`core.sparseCheckout=true`) AND git's own matcher (`sparse-checkout check-rules -z`) reports none of
- * the skipped paths match the sparse patterns. Fail closed on any git error or match.
+ * Solid151 M1 / Solid199 L1: an `S` (skip-worktree) entry cannot hide a working-tree edit only when sparse checkout is
+ * active for this worktree (`core.sparseCheckout=true`) AND git's own matcher (`sparse-checkout check-rules -z`)
+ * reports none of the skipped paths match the sparse patterns. A valid included (`H`) `probe` path is sent alongside
+ * `skipped` and must be echoed back as the sole match (`${probe}\0`), so a git stub/wrapper that drops stdin (producing
+ * `""`) fails closed instead of misclassifying all `S` entries as excluded. Fail closed on any git error or match.
  */
-async function skippedOutsideSparse(dir, skipped, git) {
+async function skippedOutsideSparse(dir, skipped, probe, git) {
+  if (!probe) return false;
   const cfg = await git(dir, ["config", "--bool", "--get", "core.sparseCheckout"]);
   if (typeof cfg !== "string" || cfg.trim() !== "true") return false;
-  const input = `${skipped.join("\0")}\0`;
+  const input = `${probe}\0${skipped.join("\0")}\0`;
   const matched = await git(dir, ["sparse-checkout", "check-rules", "-z"], { input, maxBuffer: LS_FILES_MAX_BUFFER });
-  return matched === "";
+  return matched === `${probe}\0`;
 }
 
 /**
@@ -807,6 +814,7 @@ async function skippedOutsideSparse(dir, skipped, git) {
 async function allSkippedAbsentOnDisk(dir, skipped) {
   const cache = new Map(); // rel -> "absent" | "dir" | "bad"
   for (const raw of skipped) {
+    if (!raw || raw.includes("\uFFFD")) return false;
     const clean = raw.endsWith("/") ? raw.slice(0, -1) : raw;
     const parts = clean.split("/");
     let cur = "";
@@ -860,7 +868,7 @@ export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {
   const vis = parseIndexVisibility(await git(dir, ["-c", "core.fsmonitor=false", "ls-files", "-v", "-z", "--sparse"],
     { maxBuffer: LS_FILES_MAX_BUFFER }));
   if (!vis) return null;
-  if (vis.skipped.length > 0 && !(await skippedOutsideSparse(dir, vis.skipped, git))) return null;
+  if (vis.skipped.length > 0 && !(await skippedOutsideSparse(dir, vis.skipped, vis.probe, git))) return null;
   const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2",
     "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none"]));
   if (clean === null) return null;

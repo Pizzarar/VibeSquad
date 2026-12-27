@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
+import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
@@ -25,7 +25,7 @@ import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
 import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies, resolveUsageContextMax } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
@@ -206,13 +206,16 @@ const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
  */
 function usageFields(u) {
   if (!u || !Number.isFinite(u.contextTokens)) return {};
+  const model = typeof u.model === "string" && u.model.trim() ? u.model.trim() : null;
+  const contextMax = resolveUsageContextMax(u);
   const lastUsage = {
     contextWindowUsedTokens: u.contextTokens,
-    ...(Number.isFinite(u.contextMax) ? { contextWindowMaxTokens: u.contextMax } : {}),
+    ...(contextMax != null ? { contextWindowMaxTokens: contextMax } : {}),
+    ...(model ? { model } : {}),
     inputTokens: u.inputTokens ?? u.contextTokens,
     ...(Number.isFinite(u.outputTokens) ? { outputTokens: u.outputTokens } : {}),
     ...(Number.isFinite(u.costUsd) ? { costUsd: u.costUsd } : {}),
-    // K2b: the ACP adapter's post-compact estimate (agy has no real reading until the next turn): never re-arms a crossing.
+    // K2b: only an explicit compacted === true flag marks a post-compact estimate; never inferred from comparing values.
     ...(u.compacted === true ? { compactEstimate: true } : {}),
   };
   return { lastUsage, tokenUsage: { ...lastUsage, usedTokens: u.contextTokens } };
@@ -252,6 +255,9 @@ export function toAgent(rec) {
     // Raw runner status 'lost' (restarted, child gone) is flattened to 'closed' above; keep the flag so vs who can
     // print "lost" instead of "closed" for a still-resumable agent.
     lost: rec.status === "lost",
+    // Raw runner status 'exited' is also flattened to 'closed' above; keep the flag so callers can distinguish
+    // a runner-reported exited agent from a synthetic bare "closed" snapshot.
+    exited: rec.status === "exited",
     labels,
     ...(labels["vs.parent"] ? { parentAgentId: labels["vs.parent"] } : {}),
     modeId: meta.permissionMode ?? meta.acpMode ?? defaultMode,
@@ -291,7 +297,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -387,7 +393,7 @@ export function newFoldState() {
   };
 }
 
-const USAGE_KEYS = ["contextTokens", "contextMax", "inputTokens", "outputTokens", "costUsd", "compacted"]; // all usageFields() reads
+const USAGE_KEYS = ["contextTokens", "contextMax", "model", "inputTokens", "outputTokens", "costUsd", "compacted"]; // all usageFields() reads
 
 export function feedFoldLine(st, line) {
   if (!line) return;
@@ -472,7 +478,7 @@ export const ROSTER_FOLD = {
     if (foldVersion) return foldVersion;
     let tools = "";
     try { tools = fs.readFileSync(path.join(REPO_ROOT, "runner", "open-tools.mjs"), "utf8"); } catch { tools = String(Math.random()); } // unreadable: never trust an old index
-    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS])).digest("hex").slice(0, 16);
+    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
     return foldVersion;
   },
 };
@@ -633,6 +639,28 @@ export const endsTurn = (e) => {
 // and status: "parked" (older runners omit queued: true when a queued prompt is still owed, matching reduceTurn).
 const isCleanTurnBoundary = (e) => endsTurn(e) && !(e.type === "status" && (e.status === "lost" || e.status === "parked"));
 
+// Solid327 L1: turn_done does not clear isQueued in toTimeline, so a turn_done while status: "queued" is still open
+// before it in the window is not a clean reset. Also reports whether isQueued was unambiguously cleared before
+// the boundary so _timelinePage can regrow if a pre-window status: "queued" could affect a later untagged park.
+function findCleanTurnBoundary(events) {
+  let isQueued = false;
+  let knownNotQueued = false;
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (e.type === "status") {
+      if (e.status === "queued") { isQueued = true; knownNotQueued = false; }
+      else if (e.status !== "parked") { isQueued = false; knownNotQueued = true; }
+    } else if (e.type === "exit") {
+      isQueued = false;
+      knownNotQueued = true;
+    }
+    if (isCleanTurnBoundary(e)) {
+      if (e.type !== "turn_done" || !isQueued) return { boundary: e, index: i, knownNotQueued };
+    }
+  }
+  return null;
+}
+
 const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
 
 /**
@@ -705,7 +733,7 @@ export function toTimeline(events, opts = {}) {
   let nextTurnIdx = 0;
   let invalidatedBefore = 0;
   const wakeTrustedFromSeq = opts?.windowStart > 0
-    ? (events.find(isCleanTurnBoundary)?.seq ?? Infinity)
+    ? (findCleanTurnBoundary(events)?.boundary.seq ?? Infinity)
     : -Infinity;
   const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
@@ -793,6 +821,9 @@ export function toTimeline(events, opts = {}) {
     }
     if (isParkedOwed) {
       invalidatedBefore = nextTurnIdx;
+      // Solid327 L2: an owed park ends the process, so any open tool calls from the dead process must not pair with a later same-id call.
+      curTurnStartIdx = entries.length;
+      if (toolQueues.size > 0) toolQueues.clear();
     }
     if (turnEnds) {
       lostOwner = e.type === "status" && e.status === "lost" ? turnOwner : undefined;
@@ -851,16 +882,20 @@ export function toTimeline(events, opts = {}) {
           const idx = q && q.length > 0 ? q[0] : toolIdx.get(e.id);
           const t = entries[idx];
           if (t) {
-            const failed = e.isError || e.status === "failed";
-            const completed = !failed && (e.status === "completed" || e.phase === "result");
-            t.item.status = failed ? "failed" : completed ? "completed" : t.item.status;
-            if (failed) t.item.error = "tool failed";
             t.seqEnd = e.seq;
-            if (q && q.length > 0 && (failed || completed || e.status === "cancelled" || e.status === "canceled" || e.status === "error")) {
-              q.shift();
-              if (q.length === 0) {
-                toolQueues.delete(e.id);
-                toolIdx.set(e.id, idx);
+            // Solid327 L3: ignore repeated terminal updates once a row has already finished so they cannot overwrite its status/error or re-advance the queue.
+            const alreadyDone = t.item.status === "completed" || t.item.status === "failed";
+            if (!alreadyDone) {
+              const failed = e.isError || e.status === "failed";
+              const completed = !failed && (e.status === "completed" || e.phase === "result");
+              t.item.status = failed ? "failed" : completed ? "completed" : t.item.status;
+              if (failed) t.item.error = "tool failed";
+              if (q && q.length > 0 && (failed || completed || e.status === "cancelled" || e.status === "canceled" || e.status === "error")) {
+                q.shift();
+                if (q.length === 0) {
+                  toolQueues.delete(e.id);
+                  toolIdx.set(e.id, idx);
+                }
               }
             }
           }
@@ -894,16 +929,79 @@ export function toTimeline(events, opts = {}) {
   return entries;
 }
 
+let profilesCache = { key: "", profiles: undefined };
+export const _profilesCacheStatsForTest = { loads: 0, hits: 0 };
+/** Cached read-only profiles lookup keyed by path + stat stamp (ino/size/mtimeNs/ctimeNs). */
+async function loadProfilesCached() {
+  let targetPath;
+  try {
+    targetPath = getProfilesPath();
+  } catch {
+    return undefined;
+  }
+  let stamp = "missing";
+  try {
+    const st = await fs.promises.stat(targetPath, { bigint: true });
+    stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (e) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") return undefined;
+  }
+  const key = `${targetPath}\0${stamp}`;
+  if (profilesCache.key === key) {
+    _profilesCacheStatsForTest.hits++;
+    return profilesCache.profiles;
+  }
+  _profilesCacheStatsForTest.loads++;
+  const profiles = loadProfiles(targetPath, { autoSeed: false, readOnly: true }).profiles;
+  profilesCache = { key, profiles };
+  return profiles;
+}
+
+/** Test seam: drop the cached profiles lookup in runner-backend. */
+export function _resetProfilesCacheForTest() {
+  profilesCache = { key: "", profiles: undefined };
+  _profilesCacheStatsForTest.loads = 0;
+  _profilesCacheStatsForTest.hits = 0;
+}
+
 let promptModule;
-/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
-async function injectedPrefix(role, cwd, opts) {
-  if (!["lead", "brainstorm", "worker"].includes(role)) return "";
+/** Preload VS role prefix + project rule files using the same helpers as the create hook (backup path). */
+async function buildBackupPrefix(role, cwd, opts) {
+  if (!["lead", "brainstorm", "worker"].includes(role)) return { prefix: "", preloadedAgentsRule: undefined };
   try {
     promptModule ??= await import("../hooks/agent-duties.ts");
-    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", opts) || "";
+    let nextOpts = opts;
+    const provider = String(opts?.provider ?? "");
+    const root = cwd && typeof promptModule.findProjectRoot === "function" ? promptModule.findProjectRoot(cwd) : cwd;
+    const canRemote = typeof promptModule.readProjectRuleWithRemoteAsync === "function";
+    const needLeadRule = Boolean(role === "lead" && root && !opts?.preloadedLeadRule && canRemote);
+    const needAgentsRule = Boolean(
+      root && canRemote && (
+        typeof promptModule.needsAgentsRuleLookup === "function"
+          ? promptModule.needsAgentsRuleLookup(root, provider)
+          : true
+      ),
+    );
+    const deadlineAt = Date.now() + (promptModule.REMOTE_RULE_SPAWN_BUDGET_MS ?? 2_000);
+    const [preloadedLeadRule, preloadedAgentsRule] = await Promise.all([
+      needLeadRule ? promptModule.readProjectRuleWithRemoteAsync(root, "docs/LEAD_RULES.md", { deadlineAt }) : Promise.resolve(undefined),
+      needAgentsRule ? promptModule.readProjectRuleWithRemoteAsync(root, "AGENTS.md", { deadlineAt }) : Promise.resolve(undefined),
+    ]);
+    if (preloadedLeadRule) nextOpts = { ...(opts ?? {}), preloadedLeadRule };
+    const prefix = promptModule.injectedPrefix(role, cwd, false, false, false, false, "", nextOpts) || "";
+    return { prefix, preloadedAgentsRule };
   } catch {
-    return ""; // prompt layering is best effort: an agent without it is still usable
+    return { prefix: "", preloadedAgentsRule: undefined }; // prompt layering is best effort: an agent without it is still usable
   }
+}
+
+/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
+async function injectedPrefix(role, cwd, opts) {
+  const { prefix, preloadedAgentsRule } = await buildBackupPrefix(role, cwd, opts);
+  if (cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+    return promptModule.applyProjectRulesBlock(prefix, cwd, String(opts?.provider ?? ""), preloadedAgentsRule);
+  }
+  return prefix;
 }
 
 /**
@@ -1713,8 +1811,17 @@ export class RunnerBackend {
       }
       for (const [k, v] of Object.entries(labels)) if (!FIRST_CLASS.includes(k) && v !== undefined) meta.labels[k] = String(v);
       // Opt-in MCP extras (e.g. playwright for UI live checks) come from the profile; an explicit vs.mcp label wins.
+      let storedProfiles;
+      let storedProfilesLoaded = false;
+      const readStoredProfiles = async () => {
+        if (!storedProfilesLoaded) {
+          storedProfilesLoaded = true;
+          try { storedProfiles = await loadProfilesCached(); } catch { storedProfiles = undefined; }
+        }
+        return storedProfiles;
+      };
       if (meta.profile && meta.labels["vs.mcp"] === undefined) {
-        let stored; try { stored = loadProfiles(undefined, { autoSeed: false }).profiles; } catch { /* defaults only */ }
+        const stored = await readStoredProfiles();
         let extras = profileMcpExtras(meta.profile, stored);
         // P5c (idea-77): a ROLE-name spawn (profile=Implement / Review / Art Director, no stored profile of that name)
         // takes the role's tools for the provider it landed on.
@@ -1730,6 +1837,8 @@ export class RunnerBackend {
         else meta.acpMode = config.modeId;
       }
       let prefix;
+      let backupAgentsRule;
+      const useDefaultBackup = !host && this.buildPrefix === injectedPrefix;
       try {
         if (host) prefix = "";
         else {
@@ -1750,7 +1859,7 @@ export class RunnerBackend {
           let storedRoleKey = "";
           if (meta.profile) {
             try {
-              const stored = loadProfiles(undefined, { autoSeed: false }).profiles;
+              const stored = await readStoredProfiles();
               const want = String(meta.profile).trim().toLowerCase();
               storedRoleKey = stored?.find((p) => String(p?.name ?? "").trim().toLowerCase() === want)?.roleKey || "";
             } catch { /* fallback to lookupRole */ }
@@ -1760,11 +1869,21 @@ export class RunnerBackend {
             ...(teamId ? { teamId } : {}),
             ...(gameProject !== undefined ? { gameProject } : {}),
             ...(roleKey ? { roleKey } : {}),
+            ...(config.provider ? { provider: config.provider } : {}),
           };
-          prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          if (useDefaultBackup) {
+            const built = await buildBackupPrefix(meta.role || "", config.cwd, opts);
+            prefix = built.prefix;
+            backupAgentsRule = built.preloadedAgentsRule;
+          } else {
+            prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          }
         }
       } finally { mark("pfx"); }
-      const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      let systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      if (useDefaultBackup && config.cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+        systemPrompt = promptModule.applyProjectRulesBlock(systemPrompt || "", config.cwd, config.provider || "", backupAgentsRule) || undefined;
+      }
       let id;
       let created;
       try {
@@ -2269,8 +2388,19 @@ export class RunnerBackend {
       // A queued owner input consumed after it but logged before the window is unknown too; an inputs-consumed with no upTo
       // consumes all queued (the full rebuild's rule). Also regrow if an ownTurn input sits before the boundary and a later
       // inputs-consumed covers it, because the window could not tell whether a turn was already open at that input (idea-2842).
-      const boundary = r.events.find(isCleanTurnBoundary);
-      if (!boundary) continue;
+      const found = findCleanTurnBoundary(r.events);
+      if (!found) continue;
+      const { boundary, index: boundaryIdx, knownNotQueued } = found;
+      if (boundary.type === "turn_done" && !knownNotQueued) {
+        // A status: "queued" before this window could survive turn_done and turn a later untagged park into an owed park.
+        let unresetUntaggedPark = false;
+        for (let i = boundaryIdx + 1; i < r.events.length; i++) {
+          const e = r.events[i];
+          if (e.type === "exit" || (e.type === "status" && e.status !== "queued" && e.status !== "parked")) break;
+          if (e.type === "status" && e.status === "parked" && e.queued !== true) { unresetUntaggedPark = true; break; }
+        }
+        if (unresetUntaggedPark) continue;
+      }
       let earlyOwnSeq = Infinity;
       let hasUnsafeEarlyOwn = false;
       for (const e of r.events) {

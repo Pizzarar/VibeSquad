@@ -49,7 +49,7 @@ export function compactSpendFromLog(events) {
   let tokens = 0;
   for (let i = j + 1; i < events.length; i++) {
     const e = events[i];
-    if (e?.type === "usage") tokens += num(e.inputTokens) + num(e.outputTokens);
+    if (e?.type === "usage" && e.windowOnly !== true) tokens += num(e.inputTokens) + num(e.outputTokens);
     else if (e?.type === "turn_done") {
       const cost = Number(e.costUsd);
       if (i < c) { tokens = 0; if (Number.isFinite(cost)) base = cost; continue; } // mid-turn /compact: the prior turn ended first

@@ -227,18 +227,20 @@ test("snapSafeTmpdir: snap-common replaces both a hidden $HOME tmpdir and /tmp (
   assert.equal(snapSafeTmpdir({ ...base, home: long, tmpdir: `${long}/.cache/t`, exists: () => true }), "/tmp", "socket path too long");
 });
 
-test("snapRunDir: removes its dir on exit and sweeps only stale vs-pw-* dirs", () => {
+test("snapRunDir: removes its dir on exit and sweeps only stale vs-pw-* dirs with valid dead .vs-owner-pid", () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "snaprun-"));
   try {
     const stale = path.join(base, "vs-pw-stale1");
+    const noPid = path.join(base, "vs-pw-nopid1");
     const fresh = path.join(base, "vs-pw-fresh1");
     const other = path.join(base, "keep-me");
-    for (const d of [stale, fresh, other]) fs.mkdirSync(d);
+    for (const d of [stale, noPid, fresh, other]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(stale, ".vs-owner-pid"), "99999999\n");
     const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
-    for (const d of [stale, other]) fs.utimesSync(d, old, old);
+    for (const d of [stale, noPid, other]) fs.utimesSync(d, old, old);
     const hooks = [];
     const dir = snapRunDir(base, { onExit: (fn) => hooks.push(fn) });
-    assert.deepEqual(fs.readdirSync(base).sort(), ["keep-me", path.basename(dir), "vs-pw-fresh1"].sort());
+    assert.deepEqual(fs.readdirSync(base).sort(), ["keep-me", path.basename(dir), "vs-pw-fresh1", "vs-pw-nopid1"].sort());
     fs.writeFileSync(path.join(dir, "profile-file"), "x");
     hooks.forEach((fn) => fn());
     assert.equal(fs.existsSync(dir), false);

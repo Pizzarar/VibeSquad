@@ -206,10 +206,11 @@ export function hasWorktreeTrash(
     if (pid === process.pid) {
       return startedAt >= processStartMs - START_TOLERANCE_MS;
     }
-    if (now - startedAt < START_TOLERANCE_MS) return true;
+    const age = now - startedAt;
+    if (age >= 0 && age < START_TOLERANCE_MS) return true;
     const createdMs = cachedInspectProcess(pid, startedAt, inspect, now)?.createdMs;
     if (!Number.isFinite(createdMs)) {
-      return now - startedAt < unverifiableStaleMs;
+      return age >= 0 && age < unverifiableStaleMs;
     }
     return createdMs <= startedAt + START_TOLERANCE_MS;
   });
@@ -250,8 +251,8 @@ export function acquireWorktreeRunLock(
       if (held && held.startedAt === startedAt) return true;
       return Number.isFinite(startedAt) && startedAt >= processStartMs - START_TOLERANCE_MS;
     }
-    // Skip process inspection for normal short contention.
-    if (Number.isFinite(startedAt) && now - startedAt < START_TOLERANCE_MS) return true;
+    // Skip process inspection for normal short contention (never short-circuit on future timestamps).
+    if (Number.isFinite(startedAt) && now - startedAt >= 0 && now - startedAt < START_TOLERANCE_MS) return true;
     const createdMs = cachedInspectProcess(pid, startedAt, inspect, now)?.createdMs;
     if (!Number.isFinite(createdMs)) {
       let mtimeMs;

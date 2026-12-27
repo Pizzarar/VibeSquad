@@ -630,3 +630,21 @@ test("phoneApproval: hides raw prop id/revision, shortens commit SHA, passes pla
   });
   assert.deepEqual(blankLabels, ["this proposal"]);
 });
+
+test("idea-3667 m1: read-only owner device says this device is read-only instead of only the owner can apply", () => {
+  assert.equal(applyControls({ owner: false, readOnly: true, status: "open", state: "none", hasPromise: true, needsReview: false }).reason, "This device is read-only.");
+  assert.equal(applyControls({ owner: false, readOnly: true, plain: true, status: "open", state: "none", hasPromise: true, needsReview: false }).reason, "This device is read-only.");
+  assert.equal(applyControls({ owner: false, readOnly: false, status: "open", state: "none", hasPromise: true, needsReview: false }).reason, "Only the owner can apply.");
+  assert.equal(applyControls({ owner: false, readOnly: false, plain: true, status: "open", state: "none", hasPromise: true, needsReview: false }).reason, "Only the owner can say yes to this.");
+
+  for (const [state, phase] of [["none", "idle"], ["none", "sending"], ["none", "done"], ["authorized", "idle"], ["revoked", "idle"], ["stale", "idle"]]) {
+    const out = html({ item: item(state, { buildAuthorization: { revision: 2 } }), owner: false, readOnly: true, phase });
+    assert.match(out, /This device is read-only\./, `${state}/${phase} must explain device is read-only`);
+    assert.doesNotMatch(out, /Only the owner can apply|Only the owner can say yes/i, `${state}/${phase} must not say only the owner can apply`);
+    assert.doesNotMatch(out, /<button/, `${state}/${phase} must hide action buttons`);
+  }
+  const plainDone = html({ item: item("authorized", { buildAuthorization: { revision: 2 } }), owner: false, readOnly: true, plain: true, phase: "done" });
+  assert.match(plainDone, /Approved ✓/);
+  assert.match(plainDone, /This device is read-only\./);
+  assert.doesNotMatch(plainDone, /Only the owner/i);
+});

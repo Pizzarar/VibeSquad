@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
@@ -487,6 +487,407 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
   }
 });
 
+test('idea-2049: ACP worker permission gate enforces ~/.vibesquad internal-state writes without hard-refusing execute mktemp -d (R0)', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // 100: execute mktemp -d /tmp -> allowed (R0: no new hard refusal on ACP execute)
+      { toolCall: { toolCallId: 't0', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/acp-bad.XXXXXX' } } },
+      // 101: execute bare mktemp /tmp -> allowed (R0)
+      { toolCall: { toolCallId: 't1', kind: 'execute', rawInput: { command: 'mktemp /tmp/acp-file.XXXXXX' } } },
+      // 102: generic ACP kind: 'edit' targeting ~/.vibesquad internal state -> denied
+      { toolCall: { toolCallId: 't2', kind: 'edit', name: 'custom_edit', rawInput: { path: '~/.vibesquad/server.json' } } },
+      // 103: generic ACP kind: 'write' via locations targeting ~/.vibesquad internal state -> denied
+      { toolCall: { toolCallId: 't3', kind: 'write', locations: [{ path: '~/.vibesquad/runner/runner.json' }] } },
+      // 104: ordinary write outside ~/.vibesquad -> allowed (R0)
+      { toolCall: { toolCallId: 't4', kind: 'edit', name: 'write_file', rawInput: { path: '/tmp/acp-ordinary.txt' } } },
+      // 105: write inside ~/.vibesquad/scratch -> allowed
+      { toolCall: { toolCallId: 't5', kind: 'edit', name: 'write_file', rawInput: { path: '~/.vibesquad/scratch/P/u/note.md' } } },
+    ],
+  });
+  assert.equal(byId.get(100)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(101)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(102)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(103)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);
+  assert.equal(byId.get(104)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(105)?.outcome?.optionId, 'ao');
+});
+
+test('Solid602 H2: ACP worker provider-side permission.edit rules deny ~/.vibesquad internal state without blocking managed subroots', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-edit-rules-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const vsHome = path.join(dir, 'vs-home');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+
+  const captureEditRules = (role, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, VIBESQUAD_HOME: vsHome, ...extraEnv };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  // Last-matching-rule-wins wildcard matcher matching opencode's permission.edit semantics
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  // Default worker config: internal state denied, managed subroots allowed, workerRecords stay denied, ordinary paths allowed
+  const workerRules = captureEditRules('worker', {
+    VIBESQUAD_PROFILES_PATH: path.join(worktree, 'profiles.json'),
+  });
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'runner', 'runner.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsHome, 'state.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'worktrees', 'P', 'u', 'src', 'a.ts')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'cache', 'P', 'x')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(worktree, 'profiles.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'profiles.json')), 'deny');
+  assert.equal(evalEdit(workerRules, '/tmp/acp-ordinary.txt'), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(dir, 'repo', 'src', 'ok.ts')), 'allow');
+
+  // Existing permission.edit: 'ask' is NOT escalated to 'allow' on managed subroots
+  const askRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: 'ask' } }),
+  });
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'worktrees', 'P', 'u', 'a.ts')), 'ask');
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'ask');
+
+  // Existing top-level permission: 'ask' is NOT escalated to 'allow' on managed subroots
+  const topAskRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: 'ask' }),
+  });
+  assert.equal(evalEdit(topAskRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(topAskRules, path.join(vsDir, 'worktrees', 'P', 'u', 'a.ts')), 'ask');
+
+  // Existing user-supplied rule inside a managed root is preserved after the managed-root carve-out
+  const roRulePath = path.join(vsDir, 'worktrees', 'ro', '*');
+  const scopedRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: { '*': 'allow', [roRulePath.replaceAll('\\', '/')]: 'deny' } } }),
+  });
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'worktrees', 'ro', 'file.ts')), 'deny');
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'worktrees', 'P', 'u', 'file.ts')), 'allow');
+
+  // Non-worker role does not receive internal-state deny rules
+  const leadRules = captureEditRules('lead');
+  assert.equal(evalEdit(leadRules, path.join(vsDir, 'server.json')), 'allow');
+});
+
+test('Solid606 H1/H2: ACP worker permission handler refuses mktemp -d into ~/.vibesquad internal state (R0 hard gates) and allows /tmp', async (t) => {
+  const dir = makeTempDir(t, 'vs-acp-mktemp-perm-');
+  const vsHome = path.join(dir, 'vs-home');
+  mkdirSync(vsHome, { recursive: true });
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker' },
+    env: { TMPDIR: '/tmp', VIBESQUAD_HOME: vsHome },
+    requests: [
+      // 100: protected ~/.vibesquad mktemp -d -> denied
+      { toolCall: { toolCallId: 'm0', kind: 'execute', rawInput: { command: 'mktemp -d ~/.vibesquad/state.XXXXXX' } } },
+      // 101: protected $VIBESQUAD_HOME mktemp -d -> denied
+      { toolCall: { toolCallId: 'm1', kind: 'execute', rawInput: { command: `mktemp -d ${vsHome}/state.XXXXXX` } } },
+      // 102: TMPDIR=~/.vibesquad mktemp -d -> denied
+      { toolCall: { toolCallId: 'm2', kind: 'execute', rawInput: { command: 'TMPDIR=~/.vibesquad mktemp -d' } } },
+      // 103: nested bash -c with TMPDIR=~/.vibesquad -> denied
+      { toolCall: { toolCallId: 'm3', kind: 'execute', rawInput: { command: "TMPDIR=~/.vibesquad bash -c 'mktemp -d'" } } },
+      // 104: Bash tool_name without explicit kind -> denied
+      { toolCall: { toolCallId: 'm4', tool_name: 'Bash', tool_input: { command: 'mktemp -d ~/.vibesquad/bash.XXXXXX' } } },
+      // 105: ordinary /tmp mktemp -d -> allowed
+      { toolCall: { toolCallId: 'm5', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/acp-ok.XXXXXX' } } },
+      // 106: bare mktemp -d with TMPDIR=/tmp -> allowed
+      { toolCall: { toolCallId: 'm6', kind: 'execute', rawInput: { command: 'mktemp -d' } } },
+      // 107: managed scratch root mktemp -d -> allowed
+      { toolCall: { toolCallId: 'm7', kind: 'execute', rawInput: { command: 'mktemp -d ~/.vibesquad/scratch/P/u/sub.XXXXXX' } } },
+      // 108: edit tool whose content mentions mktemp -d ~/.vibesquad/... -> allowed (not execute)
+      { toolCall: { toolCallId: 'm8', kind: 'edit', name: 'write_file', rawInput: { path: '/tmp/doc.md', content: 'mktemp -d ~/.vibesquad/state.XXXXXX' } } },
+    ],
+  });
+  for (const id of [100, 101, 102, 103, 104]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id}`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /VibeSquad internal state/, `request ${id}`);
+    assert.match(reason, /R0 hard gates/, `request ${id}`);
+    assert.match(reason, /secrets/, `request ${id}`);
+    assert.match(reason, /Tier A security review independence/, `request ${id}`);
+  }
+  for (const id of [105, 106, 107, 108]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ao', `request ${id}`);
+  }
+});
+
+test('Solid606 M1: guardEditPermissions preserves prior ask/deny rules starting above managed roots without weakening deniedVs', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-edit-above-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  mkdirSync(worktree, { recursive: true });
+
+  const captureEditRules = (editConfig) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: editConfig } }),
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  const normHome = home.replaceAll('\\', '/');
+  const normVs = vsDir.replaceAll('\\', '/');
+  const wtFile = path.join(worktree, 'src', 'a.ts');
+  const wtSecret = path.join(worktree, 'src', 'secret.env');
+  const vsSecret = path.join(vsDir, 'secret.json');
+  const vsServer = path.join(vsDir, 'server.json');
+
+  // Broad ancestor ask rule (/home/u/**) stays ask on managed roots and deny on internal state
+  const ancestorAsk = captureEditRules({ '*': 'allow', [`${normHome}/**`]: 'ask' });
+  assert.equal(evalEdit(ancestorAsk, wtFile), 'ask');
+  assert.equal(evalEdit(ancestorAsk, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'ask');
+  assert.equal(evalEdit(ancestorAsk, path.join(vsDir, 'cache', 'P', 'x')), 'ask');
+  assert.equal(evalEdit(ancestorAsk, vsServer), 'deny');
+  assert.equal(evalEdit(ancestorAsk, path.join(home, 'notes.md')), 'ask');
+
+  // Tilde-prefixed dotfile ask rule (~/.*) stays ask on managed roots and deny on internal state
+  const tildeAsk = captureEditRules({ '*': 'allow', '~/.*': 'ask' });
+  assert.equal(evalEdit(tildeAsk, wtFile), 'ask');
+  assert.equal(evalEdit(tildeAsk, vsServer), 'deny');
+
+  // ~/.vibesquad/** deny rule stays deny on managed roots and internal state
+  const vsDeny = captureEditRules({ '*': 'allow', '~/.vibesquad/**': 'deny' });
+  assert.equal(evalEdit(vsDeny, wtFile), 'deny');
+  assert.equal(evalEdit(vsDeny, vsServer), 'deny');
+
+  // Literal ~/.vibesquad/** deny rule stays deny on managed roots and internal state
+  const absVsDeny = captureEditRules({ '*': 'allow', [`${normVs}/**`]: 'deny' });
+  assert.equal(evalEdit(absVsDeny, wtFile), 'deny');
+  assert.equal(evalEdit(absVsDeny, vsServer), 'deny');
+
+  // Pattern-based ask rule (*secret*) stays ask for matching managed files, allow for non-matching managed files, deny for internal state
+  const secretAsk = captureEditRules({ '*': 'allow', '*secret*': 'ask' });
+  assert.equal(evalEdit(secretAsk, wtSecret), 'ask');
+  assert.equal(evalEdit(secretAsk, wtFile), 'allow');
+  assert.equal(evalEdit(secretAsk, vsSecret), 'deny');
+  assert.equal(evalEdit(secretAsk, vsServer), 'deny');
+
+  // Pattern-based deny rule (*secret*) stays deny for matching managed files and allow for non-matching managed files
+  const secretDeny = captureEditRules({ '*': 'allow', '*secret*': 'deny' });
+  assert.equal(evalEdit(secretDeny, wtSecret), 'deny');
+  assert.equal(evalEdit(secretDeny, wtFile), 'allow');
+  assert.equal(evalEdit(secretDeny, vsServer), 'deny');
+
+  // **/secret.env ask rule matches both direct and nested files in managed roots
+  const globSecretAsk = captureEditRules({ '*': 'allow', '**/secret.env': 'ask' });
+  assert.equal(evalEdit(globSecretAsk, path.join(vsDir, 'worktrees', 'secret.env')), 'ask');
+  assert.equal(evalEdit(globSecretAsk, wtSecret), 'ask');
+  assert.equal(evalEdit(globSecretAsk, wtFile), 'allow');
+  assert.equal(evalEdit(globSecretAsk, vsServer), 'deny');
+
+  // Relative rule order is preserved: specific allow inside managed root after broad ask stays allow; allow outside deniedVs after broad deny stays allow
+  const okFile = path.join(worktree, 'ok.ts');
+  const outsideOk = path.join(home, 'other.ts');
+  const orderedAsk = captureEditRules({ '*': 'allow', [`${normHome}/**`]: 'ask', [okFile.replaceAll('\\', '/')]: 'allow' });
+  assert.equal(evalEdit(orderedAsk, okFile), 'allow');
+  assert.equal(evalEdit(orderedAsk, wtFile), 'ask');
+  assert.equal(evalEdit(orderedAsk, vsServer), 'deny');
+
+  const orderedDeny = captureEditRules({ '*': 'allow', [`${normHome}/**`]: 'deny', [outsideOk.replaceAll('\\', '/')]: 'allow' });
+  assert.equal(evalEdit(orderedDeny, outsideOk), 'allow');
+  assert.equal(evalEdit(orderedDeny, wtFile), 'deny');
+  assert.equal(evalEdit(orderedDeny, vsServer), 'deny');
+});
+
+test('Solid612 H1: readOnly reviewPolicy (Grok Review) refuses protected ~/.vibesquad mktemp -d before reviewToolRefusal', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = makeTempDir(t, 'vs-acp-grok-mktemp-');
+  const vsHome = path.join(dir, 'vs-home');
+  mkdirSync(vsHome, { recursive: true });
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'grok',
+    roleModes: { review: 'default' },
+    meta: { role: 'worker', profile: 'Review' },
+    modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] },
+    env: { TMPDIR: '/tmp', VIBESQUAD_HOME: vsHome },
+    requests: [
+      // 100: protected ~/.vibesquad mktemp -d -> refused by mktempStateRefusal
+      { toolCall: { toolCallId: 'gm0', kind: 'execute', rawInput: { command: 'mktemp -d ~/.vibesquad/state.XXXXXX' } } },
+      // 101: protected $VIBESQUAD_HOME mktemp -d -> refused by mktempStateRefusal
+      { toolCall: { toolCallId: 'gm1', kind: 'execute', rawInput: { command: `mktemp -d ${vsHome}/state.XXXXXX` } } },
+      // 102: exported TMPDIR=~/.vibesquad across segments -> refused by mktempStateRefusal
+      { toolCall: { toolCallId: 'gm2', kind: 'execute', rawInput: { command: 'export TMPDIR=~/.vibesquad && mktemp -d' } } },
+      // 103: ordinary /tmp mktemp -d -> NOT blocked by mktempStateRefusal
+      { toolCall: { toolCallId: 'gm3', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/grok-ok.XXXXXX' } } },
+    ],
+  });
+  for (const id of [100, 101, 102]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id}`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /VibeSquad internal state/, `request ${id}`);
+  }
+  const okReason = byId.get(103)?._meta?.['vibesquad/denyReason'] ?? '';
+  assert.doesNotMatch(okReason, /VibeSquad internal state/);
+  assert.match(okReason, /not on the read-only Review allowlist/);
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ro');
+
+  // Non-readOnly reviewPolicy (opencode Review) also enforces mktempStateRefusal while allowing ordinary /tmp mktemp -d
+  const opencodeReview = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Review' },
+    env: { TMPDIR: '/tmp', VIBESQUAD_HOME: vsHome },
+    requests: [
+      { toolCall: { toolCallId: 'or0', kind: 'execute', rawInput: { command: 'mktemp -d ~/.vibesquad/state.XXXXXX' } } },
+      { toolCall: { toolCallId: 'or1', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/review-ok.XXXXXX' } } },
+    ],
+  });
+  assert.equal(opencodeReview.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(opencodeReview.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);
+  assert.equal(opencodeReview.byId.get(101)?.outcome?.optionId, 'ao');
+});
+
+test('Solid612 M1: guardEditPermissions replays overlapping broad allow rules inside managed roots without weakening deniedVs', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-edit-allow-replay-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  mkdirSync(worktree, { recursive: true });
+
+  const captureEditRules = (editConfig, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: editConfig } }),
+      ...extraEnv,
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  const normHome = home.replaceAll('\\', '/');
+  const normVs = vsDir.replaceAll('\\', '/');
+  const wtTs = path.join(worktree, 'src', 'a.ts');
+  const wtMd = path.join(worktree, 'src', 'a.md');
+  const vsServer = path.join(vsDir, 'server.json');
+  const vsTs = path.join(vsDir, 'secret.ts');
+  const profilesFile = path.join(worktree, 'profiles.json');
+
+  // Broad ask followed by '*.ts': 'allow' preserves allow for .ts in managed roots while keeping .md ask and internal state denied
+  const extAllow = captureEditRules(
+    { '*': 'allow', [`${normHome}/**`]: 'ask', '*.ts': 'allow' },
+    { VIBESQUAD_PROFILES_PATH: profilesFile },
+  );
+  assert.equal(evalEdit(extAllow, wtTs), 'allow');
+  assert.equal(evalEdit(extAllow, wtMd), 'ask');
+  assert.equal(evalEdit(extAllow, vsServer), 'deny');
+  assert.equal(evalEdit(extAllow, vsTs), 'deny');
+  assert.equal(evalEdit(extAllow, profilesFile), 'deny');
+
+  // Broad deny followed by '/home/u/.vibesquad/**': 'allow' preserves allow in managed roots while keeping internal state denied
+  const vsSubAllow = captureEditRules({ '*': 'allow', [`${normHome}/**`]: 'deny', [`${normVs}/**`]: 'allow' });
+  assert.equal(evalEdit(vsSubAllow, wtTs), 'allow');
+  assert.equal(evalEdit(vsSubAllow, wtMd), 'allow');
+  assert.equal(evalEdit(vsSubAllow, vsServer), 'deny');
+  assert.equal(evalEdit(vsSubAllow, vsTs), 'deny');
+
+  // A later broad deny still overrides an earlier broad allow inside managed roots
+  const allowThenDeny = captureEditRules({ '*': 'allow', '*.ts': 'allow', [`${normHome}/**`]: 'deny' });
+  assert.equal(evalEdit(allowThenDeny, wtTs), 'deny');
+  assert.equal(evalEdit(allowThenDeny, vsServer), 'deny');
+
+  // Solid616 M1: '*' position is preserved so an earlier ask/deny rule followed by '*': 'allow' stays allow inside managed roots
+  const askBeforeStarAllow = captureEditRules(
+    { [`${normHome}/**`]: 'ask', '*': 'allow' },
+    { VIBESQUAD_PROFILES_PATH: profilesFile },
+  );
+  assert.equal(evalEdit(askBeforeStarAllow, wtTs), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, wtMd), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, path.join(vsDir, 'cache', 'P', 'x')), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, vsServer), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllow, vsTs), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllow, profilesFile), 'deny');
+
+  const extAskBeforeStarAllow = captureEditRules({ '*.ts': 'ask', '*': 'allow' });
+  assert.equal(evalEdit(extAskBeforeStarAllow, wtTs), 'allow');
+  assert.equal(evalEdit(extAskBeforeStarAllow, wtMd), 'allow');
+  assert.equal(evalEdit(extAskBeforeStarAllow, vsTs), 'deny');
+
+  // Rules after '*' still override '*' inside managed roots, while internal state remains denied
+  const askBeforeStarAllowThenDeny = captureEditRules({ [`${normHome}/**`]: 'ask', '*': 'allow', '*.secret': 'deny' });
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, wtTs), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, path.join(worktree, 'src', 'a.secret')), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, vsServer), 'deny');
+});
+
 // idea-3372: Grok ends the turn (stopReason cancelled) on its own right after our reject_once; the runner re-prompts.
 const NPX_REQ = { toolCall: { toolCallId: 'c1', kind: 'execute', title: 'Execute `npx vite build --outDir /x/dist`' } };
 const grokRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [NPX_REQ], requestsEveryPrompt: false, ...o });
@@ -547,4 +948,533 @@ test('a refused edit that keeps cancelling stops at the cap with a tool note', a
   assert.equal(r.prompts.length, 1 + MAX_REFUSAL_REPROMPTS);
   assert.equal(r.turnDones[0].stopReason, 'cancelled');
   assert.match(r.turnDones[0].note, /^cancelled by refused tool: edit request Write `/);
+});
+
+test('Solid641 H2: guarded worker edit/delete/move/execute permission requests grant allow_once only, never allow_always', async (t) => {
+  const allowAlwaysOnlyOpts = [
+    { optionId: 'aa', kind: 'allow_always' },
+    { optionId: 'ro', kind: 'reject_once' },
+  ];
+  const bothOpts = [
+    { optionId: 'aa', kind: 'allow_always' },
+    { optionId: 'ao', kind: 'allow_once' },
+    { optionId: 'ro', kind: 'reject_once' },
+  ];
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // Guarded calls offering only allow_always MUST be refused (ro)
+      { toolCall: { toolCallId: 'g1', kind: 'edit', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g2', kind: 'write', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g3', kind: 'delete', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g4', kind: 'move', rawInput: { old_path: '/tmp/a', new_path: '/tmp/b' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g5', kind: 'execute', rawInput: { command: 'echo ok' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g6', rawInput: { command: 'echo ok' } }, options: allowAlwaysOnlyOpts },
+      { toolCall: { toolCallId: 'g7', name: 'write_file', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+      // Guarded calls offering both allow_always and allow_once MUST choose allow_once (ao)
+      { toolCall: { toolCallId: 'g8', kind: 'edit', rawInput: { path: '/tmp/ok.txt' } }, options: bothOpts },
+      { toolCall: { toolCallId: 'g9', kind: 'execute', rawInput: { command: 'echo ok' } }, options: bothOpts },
+      // Unguarded read call offering only allow_always keeps allow_always (aa)
+      { toolCall: { toolCallId: 'g10', kind: 'read', rawInput: { path: '/tmp/ok.txt' } }, options: allowAlwaysOnlyOpts },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104, 105, 106]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse allow_always-only`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /only allow_once/, `request ${id}`);
+  }
+  assert.equal(byId.get(107)?.outcome?.optionId, 'ao', 'guarded edit must select allow_once');
+  assert.equal(byId.get(108)?.outcome?.optionId, 'ao', 'guarded execute must select allow_once');
+  assert.equal(byId.get(109)?.outcome?.optionId, 'aa', 'unguarded read may select allow_always');
+});
+
+test('Solid644 H2: ACP refuses empty-target guarded writes and empty-command guarded executes', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // 100-104: guarded writes with no usable target path -> refused
+      { toolCall: { toolCallId: 'ew0', kind: 'edit' } },
+      { toolCall: { toolCallId: 'ew1', kind: 'write', rawInput: { content: 'hello' } } },
+      { toolCall: { toolCallId: 'ew2', kind: 'delete', rawInput: { path: '   ' } } },
+      { toolCall: { toolCallId: 'ew3', kind: 'move', rawInput: {} } },
+      { toolCall: { toolCallId: 'ew4', name: 'edit_file', rawInput: {} } },
+      // 105-110: guarded executes with no readable command -> refused
+      { toolCall: { toolCallId: 'ee0', kind: 'execute' } },
+      { toolCall: { toolCallId: 'ee1', kind: 'execute', rawInput: {} } },
+      { toolCall: { toolCallId: 'ee2', kind: 'execute', rawInput: { command: '' } } },
+      { toolCall: { toolCallId: 'ee3', kind: 'execute', rawInput: { command: '   ' } } },
+      { toolCall: { toolCallId: 'ee4', kind: 'execute', rawInput: { command: [] } } },
+      { toolCall: { toolCallId: 'ee5', tool_name: 'Bash', tool_input: {} } },
+      // 111-112: valid ordinary target/command -> allowed (allow_once)
+      { toolCall: { toolCallId: 'ok0', kind: 'edit', rawInput: { path: '/tmp/ok-644.txt' } } },
+      { toolCall: { toolCallId: 'ok1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `empty-target write ${id} must refuse`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /no target path could be verified/, `request ${id}`);
+    assert.match(reason, /R0 hard gates/, `request ${id}`);
+    assert.match(reason, /secrets/, `request ${id}`);
+    assert.match(reason, /Tier A security review independence/, `request ${id}`);
+  }
+  for (const id of [105, 106, 107, 108, 109, 110]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `empty-command execute ${id} must refuse`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /no readable command/, `request ${id}`);
+    assert.match(reason, /R0 hard gates/, `request ${id}`);
+    assert.match(reason, /secrets/, `request ${id}`);
+    assert.match(reason, /Tier A security review independence/, `request ${id}`);
+  }
+  assert.equal(byId.get(111)?.outcome?.optionId, 'ao', 'valid write must allow_once');
+  assert.equal(byId.get(112)?.outcome?.optionId, 'ao', 'valid execute must allow_once');
+
+  // Non-readOnly reviewPolicy (opencode Review) also refuses empty-target write and empty-command execute
+  const reviewRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Review' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      { toolCall: { toolCallId: 'rw0', kind: 'edit', rawInput: {} } },
+      { toolCall: { toolCallId: 're0', kind: 'execute', rawInput: { command: '' } } },
+    ],
+  });
+  assert.equal(reviewRes.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(reviewRes.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no target path could be verified/);
+  assert.equal(reviewRes.byId.get(101)?.outcome?.optionId, 'ro');
+  assert.match(reviewRes.byId.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  // Non-worker session with shell gate (lead with active drain) also refuses empty-command execute
+  const dir = makeTempDir(t, 'vs-acp-empty-exec-gate-');
+  const drainFile = path.join(dir, 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ state: 'draining', until: Date.now() + 60_000 }));
+  const gateRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'lead' },
+    env: { TMPDIR: '/tmp', VS_SHELL_GATE_DRAIN: drainFile },
+    requests: [
+      { toolCall: { toolCallId: 'ge0', kind: 'execute', rawInput: { command: '' } } },
+      { toolCall: { toolCallId: 'ge1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+  assert.equal(gateRes.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(gateRes.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+  assert.equal(gateRes.byId.get(101)?.outcome?.optionId, 'ao');
+});
+
+test('Solid647 H2: ACP refuses move permission requests missing either source or destination endpoint', async (t) => {
+  const vsHome = makeTempDir(t, 'vs-acp-move-647-');
+  const vsTarget = path.join(vsHome, 'profiles.json');
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp', VIBESQUAD_HOME: vsHome },
+    requests: [
+      // 100-104: single-endpoint / duplicate-side / duplicate-location moves -> refused (missing-target)
+      { toolCall: { toolCallId: 'm0', kind: 'move', rawInput: { source: '/tmp/a' } } },
+      { toolCall: { toolCallId: 'm1', kind: 'move', rawInput: { destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm2', kind: 'move', rawInput: { source: '/tmp/a', from: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm3', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }] } },
+      { toolCall: { toolCallId: 'm4', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }, { path: '/tmp/a' }] } },
+      // 105-106: both safe -> allow_once
+      { toolCall: { toolCallId: 'm5', kind: 'move', rawInput: { source: '/tmp/a', destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm6', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }, { path: '/tmp/b' }] } },
+      // 107-108: one protected endpoint -> refused (internal state)
+      { toolCall: { toolCallId: 'm7', kind: 'move', rawInput: { source: vsTarget, destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm8', kind: 'move', rawInput: { source: '/tmp/a', destination: vsTarget } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `incomplete move ${id} must refuse`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /no target path could be verified/, `request ${id}`);
+  }
+  assert.equal(byId.get(105)?.outcome?.optionId, 'ao', 'move with safe source+destination must allow_once');
+  assert.equal(byId.get(106)?.outcome?.optionId, 'ao', 'move with two safe locations must allow_once');
+  for (const id of [107, 108]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `protected move ${id} must refuse`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /internal state/, `request ${id}`);
+  }
+});
+
+test('Solid652 H1: guardEditPermissions keeps protected ~/.vibesquad roots denied when managed roots overlap or symlink into them', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-overlap-652-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const vsTeams = path.join(vsDir, 'teams', 't1');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  const scratch = path.join(vsDir, 'scratch', 'P', 'u');
+  const cache = path.join(vsDir, 'cache', 'P');
+  mkdirSync(vsTeams, { recursive: true });
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  mkdirSync(cache, { recursive: true });
+
+  const captureEditRules = (editConfig, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: editConfig } }),
+      ...extraEnv,
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  const normVs = vsDir.replaceAll('\\', '/');
+  const vsServer = path.join(vsDir, 'server.json');
+  const vsTeamFile = path.join(vsTeams, 'roster.json');
+  const wtFile = path.join(worktree, 'a.ts');
+  const scratchFile = path.join(scratch, 'note.md');
+  const cacheFile = path.join(cache, 'c.bin');
+
+  // Default non-overlapping config: canonical subdirs allowed, protected internal state denied
+  const defRules = captureEditRules({ '*': 'allow' });
+  assert.equal(evalEdit(defRules, vsServer), 'deny');
+  assert.equal(evalEdit(defRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(defRules, wtFile), 'allow');
+  assert.equal(evalEdit(defRules, scratchFile), 'allow');
+  assert.equal(evalEdit(defRules, cacheFile), 'allow');
+
+  // VIBESQUAD_SCRATCH_DIR=~/.vibesquad: protected root must stay denied even with broad allow rules
+  const scratchEqRules = captureEditRules({ '*': 'allow', [`${normVs}/**`]: 'allow' }, { VIBESQUAD_SCRATCH_DIR: vsDir });
+  assert.equal(evalEdit(scratchEqRules, vsServer), 'deny');
+  assert.equal(evalEdit(scratchEqRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(scratchEqRules, scratchFile), 'deny');
+  assert.equal(evalEdit(scratchEqRules, wtFile), 'allow');
+  assert.equal(evalEdit(scratchEqRules, cacheFile), 'allow');
+
+  // VIBESQUAD_WORKTREES_DIR=~/.vibesquad/.. (home): containing root must not drop deniedVs
+  const wtParentRules = captureEditRules({ '*': 'allow' }, { VIBESQUAD_WORKTREES_DIR: path.join(vsDir, '..') });
+  assert.equal(evalEdit(wtParentRules, vsServer), 'deny');
+  assert.equal(evalEdit(wtParentRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(wtParentRules, wtFile), 'deny');
+  assert.equal(evalEdit(wtParentRules, path.join(home, 'ok.txt')), 'allow');
+
+  if (process.platform !== 'win32') {
+    const symTeams = path.join(dir, 'sym-teams');
+    symlinkSync(vsTeams, symTeams);
+    const symRules = captureEditRules({ '*': 'allow' }, { VIBESQUAD_SCRATCH_DIR: symTeams });
+    assert.equal(evalEdit(symRules, vsServer), 'deny');
+    assert.equal(evalEdit(symRules, vsTeamFile), 'deny');
+    assert.equal(evalEdit(symRules, wtFile), 'allow');
+    assert.equal(evalEdit(symRules, cacheFile), 'allow');
+  }
+});
+
+test('Solid655 H1: guardEditPermissions enforces ~/.vibesquad deny on permissions arrays and agent/agents permission(s) overrides', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-h1-655-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  const scratch = path.join(vsDir, 'scratch', 'P', 'u');
+  const cache = path.join(vsDir, 'cache', 'P');
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  mkdirSync(cache, { recursive: true });
+
+  const captureConfig = (cfg, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg),
+      ...extraEnv,
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}');
+  };
+
+  const matchGlob = (pattern, target) => {
+    const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+    return re.test(target);
+  };
+  const evalPermMap = (perm, target, fallback = 'allow') => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = typeof perm === 'string' ? perm : (typeof perm?.['*'] === 'string' ? perm['*'] : fallback);
+    const edit = typeof perm?.edit === 'string' ? { '*': perm.edit } : (perm?.edit ?? {});
+    for (const [pattern, action] of Object.entries(edit)) {
+      if (matchGlob(pattern, norm)) verdict = action;
+    }
+    return verdict;
+  };
+  const evalPermArray = (arr, target, fallback = 'allow', actionName = 'edit') => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = fallback;
+    for (const r of arr ?? []) {
+      if ((r.action === actionName || r.action === '*') && matchGlob(r.resource, norm)) verdict = r.effect;
+    }
+    return verdict;
+  };
+
+  const vsServer = path.join(vsDir, 'server.json');
+  const normServer = vsServer.replaceAll('\\', '/');
+  const normVs = vsDir.replaceAll('\\', '/');
+  const wtFile = path.join(worktree, 'a.ts');
+  const scratchFile = path.join(scratch, 'note.md');
+  const cacheFile = path.join(cache, 'c.bin');
+  const roWt = path.join(vsDir, 'worktrees', 'ro', '*');
+  const roWtFile = path.join(vsDir, 'worktrees', 'ro', 'file.ts');
+  const profilesFile = path.join(worktree, 'profiles.json');
+
+  // 1) Top-level v2 permissions array cannot re-allow protected ~/.vibesquad paths,
+  //    preserves managed-root ask/deny rules, and still denies workerRecords
+  const outTop = captureConfig({
+    permission: { edit: { '*': 'allow' } },
+    permissions: [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'edit', resource: `${normVs}/**`, effect: 'allow' },
+      { action: 'edit', resource: normServer, effect: 'allow' },
+      { action: 'edit', resource: roWt.replaceAll('\\', '/'), effect: 'deny' },
+    ],
+  }, { VIBESQUAD_PROFILES_PATH: profilesFile });
+  assert.equal(evalPermMap(outTop.permission, vsServer), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, path.join(vsDir, 'teams', 't1', 'x.json')), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, wtFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, scratchFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, cacheFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, roWtFile), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, profilesFile), 'deny');
+
+  // 2) Top-level permissions with '*' -> 'ask' must not escalate managed subroots to 'allow'
+  const outAsk = captureConfig({
+    permissions: [
+      { action: 'edit', resource: '*', effect: 'ask' },
+      { action: 'edit', resource: normServer, effect: 'allow' },
+    ],
+  });
+  assert.equal(evalPermArray(outAsk.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAsk.permissions, wtFile), 'ask');
+  assert.equal(evalPermArray(outAsk.permissions, scratchFile), 'ask');
+
+  // 3) Per-agent agent.<name>.permission and agent.<name>.permissions (and v2 agents.<name>.*) cannot re-allow protected paths
+  const outAgents = captureConfig({
+    permission: { edit: { '*': 'allow' } },
+    agent: {
+      build: {
+        permission: { edit: { '*': 'allow', [normServer]: 'allow' } },
+        permissions: [
+          { action: 'edit', resource: '*', effect: 'allow' },
+          { action: 'edit', resource: normServer, effect: 'allow' },
+        ],
+      },
+      customStr: {
+        permission: 'allow',
+      },
+      legacyWrite: {
+        permissions: [
+          { action: 'write', resource: normServer, effect: 'allow' },
+        ],
+      },
+    },
+    agents: {
+      editor: {
+        permission: { edit: { '*': 'ask', [normServer]: 'allow' } },
+        permissions: [
+          { action: 'edit', resource: '*', effect: 'ask' },
+          { action: 'edit', resource: normServer, effect: 'allow' },
+        ],
+      },
+    },
+  });
+  assert.equal(evalPermMap(outAgents.agent.build.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agent.build.permission, wtFile), 'allow');
+  assert.equal(evalPermArray(outAgents.agent.build.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAgents.agent.build.permissions, wtFile), 'allow');
+  assert.equal(evalPermMap(outAgents.agent.customStr.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agent.customStr.permission, wtFile), 'allow');
+  assert.equal(evalPermArray(outAgents.agent.legacyWrite.permissions, vsServer, 'allow', 'write'), 'deny');
+  assert.equal(evalPermArray(outAgents.agent.legacyWrite.permissions, wtFile, 'allow', 'write'), 'allow');
+  assert.equal(evalPermMap(outAgents.agents.editor.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agents.editor.permission, wtFile), 'ask');
+  assert.equal(evalPermArray(outAgents.agents.editor.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAgents.agents.editor.permissions, wtFile), 'ask');
+});
+
+test('Solid655 H3: ACP refuses delete and move on a symlink inside ~/.vibesquad pointing to /tmp/safe', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = makeTempDir(t, 'vs-acp-h3-655-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const safeTmp = path.join(dir, 'safe-target');
+  mkdirSync(vsDir, { recursive: true });
+  writeFileSync(safeTmp, 'safe');
+  const linkInVs = path.join(vsDir, 'link-to-tmp');
+  symlinkSync(safeTmp, linkInVs);
+  const safeOther = path.join(dir, 'other-safe');
+
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { HOME: home, USERPROFILE: home, TMPDIR: '/tmp' },
+    requests: [
+      { toolCall: { toolCallId: 'd1', kind: 'delete', rawInput: { path: linkInVs } } },
+      { toolCall: { toolCallId: 'm1', kind: 'move', rawInput: { source: linkInVs, destination: safeOther } } },
+      { toolCall: { toolCallId: 'm2', kind: 'move', rawInput: { source: safeTmp, destination: linkInVs } } },
+      // Control: delete on safe target itself stays allowed
+      { toolCall: { toolCallId: 'd-ok', kind: 'delete', rawInput: { path: safeTmp } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse symlink inside ~/.vibesquad`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /internal state/, `request ${id}`);
+  }
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ao', 'safe target delete stays allowed');
+});
+
+test('Solid676 M1: guarded ACP edit/write/delete/move and execute requests require a matching sessionId', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    sessionId: 'sess-own',
+    requests: [
+      // 100-103: guarded edit with relative safe path -> missing, null, empty, mismatched sessionId MUST refuse
+      { sessionId: undefined, toolCall: { toolCallId: 's0', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: null, toolCall: { toolCallId: 's1', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: '', toolCall: { toolCallId: 's2', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's3', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      // 104-106: guarded write, delete, move with mismatched/missing sessionId MUST refuse
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's4', kind: 'write', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: undefined, toolCall: { toolCallId: 's5', kind: 'delete', rawInput: { path: 'src/ok.txt' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's6', kind: 'move', rawInput: { source: 'src/a.txt', destination: 'src/b.txt' } } },
+      // 107-110: guarded execute (explicit kind and Bash tool_name) with missing/empty/mismatched sessionId MUST refuse
+      { sessionId: undefined, toolCall: { toolCallId: 's7', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: '', toolCall: { toolCallId: 's8', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's9', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'sess-other', toolCall: { toolCallId: 's10', tool_name: 'Bash', tool_input: { command: 'echo ok' } } },
+      // 111-115: matching sessionId on safe relative paths / commands MUST allow_once
+      { toolCall: { toolCallId: 'ok0', kind: 'edit', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok1', kind: 'write', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok2', kind: 'delete', rawInput: { path: 'src/ok.txt' } } },
+      { toolCall: { toolCallId: 'ok3', kind: 'move', rawInput: { source: 'src/a.txt', destination: 'src/b.txt' } } },
+      { toolCall: { toolCallId: 'ok4', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      // 116: unguarded read with mismatched sessionId stays unaffected
+      { sessionId: 'sess-other', toolCall: { toolCallId: 'r0', kind: 'read', rawInput: { path: 'README.md' } } },
+    ],
+  });
+
+  for (let id = 100; id <= 110; id++) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse missing/mismatched sessionId`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `request ${id}`);
+  }
+  for (let id = 111; id <= 115; id++) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ao', `request ${id} with matching sessionId must allow_once`);
+  }
+  assert.equal(byId.get(116)?.outcome?.optionId, 'ao', 'unguarded read stays unaffected');
+
+  // Non-worker with shell gate (lead with active drain) also requires matching sessionId for guarded execute
+  const dir = makeTempDir(t, 'vs-acp-sess-gate-');
+  const drainFile = path.join(dir, 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ state: 'draining', until: Date.now() + 60_000 }));
+  const gateRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'lead' },
+    env: { TMPDIR: '/tmp', VS_SHELL_GATE_DRAIN: drainFile },
+    sessionId: 'lead-sess',
+    requests: [
+      { sessionId: undefined, toolCall: { toolCallId: 'gs0', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { sessionId: 'other-sess', toolCall: { toolCallId: 'gs1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+      { toolCall: { toolCallId: 'gs2', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+  for (const id of [100, 101]) {
+    assert.equal(gateRes.byId.get(id)?.outcome?.optionId, 'ro', `gated lead execute ${id} must refuse bad sessionId`);
+    assert.match(gateRes.byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `gated lead execute ${id}`);
+  }
+  assert.equal(gateRes.byId.get(102)?.outcome?.optionId, 'ao', 'gated lead execute with matching sessionId allows');
+
+  // Guarded worker requests arriving before session/new establishes a session MUST be refused
+  const home = path.join(dir, 'home');
+  mkdirSync(home, { recursive: true });
+  const preResponses = new Map();
+  let resolveDone;
+  const preDone = new Promise((r) => { resolveDone = r; });
+  const preSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit('exit', 0, null);
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const msg = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (msg.method === 'initialize') {
+          child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+          const opts = [
+            { optionId: 'ao', kind: 'allow_once' },
+            { optionId: 'ro', kind: 'reject_once' },
+          ];
+          child.stdout.write(JSON.stringify({
+            jsonrpc: '2.0', id: 200, method: 'session/request_permission',
+            params: { sessionId: 'pre-sess', toolCall: { toolCallId: 'p0', kind: 'edit', rawInput: { path: 'src/ok.txt' } }, options: opts },
+          }) + '\n');
+          child.stdout.write(JSON.stringify({
+            jsonrpc: '2.0', id: 201, method: 'session/request_permission',
+            params: { toolCall: { toolCallId: 'p1', kind: 'execute', rawInput: { command: 'echo ok' } }, options: opts },
+          }) + '\n');
+        } else if (!msg.method) {
+          preResponses.set(msg.id, msg.result);
+          if (preResponses.size === 2) resolveDone();
+        }
+      }
+    });
+    return child;
+  };
+  const preAdapter = createAcpAdapter({ spawnImpl: preSpawn, provider: 'opencode', mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const preHandle = preAdapter.start({
+    id: 'rn-pre-sess', cwd: dir, meta: { role: 'worker', profile: 'Implement' },
+    systemPrompt: '', env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, TMPDIR: '/tmp' },
+    emit: () => {}, onExit: () => {},
+  });
+  t.after(() => preHandle.kill());
+  await preDone;
+  for (const id of [200, 201]) {
+    assert.equal(preResponses.get(id)?.outcome?.optionId, 'ro', `pre-session request ${id} must refuse`);
+    assert.match(preResponses.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `pre-session request ${id}`);
+  }
 });

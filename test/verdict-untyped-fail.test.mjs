@@ -52,6 +52,72 @@ test("3381 null paths: no verdict stays NO VERDICT, a typed PASS stays PASS, pro
   assert.equal(untypedFailLine(undefined), null);
 });
 
+test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) are not FAIL verdicts", () => {
+  const headings = [
+    "**Fail-closed check:**",
+    "**Fail-closed spot-check (scripts/foo.mjs)**",
+    "### Fail-closed checks",
+    "Fail-closed checks",
+    "fail-closed checks",
+    "**FAIL-closed**",
+    "**FAIL**-closed",
+    "***FAIL***-closed",
+    "***Fail***-closed",
+    "### Verdict: Fail-closed checks",
+    "- **Verdict:** Fail-closed check",
+    "**Fail-safe check:**",
+    "fail-safe fallback",
+    "**Fail-open guard:**",
+    "Fail-open mode",
+    "**Fail-fast behavior**",
+    "fail-fast check",
+    "fail-soft degradation",
+    "fail-over recovery",
+    "fail-back procedure",
+  ];
+  for (const h of headings) {
+    const report = `Summary\n\n${h}\nVerified everything fails closed.\n\nPASS 0/1/3 ${TIP}`;
+    assert.deepEqual(reviewVerdict(report), {
+      line: `PASS 0/1/3 ${TIP}`,
+      kind: "code",
+      sha: TIP,
+      base: null,
+      verdict: "PASS",
+      high: 0,
+      medium: 1,
+      low: 3,
+    }, h);
+    assert.equal(untypedFailLine(report), null, h);
+    assert.equal(itemVerdict(reviewer({ final: report })), `PASS 0/1/3 ${TIP}`, h);
+    assert.equal(reportsFailure(report), false, h);
+    const d = digestVerdictText({ workerText: report, digestText: "PASS: ok", reviewer: true });
+    assert.equal(d.noVerdict, false, h);
+    assert.equal(d.verdictLine, `PASS 0/1/3 ${TIP}`, h);
+  }
+  // Real untyped FAIL lines (including non-compound / capitalized hyphen tails and triple-emphasis FAIL) still fail closed.
+  for (const line of [
+    "FAIL",
+    "FAIL: broken",
+    "**FAIL**",
+    "***FAIL***",
+    "**FAIL**: broken",
+    "FAIL - missing tests",
+    "FAIL-0/1/0 abc1234",
+    "FAIL- 2 tests red",
+    "FAIL-high: auth bypass",
+    "FAIL-H/M/L",
+    "FAIL-Closed: missing check",
+    "### Verdict: FAIL-high: auth bypass",
+    "### Verdict: FAIL-Closed: missing check",
+  ]) {
+    const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
+    assert.equal(reviewVerdict(mixed), null, line);
+    assert.equal(untypedFailLine(mixed), line, line);
+    assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line}`, line);
+    assert.equal(reportsFailure(mixed), true, line);
+  }
+});
+
 test("no-verdict-label: authoritative item.final or empty item.verdictLine ignores a digest-synthesized FAIL in item.report", () => {
   const ux = { kind: "agent", ref: "rn-ux", state: "done", labels: { role: "worker", profile: "UX Review" } };
   const cleanFinal = "Verdict for be3972f0e: PASS. No critical or major issues.\n| Send error | Partly fixed | Banner says \"Not sent: 1 failed (kept open below)\" |";

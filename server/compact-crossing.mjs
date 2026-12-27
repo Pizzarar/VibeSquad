@@ -47,7 +47,7 @@ export function compactNotAttempted(res) {
  */
 const DEAD_FOR_COMPACT = new Set(["error", "errored", "closed", "lost", "exited"]);
 export function isDeadForCompact(agent) {
-  return Boolean(agent?.lost) || DEAD_FOR_COMPACT.has(String(agent?.status ?? "").trim().toLowerCase());
+  return Boolean(agent?.lost || agent?.exited) || DEAD_FOR_COMPACT.has(String(agent?.status ?? "").trim().toLowerCase());
 }
 
 /** K2b: the agent's meter is the ACP adapter's post-compact estimate (runner-backend usageFields), not a real reading. */

@@ -370,6 +370,12 @@ test("StorybookVault look fixes 1-7 & L2-L4: sticky Apply, preserved state, word
       assert.equal(await page.getByTestId("sb-vault-apply").innerText(), "Apply 38 of 40");
 
       // Pick 1 conflict & collapse Seen group & scroll down
+      const threeWayText = await page.getByTestId("sb-vault-conflict-bram_2").innerText();
+      assert.match(threeWayText, /Both changed/i);
+      assert.match(threeWayText, /Use your note/i);
+      assert.match(threeWayText, /Keep what the game says now/i);
+      assert.match(threeWayText, /Replaces the game's line with your note\./i);
+      assert.match(threeWayText, /Leaves the game as it is\./i);
       await page.getByTestId("sb-vault-conflict-bram_2").locator("input[type=radio]").first().check();
       assert.match(await page.getByTestId("sb-vault-unpicked-note").innerText(), /1 still needs a pick/i);
       await page.getByTestId("sb-vault-toggle-seen").click();

@@ -1,12 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build as viteBuild } from "vite";
-import { browserSkipReason, findBrowser, newestMtime, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright } from "../scripts/ui-overlap/env.mjs";
+import { prepareRemoteDist } from "./helpers/remote-dist.mjs";
 import { createRelayServer } from "../server/relay-server.mjs";
 import { createInProcessDispatcher, createRelayHost, loadOrCreateHostKeypair, selfCertifyingHostId } from "../server/relay-tunnel.mjs";
 import { createTryFrameStore, isTryFrameAssetPath, TRY_FRAME_PREFIX } from "../server/try-frame.mjs";
@@ -284,35 +285,9 @@ createRoot(document.getElementById("root")!).render(<Harness />);
   writeFileSync(join(staticDir, "index.html"), readFileSync(join(tmpRoot, "harness-dist", "index.html"), "utf8"));
 }
 
-function isRemoteDistFresh(remoteDist) {
-  const indexHtml = join(remoteDist, "index.html");
-  const trySandboxHtml = join(remoteDist, "try-sandbox.html");
-  const sriManifest = join(remoteDist, "sri-manifest.json");
-  if (!existsSync(indexHtml) || !existsSync(trySandboxHtml) || !existsSync(sriManifest)) return false;
-  const distMtime = Math.min(statSync(trySandboxHtml).mtimeMs, statSync(sriManifest).mtimeMs);
-  const srcMtime = newestMtime([
-    join(ROOT, "index.html"),
-    join(ROOT, "try-sandbox.html"),
-    join(ROOT, "src"),
-    join(ROOT, "public"),
-    join(ROOT, "vite.config.ts"),
-    join(ROOT, "package.json"),
-  ]);
-  return srcMtime > 0 && distMtime > srcMtime;
-}
-
 test("try-relay UI E2E: real relay + encrypted tunnel, Vite + real Godot, save isolation, size prompt, cancel, lost, 404/503", { skip: browserSkip, timeout: 180_000 }, async () => {
   const staticDir = join(tmpRoot, "dist-remote");
-  const remoteDist = join(ROOT, "dist-remote");
-  if (isRemoteDistFresh(remoteDist)) {
-    cpSync(remoteDist, staticDir, { recursive: true });
-  } else {
-    execFileSync(
-      process.execPath,
-      [join(ROOT, "node_modules", "vite", "bin", "vite.js"), "build", "--mode", "remote", "--outDir", staticDir],
-      { cwd: ROOT, stdio: "pipe" },
-    );
-  }
+  prepareRemoteDist({ root: ROOT, staticDir });
   assert.ok(existsSync(join(staticDir, "try-sandbox.html")), "try-sandbox.html must exist in remote build");
 
   const viteDist = join(tmpRoot, "vite-demo");

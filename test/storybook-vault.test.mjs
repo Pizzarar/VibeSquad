@@ -427,11 +427,11 @@ test("three-way conflict blocks automatic apply when game text also changed", as
     repoPath: work, home, allowedGitRoots: [tmp],
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
   }), /Nothing selected/);
-  // keep-game intentionally skips applying
+  // keep-game without hashes is refused with 409 so a stale screen cannot settle a changed conflict
   await assert.rejects(() => applyVaultChanges("harbor", { picks: { bram_1: { action: "keep-game" } } }, {
     repoPath: work, home, allowedGitRoots: [tmp],
     vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
-  }), /Nothing selected/);
+  }), (err) => err?.status === 409 && /Could not verify what you saw/i.test(err.message));
   // keep-mine applies owner wording intentionally (with hashes of what the owner saw)
   const c0 = st.conflicts[0];
   const res = await applyVaultChanges("harbor", {
@@ -1694,4 +1694,920 @@ test("M1/M2/L5: vault keeps stale marks after Apply/Undo, skips squash-merged br
   const committed = git(todayWt, "diff-tree", "--no-commit-id", "--name-only", "-r", app2.committed).split("\n").filter(Boolean);
   assert.equal(committed.includes("unrelated-staged.txt"), false, "unrelated staged file excluded from Apply commit");
   assert.equal(git(todayWt, "show", ":unrelated-staged.txt").trim(), "keep out", "unrelated staged file stays staged");
+});
+
+test("baseline-advance: Apply -> Undo keeps baseline; Apply -> unmerged keeps baseline; Apply -> squash merge -> main change clears false conflict; new owner edit stays real conflict; older state file works", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "ba-base");
+  const liveDir = path.join(tmp, "ba-live");
+  const home = path.join(tmp, "ba-home");
+  const wtRoot = path.join(tmp, "ba-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "ba-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Bring twenty coils at dawn.";
+  const C = "Bring forty coils to the north pier.";
+  const D = "Bring ten dry coils to Bram himself.";
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const vaultWith = (line) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, line),
+  });
+  writeVault(liveDir, vaultWith(B));
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  const baseOpts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const readBramBase = () => JSON.parse(fs.readFileSync(statePath, "utf8")).files["Characters/Traders/Bram.md"].blocks.bram_1.text;
+
+  // Verify older state file (no pendingApplied key) works without migration.
+  assert.equal("pendingApplied" in JSON.parse(fs.readFileSync(statePath, "utf8")), false);
+  const stOld = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:00:00Z") });
+  assert.equal(stOld.ready.length, 1);
+  assert.equal(stOld.conflicts.length, 0);
+
+  // 1. Apply A -> B, then Undo -> baseline must NOT move!
+  const appUndo = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: stOld.ready[0].beforeHash, afterHash: stOld.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:05:00Z") });
+  assert.equal(appUndo.ok, true);
+  assert.equal(readBramBase(), A, "Apply on review branch does NOT move baseline before merge");
+  await undoVaultApply("harbor", { repoPath: work, home, allowedGitRoots: [tmp], now: new Date("2026-12-26T10:06:00Z") });
+  assert.equal(readBramBase(), A, "Undo does NOT move baseline");
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).pendingApplied.length, 0, "Undo removes pendingApplied entry");
+
+  // 2. Apply A -> B again (stays unmerged on review branch) -> baseline must stay A!
+  const stBefore = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:10:00Z") });
+  const app1 = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: stBefore.ready[0].beforeHash, afterHash: stBefore.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:11:00Z") });
+  assert.equal(app1.ok, true);
+  await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:12:00Z") });
+  assert.equal(readBramBase(), A, "unmerged review branch does NOT move baseline");
+
+  // 3. Squash-merge review branch into main (B lands in main), then main changes B -> C BEFORE owner refreshes!
+  //    Also verify the owner's vault file is NEVER modified by VS.
+  git(work, "merge", "--squash", app1.branch);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash apply B");
+  const qlC = JSON.parse(fs.readFileSync(path.join(work, "data/questlines.json"), "utf8"));
+  qlC.questlines.bram.steps[0].story = C;
+  fs.writeFileSync(path.join(work, "data/questlines.json"), JSON.stringify(qlC, null, 2) + "\n", "utf8");
+  const csvC = fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8").replace(B, C);
+  fs.writeFileSync(path.join(work, "docs/review/text_review.csv"), csvC, "utf8");
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main replaces B with C");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const stAfterMainC = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:20:00Z") });
+  assert.equal(readBramBase(), B, "landed text B becomes the line's baseline even when C followed before refresh");
+  assert.equal(stAfterMainC.conflicts.length, 0, "untouched vault note after landed B + later main C is NOT a conflict");
+  assert.equal(stAfterMainC.ready.length, 0);
+  assert.ok(
+    fs.readFileSync(path.join(liveDir, "Characters/Traders/Bram.md"), "utf8").includes(B),
+    "owner's vault file was never written to",
+  );
+
+  // 4. Owner edits the line again to D after B landed -> REAL three_way conflict against main's C!
+  writeVault(liveDir, vaultWith(D));
+  const stRealConflict = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:25:00Z") });
+  assert.equal(stRealConflict.conflicts.length, 1, "new owner edit after landing is still a real conflict");
+  assert.equal(stRealConflict.conflicts[0].kind, "three_way");
+  assert.equal(stRealConflict.conflicts[0].baseText, B);
+  assert.equal(stRealConflict.conflicts[0].liveText, C);
+  assert.equal(stRealConflict.conflicts[0].text, D);
+});
+
+test("M1 round 5: landed text found past 55+ later commits touching the same data file", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m1-55-base");
+  const liveDir = path.join(tmp, "m1-55-live");
+  const home = path.join(tmp, "m1-55-home");
+  const wtRoot = path.join(tmp, "m1-55-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1-55-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Bring twenty coils at dawn.";
+  const C = "Bring forty coils to the north pier.";
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const vaultWith = (line) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, line),
+  });
+  writeVault(liveDir, vaultWith(B));
+  seedVaultBaseline("harbor", baseDir, { home });
+  const baseOpts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const readBramBase = () => JSON.parse(fs.readFileSync(statePath, "utf8")).files["Characters/Traders/Bram.md"].blocks.bram_1.text;
+
+  const st0 = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:00:00Z") });
+  const app = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:05:00Z") });
+
+  // Squash-merge B into main, then make 58 later commits touching data/questlines.json ending in C.
+  git(work, "merge", "--squash", app.branch);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash apply B");
+  const qlPath = path.join(work, "data/questlines.json");
+  const csvPath = path.join(work, "docs/review/text_review.csv");
+  const baseQl = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+  for (let i = 1; i <= 58; i++) {
+    const nextText = i === 58 ? C : `Intermediate revision ${i} on the pier.`;
+    baseQl.questlines.bram.steps[0].story = nextText;
+    fs.writeFileSync(qlPath, JSON.stringify(baseQl, null, 2) + "\n", "utf8");
+    const prevCsv = fs.readFileSync(csvPath, "utf8");
+    const targetPrev = i === 1 ? B : `Intermediate revision ${i - 1} on the pier.`;
+    fs.writeFileSync(csvPath, prevCsv.replace(targetPrev, nextText), "utf8");
+    git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", `later edit ${i}`);
+  }
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const stAfter = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T11:00:00Z") });
+  assert.equal(readBramBase(), B, "landed text B must be found even after 58 later commits touching the file");
+  assert.equal(stAfter.conflicts.length, 0, "untouched vault note after 58 later commits must not show a false conflict");
+  assert.equal(stAfter.ready.length, 0);
+});
+
+test("M2 round 5: live-version state file (no pendingApplied) seeds once from lastApply and clears false conflict after squash-merge + later game change", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m2-legacy-base");
+  const liveDir = path.join(tmp, "m2-legacy-live");
+  const home = path.join(tmp, "m2-legacy-home");
+  const wtRoot = path.join(tmp, "m2-legacy-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m2-legacy-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Bring twenty coils at dawn.";
+  const C = "Bring forty coils to the north pier.";
+  const D = "Bring ten dry coils to Bram himself.";
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const vaultWith = (line) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, line),
+  });
+  writeVault(liveDir, vaultWith(B));
+  seedVaultBaseline("harbor", baseDir, { home });
+  const baseOpts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const readStateJson = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const writeStateJson = (s) => fs.writeFileSync(statePath, JSON.stringify(s, null, 2), "utf8");
+
+  const st0 = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:00:00Z") });
+  const app = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+  }, { ...baseOpts, now: new Date("2026-12-26T10:05:00Z") });
+
+  // Simulate a state file written by the live version (before pendingApplied existed).
+  const liveState = readStateJson();
+  delete liveState.pendingApplied;
+  delete liveState.legacyLastApplySeededFor;
+  writeStateJson(liveState);
+
+  // Squash-merge B into main, then change B -> C before owner refreshes.
+  git(work, "merge", "--squash", app.branch);
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "squash apply B");
+  const qlC = JSON.parse(fs.readFileSync(path.join(work, "data/questlines.json"), "utf8"));
+  qlC.questlines.bram.steps[0].story = C;
+  fs.writeFileSync(path.join(work, "data/questlines.json"), JSON.stringify(qlC, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(work, "docs/review/text_review.csv"),
+    fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8").replace(B, C),
+    "utf8",
+  );
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main replaces B with C");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const st1 = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:20:00Z") });
+  assert.equal(st1.conflicts.length, 0, "legacy lastApply seeded once clears false conflict");
+  assert.equal(st1.ready.length, 0);
+  const afterState = readStateJson();
+  assert.equal(afterState.files["Characters/Traders/Bram.md"].blocks.bram_1.text, B);
+  assert.equal(afterState.legacyLastApplySeededFor, app.afterHead);
+  assert.ok(fs.readFileSync(path.join(liveDir, "Characters/Traders/Bram.md"), "utf8").includes(B));
+
+  // New owner edit D after seeding is still a real three_way conflict against C.
+  writeVault(liveDir, vaultWith(D));
+  const st2 = await getVaultStatus("harbor", { ...baseOpts, now: new Date("2026-12-26T10:25:00Z") });
+  assert.equal(st2.conflicts.length, 1);
+  assert.equal(st2.conflicts[0].kind, "three_way");
+  assert.equal(st2.conflicts[0].baseText, B);
+  assert.equal(st2.conflicts[0].liveText, C);
+  assert.equal(st2.conflicts[0].text, D);
+});
+
+test("M2 round 5: Keep what the game says now settles a conflict across reads without losing the owner's vault note", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m2-keep-base");
+  const liveDir = path.join(tmp, "m2-keep-live");
+  const home = path.join(tmp, "m2-keep-home");
+  const { work } = makeStubGameRepo(path.join(tmp, "m2-keep-repo"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Owner note kept in vault.";
+  const C = "Game line changed later.";
+  const D = "Owner edits note again.";
+  const E = "Game changes line again.";
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const vaultWith = (line) => ({
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, line),
+  });
+  writeVault(liveDir, vaultWith(B));
+  seedVaultBaseline("harbor", baseDir, { home });
+
+  // Main changes A -> C (older apply that can't be seeded -> real 3-way conflict).
+  const qlC = JSON.parse(fs.readFileSync(path.join(work, "data/questlines.json"), "utf8"));
+  qlC.questlines.bram.steps[0].story = C;
+  fs.writeFileSync(path.join(work, "data/questlines.json"), JSON.stringify(qlC, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(work, "docs/review/text_review.csv"),
+    fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8").replace(A, C),
+    "utf8",
+  );
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main edits line");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  };
+  const st0 = await getVaultStatus("harbor", opts);
+  assert.equal(st0.conflicts.length, 1);
+  const c0 = st0.conflicts[0];
+
+  // Missing/stale hash refused.
+  await assert.rejects(
+    () => applyVaultChanges("harbor", {
+      picks: { [c0.id]: { action: "keep-game", baseHash: c0.baseHash, liveHash: "stale", textHash: c0.textHash } },
+    }, opts),
+    (err) => err?.status === 409,
+  );
+
+  // Choosing "Keep what the game says now" settles the conflict without creating a branch or touching the vault.
+  const settled = await applyVaultChanges("harbor", {
+    picks: { [c0.id]: { action: "keep-game", baseHash: c0.baseHash, liveHash: c0.liveHash, textHash: c0.textHash } },
+  }, opts);
+  assert.equal(settled.ok, true);
+  assert.equal(settled.settledCount, 1);
+  assert.equal(git(work, "branch", "--list", "storybook/review-*").trim(), "", "no review branch created for keep-game only");
+  assert.ok(fs.readFileSync(path.join(liveDir, "Characters/Traders/Bram.md"), "utf8").includes(B), "owner note untouched in vault");
+
+  // Next read: conflict does NOT return!
+  const st1 = await getVaultStatus("harbor", opts);
+  assert.equal(st1.conflicts.length, 0, "keep-game must stay settled on the next read");
+
+  // If owner edits their vault note to D, the conflict reappears!
+  writeVault(liveDir, vaultWith(D));
+  const st2 = await getVaultStatus("harbor", opts);
+  assert.equal(st2.conflicts.length, 1, "new owner edit reopens settled conflict");
+  assert.equal(st2.conflicts[0].text, D);
+
+  // Revert owner note to B (still matches keptGame) -> settled again; then game changes to E -> reopens!
+  writeVault(liveDir, vaultWith(B));
+  assert.equal((await getVaultStatus("harbor", opts)).conflicts.length, 0);
+  qlC.questlines.bram.steps[0].story = E;
+  fs.writeFileSync(path.join(work, "data/questlines.json"), JSON.stringify(qlC, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(work, "docs/review/text_review.csv"),
+    fs.readFileSync(path.join(work, "docs/review/text_review.csv"), "utf8").replace(C, E),
+    "utf8",
+  );
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main edits line to E");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+  const st3 = await getVaultStatus("harbor", opts);
+  assert.equal(st3.conflicts.length, 1, "later game change reopens settled conflict");
+  assert.equal(st3.conflicts[0].liveText, E);
+});
+
+test("L2 round 5: unlanded pendingApplied entries cache checkedMainSha and drop safely when already at baseline", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "l2-cache-base");
+  const liveDir = path.join(tmp, "l2-cache-live");
+  const home = path.join(tmp, "l2-cache-home");
+  const wtRoot = path.join(tmp, "l2-cache-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "l2-cache-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const A = "Bring thirty coils of dry salt rope to the slipway.";
+  const B = "Unmerged vault text.";
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"].replace(A, B),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const readStateJson = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+
+  const st0 = await getVaultStatus("harbor", opts);
+  await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+  }, opts);
+
+  // Advance main with an unrelated commit so pendingApplied entry is checked and confirmed not landed.
+  fs.writeFileSync(path.join(work, "unrelated.txt"), "hi\n", "utf8");
+  git(work, "add", "unrelated.txt");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "unrelated");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+  const mainSha = git(work, "rev-parse", "origin/main").trim();
+
+  await getVaultStatus("harbor", opts);
+  const stAfter = readStateJson();
+  assert.equal(stAfter.pendingApplied.length, 1);
+  assert.equal(stAfter.pendingApplied[0].checkedMainSha, mainSha, "negative result cached per mainSha");
+
+  // Re-add a dummy entry whose hash already matches baseline + one missing ID -> both safely dropped on next read.
+  const baseBlock = stAfter.files["Characters/Traders/Bram.md"].blocks.bram_1;
+  stAfter.pendingApplied.push(
+    { id: "bram_1", file: "data/questlines.json", dataPath: ["questlines", "bram", "steps", 0, "story"], text: baseBlock.text, hash: baseBlock.hash },
+    { id: "no_such_id", file: "data/questlines.json", dataPath: ["x"], text: "y", hash: "abc" },
+  );
+  fs.writeFileSync(statePath, JSON.stringify(stAfter, null, 2), "utf8");
+  await getVaultStatus("harbor", opts);
+  const stDropped = readStateJson();
+  assert.equal(stDropped.pendingApplied.length, 1, "already-at-baseline and missing-id entries safely dropped");
+  assert.equal(stDropped.pendingApplied[0].text, B);
+});
+
+test("H1 round 5: unrelated-history old branch warns on vault status without locking out reads or Apply", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "h1-vault-base");
+  const liveDir = path.join(tmp, "h1-vault-live");
+  const home = path.join(tmp, "h1-vault-home");
+  const wtRoot = path.join(tmp, "h1-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "h1-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  git(work, "checkout", "-q", "--orphan", "storybook/review-2026-01-01");
+  git(work, "rm", "-rf", "-q", ".");
+  fs.writeFileSync(path.join(work, "orphan.txt"), "unrelated\n", "utf8");
+  git(work, "add", "orphan.txt");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "orphan");
+  git(work, "checkout", "-q", "main");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh edit despite orphan branch."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st = await getVaultStatus("harbor", opts);
+  assert.equal(st.ready.length, 1);
+  assert.ok(st.warnings.some((w) => w.includes("storybook/review-2026-01-01")),
+    `expected vault warning naming orphan branch, got: ${JSON.stringify(st.warnings)}`);
+
+  const app = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  }, opts);
+  assert.equal(app.ok, true);
+});
+
+test("H1 round 6: old broken branch with uncommitted edit does not block getVaultStatus or vault Apply and preserves edit byte-for-byte", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "h1r6-vault-base");
+  const liveDir = path.join(tmp, "h1r6-vault-live");
+  const home = path.join(tmp, "h1r6-vault-home");
+  const wtRoot = path.join(tmp, "h1r6-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "h1r6-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const oldBranch = "storybook/review-2026-01-04";
+  const oldWt = path.resolve(mp(work, oldBranch));
+  git(work, "worktree", "add", "-b", oldBranch, oldWt, "main");
+  const sheetPath = path.join(oldWt, "docs/review/text_review.csv");
+  const origSheet = fs.readFileSync(sheetPath, "utf8");
+  fs.writeFileSync(sheetPath, origSheet.replace("OWNER-OK", "NEEDS-REWRITE") + "\n# local-unsaved\n", "utf8");
+  const editBytesBefore = fs.readFileSync(sheetPath);
+  const treeSha = git(oldWt, "rev-parse", "HEAD^{tree}").trim();
+  const orphanSha = git(oldWt, "commit-tree", treeSha, "-m", "unrelated root").trim();
+  git(oldWt, "reset", "--soft", orphanSha);
+
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Fresh edit despite dirty broken old branch."),
+  });
+  seedVaultBaseline("harbor", baseDir, { home });
+  const now = new Date("2026-12-26T12:00:00Z");
+  const opts = {
+    repoPath: work,
+    home,
+    now,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st = await getVaultStatus("harbor", opts);
+  assert.equal(st.ready.length, 1);
+  const warn = st.warnings.find((w) => w.includes(oldBranch));
+  assert.ok(warn, `expected warning naming ${oldBranch}, got: ${JSON.stringify(st.warnings)}`);
+  assert.ok(warn.includes(oldWt), `expected full folder path ${oldWt} in warning: ${warn}`);
+  assert.match(warn, /unsaved edits/i);
+  assert.match(warn, /notes and applied lines are not shown here/i);
+
+  const app = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st.ready[0].beforeHash, afterHash: st.ready[0].afterHash } },
+  }, opts);
+  assert.equal(app.ok, true);
+  assert.equal(app.branch, "storybook/review-2026-12-26");
+  assert.deepEqual(fs.readFileSync(sheetPath), editBytesBefore, "uncommitted edit must remain byte for byte");
+});
+
+test("M1 round 6: broken today branch allows applying twice in a day on sibling -r02 and reuses it", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "m1r6-vault-base");
+  const liveDir = path.join(tmp, "m1r6-vault-live");
+  const home = path.join(tmp, "m1r6-vault-home");
+  const wtRoot = path.join(tmp, "m1r6-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1r6-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const todayBranch = "storybook/review-2026-12-26";
+  git(work, "checkout", "-q", "--orphan", todayBranch);
+  git(work, "rm", "-rf", "-q", ".");
+  fs.writeFileSync(path.join(work, "orphan.txt"), "today orphan\n", "utf8");
+  git(work, "add", "orphan.txt");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "today orphan");
+  git(work, "checkout", "-q", "main");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited1 = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "First edit on sibling branch."),
+  };
+  writeVault(liveDir, edited1);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const now = new Date("2026-12-26T12:00:00Z");
+  const opts = {
+    repoPath: work,
+    home,
+    now,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st1 = await getVaultStatus("harbor", opts);
+  const w1 = st1.warnings.find((w) => w.includes(todayBranch));
+  assert.ok(w1 && !/\bold\b/i.test(w1) && !/unsaved edits/i.test(w1), `bad warning: ${w1}`);
+  const app1 = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st1.ready[0].beforeHash, afterHash: st1.ready[0].afterHash } },
+  }, opts);
+  assert.equal(app1.ok, true);
+  assert.equal(app1.branch, `${todayBranch}-r02`);
+
+  const edited2 = {
+    ...edited1,
+    "Characters/Traders/Bram.md": edited1["Characters/Traders/Bram.md"]
+      .replace("Count the red lanterns along the breakwater before fog rolls in.", "Second edit reuses sibling branch."),
+  };
+  writeVault(liveDir, edited2);
+  const st2 = await getVaultStatus("harbor", opts);
+  const w2 = st2.warnings.find((w) => w.includes(todayBranch));
+  assert.ok(w2 && !/\bold\b/i.test(w2) && !/unsaved edits/i.test(w2), `bad warning on second status: ${w2}`);
+  const app2 = await applyVaultChanges("harbor", {
+    ids: ["bram_2"],
+    expected: { bram_2: { beforeHash: st2.ready[0].beforeHash, afterHash: st2.ready[0].afterHash } },
+  }, opts);
+  assert.equal(app2.ok, true);
+  assert.equal(app2.branch, `${todayBranch}-r02`);
+
+  const branches = git(work, "for-each-ref", "--format=%(refname:short)", "refs/heads/storybook/review-2026-12-26*").trim().split("\n").sort();
+  assert.deepEqual(branches, [todayBranch, `${todayBranch}-r02`]);
+});
+
+test("L2 round 6: count-neutral landing in same file is detected as landed (not false three_way)", async () => {
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const baseDir = path.join(tmp, "l2r6-vault-base");
+  const liveDir = path.join(tmp, "l2r6-vault-live");
+  const home = path.join(tmp, "l2r6-vault-home");
+  const wtRoot = path.join(tmp, "l2r6-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "l2r6-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  const movedText = "Coils of dry salt rope wait by the dock.";
+  // Seed another field in data/questlines.json with the exact same text so moving it to bram_1 is count-neutral.
+  const qlPath = path.join(work, "data/questlines.json");
+  const origJson = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+  origJson.other_slot = movedText;
+  fs.writeFileSync(qlPath, JSON.stringify(origJson, null, 2) + "\n", "utf8");
+  git(work, "add", "data/questlines.json");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "add duplicate elsewhere");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", movedText),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    now: new Date("2026-12-26T12:00:00Z"),
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+  const st1 = await getVaultStatus("harbor", opts);
+  assert.equal(st1.ready.length, 1);
+  const app1 = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st1.ready[0].beforeHash, afterHash: st1.ready[0].afterHash } },
+  }, opts);
+  assert.equal(app1.ok, true);
+
+  // Commit C: count-neutral move (add movedText to bram_1 AND remove it from other_slot in same commit).
+  const csvPath = path.join(work, "docs/review/text_review.csv");
+  const cJson = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+  cJson.questlines.bram.steps[0].story = movedText;
+  delete cJson.other_slot;
+  fs.writeFileSync(qlPath, JSON.stringify(cJson, null, 2) + "\n", "utf8");
+  fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace("Bring thirty coils of dry salt rope to the slipway.", movedText), "utf8");
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "count-neutral move");
+
+  // Commit D: later change bram_1 to newer text.
+  const dJson = JSON.parse(fs.readFileSync(qlPath, "utf8"));
+  dJson.questlines.bram.steps[0].story = "Newer slipway order from harbor master.";
+  fs.writeFileSync(qlPath, JSON.stringify(dJson, null, 2) + "\n", "utf8");
+  fs.writeFileSync(csvPath, fs.readFileSync(csvPath, "utf8").replace(movedText, "Newer slipway order from harbor master."), "utf8");
+  git(work, "add", "data/questlines.json", "docs/review/text_review.csv");
+  git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "later change");
+  git(work, "push", "-q", "origin", "main");
+  git(work, "fetch", "-q", "origin");
+
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const stAfter = await getVaultStatus("harbor", opts);
+  const bramBase = JSON.parse(fs.readFileSync(statePath, "utf8")).files["Characters/Traders/Bram.md"].blocks.bram_1.text;
+  assert.equal(bramBase, movedText, "count-neutral landed text must advance the baseline");
+  assert.equal(stAfter.conflicts.length, 0, `count-neutral landed text must not show as false conflict: ${JSON.stringify(stAfter.conflicts)}`);
+});
+
+test("M1 (Bug893): interleaved Apply during getVaultStatus refresh is preserved (lastApply + pendingApplied)", async () => {
+  const baseDir = path.join(tmp, "m1b893-vault-base");
+  const liveDir = path.join(tmp, "m1b893-vault-live");
+  const home = path.join(tmp, "m1b893-vault-home");
+  const wtRoot = path.join(tmp, "m1b893-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1b893-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Interleaved apply edit."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  // Seed initial status so we have exact beforeHash/afterHash for Apply.
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let releaseRefresh;
+  let refreshStarted;
+  const startedP = new Promise((resolve) => { refreshStarted = resolve; });
+  const gateP = new Promise((resolve) => { releaseRefresh = resolve; });
+  const pauseReadVault = async (cfg, o) => {
+    refreshStarted();
+    await gateP;
+    return readLocalVault(cfg.path, o);
+  };
+
+  const refreshTime = new Date("2026-12-26T12:05:00Z");
+  const refreshP = getVaultStatus("harbor", { ...opts, now: refreshTime, readVaultFn: pauseReadVault });
+  await startedP;
+
+  // Apply finishes while the refresh is paused mid-flight.
+  const applyTime = new Date("2026-12-26T12:04:00Z");
+  const applied = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+  }, { ...opts, now: applyTime });
+  assert.equal(applied.ok, true);
+
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterApplyState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(afterApplyState.lastApply.afterHead, applied.afterHead);
+  assert.equal(afterApplyState.pendingApplied.length, 1);
+
+  // Now let the earlier refresh complete; it must merge rather than overwrite Apply metadata.
+  releaseRefresh();
+  const stAfter = await refreshP;
+
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.deepEqual(afterRefreshState.lastApply, afterApplyState.lastApply, "refresh must not overwrite interleaved lastApply");
+  assert.deepEqual(afterRefreshState.pendingApplied, afterApplyState.pendingApplied, "refresh must not overwrite interleaved pendingApplied");
+  assert.equal(afterRefreshState.lastReadAt, refreshTime.toISOString(), "refresh must still update lastReadAt");
+  assert.equal(afterRefreshState.lastReachableAt, refreshTime.toISOString(), "refresh must still update lastReachableAt");
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh return value must reflect interleaved lastApply");
+});
+
+test("M1 (rn-5ddc3c2da362): Apply interleaved after refresh HEAD read keeps Undo available without false committed-after", async () => {
+  const baseDir = path.join(tmp, "m1rn5ddc-vault-base");
+  const liveDir = path.join(tmp, "m1rn5ddc-vault-live");
+  const home = path.join(tmp, "m1rn5ddc-vault-home");
+  const wtRoot = path.join(tmp, "m1rn5ddc-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1rn5ddc-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Post-HEAD-read apply edit."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let staleSha = null;
+  const applyTime = new Date("2026-12-26T12:04:00Z");
+  const refreshTime = new Date("2026-12-26T12:05:00Z");
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: refreshTime,
+    afterSheetReadFn: async (sheet) => {
+      staleSha = sheet.sha;
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: applyTime });
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.notEqual(staleSha, applied.afterHead, "refresh must have read an older HEAD before Apply landed");
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(afterRefreshState.lastApply?.afterHead, applied.afterHead);
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh response must keep newer lastApply");
+  assert.equal(stAfter.lastApply?.canUndo, true, "Undo must remain available when Apply landed after refresh read HEAD");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "must not falsely report committed-after for interleaved Apply");
+});
+
+test("M1 (rn-3adb85176c76): transient git error on second HEAD read keeps defined canUndo from stored Apply", async () => {
+  const baseDir = path.join(tmp, "m1rn3a-vault-base");
+  const liveDir = path.join(tmp, "m1rn3a-vault-live");
+  const home = path.join(tmp, "m1rn3a-vault-home");
+  const wtRoot = path.join(tmp, "m1rn3a-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1rn3a-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Git error during second HEAD read."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let freshReadCalls = 0;
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    readFreshSheetFn: async () => {
+      freshReadCalls += 1;
+      throw new Error("fatal: simulated transient git failure");
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(freshReadCalls, 1, "injected git error must have fired during the second HEAD read");
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead);
+  assert.equal(typeof stAfter.lastApply?.canUndo, "boolean", "canUndo must never be undefined on HEAD read error");
+  assert.equal(stAfter.lastApply?.canUndo, true, "canUndo must keep stored Apply undo state on transient git error");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null);
+});
+
+test("M2 (rn-3adb85176c76): Undo completing between reads returns undoneAt without false committed-after", async () => {
+  const baseDir = path.join(tmp, "m2rn3a-vault-base");
+  const liveDir = path.join(tmp, "m2rn3a-vault-live");
+  const home = path.join(tmp, "m2rn3a-vault-home");
+  const wtRoot = path.join(tmp, "m2rn3a-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m2rn3a-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Undo between refresh reads."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let undone = null;
+  let attempts = 0;
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    beforeFreshSheetReadFn: async (attempt) => {
+      attempts += 1;
+      if (attempt === 0) {
+        undone = await undoVaultApply("harbor", { ...opts, now: new Date("2026-12-26T12:04:30Z") });
+      }
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(undone?.ok, true);
+  assert.equal(attempts, 1, "terminal undone record should not trigger extra retry");
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.ok(afterRefreshState.lastApply?.undoneAt, "disk state must record undoneAt");
+  assert.equal(stAfter.lastApply?.undoneAt, afterRefreshState.lastApply.undoneAt, "refresh response must return fresh undoneAt from disk");
+  assert.equal(stAfter.lastApply?.canUndo, false);
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "must not report committed-after when Undo completed between reads");
+});
+
+test("M2 (rn-3adb85176c76): Apply changing across reads retries once and unsettled record returns stored undo state", async () => {
+  const baseDir = path.join(tmp, "m2unsettled-vault-base");
+  const liveDir = path.join(tmp, "m2unsettled-vault-live");
+  const home = path.join(tmp, "m2unsettled-vault-home");
+  const wtRoot = path.join(tmp, "m2unsettled-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m2unsettled-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Unsettled interleaved Apply."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  let applied = null;
+  let attempts = 0;
+  const sha1 = "1111111111111111111111111111111111111111";
+  const sha2 = "2222222222222222222222222222222222222222";
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    beforeFreshSheetReadFn: async (attempt) => {
+      attempts += 1;
+      const cur = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      const nextSha = attempt === 0 ? sha1 : sha2;
+      fs.writeFileSync(statePath, JSON.stringify({
+        ...cur,
+        lastApply: { ...cur.lastApply, afterHead: nextSha, committed: nextSha, undoneAt: null },
+      }, null, 2));
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(attempts, 2, "must retry once when stored Apply changes between reads");
+  assert.equal(stAfter.lastApply?.afterHead, sha2, "must return the latest stored record");
+  assert.equal(stAfter.lastApply?.canUndo, true, "unsettled record must return stored undo state");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "unsettled record must never report committed-after");
 });

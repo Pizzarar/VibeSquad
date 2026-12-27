@@ -19,7 +19,9 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
+import { mktempStateRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -233,6 +235,162 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
   return files.some((f) => key.test(readText(f)));
 }
 
+// Given a normalized glob pattern (* = any chars, ? = any single char) and a directory prefix ending in '/',
+// return the simplest glob pattern(s) matching `<prefix><rest>` whenever `pattern` matches `<prefix><rest>`.
+function scopeGlobToPrefix(pattern, prefix) {
+  if (pattern.startsWith(prefix)) return [pattern];
+  let states = new Set([0]);
+  const expand = (s) => {
+    const out = new Set(s);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const i of [...out]) {
+        if (pattern[i] === '*' && !out.has(i + 1)) { out.add(i + 1); changed = true; }
+      }
+    }
+    return out;
+  };
+  for (const ch of prefix) {
+    states = expand(states);
+    const next = new Set();
+    for (const i of states) {
+      if (pattern[i] === '*') next.add(i);
+      else if (pattern[i] === '?' || pattern[i] === ch) next.add(i + 1);
+    }
+    states = next;
+    if (!states.size) return [];
+  }
+  states = expand(states);
+  const tails = new Set();
+  for (const i of states) {
+    const tail = pattern.slice(i);
+    if (tail) tails.add(tail.replace(/^\*+/, '*'));
+  }
+  if (tails.has('*')) return [`${prefix}*`];
+  return [...tails].map((t) => `${prefix}${t}`);
+}
+
+const EDIT_LIKE_ACTIONS = ['write', 'patch', 'multiedit'];
+
+function toRuleMap(value) {
+  if (typeof value === 'string') return { '*': value };
+  if (value && typeof value === 'object' && !Array.isArray(value)) return { ...value };
+  return {};
+}
+
+function replayScopedRule(pattern, action, { allowedSubroots, homes, normPrefix, onRule }) {
+  if (pattern === '*') {
+    for (const m of allowedSubroots) onRule(path.join(m, '*'), action);
+    return;
+  }
+  const normPattern = pattern.replaceAll('\\', '/');
+  if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
+    onRule(normPattern, action);
+    return;
+  }
+  // Scope prior rules (allow, ask, deny) that start above a managed root onto each managed root
+  // in their original relative order so neither ask/deny nor overlapping allow exceptions are dropped
+  // without weakening deniedVs/* from deny.
+  const variants = normPattern.startsWith('~/')
+    ? homes.map((h) => `${h}/${normPattern.slice(2)}`)
+    : [normPattern];
+  for (const variant of variants) {
+    for (const m of allowedSubroots) {
+      for (const scoped of scopeGlobToPrefix(variant, normPrefix(m))) {
+        onRule(scoped, action);
+      }
+    }
+  }
+}
+
+function applyPermissionMapGuard(existingPermission, { worker, deniedVs, allowedSubroots, homes, normPrefix, targets, fallbackAction = 'allow' }) {
+  const permission = toRuleMap(existingPermission);
+  const edit = toRuleMap(permission.edit);
+  const setRule = (target, action) => {
+    const pattern = target.replaceAll('\\', '/');
+    delete edit[pattern]; // last matching rule wins
+    edit[pattern] = action;
+  };
+  const baseAction = typeof edit['*'] === 'string'
+    ? edit['*']
+    : typeof permission['*'] === 'string'
+      ? permission['*']
+      : fallbackAction;
+  if (worker) {
+    const hasStar = Object.hasOwn(edit, '*');
+    const priorRules = Object.entries(edit);
+    for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
+    if (!hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    }
+    if (deniedVs.length && allowedSubroots.length) {
+      for (const [pattern, action] of priorRules) {
+        replayScopedRule(pattern, action, {
+          allowedSubroots,
+          homes,
+          normPrefix,
+          onRule: setRule,
+        });
+      }
+    } else if (hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    }
+  }
+  for (const target of targets) setRule(target, 'deny');
+  return { permission: { ...permission, edit }, baseAction };
+}
+
+function lastEditStarEffect(arr, fallback) {
+  if (!Array.isArray(arr)) return fallback;
+  let effect = fallback;
+  for (const r of arr) {
+    if (r && typeof r === 'object' && (r.action === 'edit' || r.action === '*') && r.resource === '*' && typeof r.effect === 'string') {
+      effect = r.effect;
+    }
+  }
+  return effect;
+}
+
+function applyPermissionsArrayGuard(existingPermissions, { worker, deniedVs, allowedSubroots, homes, normPrefix, targets, fallbackAction = 'allow' }) {
+  const arr = Array.isArray(existingPermissions) ? existingPermissions : [];
+  const out = [...arr];
+  const pushRule = (action, resource, effect) => {
+    out.push({ action, resource: resource.replaceAll('\\', '/'), effect });
+  };
+  const editActions = ['edit', ...EDIT_LIKE_ACTIONS.filter((a) => arr.some((r) => r?.action === a))];
+  const hasStar = arr.some((r) => r && typeof r === 'object' && (r.action === 'edit' || r.action === '*') && r.resource === '*' && typeof r.effect === 'string');
+  const baseAction = lastEditStarEffect(arr, fallbackAction);
+  if (worker) {
+    for (const act of editActions) {
+      for (const vs of deniedVs) pushRule(act, path.join(vs, '*'), 'deny');
+      if (!hasStar) {
+        for (const m of allowedSubroots) pushRule(act, path.join(m, '*'), baseAction);
+      }
+    }
+    if (deniedVs.length && allowedSubroots.length) {
+      for (const r of arr) {
+        if (!r || typeof r !== 'object' || typeof r.resource !== 'string' || typeof r.effect !== 'string') continue;
+        if (r.action !== 'edit' && r.action !== '*' && !editActions.includes(r.action)) continue;
+        const ruleAction = r.action === '*' ? 'edit' : r.action;
+        replayScopedRule(r.resource, r.effect, {
+          allowedSubroots,
+          homes,
+          normPrefix,
+          onRule: (resource, effect) => pushRule(ruleAction, resource, effect),
+        });
+      }
+    } else if (hasStar) {
+      for (const act of editActions) {
+        for (const m of allowedSubroots) pushRule(act, path.join(m, '*'), baseAction);
+      }
+    }
+  }
+  for (const act of editActions) {
+    for (const target of targets) pushRule(act, target, 'deny');
+  }
+  return { permissions: out, baseAction };
+}
+
 // Native edits can run without a shell or ACP permission request. Add
 // role-specific deny patterns to the provider's existing inline rules.
 function guardEditPermissions(env, key, cwd, worker) {
@@ -245,18 +403,51 @@ function guardEditPermissions(env, key, cwd, worker) {
   let config;
   try { config = JSON.parse(env[key] || '{}'); } catch { return; }
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
-  const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
-  const permission = rules(config.permission);
-  const edit = rules(permission.edit);
+  const { deniedVs, allowedSubroots } = worker ? vibesquadBoundaryRoots(env) : { deniedVs: [], allowedSubroots: [] };
+  const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+  const homeRaw = env.HOME || env.USERPROFILE || os.homedir();
+  const homes = worker
+    ? [...new Set([path.resolve(homeRaw), physical(path.resolve(homeRaw))].map((h) => h.replaceAll('\\', '/').replace(/\/+$/, '')))]
+    : [];
   const { files, dirs } = worker ? workerRecords(env) : { files: [], dirs: [] };
   const targets = worker ? [...files, ...dirs.map(d => path.join(d, '*'))]
     : [...roots].flatMap(root => SOURCE_DIRS.map(dir => path.join(root, dir, '*')));
-  for (const target of targets) {
-    const pattern = target.replaceAll('\\', '/');
-    delete edit[pattern]; // last matching rule wins
-    edit[pattern] = 'deny';
+  const guardCtx = { worker, deniedVs, allowedSubroots, homes, normPrefix, targets };
+
+  const topMap = applyPermissionMapGuard(config.permission, guardCtx);
+  const next = { ...config, permission: topMap.permission };
+  let topFallback = topMap.baseAction;
+  if (Array.isArray(config.permissions)) {
+    const topArr = applyPermissionsArrayGuard(config.permissions, { ...guardCtx, fallbackAction: topFallback });
+    next.permissions = topArr.permissions;
+    topFallback = topArr.baseAction;
   }
-  env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
+  for (const agentsKey of ['agent', 'agents']) {
+    const group = config[agentsKey];
+    if (!group || typeof group !== 'object' || Array.isArray(group)) continue;
+    const nextGroup = { ...group };
+    let changed = false;
+    for (const [agentName, agentCfg] of Object.entries(group)) {
+      if (!agentCfg || typeof agentCfg !== 'object' || Array.isArray(agentCfg)) continue;
+      const hasPerm = Object.hasOwn(agentCfg, 'permission') && agentCfg.permission !== undefined;
+      const hasPerms = Array.isArray(agentCfg.permissions);
+      if (!hasPerm && !hasPerms) continue;
+      changed = true;
+      const nextAgent = { ...agentCfg };
+      let agentFallback = topFallback;
+      if (hasPerm) {
+        const res = applyPermissionMapGuard(agentCfg.permission, { ...guardCtx, fallbackAction: agentFallback });
+        nextAgent.permission = res.permission;
+        agentFallback = res.baseAction;
+      }
+      if (hasPerms) {
+        nextAgent.permissions = applyPermissionsArrayGuard(agentCfg.permissions, { ...guardCtx, fallbackAction: agentFallback }).permissions;
+      }
+      nextGroup[agentName] = nextAgent;
+    }
+    if (changed) next[agentsKey] = nextGroup;
+  }
+  env[key] = JSON.stringify(next);
 }
 
 // Keep login parsing runner-local. Never return credentials or surface file/JSON
@@ -652,24 +843,50 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('permission', { phase: 'request', id: permId, toolName });
             // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
             // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
-            // its own session and grants at most allow_once (never allow_always). Review validates fetch calls strictly;
-            // non-readOnly Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
+            // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
+            // target guard (edit/delete/move or execute under worker/reviewPolicy/sourceGuard/shell-gate/commandHook)
+            // also requires a matching sessionId and is capped at allow_once so a foreign session cannot resolve relative
+            // paths against the wrong cwd and a cached allow_always cannot bypass the guard on later calls.
             const sessionBound = reviewPolicy || isExplicitLead;
+            const toolKind = reviewToolKind(m.params?.toolCall);
+            const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
+            const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
+            const onceOnly = sessionBound || editGuarded || execGuarded;
+            const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
+            const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
+            const emptyExecRefusal = execGuarded && !execCmd
+              ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
+              : null;
+            const execMktempRefusal = () => (toolKind === 'execute'
+              ? (emptyExecRefusal ?? mktempStateRefusal(execCmd ?? '', {
+                cwd,
+                env,
+                powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
+              }))
+              : null);
             const why = isExplicitLead && !sessionReady
               ? 'Grok Lead refused a permission request before the session was ready'
-              : sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
+              : sessionBound && sessionMismatch
               ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
+              : (editGuarded || execGuarded) && sessionMismatch
+              ? 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
-              : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
-              : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
+              : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
+              : reviewPolicy && toolKind === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
-              : worker || reviewPolicy ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+              : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
+                ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
+                ?? execMktempRefusal())
+              : sourceGuard ? (emptyExecRefusal ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
+              : emptyExecRefusal;
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
             emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
             if (rejected && why && reviewPolicy) {
-              const kind = reviewToolKind(m.params?.toolCall) ?? 'other';
+              const kind = toolKind ?? 'other';
               turnRefusal = { cmd: kind === 'execute' ? refusedCommandName(toolName) : refusedToolName(toolName, kind), why: String(why), kind };
             }
           }
@@ -1256,8 +1473,8 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
-// onceOnly (a read-only worker or explicit Grok Lead): only allow_once. allow_always would let the provider run later
-// calls of that kind without asking, past these checks; a request with no allow_once option is refused like a deny.
+// onceOnly (session-bound roles or per-request guarded edit/execute calls): only allow_once. allow_always would let
+// the provider run later calls of that kind without asking, past these checks; a request with no allow_once option is refused like a deny.
 // idea-2913: a deny picks the request's reject_once option. ACP "cancelled" means the prompt turn was cancelled, so Grok
 // ended the whole Review turn (stopReason cancelled, NO-VERDICT) on one off-allowlist command; reject_once refuses only
 // this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no

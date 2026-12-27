@@ -12,6 +12,7 @@ import { sharedSchedules, vsHome } from "./schedules.mjs";
 import { SERVER_DISCOVERY_FILE } from "./local-token.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { homedir as osHomedir } from "node:os";
 import { REAP_GUARD_STALE_MS, isLockStale, processStart, reapStaleLock } from "./file-lock.mjs";
 import { migrateWaveState } from "./studio-scheduler.mjs";
 import { reconcileWavesOnBoot } from "./wave-loop.mjs";
@@ -88,9 +89,35 @@ const rootDir = resolve(import.meta.dirname, "..");
 captureBootBuildStamp(rootDir);
 const distDir = join(rootDir, "dist");
 const fallbackDistDir = rootDir.includes(".worktrees") ? resolve(rootDir, "../..", "dist") : null;
-const port = Number(process.env.VIBESQUAD_PORT || 4180);
+export const DEFAULT_SERVER_PORT = 4180;
+const port = Number(process.env.VIBESQUAD_PORT || DEFAULT_SERVER_PORT);
 const url = `http://localhost:${port}`;
 const wantOpen = process.argv.includes("--open");
+
+/**
+ * Only write the machine-wide ~/.local/bin/vs shim at boot when running with the default VS home
+ * (~/.vibesquad) and default port (4180). Secondary clones started with VIBESQUAD_HOME or
+ * VIBESQUAD_PORT overrides must not write the global shim even when it is missing or broken.
+ * (serve.mjs reads only VIBESQUAD_HOME via vsHome() and VIBESQUAD_PORT; it has no --home/--vs-home/--port
+ * CLI flags or PORT env var.)
+ */
+export function shouldInstallShimAtBoot({
+  env = process.env,
+  homeDir = vsHome(env),
+  homedir = osHomedir(),
+  resolvedPort = port,
+} = {}) {
+  const defaultHome = resolve(homedir, ".vibesquad");
+  const resolvedHome = resolve(homeDir);
+  const sameHome = process.platform === "win32"
+    ? resolvedHome.toLowerCase() === defaultHome.toLowerCase()
+    : resolvedHome === defaultHome;
+  if (!sameHome) return false;
+  const rawPort = String(env?.VIBESQUAD_PORT ?? "").trim();
+  if (rawPort && Number(rawPort) !== DEFAULT_SERVER_PORT) return false;
+  if (Number(resolvedPort) !== DEFAULT_SERVER_PORT) return false;
+  return true;
+}
 
 // Public default is loopback only; LAN/meshnet listeners are opt-in via CLI/env or ~/.vibesquad/settings.json.
 export function resolveLanEnabled({ argv = process.argv, env = process.env, settings = loadUserSettings() } = {}) {
@@ -664,13 +691,17 @@ if (isMain) {
   process.once("exit", releaseServerLock);
   server.once("close", releaseServerLock);
   server.once("error", releaseServerLock);
-  try {
-    // When start-up skips a shim pointing elsewhere, sync-runtime owns refreshing ~/.vibesquad/runtime.
-    const shimRes = installVsShim({ repoint: false });
-    for (const entry of shimRes?.skipped ?? []) {
-      console.log(`[vs-shim] ${entry.reason}`);
-    }
-  } catch {}
+  if (shouldInstallShimAtBoot()) {
+    try {
+      // When start-up skips a shim pointing elsewhere, sync-runtime owns refreshing ~/.vibesquad/runtime.
+      const shimRes = installVsShim({ repoint: false });
+      for (const entry of shimRes?.skipped ?? []) {
+        console.log(`[vs-shim] ${entry.reason}`);
+      }
+    } catch {}
+  } else {
+    console.log("[vs-shim] skipping global vs shim install (non-default VIBESQUAD_HOME or port)");
+  }
   try {
     lockDownVibesquadHome();
   } catch (err) {

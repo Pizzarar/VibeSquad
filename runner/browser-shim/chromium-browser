@@ -8,6 +8,8 @@
 self_dir=${0%/*}
 invoked=${VS_BROWSER_SHIM_CMD:-${0##*/}}
 unset VS_BROWSER_SHIM_CMD
+carried_real=${VS_BROWSER_SHIM_REAL:-}
+unset VS_BROWSER_SHIM_REAL
 
 # Off Linux, pass through directly to the real browser matching the invoked command name.
 os_name=$(uname -s 2>/dev/null || echo "")
@@ -20,34 +22,45 @@ for a in "$@"; do
 done
 
 if [ "$os_name" = "Linux" ] && [ -z "$pipe_mode" ]; then
-  VS_BROWSER_SHIM_CMD="$invoked" NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
+  VS_BROWSER_SHIM_CMD="$invoked" VS_BROWSER_SHIM_REAL="$carried_real" NODE_OPTIONS= exec "${VS_GIT_GUARD_NODE:-node}" "$self_dir/../browser-shim-run.mjs" "$@"
 fi
 
-# Find real browser executable, preferring the invoked command name across all dirs before falling back to aliases.
+# Honor a validated real binary path carried from workerBrowserEnv so discovery never drifts to an alternate alias.
+# Otherwise search preferring the invoked command name across all dirs before falling back to aliases.
 # Uses [ -f ] && [ -x ] so FIFOs/directories/non-executable files never block or mask the real browser.
 real=
-case $invoked in
-  chromium) search_names="chromium chromium-browser google-chrome google-chrome-stable microsoft-edge" ;;
-  chromium-browser) search_names="chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
-  *) search_names="$invoked chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
-esac
+pw_override=${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}
+if [ -n "$pw_override" ] && [ -f "$pw_override" ] && [ -x "$pw_override" ] && ! [ "$pw_override" -ef "$0" ] && ! head -c 512 "$pw_override" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+  real=$pw_override
+elif [ -n "$carried_real" ] && [ -f "$carried_real" ] && [ -x "$carried_real" ] && ! [ "$carried_real" -ef "$0" ] && ! head -c 512 "$carried_real" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+  if [ -z "$pw_override" ] || { [ -f "$pw_override" ] && head -c 512 "$pw_override" 2>/dev/null | grep -q 'vibesquad-browser-shim'; }; then
+    real=$carried_real
+  fi
+fi
+if [ -z "$real" ]; then
+  case $invoked in
+    chromium) search_names="chromium chromium-browser google-chrome google-chrome-stable microsoft-edge" ;;
+    chromium-browser) search_names="chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+    *) search_names="$invoked chromium-browser chromium google-chrome google-chrome-stable microsoft-edge" ;;
+  esac
 
-oldifs=$IFS
-set -f
-for n in $search_names; do
-  IFS=:
-  for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
-    [ -n "$d" ] || continue
-    cand="$d/$n"
-    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
-      real=$cand
-      break 2
-    fi
+  oldifs=$IFS
+  set -f
+  for n in $search_names; do
+    IFS=:
+    for d in $PATH /usr/bin /snap/bin /usr/local/bin /opt/google/chrome /opt/microsoft/msedge; do
+      [ -n "$d" ] || continue
+      cand="$d/$n"
+      if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$0" ] && ! head -c 512 "$cand" 2>/dev/null | grep -q 'vibesquad-browser-shim'; then
+        real=$cand
+        break 2
+      fi
+    done
+    IFS=$oldifs
   done
+  set +f
   IFS=$oldifs
-done
-set +f
-IFS=$oldifs
+fi
 
 if [ -z "$real" ]; then
   echo "vs browser-shim: no real Chromium/Chrome executable found" >&2
@@ -58,64 +71,161 @@ if [ "$os_name" != "Linux" ]; then
   exec "$real" "$@"
 fi
 
+node_bin=${VS_GIT_GUARD_NODE:-node}
+cdp_helper="$self_dir/../browser-shim-cdp.mjs"
+nl='
+'
+
+has_explicit_udd() {
+  for a in "$@"; do
+    case $a in
+      --) return 1 ;;
+      --user-data-dir|--user-data-dir=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 is_snap=
-case $real in
-  /snap/*) is_snap=1 ;;
-  *) head -c 4096 "$real" 2>/dev/null | grep -q '/snap/bin/' && is_snap=1 ;;
-esac
+NODE_OPTIONS= "$node_bin" "$cdp_helper" is-snap "$real" 2>/dev/null
+snap_rc=$?
+if [ "$snap_rc" -eq 0 ]; then
+  is_snap=1
+elif [ "$snap_rc" -ne 1 ]; then
+  echo "vs browser-shim: snap detection helper failed (exit $snap_rc)" >&2
+  exit 127
+fi
+
+already_iso=
+[ "${VS_BROWSER_ISOLATED:-}" = "1" ] && already_iso=1
 
 if [ -z "$is_snap" ]; then
-  exec "$real" "$@"
+  if [ -n "$already_iso" ]; then
+    exec "$real" "$@"
+  fi
+  iso_base=${VS_TEST_TMPDIR:-${TMPDIR:-/tmp}}
+  mkdir -p "$iso_base" 2>/dev/null || iso_base=/tmp
+  created=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" create-bound "$iso_base" "vs-c-" "$$" "" "1" 2>/dev/null || true)
+  iso_json=${created%%"$nl"*}
+  iso=${created#*"$nl"}
+  if [ -z "$created" ] || [ -z "$iso_json" ] || [ -z "$iso" ] || [ "$iso" = "$created" ]; then
+    echo "vs browser-shim: refusing unisolated browser launch (cannot create bound temp isolation dir)" >&2
+    exit 1
+  fi
+  export HOME="$iso/home"
+  export XDG_CONFIG_HOME="$iso/config"
+  export XDG_CACHE_HOME="$iso/cache"
+  export XDG_DATA_HOME="$iso/data"
+  export CHROME_CONFIG_HOME="$iso/config"
+  if has_explicit_udd "$@"; then
+    unset CHROME_USER_DATA_DIR
+  else
+    export CHROME_USER_DATA_DIR="$iso/user-data"
+  fi
+  export VS_BROWSER_ISOLATED=1
+  child_pid=
+  cleanup_iso() {
+    [ -n "$iso_json" ] && NODE_OPTIONS= "$node_bin" "$cdp_helper" remove-bound "$iso_json" 2>/dev/null || true
+  }
+  trap cleanup_iso EXIT
+  trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi' TERM INT HUP
+  "$real" "$@" 0<&0 &
+  child_pid=$!
+  wait "$child_pid"
+  rc=$?
+  while [ "$rc" -gt 128 ] && kill -0 "$child_pid" 2>/dev/null; do
+    wait "$child_pid"
+    rc=$?
+  done
+  exit "$rc"
 fi
 
 home=${HOME%/}
-common="$home/snap/chromium/common"
+common=
 stage=
-if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
-  # Sweep dead CDP stage dirs (separate vs-c- prefix; only remove dirs with a dead .vs-owner-pid).
-  for d in "$common"/vs-c-*; do
-    [ -d "$d" ] || continue
-    pid_file="$d/.vs-owner-pid"
-    [ -f "$pid_file" ] && [ ! -L "$pid_file" ] || continue
-    owner_pid=$(cat "$pid_file" 2>/dev/null || true)
-    case $owner_pid in
-      ''|*[!0-9]*) continue ;;
-    esac
-    if ! kill -0 "$owner_pid" 2>/dev/null; then
-      rm -rf "$d" 2>/dev/null || true
-    fi
-  done
-  stage=$(mktemp -d "$common/vs-c-XXXXXX" 2>/dev/null || true)
-  if [ -n "$stage" ]; then
-    # exec preserves $$, so this PID stays alive for the full lifetime of the Chromium process.
-    printf '%s\n' "$$" > "$stage/.vs-owner-pid" 2>/dev/null || true
+stage_json=
+if [ -n "$home" ]; then
+  common=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-common "$home" 2>/dev/null || true)
+fi
+if [ -n "$common" ]; then
+  # Sweep dead CDP stage dirs (separate vs-c- prefix; validates full ancestor chain inside HOME and requires valid dead .vs-owner-pid).
+  NODE_OPTIONS= "$node_bin" "$cdp_helper" sweep-cdp "$home" 2>/dev/null || true
+  create_subdirs=1
+  [ -n "$already_iso" ] && create_subdirs=0
+  # exec preserves $$, so .vs-owner-pid stays alive for the full lifetime of the Chromium process.
+  created=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" create-bound "$common" "vs-c-" "$$" "$home" "$create_subdirs" 2>/dev/null || true)
+  stage_json=${created%%"$nl"*}
+  stage=${created#*"$nl"}
+  if [ -z "$created" ] || [ -z "$stage_json" ] || [ -z "$stage" ] || [ "$stage" = "$created" ]; then
+    stage=
+    stage_json=
   fi
 fi
 
+if [ -z "$stage" ] && [ -z "$already_iso" ]; then
+  echo "vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)" >&2
+  exit 1
+fi
+
 if [ -n "$stage" ]; then
-  case ${TMPDIR:-/tmp} in
-    "$home"/.*|"$home"/*/.*|/tmp|/tmp/*) export TMPDIR="$stage" ;;
-  esac
-  # Rewrite any --user-data-dir under a hidden $HOME dir without word-splitting "$@".
+  if [ -z "$already_iso" ]; then
+    export HOME="$stage/home"
+    export XDG_CONFIG_HOME="$stage/config"
+    export XDG_CACHE_HOME="$stage/cache"
+    export XDG_DATA_HOME="$stage/data"
+    export CHROME_CONFIG_HOME="$stage/config"
+    if has_explicit_udd "$@"; then
+      unset CHROME_USER_DATA_DIR
+    else
+      export CHROME_USER_DATA_DIR="$stage/user-data"
+    fi
+    export VS_BROWSER_ISOLATED=1
+  fi
+  next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "${TMPDIR:-/tmp}" "$stage" 2>/dev/null)
+  tmp_rc=$?
+  if [ "$tmp_rc" -ne 0 ]; then
+    echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
+    exit 127
+  fi
+  [ -n "$next_tmp" ] && export TMPDIR="$next_tmp"
+  # Rewrite any snap-blocked --user-data-dir (hidden $HOME, /tmp, /var/tmp, symlinks there) without word-splitting "$@".
   n=$#
   i=0
   prev_udd=
+  end_of_opts=
   while [ "$i" -lt "$n" ]; do
     arg=$1
     shift
     i=$((i + 1))
+    if [ -n "$end_of_opts" ]; then
+      set -- "$@" "$arg"
+      continue
+    fi
     if [ -n "$prev_udd" ]; then
       prev_udd=
-      case $arg in
-        "$home"/.*|"$home"/*/.*) arg="$stage/profile" ;;
-      esac
+      NODE_OPTIONS= "$node_bin" "$cdp_helper" needs-udd-rewrite "$home" "$arg" "$stage" 2>/dev/null
+      udd_rc=$?
+      if [ "$udd_rc" -eq 0 ]; then
+        arg="$stage/profile"
+      elif [ "$udd_rc" -ne 1 ]; then
+        echo "vs browser-shim: user-data-dir validation helper failed (exit $udd_rc)" >&2
+        exit 127
+      fi
     else
       case $arg in
+        --)
+          end_of_opts=1
+          ;;
         --user-data-dir=*)
           val=${arg#--user-data-dir=}
-          case $val in
-            "$home"/.*|"$home"/*/.*) arg="--user-data-dir=$stage/profile" ;;
-          esac
+          NODE_OPTIONS= "$node_bin" "$cdp_helper" needs-udd-rewrite "$home" "$val" "$stage" 2>/dev/null
+          udd_rc=$?
+          if [ "$udd_rc" -eq 0 ]; then
+            arg="--user-data-dir=$stage/profile"
+          elif [ "$udd_rc" -ne 1 ]; then
+            echo "vs browser-shim: user-data-dir validation helper failed (exit $udd_rc)" >&2
+            exit 127
+          fi
           ;;
         --user-data-dir)
           prev_udd=1
@@ -125,9 +235,50 @@ if [ -n "$stage" ]; then
     set -- "$@" "$arg"
   done
 else
-  case ${TMPDIR:-} in
-    "$home"/.*|"$home"/*/.*) export TMPDIR=/tmp ;;
-  esac
+  if [ -n "${TMPDIR:-}" ]; then
+    next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "$TMPDIR" "" 2>/dev/null)
+    tmp_rc=$?
+    if [ "$tmp_rc" -ne 0 ]; then
+      echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
+      exit 127
+    fi
+    [ -n "$next_tmp" ] && export TMPDIR="$next_tmp"
+  fi
 fi
 
+if [ -z "$already_iso" ] && [ -n "$stage" ]; then
+  snap_launch=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-launch-info "$real" 2>/dev/null)
+  sl_rc=$?
+  snap_bin=${snap_launch%%"$nl"*}
+  snap_name=${snap_launch#*"$nl"}
+  if [ "$sl_rc" -ne 0 ] || [ -z "$snap_launch" ] || [ -z "$snap_bin" ] || [ -z "$snap_name" ] || [ "$snap_name" = "$snap_launch" ]; then
+    echo "vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for $real)" >&2
+    exit 1
+  fi
+  unset VS_TEST_SNAP_BIN
+  export VS_ISO_DIR="$stage"
+  if has_explicit_udd "$@"; then
+    export VS_CLEAR_CHROME_USER_DATA_DIR=1
+  else
+    unset VS_CLEAR_CHROME_USER_DATA_DIR
+  fi
+  exec "$snap_bin" run --shell "$snap_name" -c '
+    export HOME="$VS_ISO_DIR/home"
+    export XDG_DATA_HOME="$VS_ISO_DIR/data"
+    export XDG_CONFIG_HOME="$VS_ISO_DIR/config"
+    export XDG_CACHE_HOME="$VS_ISO_DIR/cache"
+    export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"
+    if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then
+      unset CHROME_USER_DATA_DIR
+    else
+      export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"
+    fi
+    unset VS_CLEAR_CHROME_USER_DATA_DIR
+    export VS_BROWSER_ISOLATED=1
+    mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"
+    exec "$SNAP/bin/chromium.launcher" "$@"
+  ' -- "$@"
+fi
+
+unset VS_TEST_SNAP_BIN
 exec "$real" "$@"

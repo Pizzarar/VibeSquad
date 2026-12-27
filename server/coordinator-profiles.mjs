@@ -11,6 +11,8 @@ export const LEAD_FAILOVER_FROM_LABEL = "vs.failover-from";
 
 /** idea-3109 r18 H2: positive provenance. The coordinator profile was the owner's explicit choice (or inherits one). */
 export const LEAD_PROFILE_OWNER_LABEL = "vs.profile-owner";
+/** Explicit saved-model pick (e.g. Opus 5.5) carried as a handoff-only note; spawn admission does not read it. */
+export const LEAD_MODEL_PICK_LABEL = "vs.lead-model-pick";
 
 /** idea-3109 r18 H2: a profile the default chain can pick by itself (role names re-resolve by role anyway), so a bare label proves nothing. */
 function defaultChainProfileName(name) {
