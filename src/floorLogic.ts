@@ -42,7 +42,7 @@ import {
   type FeatureRowTiming,
   type FeatureTimelineTiming,
 } from "./featureTimelineTiming.ts";
-import { isClosedWork, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import { isClosedWork, reviewVerdictDoneAt, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
 import type { Member, TeamView } from "./teams.ts";
 import type { TimelinePromise } from "./timelinePromiseLogic.ts";
 
@@ -618,7 +618,7 @@ function indexOffRosterVerdictsByBranch(
     if (!tip) continue;
     let list = byBranch.get(br);
     if (!list) { list = []; byBranch.set(br, list); }
-    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: rec.at });
+    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: reviewVerdictDoneAt(rec) });
   }
   return byBranch;
 }
@@ -648,7 +648,8 @@ function verdictFromMember(
     tip,
     branch,
   });
-  const at = typeof rec.at === "number" && Number.isFinite(rec.at) && rec.at >= 0 ? rec.at : undefined;
+  const rawDoneAt = reviewVerdictDoneAt(rec);
+  const at = typeof rawDoneAt === "number" && Number.isFinite(rawDoneAt) && rawDoneAt >= 0 ? rawDoneAt : undefined;
   if (res.code === GATE_EXIT.pass) return { verdict: "pass", ...(at !== undefined ? { at } : {}) };
   if (res.code === GATE_EXIT.fail) return { verdict: "fail", ...(at !== undefined ? { at } : {}) };
   return null;
@@ -1251,6 +1252,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
     return indexOffRosterVerdictsByBranch(reviewVerdicts, new Set(allMembers.map(m => m.agent.id))).get(br) ?? [];
   };
   const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
+  let hasSharedBranchFail = false;
   if (unitKey && unitBranch && writerTip) {
     for (const w of matchedWorks) {
       const wId = low(w.workId), wBranch = low((w.dispatch as { branch?: string } | undefined)?.branch) || unitBranch;
@@ -1289,7 +1291,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       if (branchUnitCount === 1) {
         verdicts.push({ verdict: rec.verdict, at: rec.at });
       } else if (rec.verdict === "fail") {
-        verdicts.push({ verdict: "unknown", at: rec.at, note: "Latest recorded verdict on this shared branch failed — still in review" });
+        hasSharedBranchFail = true;
       }
     }
   } else if (!writerTip && unitKey) {
@@ -1343,7 +1345,10 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   }
   const verdictRank = (v: "pass" | "fail" | "unknown"): number => (v === "fail" ? 0 : v === "unknown" ? 1 : 2);
   verdicts.sort((a, b) => (b.at !== a.at ? b.at - a.at : verdictRank(a.verdict) - verdictRank(b.verdict)));
-  const latest = verdicts[0];
+  let latest = verdicts[0];
+  if (hasSharedBranchFail && (!latest || latest.verdict === "pass")) {
+    latest = { verdict: "unknown", at: 0, note: "Latest recorded verdict on this shared branch failed — still in review" };
+  }
   const reviewNote = latest?.verdict === "unknown" ? (latest.note ?? "Latest review verdict is unknown — still in review") : undefined;
   const verdict: "pass" | "fail" | "none" = !latest
     ? "none"

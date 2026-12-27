@@ -182,7 +182,11 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
-export type SchedulerReviewVerdict = { line: string; at: number; branch?: string; profile?: string };
+export type SchedulerReviewVerdict = { line: string; at: number; doneAt?: number; branch?: string; profile?: string };
+
+export function reviewVerdictDoneAt(rec: Pick<SchedulerReviewVerdict, "at" | "doneAt">): number {
+  return typeof rec.doneAt === "number" && Number.isFinite(rec.doneAt) && rec.doneAt >= 0 ? rec.doneAt : rec.at;
+}
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -268,7 +272,7 @@ export function mergeReviewVerdicts(
   let next: Record<string, SchedulerReviewVerdict> | null = null;
   for (const [id, rec] of entries) {
     const existing = Object.hasOwn(base, id) ? base[id] : undefined;
-    if (!existing || rec.at >= existing.at) {
+    if (!existing || reviewVerdictDoneAt(rec) >= reviewVerdictDoneAt(existing)) {
       if (!next) next = { ...base };
       next[id] = rec;
     }
@@ -338,14 +342,16 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawReviewVerdicts && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts)) {
     for (const [id, entry] of Object.entries(rawReviewVerdicts)) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as { line?: unknown; at?: unknown; branch?: unknown; profile?: unknown };
+      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown };
       if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
       if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
+      const doneAt = typeof e.doneAt === "number" && Number.isFinite(e.doneAt) && e.doneAt >= 0 && e.doneAt !== e.at ? e.doneAt : undefined;
       const branch = typeof e.branch === "string" && e.branch.trim() ? e.branch.trim() : undefined;
       const profile = typeof e.profile === "string" && e.profile.trim() ? e.profile.trim() : undefined;
       reviewVerdicts[id] = {
         line: e.line,
         at: e.at,
+        ...(doneAt !== undefined ? { doneAt } : {}),
         ...(branch ? { branch } : {}),
         ...(profile ? { profile } : {}),
       };

@@ -660,3 +660,84 @@ test("round 13b: incremental append reader, partial line, truncation, inode repl
   assert.equal(rotRes.bytes, Buffer.byteLength(rotContent));
   assert.deepEqual(Object.keys(rotRes.result.reviewVerdicts), ["rv-rot"]);
 });
+
+test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when completedAt differs, ranks by completion time", () => {
+  const opts = setup();
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  const tip = "4444dddd5555eeee6666ffff7777000088881111";
+  const t105 = Date.parse("2026-12-27T18:05:00.000Z");
+  const t108 = Date.parse("2026-12-27T18:08:00.000Z");
+  const t109 = Date.parse("2026-12-27T18:09:00.000Z");
+  const t110 = Date.parse("2026-12-27T18:10:00.000Z");
+  const entries = [
+    {
+      ts: new Date(t108).toISOString(),
+      agent: "dg-1",
+      type: "done",
+      text: "fail 1:08",
+      verdict: { reviewer: "rv-fail", profile: "Review", branch: "feat/m2", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: new Date(t110).toISOString(),
+      completedAt: new Date(t105).toISOString(),
+      agent: "dg-2",
+      type: "done",
+      text: "late pass",
+      verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+    // Same reviewer: newer verdict at 1:08, then older recovered verdict completed 1:05 appended at 1:10
+    {
+      ts: new Date(t108).toISOString(),
+      agent: "dg-3",
+      type: "done",
+      text: "newer fail",
+      verdict: { reviewer: "rv-same", profile: "Review", branch: "feat/m2", line: `FAIL 1/0/0 ${tip}` },
+    },
+    {
+      ts: new Date(t110).toISOString(),
+      completedAt: new Date(t105).toISOString(),
+      agent: "dg-4",
+      type: "done",
+      text: "older recovered pass",
+      verdict: { reviewer: "rv-same", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+    // completedAt equals ts: doneAt omitted
+    {
+      ts: new Date(t108).toISOString(),
+      completedAt: new Date(t108).toISOString(),
+      agent: "dg-5",
+      type: "done",
+      text: "same ts",
+      verdict: { reviewer: "rv-eq", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+
+  const full = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  assert.deepEqual(full.reviewVerdicts["rv-fail"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: t108,
+    branch: "feat/m2",
+    profile: "Review",
+  });
+  assert.deepEqual(full.reviewVerdicts["rv-pass"], {
+    line: `PASS 0/0/0 ${tip}`,
+    at: t110,
+    doneAt: t105,
+    branch: "feat/m2",
+    profile: "Review",
+  });
+  assert.deepEqual(full.reviewVerdicts["rv-same"], {
+    line: `FAIL 1/0/0 ${tip}`,
+    at: t108,
+    branch: "feat/m2",
+    profile: "Review",
+  }, "older recovered line appended after newer verdict must not replace it");
+  assert.equal("doneAt" in full.reviewVerdicts["rv-eq"], false, "doneAt omitted when completedAt === ts");
+
+  // Warm cursor past 1:08 still receives late line
+  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: t109 });
+  assert.deepEqual(Object.keys(warm.reviewVerdicts), ["rv-pass"]);
+  assert.equal(warm.reviewVerdicts["rv-pass"].at, t110);
+  assert.equal(warm.reviewVerdicts["rv-pass"].doneAt, t105);
+});

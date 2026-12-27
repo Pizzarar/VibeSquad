@@ -999,6 +999,8 @@ function parseVerdictsSince(raw) {
   return null;
 }
 
+const verdictDoneAt = rec => (typeof rec?.doneAt === "number" && Number.isFinite(rec.doneAt) && rec.doneAt >= 0 ? rec.doneAt : rec.at);
+
 function processVerdictLine(rawLine, verdicts) {
   let entry;
   try { entry = JSON.parse(rawLine); } catch { return; }
@@ -1012,17 +1014,21 @@ function processVerdictLine(rawLine, verdicts) {
   const line = `${v.verdict} ${counts} ${target}`;
   const ts = Date.parse(entry.ts ?? "");
   const at = Number.isFinite(ts) && ts >= 0 ? ts : 0;
+  const completed = typeof entry.completedAt === "string" ? Date.parse(entry.completedAt) : NaN;
+  const doneAt = Number.isFinite(completed) && completed >= 0 && completed !== at ? completed : undefined;
   const branch = typeof rv.branch === "string" && rv.branch.trim() ? rv.branch.trim() : undefined;
   const profile = typeof entry.verdict?.profile === "string" && entry.verdict.profile.trim() ? entry.verdict.profile.trim() : undefined;
+  const rec = {
+    line,
+    at,
+    ...(doneAt !== undefined ? { doneAt } : {}),
+    ...(branch ? { branch } : {}),
+    ...(profile ? { profile } : {}),
+  };
   const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
-  // Forward scan: >= keeps the later line in the file on equal timestamps.
-  if (!prev || at >= prev.at) {
-    verdicts[reviewer] = {
-      line,
-      at,
-      ...(branch ? { branch } : {}),
-      ...(profile ? { profile } : {}),
-    };
+  // Forward scan: >= keeps the later line in the file on equal completion times.
+  if (!prev || verdictDoneAt(rec) >= verdictDoneAt(prev)) {
+    verdicts[reviewer] = rec;
   }
 }
 
@@ -1100,7 +1106,7 @@ function readReviewVerdicts(ids, cfg, opts, verdictsSince) {
     const perSquad = readSquadReviewVerdicts(join(baseHome, "teams", canonicalId, "log.jsonl"));
     for (const [reviewer, rec] of Object.entries(perSquad)) {
       const prev = Object.hasOwn(merged, reviewer) ? merged[reviewer] : null;
-      if (!prev || rec.at > prev.at) merged[reviewer] = rec;
+      if (!prev || verdictDoneAt(rec) > verdictDoneAt(prev)) merged[reviewer] = rec;
     }
   }
   if (verdictsSince <= 0) return merged;
