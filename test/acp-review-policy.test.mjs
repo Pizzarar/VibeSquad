@@ -1189,3 +1189,176 @@ test('Solid652 H1: guardEditPermissions keeps protected ~/.vibesquad roots denie
     assert.equal(evalEdit(symRules, cacheFile), 'allow');
   }
 });
+
+test('Solid655 H1: guardEditPermissions enforces ~/.vibesquad deny on permissions arrays and agent/agents permission(s) overrides', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-h1-655-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  const scratch = path.join(vsDir, 'scratch', 'P', 'u');
+  const cache = path.join(vsDir, 'cache', 'P');
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  mkdirSync(cache, { recursive: true });
+
+  const captureConfig = (cfg, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg),
+      ...extraEnv,
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}');
+  };
+
+  const matchGlob = (pattern, target) => {
+    const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+    return re.test(target);
+  };
+  const evalPermMap = (perm, target, fallback = 'allow') => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = typeof perm === 'string' ? perm : (typeof perm?.['*'] === 'string' ? perm['*'] : fallback);
+    const edit = typeof perm?.edit === 'string' ? { '*': perm.edit } : (perm?.edit ?? {});
+    for (const [pattern, action] of Object.entries(edit)) {
+      if (matchGlob(pattern, norm)) verdict = action;
+    }
+    return verdict;
+  };
+  const evalPermArray = (arr, target, fallback = 'allow', actionName = 'edit') => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = fallback;
+    for (const r of arr ?? []) {
+      if ((r.action === actionName || r.action === '*') && matchGlob(r.resource, norm)) verdict = r.effect;
+    }
+    return verdict;
+  };
+
+  const vsServer = path.join(vsDir, 'server.json');
+  const normServer = vsServer.replaceAll('\\', '/');
+  const normVs = vsDir.replaceAll('\\', '/');
+  const wtFile = path.join(worktree, 'a.ts');
+  const scratchFile = path.join(scratch, 'note.md');
+  const cacheFile = path.join(cache, 'c.bin');
+  const roWt = path.join(vsDir, 'worktrees', 'ro', '*');
+  const roWtFile = path.join(vsDir, 'worktrees', 'ro', 'file.ts');
+  const profilesFile = path.join(worktree, 'profiles.json');
+
+  // 1) Top-level v2 permissions array cannot re-allow protected ~/.vibesquad paths,
+  //    preserves managed-root ask/deny rules, and still denies workerRecords
+  const outTop = captureConfig({
+    permission: { edit: { '*': 'allow' } },
+    permissions: [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'edit', resource: `${normVs}/**`, effect: 'allow' },
+      { action: 'edit', resource: normServer, effect: 'allow' },
+      { action: 'edit', resource: roWt.replaceAll('\\', '/'), effect: 'deny' },
+    ],
+  }, { VIBESQUAD_PROFILES_PATH: profilesFile });
+  assert.equal(evalPermMap(outTop.permission, vsServer), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, path.join(vsDir, 'teams', 't1', 'x.json')), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, wtFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, scratchFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, cacheFile), 'allow');
+  assert.equal(evalPermArray(outTop.permissions, roWtFile), 'deny');
+  assert.equal(evalPermArray(outTop.permissions, profilesFile), 'deny');
+
+  // 2) Top-level permissions with '*' -> 'ask' must not escalate managed subroots to 'allow'
+  const outAsk = captureConfig({
+    permissions: [
+      { action: 'edit', resource: '*', effect: 'ask' },
+      { action: 'edit', resource: normServer, effect: 'allow' },
+    ],
+  });
+  assert.equal(evalPermArray(outAsk.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAsk.permissions, wtFile), 'ask');
+  assert.equal(evalPermArray(outAsk.permissions, scratchFile), 'ask');
+
+  // 3) Per-agent agent.<name>.permission and agent.<name>.permissions (and v2 agents.<name>.*) cannot re-allow protected paths
+  const outAgents = captureConfig({
+    permission: { edit: { '*': 'allow' } },
+    agent: {
+      build: {
+        permission: { edit: { '*': 'allow', [normServer]: 'allow' } },
+        permissions: [
+          { action: 'edit', resource: '*', effect: 'allow' },
+          { action: 'edit', resource: normServer, effect: 'allow' },
+        ],
+      },
+      customStr: {
+        permission: 'allow',
+      },
+      legacyWrite: {
+        permissions: [
+          { action: 'write', resource: normServer, effect: 'allow' },
+        ],
+      },
+    },
+    agents: {
+      editor: {
+        permission: { edit: { '*': 'ask', [normServer]: 'allow' } },
+        permissions: [
+          { action: 'edit', resource: '*', effect: 'ask' },
+          { action: 'edit', resource: normServer, effect: 'allow' },
+        ],
+      },
+    },
+  });
+  assert.equal(evalPermMap(outAgents.agent.build.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agent.build.permission, wtFile), 'allow');
+  assert.equal(evalPermArray(outAgents.agent.build.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAgents.agent.build.permissions, wtFile), 'allow');
+  assert.equal(evalPermMap(outAgents.agent.customStr.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agent.customStr.permission, wtFile), 'allow');
+  assert.equal(evalPermArray(outAgents.agent.legacyWrite.permissions, vsServer, 'allow', 'write'), 'deny');
+  assert.equal(evalPermArray(outAgents.agent.legacyWrite.permissions, wtFile, 'allow', 'write'), 'allow');
+  assert.equal(evalPermMap(outAgents.agents.editor.permission, vsServer), 'deny');
+  assert.equal(evalPermMap(outAgents.agents.editor.permission, wtFile), 'ask');
+  assert.equal(evalPermArray(outAgents.agents.editor.permissions, vsServer), 'deny');
+  assert.equal(evalPermArray(outAgents.agents.editor.permissions, wtFile), 'ask');
+});
+
+test('Solid655 H3: ACP refuses delete and move on a symlink inside ~/.vibesquad pointing to /tmp/safe', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = makeTempDir(t, 'vs-acp-h3-655-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const safeTmp = path.join(dir, 'safe-target');
+  mkdirSync(vsDir, { recursive: true });
+  writeFileSync(safeTmp, 'safe');
+  const linkInVs = path.join(vsDir, 'link-to-tmp');
+  symlinkSync(safeTmp, linkInVs);
+  const safeOther = path.join(dir, 'other-safe');
+
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { HOME: home, USERPROFILE: home, TMPDIR: '/tmp' },
+    requests: [
+      { toolCall: { toolCallId: 'd1', kind: 'delete', rawInput: { path: linkInVs } } },
+      { toolCall: { toolCallId: 'm1', kind: 'move', rawInput: { source: linkInVs, destination: safeOther } } },
+      { toolCall: { toolCallId: 'm2', kind: 'move', rawInput: { source: safeTmp, destination: linkInVs } } },
+      // Control: delete on safe target itself stays allowed
+      { toolCall: { toolCallId: 'd-ok', kind: 'delete', rawInput: { path: safeTmp } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `request ${id} must refuse symlink inside ~/.vibesquad`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /internal state/, `request ${id}`);
+  }
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ao', 'safe target delete stays allowed');
+});

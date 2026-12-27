@@ -270,6 +270,127 @@ function scopeGlobToPrefix(pattern, prefix) {
   return [...tails].map((t) => `${prefix}${t}`);
 }
 
+const EDIT_LIKE_ACTIONS = ['write', 'patch', 'multiedit'];
+
+function toRuleMap(value) {
+  if (typeof value === 'string') return { '*': value };
+  if (value && typeof value === 'object' && !Array.isArray(value)) return { ...value };
+  return {};
+}
+
+function replayScopedRule(pattern, action, { allowedSubroots, homes, normPrefix, onRule }) {
+  if (pattern === '*') {
+    for (const m of allowedSubroots) onRule(path.join(m, '*'), action);
+    return;
+  }
+  const normPattern = pattern.replaceAll('\\', '/');
+  if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
+    onRule(normPattern, action);
+    return;
+  }
+  // Scope prior rules (allow, ask, deny) that start above a managed root onto each managed root
+  // in their original relative order so neither ask/deny nor overlapping allow exceptions are dropped
+  // without weakening deniedVs/* from deny.
+  const variants = normPattern.startsWith('~/')
+    ? homes.map((h) => `${h}/${normPattern.slice(2)}`)
+    : [normPattern];
+  for (const variant of variants) {
+    for (const m of allowedSubroots) {
+      for (const scoped of scopeGlobToPrefix(variant, normPrefix(m))) {
+        onRule(scoped, action);
+      }
+    }
+  }
+}
+
+function applyPermissionMapGuard(existingPermission, { worker, deniedVs, allowedSubroots, homes, normPrefix, targets, fallbackAction = 'allow' }) {
+  const permission = toRuleMap(existingPermission);
+  const edit = toRuleMap(permission.edit);
+  const setRule = (target, action) => {
+    const pattern = target.replaceAll('\\', '/');
+    delete edit[pattern]; // last matching rule wins
+    edit[pattern] = action;
+  };
+  const baseAction = typeof edit['*'] === 'string'
+    ? edit['*']
+    : typeof permission['*'] === 'string'
+      ? permission['*']
+      : fallbackAction;
+  if (worker) {
+    const hasStar = Object.hasOwn(edit, '*');
+    const priorRules = Object.entries(edit);
+    for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
+    if (!hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    }
+    if (deniedVs.length && allowedSubroots.length) {
+      for (const [pattern, action] of priorRules) {
+        replayScopedRule(pattern, action, {
+          allowedSubroots,
+          homes,
+          normPrefix,
+          onRule: setRule,
+        });
+      }
+    } else if (hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    }
+  }
+  for (const target of targets) setRule(target, 'deny');
+  return { permission: { ...permission, edit }, baseAction };
+}
+
+function lastEditStarEffect(arr, fallback) {
+  if (!Array.isArray(arr)) return fallback;
+  let effect = fallback;
+  for (const r of arr) {
+    if (r && typeof r === 'object' && (r.action === 'edit' || r.action === '*') && r.resource === '*' && typeof r.effect === 'string') {
+      effect = r.effect;
+    }
+  }
+  return effect;
+}
+
+function applyPermissionsArrayGuard(existingPermissions, { worker, deniedVs, allowedSubroots, homes, normPrefix, targets, fallbackAction = 'allow' }) {
+  const arr = Array.isArray(existingPermissions) ? existingPermissions : [];
+  const out = [...arr];
+  const pushRule = (action, resource, effect) => {
+    out.push({ action, resource: resource.replaceAll('\\', '/'), effect });
+  };
+  const editActions = ['edit', ...EDIT_LIKE_ACTIONS.filter((a) => arr.some((r) => r?.action === a))];
+  const hasStar = arr.some((r) => r && typeof r === 'object' && (r.action === 'edit' || r.action === '*') && r.resource === '*' && typeof r.effect === 'string');
+  const baseAction = lastEditStarEffect(arr, fallbackAction);
+  if (worker) {
+    for (const act of editActions) {
+      for (const vs of deniedVs) pushRule(act, path.join(vs, '*'), 'deny');
+      if (!hasStar) {
+        for (const m of allowedSubroots) pushRule(act, path.join(m, '*'), baseAction);
+      }
+    }
+    if (deniedVs.length && allowedSubroots.length) {
+      for (const r of arr) {
+        if (!r || typeof r !== 'object' || typeof r.resource !== 'string' || typeof r.effect !== 'string') continue;
+        if (r.action !== 'edit' && r.action !== '*' && !editActions.includes(r.action)) continue;
+        const ruleAction = r.action === '*' ? 'edit' : r.action;
+        replayScopedRule(r.resource, r.effect, {
+          allowedSubroots,
+          homes,
+          normPrefix,
+          onRule: (resource, effect) => pushRule(ruleAction, resource, effect),
+        });
+      }
+    } else if (hasStar) {
+      for (const act of editActions) {
+        for (const m of allowedSubroots) pushRule(act, path.join(m, '*'), baseAction);
+      }
+    }
+  }
+  for (const act of editActions) {
+    for (const target of targets) pushRule(act, target, 'deny');
+  }
+  return { permissions: out, baseAction };
+}
+
 // Native edits can run without a shell or ACP permission request. Add
 // role-specific deny patterns to the provider's existing inline rules.
 function guardEditPermissions(env, key, cwd, worker) {
@@ -282,61 +403,51 @@ function guardEditPermissions(env, key, cwd, worker) {
   let config;
   try { config = JSON.parse(env[key] || '{}'); } catch { return; }
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
-  const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
-  const permission = rules(config.permission);
-  const edit = rules(permission.edit);
-  const setRule = (target, action) => {
-    const pattern = target.replaceAll('\\', '/');
-    delete edit[pattern]; // last matching rule wins
-    edit[pattern] = action;
-  };
-  if (worker) {
-    const baseAction = typeof edit['*'] === 'string' ? edit['*'] : typeof permission['*'] === 'string' ? permission['*'] : 'allow';
-    const hasStar = Object.hasOwn(edit, '*');
-    const priorRules = Object.entries(edit);
-    const { deniedVs, allowedSubroots } = vibesquadBoundaryRoots(env);
-    const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
-    const homeRaw = env.HOME || env.USERPROFILE || os.homedir();
-    const homes = [...new Set([path.resolve(homeRaw), physical(path.resolve(homeRaw))].map((h) => h.replaceAll('\\', '/').replace(/\/+$/, '')))];
-    for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
-    if (!hasStar) {
-      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
-    }
-    if (deniedVs.length && allowedSubroots.length) {
-      for (const [pattern, action] of priorRules) {
-        if (pattern === '*') {
-          for (const m of allowedSubroots) setRule(path.join(m, '*'), action);
-          continue;
-        }
-        const normPattern = pattern.replaceAll('\\', '/');
-        if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
-          delete edit[pattern];
-          edit[pattern] = action;
-        } else {
-          // Scope prior rules (allow, ask, deny) that start above a managed root onto each managed root
-          // in their original relative order so neither ask/deny nor overlapping allow exceptions are dropped
-          // without weakening deniedVs/* from deny.
-          const variants = normPattern.startsWith('~/')
-            ? homes.map((h) => `${h}/${normPattern.slice(2)}`)
-            : [normPattern];
-          for (const variant of variants) {
-            for (const m of allowedSubroots) {
-              for (const scoped of scopeGlobToPrefix(variant, normPrefix(m))) {
-                setRule(scoped, action);
-              }
-            }
-          }
-        }
-      }
-    } else if (hasStar) {
-      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
-    }
-  }
+  const { deniedVs, allowedSubroots } = worker ? vibesquadBoundaryRoots(env) : { deniedVs: [], allowedSubroots: [] };
+  const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+  const homeRaw = env.HOME || env.USERPROFILE || os.homedir();
+  const homes = worker
+    ? [...new Set([path.resolve(homeRaw), physical(path.resolve(homeRaw))].map((h) => h.replaceAll('\\', '/').replace(/\/+$/, '')))]
+    : [];
   const { files, dirs } = worker ? workerRecords(env) : { files: [], dirs: [] };
   const targets = worker ? [...files, ...dirs.map(d => path.join(d, '*'))]
     : [...roots].flatMap(root => SOURCE_DIRS.map(dir => path.join(root, dir, '*')));
-  for (const target of targets) setRule(target, 'deny');
-  env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
+  const guardCtx = { worker, deniedVs, allowedSubroots, homes, normPrefix, targets };
+
+  const topMap = applyPermissionMapGuard(config.permission, guardCtx);
+  const next = { ...config, permission: topMap.permission };
+  let topFallback = topMap.baseAction;
+  if (Array.isArray(config.permissions)) {
+    const topArr = applyPermissionsArrayGuard(config.permissions, { ...guardCtx, fallbackAction: topFallback });
+    next.permissions = topArr.permissions;
+    topFallback = topArr.baseAction;
+  }
+  for (const agentsKey of ['agent', 'agents']) {
+    const group = config[agentsKey];
+    if (!group || typeof group !== 'object' || Array.isArray(group)) continue;
+    const nextGroup = { ...group };
+    let changed = false;
+    for (const [agentName, agentCfg] of Object.entries(group)) {
+      if (!agentCfg || typeof agentCfg !== 'object' || Array.isArray(agentCfg)) continue;
+      const hasPerm = Object.hasOwn(agentCfg, 'permission') && agentCfg.permission !== undefined;
+      const hasPerms = Array.isArray(agentCfg.permissions);
+      if (!hasPerm && !hasPerms) continue;
+      changed = true;
+      const nextAgent = { ...agentCfg };
+      let agentFallback = topFallback;
+      if (hasPerm) {
+        const res = applyPermissionMapGuard(agentCfg.permission, { ...guardCtx, fallbackAction: agentFallback });
+        nextAgent.permission = res.permission;
+        agentFallback = res.baseAction;
+      }
+      if (hasPerms) {
+        nextAgent.permissions = applyPermissionsArrayGuard(agentCfg.permissions, { ...guardCtx, fallbackAction: agentFallback }).permissions;
+      }
+      nextGroup[agentName] = nextAgent;
+    }
+    if (changed) next[agentsKey] = nextGroup;
+  }
+  env[key] = JSON.stringify(next);
 }
 
 // Keep login parsing runner-local. Never return credentials or surface file/JSON

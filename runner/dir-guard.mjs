@@ -17,7 +17,99 @@ import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
-const WRAPPERS = new Set(['sudo', 'env', 'nice', 'time', 'nohup', 'command', 'exec', 'then', 'else', 'do', '{', '!']);
+const WRAPPER_SPECS = {
+  env: {
+    short: 'uCSa',
+    long: ['unset', 'chdir', 'split-string', 'argv0'],
+    noValShort: '0v',
+    noValLong: ['null', 'debug', 'ignore-environment', 'help', 'version'],
+    chdir: ['-C', '--chdir'],
+    split: ['-S', '--split-string'],
+    unset: ['-u', '--unset'],
+    clear: ['-i', '--ignore-environment'],
+    acceptsAssign: true,
+  },
+  sudo: {
+    short: 'ugCDhprtUTR',
+    long: ['user', 'group', 'close-from', 'chdir', 'host', 'prompt', 'role', 'type', 'other-user', 'command-timeout', 'chroot'],
+    noValShort: 'AbEHikKnPSVv',
+    noValLong: ['askpass', 'background', 'preserve-env', 'set-home', 'non-interactive', 'reset-timestamp', 'remove-timestamp', 'login', 'preserve-groups', 'shell', 'validate', 'version', 'help'],
+    chdir: ['-D', '--chdir'],
+    acceptsAssign: true,
+  },
+  command: {
+    short: '',
+    long: [],
+    noValShort: 'p',
+    queryShort: 'vV',
+  },
+  exec: {
+    short: 'a',
+    long: [],
+    noValShort: 'l',
+    clear: ['-c'],
+  },
+  timeout: {
+    short: 'sk',
+    long: ['signal', 'kill-after'],
+    noValShort: 'v',
+    noValLong: ['preserve-status', 'foreground', 'verbose', 'help', 'version'],
+    positional: 1,
+  },
+  nice: {
+    short: 'n',
+    long: ['adjustment'],
+    noValLong: ['help', 'version'],
+    dashNumber: true,
+  },
+  stdbuf: {
+    short: 'ioe',
+    long: ['input', 'output', 'error'],
+    noValLong: ['help', 'version'],
+  },
+  nohup: {
+    short: '',
+    long: [],
+    noValLong: ['help', 'version'],
+  },
+  time: {
+    short: 'fo',
+    long: ['format', 'output'],
+    noValShort: 'apv',
+    noValLong: ['append', 'portability', 'verbose', 'help', 'version'],
+  },
+  setsid: {
+    short: '',
+    long: [],
+    noValShort: 'wcf',
+    noValLong: ['wait', 'ctty', 'fork', 'help', 'version'],
+  },
+  ionice: {
+    short: 'cnpPu',
+    long: ['class', 'classdata', 'pid', 'pgid', 'uid'],
+    noValShort: 't',
+    noValLong: ['ignore', 'help', 'version'],
+  },
+  chrt: {
+    short: 'p',
+    long: [],
+    noValShort: 'abdfiorvRm',
+    noValLong: ['all-tasks', 'batch', 'deadline', 'fifo', 'idle', 'other', 'rr', 'verbose', 'reset-on-fork', 'max', 'help', 'version'],
+    positional: 1,
+  },
+  taskset: {
+    short: 'p',
+    long: [],
+    noValShort: 'ac',
+    noValLong: ['all-tasks', 'cpu-list', 'help', 'version'],
+    positional: 1,
+  },
+  then: { keyword: true },
+  else: { keyword: true },
+  do: { keyword: true },
+  '{': { keyword: true },
+  '!': { keyword: true },
+};
 const CD = new Set(['cd', 'pushd', 'set-location', 'push-location']);
 // Options whose value is the next word.
 const VALUE_OPTS = {
@@ -829,36 +921,280 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       const curPwd = cur.pwd;
       let idx = 0;
       let segEnv = curEnv;
+      let segDir = curDir;
+      let segPwd = curPwd;
+      let segOv = cloneOverflow(inOv);
       let hasSubs = false;
       let inlineTmpdirOverride = false;
       let inlineTmpdirExp = false;
+      let sawWrapper = false;
+      let queryOnly = false;
+      let handledBySplit = false;
       const prefixWords = [];
-      while (idx < rawWords.length) {
+      const consumePrefixRedir = (envForRedir) => {
+        if (REDIR_STANDALONE.test(redirText(expandWord(rawWords[idx], envForRedir)[0]))) {
+          if (idx + 1 < rawWords.length) {
+            for (const rw of expandWord(rawWords[idx + 1], envForRedir)) {
+              if (scanSubs(rw, segDir, segPwd, envForRedir)) hasSubs = true;
+            }
+          }
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      };
+      const applyWrapperChdir = (valWord) => {
+        if (!valWord || valWord.dynamic || !valWord.text) {
+          segDir = null;
+          segPwd = null;
+          return;
+        }
+        const operand = msysToWin(expandHome(valWord.text, curEnv));
+        const base = path.isAbsolute(operand) ? operand : segDir === null ? null : joinRaw(segDir, operand);
+        segDir = base === null ? null : real(base);
+        segPwd = segDir;
+        if (isAbsoluteFixedWord(valWord) && segOv.cwd) segOv.cwd = false;
+      };
+      const applyWrapperUnset = (valWord) => {
+        if (!valWord || valWord.dynamic || !valWord.text) {
+          markUncertain('env -u');
+          return;
+        }
+        if (TRACKED_ENV_VARS.has(valWord.text)) {
+          const next = { ...segEnv };
+          delete next[valWord.text];
+          segEnv = next;
+          if (valWord.text === 'TMPDIR') {
+            inlineTmpdirOverride = true;
+            inlineTmpdirExp = false;
+          }
+        }
+      };
+      const applyWrapperClear = () => {
+        segEnv = {};
+        inlineTmpdirOverride = true;
+        inlineTmpdirExp = false;
+      };
+      const applyWrapperSplit = (valWord) => {
+        if (!valWord || valWord.dynamic || !valWord.text) {
+          markUncertain('env -S');
+          handledBySplit = true;
+          return;
+        }
+        // Reject GNU env -S backslash escapes beyond literal quote/backslash escapes (e.g. \s, \t, \c, \_).
+        if (/\\[^\\'"]/.test(valWord.text) || depth >= 3) {
+          markUncertain('env -S');
+          handledBySplit = true;
+          return;
+        }
+        const trailing = [];
+        for (let k = idx; k < rawWords.length; k++) {
+          const raw = rawWords[k];
+          const exp = expandWord(raw, curEnv);
+          if (exp.some((t) => t.dynamic) || (segEnv !== curEnv && rawWordHasExpansion(raw, { powershell }))) {
+            if (exp.length === 1 && !exp[0].dynamic) {
+              trailing.push(`'${exp[0].text.replace(/'/g, `'\\''`)}'`);
+            } else {
+              markUncertain('env -S');
+              handledBySplit = true;
+              return;
+            }
+          } else {
+            trailing.push(raw);
+          }
+        }
+        const splitCmd = [valWord.text, ...trailing].join(' ');
+        const subOv = segDir === null ? mergeOverflow(segOv, { cwd: true }) : segOv;
+        const subRes = analyzeDirsCreatedBy(splitCmd, { cwd: segDir, pwd: segPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
+        for (const p of subRes.dirs) emit(p);
+        if (subRes.uncertain) markUncertain(subRes.uncertain);
+        handledBySplit = true;
+      };
+      const applyWrapperValFlag = (wname, spec, flag, valWord) => {
+        if (spec.chdir?.includes(flag)) applyWrapperChdir(valWord);
+        else if (spec.unset?.includes(flag)) applyWrapperUnset(valWord);
+        else if (spec.split?.includes(flag)) applyWrapperSplit(valWord);
+      };
+      while (idx < rawWords.length && !handledBySplit && !queryOnly) {
         const toks = expandWord(rawWords[idx], segEnv);
         if (!toks.length) { idx++; continue; }
         const w = toks[0];
         if (isRedirToken(w)) {
-          if (REDIR_STANDALONE.test(redirText(w))) {
-            if (idx + 1 < rawWords.length) {
-              for (const rw of expandWord(rawWords[idx + 1], segEnv)) {
-                if (scanSubs(rw, curDir, curPwd, segEnv)) hasSubs = true;
-              }
-            }
-            idx += 2;
-          } else {
-            idx += 1;
-          }
+          consumePrefixRedir(segEnv);
           continue;
         }
-        if (!/^[A-Za-z_]\w*=/.test(w.text) && !WRAPPERS.has(w.text)) break;
-        if (scanSubs(w, curDir, curPwd, segEnv)) hasSubs = true;
-        if (/^TMPDIR=/.test(w.text)) {
-          inlineTmpdirOverride = true;
-          inlineTmpdirExp = isWordDynamic(w);
+        if (/^[A-Za-z_]\w*=/.test(w.text)) {
+          if (scanSubs(w, segDir, segPwd, segEnv)) hasSubs = true;
+          if (/^TMPDIR=/.test(w.text)) {
+            inlineTmpdirOverride = true;
+            inlineTmpdirExp = isWordDynamic(w);
+          }
+          segEnv = assignTrackedEnv(segEnv, w);
+          prefixWords.push(w);
+          idx++;
+          continue;
         }
-        segEnv = assignTrackedEnv(segEnv, w);
+        const wname = path.basename(w.text).toLowerCase().replace(/\.exe$/, '');
+        const spec = Object.hasOwn(WRAPPER_SPECS, wname) ? WRAPPER_SPECS[wname] : null;
+        if (!spec || (spec.keyword && w.quoted)) break;
+        sawWrapper = true;
+        if (scanSubs(w, segDir, segPwd, curEnv)) hasSubs = true;
         prefixWords.push(w);
         idx++;
+        if (spec.keyword) continue;
+        // Parse wrapper options before advancing to the wrapped command.
+        let sawEndOfOpts = false;
+        let skipPidOnly = false;
+        while (idx < rawWords.length && !handledBySplit && !queryOnly) {
+          const otoks = expandWord(rawWords[idx], curEnv);
+          if (!otoks.length) { idx++; continue; }
+          const ow = otoks[0];
+          if (isRedirToken(ow)) {
+            consumePrefixRedir(curEnv);
+            continue;
+          }
+          if (scanSubs(ow, segDir, segPwd, curEnv)) hasSubs = true;
+          const ot = ow.text;
+          if (sawEndOfOpts) {
+            if (spec.acceptsAssign && /^[A-Za-z_]\w*=/.test(ot)) {
+              const eq = ot.indexOf('=');
+              const k = ot.slice(0, eq);
+              const v = ow.dynamic ? null : ow.quoted ? ot.slice(eq + 1) : expandHome(ot.slice(eq + 1), curEnv);
+              if (k === 'TMPDIR') {
+                inlineTmpdirOverride = true;
+                inlineTmpdirExp = isWordDynamic(ow);
+              }
+              if (TRACKED_ENV_VARS.has(k)) segEnv = { ...segEnv, [k]: v };
+              idx++;
+              continue;
+            }
+            break;
+          }
+          if (ot === '--') {
+            sawEndOfOpts = true;
+            idx++;
+            continue;
+          }
+          if (spec.dashNumber && /^[-+]\d+$/.test(ot)) {
+            idx++;
+            continue;
+          }
+          if (ow.dynamic && (!spec.acceptsAssign || !/^[A-Za-z_]\w*=/.test(ot))) {
+            markUncertain(wname);
+            handledBySplit = true;
+            break;
+          }
+          if (!ot.startsWith('-') || ot === '-') {
+            if (spec.acceptsAssign && /^[A-Za-z_]\w*=/.test(ot)) {
+              const eq = ot.indexOf('=');
+              const k = ot.slice(0, eq);
+              const v = ow.dynamic ? null : ow.quoted ? ot.slice(eq + 1) : expandHome(ot.slice(eq + 1), curEnv);
+              if (k === 'TMPDIR') {
+                inlineTmpdirOverride = true;
+                inlineTmpdirExp = isWordDynamic(ow);
+              }
+              if (TRACKED_ENV_VARS.has(k)) segEnv = { ...segEnv, [k]: v };
+              idx++;
+              continue;
+            }
+            break;
+          }
+          idx++;
+          if (ot.startsWith('--')) {
+            const eq = ot.indexOf('=');
+            const flagName = eq >= 0 ? ot.slice(2, eq) : ot.slice(2);
+            const fullFlag = `--${flagName}`;
+            if (eq < 0 && spec.clear?.includes(fullFlag)) {
+              applyWrapperClear();
+              continue;
+            }
+            if (eq < 0 && spec.noValLong?.includes(flagName)) continue;
+            if (spec.long?.includes(flagName)) {
+              let valWord;
+              if (eq >= 0) {
+                valWord = { ...ow, text: ot.slice(eq + 1) };
+              } else if (idx < rawWords.length) {
+                const vtoks = expandWord(rawWords[idx], curEnv);
+                valWord = vtoks[0] ?? null;
+                if (valWord && scanSubs(valWord, segDir, segPwd, curEnv)) hasSubs = true;
+                idx++;
+              } else {
+                valWord = null;
+              }
+              applyWrapperValFlag(wname, spec, fullFlag, valWord);
+              continue;
+            }
+            markUncertain(wname);
+            handledBySplit = true;
+            break;
+          }
+          // Short option or combined short option cluster (e.g. -iC dir, -oL, -pv).
+          for (let j = 1; j < ot.length; j++) {
+            const ch = ot[j];
+            const sf = `-${ch}`;
+            if (spec.queryShort?.includes(ch)) {
+              queryOnly = true;
+              break;
+            }
+            if (spec.clear?.includes(sf)) {
+              applyWrapperClear();
+              continue;
+            }
+            if (spec.noValShort?.includes(ch)) continue;
+            if (spec.short?.includes(ch)) {
+              if ((wname === 'chrt' || wname === 'taskset' || wname === 'ionice') && ch === 'p') skipPidOnly = true;
+              const rest = ot.slice(j + 1);
+              let valWord;
+              if (rest) {
+                valWord = { ...ow, text: rest };
+              } else if (idx < rawWords.length) {
+                const vtoks = expandWord(rawWords[idx], curEnv);
+                valWord = vtoks[0] ?? null;
+                if (valWord && scanSubs(valWord, segDir, segPwd, curEnv)) hasSubs = true;
+                idx++;
+              } else {
+                valWord = null;
+              }
+              applyWrapperValFlag(wname, spec, sf, valWord);
+              break;
+            }
+            markUncertain(wname);
+            handledBySplit = true;
+            break;
+          }
+        }
+        if (handledBySplit || queryOnly) break;
+        if (spec.acceptsAssign && sawEndOfOpts) {
+          // Already consumed NAME=VALUE after -- inside the inner loop.
+        }
+        if (spec.positional && !skipPidOnly) {
+          for (let p = 0; p < spec.positional && idx < rawWords.length; p++) {
+            const ptoks = expandWord(rawWords[idx], curEnv);
+            for (const pw of ptoks) if (scanSubs(pw, segDir, segPwd, curEnv)) hasSubs = true;
+            idx++;
+          }
+        }
+      }
+      if (handledBySplit) {
+        nextSucc.push({ env: curEnv, cwd: curDir, pwd: curPwd });
+        nextSuccOvs.push(cloneOverflow(inOv));
+        nextFail.push(cur);
+        nextFailOvs.push(cloneOverflow(inOv));
+        continue;
+      }
+      if (queryOnly) {
+        for (let i = idx; i < rawWords.length; i++) {
+          for (const rw of expandWord(rawWords[i], curEnv)) {
+            if (scanSubs(rw, segDir, segPwd, curEnv)) hasSubs = true;
+          }
+        }
+        nextSucc.push({ env: curEnv, cwd: curDir, pwd: curPwd });
+        nextSuccOvs.push(cloneOverflow(inOv));
+        if (hasSubs) {
+          nextFail.push(cur);
+          nextFailOvs.push(cloneOverflow(inOv));
+        }
+        continue;
       }
       const cmdToks = idx < rawWords.length ? expandWord(rawWords[idx], curEnv) : [];
       const cmdHasExp = cmdToks.some(isWordDynamic);
@@ -866,7 +1202,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       const ws = [...cmdToks];
       for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
       for (const w of ws) {
-        if (scanSubs(w, curDir, curPwd, curEnv)) hasSubs = true;
+        if (scanSubs(w, segDir, segPwd, curEnv)) hasSubs = true;
       }
       let args = stripRedirs(ws.slice(1));
       const origArgs = args;
@@ -876,8 +1212,12 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       let branchCanFail = true;
       let succOv = cloneOverflow(inOv);
       let failOv = cloneOverflow(inOv);
+      const effOv = segOv;
+      const effOvAny = hasOverflow(effOv);
+      const effAllOrVsHome = effOv.allEnv || effOv.vars.has('VIBESQUAD_HOME');
+      const effAnyDynamicUncertain = (words) => words.some((w) => wordDependsOnOverflow(w, effOv));
       if (!name) {
-        if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) {
+        if (prefixWords.length && !sawWrapper) {
           branchEnv = segEnv;
           branchCanFail = hasSubs;
           if (!inOv.allEnv) {
@@ -952,19 +1292,19 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       } else if (name === 'mktemp') {
         // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
         if (mktemp !== 'exclude') {
-          if (inOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: inOv, powershell })) markUncertain('mktemp -d');
-          const { targets, unresolved } = analyzeMktempTargets(args, curDir, segEnv, at, { powershell });
+          if (effOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: effOv, powershell })) markUncertain('mktemp -d');
+          const { targets, unresolved } = analyzeMktempTargets(args, segDir, segEnv, at, { powershell });
           if (unresolved) markUncertain('unresolved-target');
           for (const p of targets) if (p) emit(p);
         }
       } else if (SHELLS.has(name)) {
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
         if (i >= 0 && args[i + 1]) {
-          if ((inOvAny || curDir === null) && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
+          if ((effOvAny || segDir === null) && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
           else if (depth >= 3) markUncertain('depth-limit');
           else {
-            const subOv = curDir === null ? mergeOverflow(inOv, { cwd: true }) : inOv;
-            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, pwd: curPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
+            const subOv = segDir === null ? mergeOverflow(effOv, { cwd: true }) : effOv;
+            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: segDir, pwd: segPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
             for (const p of subRes.dirs) emit(p);
             if (subRes.uncertain) markUncertain(subRes.uncertain);
           }
@@ -972,22 +1312,22 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       } else if (mktemp !== 'only') {
         if (name === 'mkdir' || name === 'md') {
           const ops = operands(args, VALUE_OPTS.mkdir).filter((w) => !/^-/.test(w.text));
-          if (inOvAny && ops.length && (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && ops.some((w) => !isAbsoluteFixedWord(w))))) markUncertain(name);
-          for (const w of ops) add(at(curDir, w));
+          if (effOvAny && ops.length && (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && ops.some((w) => !isAbsoluteFixedWord(w))))) markUncertain(name);
+          for (const w of ops) add(at(segDir, w));
         } else if (name === 'git') {
-          let base = curDir;
+          let base = segDir;
           let baseIsFixed = false;
           let gitFlagDynamic = false;
           while (args.length && args[0].text.startsWith('-')) {
-            if (wordDependsOnOverflow(args[0], inOv)) gitFlagDynamic = true;
+            if (wordDependsOnOverflow(args[0], effOv)) gitFlagDynamic = true;
             if (args[0].text === '-C') {
               const cArg = args[1];
-              if (wordDependsOnOverflow(cArg, inOv)) { gitFlagDynamic = true; baseIsFixed = false; }
+              if (wordDependsOnOverflow(cArg, effOv)) { gitFlagDynamic = true; baseIsFixed = false; }
               else if (isAbsoluteFixedWord(cArg)) baseIsFixed = true;
               base = at(base, cArg);
               args = args.slice(2);
             } else if (args[0].text === '-c') {
-              if (wordDependsOnOverflow(args[1], inOv)) gitFlagDynamic = true;
+              if (wordDependsOnOverflow(args[1], effOv)) gitFlagDynamic = true;
               args = args.slice(2);
             } else {
               args = args.slice(1);
@@ -996,9 +1336,9 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
           if (args[0]?.text === 'clone') {
             const cloneArgs = args.slice(1);
             const [url, dest] = operands(cloneArgs, VALUE_OPTS.clone);
-            if (inOvAny) {
+            if (effOvAny) {
               const destFixed = dest ? isAbsoluteFixedWord(dest) || (baseIsFixed && !isWordDynamic(dest)) : (baseIsFixed && Boolean(url) && !isWordDynamic(url));
-              if (allOrVsHome || cmdHasExp || gitFlagDynamic || anyDynamicUncertain(cloneArgs) || (inOv.cwd && !destFixed)) markUncertain('git clone');
+              if (effAllOrVsHome || cmdHasExp || gitFlagDynamic || effAnyDynamicUncertain(cloneArgs) || (effOv.cwd && !destFixed)) markUncertain('git clone');
             }
             const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
             add(at(base, dest ?? (derived ? { text: derived } : null)));
@@ -1012,23 +1352,23 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             if (flag >= 0) args = args.filter((_, i) => i !== flag && i !== flag + 1);
             const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
             if (!dest) dest = ops.pop();
-            const to = at(curDir, dest);
-            if (inOvAny) {
+            const to = at(segDir, dest);
+            if (effOvAny) {
               const destFixed = isAbsoluteFixedWord(dest);
               const srcFixed = !to || !exists(to) || ops.every(isAbsoluteFixedWord);
-              if (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && (!destFixed || !srcFixed))) markUncertain(name);
+              if (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && (!destFixed || !srcFixed))) markUncertain(name);
             }
             if (to && !exists(to)) add(to);
             else if (to) for (const src of ops) {
-              const from = at(curDir, src);
+              const from = at(segDir, src);
               try { if (statSync(from).isDirectory() && !/[\\/]\.?$/.test(src.text)) add(path.join(to, path.basename(from))); } catch { /* unknown source */ }
             }
           }
         } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
           const i = args.findIndex((w) => /^-path$/i.test(w.text));
           const target = i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0];
-          if (inOvAny && (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && !isAbsoluteFixedWord(target)))) markUncertain(name);
-          add(at(curDir, target));
+          if (effOvAny && (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && !isAbsoluteFixedWord(target)))) markUncertain(name);
+          add(at(segDir, target));
         }
       }
       nextSucc.push({ env: branchEnv, cwd: branchCwd, pwd: branchPwd });
@@ -1223,12 +1563,28 @@ export function vibesquadBoundaryRoots(env = process.env) {
   return { deniedVs, allowedSubroots };
 }
 
-/** True when `target` is inside ~/.vibesquad (or VIBESQUAD_HOME) outside the managed worktree/scratch/cache roots. */
-export function isVibesquadInternalPath(target, { env = process.env } = {}) {
-  const at = real(target);
-  const { vsReal, safeManagedReal } = resolveVibesquadBoundary(env);
+/** Resolve the parent directory's symlinks while keeping the final entry name intact (so a symlink entry inside ~/.vibesquad is seen directly). */
+function realEntry(p) {
+  const abs = path.isAbsolute(p) ? p : path.resolve(p);
+  const parsedRoot = path.parse(abs).root;
+  const trimmed = abs.length > parsedRoot.length ? abs.replace(/[\\/]+$/, '') : abs;
+  if (trimmed === parsedRoot) return trimmed;
+  const dir = path.dirname(trimmed);
+  const base = path.basename(trimmed);
+  if (!base || base === '.' || base === '..') return real(abs);
+  return path.join(real(dir), base);
+}
+
+function isResolvedInternal(at, vsReal, safeManagedReal) {
   if (safeManagedReal.some((r) => within(at, r))) return false;
   return vsReal.some((vs) => within(at, vs));
+}
+
+/** True when `target` (or its directory entry, without following a final symlink) is inside ~/.vibesquad (or VIBESQUAD_HOME) outside the managed worktree/scratch/cache roots. */
+export function isVibesquadInternalPath(target, { env = process.env } = {}) {
+  const { vsReal, safeManagedReal } = resolveVibesquadBoundary(env);
+  return isResolvedInternal(real(target), vsReal, safeManagedReal)
+    || isResolvedInternal(realEntry(target), vsReal, safeManagedReal);
 }
 
 function isMoveTool(tool) {

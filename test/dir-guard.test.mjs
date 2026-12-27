@@ -1689,3 +1689,94 @@ test("Solid652 H1: overlapping or symlinked managed roots never expose ~/.vibesq
     assert.equal(isVibesquadInternalPath(join(innerSym, "roster.json"), { env: defaultEnv }), true);
   }
 });
+
+test("Solid655 H2: shell scanner parses wrapper options and env/cwd effects before mktemp -d", () => {
+  const sHome = join(root, "h655-h2");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-655-h2");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-655-h2", VS_ROLE: "worker" };
+  const badTmpEnv = { ...hEnv, TMPDIR: vsDir };
+  const check = (cmd, envObj = hEnv, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: envObj });
+
+  // Wrapped mktemp -d targeting protected ~/.vibesquad MUST be refused with exact internal-state verdict
+  for (const [label, cmd, envObj] of [
+    ["env -C", 'env -C "$HOME/.vibesquad" mktemp -d x.XXXXXX', hEnv],
+    ["env --chdir=", 'env --chdir="$HOME/.vibesquad" mktemp -d x.XXXXXX', hEnv],
+    ["env --chdir space", 'env --chdir "$HOME/.vibesquad" mktemp -d x.XXXXXX', hEnv],
+    ["env -i TMPDIR=", 'env -i TMPDIR="$HOME/.vibesquad" mktemp -d', hEnv],
+    ["env -i with explicit target", 'env -i mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["env -u TMPDIR with explicit target", 'env -u TMPDIR mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["env --unset=TMPDIR with explicit target", 'env --unset=TMPDIR mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["env -S split string", `env -S 'mktemp -d "${vsDir}/x.XXXXXX"'`, hEnv],
+    ["env -S split string + trailing arg", `env -S 'mktemp -d' "${vsDir}/x.XXXXXX"`, hEnv],
+    ["env -C after timeout", 'timeout 5 env -C "$HOME/.vibesquad" mktemp -d x.XXXXXX', hEnv],
+    ["timeout duration", 'timeout 5 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["timeout -s KILL duration", 'timeout -s KILL 10 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["timeout --kill-after=2 duration", 'timeout --kill-after=2 10 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["nice -n 5", 'nice -n 5 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["nice --adjustment=5", 'nice --adjustment=5 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["nice -5", 'nice -5 mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["command -p", 'command -p mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["exec -a foo", 'exec -a foo mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["stdbuf -oL", 'stdbuf -oL mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["setsid -w", 'setsid -w mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["time -p", 'time -p mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["/usr/bin/env -C", '/usr/bin/env -C "$HOME/.vibesquad" mktemp -d x.XXXXXX', hEnv],
+    ["env -C does not leak branch cwd", 'env -C "$HOME/.vibesquad" true; mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+  ]) {
+    assert.match(check(cmd, envObj) ?? "", /VibeSquad internal state/, `${label}: ${cmd}`);
+  }
+  assert.match(check('env -C "$UNKNOWN_DIR" mktemp -d x.XXXXXX', hEnv) ?? "", /could not be checked safely/, "env -C dynamic dir");
+
+  // Wrapper env/cwd semantics that make the command safe MUST pass
+  for (const [label, cmd, envObj] of [
+    ["env -u TMPDIR clears protected TMPDIR", "env -u TMPDIR mktemp -d", badTmpEnv],
+    ["env -u TMPDIR clears for -t", "env -u TMPDIR mktemp -d -t foo.XXXXXX", badTmpEnv],
+    ["env -i clears protected TMPDIR", "env -i mktemp -d", badTmpEnv],
+    ["exec -c clears protected TMPDIR", "exec -c mktemp -d", badTmpEnv],
+    ["env -C does not persist to next command", 'env -C "$HOME/.vibesquad" true; mktemp -d x.XXXXXX', hEnv],
+    ["env -C resolved safe env var", 'env -C "$SAFE_TMP" mktemp -d x.XXXXXX', { ...hEnv, SAFE_TMP: safeTmp }],
+    ["env --chdir= resolved safe env var", 'env --chdir="$SAFE_TMP" mktemp -d x.XXXXXX', { ...hEnv, SAFE_TMP: safeTmp }],
+    ["command -v is query-only", 'command -v mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["command -pv is query-only", 'command -pv mktemp -d "$HOME/.vibesquad/x.XXXXXX"', hEnv],
+    ["timeout 5 safe target", `timeout 5 mktemp -d "${safeTmp}/x.XXXXXX"`, hEnv],
+    ["nice -n 5 safe target", `nice -n 5 mktemp -d "${safeTmp}/x.XXXXXX"`, hEnv],
+    ["env -C safe dir", `env -C "${safeTmp}" mktemp -d x.XXXXXX`, hEnv],
+  ]) {
+    assert.equal(check(cmd, envObj), null, `${label}: ${cmd}`);
+  }
+});
+
+test("Solid655 H3: delete and move on a symlink inside ~/.vibesquad pointing outside are refused", { skip: process.platform === "win32" }, () => {
+  const sHome = join(root, "h655-h3");
+  const vsDir = join(sHome, ".vibesquad");
+  const vsWorktrees = join(vsDir, "worktrees", "P", "u");
+  const safeTarget = join(root, "safe-655-h3");
+  mkdirSync(vsWorktrees, { recursive: true });
+  writeFileSync(safeTarget, "safe");
+  const linkInVs = join(vsDir, "link-to-tmp");
+  symlinkSync(safeTarget, linkInVs);
+  const linkInWt = join(vsWorktrees, "link-to-tmp");
+  symlinkSync(safeTarget, linkInWt);
+  const parentLink = join(root, "parent-link-655-h3");
+  symlinkSync(vsDir, parentLink);
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-655-h3", VS_ROLE: "worker" };
+
+  assert.equal(isVibesquadInternalPath(linkInVs, { env: wEnv }), true);
+  assert.equal(isVibesquadInternalPath(join(parentLink, "link-to-tmp"), { env: wEnv }), true);
+  assert.equal(isVibesquadInternalPath(`${linkInVs}/`, { env: wEnv }), true);
+  assert.equal(isVibesquadInternalPath(linkInWt, { env: wEnv }), false);
+  assert.equal(isVibesquadInternalPath(safeTarget, { env: wEnv }), false);
+
+  assert.match(writeGuardRefusal({ kind: "delete", rawInput: { path: linkInVs } }, { cwd: repo, env: wEnv }) ?? "", /internal state/);
+  assert.match(writeGuardRefusal({ tool_name: "delete_file", tool_input: { path: linkInVs } }, { cwd: repo, env: wEnv }) ?? "", /internal state/);
+  assert.match(writeGuardRefusal({ kind: "move", rawInput: { source: linkInVs, destination: join(root, "moved-655-h3") } }, { cwd: repo, env: wEnv }) ?? "", /internal state/);
+  assert.match(writeGuardRefusal({ kind: "move", rawInput: { source: safeTarget, destination: linkInVs } }, { cwd: repo, env: wEnv }) ?? "", /internal state/);
+  assert.match(writeGuardRefusal({ kind: "delete", rawInput: { path: join(parentLink, "link-to-tmp") } }, { cwd: repo, env: wEnv }) ?? "", /internal state/);
+
+  // Allowed: delete/move symlink inside managed worktree pointing to safe target
+  assert.equal(writeGuardRefusal({ kind: "delete", rawInput: { path: linkInWt } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "move", rawInput: { source: linkInWt, destination: join(vsWorktrees, "moved-link") } }, { cwd: repo, env: wEnv }), null);
+});
