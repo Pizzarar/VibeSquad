@@ -1,0 +1,551 @@
+import "./setup/hermetic.mjs";
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { TEAMS_REGISTRY, browserSkipReason, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+
+const ROOM_ID = "314b5405-b9fd-4179-9106-3c6303a7a6cc";
+const ROUND_ID = "round-story-1";
+const XSS_PAYLOAD = `<script>window.__xss=1</script><img src=x onerror="window.__xss=2">`;
+
+const LINEUP = [
+  { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet" },
+  { provider: "codex", model: "gpt-6.2-sol", family: "openai", label: "Sol" },
+  { provider: "grok", model: "grok-sub/grok-4.7", family: "grok", label: "Grok" },
+];
+
+const SEATS = LINEUP.map(s => ({ ...s, available: true }));
+
+function makeRoom() {
+  return {
+    id: ROOM_ID,
+    squad: "vibesquad",
+    title: "Story Redux",
+    lineup: LINEUP,
+    finalizer: 0,
+    slate: "# Story Redux\nStatus: open\n\n## Where the models agree\n- Camp opens on night one.\n\n## Where the models disagree\n- Ten floors vs four larger maps.",
+    slateFlagged: false,
+    archived: false,
+    createdAt: "2026-12-26T22:00:00.000Z",
+    updatedAt: "2026-12-26T22:10:00.000Z",
+    docs: [],
+    pendingImages: [],
+    rounds: [
+      {
+        roundId: ROUND_ID,
+        ts: "2026-12-26T22:00:00.000Z",
+        owner: "How should Story Redux change the hideout, camp and bunker?",
+        status: "done",
+        replies: LINEUP.map((seat, seatIndex) => ({
+          seatIndex,
+          seat,
+          status: "ok",
+          text: `${seat.label} reply on Story Redux.`,
+          usage: { inputTokens: 120, outputTokens: 240, costUsd: 0.02 },
+        })),
+        slateAfter: "# Story Redux\nCamp opens on night one.",
+        slateParseOk: true,
+      },
+    ],
+  };
+}
+
+function makeModelChanges(marks = { cards: {}, questions: {} }) {
+  return {
+    roundId: ROUND_ID,
+    generatedAt: "2026-12-26T22:12:00.000Z",
+    source: "model",
+    cards: [
+      {
+        id: "card-camp",
+        section: "Home",
+        title: "Camp opens on night one",
+        today: "First woodland camp build requires Bushmastery 10.",
+        change: "Camp opens on the first night to keep patrols back.",
+        why: "Gives outdoor survival purpose from day one.",
+        size: "M",
+        modelsFor: ["Claude Sonnet", "Sol"],
+        picture: { kind: "swap", before: "Bushmastery 10 gate", after: "Night 1 camp" },
+      },
+      {
+        id: "card-phone",
+        section: "Home",
+        title: "Wall phone wakes the Custodian",
+        today: "",
+        change: "Starting the generator wakes an engineer beneath the hideout.",
+        why: "Anchors the bunker arc to the hideout.",
+        size: "S",
+        modelsFor: ["Claude Sonnet", "Sol", "Grok"],
+        picture: { kind: "steps", items: ["Start generator", "Wall phone rings", "Meet Custodian"] },
+      },
+      {
+        id: "card-floors",
+        section: "Bunker",
+        title: "Ten floors vs four maps",
+        today: "Ten underground floors with four distinct settings.",
+        change: "Either keep ten compact floors or merge into four large maps.",
+        why: "Pacing and replay variety depend on floor structure.",
+        size: "L",
+        modelsFor: ["Claude Sonnet"],
+        modelsAgainst: ["Grok"],
+        split: true,
+        picture: {
+          kind: "split",
+          leftLabel: "Ten floors",
+          leftText: "Fast checkpoints, steady descent",
+          rightLabel: "Four large maps",
+          rightText: "Bigger exploration per area",
+        },
+      },
+      {
+        id: "card-crossing",
+        section: "Ending",
+        title: `Crossing control ${XSS_PAYLOAD}`,
+        today: "No dispute over escape route control.",
+        change: `Factions compete for route control. ${XSS_PAYLOAD}`,
+        why: `Drives post-game loop. ${XSS_PAYLOAD}`,
+        size: "L",
+        modelsFor: ["Sol", "Grok"],
+        picture: { kind: "map", nodes: ["Hideout", "Camp", "Tunnel", "Crossing"] },
+      },
+    ],
+    questions: [
+      {
+        id: "q-floors",
+        prompt: "Keep ten floors or combine into four larger maps?",
+        choices: ["Ten floors", "Four larger maps"],
+        cardId: "card-floors",
+      },
+      {
+        id: "q-hunter",
+        prompt: "Where does the Hunter live?",
+        choices: ["At camp", "Trader screen"],
+      },
+    ],
+    marks,
+  };
+}
+
+function makeFallbackChanges(marks = { cards: {}, questions: {} }) {
+  return {
+    roundId: ROUND_ID,
+    generatedAt: "2026-12-26T22:11:00.000Z",
+    source: "fallback",
+    error: "Summarizer timed out",
+    cards: [
+      {
+        id: "slate-1",
+        section: "Outcome",
+        title: "Camp opens on night one.",
+        today: "Not stated",
+        change: "Camp opens on night one.",
+        why: "From the Slate.",
+        size: "M",
+        modelsFor: ["Claude Sonnet"],
+        picture: { kind: "swap", before: "Not stated", after: "Night one camp" },
+      },
+    ],
+    questions: [],
+    marks,
+  };
+}
+
+function applyServerPatch(marks, patch) {
+  const next = {
+    cards: { ...marks.cards },
+    questions: { ...marks.questions },
+    ...(marks.roomNote ? { roomNote: marks.roomNote } : {}),
+  };
+  if (patch.cardId !== undefined) {
+    const cur = { ...(next.cards[patch.cardId] ?? {}) };
+    if ("mark" in patch) {
+      if (patch.mark) cur.mark = patch.mark;
+      else delete cur.mark;
+    }
+    if ("note" in patch) {
+      if (patch.note) cur.note = patch.note;
+      else delete cur.note;
+    }
+    if (cur.mark || cur.note) next.cards[patch.cardId] = cur;
+    else delete next.cards[patch.cardId];
+  }
+  if (patch.questionId !== undefined) {
+    const cur = { ...(next.questions[patch.questionId] ?? {}) };
+    if ("choice" in patch) {
+      if (patch.choice) cur.choice = patch.choice;
+      else delete cur.choice;
+    }
+    if ("answer" in patch) {
+      if (patch.answer) cur.answer = patch.answer;
+      else delete cur.answer;
+    }
+    if (cur.choice || cur.answer) next.questions[patch.questionId] = cur;
+    else delete next.questions[patch.questionId];
+  }
+  if ("roomNote" in patch) {
+    if (patch.roomNote) next.roomNote = patch.roomNote;
+    else delete next.roomNote;
+  }
+  next.updatedAt = new Date().toISOString();
+  return next;
+}
+
+async function setupRoutes(page, state) {
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/teams") return route.fulfill({ json: TEAMS_REGISTRY });
+    return route.fulfill({ json: { ok: true } });
+  });
+
+  await page.route("**/__vibesquad/**", async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const method = req.method();
+
+    if (path === "/__vibesquad/council/seats") {
+      return route.fulfill({ json: { ok: true, seats: SEATS } });
+    }
+    if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+      const { rounds, ...rest } = state.room;
+      return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+      return route.fulfill({ json: { ok: true, room: state.room } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "PATCH") {
+      const body = JSON.parse(req.postData() || "{}");
+      state.room = { ...state.room, ...body };
+      return route.fulfill({ json: { ok: true, room: state.room } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+      state.getCalls += 1;
+      const changes = state.mode === "fallback"
+        ? makeFallbackChanges(state.marks)
+        : makeModelChanges(state.marks);
+      const needsGenerate = state.needsGenerateOnce;
+      if (state.needsGenerateOnce) state.needsGenerateOnce = false;
+      return route.fulfill({ json: { ok: true, changes, needsGenerate } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+      state.generateCalls += 1;
+      if (state.generateDelayMs) await new Promise(r => setTimeout(r, state.generateDelayMs));
+      state.mode = "model";
+      return route.fulfill({ json: { ok: true, changes: makeModelChanges(state.marks) } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+      const body = JSON.parse(req.postData() || "{}");
+      state.patchBodies.push(body);
+      state.marks = applyServerPatch(state.marks, body);
+      return route.fulfill({ json: { ok: true, marks: state.marks } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && method === "POST") {
+      const raw = req.postData();
+      state.graduateBodies.push(raw ? JSON.parse(raw) : null);
+      return route.fulfill({ json: { ok: true, agentId: "riffbot", roomId: ROOM_ID, message: "Sent to RiffBot" } });
+    }
+    if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/round` && method === "POST") {
+      state.roundCalls += 1;
+      return route.fulfill({ status: 500, json: { ok: false, error: "Unexpected auto-send!" } });
+    }
+    return route.fulfill({ json: { ok: true } });
+  });
+}
+
+let staticHost, browser;
+before(async () => {
+  process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
+  await ensureDist();
+  staticHost = await serveDist();
+  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+});
+after(async () => {
+  await browser?.close();
+  await staticHost?.close();
+});
+
+test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS defense, marks, Another round, Build it", { timeout: 90_000 }, async () => {
+  const state = {
+    room: makeRoom(),
+    mode: "model",
+    needsGenerateOnce: false,
+    generateDelayMs: 0,
+    marks: { cards: {}, questions: {} },
+    getCalls: 0,
+    generateCalls: 0,
+    patchBodies: [],
+    graduateBodies: [],
+    roundCalls: 0,
+  };
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await context.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "light" }));
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", err => errors.push(String(err)));
+    await setupRoutes(page, state);
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-view-switch").waitFor();
+
+    // Default view is classic Room (unchanged)
+    assert.equal(await page.getByTestId("conf-view-room").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.getByTestId("conf-view-changes").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 0);
+    assert.equal(await page.getByTestId("conf-lineup").count(), 1);
+
+    // Switch to "What's changing" and verify persistence in localStorage + across reload
+    await page.getByTestId("conf-view-changes").click();
+    await page.getByTestId("conf-changes-view").waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.conf.viewMode")), "changes");
+
+    const cards = page.getByTestId("conf-change-card");
+    await cards.nth(3).waitFor();
+    assert.equal(await cards.count(), 4);
+
+    // Verify all picture kinds render safely
+    for (const kind of ["swap", "steps", "split", "map"]) {
+      assert.equal(await page.locator(`[data-pic-kind="${kind}"]`).count(), 1, `missing picture kind ${kind}`);
+    }
+
+    // Verify blank Today shows "Not stated"
+    const phoneCard = page.locator('[data-card-id="card-phone"]');
+    assert.match(await phoneCard.textContent(), /Not stated/);
+
+    // Verify Split badge and modelsFor / modelsAgainst
+    const floorsCard = page.locator('[data-card-id="card-floors"]');
+    assert.equal(await floorsCard.getByTestId("conf-change-split-badge").count(), 1);
+    const floorsText = await floorsCard.textContent();
+    assert.match(floorsText, /Claude Sonnet/);
+    assert.match(floorsText, /Grok/);
+
+    // Verify hostile model text is rendered strictly as text with zero XSS execution
+    assert.equal(await page.evaluate(() => window.__xss), undefined);
+    const crossingCard = page.locator('[data-card-id="card-crossing"]');
+    assert.match(await crossingCard.textContent(), /<script>window\.__xss=1<\/script>/);
+    assert.equal(await crossingCard.locator("script, img[src='x']").count(), 0);
+
+    // Section filter pills (All, Home, Bunker, Ending, Splits)
+    const filters = page.getByTestId("conf-changes-filters");
+    await filters.getByRole("button", { name: /^Splits/ }).click();
+    assert.equal(await cards.count(), 1);
+    assert.equal(await cards.first().getAttribute("data-card-id"), "card-floors");
+    await filters.getByRole("button", { name: /^Home/ }).click();
+    assert.equal(await cards.count(), 2);
+    await filters.getByRole("button", { name: /^All/ }).click();
+    assert.equal(await cards.count(), 4);
+
+    // Marks: Keep, Talk, Cut (including toggle off on second click)
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.getByTestId("conf-mark-cut").click();
+    assert.equal(await campCard.getByTestId("conf-mark-cut").getAttribute("aria-pressed"), "true");
+    await campCard.getByTestId("conf-mark-cut").click();
+    assert.equal(await campCard.getByTestId("conf-mark-cut").getAttribute("aria-pressed"), "false");
+    await campCard.getByTestId("conf-mark-keep").click();
+    await campCard.getByTestId("conf-card-note").fill("Ship this first.");
+    await campCard.getByTestId("conf-card-note").blur();
+
+    await floorsCard.getByTestId("conf-mark-talk").click();
+    await floorsCard.getByTestId("conf-card-note").fill("Compare map traversal time.");
+    await floorsCard.getByTestId("conf-card-note").blur();
+
+    await crossingCard.getByTestId("conf-mark-cut").click();
+
+    // Open question choice + free-text answer
+    const qFloors = page.locator('[data-question-id="q-floors"]');
+    await qFloors.getByRole("button", { name: "Ten floors" }).click();
+    await qFloors.getByTestId("conf-question-answer").fill("With shortcuts unlocked.");
+    await qFloors.getByTestId("conf-question-answer").blur();
+
+    // Conference note
+    await page.getByTestId("conf-changes-room-note").fill("Keep scope tight for Slice 1.");
+    await page.getByTestId("conf-changes-room-note").blur();
+
+    // Wait for PATCHes to settle
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+
+    // Reload: view mode stays "changes" and all marks/notes/answers reload from server mock
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-view").waitFor();
+    assert.equal(await page.getByTestId("conf-view-changes").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note").inputValue(), "Ship this first.");
+    assert.equal(await page.locator('[data-card-id="card-floors"]').getByTestId("conf-mark-talk").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-card-id="card-crossing"]').getByTestId("conf-mark-cut").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-question-id="q-floors"]').getByRole("button", { name: "Ten floors" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-question-id="q-floors"]').getByTestId("conf-question-answer").inputValue(), "With shortcuts unlocked.");
+    assert.equal(await page.getByTestId("conf-changes-room-note").inputValue(), "Keep scope tight for Slice 1.");
+
+    // Build it triggers graduate with { fromChanges: true }
+    await page.getByTestId("conf-changes-build-it").click();
+    await page.getByTestId("conf-changes-graduate-status").waitFor();
+    assert.deepEqual(state.graduateBodies, [{ fromChanges: true }]);
+
+    // Another round fills normal pitch composer and does NOT auto-send
+    await page.getByTestId("conf-changes-another-round").click();
+    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
+    await pitchBox.waitFor();
+    const draft = await pitchBox.inputValue();
+    assert.match(draft, /Talk more about:/);
+    assert.match(draft, /Ten floors vs four maps — Compare map traversal time\./);
+    assert.match(draft, /Keep \(settled\):/);
+    assert.match(draft, /Camp opens on night one — Ship this first\./);
+    assert.match(draft, /Cut \(out\):/);
+    assert.match(draft, /Keep scope tight for Slice 1\./);
+    assert.match(draft, /Ten floors — With shortcuts unlocked\./);
+    assert.equal(state.roundCalls, 0, "Another round must never auto-send");
+
+    // Verify zero console page errors and zero horizontal overflow on desktop
+    assert.deepEqual(errors, []);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(overflow <= 1, `unexpected desktop overflow: ${overflow}px`);
+  } finally {
+    await context.close();
+  }
+});
+
+test("fallback state, needsGenerate background upgrade, and Retry button", { timeout: 60_000 }, async () => {
+  const state = {
+    room: makeRoom(),
+    mode: "fallback",
+    needsGenerateOnce: true,
+    generateDelayMs: 250,
+    marks: { cards: {}, questions: {} },
+    getCalls: 0,
+    generateCalls: 0,
+    patchBodies: [],
+    graduateBodies: [],
+    roundCalls: 0,
+  };
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await context.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    await setupRoutes(page, state);
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+
+    // Immediately displays fallback card (never empty) + updating indicator
+    await page.getByTestId("conf-changes-fallback").waitFor();
+    assert.equal(await page.getByTestId("conf-change-card").count(), 1);
+    await page.getByTestId("conf-changes-updating").waitFor();
+
+    // Background generate completes and upgrades cards
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.equal(state.generateCalls, 1);
+    assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
+  } finally {
+    await context.close();
+  }
+
+  // Test explicit Retry on persistent fallback
+  const state2 = {
+    room: makeRoom(),
+    mode: "fallback",
+    needsGenerateOnce: false,
+    generateDelayMs: 0,
+    marks: { cards: {}, questions: {} },
+    getCalls: 0,
+    generateCalls: 0,
+    patchBodies: [],
+    graduateBodies: [],
+    roundCalls: 0,
+  };
+  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx2.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx2.newPage();
+    page.setDefaultTimeout(8000);
+    await setupRoutes(page, state2);
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-fallback").waitFor();
+    assert.equal(state2.generateCalls, 0);
+    await page.getByTestId("conf-changes-retry").click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.equal(state2.generateCalls, 1);
+  } finally {
+    await ctx2.close();
+  }
+});
+
+test("phone 390×844: single card pager, 44px touch targets, zero horizontal overflow", { timeout: 60_000 }, async () => {
+  const state = {
+    room: makeRoom(),
+    mode: "model",
+    needsGenerateOnce: false,
+    generateDelayMs: 0,
+    marks: { cards: {}, questions: {} },
+    getCalls: 0,
+    generateCalls: 0,
+    patchBodies: [],
+    graduateBodies: [],
+    roundCalls: 0,
+  };
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await context.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "light" }));
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    await setupRoutes(page, state);
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-pager").waitFor();
+
+    // Exactly one card visible at a time
+    assert.equal(await page.getByTestId("conf-change-card").count(), 1);
+    assert.equal(await page.getByTestId("conf-changes-counter").textContent(), "1 / 4");
+    assert.equal(await page.getByTestId("conf-changes-prev").isDisabled(), true);
+
+    await page.getByTestId("conf-changes-next").click();
+    assert.equal(await page.getByTestId("conf-change-card").count(), 1);
+    assert.equal(await page.getByTestId("conf-changes-counter").textContent(), "2 / 4");
+    assert.equal(await page.getByTestId("conf-changes-prev").isDisabled(), false);
+
+    // Check 44px min touch targets on pager & marks & view switch
+    for (const selector of [
+      '[data-testid="conf-changes-prev"]',
+      '[data-testid="conf-changes-next"]',
+      '[data-testid="conf-mark-keep"]',
+      '[data-testid="conf-changes-another-round"]',
+      '[data-testid="conf-changes-build-it"]',
+      '[data-testid="conf-view-changes"]',
+    ]) {
+      const box = await page.locator(selector).first().boundingBox();
+      assert.ok(box && box.height >= 44, `${selector} height ${box?.height}px < 44px`);
+    }
+
+    // Zero horizontal overflow
+    const overflow = await page.evaluate(() => {
+      const view = document.querySelector('[data-testid="conf-changes-view"]');
+      return Math.max(
+        document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        view ? view.scrollWidth - view.clientWidth : 0,
+      );
+    });
+    assert.ok(overflow <= 1, `phone horizontal overflow: ${overflow}px`);
+  } finally {
+    await context.close();
+  }
+});
