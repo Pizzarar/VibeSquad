@@ -22,6 +22,8 @@ export const COMPACTED_AT = "vs.compacted-at"; // = compact-step COMPACTED_AT_LA
 export const COMPACT_STAGE_LABEL = "vs.compact-stage";
 export const COMPACT_COUNT_LABEL = "vs.compact-count";
 export const COMPACT_OUTCOME_LABEL = "vs.compact-outcome";
+export const COMPACT_ATTEMPT_AT_LABEL = "vs.compact-attempt-at";
+export const COMPACT_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 export const COMPACT_LIFE_CAP = 5;
 export const COMPACT_REARM_RATIO = 0.9;
 export const COMPACT_REARM_MIN_DROP = 0.25; // re-arm only once the meter is 25% of the tried stage under it
@@ -80,10 +82,7 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     const labels = agent?.labels ?? {};
     let stage = Number(labels[COMPACT_STAGE_LABEL]) || 0;
     let count = Number(labels[COMPACT_COUNT_LABEL]) || 0;
-    const outcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
-    const retryable = outcome === "timeout" || outcome === "failed";
-    if (retryable) stage = 0; // a failed/timed-out compaction must stay retryable after restart
-    else if (labels[COMPACTED_AT] && !stage) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
+    if (labels[COMPACTED_AT] && !stage && !labels[COMPACT_ATTEMPT_AT_LABEL]) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
     if (labels[COMPACTED_AT] && !count) count = 1;
     const m = mem.get(agent?.id);
     if (m) {

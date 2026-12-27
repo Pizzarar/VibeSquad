@@ -142,7 +142,7 @@ export function buildSuccessorPrompt(opts: {
   oldTitle: string;
   trigger: string;
   reason?: string;
-  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; omittedCount?: number; scanTruncated?: boolean; logPath?: string; messages: Array<{ ts?: unknown; text: string }> } | null;
+  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; omittedCount?: number; oversizedCount?: number; scanTruncated?: boolean; logPath?: string; messages: Array<{ ts?: unknown; text: string }> } | null;
   packetPath: string;
   packetContent: string;
   summaryPath: string;
@@ -178,7 +178,6 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;
     confirmedTakeovers: Set<string>;
-    compactRetryWait: Map<string, { cap: number; waitCompactEnd?: boolean }>;
   };
 };
 export const AGENT_HANDOFF_TRIGGERS: Readonly<Set<string>>;
