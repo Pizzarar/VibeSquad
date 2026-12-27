@@ -1562,23 +1562,33 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
   const hPart = clipFn(piece.heading, hLimit, true);
   if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
-  let bPart = clipFn(piece.body, bodyBudget, true);
-  if (!bPart || !bPart.replace(/ …\(cut\)$/, "").trim()) bPart = clipFn(piece.body, bodyBudget, false);
-  if (piece.hasChildren && bPart) {
-    const lines = bPart.split("\n");
+  const clipBody = (limit) => {
+    const s = clipFn(piece.body, limit, true);
+    return !s || !s.replace(/ …\(cut\)$/, "").trim() ? clipFn(piece.body, limit, false) : s;
+  };
+  const findOpenFence = (text) => {
     let fence = null;
-    for (let i = 0; i < lines.length; i++) {
+    for (const line of text.split("\n")) {
       if (fence) {
-        if (isFenceClose(lines[i], fence)) fence = null;
+        if (isFenceClose(line, fence)) fence = null;
       } else {
-        const m = FENCE_OPEN_RE.exec(lines[i]);
-        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, start: i };
+        const m = FENCE_OPEN_RE.exec(line);
+        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length };
       }
     }
-    if (fence) {
-      const before = lines.slice(0, fence.start).join("\n").trimEnd();
-      bPart = before ? `${before} …(cut)` : "…(cut)";
-    }
+    return fence;
+  };
+  let bPart = clipBody(bodyBudget);
+  const openFence = bPart ? findOpenFence(bPart) : null;
+  if (openFence) {
+    const reclipped = clipBody(bodyBudget - (openFence.len + 1));
+    const stillOpen = reclipped ? findOpenFence(reclipped) : null;
+    const closed = reclipped && stillOpen
+      ? `${reclipped}\n${stillOpen.char.repeat(stillOpen.len)}`
+      : reclipped;
+    bPart = closed && closed.length <= bodyBudget
+      ? closed
+      : (bodyBudget >= 6 ? "…(cut)" : "");
   }
   return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
 }

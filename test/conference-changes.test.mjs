@@ -7372,30 +7372,42 @@ test("Conf144 M1: cut parent body never leaves an open fence that swallows a kep
       body: `${retiredSentence}\n\`\`\`text\n${archivedLines(700)}\n\`\`\``,
       expectSentence: true,
       expectClosedLead: null,
+      expectCloseFence: "```",
     },
     {
       name: "tilde fence",
       body: `${retiredSentence}\n~~~\n\`\`\`\n${archivedLines(700)}\n~~~`,
       expectSentence: true,
       expectClosedLead: null,
+      expectCloseFence: "~~~",
     },
     {
       name: "four-backtick fence",
       body: `${retiredSentence}\n\`\`\`\`text\n\`\`\`\n${archivedLines(700)}\n\`\`\`\``,
       expectSentence: true,
       expectClosedLead: null,
+      expectCloseFence: "````",
     },
     {
       name: "fence as first body line",
       body: `\`\`\`text\n${archivedLines(700)}\n\`\`\``,
       expectSentence: false,
       expectClosedLead: null,
+      expectCloseFence: "```",
     },
     {
       name: "closed fence followed by open fence",
       body: `${retiredSentence}\n\`\`\`text\nClosed archive note.\n\`\`\`\nStill out of service.\n~~~\n${archivedLines(700)}\n~~~`,
       expectSentence: true,
       expectClosedLead: "```text\nClosed archive note.\n```\nStill out of service.",
+      expectCloseFence: "~~~",
+    },
+    {
+      name: "closed fence followed by open fence (consecutive)",
+      body: `${retiredSentence}\n\`\`\`text\nClosed archive note.\n\`\`\`\n~~~\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: "```text\nClosed archive note.\n```",
+      expectCloseFence: "~~~",
     },
   ];
 
@@ -7427,14 +7439,124 @@ test("Conf144 M1: cut parent body never leaves an open fence that swallows a kep
 
     const beforeDosing = corpus.slice(rIdx, dIdx);
     assert.equal(hasOpenFence(beforeDosing), false, `${c.name}: Dosing heading must be outside any open fence`);
-    assert.ok(beforeDosing.trimEnd().endsWith("…(cut)"), `${c.name}: cut parent body must end with cut marker`);
+    assert.ok(beforeDosing.trimEnd().endsWith(`…(cut)\n${c.expectCloseFence}`), `${c.name}: cut fenced parent body must close its fence after the cut marker`);
     if (c.expectSentence) {
       assert.ok(beforeDosing.includes(retiredSentence), `${c.name}: out-of-service sentence must stay before Dosing`);
     } else {
-      assert.equal(beforeDosing.trimEnd(), `${retiredHeading}\n…(cut)`, `${c.name}: fence-first body keeps heading plus cut marker`);
+      assert.ok(beforeDosing.includes("Archived reading."), `${c.name}: fence-first body keeps visible fenced text`);
     }
     if (c.expectClosedLead) {
       assert.ok(beforeDosing.includes(c.expectClosedLead), `${c.name}: closed fence and text before second open fence must stay`);
+    }
+  }
+});
+
+test("Conf147 M2: cut leaf with fenced body never leaves an open fence over its sibling Dosing heading", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const retiredHeading = "### Retired equipment";
+  const archivedHeading = "#### Archived telemetry";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const archivedLines = Array.from({ length: 700 }, () => "Archived reading.").join("\n");
+  const room = {
+    title: "North Depot (M2)",
+    lineup: [seat],
+    slate: [
+      "## Existing material",
+      `${retiredHeading}\nThis equipment is permanently out of service and must not be used.`,
+      `${archivedHeading}\n\`\`\`text\n${archivedLines}\n\`\`\``,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(500),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+  };
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const corpus = out.baselineCorpus;
+  const aIdx = corpus.indexOf(archivedHeading);
+  const dIdx = corpus.indexOf(dosingHeading);
+  assert.ok(aIdx >= 0, "Archived telemetry heading must be in the packet");
+  assert.ok(dIdx > aIdx, "Dosing heading must appear after Archived telemetry");
+  assert.ok(corpus.includes(dosingQuote), "Dosing quote must be in the packet");
+  const archivedPart = corpus.slice(aIdx, dIdx);
+  assert.equal(hasOpenFence(archivedPart), false, "Dosing heading must be outside any fence opened by Archived telemetry");
+  assert.equal(hasOpenFence(corpus.slice(0, dIdx)), false, "Dosing heading must be outside any open fence");
+  assert.ok(archivedPart.includes("Archived reading."), "cut leaf keeps visible fenced text");
+  assert.ok(archivedPart.trimEnd().endsWith("…(cut)\n```"), "cut leaf closes its fence after the cut marker");
+});
+
+test("Conf147: leaf whose only facts are inside a long fence keeps the first facts and closes the fence", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const factA = "Fact A: initial baseline is 42 mg.";
+  const factB = "Fact B: max dwell time is 18 minutes.";
+  const archivedLines = Array.from({ length: 700 }, () => "Archived reading.").join("\n");
+  const leafHeading = "### Lab protocol";
+  const room = {
+    title: "North Depot (leaf facts)",
+    lineup: [seat],
+    slate: [
+      "## Existing material",
+      `${leafHeading}\n\`\`\`text\n${factA}\n${factB}\n${archivedLines}\n\`\`\``,
+      "## Proposals\n" + "Plan. ".repeat(500),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+  };
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const leafPart = out.baselineParts.find(p => p.startsWith(leafHeading));
+  assert.ok(leafPart, "Lab protocol heading must be in the packet");
+  assert.ok(leafPart.includes(factA), "first fact inside long fence must stay visible");
+  assert.ok(leafPart.includes(factB), "second fact inside long fence must stay visible");
+  assert.equal(hasOpenFence(leafPart), false, "leaf fence must be closed");
+  assert.ok(leafPart.trimEnd().endsWith("…(cut)\n```"), "leaf fence closes after cut marker");
+});
+
+test("Conf147 sweep: cut landing on every position around opening and closing fence lines leaves no open fence and stays within share", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const heading = "## Existing material";
+  const label = "[Slate baseline]\n";
+  const expectedShare = 2400 - label.length;
+  const tail = "\n" + "Archived reading.\n".repeat(40);
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  const patterns = [
+    { name: "backtick open", body: "```text\nInside line.", closeTail: "```" },
+    { name: "tilde open", body: "~~~yaml\nInside line.", closeTail: "~~~" },
+    { name: "four-backtick open", body: "````text\n```\nInside line.", closeTail: "````" },
+    { name: "backtick close then consecutive tilde open", body: "```text\nInside.\n```\n~~~\nAfter.", closeTail: "~~~" },
+    { name: "tilde close then consecutive backtick open", body: "~~~\nInside.\n~~~\n```text\nAfter.", closeTail: "```" },
+    { name: "four-backtick close then consecutive backtick open", body: "````text\n```\nInside.\n````\n```text\nAfter.", closeTail: "```" },
+    { name: "three-backtick close then five-backtick open", body: "```text\nInside.\n```\n`````\nAfter.", closeTail: "`````" },
+    { name: "five-backtick close then three-backtick open", body: "`````\nInside.\n`````\n```text\nAfter.", closeTail: "```" },
+  ];
+
+  // Put target near expectedShare so `cutLimit = bodyBudget - 8` lands on every position across `pattern.body`.
+  const bodyBudget = expectedShare - heading.length - 1;
+  const cutTarget = bodyBudget - 8;
+  for (const pat of patterns) {
+    const startPad = Math.max(0, cutTarget - pat.body.length - 4);
+    const endPad = cutTarget + 4;
+    for (let pad = startPad; pad <= endPad; pad++) {
+      const prefix = `${"p".repeat(pad)}\n`;
+      const pieceText = `${heading}\n${prefix}${pat.body}${tail}${pat.closeTail}`;
+      assert.ok(pieceText.length > expectedShare, `${pat.name} pad=${pad}: piece must exceed share`);
+      const room = {
+        title: "Sweep",
+        lineup: [seat],
+        slate: pieceText + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      };
+      const out = buildChangesPacketWithBaseline(room);
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${pat.name} pad=${pad}: packet exceeded cap`);
+      const targetPart = out.baselineParts[0];
+      assert.ok(targetPart, `${pat.name} pad=${pad}: baseline piece missing`);
+      assert.ok(targetPart.length <= expectedShare, `${pat.name} pad=${pad}: len=${targetPart.length} > share=${expectedShare}`);
+      assert.equal(hasOpenFence(targetPart), false, `${pat.name} pad=${pad}: open fence left at end: ${JSON.stringify(targetPart.slice(-60))}`);
     }
   }
 });
@@ -7495,7 +7617,7 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
             nodeAncestors.set(id, [...chain]);
             const isLeaf = d === depth;
             lines.push(isLeaf || parentBodyLen
-              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen, isLeaf ? "none" : fenceMode)}`
+              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen, fenceMode)}`
               : h);
             chain.push(id);
           }
@@ -7531,6 +7653,9 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
           const ends = [nextBlock, nextDoc, nextDocs, nextReplies].filter(x => x !== -1);
           const block = out.packetText.slice(bodyStart, ends.length ? Math.min(...ends) : out.packetText.length);
           const parts = block.split("\n\n");
+          for (let i = 0; i < parts.length; i++) {
+            assert.equal(hasOpenFence(parts[i]), false, `${tag}: part ${i} leaves an open fence`);
+          }
 
           for (const [id, ancestors] of nodeAncestors.entries()) {
             const partIdx = parts.findIndex(p => p.includes(`Fact_${id}:`) || p === nodeHeading.get(id) || p.startsWith(`${nodeHeading.get(id)}\n`));
@@ -7558,15 +7683,10 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
                 const fullBody = bodyFor(ancId, parentBodyLen, fenceMode);
                 if (fenceMode !== "none") {
                   assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
-                  if (ancBody !== fullBody) {
-                    if (fenceMode === "first-line") {
-                      assert.equal(ancBody, "…(cut)", `${tag}: ancestor ${ancId} first-line fence keeps cut marker`);
-                    } else {
-                      assert.ok(
-                        ancBody.endsWith(" …(cut)") && fullBody.startsWith(ancBody.slice(0, -7)),
-                        `${tag}: ancestor ${ancId} fenced body must end with cut marker and match prefix`,
-                      );
-                    }
+                  if (ancBody !== fullBody && ancBody !== "…(cut)") {
+                    const closedMatch = /^(.*) …\(cut\)(?:\n(`{3,}|~{3,}))?$/s.exec(ancBody);
+                    assert.ok(closedMatch, `${tag}: ancestor ${ancId} fenced body must end with cut marker (plus optional closing fence), got ${JSON.stringify(ancBody.slice(-30))}`);
+                    assert.ok(fullBody.startsWith(closedMatch[1]), `${tag}: ancestor ${ancId} fenced body must match prefix`);
                   }
                 } else if (parentBodyLen <= 160) {
                   assert.equal(ancBody, fullBody, `${tag}: ancestor ${ancId} body <=160 must be whole`);
