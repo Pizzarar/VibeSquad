@@ -19,7 +19,7 @@ import {
   isSnapVisibleTmpdir,
   needsSnapUserDataDirRewrite,
   removeBoundDir,
-  resolveSnapNameFromBinary,
+  resolveInstalledSnapName,
   SNAP_OWNER_PID_FILE,
   SNAP_RUN_MAX_AGE_MS,
   SNAP_RUN_PREFIX,
@@ -365,29 +365,13 @@ function shSingleQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-const SNAP_NAME_ALIASES = Object.freeze({ "chromium-browser": "chromium" });
-
-/** Detect snap name from `/snap/<name>/...`, a symlink to `/snap/...`, or a wrapper script header, sharing `resolveSnapNameFromBinary` with the worker shim. */
+/** Detect snap name from `/snap/<name>/...`, a symlink to `/snap/...`, or a wrapper script header, sharing `resolveInstalledSnapName` with the worker shim. */
 export function resolveSnapName(
   exe,
   { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
 ) {
   const target = resolveShimTarget(exe, { platform, env, exists, readHead }) ?? exe;
-  const rawName = resolveSnapNameFromBinary(target, { readHead });
-  if (!rawName) return null;
-  if (exists) {
-    if (exists(`/snap/${rawName}/current/bin/chromium.launcher`)) return rawName;
-    const aliased = SNAP_NAME_ALIASES[rawName];
-    if (aliased && exists(`/snap/${aliased}/current/bin/chromium.launcher`)) return aliased;
-    // Only fall back to the default "chromium" snap for direct /snap/bin/<alias> paths (Solid540 H1);
-    // if a wrapper script explicitly names an uninstalled snap app, fail closed (null) to match the shim.
-    const isDirectSnapBinAlias = /^\/snap\/bin\//.test(target);
-    if (isDirectSnapBinAlias && rawName !== "chromium" && !exists(`/snap/${rawName}/current`) && exists("/snap/chromium/current/bin/chromium.launcher")) {
-      return "chromium";
-    }
-    return isDirectSnapBinAlias ? (aliased ?? rawName) : null;
-  }
-  return SNAP_NAME_ALIASES[rawName] ?? rawName;
+  return resolveInstalledSnapName(target, { readHead, exists });
 }
 
 /**

@@ -1402,6 +1402,8 @@ test("H1 (Solid577): backslash-newline snap wrappers are detected and routed thr
 
   const cases = [
     ['#!/bin/sh\nexec snap \\\n  run chromium "$@"\n', "chromium"],
+    ['#!/bin/sh\nexec sn\\\nap run chromium "$@"\n', "chromium"],
+    ['#!/bin/sh\nexec /usr/bin/sn\\\nap run chromium "$@"\n', "chromium"],
     ['#!/bin/sh\nexec snap \\\r\n\trun \tchromium-alt "$@"\n', "chromium-alt"],
     ['#!/bin/sh\nexec "snap" \\\n  "run" \\\n  "chromium-beta" "$@"\n', "chromium-beta"],
     ['#!/bin/sh\n# harmless comment \\\nexec snap \\\n  run chromium "$@"\n', "chromium"],

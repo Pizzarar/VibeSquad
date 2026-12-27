@@ -15,6 +15,7 @@ import {
   isSnapBrowser,
   isSnapVisibleTmpdir,
   removeBoundDir,
+  resolveSnapLaunch,
   resolveSnapNameFromBinary,
   SNAP_COMMON_MAX_LEN,
   SNAP_OWNER_PID_FILE,
@@ -3872,5 +3873,63 @@ test("H1 & M1 (Solid577): backslash-newline snap wrappers match and missing wrap
       }),
       null,
     );
+  }
+});
+
+test("H1 & M1 (Solid580): POSIX intra-word line continuation and Playwright/shim /snap/bin/custom-alias parity", () => {
+  // H1: POSIX shell removes backslash-newline completely (""), so intra-word continuations match.
+  const wrapper = "/custom/bin/chromium-browser";
+  for (const head of [
+    '#!/bin/sh\nexec sn\\\nap run chromium "$@"\n',
+    '#!/bin/sh\nexec /usr/bin/sn\\\nap run chromium "$@"\n',
+    '#!/bin/sh\nexec snap \\\n  run chromium "$@"\n',
+  ]) {
+    assert.equal(isSnapBrowser(wrapper, { readHead: () => head }), true, `expected isSnapBrowser=true for: ${head}`);
+    assert.equal(resolveSnapNameFromBinary(wrapper, { readHead: () => head }), "chromium", `expected chromium for: ${head}`);
+    assert.equal(resolveSnapName(wrapper, { readHead: () => head }), "chromium", `expected chromium for: ${head}`);
+  }
+  // Word-gluing without whitespace must follow POSIX semantics (snaprun != snap run).
+  assert.equal(
+    isSnapBrowser(wrapper, { readHead: () => '#!/bin/sh\nexec snap\\\nrun chromium "$@"\n' }),
+    false,
+  );
+
+  // M1: Playwright resolveSnapName and shim resolveSnapLaunch agree identically for /snap/bin/custom-alias.
+  const aliasExe = "/snap/bin/custom-alias";
+  const cases = [
+    {
+      label: "only default chromium snap installed",
+      exists: (p) => p === aliasExe || p === "/usr/bin/snap" || p === "/snap/chromium/current/bin/chromium.launcher",
+      expected: "chromium",
+    },
+    {
+      label: "custom-alias snap installed with launcher",
+      exists: (p) => p === aliasExe || p === "/usr/bin/snap" || p === "/snap/custom-alias/current/bin/chromium.launcher",
+      expected: "custom-alias",
+    },
+    {
+      label: "custom-alias snap exists without launcher",
+      exists: (p) => p === aliasExe || p === "/usr/bin/snap" || p === "/snap/custom-alias/current" || p === "/snap/chromium/current/bin/chromium.launcher",
+      expected: null,
+    },
+    {
+      label: "no snap launchers installed",
+      exists: (p) => p === aliasExe || p === "/usr/bin/snap",
+      expected: null,
+    },
+  ];
+  for (const { label, exists, expected } of cases) {
+    const pwName = resolveSnapName(aliasExe, { platform: "linux", exists, readHead: () => "" });
+    const shimLaunch = resolveSnapLaunch(aliasExe, {
+      platform: "linux",
+      env: {},
+      exists,
+      isExec: (p) => p === "/usr/bin/snap",
+      readHead: () => "",
+    });
+    const shimName = shimLaunch ? shimLaunch.snapName : null;
+    assert.equal(pwName, expected, `Playwright resolveSnapName (${label})`);
+    assert.equal(shimName, expected, `shim resolveSnapLaunch (${label})`);
+    assert.equal(pwName, shimName, `Playwright and shim must match (${label})`);
   }
 });

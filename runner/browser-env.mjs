@@ -155,7 +155,7 @@ function normalizeShellHeader(text) {
     .split(/\r?\n/)
     .filter((line) => !/^\s*#/.test(line))
     .join("\n")
-    .replace(/\\\r?\n/g, " ")
+    .replace(/\\\r?\n/g, "")
     .replace(/[ \t]+/g, " ");
 }
 
@@ -233,6 +233,29 @@ export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {})
 }
 
 /**
+ * Resolve the installed snap app name for `exe`, applying alias normalization and the direct
+ * `/snap/bin/<alias>` fallback to `"chromium"` when that alias has no `/snap/<alias>/current`
+ * install and `/snap/chromium/current/bin/chromium.launcher` exists.
+ * Returns `null` when `exists` is provided and no matching launcher is installed (so wrapper scripts
+ * naming an uninstalled snap app fail closed).
+ */
+export function resolveInstalledSnapName(exe, { readHead = readFileHead, exists } = {}) {
+  const rawName = resolveSnapNameFromBinary(exe, { readHead });
+  if (!rawName) return null;
+  const aliased = SNAP_NAME_ALIASES[rawName];
+  if (!exists) return aliased ?? rawName;
+  if (exists(`/snap/${rawName}/current/bin/chromium.launcher`)) return rawName;
+  if (aliased && exists(`/snap/${aliased}/current/bin/chromium.launcher`)) return aliased;
+  // Only fall back to the default "chromium" snap for direct /snap/bin/<alias> paths (Solid540 H1);
+  // if a wrapper script explicitly names an uninstalled snap app, fail closed (null).
+  const isDirectSnapBinAlias = /^\/snap\/bin\//.test(exe);
+  if (isDirectSnapBinAlias && rawName !== "chromium" && !exists(`/snap/${rawName}/current`) && exists("/snap/chromium/current/bin/chromium.launcher")) {
+    return "chromium";
+  }
+  return null;
+}
+
+/**
  * Resolve the verified snap launcher binary and snap app name for a snap browser executable.
  * Never returns a wrapper script for direct execution outside Snap confinement.
  * When `env.VS_TEST_SNAP_BIN` is set (for unit tests), verifies it is an executable regular file
@@ -247,11 +270,11 @@ export function resolveSnapLaunch(
   const testSnapBin = env?.VS_TEST_SNAP_BIN || "";
   const snapBin = testSnapBin || "/usr/bin/snap";
   if (!checkExec(snapBin) || isBrowserShim(snapBin, { readHead })) return null;
-  const snapName = resolveSnapNameFromBinary(exe, { readHead });
+  const snapName = resolveInstalledSnapName(exe, {
+    readHead,
+    exists: testSnapBin ? undefined : exists,
+  });
   if (!snapName) return null;
-  if (!testSnapBin) {
-    if (!exists(`/snap/${snapName}/current/bin/chromium.launcher`)) return null;
-  }
   return { snapBin, snapName };
 }
 
