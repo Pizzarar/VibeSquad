@@ -11,7 +11,7 @@ import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-e
 export { redactStderr };
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
-import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
+import { MCP_SERVER_NAME, mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { leadLaunchGuard } from "../../server/lead-model-guard.mjs";
@@ -19,10 +19,11 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isAgyVibesquadPermission, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { mktempStateRefusal } from '../rule-gates.mjs';
-import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, isLeadAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { isRetiredRole } from '../../server/identity.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -484,6 +485,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
   const explicitLeadAllowed = Boolean(allowExplicitLead ?? PROVIDERS[id]?.allowExplicitLead);
   const grok = def === ACP_PROVIDERS.grok;
+  const agy = def === ACP_PROVIDERS['antigravity-cli'];
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -495,7 +497,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome, afterCompact, resendRules, resendPrimer }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, currentMeta, budgetHome, afterCompact, resendRules, resendPrimer }) {
       if (resume) model = migrateProviderModelId(id, model);
       // idea-2976: explicit-pin Lead evaluation on a readOnlyWorker provider (e.g. grok) runs as a normal R17-guarded Lead
       // with VS MCP and stripped provider env keys, while workers and other roles keep the strict readOnlyWorker gate.
@@ -551,6 +553,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
       const sourceGuard = usesSourceGuard(meta, env);
       const worker = isWorkerAgent(meta, env);
+      const leadAgent = isLeadAgent(meta, env);
       const role = meta.role ?? meta.labels?.role;
       if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
       const reviewPolicy = Boolean(readOnly) || isReviewWorkerEnv(env) || (worker && isReviewProfile(meta.profile ?? meta.labels?.profile));
@@ -601,6 +604,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         });
         write({ id, method, params });
       });
+      const sessionMcpServers = mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [];
       let sessionId = null;
       let sessionReady = false;
       const handshakeRulesPending = resume
@@ -854,7 +858,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const onceOnly = sessionBound || editGuarded || execGuarded;
             const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
             const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
-            const emptyExecRefusal = execGuarded && !execCmd
+            const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
+              && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
+              && isAgyVibesquadPermission(m)
+              && (() => {
+                try {
+                  const cur = typeof currentMeta === 'function' ? currentMeta() : undefined;
+                  return isLeadAgent(cur, {}) && !isRetiredRole(cur?.role) && !isRetiredRole(cur?.labels?.role);
+                } catch { return false; }
+              })();
+            const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
               ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
                 '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
               : null;
@@ -951,7 +964,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (listing !== undefined) verifyCodexHookTrust(env, listing);
         }
         imageCapable = !!init?.agentCapabilities?.promptCapabilities?.image;
-        const sessionParams = { cwd, mcpServers: mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
+        const sessionParams = { cwd, mcpServers: sessionMcpServers };
         const caps = init?.agentCapabilities ?? {};
         let s = null;
         if (resume) {

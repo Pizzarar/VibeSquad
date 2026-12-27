@@ -164,3 +164,280 @@ test('status of a log with no live child is "lost" (runner restarted)', () => {
   assert.equal(runner.status('zz').status, 'lost');
   assert.equal(runner.status('nope'), null);
 });
+
+test('idea-4003 r6: real Runner passes currentMeta and it follows a label change made after start', async () => {
+  let capturedCurrentMeta;
+  const fakeAdapter = {
+    name: 'antigravity-cli',
+    canPark: true,
+    start(opts) {
+      capturedCurrentMeta = opts.currentMeta;
+      return {
+        ready: Promise.resolve(),
+        send() { return true; },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+  const runner = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter } });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: '.',
+    prompt: 'hi',
+    meta: { role: 'lead', labels: { role: 'lead' } },
+  });
+  assert.equal(typeof capturedCurrentMeta, 'function', 'runner must pass currentMeta callback to adapter.start');
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'lead');
+
+  runner.updateMeta(id, { labels: { role: 'former-lead' } });
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'former-lead', 'currentMeta must reflect labels.role change after start');
+
+  runner.updateMeta(id, { role: 'former-lead' });
+  assert.equal(capturedCurrentMeta()?.role, 'former-lead', 'currentMeta must reflect role change after start');
+
+  runner.updateMeta(id, { role: 'lead', labels: { role: 'lead' } });
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+  assert.equal(capturedCurrentMeta()?.labels?.role, 'lead');
+});
+
+function agyListPermFrame(id, sessionId = 'S1') {
+  const input = { Arguments: {}, ServerName: 'vibesquad', ToolName: 'list' };
+  return {
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_mcp_${id}`,
+        name: 'call_mcp_tool',
+        args: input,
+        status: 'pending',
+        kind: 'execute',
+        title: 'MCP Tool list',
+        rawInput: input,
+      },
+      options: [
+        { optionId: 'aa', kind: 'allow_always' },
+        { optionId: 'ao', kind: 'allow_once' },
+        { optionId: 'ro', kind: 'reject_once' },
+      ],
+    },
+  };
+}
+
+test('idea-4003 r8 M3: archiving a coordinator with a turn in flight refuses a list frame arriving before exit', async () => {
+  let promptMsg;
+  const replies = new Map();
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S1' } });
+    if (m.method === 'session/prompt') promptMsg = m;
+    if (!m.method) replies.set(m.id, m.result);
+  });
+  const runner = new Runner({
+    dir: tmp(),
+    archiveKillMs: 60_000,
+    adapters: {
+      'antigravity-cli': createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved }),
+    },
+  });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: tmp(),
+    prompt: 'hi',
+    meta: { role: 'lead', profile: 'Lead - Gemini', labels: { role: 'lead' } },
+  });
+  const child = spawnImpl.last;
+  child.kill = () => {}; // keep fake app open until we inspect the late frame
+  for (let i = 0; i < 20 && !promptMsg; i++) await tick();
+  assert.ok(promptMsg, 'prompt should be in flight');
+
+  // Before archive: valid list frame allowed once.
+  child.push(agyListPermFrame(100));
+  await tick();
+  assert.equal(replies.get(100)?.outcome?.optionId, 'ao', 'before archive: list frame must allow_once');
+
+  // Archive while turn is in flight; fake app has not exited yet.
+  runner.archive(id);
+  child.push(agyListPermFrame(101));
+  await tick();
+  assert.equal(replies.get(101)?.outcome?.optionId, 'ro', 'after in-flight archive before exit: list frame must be refused');
+  assert.match(replies.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  child.emit('exit', 0, null);
+  await tick();
+});
+
+test('idea-4003 r8 M3: archiving an idle coordinator refuses a list frame arriving before its app exits', async () => {
+  let promptMsg;
+  const replies = new Map();
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S1' } });
+    if (m.method === 'session/prompt') {
+      promptMsg = m;
+      child.push(agyListPermFrame(100));
+      child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+    if (!m.method) replies.set(m.id, m.result);
+  });
+  const runner = new Runner({
+    dir: tmp(),
+    archiveKillMs: 60_000,
+    adapters: {
+      'antigravity-cli': createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved }),
+    },
+  });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: tmp(),
+    prompt: 'hi',
+    meta: { role: 'lead', profile: 'Lead - Gemini', labels: { role: 'lead' } },
+  });
+  const child = spawnImpl.last;
+  child.kill = () => {}; // keep fake app open after archive so a late frame can arrive before exit
+  for (let i = 0; i < 20 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.ok(promptMsg, 'turn should have run');
+  assert.equal(runner.status(id).status, 'idle', 'coordinator should be idle before archive');
+  assert.equal(replies.get(100)?.outcome?.optionId, 'ao', 'before idle archive: list frame must allow_once');
+
+  // Archive on the normal idle path; fake app has not exited yet.
+  runner.archive(id);
+  child.push(agyListPermFrame(101));
+  await tick();
+  assert.equal(replies.get(101)?.outcome?.optionId, 'ro', 'after idle archive before exit: list frame must be refused');
+  assert.match(replies.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  child.emit('exit', 0, null);
+  await tick();
+});
+
+test('idea-4003 r9 M1: normal park after a turn refuses a list frame before exit; after resume the same frame is allowed once', async () => {
+  const replies = new Map();
+  let spawnCount = 0;
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') {
+      child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    }
+    if (m.method === 'session/new' || m.method === 'session/load') {
+      child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S1' } });
+    }
+    if (m.method === 'session/prompt') {
+      const reqId = spawnCount === 1 ? 100 : 102;
+      child.push(agyListPermFrame(reqId));
+      child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+    if (!m.method) replies.set(m.id, m.result);
+  });
+  const trackedSpawn = (file, args, opts) => {
+    spawnCount++;
+    return spawnImpl(file, args, opts);
+  };
+  trackedSpawn.calls = spawnImpl.calls;
+
+  const runner = new Runner({
+    dir: tmp(),
+    adapters: {
+      'antigravity-cli': createAcpAdapter({ spawnImpl: trackedSpawn, provider: 'antigravity-cli', mcp: true, resolved }),
+    },
+  });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: tmp(),
+    prompt: 'turn 1',
+    meta: { role: 'lead', profile: 'Lead - Gemini', labels: { role: 'lead' } },
+  });
+  const child1 = spawnImpl.calls[0].child;
+  child1.kill = () => {}; // keep old fake app open after normal park so a late frame can arrive before exit
+  for (let i = 0; i < 30 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.equal(runner.status(id).status, 'idle', 'coordinator should be idle before park');
+  assert.equal(replies.get(100)?.outcome?.optionId, 'ao', 'before park: list frame must allow_once');
+
+  // Normal park after a turn; old app has not exited yet.
+  runner.park(id);
+  child1.push(agyListPermFrame(101));
+  await tick();
+  assert.equal(replies.get(101)?.outcome?.optionId, 'ro', 'after park before exit: list frame must be refused');
+  assert.match(replies.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  // Resume the parked coordinator; new app's list frame must be allowed once.
+  runner.send(id, 'turn 2');
+  for (let i = 0; i < 40 && (spawnImpl.calls.length < 2 || runner.status(id).status !== 'idle'); i++) await tick();
+  assert.equal(spawnImpl.calls.length, 2, 'resume should spawn a new process');
+  assert.equal(replies.get(102)?.outcome?.optionId, 'ao', 'after resume: list frame must allow_once');
+
+  // Old parked app still must be refused even after the resumed entry is live.
+  child1.push(agyListPermFrame(103));
+  await tick();
+  assert.equal(replies.get(103)?.outcome?.optionId, 'ro', 'late frame on parked old entry after resume must be refused');
+
+  child1.emit('exit', 0, null);
+  spawnImpl.calls[1].child.emit('exit', 0, null);
+  await tick();
+});
+
+test('idea-4003 r9 L1: stopKilling without archivedAt makes currentMeta return undefined', async () => {
+  let capturedCurrentMeta;
+  const fakeAdapter = {
+    name: 'antigravity-cli',
+    canPark: true,
+    start(opts) {
+      capturedCurrentMeta = opts.currentMeta;
+      return {
+        ready: Promise.resolve(),
+        send() { return true; },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+  const runner = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter } });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: '.',
+    prompt: 'hi',
+    meta: { role: 'lead', labels: { role: 'lead' } },
+  });
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+
+  runner.kill(id, 'cancel');
+  assert.equal(runner.live.get(id)?.stopKilling, true, 'kill must set stopKilling');
+  assert.equal(runner.live.get(id)?.parked, false, 'kill must not set parked');
+  assert.ok(!runner._fold(id)?.archivedAt, 'kill must not set archivedAt');
+  assert.equal(capturedCurrentMeta(), undefined, 'currentMeta must return undefined when stopKilling is true');
+});
+
+test('idea-4003 r9 L1: archivedAt without stopKilling makes currentMeta return undefined', async () => {
+  let capturedCurrentMeta;
+  const fakeAdapter = {
+    name: 'antigravity-cli',
+    canPark: true,
+    start(opts) {
+      capturedCurrentMeta = opts.currentMeta;
+      return {
+        ready: Promise.resolve(),
+        send() { return true; },
+        cancel() {},
+        kill() {},
+      };
+    },
+  };
+  const runner = new Runner({ dir: tmp(), adapters: { 'antigravity-cli': fakeAdapter } });
+  const id = runner.create({
+    provider: 'antigravity-cli',
+    cwd: '.',
+    prompt: 'hi',
+    meta: { role: 'lead', labels: { role: 'lead' } },
+  });
+  assert.equal(capturedCurrentMeta()?.role, 'lead');
+
+  runner.store.append(id, 'archive', {});
+  assert.equal(runner.live.get(id)?.stopKilling, false, 'direct archive event leaves stopKilling false');
+  assert.equal(runner.live.get(id)?.parked, false, 'direct archive event leaves parked false');
+  assert.ok(runner._fold(id)?.archivedAt, 'fold must carry archivedAt');
+  assert.equal(capturedCurrentMeta(), undefined, 'currentMeta must return undefined when fold.archivedAt is set');
+});

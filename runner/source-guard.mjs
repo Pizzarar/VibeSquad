@@ -5,6 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
 import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, withoutEnvGitConfig, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
@@ -929,6 +930,67 @@ export function toolCommandText(tool) {
     return raw.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(' ');
   }
   return typeof raw === 'string' && raw.trim() ? raw : null;
+}
+
+const MCP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
+const MCP_CALL_TOOL_KEYS = new Set(['ServerName', 'ToolName', 'Arguments']);
+const MCP_COMMAND_KEYS = new Set(['command', 'cmd', 'commandline', 'script', 'shell']);
+const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+
+// Exact agy ACP MCP call shape (captured in idea-4003): kind 'execute', name 'call_mcp_tool', no tool_input/tool_name,
+// and own plain-object args and rawInput that are deeply equal with only ServerName='vibesquad', plain ToolName, and
+// plain-object Arguments, with no command field. Never inspects title.
+export function isVibesquadMcpToolCall(tool) {
+  if (!isPlainObj(tool)) return false;
+  if (tool.kind !== 'execute') return false;
+  if (tool.name !== 'call_mcp_tool') return false;
+  if (tool.tool_input !== undefined || tool.tool_name !== undefined) return false;
+  if (Object.keys(tool).some((k) => MCP_COMMAND_KEYS.has(k.toLowerCase()))) return false;
+  if (toolCommandText(tool) !== null) return false;
+  if (!Object.hasOwn(tool, 'args') || !Object.hasOwn(tool, 'rawInput')) return false;
+  const { args, rawInput } = tool;
+  if (!isPlainObj(args) || !isPlainObj(rawInput)) return false;
+  if (Object.keys(args).some((k) => !MCP_CALL_TOOL_KEYS.has(k)) || Object.keys(rawInput).some((k) => !MCP_CALL_TOOL_KEYS.has(k))) return false;
+  if (!Object.hasOwn(args, 'ServerName') || args.ServerName !== 'vibesquad') return false;
+  if (!Object.hasOwn(args, 'ToolName') || typeof args.ToolName !== 'string' || !MCP_TOOL_NAME_RE.test(args.ToolName)) return false;
+  if (!Object.hasOwn(args, 'Arguments') || !isPlainObj(args.Arguments)) return false;
+  try { return isDeepStrictEqual(args, rawInput); } catch { return false; }
+}
+
+const AGY_PERMISSION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
+
+// Exact agy ACP session/request_permission frame for a VibeSquad MCP call (idea-4003 r9):
+// every frame-level check lives here so acp.mjs only combines session checks, this predicate, and live currentMeta.
+// Fields the captured frame does not have are ignored on purpose.
+export function isAgyVibesquadPermission(m) {
+  try {
+    if (!isPlainObj(m) || m.jsonrpc !== '2.0' || m.method !== 'session/request_permission') return false;
+    if (!((typeof m.id === 'string' && m.id.length > 0) || (typeof m.id === 'number' && Number.isFinite(m.id)))) return false;
+    const params = m.params;
+    if (!isPlainObj(params) || typeof params.sessionId !== 'string' || !params.sessionId.trim()) return false;
+    const toolCall = params.toolCall;
+    if (!isPlainObj(toolCall) || toolCall.sessionUpdate !== 'tool_call' || toolCall.status !== 'pending') return false;
+    if (typeof toolCall.toolCallId !== 'string' || !toolCall.toolCallId.trim()) return false;
+    if (Object.hasOwn(toolCall, 'title') && toolCall.title !== undefined && typeof toolCall.title !== 'string') return false;
+    const options = params.options;
+    if (!Array.isArray(options) || options.length === 0) return false;
+    const seen = new Set();
+    let allowOnce = 0;
+    for (const o of options) {
+      if (!isPlainObj(o)) return false;
+      if (typeof o.optionId !== 'string' || !o.optionId.trim()) return false;
+      if (Object.hasOwn(o, 'name') && o.name !== undefined && typeof o.name !== 'string') return false;
+      if (seen.has(o.optionId)) return false;
+      seen.add(o.optionId);
+      if (!AGY_PERMISSION_KINDS.has(o.kind)) return false;
+      if (o.kind === 'allow_once') allowOnce++;
+    }
+    if (allowOnce !== 1) return false;
+    return isVibesquadMcpToolCall(toolCall);
+  } catch {
+    return false;
+  }
 }
 
 export const MOVE_SOURCE_FIELDS = Object.freeze([

@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
-import { isReviewProfile, isReviewWorkerEnv, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
+import { isAgyVibesquadPermission, isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
 
 function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -27,10 +27,15 @@ function writeGrokAuth(home) {
  * Fake ACP child process that completes initialize + session/new (+ optional session/set_mode),
  * then on session/prompt fires each permission request in `requests` and resolves the prompt.
  */
+const CURRENT_META_UNSET = Symbol('currentMetaUnset');
+
 async function runAcpPermissions(t, {
   provider = 'opencode',
+  mcp = false,
   roleModes = undefined,
   meta = { role: 'worker', profile: 'Review' },
+  model = undefined,
+  currentMeta = CURRENT_META_UNSET,
   env = undefined,
   sessionId = 'sess-1',
   modes = undefined,
@@ -67,6 +72,7 @@ async function runAcpPermissions(t, {
           const result = {
             sessionId,
             ...(provider === 'grok' ? { models: { currentModelId: 'grok-4.7', availableModels: [{ modelId: 'grok-4.7' }] } } : {}),
+            ...(model && provider !== 'grok' ? { models: { currentModelId: model, availableModels: [{ modelId: model }] } } : {}),
             ...(modes ? { modes } : {}),
           };
           child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
@@ -77,7 +83,7 @@ async function runAcpPermissions(t, {
           prompts.push(msg.params.prompt?.[0]?.text);
           for (let i = 0; i < requests.length && (requestsEveryPrompt || promptNo === 0); i++) {
             const req = requests[i];
-            child.stdout.write(JSON.stringify({
+            child.stdout.write((req.rawLine ? req.rawLine(100 + i, sessionId) : JSON.stringify({
               jsonrpc: '2.0',
               id: 100 + i,
               method: 'session/request_permission',
@@ -90,7 +96,7 @@ async function runAcpPermissions(t, {
                   { optionId: 'ro', kind: 'reject_once' },
                 ],
               },
-            }) + '\n');
+            })) + '\n');
           }
           setTimeout(() => {
             child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: stopReasons[Math.min(promptNo, stopReasons.length - 1)] } }) + '\n');
@@ -106,7 +112,7 @@ async function runAcpPermissions(t, {
   const adapter = createAcpAdapter({
     spawnImpl,
     provider,
-    mcp: false,
+    mcp,
     resolved: { file: '/bin/fake', args: [] },
     ...(roleModes !== undefined ? { roleModes } : {}),
   });
@@ -115,8 +121,9 @@ async function runAcpPermissions(t, {
   const handle = adapter.start({
     id: `rn-${provider}-test`,
     cwd: dir,
-    model: provider === 'grok' ? 'grok-4.7' : undefined,
+    model: model ?? (provider === 'grok' ? 'grok-4.7' : undefined),
     meta,
+    ...(currentMeta !== CURRENT_META_UNSET ? { currentMeta } : {}),
     systemPrompt: '',
     env: cleanEnv,
     emit: (type, data) => {
@@ -129,7 +136,7 @@ async function runAcpPermissions(t, {
   t.after(() => handle.kill());
   handle.send('review');
   await finished;
-  return { byId: new Map(responses.map((r) => [r.id, r.result])), warnings, permissions, prompts, turnDones };
+  return { byId: new Map(responses.map((r) => [r.id, r.result])), responses, warnings, permissions, prompts, turnDones };
 }
 
 test('isReviewProfile and isReviewWorkerEnv identify Review / UX Review workers and read-only workers', () => {
@@ -1476,5 +1483,797 @@ test('Solid676 M1: guarded ACP edit/write/delete/move and execute requests requi
   for (const id of [200, 201]) {
     assert.equal(preResponses.get(id)?.outcome?.optionId, 'ro', `pre-session request ${id} must refuse`);
     assert.match(preResponses.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `pre-session request ${id}`);
+  }
+});
+
+// Exact shape captured from agy acp 1.6.4 (agy-mcp-frame.json, idea-4003).
+function agyMcpToolCall(toolName, { serverName = 'vibesquad', toolCallId = `call_mcp_${toolName}`, args = {}, overrides = {}, rawInputOverrides = {}, argsOverrides = {} } = {}) {
+  const input = { Arguments: args, ServerName: serverName, ToolName: toolName };
+  return {
+    sessionUpdate: 'tool_call',
+    toolCallId,
+    name: 'call_mcp_tool',
+    args: { ...input, ...argsOverrides },
+    status: 'pending',
+    kind: 'execute',
+    title: `MCP Tool ${toolName}`,
+    rawInput: { ...input, ...rawInputOverrides },
+    ...overrides,
+  };
+}
+
+test('idea-4003: agy lead with MCP registered allows structured VibeSquad MCP execute frames once; refuses spoofs, other providers, missing MCP, and restricted roles', async (t) => {
+  // Static check: the permission path must not import or require server/mcp/tools.mjs (H1).
+  for (const rel of ['runner/source-guard.mjs', 'runner/adapters/acp.mjs']) {
+    const src = readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.doesNotMatch(src, /mcp\/tools\.mjs/, `${rel} must not load server/mcp/tools.mjs`);
+  }
+
+  // 1. agy lead with MCP registered: captured frame shape for spawn_worker, send, and list -> allowed once (never allow_always).
+  //    Also same slots with different key order, and an extra top-level note field on toolCall.
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const lead = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-4003' },
+    requests: [
+      { toolCall: agyMcpToolCall('spawn_worker') },
+      { toolCall: agyMcpToolCall('send') },
+      { toolCall: agyMcpToolCall('list') },
+      {
+        toolCall: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_mcp_keyorder',
+          name: 'call_mcp_tool',
+          args: { ServerName: 'vibesquad', ToolName: 'list', Arguments: { a: 1, nested: { x: 2, y: 3 } } },
+          status: 'pending',
+          kind: 'execute',
+          title: 'MCP Tool list',
+          rawInput: { ToolName: 'list', Arguments: { nested: { y: 3, x: 2 }, a: 1 }, ServerName: 'vibesquad' },
+        },
+      },
+      { toolCall: agyMcpToolCall('list', { overrides: { note: 'extra agy field' } }) },
+    ],
+  });
+  for (const [id, name] of [[100, 'spawn_worker'], [101, 'send'], [102, 'list'], [103, 'reordered keys'], [104, 'extra top-level note']]) {
+    assert.equal(lead.byId.get(id)?.outcome?.optionId, 'ao', `agy lead must allow_once VibeSquad MCP ${name}`);
+  }
+  assert.equal(lead.warnings.length, 0, `unexpected warnings: ${lead.warnings.join('; ')}`);
+
+  // meta.permissionMode === 'deny' is still honored for VibeSquad MCP calls.
+  const leadDenyMeta = { role: 'lead', profile: 'Lead - Gemini', permissionMode: 'deny' };
+  const leadDeny = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadDenyMeta,
+    currentMeta: () => leadDenyMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-deny-4003' },
+    requests: [{ toolCall: agyMcpToolCall('spawn_worker') }],
+  });
+  assert.equal(leadDeny.byId.get(100)?.outcome?.optionId, 'ro', 'permissionMode=deny must still reject');
+
+  // M1: refused on OpenCode / another provider even with MCP registered, and on antigravity-cli without MCP registered.
+  // L1: pass live lead currentMeta so only the tested restriction refuses them.
+  const opencodeLeadMeta = { role: 'lead', profile: 'Lead' };
+  const agyNoMcpMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const wrongContext = [
+    ['opencode lead with mcp', { provider: 'opencode', mcp: true, meta: opencodeLeadMeta, currentMeta: () => opencodeLeadMeta, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-opencode-lead-4003' } }],
+    ['antigravity-cli lead without mcp', { provider: 'antigravity-cli', mcp: false, meta: agyNoMcpMeta, currentMeta: () => agyNoMcpMeta, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-nomcp-4003' } }],
+  ];
+  for (const [label, opts] of wrongContext) {
+    const res = await runAcpPermissions(t, { ...opts, requests: [{ toolCall: agyMcpToolCall('spawn_worker') }] });
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `must refuse: ${label}`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `denyReason for ${label}`);
+  }
+
+  // Direct helper checks: right fields plus any known non-empty command field are never classified as a VibeSquad MCP call.
+  // (In acp.mjs, non-empty command requests follow the existing sourceToolRefusal path unchanged from 7cbae2e21.)
+  for (const name of ['spawn_worker', 'send', 'list']) {
+    assert.equal(isVibesquadMcpToolCall(agyMcpToolCall(name)), true, `helper accepts ${name}`);
+  }
+  for (const key of ['command', 'CommandLine', 'cmd', 'Command']) {
+    assert.equal(
+      isVibesquadMcpToolCall(agyMcpToolCall('spawn_worker', { argsOverrides: { [key]: 'id' }, rawInputOverrides: { [key]: 'id' } })),
+      false,
+      `helper rejects ${key}`,
+    );
+  }
+
+  // 2. Still refused on agy lead with MCP registered: empty shell cmd, title-only spoof, command fields (empty/mixed/top-level),
+  //    other server, invalid tool name (chars/empty/non-string/length), disagreeing slots (incl. nested Arguments),
+  //    malformed/mixed shapes, and wrong/missing sessionId.
+  //    (The old unknown-tool assertions for 'exec_shell' and 'constructor' were removed per ORDER-r2.md H1:
+  //    the guard now checks only ^[a-z][a-z0-9_]{0,63}$ and does not load the tool catalog; server/mcp/server.mjs:31 owns lookup.)
+  const refusedCases = [
+    ['empty run_command', { toolCall: { sessionUpdate: 'tool_call', toolCallId: 's0', name: 'run_command', args: { CommandLine: '' }, status: 'pending', kind: 'execute', title: 'echo ok', rawInput: { CommandLine: '' } } }],
+    ['bare execute', { toolCall: { toolCallId: 's1', kind: 'execute' } }],
+    ['title only', { toolCall: { toolCallId: 's2', kind: 'execute', title: 'MCP Tool spawn_worker', rawInput: {} } }],
+    ['right fields + empty command', { toolCall: agyMcpToolCall('spawn_worker', { argsOverrides: { command: '' }, rawInputOverrides: { command: '' } }) }],
+    ['mixed args clean + rawInput command', { toolCall: agyMcpToolCall('spawn_worker', { rawInputOverrides: { command: 'id' } }) }],
+    ['top-level tool command', { toolCall: agyMcpToolCall('spawn_worker', { overrides: { command: 'id' } }) }],
+    ['other server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'other' }) }],
+    ['case-mismatch server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'VibeSquad' }) }],
+    ['padded server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'vibesquad ' }) }],
+    ['disagreeing nested Arguments', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: { nested: { a: 1 } } }, rawInputOverrides: { Arguments: { nested: { a: 2 } } } }) }],
+    ['tool name with hyphen', { toolCall: agyMcpToolCall('spawn-worker') }],
+    ['tool name with uppercase', { toolCall: agyMcpToolCall('SpawnWorker') }],
+    ['tool name with slash', { toolCall: agyMcpToolCall('a/b') }],
+    ['prototype tool toString', { toolCall: agyMcpToolCall('toString') }],
+    ['dunder tool __proto__', { toolCall: agyMcpToolCall('__proto__') }],
+    ['empty tool name', { toolCall: agyMcpToolCall('') }],
+    ['non-string tool name (number)', { toolCall: agyMcpToolCall(123) }],
+    ['non-string tool name (null)', { toolCall: agyMcpToolCall(null) }],
+    ['overlong tool name (65 chars)', { toolCall: agyMcpToolCall('a'.repeat(65)) }],
+    ['wrong toolCall.name', { toolCall: agyMcpToolCall('list', { overrides: { name: 'run_command' } }) }],
+    ['wrong toolCall.tool_name', { toolCall: agyMcpToolCall('list', { overrides: { tool_name: 'execute' } }) }],
+    ['disagreeing ToolName', { toolCall: agyMcpToolCall('list', { rawInputOverrides: { ToolName: 'spawn_worker' } }) }],
+    ['disagreeing ServerName', { toolCall: agyMcpToolCall('list', { rawInputOverrides: { ServerName: 'other' } }) }],
+    ['malformed Arguments string', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: 'bad' }, rawInputOverrides: { Arguments: 'bad' } }) }],
+    ['malformed Arguments array', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: [] }, rawInputOverrides: { Arguments: [] } }) }],
+    ['string rawInput', { toolCall: agyMcpToolCall('list', { overrides: { rawInput: 'MCP Tool spawn_worker' } }) }],
+    ['unexpected extra field', { toolCall: agyMcpToolCall('list', { argsOverrides: { extra: 1 }, rawInputOverrides: { extra: 1 } }) }],
+    ['wrong sessionId', { sessionId: 'foreign-sess', toolCall: agyMcpToolCall('spawn_worker') }],
+    ['missing sessionId', { sessionId: undefined, toolCall: agyMcpToolCall('spawn_worker') }],
+  ];
+  const refusedMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const refused = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: refusedMeta,
+    currentMeta: () => refusedMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-refused-4003' },
+    requests: refusedCases.map(([, req]) => req),
+  });
+  for (let i = 0; i < refusedCases.length; i++) {
+    const [label] = refusedCases[i];
+    const id = 100 + i;
+    assert.equal(refused.byId.get(id)?.outcome?.optionId, 'ro', `must refuse: ${label}`);
+  }
+  assert.match(refused.byId.get(100 + refusedCases.length - 2)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
+  assert.match(refused.byId.get(100 + refusedCases.length - 1)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
+
+  // 3. Worker, Review, read-only, and strict-mode sessions refuse the exact same frame even when MCP is enabled.
+  const restricted = [
+    ['opencode Implement worker', { provider: 'opencode', mcp: true, meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['agy Implement worker', { provider: 'antigravity-cli', mcp: true, meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['opencode Review worker', { provider: 'opencode', mcp: true, meta: { role: 'worker', profile: 'Review' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['grok read-only Review', { provider: 'grok', mcp: true, roleModes: { review: 'default' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /no readable command/],
+    ['grok strict-mode Review', { provider: 'grok', mcp: true, roleModes: { review: 'ask' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'ask', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /cannot grant ACP tool permissions/],
+  ];
+  for (const [label, opts, reasonRe] of restricted) {
+    const res = await runAcpPermissions(t, {
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('spawn_worker') }],
+    });
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `must refuse for ${label}`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', reasonRe, `denyReason for ${label}`);
+  }
+});
+
+test('idea-4003 r3: deeply nested equal Arguments refuses without throwing and leaves the adapter alive for the next call', async (t) => {
+  // Build nested JSON with a loop deep enough that JSON.parse succeeds while isDeepStrictEqual throws RangeError
+  // even after V8 optimizes it (JSON.stringify overflows sooner than JSON.parse, so emit raw JSON on the wire).
+  let deepArgs = '{"leaf":1}';
+  for (let i = 0; i < 10_000; i++) deepArgs = `{"a":${deepArgs}}`;
+  const deepInput = `{"Arguments":${deepArgs},"ServerName":"vibesquad","ToolName":"spawn_worker"}`;
+  const deepFrame = (id, sessionId) => JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_mcp_deep',
+        name: 'call_mcp_tool',
+        args: '__ARGS__',
+        status: 'pending',
+        kind: 'execute',
+        title: 'MCP Tool spawn_worker',
+        rawInput: '__RAWINPUT__',
+      },
+      options: [
+        { optionId: 'aa', kind: 'allow_always' },
+        { optionId: 'ao', kind: 'allow_once' },
+        { optionId: 'ro', kind: 'reject_once' },
+      ],
+    },
+  }).replace('"__ARGS__"', () => deepInput).replace('"__RAWINPUT__"', () => deepInput);
+
+  const deepMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: deepMeta,
+    currentMeta: () => deepMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-deep-4003' },
+    requests: [
+      { rawLine: deepFrame },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'deeply nested Arguments must be denied');
+  assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+  assert.equal(res.byId.get(101)?.outcome?.optionId, 'ao', 'subsequent normal list call must still be allowed once');
+  assert.equal(res.turnDones.length, 1, 'adapter must stay up and finish the turn');
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /no readable command/);
+});
+
+function assertNoPendingPermissions(permissions, label) {
+  const pending = new Set();
+  for (const ev of permissions) {
+    if (ev.phase === 'request') {
+      assert.equal(pending.has(ev.id), false, `${label}: duplicate request ${ev.id}`);
+      pending.add(ev.id);
+    } else if (ev.phase === 'resolved') {
+      assert.equal(pending.has(ev.id), true, `${label}: resolved without request ${ev.id}`);
+      pending.delete(ev.id);
+    }
+  }
+  assert.equal(pending.size, 0, `${label}: pending permissions left: ${[...pending].join(', ')}`);
+}
+
+// Number 1 and string "1" collide in base isUniqueOptionId.
+test('idea-4003 r8 M2: ordinary request outside onceOnly with allow_always first, allow_once, and stray boolean id picks allow_once as on base; 1/"1" still collide', async (t) => {
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const m2 = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r8-m2' },
+    requests: [
+      {
+        toolCall: { toolCallId: 'read_m2', kind: 'read', rawInput: { path: 'README.md' } },
+        options: [
+          { optionId: 'aa', kind: 'allow_always' },
+          { optionId: 'ao', kind: 'allow_once' },
+          { optionId: true, kind: 'reject_always' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+      {
+        toolCall: agyMcpToolCall('list', { toolCallId: 'call_collide' }),
+        options: [
+          { optionId: '1', kind: 'allow_once' },
+          { optionId: 1, kind: 'allow_always' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(m2.byId.get(100), { outcome: { outcome: 'selected', optionId: 'ao' } }, 'ordinary request outside onceOnly must pick allow_once despite stray boolean id (base behavior)');
+  assert.equal(m2.byId.get(101)?.outcome?.optionId, 'ro', 'numeric 1 and string "1" must still collide');
+});
+
+test('idea-4003 r4: ordinary allow, deny, and reject_once replies remain unchanged', async (t) => {
+  const ordMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const ordinaryAllow = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: ordMeta,
+    currentMeta: () => ordMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-allow-4003' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.deepEqual(ordinaryAllow.byId.get(100), { outcome: { outcome: 'selected', optionId: 'ao' } });
+
+  const ordDenyMeta = { role: 'lead', profile: 'Lead - Gemini', permissionMode: 'deny' };
+  const ordinaryDeny = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: ordDenyMeta,
+    currentMeta: () => ordDenyMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-deny-4003' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.deepEqual(ordinaryDeny.byId.get(100), { outcome: { outcome: 'selected', optionId: 'ro' } });
+
+  const ordRejectMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const ordinaryReject = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: ordRejectMeta,
+    currentMeta: () => ordRejectMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-rej-4003' },
+    requests: [{ toolCall: { toolCallId: 'rej-1', kind: 'execute' } }],
+  });
+  assert.equal(ordinaryReject.byId.get(100)?.outcome?.outcome, 'selected');
+  assert.equal(ordinaryReject.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(ordinaryReject.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+});
+
+test('idea-4003 r5: vsMcpCall allows lead and brainstorm (meta, meta.labels, VS_ROLE) and refuses no-role, worker, former-lead, and VS_ROLE=worker over meta lead', async (t) => {
+  const allowed = [
+    ['meta.role=lead', { meta: { role: 'lead' }, currentMeta: () => ({ role: 'lead' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-ml' } }],
+    ['meta.role=brainstorm', { meta: { role: 'brainstorm' }, currentMeta: () => ({ role: 'brainstorm' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-mb' } }],
+    ['meta.labels.role=lead', { meta: { labels: { role: 'lead' } }, currentMeta: () => ({ labels: { role: 'lead' } }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-ll' } }],
+    ['meta.labels.role=brainstorm', { meta: { labels: { role: 'brainstorm' } }, currentMeta: () => ({ labels: { role: 'brainstorm' } }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-lb' } }],
+    ['VS_ROLE=lead', { meta: {}, currentMeta: () => ({ role: 'lead' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-el', VS_ROLE: 'lead' } }],
+    ['VS_ROLE=brainstorm', { meta: {}, currentMeta: () => ({ role: 'brainstorm' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-eb', VS_ROLE: 'brainstorm' } }],
+  ];
+  for (const [label, opts] of allowed) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('list') }],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ao', `${label}: must allow_once`);
+    assert.equal(res.warnings.length, 0, `${label}: unexpected warnings: ${res.warnings.join('; ')}`);
+  }
+
+  const refused = [
+    ['no role with VS_AGENT_ID', { meta: {}, currentMeta: () => ({}), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-norole' } }],
+    ['role worker', { meta: { role: 'worker' }, currentMeta: () => ({ role: 'worker' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-worker' } }],
+    ['role former-lead', { meta: { role: 'former-lead' }, currentMeta: () => ({ role: 'former-lead' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-former' } }],
+    ['VS_ROLE=worker over meta lead', { meta: { role: 'lead' }, currentMeta: () => ({ role: 'lead' }), env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-override', VS_ROLE: 'worker' } }],
+  ];
+  for (const [label, opts] of refused) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('list') }],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `${label}: must refuse`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+  }
+});
+
+test('idea-4003 r5: vsMcpCall requires a non-blank string toolCallId for a lead and allows the next valid frame once', async (t) => {
+  const missingToolCallId = agyMcpToolCall('list');
+  delete missingToolCallId.toolCallId;
+  const badCases = [
+    ['object {}', agyMcpToolCall('list', { toolCallId: {} })],
+    ['array []', agyMcpToolCall('list', { toolCallId: [] })],
+    ['number 1', agyMcpToolCall('list', { toolCallId: 1 })],
+    ['empty string', agyMcpToolCall('list', { toolCallId: '' })],
+    ['whitespace string', agyMcpToolCall('list', { toolCallId: '   ' })],
+    ['missing toolCallId', missingToolCallId],
+  ];
+  for (const [label, badToolCall] of badCases) {
+    const tcidMeta = { role: 'lead', profile: 'Lead - Gemini' };
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      meta: tcidMeta,
+      currentMeta: () => tcidMeta,
+      env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-tcid' },
+      requests: [
+        { toolCall: badToolCall },
+        { toolCall: agyMcpToolCall('list') },
+      ],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `${label}: must refuse`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+    assert.equal(res.responses.filter((r) => r.id === 101).length, 1, `${label}: next valid frame gets one reply`);
+    assert.equal(res.byId.get(101)?.outcome?.optionId, 'ao', `${label}: next valid frame must allow_once`);
+    assertNoPendingPermissions(res.permissions, label);
+  }
+});
+
+test('idea-4003 r6: coordinator running a Claude model through antigravity-cli gets the VibeSquad MCP exception (Hub M1 decision)', async (t) => {
+  const meta = { role: 'lead', profile: 'Lead - Claude' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    model: 'claude-opus-4-6',
+    meta,
+    currentMeta: () => meta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r6-claude' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.equal(res.responses.filter((r) => r.id === 100).length, 1);
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ao', 'antigravity-cli coordinator using Claude model must be allowed once');
+  assert.equal(res.warnings.length, 0, `unexpected warnings: ${res.warnings.join('; ')}`);
+});
+
+test('idea-4003 r6: mid-turn relabel to former-lead or former-brainstorm (role, labels.role, or both) refuses next list; relabelled back allows', async (t) => {
+  const cases = [
+    ['lead -> former-lead (role)', 'lead', 'former-lead', (m) => ({ ...m, role: 'former-lead' })],
+    ['lead -> former-lead (labels.role)', 'lead', 'former-lead', (m) => ({ ...m, labels: { ...m.labels, role: 'former-lead' } })],
+    ['lead -> former-lead (both)', 'lead', 'former-lead', (m) => ({ ...m, role: 'former-lead', labels: { ...m.labels, role: 'former-lead' } })],
+    ['brainstorm -> former-brainstorm (role)', 'brainstorm', 'former-brainstorm', (m) => ({ ...m, role: 'former-brainstorm' })],
+    ['brainstorm -> former-brainstorm (labels.role)', 'brainstorm', 'former-brainstorm', (m) => ({ ...m, labels: { ...m.labels, role: 'former-brainstorm' } })],
+    ['brainstorm -> former-brainstorm (both)', 'brainstorm', 'former-brainstorm', (m) => ({ ...m, role: 'former-brainstorm', labels: { ...m.labels, role: 'former-brainstorm' } })],
+  ];
+
+  for (const [label, activeRole, _retiredRole, retire] of cases) {
+    const dir = makeTempDir(t, 'vs-acp-r6-relabel-');
+    const home = path.join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    const startMeta = { role: activeRole, labels: { role: activeRole } };
+    let liveMeta = startMeta;
+    const replies = [];
+    const warnings = [];
+    const pendingReplies = new Map();
+
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit('exit', 0, null);
+      let buf = '';
+      const sendPerm = (id, toolName = 'list') => new Promise((resolve) => {
+        pendingReplies.set(id, resolve);
+        child.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-r6',
+            toolCall: agyMcpToolCall(toolName, { toolCallId: `call_${id}` }),
+            options: [
+              { optionId: 'aa', kind: 'allow_always' },
+              { optionId: 'ao', kind: 'allow_once' },
+              { optionId: 'ro', kind: 'reject_once' },
+            ],
+          },
+        }) + '\n');
+      });
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+          const msg = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (msg.method === 'initialize') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+          } else if (msg.method === 'session/new') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-r6' } }) + '\n');
+          } else if (msg.method === 'session/prompt') {
+            (async () => {
+              await sendPerm(100, 'list');
+              liveMeta = retire(startMeta);
+              await sendPerm(101, 'list');
+              liveMeta = { role: activeRole, labels: { role: activeRole } };
+              await sendPerm(102, 'list');
+              child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
+            })();
+          } else if (!msg.method) {
+            replies.push(msg);
+            pendingReplies.get(msg.id)?.(msg);
+            pendingReplies.delete(msg.id);
+          }
+        }
+      });
+      return child;
+    };
+
+    const adapter = createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved: { file: '/bin/fake', args: [] } });
+    let done;
+    const finished = new Promise((r) => { done = r; });
+    const handle = adapter.start({
+      id: 'rn-agy-r6-relabel',
+      cwd: dir,
+      meta: startMeta,
+      currentMeta: () => liveMeta,
+      systemPrompt: '',
+      env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r6-relabel' },
+      emit: (type, data) => {
+        if (type === 'warning') warnings.push(data.message);
+        if (type === 'turn_done') done();
+      },
+      onExit: () => {},
+    });
+    t.after(() => handle.kill());
+    handle.send('go');
+    await finished;
+
+    const byId = new Map(replies.map((r) => [r.id, r.result]));
+    assert.equal(replies.filter((r) => r.id === 100).length, 1, `${label}: frame 100 one reply`);
+    assert.equal(byId.get(100)?.outcome?.optionId, 'ao', `${label}: initial active role allowed once`);
+    assert.equal(replies.filter((r) => r.id === 101).length, 1, `${label}: frame 101 one reply`);
+    assert.equal(byId.get(101)?.outcome?.optionId, 'ro', `${label}: retired mid-turn must refuse`);
+    assert.match(byId.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+    assert.equal(replies.filter((r) => r.id === 102).length, 1, `${label}: frame 102 one reply`);
+    assert.equal(byId.get(102)?.outcome?.optionId, 'ao', `${label}: relabelled back must allow once`);
+    assert.equal(warnings.length, 1, `${label}: exactly one warning for retired frame`);
+  }
+});
+
+test('idea-4003 r6: missing currentMeta, returning undefined, or throwing refuses with one reply', async (t) => {
+  const cases = [
+    ['missing currentMeta', {}],
+    ['currentMeta returns undefined', { currentMeta: () => undefined }],
+    ['currentMeta throws', { currentMeta: () => { throw new Error('fold failed'); } }],
+  ];
+  for (const [label, extra] of cases) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      meta: { role: 'lead', profile: 'Lead - Gemini' },
+      ...extra,
+      env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r6-missing-meta' },
+      requests: [{ toolCall: agyMcpToolCall('list') }],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `${label}: must refuse`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+    assert.equal(res.warnings.length, 1, `${label}: exactly one warning`);
+    assert.doesNotMatch(res.warnings[0], /fold failed/, `${label}: must not leak throw message`);
+  }
+});
+
+test('idea-4003 r6: captured list frame without kind is rejected by isVibesquadMcpToolCall; acp refuses Bash and matches base 7cbae2e21 for list/no-title; kind execute is allowed once', async (t) => {
+  const makeNoKind = (title) => {
+    const tc = agyMcpToolCall('list');
+    delete tc.kind;
+    if (title === undefined) delete tc.title;
+    else tc.title = title;
+    return tc;
+  };
+  for (const title of ['Bash', 'list', undefined]) {
+    assert.equal(isVibesquadMcpToolCall(makeNoKind(title)), false, `helper rejects missing kind with title=${String(title)}`);
+  }
+  assert.equal(isVibesquadMcpToolCall(agyMcpToolCall('list')), true, 'helper accepts kind=execute');
+
+  const meta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta,
+    currentMeta: () => meta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r6-nokind' },
+    requests: [
+      { toolCall: makeNoKind('Bash') },
+      { toolCall: makeNoKind('list') },
+      { toolCall: makeNoKind(undefined) },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+  assert.equal(res.responses.filter((r) => r.id === 100).length, 1, 'title Bash: exactly one reply');
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'title Bash: missing kind must refuse');
+  // Unchanged base 7cbae2e21 behaviour (not the coordinator exception): without kind, reviewToolKind returns undefined
+  // for title='list' / no title, so neither execGuarded nor sourceToolRefusal applies and permissionOutcome selects allow_once.
+  for (const [id, label] of [[101, 'title list'], [102, 'no title']]) {
+    assert.equal(res.responses.filter((r) => r.id === id).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(id)?.outcome?.optionId, 'ao', `${label}: matches base 7cbae2e21 default allow_once`);
+  }
+  assert.equal(res.responses.filter((r) => r.id === 103).length, 1, 'kind=execute: exactly one reply');
+  assert.equal(res.byId.get(103)?.outcome?.optionId, 'ao', 'kind=execute: must allow_once');
+});
+
+test('idea-4003 r8: single-field frame table matches base 7cbae2e21 replies; captured frame allows once', async (t) => {
+  // Recorded base 7cbae2e21 replies for each malformed frame (execute without readable command):
+  // - with a unique reject_once option 'ro': selected 'ro' with emptyExecRefusal _meta['vibesquad/denyReason']
+  // - with empty or non-array options: cancelled
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseAllow = { outcome: { outcome: 'selected', optionId: 'ao' } };
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const baseCancelled = { outcome: { outcome: 'cancelled' } };
+  const validOpts = [
+    { optionId: 'ao', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'ro', name: 'Deny', kind: 'reject_once' },
+  ];
+  const makeLine = (overrides = {}) => (id, sessionId) => {
+    const msg = {
+      jsonrpc: '2.0',
+      id,
+      method: 'session/request_permission',
+      params: {
+        sessionId,
+        toolCall: agyMcpToolCall('list', { toolCallId: overrides.toolCallId ?? `call_r8_${id}` }),
+        options: Object.hasOwn(overrides, 'options') ? overrides.options : validOpts,
+      },
+    };
+    if (Object.hasOwn(overrides, 'jsonrpc')) {
+      if (overrides.jsonrpc === undefined) delete msg.jsonrpc;
+      else msg.jsonrpc = overrides.jsonrpc;
+    }
+    if (Object.hasOwn(overrides, 'id')) msg.id = overrides.id;
+    return JSON.stringify(msg);
+  };
+  const cases = [
+    ['captured valid frame', {}, baseAllow],
+    ['id object', { id: {} }, baseReject],
+    ['id null-like', { id: null }, baseReject],
+    ['id empty', { id: '' }, baseReject],
+    ['jsonrpc 1.0', { jsonrpc: '1.0' }, baseReject],
+    ['jsonrpc missing', { jsonrpc: undefined }, baseReject],
+    ['unknown option kind beside valid ones', { options: [{ optionId: 'wk', kind: 'allow_sometimes' }, ...validOpts] }, baseReject],
+    ['duplicate optionId', { options: [{ optionId: 'dup', kind: 'allow_always' }, { optionId: 'dup', kind: 'reject_always' }, ...validOpts] }, baseReject],
+    ['boolean optionId', { options: [{ optionId: true, kind: 'allow_always' }, ...validOpts] }, baseReject],
+    ['null option', { options: [null, ...validOpts] }, baseReject],
+    ['two allow_once', { options: [{ optionId: 'ao2', kind: 'allow_once' }, ...validOpts] }, baseReject],
+    ['no allow_once', { options: [{ optionId: 'aa', kind: 'allow_always' }, { optionId: 'ro', kind: 'reject_once' }] }, baseReject],
+    ['empty options', { options: [] }, baseCancelled],
+    ['non-array options', { options: { 0: validOpts[0] } }, baseCancelled],
+    ['blank toolCallId', { toolCallId: '   ' }, baseReject],
+  ];
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r8-table' },
+    requests: cases.map(([, overrides]) => ({ rawLine: makeLine(overrides) })),
+  });
+  assert.equal(res.responses.length, cases.length, 'must write exactly one reply per request');
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match recorded base 7cbae2e21 reply`);
+  }
+});
+
+test('idea-4003 r9 M2: single-field frame table covers sessionUpdate, status, sessionId, title, option name, and method', async (t) => {
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseSessionReason = 'vs dir-guard: refused: permission request sessionId is missing or does not match the active session ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseAllow = { outcome: { outcome: 'selected', optionId: 'ao' } };
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const baseSessionMismatch = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseSessionReason } };
+  const validOpts = [
+    { optionId: 'ao', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'ro', name: 'Deny', kind: 'reject_once' },
+  ];
+  const makeMsg = (overrides = {}, id = '1', sessionId = 'S1') => {
+    const tc = agyMcpToolCall('list', { toolCallId: `call_r9_${id}` });
+    if (Object.hasOwn(overrides, 'sessionUpdate')) {
+      if (overrides.sessionUpdate === undefined) delete tc.sessionUpdate;
+      else tc.sessionUpdate = overrides.sessionUpdate;
+    }
+    if (Object.hasOwn(overrides, 'status')) {
+      if (overrides.status === undefined) delete tc.status;
+      else tc.status = overrides.status;
+    }
+    if (Object.hasOwn(overrides, 'title')) {
+      if (overrides.title === undefined) delete tc.title;
+      else tc.title = overrides.title;
+    }
+    const msg = {
+      jsonrpc: '2.0',
+      id,
+      method: Object.hasOwn(overrides, 'method') ? overrides.method : 'session/request_permission',
+      params: {
+        sessionId: Object.hasOwn(overrides, 'sessionId') ? overrides.sessionId : sessionId,
+        toolCall: tc,
+        options: Object.hasOwn(overrides, 'options') ? overrides.options : validOpts,
+      },
+    };
+    if (Object.hasOwn(overrides, 'sessionId') && overrides.sessionId === undefined) delete msg.params.sessionId;
+    if (Object.hasOwn(overrides, 'method') && overrides.method === undefined) delete msg.method;
+    return msg;
+  };
+
+  // Direct helper assertions (including sessionId and method, which acp.mjs also guards before the predicate).
+  assert.equal(isAgyVibesquadPermission(makeMsg()), true, 'captured frame shape matches');
+  for (const bad of [
+    ['sessionUpdate number', { sessionUpdate: 42 }],
+    ['sessionUpdate missing', { sessionUpdate: undefined }],
+    ['sessionUpdate other string', { sessionUpdate: 'tool_call_update' }],
+    ['status missing', { status: undefined }],
+    ['status unknown', { status: 'mystery' }],
+    ['status completed', { status: 'completed' }],
+    ['sessionId empty', { sessionId: '' }],
+    ['sessionId blank', { sessionId: '   ' }],
+    ['sessionId number', { sessionId: 7 }],
+    ['sessionId missing', { sessionId: undefined }],
+    ['title number', { title: 99 }],
+    ['title null', { title: null }],
+    ['option name number', { options: [{ optionId: 'ao', name: 123, kind: 'allow_once' }, validOpts[1]] }],
+    ['option name null', { options: [{ optionId: 'ao', name: null, kind: 'allow_once' }, validOpts[1]] }],
+    ['method other', { method: 'session/update' }],
+    ['method missing', { method: undefined }],
+  ]) {
+    assert.equal(isAgyVibesquadPermission(makeMsg(bad[1])), false, `helper must reject ${bad[0]}`);
+  }
+  assert.equal(isAgyVibesquadPermission(makeMsg({ title: undefined })), true, 'title omitted is allowed');
+  assert.equal(isAgyVibesquadPermission(makeMsg({ options: [{ optionId: 'ao', kind: 'allow_once' }, { optionId: 'ro', kind: 'reject_once' }] })), true, 'option name omitted is allowed');
+
+  // End-to-end ACP frame table matching recorded base 7cbae2e21 replies.
+  const cases = [
+    ['captured valid frame', {}, baseAllow],
+    ['sessionUpdate number', { sessionUpdate: 42 }, baseReject],
+    ['sessionUpdate missing', { sessionUpdate: undefined }, baseReject],
+    ['sessionUpdate other string', { sessionUpdate: 'tool_call_update' }, baseReject],
+    ['status missing', { status: undefined }, baseReject],
+    ['status unknown', { status: 'mystery' }, baseReject],
+    ['status completed', { status: 'completed' }, baseReject],
+    ['sessionId empty', { sessionId: '' }, baseSessionMismatch],
+    ['sessionId blank', { sessionId: '   ' }, baseSessionMismatch],
+    ['sessionId number', { sessionId: 7 }, baseSessionMismatch],
+    ['sessionId missing', { sessionId: undefined }, baseSessionMismatch],
+    ['title number', { title: 99 }, baseReject],
+    ['title null', { title: null }, baseReject],
+    ['title missing', { title: undefined }, baseAllow],
+    ['option name number', { options: [{ optionId: 'ao', name: 123, kind: 'allow_once' }, validOpts[1]] }, baseReject],
+    ['option name null', { options: [{ optionId: 'ao', name: null, kind: 'allow_once' }, validOpts[1]] }, baseReject],
+    ['option name missing', { options: [{ optionId: 'ao', kind: 'allow_once' }, { optionId: 'ro', kind: 'reject_once' }] }, baseAllow],
+  ];
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r9-table' },
+    requests: cases.map(([, overrides]) => ({ rawLine: (id, sessionId) => JSON.stringify(makeMsg(overrides, id, sessionId)) })),
+  });
+  assert.equal(res.responses.length, cases.length, 'must write exactly one reply per request');
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match recorded base 7cbae2e21 reply`);
+  }
+});
+
+test('idea-4003 r9 L1: reviewPolicy excludes VibeSquad MCP exception even for a lead with live lead currentMeta', async (t) => {
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r9-review-policy', VS_GIT_READ_ONLY: '1' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.equal(res.responses.length, 1, 'exactly one reply');
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'reviewPolicy must refuse VibeSquad MCP exception');
+  assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+});
+
+test('idea-4003 r10: only captured args and rawInput with plain Arguments; refuse tool_input, tool_name, missing/differing slots', async (t) => {
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseAllow = { outcome: { outcome: 'selected', optionId: 'ao' } };
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const validInput = () => ({ Arguments: {}, ServerName: 'vibesquad', ToolName: 'list' });
+  const makeToolCall = (mutate, id = 'call_r10') => {
+    const tc = agyMcpToolCall('list', { toolCallId: id });
+    mutate(tc);
+    return tc;
+  };
+  const cases = [
+    ['captured valid frame', () => {}, baseAllow],
+    ['only tool_input', (tc) => { delete tc.args; delete tc.rawInput; tc.tool_input = validInput(); }, baseReject],
+    ['tool_input beside valid args and rawInput', (tc) => { tc.tool_input = validInput(); }, baseReject],
+    ['tool_input null beside valid args and rawInput', (tc) => { tc.tool_input = null; }, baseReject],
+    ['tool_name call_mcp_tool beside valid args and rawInput', (tc) => { tc.tool_name = 'call_mcp_tool'; }, baseReject],
+    ['args missing', (tc) => { delete tc.args; }, baseReject],
+    ['rawInput missing', (tc) => { delete tc.rawInput; }, baseReject],
+    ['args and rawInput differ', (tc) => { tc.rawInput.ToolName = 'send'; }, baseReject],
+    ['Arguments missing', (tc) => { delete tc.args.Arguments; delete tc.rawInput.Arguments; }, baseReject],
+    ['Arguments array', (tc) => { tc.args.Arguments = []; tc.rawInput.Arguments = []; }, baseReject],
+    ['Arguments null', (tc) => { tc.args.Arguments = null; tc.rawInput.Arguments = null; }, baseReject],
+  ];
+
+  // Direct helper checks (report every mismatch for failing-first visibility).
+  const helperFails = [];
+  for (const [label, mutate, expected] of cases) {
+    const got = isVibesquadMcpToolCall(makeToolCall(mutate));
+    const want = expected === baseAllow;
+    if (got !== want) helperFails.push(`${label}: got=${got} want=${want}`);
+  }
+  assert.deepEqual(helperFails, [], `isVibesquadMcpToolCall mismatches: ${helperFails.join('; ')}`);
+
+  // undefined values on absent optional fields are ignored; non-undefined values are refused.
+  assert.equal(isVibesquadMcpToolCall(makeToolCall((tc) => { tc.tool_input = undefined; })), true, 'tool_input=undefined allowed');
+  assert.equal(isVibesquadMcpToolCall(makeToolCall((tc) => { tc.tool_name = undefined; })), true, 'tool_name=undefined allowed');
+
+  // End-to-end ACP permission replies match recorded base 7cbae2e21 replies.
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r10-table' },
+    requests: cases.map(([, mutate], i) => ({ toolCall: makeToolCall(mutate, `call_r10_${i}`) })),
+  });
+  assert.equal(res.responses.length, cases.length, 'must write exactly one reply per request');
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match base 7cbae2e21`);
   }
 });
