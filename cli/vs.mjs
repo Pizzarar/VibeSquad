@@ -4888,8 +4888,11 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
     }
     if (st === "exited") throw launchFail(`restart script pid ${pid} exited without starting (it never wrote "${RESTART_STARTED_LINE}" to the log)`);
     if (st === "guard_pending") {
-      const ref = requestId ?? `pid ${pid}`;
-      process.stdout.write(`vs restart: still pending: ${ref}, check vs restart status (pid ${pid} started, pre-stop guard outcome has not been logged yet).\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      if (requestId) {
+        process.stdout.write(`vs restart: still pending: ${requestId}, check vs restart status (pid ${pid} started, pre-stop guard outcome has not been logged yet).\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      } else {
+        process.stdout.write(`vs restart: still pending: pid ${pid} (pre-stop guard outcome has not been logged yet). Check ${path.join(vsHome, "vs-restart-progress.json")}, the log below, or whether pid ${pid} is still running.\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      }
       return RESTART_PENDING_EXIT_CODE;
     }
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);

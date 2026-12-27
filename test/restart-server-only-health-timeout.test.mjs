@@ -1858,3 +1858,32 @@ test("idea-4011 M4: A cancelled and B created during A's agent-list read -> stal
   assert.equal(readRestartRequest(w.home).state, "requested");
   assert.equal(readRestartRequest(w.home).mode, undefined);
 });
+
+test("idea-4011 L1: direct (non-coordinated) pending restart points to pid, progress file, and log instead of vs restart status", async () => {
+  const home = tmp("vs-4011-l1-home-");
+  const out = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let rc;
+  try {
+    rc = await commandRestart(
+      {},
+      {
+        env: { VIBESQUAD_HOME: home },
+        teams: TEAMS,
+        hasOwnerProof: () => true,
+        spawnFn: () => 8888,
+        confirmStart: async () => "guard_pending",
+      },
+    );
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const stdout = out.join("");
+  assert.equal(rc, 75);
+  assert.match(stdout, /still pending: pid 8888/);
+  assert.match(stdout, /vs-restart-progress\.json/);
+  assert.match(stdout, /log:/);
+  assert.doesNotMatch(stdout, /vs restart status/);
+  assert.doesNotMatch(stdout, /restart launched/);
+});
