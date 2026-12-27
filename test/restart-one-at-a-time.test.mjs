@@ -1034,7 +1034,7 @@ test("R8 M1: mixed-case Windows path gives helper and production the same name",
   const origCreateServer = net.createServer;
   const origRealpath = fs.default.realpathSync;
   const origNative = origRealpath.native;
-  const mixed = "C:\\Users\\Aub\\VSData";
+  const mixed = "C:\\Users\\Someone\\VSData";
   const heard = [];
 
   const patchedRealpath = Object.assign(
