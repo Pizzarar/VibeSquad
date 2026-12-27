@@ -532,9 +532,29 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
 
   // --- Pieces -----------------------------------------------------------------------------------------------------------------------
   const drafts: Draft[] = [];
+  const draftIndex = new Map<Draft, number>();
+  let nextDraftSeq = 0;
   const draftsByKey = new Map<string, Draft>();
   const draftsByUnit = new Map<string, Draft[]>();
   const draftsByRowKey = new Map<string, Draft[]>();
+  const earliestMatchingDraft = (keys: Iterable<string>, pred: (d: Draft) => boolean): Draft | undefined => {
+    let best: Draft | undefined;
+    let bestIdx = Infinity;
+    for (const key of keys) {
+      const list = draftsByUnit.get(key);
+      if (!list) continue;
+      for (const d of list) {
+        const idx = draftIndex.get(d) ?? Infinity;
+        if (idx >= bestIdx) break;
+        if (pred(d)) {
+          best = d;
+          bestIdx = idx;
+          break;
+        }
+      }
+    }
+    return best;
+  };
   const addDraftIndex = (d: Draft) => {
     draftsByKey.set(d.key, d);
     if (d.unit) {
@@ -576,6 +596,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const same = draftsByKey.get(d.key)
       ?? (d.unit ? (draftsByUnit.get(d.unit) ?? []).find(x => !clash(x, d) && !(isPlanKey(x.key) && isPlanKey(d.key))) : undefined);
     if (!same) {
+      draftIndex.set(d, nextDraftSeq++);
       drafts.push(d);
       addDraftIndex(d);
       return;
@@ -917,11 +938,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (hasLandingInRecs(compatRecs)) continue;
     const names = new Set([canonical(id), ...compatRecs.map(u => canonical(low(u.unit)))].filter(Boolean));
     const candidate = { promise, feature: l.feature };
-    let known: Draft | undefined;
-    for (const name of names) {
-      known = (draftsByUnit.get(name) ?? []).find(d => !clash(d, { ...d, ...candidate }));
-      if (known) break;
-    }
+    const known = earliestMatchingDraft(names, d => !clash(d, { ...d, ...candidate }));
     if (!known && !(promise ? seenPromises.has(promise) : seenFeatures.has(l.feature))) continue;
     if (known && known.state !== "built") continue; // Already open, or already live (never downgrade).
     const baseKey = `work:${id}`;
@@ -956,13 +973,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const directUnits = uniq([unit, low(labels(m).unit), low(labels(m).branch), worktreeOf(m)].filter(Boolean).flatMap(k => [k, canonical(k)]));
     const byPlan = !!planFeature({ key: "", unit });
     const mine = directUnits.length
-      ? (() => {
-          for (const du of directUnits) {
-            const hit = (draftsByUnit.get(du) ?? []).find(d => byPlan || !clash(d, { ...d, ...l }));
-            if (hit) return hit;
-          }
-          return undefined;
-        })()
+      ? earliestMatchingDraft(new Set(directUnits), d => byPlan || !clash(d, { ...d, ...l }))
       : undefined;
     if (mine) {
       mine.agentIds.push(id);
