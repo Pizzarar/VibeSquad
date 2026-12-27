@@ -13,6 +13,7 @@ import {
   createBoundDir,
   createSnapStageDir,
   ensureSnapCommonDir,
+  isOtherSnapCommonTmpdir,
   isSnapBrowser,
   isSnapVisibleTmpdir,
   isValidSnapName,
@@ -4117,8 +4118,13 @@ test("M1 (Solid689): snapSafeTmpdir moves TMPDIR off another snap's common dir o
 });
 
 test("M2 (Solid689): applySnapSafeTmpdir never stages through a symlinked common dir inside home", { skip: process.platform !== "linux" }, () => {
-  // Short home: the real ~/.cache test tmp is past SNAP_COMMON_MAX_LEN, which would null the lookup for the wrong reason.
-  const fakeHome = fs.mkdtempSync("/tmp/vs689-");
+  // Prefer VS_TEST_TMPDIR/TMPDIR/os.tmpdir(), falling back to /tmp only when the path exceeds SNAP_COMMON_MAX_LEN
+  // (otherwise the length cap would null the lookup before the symlink check runs).
+  const preferredBase = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || os.tmpdir();
+  const fits = (dir) =>
+    Buffer.byteLength(path.join(dir, "vs689-XXXXXX", "snap", "chromium", "common"), "utf8") <= SNAP_COMMON_MAX_LEN;
+  const shortBase = fits(preferredBase) ? preferredBase : (fits(os.tmpdir()) ? os.tmpdir() : "/tmp");
+  const fakeHome = fs.mkdtempSync(path.join(shortBase, "vs689-"));
   tmpRoots.push(fakeHome);
   const target = path.join(fakeHome, "visible-target");
   const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
@@ -4132,4 +4138,43 @@ test("M2 (Solid689): applySnapSafeTmpdir never stages through a symlinked common
   const res = applySnapSafeTmpdir("/snap/bin/chromium", { platform: "linux", home: fakeHome, env, targetEnv: env, readHead: () => "" });
   assert.equal(res, "/tmp");
   assert.deepEqual(fs.readdirSync(target), [], "must not create a run dir through the symlink");
+});
+
+test("M1 (Solid693): snapSafeTmpdir and isOtherSnapCommonTmpdir reject symlinks into another snap's common dir", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-s693-m1-");
+  const chromCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const chromRun = path.join(chromCommon, "vs-pw-other");
+  const altCommon = path.join(fakeHome, "snap", "chromium_alt", "common");
+  const visibleDir = path.join(fakeHome, "visible-tmp");
+  fs.mkdirSync(chromRun, { recursive: true });
+  fs.mkdirSync(altCommon, { recursive: true });
+  fs.mkdirSync(visibleDir, { recursive: true });
+
+  const linkToChromCommon = path.join(fakeHome, "link-to-chrom-common");
+  const linkToChromRun = path.join(fakeHome, "link-to-chrom-run");
+  const chainedLink = path.join(fakeHome, "chained-link-to-chrom");
+  const linkToAltCommon = path.join(fakeHome, "link-to-alt-common");
+  fs.symlinkSync(chromCommon, linkToChromCommon);
+  fs.symlinkSync(chromRun, linkToChromRun);
+  fs.symlinkSync(linkToChromCommon, chainedLink);
+  fs.symlinkSync(altCommon, linkToAltCommon);
+
+  const base = { exe: "/snap/bin/chromium_alt", snap: true, home: fakeHome, platform: "linux", snapName: "chromium_alt" };
+  for (const bad of [
+    chromCommon,
+    chromRun,
+    linkToChromCommon,
+    linkToChromRun,
+    path.join(linkToChromCommon, "nested-new"),
+    chainedLink,
+  ]) {
+    assert.equal(isOtherSnapCommonTmpdir(bad, { home: fakeHome, platform: "linux", snapName: "chromium_alt" }), true, bad);
+    assert.equal(snapSafeTmpdir({ ...base, tmpdir: bad, snapCommon: altCommon }), altCommon, bad);
+    assert.equal(snapSafeTmpdir({ ...base, tmpdir: bad, snapCommon: null }), "/tmp", bad);
+  }
+
+  for (const ok of [altCommon, linkToAltCommon, visibleDir]) {
+    assert.equal(isOtherSnapCommonTmpdir(ok, { home: fakeHome, platform: "linux", snapName: "chromium_alt" }), false, ok);
+    assert.equal(snapSafeTmpdir({ ...base, tmpdir: ok, snapCommon: altCommon }), null, ok);
+  }
 });

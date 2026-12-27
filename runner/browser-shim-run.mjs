@@ -15,6 +15,7 @@ import {
   hasExplicitUserDataDirArg,
   isBrowserShim,
   isExecutableFile,
+  isOtherSnapCommonTmpdir,
   isSnapBrowser,
   removeBoundDir,
   resolveInstalledSnapName,
@@ -302,7 +303,12 @@ if (safeTmp && safeTmp !== "/tmp") {
 } else if (needsArgStaging || !alreadyIsolated) {
   if (common) {
     stageBase = common;
-  } else if (curTmp && path.relative("/tmp", curTmp).startsWith("..")) {
+  } else if (
+    curTmp &&
+    safeTmp !== "/tmp" &&
+    path.relative("/tmp", curTmp).startsWith("..") &&
+    !isOtherSnapCommonTmpdir(curTmp, { home, snapName })
+  ) {
     stageBase = validateSnapDirInsideHome(curTmp, { home });
   }
 }
