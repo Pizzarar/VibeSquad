@@ -565,8 +565,8 @@ function isFenceClose(line, fence) {
  * Lines inside fenced code blocks are never treated as headings.
  */
 function scanMarkdownSections(rawText) {
-  const cleaned = council.stripFrameTags(String(rawText ?? "")).replace(/\r\n?/g, "\n").trim();
-  if (!cleaned) return [];
+  const cleaned = council.stripFrameTags(String(rawText ?? "")).replace(/\r\n?/g, "\n").trimEnd();
+  if (!cleaned.trim()) return [];
   const lines = cleaned.split("\n");
   const sections = [];
   let current = { level: 0, title: "", lines: [] };
@@ -1201,9 +1201,15 @@ export function buildFallbackChanges(room, error) {
   return out;
 }
 
-function clipForPrompt(text, limit) {
+function trimMarkdownEdges(text) {
+  return String(text ?? "").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+}
+
+function clipForPrompt(text, limit, preserveLeadingIndent = false) {
   if (limit <= 0) return "";
-  const s = council.stripFrameTags(String(text ?? "")).trim();
+  const stripped = council.stripFrameTags(String(text ?? "")).replace(/\r\n?/g, "\n");
+  const s = preserveLeadingIndent ? trimMarkdownEdges(stripped) : stripped.trim();
+  if (!s.trim()) return "";
   if (s.length <= limit) return s;
   if (limit <= 10) return clipSurrogateSafe(s, limit);
   return clipSurrogateSafe(s, limit - 8) + " …(cut)";
@@ -1222,8 +1228,8 @@ function splitBaselineSections(rawText) {
   const restParts = [];
   let proposalDepth = null;
   for (const sec of sections) {
-    const body = sec.lines.join("\n").trim();
-    if (!body) continue;
+    const body = trimMarkdownEdges(sec.lines.join("\n"));
+    if (!body.trim()) continue;
     if (sec.level > 0) {
       if (proposalDepth !== null && sec.level > proposalDepth) {
         restParts.push(body);
@@ -1242,7 +1248,7 @@ function splitBaselineSections(rawText) {
     }
     restParts.push(body);
   }
-  return { priority, rest: restParts.join("\n\n").trim() };
+  return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
 }
 
 /**
@@ -1285,7 +1291,9 @@ export function buildChangesPacketWithBaseline(room) {
     pushBlock(clipForPrompt(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
   }
 
-  const slate = typeof room?.slate === "string" ? room.slate.trim() : "";
+  const slate = typeof room?.slate === "string" && room.slate.trim()
+    ? trimMarkdownEdges(room.slate.replace(/\r\n?/g, "\n"))
+    : "";
   const completed = latestCompletedRound(room);
   const okReplies = completed
     ? completed.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
@@ -1318,7 +1326,7 @@ export function buildChangesPacketWithBaseline(room) {
     for (const piece of priorityPieces) {
       const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
       if (pieceAvail < 60) break;
-      const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail));
+      const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
       if (!body) continue;
       const entry = `${piece.label}\n${body}`;
       kept.push(entry);
@@ -1374,7 +1382,7 @@ export function buildChangesPacketWithBaseline(room) {
 
   const slateBudget = allocated.get("slate") ?? 0;
   if (slateRest && slateBudget > slateHeader.length) {
-    const body = clipForPrompt(slateRest, slateBudget - slateHeader.length);
+    const body = clipForPrompt(slateRest, slateBudget - slateHeader.length, true);
     if (body && pushBlock(slateHeader + body)) {
       emittedSlateBaseline = stripProposalSlateSections(body);
     }
@@ -1394,7 +1402,7 @@ export function buildChangesPacketWithBaseline(room) {
       const slot = Math.floor((docRem - sepLen) / left);
       const bodyBudget = slot - label.length;
       if (bodyBudget < 10) continue;
-      const body = clipForPrompt(d.rest, bodyBudget);
+      const body = clipForPrompt(d.rest, bodyBudget, true);
       if (!body) continue;
       const entry = label + body;
       docLines.push(entry);

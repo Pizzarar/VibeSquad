@@ -440,6 +440,23 @@ function hasDraftContent(patch: SaveChangeMarksInput): boolean {
   return false;
 }
 
+function isPatchSameAsMarks(patch: SaveChangeMarksInput, marks: OwnerChangeMarks): boolean {
+  if ("roomNote" in patch) {
+    return (marks.roomNote ?? "") === (patch.roomNote ?? "");
+  }
+  if (patch.cardId !== undefined) {
+    const entry = marks.cards[patch.cardId];
+    if ("mark" in patch) return (entry?.mark ?? null) === (patch.mark ?? null);
+    if ("note" in patch) return (entry?.note ?? "") === (patch.note ?? "");
+  }
+  if (patch.questionId !== undefined) {
+    const entry = marks.questions[patch.questionId];
+    if ("choice" in patch) return (entry?.choice ?? null) === (patch.choice ?? null);
+    if ("answer" in patch) return (entry?.answer ?? "") === (patch.answer ?? "");
+  }
+  return false;
+}
+
 function describeOrphanedDraft(
   fieldKey: string,
   patch: SaveChangeMarksInput,
@@ -585,7 +602,11 @@ export function ConferenceChanges({
     const prevMarks = marksRef.current;
     const prevChanges = changesRef.current;
     const isIntermediate = nextChanges.final === false;
+    const seqMap = getRoomFieldSeq(activeRoomId);
+    fieldSeqRef.current = seqMap;
+    const serverMarks = normalizeServerMarks(nextChanges.marks);
     const candidatePatches = new Map<string, SaveChangeMarksInput>();
+    const revertedToServer = new Set<string>();
     const currentPatchFor = (key: string, fallback?: SaveChangeMarksInput): SaveChangeMarksInput | null => {
       const targetVisible = prevChanges ? canApplyFieldKeyToState(prevChanges, key, storedDrafts?.get(key) ?? fallback) : false;
       const livePatch = targetVisible ? buildPatchForFieldKey(key, prevMarks) : null;
@@ -597,6 +618,7 @@ export function ConferenceChanges({
       if (patch) candidatePatches.set(key, patch);
     };
 
+    const shouldHarvest = Boolean(conflict) || Boolean(options?.preserveConflictDrafts);
     if (conflict) {
       const { fieldKey: conflictFieldKey, seq: conflictSeq, patch: conflictPatch } = conflict;
       for (const [key, entry] of dirtyPatchesRef.current.entries()) {
@@ -604,6 +626,12 @@ export function ConferenceChanges({
         const isOtherDirtyField = key !== conflictFieldKey;
         const isPendingDebounced = debouncedPatchesRef.current.has(key);
         if (isNewerSameField || isOtherDirtyField || isPendingDebounced) {
+          addCandidate(key, entry.patch);
+        }
+      }
+      for (const [key, entry] of failedPatchesRef.current.entries()) {
+        if (seqMap.get(key) !== entry.seq) continue;
+        if (key !== conflictFieldKey || entry.seq > conflictSeq) {
           addCandidate(key, entry.patch);
         }
       }
@@ -615,26 +643,48 @@ export function ConferenceChanges({
           if (key !== conflictFieldKey) addCandidate(key);
         }
       }
-    } else if (options?.preserveConflictDrafts && storedDrafts) {
-      for (const key of storedDrafts.keys()) {
-        addCandidate(key);
+    } else if (options?.preserveConflictDrafts) {
+      const harvestEntry = (key: string, entry: { patch: SaveChangeMarksInput; seq: number }) => {
+        if (seqMap.get(key) !== entry.seq) return;
+        if (candidatePatches.has(key) || revertedToServer.has(key)) return;
+        const patch = currentPatchFor(key, entry.patch);
+        if (!patch) return;
+        if (isPatchSameAsMarks(patch, serverMarks)) {
+          revertedToServer.add(key);
+          return;
+        }
+        candidatePatches.set(key, patch);
+      };
+      // Harvest unsaved mounted edits (pending debounced timers, mounted failed PATCHes,
+      // and in-flight dirty edits) BEFORE cancelling timers, clearing refs, or advancing seqMap.
+      for (const [key, entry] of debouncedPatchesRef.current.entries()) {
+        harvestEntry(key, entry);
+      }
+      for (const [key, entry] of failedPatchesRef.current.entries()) {
+        harvestEntry(key, entry);
+      }
+      for (const [key, entry] of dirtyPatchesRef.current.entries()) {
+        harvestEntry(key, entry);
+      }
+      if (storedDrafts) {
+        for (const key of storedDrafts.keys()) {
+          if (!revertedToServer.has(key)) addCandidate(key);
+        }
       }
     }
 
+    const hadMountedFailure = failedKeysRef.current.size > 0;
     for (const timer of timersRef.current.values()) clearTimeout(timer);
     timersRef.current.clear();
     debouncedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
-    const seqMap = getRoomFieldSeq(activeRoomId);
-    fieldSeqRef.current = seqMap;
     for (const [key, seq] of seqMap.entries()) {
       seqMap.set(key, seq + 1);
     }
-    if (conflict) {
+    if (shouldHarvest) {
       failedKeysRef.current.clear();
       failedPatchesRef.current.clear();
     }
-    const serverMarks = normalizeServerMarks(nextChanges.marks);
     let mergedMarks = serverMarks;
     const nextPreservedPatches = new Map<string, SaveChangeMarksInput>();
     for (const [key, patch] of candidatePatches.entries()) {
@@ -669,6 +719,9 @@ export function ConferenceChanges({
     } else if (options?.preserveConflictDrafts && nextPreservedPatches.size > 0) {
       setSaveState("error");
       setSaveError(CONFLICT_DRAFT_MESSAGE);
+    } else if (options?.preserveConflictDrafts && hadMountedFailure) {
+      setSaveState("idle");
+      setSaveError("");
     }
   };
 

@@ -2541,3 +2541,31 @@ test("Conf68 M2: empty room (no Slate, no enabled docs, no ok replies) never tri
   assert.deepEqual(offDocGen.cards, []);
   assert.equal(extractorCalls, 0);
 });
+
+test("Conf72 M1: leading indentation on line 1 is preserved in scanMarkdownSections (not stripped before tab-stop check)", () => {
+  for (const indent of [" \t", "  \t", "   \t"]) {
+    const md = `${indent}Proposed changes\n===\nThe camp starts locked.`;
+    for (const variant of [
+      { label: `slate ${JSON.stringify(indent)}`, room: { title: "First-Line Indent Slate", lineup, slate: md, docs: [], rounds: [] } },
+      { label: `slate leading blank ${JSON.stringify(indent)}`, room: { title: "Leading Blank Indent Slate", lineup, slate: `\n  \n${md}`, docs: [], rounds: [] } },
+      { label: `doc ${JSON.stringify(indent)}`, room: { title: "First-Line Indent Doc", lineup, slate: "", docs: [{ id: "d1", name: "rules.md", text: md, enabled: true }], rounds: [] } },
+    ]) {
+      const packet = buildChangesPacket(variant.room);
+      const corpus = buildTodayBaselineCorpus(variant.room, packet);
+      assert.ok(corpus.includes("The camp starts locked."), `${variant.label} must preserve baseline fact`);
+
+      const parsed = validateChangesPayload(JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Camp access",
+          today: "The camp starts locked.",
+          todayQuote: "The camp starts locked.",
+          change: "Open the camp on night one.",
+          modelsFor: [seatA.label],
+        }],
+      }), variant.room, packet);
+      assert.equal(parsed.cards[0].today, "The camp starts locked.", `${variant.label} must ground today quote`);
+      assert.equal(parsed.cards[0].todayQuote, "The camp starts locked.");
+    }
+  }
+});
