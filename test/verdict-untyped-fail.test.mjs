@@ -63,14 +63,19 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "**FAIL**-closed",
     "***FAIL***-closed",
     "***Fail***-closed",
+    "_FAIL_-closed",
     "__FAIL__-closed",
     "___FAIL___-closed",
     "### Verdict: ***FAIL***-closed",
     "### Verdict: ___FAIL___-closed",
+    "### **Verdict**: ***FAIL***-closed",
+    "### **Verdict:** ___FAIL___-closed",
     "### Verdict: Fail-closed checks",
+    "### **Verdict**: Fail-closed checks",
     "FAIL_CODE stays defined",
     "TEST_FAIL_1 passed after retry",
     "FAIL_ON_ERROR=1 stays set in CI",
+    "__failsafe__ mode is untouched",
     "- **Verdict:** Fail-closed check",
     "**Fail-safe check:**",
     "fail-safe fallback",
@@ -148,6 +153,31 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "- ****FAIL**** 0/1/0",
     "- ____FAIL____ 0/1/0",
     "### ****Verdict:**** FAIL",
+    // Solid696 H1: opening-underscore emphasis before FAIL closes on `_` even when followed by alnum.
+    "_FAIL_1",
+    "_FAIL_x",
+    "__FAIL_1__",
+    "Verdict: _FAIL_1",
+    "**Verdict:** _FAIL_1",
+    "### Verdict: _FAIL_1",
+    "### **Verdict:** _FAIL_1",
+    "### **Verdict**: _FAIL_1",
+    // Solid696 H2: emphasis-wrapped Verdict labels with >3 or separate emphasis on FAIL still block.
+    "### **Verdict**: ****FAIL****",
+    "### Verdict ****FAIL****",
+    "### **Verdict:** ****FAIL****",
+    "### **Verdict:** **FAIL**",
+    "### **Verdict**: ____FAIL____",
+    "### Verdict ____FAIL____",
+    "### **Verdict:** ____FAIL____",
+    "**Verdict**: ****FAIL****",
+    "**Verdict:** **FAIL**",
+    "Verdict ****FAIL****",
+    "Verdict ____FAIL____",
+    "### ****Verdict****: ****FAIL****",
+    "### ****Verdict**** ****FAIL****",
+    "### **Verdict**: ****FAIL****-closed",
+    "### **Verdict:** ____FAIL____-closed",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
@@ -161,15 +191,25 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
 test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no ReDoS)", () => {
   const starRun = "*".repeat(50_000);
   const underRun = "_".repeat(50_000);
+  const spaceRun = " ".repeat(40_000);
   const inputs = [
     `FAIL${starRun}x\nPASS 0/1/3 ${TIP}`,
     `${starRun}FAIL${starRun}-closed\nPASS 0/1/3 ${TIP}`,
     `${underRun}FAIL${underRun}x\nPASS 0/1/3 ${TIP}`,
+    `${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict: ${starRun}x\nPASS 0/1/3 ${TIP}`,
     `VERDICT: ${"*_".repeat(25_000)}x\nPASS 0/1/3 ${TIP}`,
     `### Verdict: ${starRun}x\nPASS 0/1/3 ${TIP}`,
     `### Verdict: ${underRun}FAIL${underRun}-closed\nPASS 0/1/3 ${TIP}`,
     `### ${starRun}FAIL${starRun}x\nPASS 0/1/3 ${TIP}`,
     `- ${"_*".repeat(25_000)}FAIL${"*_".repeat(25_000)} 0/1/0\nPASS 0/1/3 ${TIP}`,
+    // Solid696 M1: long emphasis + long whitespace near-missing FAIL ending in unexpected text.
+    `- FAIL${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `- FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}FAIL${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict**: ${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
   ];
   const t0 = performance.now();
   for (const s of inputs) {
