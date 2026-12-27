@@ -1244,6 +1244,15 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   font-size: clamp(17px, 3cqw, 28px);
 }
 
+.floor-st-reason {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
 .floor-st-checkloop {
   font-family: var(--fl-font-mono);
   font-size: var(--fl-fs-xs);
@@ -2578,11 +2587,20 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
     align-items: stretch;
     gap: 3px;
   }
-  .floor-tile-status {
+  .floor-tile-status,
+  .floor-map-grid.is-ultra .floor-tile-bot.is-ultra-ratio .floor-tile-status {
+    font-size: 12px;
+    line-height: 1.2;
     white-space: normal;
     overflow: visible;
     text-overflow: clip;
     overflow-wrap: anywhere;
+  }
+  .floor-win .floor-more-btn[data-testid="floor-moving-more"] {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 6px 8px;
   }
   .floor-mini-bar {
     width: 100%;
@@ -2605,7 +2623,12 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-map { padding: 10px 12px; gap: 8px; max-height: clamp(200px, 24vh, 320px); }
   .floor-map-grid:not(.is-dense) .floor-tile { padding: 10px 12px; gap: 6px; }
   .floor-map-grid.is-dense .floor-tile { padding: 6px 9px; gap: 3px; }
-  .floor-map-grid.is-ultra .floor-tile { padding: 4px 8px; min-height: 34px; }
+  .floor-map-grid.is-ultra .floor-tile { padding: 5px 8px; min-height: 40px; }
+  .floor-tile-status,
+  .floor-map-grid.is-ultra .floor-tile-bot.is-ultra-ratio .floor-tile-status {
+    font-size: 12px;
+    line-height: 1.2;
+  }
   .floor-mini-bar { width: 58px; height: 7px; }
   .floor-station:not(.is-compact) { padding: 14px 20px; gap: 9px; }
   .floor-station.is-compact { flex: 0 0 44px; height: 44px; }

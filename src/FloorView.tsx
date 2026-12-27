@@ -522,7 +522,7 @@ export function FloorView({
   const [unblockExpanded, setUnblockExpanded] = useState(false);
   const [dismissTick, setDismissTick] = useState(0);
   const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
-  const [lastDismissed, setLastDismissed] = useState<{ dismissId: string; title: string; scrollTop: number } | null>(null);
+  const [lastDismissed, setLastDismissed] = useState<{ dismissId: string; ubKey: string; title: string; scrollTop: number } | null>(null);
   const undoTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
@@ -733,11 +733,11 @@ export function FloorView({
     setFeedOpen(o => !o);
   };
 
-  const handleDismissUnblock = (dismissId: string, dismissSignature: string, title: string, rowIdx: number, fromDrawer: boolean) => {
+  const handleDismissUnblock = (dismissId: string, dismissSignature: string, ubKey: string, title: string, rowIdx: number, fromDrawer: boolean) => {
     const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
     const res = dismissLocal(dismissId, dismissSignature);
     if (!res.persisted) setSessionOnlyDismissNotice(true);
-    setLastDismissed({ dismissId, title, scrollTop: savedScrollTop });
+    setLastDismissed({ dismissId, ubKey, title, scrollTop: savedScrollTop });
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     undoTimerRef.current = window.setTimeout(() => {
       undoTimerRef.current = null;
@@ -771,7 +771,7 @@ export function FloorView({
 
   const handleUndoDismiss = () => {
     if (!lastDismissed) return;
-    const { dismissId, scrollTop } = lastDismissed;
+    const { dismissId, ubKey, scrollTop } = lastDismissed;
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
@@ -779,13 +779,24 @@ export function FloorView({
     setLastDismissed(null);
     undismissLocal([dismissId]);
     setDismissTick(t => t + 1);
-    const restoreScroll = () => {
+    const restoreAfterUndo = () => {
       if (workScrollRef.current) workScrollRef.current.scrollTop = scrollTop;
+      const root = sectionRef.current;
+      if (!root?.isConnected) return;
+      const esc = (v: string) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&");
+      const dismissBtn = root.querySelector<HTMLElement>(`[data-testid="floor-dismiss-${esc(ubKey)}"]`);
+      if (dismissBtn) {
+        dismissBtn.focus();
+        return;
+      }
+      const moreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-more"]');
+      moreBtn?.focus();
     };
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => window.requestAnimationFrame(restoreScroll));
+      window.requestAnimationFrame(() => window.requestAnimationFrame(restoreAfterUndo));
     } else {
-      restoreScroll();
+      restoreAfterUndo();
     }
   };
 
@@ -862,16 +873,18 @@ export function FloorView({
     ? `Project map · ${linkedTileCount} ${linkedTileCount === 1 ? "feature" : "features"} + Unmapped`
     : `Project map · ${model.counts.total} ${model.counts.total === 1 ? "feature" : "features"}`;
 
-  // Unblock first: never hide real owner questions behind "+N more"; cap only non-question rows.
+  // Unblock first: follow model.unblock order so failed/stalled rows stay visible ahead of the 6th question.
+  // When no failed/stalled rows exist, never hide real owner questions behind "+N more".
   const isOwnerQuestion = (ub: FloorUnblockItem) => ub.kind === "needs-you" || ub.kind === "waiting";
+  const hasUrgentUb = model.unblock.some(ub => ub.kind === "failed" || ub.kind === "stalled");
   const questionUnblock = model.unblock.filter(isOwnerQuestion);
   const otherUnblock = model.unblock.filter(ub => !isOwnerQuestion(ub));
-  const otherCap = unblockExpanded || model.unblock.length <= 5
-    ? otherUnblock.length
-    : Math.max(0, 4 - questionUnblock.length);
-  const visibleOtherUnblock = otherUnblock.slice(0, otherCap);
-  const visibleUnblock = [...questionUnblock, ...visibleOtherUnblock];
-  const hiddenUnblockCount = Math.max(0, otherUnblock.length - visibleOtherUnblock.length);
+  const visibleUnblock = unblockExpanded || model.unblock.length <= 5
+    ? model.unblock
+    : hasUrgentUb
+      ? model.unblock.slice(0, 5)
+      : [...questionUnblock, ...otherUnblock.slice(0, Math.max(0, 4 - questionUnblock.length))];
+  const hiddenUnblockCount = Math.max(0, model.unblock.length - visibleUnblock.length);
 
   // Moving now fit calculation (never half-cut; overflowing cards collapse to 1 row).
   // Use the stable column container height (not the shrink-wrapped stations box) to prevent resize oscillation.
@@ -1444,7 +1457,7 @@ export function FloorView({
                                     aria-label={`Dismiss ${ub.title}`}
                                     onClick={e => {
                                       e.stopPropagation();
-                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ub.title, ubIdx, false);
+                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ub.key, ub.title, ubIdx, false);
                                     }}
                                   >
                                     Dismiss
@@ -1496,6 +1509,15 @@ export function FloorView({
                           const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
 
                           if (isCompact) {
+                            const countText = card.stepRatio ?? card.stepText ?? card.pillLabel;
+                            const showFeat = Boolean(
+                              card.stepRatio
+                              && card.featureTitle
+                              && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
+                            );
+                            const compactMeta = [card.checkLoopLabel, countText, showFeat ? card.featureTitle : null]
+                              .filter(Boolean)
+                              .join(" · ");
                             return (
                               <div
                                 key={card.key}
@@ -1515,8 +1537,8 @@ export function FloorView({
                                 }}
                               >
                                 <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
-                                <span className="floor-st-compact-step" title={[card.checkLoopLabel, card.stepRatio ?? card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}>
-                                  {[card.checkLoopLabel, card.stepRatio ?? card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}
+                                <span className="floor-st-compact-step" title={compactMeta}>
+                                  {compactMeta}
                                 </span>
                                 <span className="floor-st-right">
                                   {lastActiveText && (
@@ -1587,24 +1609,40 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText) && (
+                              {(card.workerLabel || card.stepText) && (() => {
+                                const showFeat = Boolean(
+                                  card.stepRatio
+                                  && card.featureTitle
+                                  && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
+                                );
+                                const stepWithFeat = card.stepText && showFeat
+                                  ? `${card.stepText} · ${card.featureTitle}`
+                                  : card.stepText;
+                                return (
                                 <div className="floor-st-meta">
                                   <span className="floor-st-meta-left">
                                     {card.workerLabel && (
                                       <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
                                     )}
                                   </span>
-                                  {card.stepText && <span className="floor-st-step" title={card.stepText}>{card.stepText}</span>}
+                                  {stepWithFeat && <span className="floor-st-step" title={stepWithFeat}>{stepWithFeat}</span>}
                                 </div>
-                              )}
+                                );
+                              })()}
 
                               <ChunkStrip chunks={card.chunks} title={card.chunksTitle} />
+
+                              {card.stalled && !showPieces && card.reason && (
+                                <div className="floor-st-reason" data-testid="floor-st-reason" title={card.reason}>
+                                  {card.reason}
+                                </div>
+                              )}
 
                               {showPieces && (
                                 <div className="floor-st-pieces">
                                   {card.pieces.slice(0, isSolo ? 9 : 4).map((p, i) => (
                                     <span key={p.key} className={`floor-st-piece state-${p.state}`} title={p.title}>
-                                      {`${i + 1}. ${p.title}`}
+                                      {card.pieces.length > 4 ? p.title : `${i + 1}. ${p.title}`}
                                     </span>
                                   ))}
                                 </div>
@@ -1654,7 +1692,12 @@ export function FloorView({
                             </div>
                           );
                         })}
-                        {hiddenMovingCount > 0 && (
+                        {hiddenMovingCount > 0 && (() => {
+                          const firstRatio = model.moving.find(c => c.stepRatio)?.stepRatio ?? null;
+                          const phoneCollapsedLabel = firstRatio
+                            ? `Show ${model.moving.length} active · ${firstRatio}`
+                            : `Show ${model.moving.length} active`;
+                          return (
                           <button
                             type="button"
                             className="floor-more-btn"
@@ -1662,10 +1705,11 @@ export function FloorView({
                             onClick={() => (isPhone ? setPhoneMovingExpanded(true) : openListDrawer("moving"))}
                           >
                             {isPhone
-                              ? (visibleMoving.length === 0 ? `Show ${model.moving.length} active` : `+${hiddenMovingCount} more active`)
+                              ? (visibleMoving.length === 0 ? phoneCollapsedLabel : `+${hiddenMovingCount} more active`)
                               : `+${hiddenMovingCount} more moving`}
                           </button>
-                        )}
+                          );
+                        })()}
                         {isPhone && phoneMovingExpanded && model.moving.length > 0 && (
                           <button
                             type="button"
@@ -2176,7 +2220,7 @@ export function FloorView({
                   data-testid="floor-insp-dismiss"
                   onClick={() => {
                     const idx = model.unblock.findIndex(u => u.key === inspector.key);
-                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, inspector.title, idx >= 0 ? idx : 0, true);
+                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, inspector.key, inspector.title, idx >= 0 ? idx : 0, true);
                   }}
                 >
                   Dismiss
