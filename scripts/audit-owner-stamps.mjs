@@ -773,7 +773,7 @@ export function scriptableTurnsBucket(dir, { since, until } = {}) {
         continue;
       }
       if (!cur) continue;
-      if (e.type === 'usage') cur.tokens += (Number(e.inputTokens) || 0) + (Number(e.outputTokens) || 0);
+      if (e.type === 'usage' && e.windowOnly !== true) cur.tokens += (Number(e.inputTokens) || 0) + (Number(e.outputTokens) || 0);
       else if (e.type === 'tool' && e.phase === 'call') cur.tools.push(toolVerb(e));
       else if (e.type === 'output' && typeof e.text === 'string') { cur.out += e.text.length; if (SHORT_LINE.test(e.text.trim())) cur.shortOut = true; }
     }
