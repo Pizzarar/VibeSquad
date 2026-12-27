@@ -971,25 +971,64 @@ export function ConferenceChanges({
 
   function discardPreservedChanges() {
     const activeRoomId = roomIdRef.current;
-    if ((roomConflictDrafts.get(activeRoomId)?.size ?? 0) === 0) return;
-    for (const timer of timersRef.current.values()) clearTimeout(timer);
-    timersRef.current.clear();
-    debouncedPatchesRef.current.clear();
-    dirtyPatchesRef.current.clear();
-    clearRoomConflictDrafts(activeRoomId);
-    setConflictDrafts([]);
-    failedKeysRef.current.clear();
-    failedPatchesRef.current.clear();
+    const drafts = roomConflictDrafts.get(activeRoomId);
+    if (!drafts || drafts.size === 0) return;
+    const discardedKeys = Array.from(drafts.keys());
     const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
-    for (const [key, seq] of seqMap.entries()) {
-      seqMap.set(key, seq + 1);
-    }
     const serverMarks = normalizeServerMarks(changesRef.current?.marks);
-    setMarksSynced(serverMarks);
-    seedSentValues(serverMarks);
-    setSaveState("idle");
-    setSaveError("");
+    let nextMarks = marksRef.current;
+
+    for (const fieldKey of discardedKeys) {
+      const timer = timersRef.current.get(fieldKey);
+      if (timer) {
+        clearTimeout(timer);
+        timersRef.current.delete(fieldKey);
+      }
+      debouncedPatchesRef.current.delete(fieldKey);
+      dirtyPatchesRef.current.delete(fieldKey);
+      failedKeysRef.current.delete(fieldKey);
+      failedPatchesRef.current.delete(fieldKey);
+      deleteRoomConflictDraft(activeRoomId, fieldKey);
+      if (seqMap.has(fieldKey)) {
+        seqMap.set(fieldKey, (seqMap.get(fieldKey) ?? 0) + 1);
+      }
+
+      const revertPatch = buildPatchForFieldKey(fieldKey, serverMarks);
+      if (revertPatch) {
+        nextMarks = applyMarkPatch(nextMarks, revertPatch);
+      }
+      if (fieldKey === "room-note") {
+        lastSentValuesRef.current.set("room-note", serverMarks.roomNote ?? "");
+      } else if (fieldKey.startsWith("card-note:")) {
+        const cardId = fieldKey.slice("card-note:".length);
+        if (Object.prototype.hasOwnProperty.call(serverMarks.cards, cardId)) {
+          lastSentValuesRef.current.set(fieldKey, serverMarks.cards[cardId]?.note ?? "");
+        } else {
+          lastSentValuesRef.current.delete(fieldKey);
+        }
+      } else if (fieldKey.startsWith("q-answer:")) {
+        const questionId = fieldKey.slice("q-answer:".length);
+        if (Object.prototype.hasOwnProperty.call(serverMarks.questions, questionId)) {
+          lastSentValuesRef.current.set(fieldKey, serverMarks.questions[questionId]?.answer ?? "");
+        } else {
+          lastSentValuesRef.current.delete(fieldKey);
+        }
+      }
+    }
+
+    setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
+    setMarksSynced(nextMarks);
+    if (failedKeysRef.current.size > 0) {
+      setSaveState("error");
+      setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
+    } else if (inFlightSaveCountRef.current > 0 || timersRef.current.size > 0) {
+      setSaveState("saving");
+      setSaveError("");
+    } else {
+      setSaveState("idle");
+      setSaveError("");
+    }
   }
 
   const latestRound = room.rounds.at(-1);

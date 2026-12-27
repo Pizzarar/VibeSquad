@@ -2569,3 +2569,230 @@ test("Conf72 M1: leading indentation on line 1 is preserved in scanMarkdownSecti
     }
   }
 });
+
+test("Conf76 M1: ## Proposal and ## Proposals headings are excluded from Today baseline", () => {
+  const room = {
+    title: "Proposal Headings",
+    lineup,
+    slate: [
+      "## Existing material",
+      "The bunker door starts rusted shut.",
+      "",
+      "## Proposal",
+      "Open the bunker door on day one.",
+      "",
+      "## Proposals",
+      "Replace the ladder with a lift.",
+      "",
+      "## Proposal: Camp schedule",
+      "Keep campfires lit all night.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const corpus = buildTodayBaselineCorpus(room, packet);
+  assert.ok(corpus.includes("The bunker door starts rusted shut."));
+  assert.ok(!corpus.includes("Open the bunker door on day one."));
+  assert.ok(!corpus.includes("Replace the ladder with a lift."));
+  assert.ok(!corpus.includes("Keep campfires lit all night."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Bunker",
+        title: "Real baseline",
+        today: "The bunker door starts rusted shut.",
+        todayQuote: "The bunker door starts rusted shut.",
+        change: "Oil the hinges.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Singular Proposal heading rejected",
+        today: "Open the bunker door on day one.",
+        todayQuote: "Open the bunker door on day one.",
+        change: "Open on day one.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Bunker",
+        title: "Plural Proposals heading rejected",
+        today: "Replace the ladder with a lift.",
+        todayQuote: "Replace the ladder with a lift.",
+        change: "Add a lift.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Proposal colon heading rejected",
+        today: "Keep campfires lit all night.",
+        todayQuote: "Keep campfires lit all night.",
+        change: "Lit all night.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+  assert.equal(parsed.cards[0].today, "The bunker door starts rusted shut.");
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[3].today, "Not stated");
+});
+
+test("Conf76 M2: unfold soft Markdown line breaks within paragraphs while preserving real boundaries", () => {
+  const room = {
+    title: "Soft Break Unfolding",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d1",
+        name: "camp-notes.md",
+        enabled: true,
+        text: [
+          "The camp is open",
+          "only during drills.",
+          "",
+          "The tunnel stays sealed",
+          "until power returns.",
+          "",
+          "Hard break line one  ",
+          "Hard break line two.",
+          "",
+          "Backslash break line one\\",
+          "Backslash break line two.",
+          "",
+          "- First bullet line",
+          "- Second bullet line.",
+          "",
+          "Blank line before",
+          "",
+          "Blank line after.",
+          "",
+          "Heading follows",
+          "# Subheading",
+          "Body after heading.",
+          "",
+          "Quote follows",
+          "> Quoted note.",
+          "",
+          "Table follows",
+          "| Col A | Col B |",
+          "",
+          "```",
+          "Code line one",
+          "Code line two",
+          "```",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Stripped qualifier across soft wrap rejected",
+        today: "The camp is open",
+        todayQuote: "The camp is open",
+        change: "Keep camp open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Full soft-wrapped sentence accepted",
+        today: "The camp is open only during drills.",
+        todayQuote: "The camp is open only during drills.",
+        change: "Keep camp open permanently.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Tunnel",
+        title: "Full soft-wrapped tunnel quote accepted",
+        today: "The tunnel stays sealed until power returns.",
+        todayQuote: "The tunnel stays sealed until power returns.",
+        change: "Add a manual release.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Two-space hard break stays boundary",
+        today: "Hard break line one",
+        todayQuote: "Hard break line one",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Backslash hard break stays boundary",
+        today: "Backslash break line one\\",
+        todayQuote: "Backslash break line one\\",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "List item stays boundary",
+        today: "First bullet line",
+        todayQuote: "First bullet line",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Blank line stays boundary",
+        today: "Blank line before",
+        todayQuote: "Blank line before",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Heading line stays boundary",
+        today: "Heading follows",
+        todayQuote: "Heading follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Blockquote stays boundary",
+        today: "Quote follows",
+        todayQuote: "Quote follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Table row stays boundary",
+        today: "Table follows",
+        todayQuote: "Table follows",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Format",
+        title: "Fenced code lines stay boundary",
+        today: "Code line one",
+        todayQuote: "Code line one",
+        change: "Adjust.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "The camp is open only during drills.");
+  assert.equal(parsed.cards[1].todayQuote, "The camp is open only during drills.");
+  assert.equal(parsed.cards[2].today, "The tunnel stays sealed until power returns.");
+  assert.equal(parsed.cards[3].today, "Hard break line one");
+  assert.equal(parsed.cards[4].today, "Backslash break line one\\");
+  assert.equal(parsed.cards[5].today, "First bullet line");
+  assert.equal(parsed.cards[6].today, "Blank line before");
+  assert.equal(parsed.cards[7].today, "Heading follows");
+  assert.equal(parsed.cards[8].today, "Quote follows");
+  assert.equal(parsed.cards[9].today, "Table follows");
+  assert.equal(parsed.cards[10].today, "Code line one");
+});

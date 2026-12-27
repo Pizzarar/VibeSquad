@@ -3433,3 +3433,90 @@ test("Conf72 H1: preserve unsaved room note and orphaned card note when Retry ap
     await ctxB.close();
   }
 });
+
+test("Conf76 H1: Discard clears only conflict banner drafts and preserves separate failed room note", { timeout: 60_000 }, async () => {
+  let serverMarks = { cards: {}, questions: {} };
+  const patches = [];
+  let failRoomNoteOnce = true;
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeFallbackChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && req.method() === "POST") {
+        return route.fulfill({ json: { ok: true, changes: { ...makeModelChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patches.push(body);
+        if (body.cardId === "slate-1") {
+          return route.fulfill({ status: 503, json: { ok: false, error: "Card service busy" } });
+        }
+        if ("roomNote" in body && failRoomNoteOnce) {
+          failRoomNoteOnce = false;
+          return route.fulfill({ status: 503, json: { ok: false, error: "Room note save failed" } });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-fallback").waitFor();
+
+    // 1. Fail a fallback card note, then Retry so the regenerated cards show the orphaned draft in the banner.
+    const slateNote = page.locator('[data-card-id="slate-1"]').getByTestId("conf-card-note");
+    await slateNote.fill("orphaned draft to discard");
+    await slateNote.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Save failed:"));
+
+    await page.getByTestId("conf-changes-retry").click();
+    await page.locator('[data-card-id="card-camp"]').waitFor();
+    assert.match(await page.getByTestId("conf-changes-orphaned-drafts").textContent(), /orphaned draft to discard/);
+
+    // 2. Type a separate room note whose PATCH returns 503.
+    const roomNote = page.getByTestId("conf-changes-room-note");
+    await roomNote.fill("keep my failed room note");
+    await roomNote.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Save failed: Room note save failed"));
+
+    // 3. Click Discard on the conflict banner: clears banner + orphaned draft, keeps failed room note & error state.
+    await page.getByTestId("conf-changes-discard-preserved").click();
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-orphaned-drafts").count(), 0);
+    assert.equal(await roomNote.inputValue(), "keep my failed room note");
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Save failed: Room note save failed/);
+
+    // 4. Retrying/blurring the room note persists on 200.
+    const patchesBeforeRetry = patches.length;
+    await roomNote.focus();
+    await roomNote.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(patches.length, patchesBeforeRetry + 1);
+    assert.equal(serverMarks.roomNote, "keep my failed room note");
+    assert.equal(await roomNote.inputValue(), "keep my failed room note");
+  } finally {
+    await ctx.close();
+  }
+});

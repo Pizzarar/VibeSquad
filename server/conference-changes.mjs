@@ -475,14 +475,69 @@ function normQuote(value, maxLen = MAX_FIELD_LEN) {
     .trim();
 }
 
+const BLOCK_LINE_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*•](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|\|)/;
+const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const TABLE_ROW_START_RE = /^[ ]{0,3}\|/;
+const HARD_BREAK_END_RE = /(?:[ ]{2,}|(?<!\\)(?:\\\\)*\\)$/;
+
 function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
-  return plainText(String(value ?? ""), maxLen)
+  const cleaned = plainText(String(value ?? ""), maxLen)
     .toLowerCase()
     .replace(/[“”„‟]/g, '"')
-    .replace(/[’‘]/g, "'")
-    .split("\n")
-    .map(line => line.replace(/[ \t]+/g, " ").trim())
-    .join("\n");
+    .replace(/[’‘]/g, "'");
+  const lines = cleaned.split("\n");
+  const out = [];
+  let fence = null;
+  let prevRaw = "";
+  let prevCanContinue = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.replace(/[ \t]+/g, " ").trim();
+    if (fence) {
+      out.push(trimmed);
+      if (isFenceClose(rawLine, fence)) fence = null;
+      prevRaw = rawLine;
+      prevCanContinue = false;
+      continue;
+    }
+
+    if (isFenceBoundary(rawLine)) {
+      const m = FENCE_OPEN_RE.exec(rawLine);
+      fence = { char: m[1][0], len: m[1].length };
+      out.push(trimmed);
+      prevRaw = rawLine;
+      prevCanContinue = false;
+      continue;
+    }
+
+    const isBlockStart =
+      Boolean(parseAtxHeading(rawLine))
+      || SETEXT_UNDERLINE_RE.test(rawLine)
+      || THEMATIC_BREAK_RE.test(rawLine)
+      || BLOCK_LINE_START_RE.test(rawLine);
+
+    if (
+      prevCanContinue
+      && trimmed !== ""
+      && !isBlockStart
+      && !HARD_BREAK_END_RE.test(prevRaw)
+    ) {
+      out[out.length - 1] = `${out[out.length - 1]} ${trimmed}`;
+    } else {
+      out.push(trimmed);
+    }
+
+    const prevPreventsContinue =
+      trimmed === ""
+      || Boolean(parseAtxHeading(rawLine))
+      || SETEXT_UNDERLINE_RE.test(rawLine)
+      || THEMATIC_BREAK_RE.test(rawLine)
+      || TABLE_ROW_START_RE.test(rawLine);
+    prevRaw = rawLine;
+    prevCanContinue = !prevPreventsContinue;
+  }
+
+  return out.join("\n");
 }
 
 function hasCompleteStatementMatch(packetNorm, qNorm) {
@@ -536,7 +591,7 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   return { today: quote, todayQuote: quote };
 }
 
-const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions?|recommendations?|plan|next steps|where (?:the )?(?:seats|models) (?:agree|disagree)|open questions?|^\s*(?:final\s+)?slate\s*(?:\([^)]*\))?\s*$/i;
+const PROPOSAL_HEADING_RE = /proposed|\bproposals?\b|what would change|changes|decisions?|recommendations?|plan|next steps|where (?:the )?(?:seats|models) (?:agree|disagree)|open questions?|^\s*(?:final\s+)?slate\s*(?:\([^)]*\))?\s*$/i;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
 const INDENTED_CODE_LINE_RE = /^(?:[ ]{4}|[ ]{0,3}\t)/;
