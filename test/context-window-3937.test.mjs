@@ -531,3 +531,56 @@ test("Bug887 M1: Claude keeps reported window on second turn when modelUsage mat
   runner.shutdown?.();
   await tick(20);
 });
+
+test("Bug890 H1: native Claude never relabels previous turn tokens on a later error result with a new model", async () => {
+  const home = tmp();
+  let turn = 0;
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", () => {
+      turn += 1;
+      if (turn === 1) {
+        child.push({ type: "assistant", message: { usage: { input_tokens: 21_000, output_tokens: 1_000 }, content: [{ type: "text", text: "opus" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, modelUsage: { "claude-opus-5-6": { contextWindow: 200_000 } } });
+      } else {
+        child.push({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom"], modelUsage: { "claude-sonnet-5-5": { contextWindow: 1_000_000 } } });
+      }
+    });
+    return child;
+  };
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "claude", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "turn 1");
+  await tick(60);
+  assert.equal(runner.status(id).usage.model, "claude-opus-5-6");
+  assert.equal(runner.status(id).usage.contextTokens, 22_000);
+  assert.equal(runner.status(id).usage.contextMax, 200_000);
+
+  runner.send(id, "turn 2");
+  await tick(60);
+
+  const stRunner = runner.status(id);
+  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(stRunner.usage.model, "claude-opus-5-6");
+  assert.equal(stRunner.usage.contextTokens, 22_000);
+  assert.equal(stRunner.usage.contextMax, 200_000);
+  assert.equal(stRoster.usage.model, "claude-opus-5-6");
+  assert.equal(stRoster.usage.contextTokens, 22_000);
+  assert.equal(stRoster.usage.contextMax, 200_000);
+  const agent = rosterAgent(id, stRoster.created.model, stRoster, "claude");
+  assert.equal(agent.lastUsage.model, "claude-opus-5-6");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 22_000);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 200_000);
+
+  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(logEvents.filter((e) => e.type === "usage" && e.model === "claude-sonnet-5-5").length, 0);
+
+  runner.shutdown?.();
+  await tick(20);
+});

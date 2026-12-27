@@ -370,13 +370,14 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         // only inside a turn, while a system/init (sent first in a turn) could also come from a bare start and never close.
         if (pending === 0 && !stopped && (m.type === 'assistant' || m.type === 'user')) {
           pending = 1;
+          lastTokens = null;
           emit('status', { status: 'running' });
         }
         if (m.type === 'system' && m.subtype === 'init') {
           const nextModel = nonEmptyModel(m.model);
           if (nextModel) {
             if (ctxMax && !ctxMaxMatches(nextModel)) ctxMax = null;
-            if (sessionModel && normModel(nextModel) !== normModel(sessionModel)) lastTokens = null;
+            if (lastTokens && (!sessionModel || normModel(nextModel) !== normModel(sessionModel))) lastTokens = null;
             sessionModel = nextModel;
           }
           emit('session', { sessionId: m.session_id, model: m.model });
@@ -462,10 +463,11 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
                 outputTokens: lastTokens.outputTokens,
                 windowOnly: true,
               };
-              lastTokens = { ...lastTokens, model: emitted.model, contextMax: emitted.contextMax };
               emit('usage', emitted);
             }
           }
+          // Scope lastTokens strictly to the turn whose result just landed.
+          lastTokens = null;
           // A message steered into a prior turn can run as its own turn after /compact is sent, emitting a
           // non-error `result` before the CLI compacts (rn-84a14479329b, rn-138a276b6966). Keep /compact's turn
           // open (pending=1, status=running, slashTurn=true) until compact_boundary + its result, an explicit
@@ -562,6 +564,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (interrupted || pending === 0) {
             pending++;
             interrupted = false;
+            lastTokens = null;
           }
           if (typeof text === 'string' && COMPACT_CMD_RE.test(text)) startCompactHold();
           emit('status', { status: 'running' });
