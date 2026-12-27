@@ -824,8 +824,11 @@ test("Solid627 H3: state overflow fails closed on subsequent mktemp -d and dir c
   assert.match(checkSafe(`${prefixOverflow}; bash -c 'mktemp -d'`) ?? "", /VibeSquad internal state/);
   assert.match(checkSafe(`${prefixOverflow}; echo $(mktemp -d)`) ?? "", /VibeSquad internal state/);
 
-  // Overflow followed by mkdir / git clone / cp -r inside repo also fails closed (cannot prove VIBESQUAD_HOME wasn't dropped)
-  assert.match(checkSafe(`${prefixOverflow}; mkdir sub`) ?? "", /VibeSquad internal state/);
+  // VIBESQUAD_HOME overflow followed by mkdir inside repo fails closed (cannot prove VIBESQUAD_HOME wasn't dropped)
+  const vsHomeOverflow = Array.from({ length: 17 }, (_, i) => `false && export VIBESQUAD_HOME=/unused/${i}`).join("; ");
+  assert.match(checkSafe(`${vsHomeOverflow}; mkdir sub`) ?? "", /VibeSquad internal state/);
+  // TMPDIR-only overflow does not affect cwd-relative mkdir sub (M2 per-field overflow tracking)
+  assert.equal(checkSafe(`${prefixOverflow}; mkdir sub`), null);
 
   // Ordinary commands after overflow that do NOT create dirs (echo, non-d mktemp, dry-run, help) remain allowed
   assert.equal(checkSafe(`${prefixOverflow}; echo ok`), null);
@@ -889,11 +892,9 @@ test("Solid630 M1: overflow allows fixed literal absolute destinations while sti
     `${tmpOverflow}; mktemp -d --tmpdir= foo.XXXXXX`,
     `${tmpOverflow}; mktemp -d -p '' foo.XXXXXX`,
     `${tmpOverflow}; mktemp -d -p "$TMPDIR" foo.XXXXXX`,
-    `${tmpOverflow}; mktemp -d -p rel foo.XXXXXX`,
-    `${tmpOverflow}; mktemp -d foo.XXXXXX`,
-    `${tmpOverflow}; mktemp -d sub/foo.XXXXXX`,
+    `${cwdOverflow}; mktemp -d -p rel foo.XXXXXX`,
+    `${cwdOverflow}; mktemp -d foo.XXXXXX`,
     `${cwdOverflow}; mktemp -d sub/foo.XXXXXX`,
-    `${tmpOverflow}; mktemp -d --suffix="$SFX" /tmp/vs-guard-review.XXXXXX`,
     `${tmpOverflow}; mktemp -d /tmp/$(echo x).XXXXXX`,
     `${tmpOverflow}; TMPDIR="$TMPDIR" mktemp -d`,
     `${tmpOverflow}; bash -c "mktemp -d $TMPDIR/x.XXXXXX"`,
@@ -924,15 +925,88 @@ test("Solid630 M1: overflow allows fixed literal absolute destinations while sti
   for (const cmd of [
     `${managedTmpOverflow}; mkdir "$TMPDIR/sub"`,
     `${managedCwdOverflow}; mkdir sub`,
-    `${managedTmpOverflow}; git clone https://example.test/o/r.git`,
-    `${managedTmpOverflow}; git clone https://example.test/o/r.git dest`,
-    `${managedTmpOverflow}; git -C rel clone https://example.test/o/r.git dest`,
+    `${managedCwdOverflow}; git clone https://example.test/o/r.git`,
+    `${managedCwdOverflow}; git clone https://example.test/o/r.git dest`,
+    `${managedCwdOverflow}; git -C rel clone https://example.test/o/r.git dest`,
     `${managedTmpOverflow}; git -C "$TMPDIR" clone https://example.test/o/r.git dest`,
-    `${managedTmpOverflow}; cp -r src ${fw(managedOk)}`,
-    `${managedTmpOverflow}; cp -r src dest`,
-    `${managedTmpOverflow}; new-item -ItemType Directory -Path rel`,
+    `${managedCwdOverflow}; cp -r src ${fw(managedOk)}`,
+    `${managedCwdOverflow}; cp -r src dest`,
+    `${managedCwdOverflow}; new-item -ItemType Directory -Path rel`,
     `${managedTmpOverflow}; new-item -ItemType Directory -Path "$TMPDIR/ni"`,
   ]) {
     assert.match(checkManaged(cmd) ?? "", /could not be checked safely/, cmd);
   }
+});
+
+test("Solid632 M1/M2: safe --suffix after overflow and per-field overflow tracking", () => {
+  const sHome = join(root, "h632-m1-m2");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-632");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const safeEnv = { HOME: sHome, TMPDIR: safeTmp, SFX: ".log", VS_AGENT_ID: "rn-632" };
+  const unsetEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-632" };
+  const checkMktemp = (command, { cwd = repo, env = safeEnv } = {}) => mktempStateRefusal(command, { cwd, env });
+  const checkSafe = (command, { cwd = repo, env = safeEnv } = {}) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env });
+
+  const tmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+  const cwdOverflow = Array.from({ length: 17 }, (_, i) => `false && cd /unused/${i}`).join("; ");
+  const vsHomeOverflow = Array.from({ length: 17 }, (_, i) => `false && export VIBESQUAD_HOME=/unused/${i}`).join("; ");
+
+  // M1: --suffix="$SFX" with a fixed absolute template is allowed after overflow (SFX set or unset)
+  for (const cmd of [
+    `${tmpOverflow}; mktemp -d /tmp/vs-guard-review.XXXXXX --suffix="$SFX"`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" /tmp/vs-guard-review.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --suffix "$SFX" /tmp/vs-guard-review.XXXXXX`,
+    `${cwdOverflow}; mktemp -d /tmp/vs-guard-review.XXXXXX --suffix="$SFX"`,
+  ]) {
+    assert.equal(checkMktemp(cmd, { env: safeEnv }), null, cmd);
+    assert.equal(checkMktemp(cmd, { env: unsetEnv }), null, cmd);
+  }
+  // M1: --suffix="$SFX" does NOT weaken refusal when template or -p/--tmpdir is dynamic, relative, or implicit TMPDIR
+  for (const cmd of [
+    `${tmpOverflow}; mktemp -d --suffix="$SFX"`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" "$TMPDIR/x.XXXXXX"`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" -p "$TMPDIR" foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" --tmpdir="$TMPDIR" foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --suffix="$SFX" -t foo.XXXXXX`,
+    `${cwdOverflow}; mktemp -d --suffix="$SFX" foo.XXXXXX`,
+    `${tmpOverflow}; mktemp -d --suffix $SFX /tmp/vs-guard-review.XXXXXX`,
+  ]) {
+    assert.match(checkMktemp(cmd, { env: unsetEnv }) ?? "", /could not be checked safely/, cmd);
+  }
+  // M1: inner command substitution in --suffix is still checked
+  assert.match(checkMktemp(`${tmpOverflow}; mktemp -d --suffix="$(mktemp -d)" /tmp/vs-guard-review.XXXXXX`) ?? "", /could not be checked safely/);
+  // M1: fixed absolute template inside ~/.vibesquad with --suffix="$SFX" is still refused as internal state
+  assert.match(checkMktemp(`${tmpOverflow}; mktemp -d ~/.vibesquad/x.XXXXXX --suffix="$SFX"`) ?? "", /VibeSquad internal state/);
+
+  // M2: unconditional TMPDIR assignment clears TMPDIR overflow
+  assert.equal(checkMktemp(`${tmpOverflow}; export TMPDIR=/tmp; mktemp -d`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; TMPDIR=/tmp; mktemp -d`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; export TMPDIR=${fw(safeTmp)}; mktemp -d`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; unset TMPDIR; mktemp -d`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; export TMPDIR=/tmp; echo $(mktemp -d)`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; bash -c 'export TMPDIR=/tmp; mktemp -d'`), null);
+  assert.equal(checkMktemp(`${tmpOverflow}; export TMPDIR=/tmp && mktemp -d`), null);
+  // M2: without clearing TMPDIR, or if clearing is conditional, TMPDIR overflow still refuses
+  assert.match(checkMktemp(`${tmpOverflow}; mktemp -d`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${tmpOverflow}; false && export TMPDIR=/tmp; mktemp -d`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${tmpOverflow}; export TMPDIR="$TMPDIR"; mktemp -d`) ?? "", /could not be checked safely/);
+  // M2: unconditional TMPDIR assignment pointing at ~/.vibesquad still refuses as internal state
+  assert.match(checkMktemp(`${tmpOverflow}; export TMPDIR=${fw(vsDir)}; mktemp -d`) ?? "", /VibeSquad internal state/);
+
+  // M2: unconditional literal cd clears cwd overflow
+  assert.equal(checkMktemp(`${cwdOverflow}; cd /tmp; mktemp -d foo.XXXXXX`), null);
+  assert.equal(checkMktemp(`${cwdOverflow}; cd /tmp && mktemp -d foo.XXXXXX`), null);
+  // M2: without cd /tmp, or if cd is conditional or nonexistent, cwd overflow still refuses
+  assert.match(checkMktemp(`${cwdOverflow}; mktemp -d foo.XXXXXX`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${cwdOverflow}; false && cd /tmp; mktemp -d foo.XXXXXX`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${cwdOverflow}; cd /nonexistent-dir-vs-guard-632; mktemp -d foo.XXXXXX`) ?? "", /could not be checked safely/);
+
+  // M2: orthogonal overflow dimensions do not interfere or mask each other
+  assert.equal(checkMktemp(`${tmpOverflow}; mktemp -d foo.XXXXXX`), null);
+  assert.match(checkMktemp(`${cwdOverflow}; export TMPDIR=/tmp; mktemp -d foo.XXXXXX`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${tmpOverflow}; cd /tmp; mktemp -d`) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(`${vsHomeOverflow}; export TMPDIR=/tmp; mktemp -d`) ?? "", /could not be checked safely/);
+  assert.match(checkSafe(`${vsHomeOverflow}; export TMPDIR=/tmp; mktemp -d /tmp/vs-guard-632.XXXXXX`) ?? "", /could not be checked safely/);
 });

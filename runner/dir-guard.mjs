@@ -8,7 +8,7 @@
 // (agent/review/verdict state). Dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
 // (and a $TMPDIR/$VS_TEST_TMPDIR that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git
 // checkout not under the temp dir.
-import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
@@ -36,6 +36,16 @@ const expandHome = (p, env) => {
   return /^~[\\/]/.test(p) ? path.join(home, p.slice(2)) : p;
 };
 const exists = (p) => { try { statSync(p); return true; } catch { return false; } };
+const isAccessibleDir = (p) => {
+  if (!p) return false;
+  try {
+    if (!statSync(p).isDirectory()) return false;
+    if (process.platform !== 'win32') accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
 const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
 
 const MAX_SYMLINK_HOPS = 40;
@@ -95,8 +105,50 @@ function rawWordHasExpansion(raw, { powershell = false } = {}) {
   return false;
 }
 
-function parseMktempArgs(rawArgs, env) {
+function hasUnquotedExpansion(raw, { powershell = false } = {}) {
+  const s = String(raw ?? '');
+  let q = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q === "'") {
+      if (c === "'") q = '';
+      continue;
+    }
+    if (q === '"') {
+      if (powershell) {
+        if (c === '`' && i + 1 < s.length) { i++; continue; }
+      } else if (c === '\\' && i + 1 < s.length && '$`"\\\n'.includes(s[i + 1])) {
+        i++;
+        continue;
+      }
+      if (c === '"') q = '';
+      continue;
+    }
+    if (powershell) {
+      if (c === '`' && i + 1 < s.length) { i++; continue; }
+    } else if (c === '\\' && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '$' || (!powershell && c === '`')) return true;
+  }
+  return false;
+}
+
+const isSafeMktempSuffixFlag = (w) => w?.text === '--suffix' && w?.raw === '--suffix';
+const isSafeMktempSuffixVal = (w, { powershell = false } = {}) => Boolean(w && !hasUnquotedExpansion(w.raw, { powershell }));
+const isSafeMktempSuffixEq = (w, { powershell = false } = {}) => {
+  const raw = String(w?.raw ?? '');
+  if (!w?.text?.startsWith('--suffix=')) return false;
+  if (raw.startsWith('--suffix=')) return !hasUnquotedExpansion(raw.slice('--suffix='.length), { powershell });
+  if (raw.startsWith('"--suffix=') || raw.startsWith("'--suffix=")) return !hasUnquotedExpansion(raw, { powershell });
+  return false;
+};
+
+function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
   const args = stripRedirs(rawArgs);
+  const nonSuffixArgs = [];
   let isDir = false;
   let skip = false;
   let useTmpFlag = false;
@@ -104,24 +156,43 @@ function parseMktempArgs(rawArgs, env) {
   let tmpdirWord = null;
   let tmpdirDynamic = false;
   let suffix = '';
+  let unsafeSuffixArg = false;
   let literal = false;
   const templates = [];
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     const t = w.text;
-    if (!literal && t === '--') { literal = true; continue; }
+    if (!literal && t === '--') { literal = true; nonSuffixArgs.push(w); continue; }
     if (!literal && (t === '--dry-run' || t === '--help' || t === '--version')) { skip = true; break; }
-    if (!literal && t === '--directory') { isDir = true; continue; }
-    if (!literal && t === '--tmpdir') { hasTmpdirOpt = true; tmpdirDynamic = false; tmpdirWord = null; continue; }
+    if (!literal && t === '--directory') { isDir = true; nonSuffixArgs.push(w); continue; }
+    if (!literal && t === '--tmpdir') { hasTmpdirOpt = true; tmpdirDynamic = false; tmpdirWord = null; nonSuffixArgs.push(w); continue; }
     if (!literal && t.startsWith('--tmpdir=')) {
       hasTmpdirOpt = true;
+      nonSuffixArgs.push(w);
       const rawV = t.slice('--tmpdir='.length);
       const v = w.quoted ? rawV : expandHome(rawV, env);
       if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
       continue;
     }
-    if (!literal && t === '--suffix') { suffix = args[++i]?.text ?? ''; continue; }
-    if (!literal && t.startsWith('--suffix=')) { suffix = t.slice('--suffix='.length); continue; }
+    if (!literal && t === '--suffix') {
+      const val = args[++i];
+      suffix = val?.text ?? '';
+      if (!isSafeMktempSuffixFlag(w) || (val && !isSafeMktempSuffixVal(val, { powershell }))) {
+        unsafeSuffixArg = true;
+        nonSuffixArgs.push(w);
+        if (val) nonSuffixArgs.push(val);
+      }
+      continue;
+    }
+    if (!literal && t.startsWith('--suffix=')) {
+      suffix = t.slice('--suffix='.length);
+      if (!isSafeMktempSuffixEq(w, { powershell })) {
+        unsafeSuffixArg = true;
+        nonSuffixArgs.push(w);
+      }
+      continue;
+    }
+    nonSuffixArgs.push(w);
     if (!literal && /^--/.test(t)) continue;
     if (!literal && t.startsWith('-') && t.length > 1) {
       for (let j = 1; j < t.length; j++) {
@@ -137,6 +208,7 @@ function parseMktempArgs(rawArgs, env) {
             if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
           } else {
             const val = args[++i];
+            if (val) nonSuffixArgs.push(val);
             if (!val || val.dynamic) { tmpdirDynamic = true; tmpdirWord = null; }
             else { tmpdirDynamic = false; tmpdirWord = val.text ? val : null; }
           }
@@ -148,28 +220,43 @@ function parseMktempArgs(rawArgs, env) {
     }
     templates.push(w);
   }
-  return { args, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, templates };
+  return { args, nonSuffixArgs, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, unsafeSuffixArg, templates };
 }
 
-function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdirOverride = false, inlineTmpdirExp = false } = {}) {
-  const parsed = parseMktempArgs(rawArgs, env);
+function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdirOverride = false, inlineTmpdirExp = false, overflow = null, powershell = false } = {}) {
+  const ov = cloneOverflow(overflow);
+  if (!hasOverflow(ov)) return false;
+  const parsed = parseMktempArgs(rawArgs, env, { powershell });
   if (parsed.skip || !parsed.isDir) return false;
-  if (cmdHasExp || parsed.args.some(isWordDynamic)) return true;
-  const inlineTmpdirSafe = () => {
-    if (inlineTmpdirExp || !inlineTmpdirOverride) return false;
-    if (!env.TMPDIR) return process.platform !== 'win32';
-    return path.isAbsolute(msysToWin(env.TMPDIR));
+  if (ov.allEnv || ov.vars.has('VIBESQUAD_HOME')) return true;
+  if (cmdHasExp) return true;
+  if (parsed.nonSuffixArgs.some((w) => wordDependsOnOverflow(w, ov))) return true;
+  const tmpBaseDepends = () => {
+    if (inlineTmpdirOverride) {
+      if (inlineTmpdirExp) return true;
+      if (!env.TMPDIR) return process.platform === 'win32' && (ov.vars.has('TMP') || ov.vars.has('TEMP'));
+      return ov.cwd && !path.isAbsolute(msysToWin(env.TMPDIR));
+    }
+    if (ov.vars.has('TMPDIR')) return true;
+    if (!env.TMPDIR) return process.platform === 'win32' && (ov.vars.has('TMP') || ov.vars.has('TEMP'));
+    return ov.cwd && !path.isAbsolute(msysToWin(env.TMPDIR));
   };
+  if (parsed.unsafeSuffixArg && (tmpBaseDepends() || ov.cwd)) return true;
   if (parsed.useTmpFlag) {
-    return !inlineTmpdirSafe() || (parsed.hasTmpdirOpt && (parsed.tmpdirDynamic || (parsed.tmpdirWord ? !isAbsoluteFixedWord(parsed.tmpdirWord) : false)));
+    return tmpBaseDepends() || (parsed.hasTmpdirOpt && (parsed.tmpdirDynamic || (parsed.tmpdirWord ? (!isAbsoluteFixedWord(parsed.tmpdirWord) && ov.cwd) : false)));
   }
   if (parsed.hasTmpdirOpt) {
     if (parsed.tmpdirDynamic) return true;
-    if (parsed.tmpdirWord) return !isAbsoluteFixedWord(parsed.tmpdirWord);
-    return !inlineTmpdirSafe();
+    if (parsed.tmpdirWord) return !isAbsoluteFixedWord(parsed.tmpdirWord) && ov.cwd;
+    return tmpBaseDepends();
   }
-  if (!parsed.templates.length) return !inlineTmpdirSafe();
-  return !isAbsoluteFixedWord(parsed.templates[0]);
+  if (!parsed.templates.length) return tmpBaseDepends();
+  const tpl = parsed.templates[0];
+  if (isWordDynamic(tpl)) {
+    if (!tpl.text) return tmpBaseDepends() || ov.cwd;
+    return ov.cwd && !path.isAbsolute(msysToWin(tpl.text));
+  }
+  return !isAbsoluteFixedWord(tpl) && ov.cwd;
 }
 
 function defaultTmpBase(env, dir, at) {
@@ -228,19 +315,61 @@ const stateKey = (st) => JSON.stringify([
   st.cwd ?? null,
   ...TRACKED_ENV_KEYS.map((k) => (st.env[k] === undefined ? ['U'] : st.env[k] === null ? ['D'] : ['S', st.env[k]])),
 ]);
+const emptyOverflow = () => ({ vars: new Set(), cwd: false, allEnv: false });
+const hasOverflow = (ov) => Boolean(ov && (ov === true || ov.cwd || ov.allEnv || ov.vars?.size > 0));
+const cloneOverflow = (ov) => {
+  if (!ov) return emptyOverflow();
+  if (ov === true) return { vars: new Set(), cwd: true, allEnv: true };
+  return { vars: new Set(ov.vars), cwd: Boolean(ov.cwd), allEnv: Boolean(ov.allEnv) };
+};
+const mergeOverflow = (...ovs) => {
+  const out = emptyOverflow();
+  for (const ov of ovs) {
+    if (!ov) continue;
+    if (ov === true) { out.cwd = true; out.allEnv = true; continue; }
+    if (ov.cwd) out.cwd = true;
+    if (ov.allEnv) out.allEnv = true;
+    if (ov.vars) for (const k of ov.vars) out.vars.add(k);
+  }
+  return out;
+};
+const wordDependsOnOverflow = (w, ov) => {
+  if (!w || !hasOverflow(ov)) return false;
+  const o = cloneOverflow(ov);
+  if (o.allEnv) return true;
+  if (!isWordDynamic(w)) return false;
+  if (w.subs?.length) return true;
+  const raw = String(w.raw ?? '');
+  if (raw.includes('${!') || raw.includes('$(') || raw.includes('`')) return true;
+  const refs = [];
+  const re = /\$(?:\{([A-Za-z_]\w*)|([A-Za-z_]\w*))/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) refs.push(m[1] || m[2]);
+  if (!refs.length) return true;
+  return refs.some((name) => o.vars.has(name));
+};
+
 function mergeStateSets(...sets) {
   const seen = new Set();
   const states = [];
-  let overflow = false;
+  let overflow = emptyOverflow();
   for (const set of sets) {
     if (!set) continue;
-    if (set.overflow) overflow = true;
+    if (set.overflow) overflow = mergeOverflow(overflow, set.overflow);
     for (const st of set.states) {
       const k = stateKey(st);
       if (seen.has(k)) continue;
       seen.add(k);
       if (states.length >= MAX_TRACKED_ENVS) {
-        overflow = true;
+        const ref = states[0];
+        if (!ref) {
+          overflow = { vars: new Set(), cwd: true, allEnv: true };
+        } else {
+          if (st.cwd !== ref.cwd) overflow.cwd = true;
+          for (const key of TRACKED_ENV_KEYS) {
+            if (st.env[key] !== ref.env[key]) overflow.vars.add(key);
+          }
+        }
         continue;
       }
       states.push(st);
@@ -425,11 +554,11 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
     const rawExp = rawWordHasExpansion(raw, { powershell });
     return tokenize(raw, { env: tokenizeEnv(envObj), powershell }).tokens
       .filter((t) => t.type === 'word')
-      .map((t) => (rawExp ? { ...t, rawExp: true } : t));
+      .map((t) => (rawExp ? { ...t, rawExp: true, raw } : { ...t, raw }));
   };
   const initDir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
-  let succ = { states: [{ env, cwd: initDir }], overflow: Boolean(overflow) };
-  let fail = { states: [], overflow: false };
+  let succ = { states: [{ env, cwd: initDir }], overflow: cloneOverflow(overflow) };
+  let fail = { states: [], overflow: emptyOverflow() };
   let prevOp = null;
   let uncertain = null;
   const markUncertain = (label) => { if (!uncertain) uncertain = label; };
@@ -439,7 +568,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
     const subIn = prevOp === '&&' ? succ : prevOp === '||' ? fail : mergeStateSets(fail, succ);
     stack.push({ prevOp, succ, fail, subIn });
     succ = subIn;
-    fail = { states: [], overflow: false };
+    fail = { states: [], overflow: emptyOverflow() };
     prevOp = null;
   };
   const popSubshell = () => {
@@ -473,8 +602,14 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       : prevOp === '||'
         ? fail
         : mergeStateSets(fail, succ);
+    const inOv = cloneOverflow(inSet.overflow);
+    const inOvAny = hasOverflow(inOv);
+    const allOrVsHome = inOv.allEnv || inOv.vars.has('VIBESQUAD_HOME');
+    const anyDynamicUncertain = (words) => words.some((w) => wordDependsOnOverflow(w, inOv));
     const nextSucc = [];
+    const nextSuccOvs = [];
     const nextFail = [];
+    const nextFailOvs = [];
     const segSeen = new Set();
     const emit = (p) => { if (p && !segSeen.has(p)) { segSeen.add(p); out.push(p); } };
     const add = (p) => { if (p && !exists(p)) emit(p); };
@@ -482,7 +617,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       if (!word.subs?.length) return false;
       if (subDir) {
         for (const sub of word.subs) {
-          const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, env: subEnv, depth: depth + 1, mktemp, overflow: inSet.overflow });
+          const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, env: subEnv, depth: depth + 1, mktemp, overflow: inOv });
           for (const p of subRes.dirs) emit(p);
           if (subRes.uncertain) markUncertain(subRes.uncertain);
         }
@@ -538,17 +673,37 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       let branchEnv = curEnv;
       let branchCwd = curDir;
       let branchCanFail = true;
+      let succOv = cloneOverflow(inOv);
+      let failOv = cloneOverflow(inOv);
       if (!name) {
         if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) {
           branchEnv = segEnv;
           branchCanFail = hasSubs;
+          if (!inOv.allEnv) {
+            const clearedVars = new Set();
+            for (const w of prefixWords) {
+              const m = /^([A-Za-z_]\w*)=/.exec(w.text);
+              if (!m || !TRACKED_ENV_VARS.has(m[1])) continue;
+              if (!isWordDynamic(w)) clearedVars.add(m[1]);
+              else clearedVars.delete(m[1]);
+            }
+            for (const k of clearedVars) succOv.vars.delete(k);
+          }
         }
       } else if (name === 'export') {
         // In Bash, all export operands expand against the pre-command environment before any assignment applies.
         let expEnv = curEnv;
+        const clearedVars = new Set();
         for (const w of args) {
-          if (/^[A-Za-z_]\w*=/.test(w.text)) expEnv = assignTrackedEnv(expEnv, w);
+          const m = /^([A-Za-z_]\w*)=/.exec(w.text);
+          if (!m) continue;
+          expEnv = assignTrackedEnv(expEnv, w);
+          if (!inOv.allEnv && TRACKED_ENV_VARS.has(m[1])) {
+            if (!isWordDynamic(w)) clearedVars.add(m[1]);
+            else clearedVars.delete(m[1]);
+          }
         }
+        for (const k of clearedVars) succOv.vars.delete(k);
         branchEnv = expEnv;
         branchCanFail = hasSubs;
       } else if (name === 'unset') {
@@ -563,6 +718,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
             const next = { ...expEnv };
             delete next[w.text];
             expEnv = next;
+            if (!inOv.allEnv && !isWordDynamic(w)) succOv.vars.delete(w.text);
           }
         }
         branchEnv = expEnv;
@@ -570,19 +726,27 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       } else if (CD.has(name)) {
         const target = operands(args)[0];
         branchCwd = target ? at(curDir, target) : curEnv.HOME || os.homedir();
+        const cdFixedAbs = Boolean(target && !cmdHasExp && !origArgs.some(isWordDynamic) && !hasSubs && isAbsoluteFixedWord(target));
         branchCanFail = true;
+        if (cdFixedAbs) {
+          succOv.cwd = false;
+          if (isAccessibleDir(branchCwd)) {
+            failOv.cwd = false;
+            if (inOv.cwd) branchCanFail = false;
+          }
+        }
       } else if (name === 'mktemp') {
         // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
         if (mktemp !== 'exclude') {
-          if (inSet.overflow && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp })) markUncertain('mktemp -d');
+          if (inOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: inOv, powershell })) markUncertain('mktemp -d');
           for (const p of mktempTargets(args, curDir, segEnv, at)) if (p) emit(p);
         }
       } else if (SHELLS.has(name)) {
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
         if (i >= 0 && args[i + 1]) {
-          if (inSet.overflow && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
+          if (inOvAny && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
           else if (curDir) {
-            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, env: segEnv, depth: depth + 1, mktemp, overflow: inSet.overflow });
+            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, env: segEnv, depth: depth + 1, mktemp, overflow: inOv });
             for (const p of subRes.dirs) emit(p);
             if (subRes.uncertain) markUncertain(subRes.uncertain);
           }
@@ -590,22 +754,22 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
       } else if (mktemp !== 'only') {
         if (name === 'mkdir' || name === 'md') {
           const ops = operands(args, VALUE_OPTS.mkdir).filter((w) => !/^-/.test(w.text));
-          if (inSet.overflow && ops.length && (cmdHasExp || origArgs.some(isWordDynamic) || ops.some((w) => !isAbsoluteFixedWord(w)))) markUncertain(name);
+          if (inOvAny && ops.length && (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && ops.some((w) => !isAbsoluteFixedWord(w))))) markUncertain(name);
           for (const w of ops) add(at(curDir, w));
         } else if (name === 'git') {
           let base = curDir;
           let baseIsFixed = false;
           let gitFlagDynamic = false;
           while (args.length && args[0].text.startsWith('-')) {
-            if (isWordDynamic(args[0])) gitFlagDynamic = true;
+            if (wordDependsOnOverflow(args[0], inOv)) gitFlagDynamic = true;
             if (args[0].text === '-C') {
               const cArg = args[1];
-              if (isWordDynamic(cArg)) { gitFlagDynamic = true; baseIsFixed = false; }
+              if (wordDependsOnOverflow(cArg, inOv)) { gitFlagDynamic = true; baseIsFixed = false; }
               else if (isAbsoluteFixedWord(cArg)) baseIsFixed = true;
               base = at(base, cArg);
               args = args.slice(2);
             } else if (args[0].text === '-c') {
-              if (isWordDynamic(args[1])) gitFlagDynamic = true;
+              if (wordDependsOnOverflow(args[1], inOv)) gitFlagDynamic = true;
               args = args.slice(2);
             } else {
               args = args.slice(1);
@@ -614,9 +778,9 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
           if (args[0]?.text === 'clone') {
             const cloneArgs = args.slice(1);
             const [url, dest] = operands(cloneArgs, VALUE_OPTS.clone);
-            if (inSet.overflow) {
+            if (inOvAny) {
               const destFixed = dest ? isAbsoluteFixedWord(dest) || (baseIsFixed && !isWordDynamic(dest)) : (baseIsFixed && Boolean(url) && !isWordDynamic(url));
-              if (cmdHasExp || gitFlagDynamic || cloneArgs.some(isWordDynamic) || !destFixed) markUncertain('git clone');
+              if (allOrVsHome || cmdHasExp || gitFlagDynamic || anyDynamicUncertain(cloneArgs) || (inOv.cwd && !destFixed)) markUncertain('git clone');
             }
             const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
             add(at(base, dest ?? (derived ? { text: derived } : null)));
@@ -631,10 +795,10 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
             const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
             if (!dest) dest = ops.pop();
             const to = at(curDir, dest);
-            if (inSet.overflow) {
+            if (inOvAny) {
               const destFixed = isAbsoluteFixedWord(dest);
               const srcFixed = !to || !exists(to) || ops.every(isAbsoluteFixedWord);
-              if (cmdHasExp || origArgs.some(isWordDynamic) || !destFixed || !srcFixed) markUncertain(name);
+              if (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && (!destFixed || !srcFixed))) markUncertain(name);
             }
             if (to && !exists(to)) add(to);
             else if (to) for (const src of ops) {
@@ -645,15 +809,25 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), env = proce
         } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
           const i = args.findIndex((w) => /^-path$/i.test(w.text));
           const target = i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0];
-          if (inSet.overflow && (cmdHasExp || origArgs.some(isWordDynamic) || !isAbsoluteFixedWord(target))) markUncertain(name);
+          if (inOvAny && (allOrVsHome || cmdHasExp || anyDynamicUncertain(origArgs) || (inOv.cwd && !isAbsoluteFixedWord(target)))) markUncertain(name);
           add(at(curDir, target));
         }
       }
       nextSucc.push({ env: branchEnv, cwd: branchCwd });
-      if (branchCanFail) nextFail.push(cur);
+      nextSuccOvs.push(succOv);
+      if (branchCanFail) {
+        nextFail.push(cur);
+        nextFailOvs.push(failOv);
+      }
     }
-    const segSucc = mergeStateSets({ states: nextSucc, overflow: inSet.overflow });
-    const segFail = mergeStateSets({ states: nextFail, overflow: nextFail.length ? inSet.overflow : false });
+    const segSucc = mergeStateSets({
+      states: nextSucc,
+      overflow: nextSucc.length ? mergeOverflow(...nextSuccOvs) : emptyOverflow(),
+    });
+    const segFail = mergeStateSets({
+      states: nextFail,
+      overflow: nextFail.length ? mergeOverflow(...nextFailOvs) : emptyOverflow(),
+    });
     if (prevOp === '&&') {
       succ = segSucc;
       fail = mergeStateSets(fail, segFail);
