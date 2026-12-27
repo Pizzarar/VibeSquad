@@ -2129,7 +2129,11 @@ export function createRestartRequestLoop({
     return adm;
   }
   async function releaseDrain(onlyId = null) {
-    if (onlyId && drainHeld !== onlyId) return;
+    if (onlyId) {
+      if (drainHeld !== undefined && drainHeld !== onlyId) return;
+      const live = readLiveCurrent();
+      if (live && live.id !== onlyId && !TERMINAL.has(live.state)) return;
+    }
     drainGatePending = null;
     if (!drain || drainHeld === null) return;
     const id = drainHeld ?? null;
