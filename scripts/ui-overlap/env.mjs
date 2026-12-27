@@ -1025,6 +1025,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     let currentCollector = capturePlaywrightLogsCollector(initial);
     let callerClosed = false;
     let closing = false;
+    let activeCloseCount = 0;
     let crashHandledForCurrent = false;
     let lastCrashInfo = null;
     let relaunches = 0;
@@ -1093,7 +1094,11 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       get(_t, p) {
         if (p === RAW_BROWSER) return current;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
-        if (p === CLEANUP_BROWSER_ISOLATION) return () => { closing = false; currentIso?.cleanup(); };
+        if (p === CLEANUP_BROWSER_ISOLATION) return () => {
+          if (activeCloseCount > 0) return;
+          closing = false;
+          currentIso?.cleanup();
+        };
         if (p === CONSUME_BROWSER_CRASH_LOG) return ({ extraLogs = [], warn = false, reason = "" } = {}) => {
           if (lastCrashInfo) {
             const info = lastCrashInfo;
@@ -1135,11 +1140,15 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           return async (...a) => {
             callerClosed = true;
             closing = true;
+            activeCloseCount++;
+            const closeIso = currentIso;
+            const closeBrowserRef = current;
+            const closeCollector = currentCollector;
             try {
-              return await fn.apply(current, a);
+              return await fn.apply(closeBrowserRef, a);
             } catch (err) {
               if (!crashHandledForCurrent) {
-                const info = surfaceCrash(currentIso, current, extractErrorLogLines(err), currentCollector, "browser.close failed");
+                const info = surfaceCrash(closeIso, closeBrowserRef, extractErrorLogLines(err), closeCollector, "browser.close failed");
                 if (info) {
                   crashHandledForCurrent = true;
                   lastCrashInfo = info;
@@ -1147,8 +1156,11 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               }
               throw err;
             } finally {
-              closing = false;
-              currentIso?.cleanup();
+              activeCloseCount--;
+              if (activeCloseCount === 0) {
+                closing = false;
+                closeIso?.cleanup();
+              }
             }
           };
         }
@@ -1170,6 +1182,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     }
     let callerClosed = false;
     let closing = false;
+    let activeCloseCount = 0;
     let crashHandled = false;
     let lastCrashInfo = null;
     const collector = capturePlaywrightLogsCollector(res);
@@ -1228,6 +1241,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         if (p === RAW_BROWSER) return t;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; closing = true; };
         if (p === CLEANUP_BROWSER_ISOLATION) return () => {
+          if (activeCloseCount > 0) return;
           closing = false;
           stderrCapture.detach();
           iso.cleanup();
@@ -1239,6 +1253,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
           return async (...a) => {
             callerClosed = true;
             closing = true;
+            activeCloseCount++;
             try {
               return await fn.apply(t, a);
             } catch (err) {
@@ -1252,9 +1267,12 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               }
               throw err;
             } finally {
-              closing = false;
-              stderrCapture.detach();
-              iso.cleanup();
+              activeCloseCount--;
+              if (activeCloseCount === 0) {
+                closing = false;
+                stderrCapture.detach();
+                iso.cleanup();
+              }
             }
           };
         }

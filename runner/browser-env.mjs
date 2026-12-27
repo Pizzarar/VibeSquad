@@ -163,6 +163,81 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   } catch { return false; }
 }
 
+const SNAP_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+const SNAP_NAME_ALIASES = { "chromium-browser": "chromium" };
+
+function normalizeSnapName(raw) {
+  if (!raw) return null;
+  const name = SNAP_NAME_ALIASES[raw] ?? raw;
+  return SNAP_NAME_RE.test(name) ? name : null;
+}
+
+/**
+ * Extract the snap app name from a snap browser binary, symlink, or wrapper script header.
+ * Returns null if the snap name cannot be determined safely so callers fail closed instead of
+ * executing a wrapper directly outside Snap confinement.
+ */
+export function resolveSnapNameFromBinary(exe, { readHead = readFileHead } = {}) {
+  if (!exe) return null;
+  let realResolved = exe;
+  try { realResolved = fs.realpathSync(exe); } catch {}
+  for (const candidate of [realResolved, exe]) {
+    const match = String(candidate).match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
+    if (match && match[1] !== "bin") {
+      const normalized = normalizeSnapName(match[1]);
+      if (normalized) return normalized;
+    }
+  }
+  let head = "";
+  try { head = String(readHead(exe) ?? ""); } catch {}
+  if (head) {
+    const binMatch = head.match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
+    if (binMatch) {
+      const normalized = normalizeSnapName(binMatch[1]);
+      if (normalized) return normalized;
+    }
+    const runMatch = head.match(/(?:^|[\s;&|`(])(?:\/usr\/bin\/)?snap\s+run\s+(?:--[a-z0-9-]+(?:=\S+)?\s+)*([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?\b/);
+    if (runMatch) {
+      const normalized = normalizeSnapName(runMatch[1]);
+      if (normalized) return normalized;
+    }
+  }
+  const base = path.basename(exe);
+  const hasSnapRun = /(?:^|[\s;&|`(])(?:\/usr\/bin\/)?snap\s+run\b/.test(head);
+  if (
+    realResolved === "/usr/bin/snap" ||
+    head.includes("/snap/chromium/") ||
+    head.includes("/snap/bin/chromium") ||
+    (!hasSnapRun && (base === "chromium" || base === "chromium-browser"))
+  ) {
+    return "chromium";
+  }
+  return null;
+}
+
+/**
+ * Resolve the verified snap launcher binary and snap app name for a snap browser executable.
+ * Never returns a wrapper script for direct execution outside Snap confinement.
+ * When `env.VS_TEST_SNAP_BIN` is set (for unit tests), verifies it is an executable regular file
+ * (not a browser shim) and skips the host `/snap/<name>/current/bin/chromium.launcher` check.
+ */
+export function resolveSnapLaunch(
+  exe,
+  { env = process.env, platform = process.platform, readHead = readFileHead, exists = fs.existsSync, isExec } = {},
+) {
+  if (platform !== "linux" || !exe) return null;
+  const checkExec = isExec ?? ((p) => isExecutableFile(p, platform));
+  const testSnapBin = env?.VS_TEST_SNAP_BIN || "";
+  const snapBin = testSnapBin || "/usr/bin/snap";
+  if (!checkExec(snapBin) || isBrowserShim(snapBin, { readHead })) return null;
+  const snapName = resolveSnapNameFromBinary(exe, { readHead });
+  if (!snapName) return null;
+  if (!testSnapBin) {
+    if (!exists(`/snap/${snapName}/current/bin/chromium.launcher`)) return null;
+  }
+  return { snapBin, snapName };
+}
+
 /** True when `args` explicitly specifies `--user-data-dir` (before any `--` end-of-options marker). */
 export function hasExplicitUserDataDirArg(args) {
   if (!Array.isArray(args)) return false;
@@ -1123,7 +1198,7 @@ export function workerBrowserEnv(env = {}, { home = env.HOME || os.homedir(), pl
     const real = findRealBrowser({ platform, env, exists, readHead });
     if (real) {
       const shim = platform === "linux" && shimDir ? path.join(shimDir, "chromium-browser") : null;
-      out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim && isSnapBrowser(real, { readHead }) && hasExec(shim) ? shim : real;
+      out.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = shim && hasExec(shim) ? shim : real;
     }
   }
   return out;

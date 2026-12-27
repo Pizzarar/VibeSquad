@@ -168,29 +168,51 @@ if [ -n "$stage" ]; then
     fi
     export VS_BROWSER_ISOLATED=1
   fi
-  case ${TMPDIR:-/tmp} in
-    "$home"/.*|"$home"/*/.*|/tmp|/tmp/*) export TMPDIR="$stage" ;;
-  esac
-  # Rewrite any --user-data-dir under a hidden $HOME dir without word-splitting "$@".
+  next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "${TMPDIR:-/tmp}" "$stage" 2>/dev/null)
+  tmp_rc=$?
+  if [ "$tmp_rc" -ne 0 ]; then
+    echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
+    exit 127
+  fi
+  [ -n "$next_tmp" ] && export TMPDIR="$next_tmp"
+  # Rewrite any snap-blocked --user-data-dir (hidden $HOME, /tmp, /var/tmp, symlinks there) without word-splitting "$@".
   n=$#
   i=0
   prev_udd=
+  end_of_opts=
   while [ "$i" -lt "$n" ]; do
     arg=$1
     shift
     i=$((i + 1))
+    if [ -n "$end_of_opts" ]; then
+      set -- "$@" "$arg"
+      continue
+    fi
     if [ -n "$prev_udd" ]; then
       prev_udd=
-      case $arg in
-        "$home"/.*|"$home"/*/.*) arg="$stage/profile" ;;
-      esac
+      NODE_OPTIONS= "$node_bin" "$cdp_helper" needs-udd-rewrite "$home" "$arg" "$stage" 2>/dev/null
+      udd_rc=$?
+      if [ "$udd_rc" -eq 0 ]; then
+        arg="$stage/profile"
+      elif [ "$udd_rc" -ne 1 ]; then
+        echo "vs browser-shim: user-data-dir validation helper failed (exit $udd_rc)" >&2
+        exit 127
+      fi
     else
       case $arg in
+        --)
+          end_of_opts=1
+          ;;
         --user-data-dir=*)
           val=${arg#--user-data-dir=}
-          case $val in
-            "$home"/.*|"$home"/*/.*) arg="--user-data-dir=$stage/profile" ;;
-          esac
+          NODE_OPTIONS= "$node_bin" "$cdp_helper" needs-udd-rewrite "$home" "$val" "$stage" 2>/dev/null
+          udd_rc=$?
+          if [ "$udd_rc" -eq 0 ]; then
+            arg="--user-data-dir=$stage/profile"
+          elif [ "$udd_rc" -ne 1 ]; then
+            echo "vs browser-shim: user-data-dir validation helper failed (exit $udd_rc)" >&2
+            exit 127
+          fi
           ;;
         --user-data-dir)
           prev_udd=1
@@ -200,69 +222,50 @@ if [ -n "$stage" ]; then
     set -- "$@" "$arg"
   done
 else
-  case ${TMPDIR:-} in
-    "$home"/.*|"$home"/*/.*) export TMPDIR=/tmp ;;
-  esac
-fi
-
-if [ -z "$already_iso" ] && [ -n "$stage" ]; then
-  real_resolved=$(readlink -f "$real" 2>/dev/null || printf '%s' "$real")
-  use_snap_shell=
-  case $real:$real_resolved in
-    /snap/*:*|/usr/bin/*:*|*:/snap/*|*:/usr/bin/snap)
-      [ -x /usr/bin/snap ] && use_snap_shell=1
-      ;;
-  esac
-  if [ -n "$use_snap_shell" ]; then
-    snap_name=chromium
-    case $real_resolved in
-      /snap/bin/*)
-        cand=${real_resolved#/snap/bin/}
-        cand=${cand%%/*}
-        cand=${cand%%.*}
-        [ -n "$cand" ] && [ "$cand" != "chromium-browser" ] && snap_name=$cand
-        ;;
-      /snap/*)
-        cand=${real_resolved#/snap/}
-        cand=${cand%%/*}
-        [ -n "$cand" ] && [ "$cand" != "bin" ] && [ "$cand" != "chromium-browser" ] && snap_name=$cand
-        ;;
-    esac
-    case $snap_name in
-      *[!a-z0-9-]*|''|-*) snap_name=chromium ;;
-    esac
-    if [ ! -f "/snap/$snap_name/current/bin/chromium.launcher" ]; then
-      if [ -f /snap/chromium/current/bin/chromium.launcher ]; then
-        snap_name=chromium
-      else
-        use_snap_shell=
-      fi
+  if [ -n "${TMPDIR:-}" ]; then
+    next_tmp=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" safe-tmpdir "$home" "$TMPDIR" "" 2>/dev/null)
+    tmp_rc=$?
+    if [ "$tmp_rc" -ne 0 ]; then
+      echo "vs browser-shim: tmpdir validation helper failed (exit $tmp_rc)" >&2
+      exit 127
     fi
-    if [ -n "$use_snap_shell" ]; then
-      export VS_ISO_DIR="$stage"
-      if has_explicit_udd "$@"; then
-        export VS_CLEAR_CHROME_USER_DATA_DIR=1
-      else
-        unset VS_CLEAR_CHROME_USER_DATA_DIR
-      fi
-      exec /usr/bin/snap run --shell "$snap_name" -c '
-        export HOME="$VS_ISO_DIR/home"
-        export XDG_DATA_HOME="$VS_ISO_DIR/data"
-        export XDG_CONFIG_HOME="$VS_ISO_DIR/config"
-        export XDG_CACHE_HOME="$VS_ISO_DIR/cache"
-        export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"
-        if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then
-          unset CHROME_USER_DATA_DIR
-        else
-          export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"
-        fi
-        unset VS_CLEAR_CHROME_USER_DATA_DIR
-        export VS_BROWSER_ISOLATED=1
-        mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"
-        exec "$SNAP/bin/chromium.launcher" "$@"
-      ' -- "$@"
-    fi
+    [ -n "$next_tmp" ] && export TMPDIR="$next_tmp"
   fi
 fi
 
+if [ -z "$already_iso" ] && [ -n "$stage" ]; then
+  snap_launch=$(NODE_OPTIONS= "$node_bin" "$cdp_helper" snap-launch-info "$real" 2>/dev/null)
+  sl_rc=$?
+  snap_bin=${snap_launch%%"$nl"*}
+  snap_name=${snap_launch#*"$nl"}
+  if [ "$sl_rc" -ne 0 ] || [ -z "$snap_launch" ] || [ -z "$snap_bin" ] || [ -z "$snap_name" ] || [ "$snap_name" = "$snap_launch" ]; then
+    echo "vs browser-shim: refusing unisolated snap Chromium launch (snap launcher unavailable or snap name unresolved for $real)" >&2
+    exit 1
+  fi
+  unset VS_TEST_SNAP_BIN
+  export VS_ISO_DIR="$stage"
+  if has_explicit_udd "$@"; then
+    export VS_CLEAR_CHROME_USER_DATA_DIR=1
+  else
+    unset VS_CLEAR_CHROME_USER_DATA_DIR
+  fi
+  exec "$snap_bin" run --shell "$snap_name" -c '
+    export HOME="$VS_ISO_DIR/home"
+    export XDG_DATA_HOME="$VS_ISO_DIR/data"
+    export XDG_CONFIG_HOME="$VS_ISO_DIR/config"
+    export XDG_CACHE_HOME="$VS_ISO_DIR/cache"
+    export CHROME_CONFIG_HOME="$VS_ISO_DIR/config"
+    if [ "${VS_CLEAR_CHROME_USER_DATA_DIR:-}" = "1" ]; then
+      unset CHROME_USER_DATA_DIR
+    else
+      export CHROME_USER_DATA_DIR="$VS_ISO_DIR/user-data"
+    fi
+    unset VS_CLEAR_CHROME_USER_DATA_DIR
+    export VS_BROWSER_ISOLATED=1
+    mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$VS_ISO_DIR/user-data"
+    exec "$SNAP/bin/chromium.launcher" "$@"
+  ' -- "$@"
+fi
+
+unset VS_TEST_SNAP_BIN
 exec "$real" "$@"

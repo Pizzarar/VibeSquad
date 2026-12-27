@@ -3561,3 +3561,104 @@ test("M2 (Solid567): createBrowserIsolation overrides inherited CHROME_CONFIG_HO
     }
   }
 });
+
+test("M1 (Solid570): concurrent close() calls keep browser.log intact until all closes settle", async () => {
+  const isoRoot = mkTmp("vs-s570-m1-");
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const origWarn = console.warn;
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  try {
+    // (a) wrapBrowser: second close() resolves while first close() is pending and then rejects.
+    const warnsA = [];
+    let isoDirA = null;
+    let isoExistedDuringWarnA = false;
+    console.warn = (...a) => {
+      if (isoDirA && fs.existsSync(isoDirA)) isoExistedDuringWarnA = true;
+      warnsA.push(a.join(" "));
+    };
+    let rejectFirstA;
+    let callNumA = 0;
+    const modA = {
+      chromium: {
+        launch: async (opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirA = path.dirname(logFile);
+          fs.writeFileSync(logFile, "concurrent-wrap-close-log\n");
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = () => {
+            callNumA++;
+            if (callNumA === 1) {
+              return new Promise((_res, rej) => { rejectFirstA = rej; });
+            }
+            return Promise.resolve();
+          };
+          return b;
+        },
+      },
+    };
+    const wrappedA = withDefaultBrowserExecutable(modA, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const browserA = await wrappedA.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+    const p1A = browserA.close();
+    const p2A = browserA.close();
+    await p2A;
+    assert.equal(fs.existsSync(isoDirA), true, "wrapBrowser isoDir must survive while first close() is still pending");
+    rejectFirstA(new Error("first close rejected"));
+    await assert.rejects(() => p1A, /first close rejected/);
+    assert.equal(fs.existsSync(isoDirA), false, "wrapBrowser isoDir cleaned up after all concurrent closes settle");
+    assert.equal(isoExistedDuringWarnA, true, "browser.log must still exist when warning fires");
+    const matchA = warnsA.find((w) => w.includes("concurrent-wrap-close-log"));
+    assert.ok(matchA, `expected concurrent-wrap-close-log in ${JSON.stringify(warnsA)}`);
+    const savedA = matchA.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedA && fs.readFileSync(savedA, "utf8").includes("concurrent-wrap-close-log"));
+
+    // (b) bindIsolatedClose: second close() resolves while first close() is pending and then rejects.
+    const warnsB = [];
+    let isoDirB = null;
+    let isoExistedDuringWarnB = false;
+    console.warn = (...a) => {
+      if (isoDirB && fs.existsSync(isoDirB)) isoExistedDuringWarnB = true;
+      warnsB.push(a.join(" "));
+    };
+    let rejectFirstB;
+    let callNumB = 0;
+    const modB = {
+      chromium: {
+        launch: async () => { throw new Error("unused"); },
+        launchPersistentContext: async (_dir, opts) => {
+          const logFile = opts.args.find((a) => String(a).startsWith("--log-file=")).slice("--log-file=".length);
+          isoDirB = path.dirname(logFile);
+          fs.writeFileSync(logFile, "concurrent-persistent-close-log\n");
+          const ctx = new EventEmitter();
+          ctx.close = () => {
+            callNumB++;
+            if (callNumB === 1) {
+              return new Promise((_res, rej) => { rejectFirstB = rej; });
+            }
+            return Promise.resolve();
+          };
+          return ctx;
+        },
+      },
+    };
+    const wrappedB = withDefaultBrowserExecutable(modB, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const pctx = await wrappedB.chromium.launchPersistentContext(path.join(isoRoot, "prof"), { args: [] });
+    const p1B = pctx.close();
+    const p2B = pctx.close();
+    await p2B;
+    assert.equal(fs.existsSync(isoDirB), true, "bindIsolatedClose isoDir must survive while first close() is still pending");
+    rejectFirstB(new Error("first persistent close rejected"));
+    await assert.rejects(() => p1B, /first persistent close rejected/);
+    assert.equal(fs.existsSync(isoDirB), false, "bindIsolatedClose isoDir cleaned up after all concurrent closes settle");
+    assert.equal(isoExistedDuringWarnB, true, "persistent browser.log must still exist when warning fires");
+    const matchB = warnsB.find((w) => w.includes("concurrent-persistent-close-log"));
+    assert.ok(matchB, `expected concurrent-persistent-close-log in ${JSON.stringify(warnsB)}`);
+    const savedB = matchB.match(/\(log:\s*([^)]+)\)/)?.[1];
+    assert.ok(savedB && fs.readFileSync(savedB, "utf8").includes("concurrent-persistent-close-log"));
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});

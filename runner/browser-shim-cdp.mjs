@@ -3,13 +3,17 @@
 // home-containment validation, identity-bound directory creation/removal, and stale-dir sweeping
 // reuse runner/browser-env.mjs directly with zero drift.
 import fs from "node:fs";
+import path from "node:path";
 import {
   captureDirIdentity,
   createBoundDir,
   isSnapBrowser,
+  isSnapVisibleTmpdir,
   removeBoundDir,
+  resolveSnapLaunch,
   SNAP_CDP_PREFIX,
   snapCommonDir,
+  snapSafeTmpdir,
   sweepStaleSnapRunDirs,
 } from "./browser-env.mjs";
 
@@ -20,6 +24,39 @@ const [, , cmd, ...args] = process.argv;
 if (cmd === "is-snap") {
   const exe = args[0] || "";
   process.exit(isSnapBrowser(exe) ? 0 : 1);
+}
+
+if (cmd === "snap-launch-info") {
+  const exe = args[0] || "";
+  const info = resolveSnapLaunch(exe, { env: process.env });
+  if (!info) process.exit(1);
+  process.stdout.write(`${info.snapBin}\n${info.snapName}`);
+  process.exit(0);
+}
+
+if (cmd === "safe-tmpdir") {
+  const [home = "", rawTmpdir = "", stageDir = ""] = args;
+  const curTmp = rawTmpdir || "/tmp";
+  const snapCommon = stageDir || snapCommonDir({ home }) || undefined;
+  const safe = snapSafeTmpdir({ tmpdir: curTmp, home, snap: true, snapCommon });
+  const visible = isSnapVisibleTmpdir(curTmp, { home });
+  if (safe !== null || !visible) {
+    if (stageDir) process.stdout.write(stageDir);
+    else if (safe) process.stdout.write(safe);
+  }
+  process.exit(0);
+}
+
+if (cmd === "needs-udd-rewrite") {
+  const [home = "", rawDir = "", stageDir = ""] = args;
+  if (!rawDir) process.exit(1);
+  const absDir = path.resolve(process.cwd(), rawDir);
+  const snapCommon = stageDir || snapCommonDir({ home }) || undefined;
+  const safe = snapSafeTmpdir({ tmpdir: absDir, home, snap: true, snapCommon });
+  if (safe !== null) process.exit(0);
+  if (fs.existsSync(absDir) && !isSnapVisibleTmpdir(absDir, { home })) process.exit(0);
+  try { if (fs.lstatSync(absDir).isSymbolicLink()) process.exit(0); } catch {}
+  process.exit(1);
 }
 
 if (cmd === "snap-common") {
