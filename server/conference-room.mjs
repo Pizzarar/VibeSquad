@@ -610,15 +610,20 @@ export function createConferenceRoom(opts = {}) {
   );
   // Pin a valid legacy 5-part or 6-part sourceRevision to the exact pre-edit v2 hash so
   // subsequent mutations that only affect v2 fields (title, Slate indentation, doc delimiters,
-  // image names, seat legend) cannot continue matching the lossy legacy key.
+  // image names, seat legend) cannot continue matching the lossy legacy key. Retire any
+  // already-stale legacy revision to a permanent non-matching v2 sentinel while keeping
+  // room.changes (cards, marks, notes) intact for history so a later edit matching the old
+  // trimmed legacy key can never resurrect stale cards.
   const upgradeLegacyChangesRevision = room => {
     const saved = room?.changes?.sourceRevision;
     if (typeof saved !== "string" || !saved || saved.startsWith("v2:")) return false;
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
-    if (savedSourceRoundId(room.changes) !== currentRoundId) return false;
     const currentRev = roomSourceRevision(room);
-    if (!legacyRoomSourceRevisions(room).includes(saved)) return false;
-    room.changes.sourceRevision = currentRev;
+    if (savedSourceRoundId(room.changes) === currentRoundId && legacyRoomSourceRevisions(room).includes(saved)) {
+      room.changes.sourceRevision = currentRev;
+      return true;
+    }
+    room.changes.sourceRevision = `v2:stale-legacy:${createHash("sha256").update(saved).digest("hex")}`;
     return true;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
