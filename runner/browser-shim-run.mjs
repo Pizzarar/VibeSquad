@@ -9,14 +9,16 @@ import os from "node:os";
 import path from "node:path";
 import {
   captureDirIdentity,
-  createSnapStageDir,
+  createBoundDir,
   findRealBrowser,
   isSnapBrowser,
   isSnapHiddenPath,
   removeBoundDir,
+  SNAP_RUN_PREFIX,
   snapCommonDir,
   snapSafeTmpdir,
   stageSnapArgs,
+  sweepStaleSnapRunDirs,
   validateSnapDirInsideHome,
 } from "./browser-env.mjs";
 
@@ -227,8 +229,13 @@ let outputs = [];
 
 if (stageBase) {
   stageBaseId = captureDirIdentity(stageBase, { home });
-  stageDir = createSnapStageDir(stageBase, { home });
-  stageDirId = captureDirIdentity(stageDir, { home });
+  if (!stageBaseId) {
+    throw new Error(`[browser-env] Refusing to sweep or create snap stage dir outside home: ${stageBase}`);
+  }
+  sweepStaleSnapRunDirs(stageBaseId, { home });
+  const createdStage = createBoundDir(stageBaseId, SNAP_RUN_PREFIX, { ownerPid: process.pid, home });
+  stageDir = createdStage.path;
+  stageDirId = createdStage.identity;
   if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });

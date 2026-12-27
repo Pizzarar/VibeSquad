@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -482,6 +483,9 @@ function emptyOpenDirLinux(dirFd, dirFlags) {
   const dirProc = `/proc/self/fd/${dirFd}`;
   const entries = fs.readdirSync(dirProc, { withFileTypes: true });
   for (const entry of entries) {
+    if (!entry.name || entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\\")) {
+      continue;
+    }
     const childPath = `${dirProc}/${entry.name}`;
     let lst;
     try {
@@ -502,7 +506,8 @@ function emptyOpenDirLinux(dirFd, dirFlags) {
         }
         emptyOpenDirLinux(childFd, dirFlags);
         // POSIX rmdir(2) only removes an empty directory; holding childFd open across
-        // the lstat verification and rmdirSync prevents inode reuse between check and removal.
+        // the lstat verification and parent-FD-bound rmdirSync prevents inode reuse
+        // and ancestor-swap redirection between check and removal.
         const finalChildLst = fs.lstatSync(childPath);
         if (finalChildLst.isSymbolicLink() || !finalChildLst.isDirectory() || finalChildLst.dev !== childFst.dev || finalChildLst.ino !== childFst.ino) {
           throw new Error("[browser-env] directory identity changed before rmdir");
@@ -519,8 +524,15 @@ function emptyOpenDirLinux(dirFd, dirFlags) {
 
 function removeOpenBoundDirLinux(parentFd, targetFd, entryName, targetStat, parentIdentity, { home, platform }) {
   const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
-  if (!entryName || entryName === "." || entryName === "..") return false;
-  if (parentIdentity && !verifyDirIdentity(parentIdentity, { home, platform })) return false;
+  if (!entryName || entryName === "." || entryName === ".." || entryName.includes("/") || entryName.includes("\\")) {
+    return false;
+  }
+  const parentFst = fs.fstatSync(parentFd);
+  if (!parentFst.isDirectory()) return false;
+  if (parentIdentity) {
+    if (parentFst.dev !== parentIdentity.dev || parentFst.ino !== parentIdentity.ino) return false;
+    if (!verifyDirIdentity(parentIdentity, { home, platform })) return false;
+  }
 
   const targetViaParent = `/proc/self/fd/${parentFd}/${entryName}`;
   const preLst = fs.lstatSync(targetViaParent);
@@ -533,8 +545,13 @@ function removeOpenBoundDirLinux(parentFd, targetFd, entryName, targetStat, pare
   }
   emptyOpenDirLinux(targetFd, dirFlags);
 
-  // POSIX rmdir(2) only removes an empty directory; holding targetFd open across
-  // the lstat verification and rmdirSync prevents inode reuse between check and removal.
+  // POSIX rmdir(2) only removes an empty directory; holding parentFd and targetFd open
+  // across the lstat verification and parent-FD-bound rmdirSync prevents both inode reuse
+  // and concurrent ancestor swaps from redirecting removal.
+  const finalParentFst = fs.fstatSync(parentFd);
+  if (!finalParentFst.isDirectory() || finalParentFst.dev !== parentFst.dev || finalParentFst.ino !== parentFst.ino) {
+    return false;
+  }
   const finalLst = fs.lstatSync(targetViaParent);
   if (finalLst.isSymbolicLink() || !finalLst.isDirectory() || finalLst.dev !== targetStat.dev || finalLst.ino !== targetStat.ino) {
     return false;
@@ -664,6 +681,172 @@ export function sweepStaleSnapRunDirs(
 }
 
 /**
+ * Atomically create a fresh random-suffixed directory inside a validated parent base directory,
+ * verify ownership and strict emptiness through an open FD (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`),
+ * optionally write `.vs-owner-pid` via `O_CREAT | O_EXCL | O_NOFOLLOW`, and capture the child's
+ * `(dev, ino)` directly from `fstatSync(dirFd)` while `dirFd` is open (never re-capturing by pathname).
+ */
+export function createBoundDir(
+  baseIdentityOrPath,
+  prefix = "vs-",
+  { ownerPid, ownerPidFile, home, platform = process.platform, maxRetries = 8 } = {},
+) {
+  if (!prefix || typeof prefix !== "string" || prefix.includes("/") || prefix.includes("\\") || prefix.includes("..")) {
+    throw new Error(`[browser-env] Invalid bound directory prefix: ${prefix}`);
+  }
+  const baseIdentity = typeof baseIdentityOrPath === "string"
+    ? captureDirIdentity(baseIdentityOrPath, { home, platform })
+    : (baseIdentityOrPath && verifyDirIdentity(baseIdentityOrPath, { home, platform }) ? baseIdentityOrPath : null);
+  if (!baseIdentity) {
+    throw new Error(`[browser-env] Refusing to create bound dir in invalid base: ${typeof baseIdentityOrPath === "string" ? baseIdentityOrPath : baseIdentityOrPath?.realPath}`);
+  }
+  const effectiveOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0
+    ? ownerPid
+    : (Number.isInteger(ownerPidFile) && ownerPidFile > 0
+      ? ownerPidFile
+      : (ownerPidFile === true ? process.pid : null));
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const pidFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+
+  if (platform === "linux" && process.platform === "linux") {
+    const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+    let baseFd = null;
+    try {
+      baseFd = fs.openSync(baseIdentity.realPath, dirFlags);
+      const baseFst = fs.fstatSync(baseFd);
+      if (!baseFst.isDirectory() || baseFst.dev !== baseIdentity.dev || baseFst.ino !== baseIdentity.ino) {
+        throw new Error(`[browser-env] Base directory identity changed before bound dir creation: ${baseIdentity.realPath}`);
+      }
+      if (!verifyDirIdentity(baseIdentity, { home, platform })) {
+        throw new Error(`[browser-env] Base directory failed containment verification before bound dir creation: ${baseIdentity.realPath}`);
+      }
+      for (let attempt = 0; attempt < maxRetries; attempt++) {
+        const name = `${prefix}${crypto.randomBytes(8).toString("hex")}`;
+        const childViaBase = `/proc/self/fd/${baseFd}/${name}`;
+        try {
+          fs.mkdirSync(childViaBase, 0o700);
+        } catch (err) {
+          if (err?.code === "EEXIST") continue;
+          throw err;
+        }
+        let dirFd = null;
+        try {
+          dirFd = fs.openSync(childViaBase, dirFlags);
+          const st = fs.fstatSync(dirFd);
+          if (!st.isDirectory()) continue;
+          if (currentUid !== null && st.uid !== currentUid) continue;
+          const dirProc = `/proc/self/fd/${dirFd}`;
+          if (fs.readdirSync(dirProc).length !== 0) continue;
+          if (effectiveOwnerPid !== null) {
+            let pidFd = null;
+            try {
+              pidFd = fs.openSync(`${dirProc}/${SNAP_OWNER_PID_FILE}`, pidFlags, 0o600);
+              fs.writeSync(pidFd, `${effectiveOwnerPid}\n`);
+            } catch (pidErr) {
+              if (pidErr?.code === "EEXIST" || pidErr?.code === "ELOOP") continue;
+              throw pidErr;
+            } finally {
+              if (pidFd !== null) { try { fs.closeSync(pidFd); } catch {} }
+            }
+          }
+          const dirPath = path.join(baseIdentity.realPath, name);
+          const identity = {
+            realPath: dirPath,
+            dev: st.dev,
+            ino: st.ino,
+            homeReal: baseIdentity.homeReal ?? null,
+            homeDev: baseIdentity.homeDev ?? null,
+            homeIno: baseIdentity.homeIno ?? null,
+          };
+          return {
+            path: dirPath,
+            realPath: dirPath,
+            dev: st.dev,
+            ino: st.ino,
+            basePath: baseIdentity.realPath,
+            baseDev: baseIdentity.dev,
+            baseIno: baseIdentity.ino,
+            baseIdentity,
+            identity,
+          };
+        } catch (err) {
+          if (err?.code === "ELOOP" || err?.code === "ENOTDIR" || err?.code === "ENOENT") continue;
+          throw err;
+        } finally {
+          if (dirFd !== null) { try { fs.closeSync(dirFd); } catch {} }
+        }
+      }
+      throw new Error(`[browser-env] Failed to create verified empty bound directory under ${baseIdentity.realPath}`);
+    } finally {
+      if (baseFd !== null) { try { fs.closeSync(baseFd); } catch {} }
+    }
+  }
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const name = `${prefix}${crypto.randomBytes(8).toString("hex")}`;
+    const dirPath = path.join(baseIdentity.realPath, name);
+    try {
+      fs.mkdirSync(dirPath, { mode: 0o700 });
+    } catch (err) {
+      if (err?.code === "EEXIST") continue;
+      throw err;
+    }
+    let dirFd = null;
+    try {
+      let st;
+      if (platform !== "win32" && process.platform !== "win32") {
+        const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+        dirFd = fs.openSync(dirPath, dirFlags);
+        st = fs.fstatSync(dirFd);
+      } else {
+        st = fs.lstatSync(dirPath);
+        if (st.isSymbolicLink()) continue;
+      }
+      if (!st.isDirectory()) continue;
+      if (currentUid !== null && st.uid !== currentUid) continue;
+      if (fs.readdirSync(dirPath).length !== 0) continue;
+      if (effectiveOwnerPid !== null) {
+        let pidFd = null;
+        try {
+          pidFd = fs.openSync(path.join(dirPath, SNAP_OWNER_PID_FILE), pidFlags, 0o600);
+          fs.writeSync(pidFd, `${effectiveOwnerPid}\n`);
+        } catch (pidErr) {
+          if (pidErr?.code === "EEXIST" || pidErr?.code === "ELOOP") continue;
+          throw pidErr;
+        } finally {
+          if (pidFd !== null) { try { fs.closeSync(pidFd); } catch {} }
+        }
+      }
+      const identity = {
+        realPath: dirPath,
+        dev: st.dev,
+        ino: st.ino,
+        homeReal: baseIdentity.homeReal ?? null,
+        homeDev: baseIdentity.homeDev ?? null,
+        homeIno: baseIdentity.homeIno ?? null,
+      };
+      return {
+        path: dirPath,
+        realPath: dirPath,
+        dev: st.dev,
+        ino: st.ino,
+        basePath: baseIdentity.realPath,
+        baseDev: baseIdentity.dev,
+        baseIno: baseIdentity.ino,
+        baseIdentity,
+        identity,
+      };
+    } catch (err) {
+      if (err?.code === "ELOOP" || err?.code === "ENOTDIR" || err?.code === "ENOENT") continue;
+      throw err;
+    } finally {
+      if (dirFd !== null) { try { fs.closeSync(dirFd); } catch {} }
+    }
+  }
+  throw new Error(`[browser-env] Failed to create verified empty bound directory under ${baseIdentity.realPath}`);
+}
+
+/**
  * Sweep stale `vs-pw-*` stage dirs under `base` (skipping any whose owner PID is still alive, and never touching
  * CDP `vs-c-*` dirs) and create a fresh one owned by `ownerPid` for this run.
  */
@@ -683,11 +866,7 @@ export function createSnapStageDir(
   if (!verifyDirIdentity(baseIdentity, { home, platform })) {
     throw new Error(`[browser-env] Refusing to create snap stage dir after base directory changed: ${base}`);
   }
-  const dir = fs.mkdtempSync(path.join(baseIdentity.realPath, SNAP_RUN_PREFIX));
-  if (Number.isInteger(ownerPid) && ownerPid > 0) {
-    try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
-  }
-  return dir;
+  return createBoundDir(baseIdentity, SNAP_RUN_PREFIX, { ownerPid, home, platform }).path;
 }
 
 /**
