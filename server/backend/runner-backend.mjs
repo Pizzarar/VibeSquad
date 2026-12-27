@@ -2099,7 +2099,7 @@ export class RunnerBackend {
 
   async fetchAgents(opts = {}) {
     const includeArchived = opts?.filter?.includeArchived;
-    const recs = await this.fetchAllRecs(undefined, { archived: !!includeArchived });
+    const recs = await this.fetchAllRecs(undefined, { archived: !!includeArchived, fresh: opts?.fresh === true });
     // Archived records are dropped before toAgent (most of a long-lived roster is archived; converting them all on every
     // read was a hot spot on the server loop). Same result: toAgent's archivedAt is set exactly when rec.archivedAt is a number.
     const entries = [];
@@ -2779,8 +2779,9 @@ export class RunnerBackend {
    * archived: false asks the runner to leave archived records out (archived=0; an older runner ignores it and callers filter anyway).
    * Records are shared by concurrent callers (see rosterGet): treat them as read-only.
    */
-  async fetchAllRecs(skip = new Set(), { archived = true } = {}) {
-    const recs = await this.rosterGet(archived ? "/agents?full=1" : "/agents?full=1&archived=0");
+  async fetchAllRecs(skip = new Set(), { archived = true, fresh = false } = {}) {
+    const route = archived ? "/agents?full=1" : "/agents?full=1&archived=0";
+    const recs = await (fresh ? this.rosterRead(route) : this.rosterGet(route));
     return skip.size ? recs.filter((r) => !skip.has(r.id)) : recs;
   }
 

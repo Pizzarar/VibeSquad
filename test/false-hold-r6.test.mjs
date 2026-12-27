@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import fs, { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { setImmediate as nextImmediate } from "node:timers/promises";
+import { once } from "node:events";
+import { setImmediate as nextImmediate, setTimeout as delay } from "node:timers/promises";
 
 import { Runner } from "../runner/runner.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
-import { writeDiscovery } from "../runner/server.mjs";
+import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import * as leadHandoffMod from "../server/lead-handoff.mjs";
 import { loadBrainstormThresholds, startTokenWatcher } from "../server/token-watch.mjs";
@@ -2848,6 +2849,133 @@ test("r20: retry reads the roster once and keeps peer-blocked Buddies eligible",
       assert.equal(h.restarts().length, expected);
       assert.equal(h.fetchCount(), 1);
       assert.equal(h.listCount(), 1);
+    });
+  }
+});
+
+test("r21: retry roster read bypasses warm cache for internal status and usage changes", async (t) => {
+  for (const mode of ["wake", "idle", "usage-drop"]) {
+    await t.test(`stream gap with warm cache (${mode})`, async () => {
+      const home = mkTmp(`r21-cached-${mode}-`);
+      t.after(() => rmSync(home, { recursive: true, force: true }));
+      const token = "test-token";
+      let emit;
+      const native = new Runner({
+        dir: join(home, "agents"),
+        parkGraceMs: 60_000,
+        adapters: {
+          fake: {
+            canPark: true,
+            start(args) {
+              emit = args.emit;
+              return { pid: 424242, send() { emit("status", { status: "running" }); }, cancel() {}, kill() {} };
+            },
+          },
+        },
+      });
+      const id = native.create({
+        provider: "fake",
+        cwd: home,
+        prompt: "fixture",
+        meta: {
+          labels: {
+            team: "vibesquad",
+            lane: "vibesquad",
+            role: "brainstorm",
+            "vs.token-warned": "1",
+          },
+        },
+      });
+      emit("session", { sessionId: "fixture-session" });
+      emit("usage", { contextTokens: 255_000, contextMax: 400_000 });
+      emit("turn_done", {});
+      emit("status", { status: "idle" });
+      assert.equal(native.status(id).usage.contextTokens, 255_000);
+      const server = createServer(native, { token });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const port = server.address().port;
+      writeDiscovery(home, { port, token });
+      const firstFailure = Promise.withResolvers();
+      let primed = false;
+      let sseAllowed = true;
+      let sse;
+      const trace = [];
+      const dispatches = [];
+      const client = new RunnerClient({
+        home,
+        fetchImpl: async (url, options) => {
+          const pathname = new URL(url).pathname;
+          if (pathname === "/events") {
+            if (!sseAllowed) return new Response(null, { status: 503 });
+            return new Response(new ReadableStream({ start(controller) { sse = controller; } }));
+          }
+          const response = await fetch(url, options);
+          if (primed) {
+            const json = await response.clone().json();
+            if (pathname === "/agents") trace.push(["roster", json.agents.map((a) => ({ status: a.status, tokens: a.usage?.contextTokens })), json.writeSeq]);
+            if (pathname === "/agents/" + id) trace.push(["subject", json.status]);
+            if (pathname === "/write-seq") trace.push(["write-seq", json]);
+          }
+          return response;
+        },
+      });
+      const backend = new RunnerBackend({ client, rootDir: home, hooks: false });
+      backend.enableCatchUp();
+      const watcher = startTokenWatcher({
+        runner: backend,
+        rootDir: home,
+        baseHome: home,
+        isAsleep: () => false,
+        getBuddyThresholds: () => ({ compactTokens: 150_000, restartTokens: 250_000, warnTokens: 80_000 }),
+        compactor: { run: async () => ({ outcome: "skipped", reason: "unsupported" }) },
+        async restartBuddy({ oldAgent, usedTokens }) {
+          dispatches.push({ supplied: oldAgent.status, usedTokens, runner: native.status(id).status });
+          if (dispatches.length === 1) {
+            sseAllowed = false;
+            sse.close();
+            firstFailure.resolve();
+            throw new Error("first restart failed before spawn");
+          }
+          return { ok: true };
+        },
+      });
+      try {
+        const start = await Promise.race([
+          firstFailure.promise.then(() => Date.now()),
+          delay(2500, null, { ref: false }).then(() => { throw new Error("first dispatch never fired"); }),
+        ]);
+        await delay(Math.max(0, 4200 + start - Date.now()));
+        const stamp = await client.runnerWriteSeq();
+        const warm = (await backend.listAgents()).find((a) => a.id === id);
+        assert.equal(warm.status, "idle");
+        assert.equal(warm.lastUsage.contextWindowUsedTokens, 255_000);
+        primed = true;
+        if (mode === "wake") {
+          const entry = native.live.get(id);
+          entry.heldWork = [{ pid: 424243, name: "fixture job", cmd: "fixture job" }];
+          native._wakeAfterBackground(id, entry);
+          assert.equal(native.status(id).status, "running");
+          assert.equal(native.timeline(id).filter((event) => event.type === "input").at(-1).origin, "bg-wake");
+          assert.deepEqual(await client.runnerWriteSeq(), stamp);
+        } else if (mode === "usage-drop") {
+          emit("usage", { contextTokens: 80_000, contextMax: 400_000 });
+          assert.equal(native.status(id).usage.contextTokens, 80_000);
+          assert.deepEqual(await client.runnerWriteSeq(), stamp);
+        }
+        await delay(Math.max(0, 5400 + start - Date.now()));
+        assert.equal(dispatches.length, mode === "idle" ? 2 : 1, `unexpected dispatches for ${mode}: ${JSON.stringify({ dispatches, trace })}`);
+        assert.equal(trace.filter(([kind]) => kind === "roster").length, 1, `retry must send its own /agents GET despite warm cache: ${JSON.stringify(trace)}`);
+        if (mode === "idle") {
+          assert.equal(dispatches[1].supplied, "idle");
+          assert.equal(dispatches[1].runner, "idle");
+        }
+      } finally {
+        watcher.stop();
+        native.shutdown();
+        server.closeAllConnections();
+        await new Promise((done) => server.close(done));
+      }
     });
   }
 });

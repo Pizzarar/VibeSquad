@@ -248,7 +248,7 @@ export function startTokenWatcher({
     let nowSnap = null;
     if (useRoster) {
       try {
-        const res = await runner.listAgents();
+        const res = await runner.listAgents({ fresh: true });
         if (Array.isArray(res)) roster = res;
       } catch {
         roster = null;
