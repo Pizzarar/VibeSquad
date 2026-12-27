@@ -1213,9 +1213,21 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
   };
 
-  const restartName = await takeRestartName(outDir, d.platform, (e) => step('restart mutex unavailable', { code: e?.code ?? null, error: e?.message ?? String(e) }));
+  const onNameError = (e) => step('restart mutex unavailable', { code: e?.code ?? null, error: e?.message ?? String(e) });
+  let restartName = await takeRestartName(outDir, d.platform, onNameError);
+  if (restartName === 'busy' && !existsSync(lockFile)) {
+    const waitStart = d.now();
+    const deadline = waitStart + 2000;
+    while (restartName === 'busy' && !existsSync(lockFile) && d.now() < deadline) {
+      await d.sleep(100);
+      restartName = await takeRestartName(outDir, d.platform, onNameError);
+    }
+    if (restartName === 'busy' && !existsSync(lockFile)) {
+      step('restart mutex busy without lock file', { waitedMs: d.now() - waitStart });
+    }
+  }
   const nameServer = restartName && restartName !== 'busy' ? restartName : null;
-  if (restartName === 'busy') {
+  if (restartName === 'busy' && existsSync(lockFile)) {
     const holder = readJson(lockFile);
     if (!(typeof holder?.at === 'number' && Number.isFinite(holder.at) && d.now() - holder.at >= 45 * 60000)) {
       const who = holder?.pid ? ` (pid ${holder.pid})` : '';
@@ -1226,23 +1238,28 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       return result;
     }
   }
-  if (!takeLock()) {
-    const holder = readJson(lockFile);
-    if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
-      step('abort', { reason: `another restart is running (pid ${holder.pid})` });
-      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
-      result.errors.push('already running');
-      result.alreadyRunning = true;
-      await releaseRestartName(nameServer);
-      return result;
-    }
-    rmSync(lockFile, { force: true });
+  try {
     if (!takeLock()) {
-      emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
-      result.errors.push('could not take restart lock');
-      await releaseRestartName(nameServer);
-      return result;
+      const holder = readJson(lockFile);
+      if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
+        step('abort', { reason: `another restart is running (pid ${holder.pid})` });
+        emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
+        result.errors.push('already running');
+        result.alreadyRunning = true;
+        await releaseRestartName(nameServer);
+        return result;
+      }
+      rmSync(lockFile, { force: true });
+      if (!takeLock()) {
+        emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
+        result.errors.push('could not take restart lock');
+        await releaseRestartName(nameServer);
+        return result;
+      }
     }
+  } catch (e) {
+    await releaseRestartName(nameServer);
+    throw e;
   }
   // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
   const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });

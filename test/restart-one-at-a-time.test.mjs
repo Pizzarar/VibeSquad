@@ -193,11 +193,15 @@ function readEntries(entriesFile) {
   return readFileSync(entriesFile, "utf8").split(/\r?\n/).filter(Boolean);
 }
 
-function stubDeps({ onEnter, nowOffsetMs = 0, listen } = {}) {
+const hasOsName = process.platform === "linux" || process.platform === "win32";
+const skipWithoutOsName = hasOsName ? false : `OS restart mutex only runs on linux/win32 (host: ${process.platform})`;
+
+function stubDeps({ onEnter, nowOffsetMs = 0, now, sleep, pidAlive } = {}) {
   return {
     systemd: null,
-    now: () => Date.now() + nowOffsetMs,
-    sleep: () => Promise.resolve(),
+    now: now ?? (() => Date.now() + nowOffsetMs),
+    sleep: sleep ?? (() => Promise.resolve()),
+    ...(pidAlive ? { pidAlive } : {}),
     coord: async () => ({}),
     listenerPid: () => {
       if (onEnter) onEnter();
@@ -225,7 +229,7 @@ function tryBindSocket(outDir) {
   });
 }
 
-test("dead holder lock file + 8 children together: exactly one enters, 7 say already-running (x10)", async () => {
+test("dead holder lock file + 8 children together: exactly one enters, 7 say already-running (x10)", { skip: skipWithoutOsName }, async () => {
   for (let round = 1; round <= 10; round++) {
     const dirs = makeWorldDirs();
     const entriesFile = path.join(dirs.root, "entries.log");
@@ -249,11 +253,14 @@ test("dead holder lock file + 8 children together: exactly one enters, 7 say alr
   }
 });
 
-test("no lock file + 8 children together, one paused between taking OS name and writing lock file: still exactly one", async () => {
+test("no lock file + 8 children together, one paused between taking OS name and writing lock file: still exactly one", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const entriesFile = path.join(dirs.root, "entries.log");
   const pausedSignal = path.join(dirs.root, "paused");
   const releaseSignal = path.join(dirs.root, "release");
+  const enteredSignal = path.join(dirs.root, "entered");
+  const holdInBodySignal = path.join(dirs.root, "hold-release");
+  const gateFile = path.join(dirs.root, "go");
 
   const holder = runChild({
     ...dirs,
@@ -261,18 +268,27 @@ test("no lock file + 8 children together, one paused between taking OS name and 
     pauseBeforeLockFile: true,
     pausedSignal,
     releaseSignal,
+    enteredSignal,
+    holdInBodySignal,
   });
   await waitForFile(pausedSignal);
   assert.equal(existsSync(dirs.lockFile), false, "holder has the OS name but has not written lock file yet");
 
-  const contenders = Array.from({ length: 7 }, () => runChild({ ...dirs, entriesFile }));
-  const contenderOutcomes = await Promise.all(contenders.map((c) => c.done));
-  assert.equal(contenderOutcomes.filter((o) => o.result?.alreadyRunning).length, 7, "all 7 contenders must be refused");
-  assert.ok(contenderOutcomes.every((o) => o.result.logs.some((l) => l.includes('"reason":"already-running"'))));
+  const readyFiles = Array.from({ length: 7 }, (_, i) => path.join(dirs.root, `ready-${i}`));
+  const contenders = readyFiles.map((readyFile) => runChild({ ...dirs, entriesFile, readyFile, startGateFile: gateFile }));
+  await Promise.all(readyFiles.map((f) => waitForFile(f)));
+  writeFileSync(gateFile, "go");
+  await new Promise((r) => setTimeout(r, 250));
   assert.equal(existsSync(dirs.lockFile), false, "still no lock file while holder is paused");
   assert.equal(readEntries(entriesFile).length, 0, "no contender entered restart body");
 
   writeFileSync(releaseSignal, "go");
+  await waitForFile(enteredSignal);
+  const contenderOutcomes = await Promise.all(contenders.map((c) => c.done));
+  assert.equal(contenderOutcomes.filter((o) => o.result?.alreadyRunning).length, 7, "all 7 contenders must be refused");
+  assert.ok(contenderOutcomes.every((o) => o.result.logs.some((l) => l.includes('"reason":"already-running"'))));
+
+  writeFileSync(holdInBodySignal, "go");
   const holderOut = await holder.done;
   assert.equal(holderOut.result?.alreadyRunning, false, `holder stderr=${holderOut.stderr}`);
   assert.deepEqual(readEntries(entriesFile), [String(holder.child.pid)], "only holder entered restart body");
@@ -372,7 +388,7 @@ test("listen fails with non-EADDRINUSE error: logs one step and runs base path",
     const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
     const r = await restartRuntime(
       { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
-      stubDeps({ onEnter: () => { entered += 1; } }),
+      { ...stubDeps({ onEnter: () => { entered += 1; } }), platform: "linux" },
       env,
       () => {}
     );
@@ -385,7 +401,7 @@ test("listen fails with non-EADDRINUSE error: logs one step and runs base path",
   }
 });
 
-test("in-process sequential runs: name is free after success, exception under lock, already-running, and lock-failed", async () => {
+test("in-process sequential runs: name is free after success, exception under lock, already-running, and lock-failed", { skip: skipWithoutOsName }, async () => {
   const { restartRuntime } = await import(SCRIPT_URL);
   const fs = await import("node:fs");
   const { syncBuiltinESMExports } = await import("node:module");
@@ -461,7 +477,7 @@ test("in-process sequential runs: name is free after success, exception under lo
   }
 });
 
-test("grandchild process started by holder does not keep the name after holder exits", async () => {
+test("grandchild process started by holder does not keep the name after holder exits", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const entriesFile = path.join(dirs.root, "entries.log");
   const gcFile = path.join(dirs.root, "grandchild.pid");
@@ -481,5 +497,167 @@ test("grandchild process started by holder does not keep the name after holder e
   } finally {
     try { process.kill(gcPid, "SIGKILL"); } catch {}
     spawnedPids.delete(gcPid);
+  }
+});
+
+test("hung holder keeps the name; 46-minute-old lock file is taken over; taker finishes and removes file; next run enters", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+  const hungSrv = net.createServer((s) => s.destroy());
+  await new Promise((resolve, reject) => {
+    hungSrv.once("error", reject);
+    hungSrv.listen({ path: osSocketPath(dirs.outDir), exclusive: true }, resolve);
+  });
+  try {
+    let clock = Date.now();
+    let entered = 0;
+    let sleepCalls = 0;
+    const deps = stubDeps({
+      onEnter: () => { entered += 1; },
+      now: () => clock,
+      sleep: (ms) => { clock += ms; sleepCalls += 1; return Promise.resolve(); },
+      pidAlive: (p) => p === 555555,
+    });
+
+    writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
+    const taker = await restartRuntime(opts, deps, env, () => {});
+    assert.equal(taker.alreadyRunning, undefined, "46-minute-old lock file must be taken over");
+    assert.equal(entered, 1, "taker entered");
+    assert.equal(existsSync(dirs.lockFile), false, "taker removed lock file");
+    assert.equal(sleepCalls, 0, "did not wait when lock file was present");
+
+    // Hung holder still holds the OS name, and there is no lock file now.
+    const next = await restartRuntime(opts, deps, env, () => {});
+    assert.equal(next.alreadyRunning, undefined, "next run must enter after 2s busy-no-file wait");
+    assert.equal(entered, 2, "next run entered");
+    assert.equal(existsSync(dirs.lockFile), false, "next run removed lock file");
+    assert.equal(next.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 1, "logged one step after 2s wait");
+    assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s using injected clock/sleep");
+  } finally {
+    await new Promise((r) => hungSrv.close(() => r()));
+  }
+});
+
+test("directory at lock-file path: first call throws as on base; after removing it, same process can run at once", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+  mkdirSync(dirs.lockFile);
+
+  await assert.rejects(
+    () => restartRuntime(opts, stubDeps(), env, () => {}),
+    (err) => err && (err.code === "ERR_FS_EISDIR" || err.code === "EISDIR")
+  );
+  assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name must be released when lock-file block throws");
+
+  rmSync(dirs.lockFile, { recursive: true, force: true });
+  let entered = 0;
+  const r2 = await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+  assert.equal(r2.alreadyRunning, undefined, "retry in same process must not be blocked");
+  assert.equal(entered, 1, "retry entered");
+});
+
+test("busy, no file, and file appears within 2 seconds: refused", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const origCreateServer = net.createServer;
+  let clock = Date.now();
+  let sleeps = 0;
+  let entered = 0;
+  let listens = 0;
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = () => {
+      listens += 1;
+      setImmediate(() => ee.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })));
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const r = await restartRuntime(
+      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
+      {
+        ...stubDeps({
+          onEnter: () => { entered += 1; },
+          now: () => clock,
+          sleep: (ms) => {
+            clock += ms;
+            sleeps += 1;
+            if (sleeps === 3) writeFileSync(dirs.lockFile, JSON.stringify({ pid: 777777, at: clock }));
+            return Promise.resolve();
+          },
+        }),
+        platform: "linux",
+      },
+      env,
+      () => {}
+    );
+    assert.equal(r.alreadyRunning, true, "must refuse once lock file appears");
+    assert.equal(entered, 0, "must not enter");
+    assert.equal(sleeps, 3, "stopped polling when lock file appeared");
+    assert.equal(listens, 4, "tried name before checking file on each poll");
+    assert.ok(r.steps.some((s) => s.step === "abort" && String(s.reason).includes("pid 777777")));
+    assert.equal(r.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 0);
+  } finally {
+    net.createServer = origCreateServer;
+  }
+});
+
+test("busy, no file, and name is freed within 2 seconds: enters as owner", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const origCreateServer = net.createServer;
+  let clock = Date.now();
+  let sleeps = 0;
+  let entered = 0;
+  let listens = 0;
+  let closed = 0;
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = (_opts, cb) => {
+      listens += 1;
+      if (listens <= 3) {
+        setImmediate(() => ee.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })));
+      } else {
+        setImmediate(() => cb?.());
+      }
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => { closed += 1; cb?.(); };
+    return ee;
+  };
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const r = await restartRuntime(
+      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
+      {
+        ...stubDeps({
+          onEnter: () => { entered += 1; },
+          now: () => clock,
+          sleep: (ms) => { clock += ms; sleeps += 1; return Promise.resolve(); },
+        }),
+        platform: "linux",
+      },
+      env,
+      () => {}
+    );
+    assert.equal(r.alreadyRunning, undefined, "must enter once name is freed");
+    assert.equal(entered, 1, "entered restart body");
+    assert.equal(sleeps, 3, "stopped polling when name was taken");
+    assert.equal(listens, 4, "acquired name on 4th attempt");
+    assert.equal(closed, 1, "released owned name on exit");
+    assert.equal(r.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 0);
+  } finally {
+    net.createServer = origCreateServer;
   }
 });
