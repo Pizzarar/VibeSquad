@@ -3,10 +3,13 @@
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";
 export const PROMISE_VIEW_KEY = "vs.timeline.promiseView.v1";
+export const PROMISE_VIEW_KEY_V2 = "vs.timeline.promiseView.v2";
 export const PROMISE_SORT_KEY = "vs.timeline.promiseSort.v1";
 export const PROMISE_REFRESH_MS = 10_000;
 
 export type TimelinePromiseViewMode = "map" | "donut" | "timeline" | "floor";
+export type TimelineOtherViewMode = "features" | "board" | "waves";
+export type TimelineViewSelection = TimelinePromiseViewMode | TimelineOtherViewMode;
 export type TimelinePromiseSortMode = "order" | "closest" | "recent" | "working";
 
 export const PROMISE_SORT_OPTIONS: readonly { id: TimelinePromiseSortMode; label: string }[] = [
@@ -81,22 +84,35 @@ export type TimelinePromisesParseResult =
 
 type StorageLike = Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
-export function readPromiseViewMode(store: StorageLike): TimelinePromiseViewMode {
+const VALID_SELECTIONS = new Set<string>(["map", "donut", "timeline", "floor", "features", "board", "waves"]);
+
+/** Read the saved desktop Timeline view selection. Devices with only legacy v1 keys open on Floor once, then remember what is picked. */
+export function readTimelineViewSelection(store: StorageLike): TimelineViewSelection {
   try {
-    const raw = store?.getItem(PROMISE_VIEW_KEY);
-    if (raw === "map" || raw === "donut" || raw === "timeline" || raw === "floor") return raw;
+    const raw = store?.getItem(PROMISE_VIEW_KEY_V2);
+    if (raw && VALID_SELECTIONS.has(raw)) return raw as TimelineViewSelection;
   } catch {
     // storage may be unavailable
   }
-  return "map";
+  return "floor";
+}
+
+export function writeTimelineViewSelection(store: StorageLike, selection: TimelineViewSelection): void {
+  try {
+    store?.setItem(PROMISE_VIEW_KEY_V2, selection);
+  } catch {
+    // storage may be unavailable
+  }
+}
+
+export function readPromiseViewMode(store: StorageLike): TimelinePromiseViewMode {
+  const sel = readTimelineViewSelection(store);
+  if (sel === "features" || sel === "board" || sel === "waves") return "timeline";
+  return sel;
 }
 
 export function writePromiseViewMode(store: StorageLike, mode: TimelinePromiseViewMode): void {
-  try {
-    store?.setItem(PROMISE_VIEW_KEY, mode);
-  } catch {
-    // storage may be unavailable
-  }
+  writeTimelineViewSelection(store, mode);
 }
 
 export function readPromiseSortMode(store: StorageLike): TimelinePromiseSortMode {

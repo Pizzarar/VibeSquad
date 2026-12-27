@@ -9,7 +9,7 @@ import test from "node:test";
 import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { PROMISE_VIEW_KEY_V2 } from "../src/timelinePromiseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -230,7 +230,7 @@ test("useTimelinePromises keeps loaded promises and detail sheet across 404 and 
       let payload = makePayload();
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
-        initScript: `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+        initScript: `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
         routeHandlers: [
           [/\/__vibesquad\/timeline-promises(?:\?|$)/, (r) => {
             calls += 1;

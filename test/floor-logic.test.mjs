@@ -6,10 +6,18 @@ import {
   buildFloorModel,
   diffStateSignatures,
   formatAccountFuelLine,
+  formatStartedLabel,
   formatSyncAge,
   mapColsCount,
 } from "../src/floorLogic.ts";
-import { readPromiseViewMode, writePromiseViewMode, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import {
+  PROMISE_VIEW_KEY,
+  PROMISE_VIEW_KEY_V2,
+  readPromiseViewMode,
+  readTimelineViewSelection,
+  writePromiseViewMode,
+  writeTimelineViewSelection,
+} from "../src/timelinePromiseLogic.ts";
 
 const P = "sample-proj";
 const NOW = Date.parse("2026-12-26T16:00:00Z");
@@ -72,15 +80,26 @@ function build({ status = makeStatus(), views = [], pending = [], promises = [],
   });
 }
 
-test("promise view mode persists floor and keeps map default", () => {
+test("promise view mode defaults to floor, migrates legacy v1 once, and remembers explicit choices", () => {
   const raw = new Map();
   const store = { getItem: (k) => raw.get(k) ?? null, setItem: (k, v) => raw.set(k, v) };
-  assert.equal(readPromiseViewMode(store), "map");
-  writePromiseViewMode(store, "floor");
   assert.equal(readPromiseViewMode(store), "floor");
-  assert.equal(raw.get(PROMISE_VIEW_KEY), "floor");
-  store.setItem(PROMISE_VIEW_KEY, "invalid");
+  assert.equal(readTimelineViewSelection(store), "floor");
+  // Legacy v1 saved choice ("map", "donut", "timeline") opens on Floor once.
+  for (const legacy of ["map", "donut", "timeline"]) {
+    store.setItem(PROMISE_VIEW_KEY, legacy);
+    assert.equal(readPromiseViewMode(store), "floor");
+  }
+  // Explicit choices persisted under v2 are remembered.
+  writePromiseViewMode(store, "map");
   assert.equal(readPromiseViewMode(store), "map");
+  assert.equal(raw.get(PROMISE_VIEW_KEY_V2), "map");
+  writeTimelineViewSelection(store, "board");
+  assert.equal(readTimelineViewSelection(store), "board");
+  assert.equal(readPromiseViewMode(store), "timeline");
+  store.setItem(PROMISE_VIEW_KEY_V2, "invalid");
+  assert.equal(readPromiseViewMode(store), "floor");
+  assert.equal(readTimelineViewSelection(store), "floor");
 });
 
 test("empty project produces empty Floor with zero unblock space", () => {
@@ -529,4 +548,245 @@ test("permission request(s) text is pluralized on Floor", () => {
   assert.doesNotMatch(`${m.tickerText} ${ubText} ${tileText}`, /request\(s\)/i);
   assert.match(ubText, /1 permission request\b/);
   assert.match(ubText, /2 permission requests\b/);
+});
+
+test("readyStrip excludes failed review, already-landed/unknown, closed/superseded, and unmapped; keeps genuinely ready", () => {
+  const revFailAgent = makeAgent("rev-fail", {
+    status: "idle",
+    agentType: "review",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+    lastMessage: "FAIL 6/4/0 35a4e790e — stop paths still open",
+    labels: { profile: "Review", unit: "calm-rev-fail", feature: "Calm restarts dead-runner guard" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-sup",
+        project: P,
+        lane: "core",
+        state: "done",
+        retired: { outcome: "superseded", ts: new Date(NOW - 30 * 60_000).toISOString() },
+        nextAction: "Superseded batch",
+      },
+      {
+        workId: "w-revfail",
+        project: P,
+        lane: "core",
+        state: "done",
+        nextAction: "Failed review work",
+        dispatch: {
+          attempts: [
+            { profile: "Implement", agentId: "b1", outcome: "written", ts: new Date(NOW - 40 * 60_000).toISOString() },
+            { profile: "Review", agentId: "r1", outcome: "failed", ts: new Date(NOW - 20 * 60_000).toISOString() },
+          ],
+        },
+      },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "calm-rev-fail", status: "done", goal: "Calm restarts dead-runner guard", feature: "Calm restarts dead-runner guard", inRunningVersion: false },
+        { id: "batch-20-live", status: "done", goal: "Batch 20 goes live", feature: "Batch 20 goes live", inRunningVersion: "unknown" },
+        { id: "w-sup", status: "done", goal: "Superseded batch", feature: "Superseded batch", inRunningVersion: false },
+        { id: "w-revfail", status: "done", goal: "Failed review work", feature: "Failed review work", inRunningVersion: false },
+        { id: "truly-ready", status: "done", goal: "Harbor Bell Ready", feature: "Harbor Bell Ready", inRunningVersion: false },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "calm-rev-fail", feature: "Calm restarts dead-runner guard", kind: "fix", writerStartAt: NOW - 90 * 60_000, lastEventAt: NOW - 15 * 60_000, builtAt: NOW - 15 * 60_000, landedAt: null, inRunningVersion: false },
+        { unit: "batch-20-live", feature: "Batch 20 goes live", kind: "fix", writerStartAt: NOW - 240 * 60_000, lastEventAt: NOW - 180 * 60_000, builtAt: null, landedAt: NOW - 180 * 60_000, landedSha: "ff2f72bd8", inRunningVersion: "unknown" },
+        { unit: "truly-ready", feature: "Harbor Bell Ready", kind: "feature", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 10 * 60_000, builtAt: NOW - 10 * 60_000, landedAt: null, inRunningVersion: false },
+      ],
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(revFailAgent, { agentType: "review" })] }])],
+  });
+  const titles = m.readyStrip.map((c) => c.title);
+  assert.deepEqual(titles, ["Harbor Bell Ready"]);
+});
+
+test("moving card separates current turn clock from total age, shows check loop, and filters unrelated steps", () => {
+  const activeStart = NOW - 8.5 * 60_000;
+  const totalStart = NOW - 24 * 60 * 60_000 - 15 * 60_000;
+  const revAgent = makeAgent("Solid583", {
+    status: "running",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    createdAt: new Date(NOW - 10 * 60_000).toISOString(),
+    activeTurn: { turnId: "t9", startedAt: new Date(activeStart).toISOString() },
+    openToolName: "Running tests",
+    openToolSince: NOW - 2 * 60_000,
+    labels: { profile: "Review", unit: "w39-calm", feature: "Work through the saved ideas" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w39-calm",
+        project: P,
+        lane: "core",
+        state: "review",
+        nextAction: "Calm restarts dead-runner guard",
+        createdAt: new Date(totalStart).toISOString(),
+        dispatch: {
+          attempts: [
+            ...Array.from({ length: 8 }, (_, i) => ({
+              profile: "Review",
+              agentId: `old-r-${i}`,
+              outcome: "failed",
+              ts: new Date(totalStart + i * 60 * 60_000).toISOString(),
+            })),
+            { profile: "Review", agentId: "Solid583", ts: new Date(activeStart).toISOString() },
+          ],
+        },
+      },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "z-done-1", status: "done", goal: "Landed on origin/master", feature: "Work through the saved ideas", inRunningVersion: true },
+        { id: "z-done-2", status: "done", goal: "Owner answered (batch scope)", feature: "Work through the saved ideas", inRunningVersion: true },
+        { id: "z-done-3", status: "done", goal: "Unrelated completed task", feature: "Work through the saved ideas", inRunningVersion: true },
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "z-done-1", feature: "Work through the saved ideas", kind: "fix", writerStartAt: totalStart, lastEventAt: totalStart + 10_000, landedAt: totalStart + 10_000, landedSha: "aaa1111", inRunningVersion: true },
+        { unit: "z-done-2", feature: "Work through the saved ideas", kind: "fix", writerStartAt: totalStart, lastEventAt: totalStart + 20_000, landedAt: totalStart + 20_000, landedSha: "bbb2222", inRunningVersion: true },
+        { unit: "z-done-3", feature: "Work through the saved ideas", kind: "fix", writerStartAt: totalStart, lastEventAt: totalStart + 30_000, landedAt: totalStart + 30_000, landedSha: "ccc3333", inRunningVersion: true },
+      ],
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(revAgent, { agentType: "review" })] }])],
+  });
+  const card = m.moving.find((c) => c.title.includes("Work through the saved ideas"));
+  assert.ok(card);
+  assert.equal(card.turnStartedAt, activeStart);
+  assert.equal(card.turnElapsedText, "8 min");
+  assert.equal(card.startedLabel, "Started yesterday");
+  assert.equal(formatStartedLabel(NOW - 30 * 60_000, NOW)?.startsWith("Started "), true);
+  assert.equal(card.checkRound, 9);
+  assert.equal(card.failedChecks, 8);
+  assert.equal(card.checkLoopLabel, "Check 9 · failed 8 times");
+  // Unrelated steps from the same feature must NOT appear on this job's card.
+  assert.deepEqual(card.pieces, []);
+  assert.equal(card.stepText, "Running tests");
+  assert.doesNotMatch(card.stepText ?? "", /Step \d+\/\d+/);
+});
+
+test("multi-step own job orders filled bars before active so Step X/Y always agrees with bars", () => {
+  const bAgent = makeAgent("u-b", {
+    status: "running",
+    activeTurn: { turnId: "t1", startedAt: new Date(NOW - 3 * 60_000).toISOString() },
+    labels: { job: "Active step", unit: "a-now", feature: "Own Multi" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-multi",
+        project: P,
+        lane: "core",
+        state: "active",
+        nextAction: "Own Multi",
+        dispatch: { attempts: [{ agentId: "u-b", ts: new Date(NOW - 3 * 60_000).toISOString() }] },
+      },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "a-now", status: "running", goal: "Wire frame", feature: "Own Multi" },
+        { id: "b-done", status: "done", goal: "Build shell", feature: "Own Multi", inRunningVersion: true },
+        { id: "c-done", status: "done", goal: "Add styles", feature: "Own Multi", inRunningVersion: true },
+        { id: "d-todo", status: "todo", goal: "Check mobile", feature: "Own Multi" },
+      ],
+    },
+  });
+  // Directly put own workIds & agentIds onto a single promise row so all 4 pieces belong to this job.
+  const views = [makeView([{ id: "core", members: [makeMember(bAgent)] }])];
+  const m = build({
+    status: {
+      ...status,
+      work: [
+        {
+          workId: "a-now",
+          project: P,
+          lane: "core",
+          state: "active",
+          promiseRef: "prop-multi",
+          nextAction: "Wire frame",
+          dispatch: { attempts: [{ agentId: "u-b", ts: new Date(NOW - 3 * 60_000).toISOString() }] },
+        },
+        { workId: "b-done", project: P, lane: "core", state: "done", promiseRef: "prop-multi", nextAction: "Build shell" },
+        { workId: "c-done", project: P, lane: "core", state: "done", promiseRef: "prop-multi", nextAction: "Add styles" },
+        { workId: "d-todo", project: P, lane: "core", state: "queued", promiseRef: "prop-multi", nextAction: "Check mobile" },
+      ],
+      promises: [
+        { proposalId: "prop-multi", project: P, lane: "core", title: "Own Multi", state: "in-progress", workIds: ["a-now", "b-done", "c-done", "d-todo"] },
+      ],
+    },
+    views,
+  });
+  const card = m.moving.find((c) => c.workIds.includes("a-now"));
+  assert.ok(card);
+  assert.equal(card.chunks.length, 4);
+  const doneCount = card.chunks.filter((c) => c.state === "done").length;
+  assert.equal(doneCount, 2);
+  // Done bars come FIRST, then active, then pending.
+  assert.deepEqual(card.chunks.map((c) => c.state), ["done", "done", "now", "pending"]);
+  assert.equal(card.stepText, "Step 3/4");
+});
+
+test("unblock rows use Waiting for you and Paused honestly instead of false FAILED", () => {
+  const realErrAgent = makeAgent("u-real-err", {
+    status: "error",
+    lastError: "Compile failed with exit 1",
+    updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
+    labels: { job: "Real failure", unit: "u-real-err", feature: "Real Failure" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-fb-tl",
+        project: P,
+        lane: "core",
+        state: "blocked",
+        nextAction: "Feature-based Timeline",
+        blockReason: "PROMISE_UNAUTHORIZED",
+        retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED", reasonCode: "PROMISE_UNAUTHORIZED", ts: new Date(NOW - 120 * 60_000).toISOString() },
+      },
+      {
+        workId: "w-android",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "The Android app works and matches the new look",
+        retired: { outcome: "parked", ts: new Date(NOW - 200 * 60_000).toISOString() },
+      },
+    ],
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(realErrAgent, { attention: { tone: "error", reason: "Compile failed with exit 1" } })] }])],
+  });
+  const fbTl = m.unblock.find((u) => u.title === "Feature-based Timeline");
+  assert.ok(fbTl);
+  assert.equal(fbTl.kind, "waiting");
+  assert.equal(fbTl.tag, "WAITING FOR YOU");
+
+  const android = m.unblock.find((u) => u.title === "The Android app works and matches the new look");
+  assert.ok(android);
+  assert.equal(android.kind, "paused");
+  assert.equal(android.tag, "PAUSED");
+
+  const realFail = m.unblock.find((u) => u.title.toLowerCase().includes("real failure"));
+  assert.ok(realFail);
+  assert.equal(realFail.kind, "failed");
+  assert.equal(realFail.tag, "FAILED");
 });

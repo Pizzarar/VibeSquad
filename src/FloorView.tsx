@@ -3,7 +3,7 @@
 // Zero Try buttons, zero jump-button rows, zero per-feature spend.
 // One shared clock runs while mounted and visible; activity cues freeze when disconnected.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   buildFloorModel,
   diffStateSignatures,
@@ -12,6 +12,7 @@ import {
   mapColsCount,
   type FloorChunk,
   type FloorInspectorTarget,
+  type FloorStripChip,
 } from "./floorLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
@@ -54,7 +55,7 @@ export type FloorViewProps = {
   onAskOverlord?: (text?: string) => void;
 };
 
-type ListDrawerKind = "moving" | "next" | "done" | null;
+type ListDrawerKind = "moving" | "next" | "done" | "checking" | "ready" | null;
 
 function useAccountFuel(minuteBucket: number) {
   const [limits, setLimits] = useState<UsageLimits | null>(null);
@@ -170,6 +171,240 @@ function signatureKey(sigs: Readonly<Record<string, string>>): string {
     .join("\n");
 }
 
+function computeChipFit(
+  chipWidths: readonly number[],
+  availableWidth: number,
+  gap = 5,
+  moreBtnReserve = 94,
+): { visibleCount: number; hiddenCount: number; truncateFirst: boolean } {
+  const total = chipWidths.length;
+  if (total === 0) return { visibleCount: 0, hiddenCount: 0, truncateFirst: false };
+  if (availableWidth <= 0) return { visibleCount: total, hiddenCount: 0, truncateFirst: false };
+
+  let fullWidth = 0;
+  for (let i = 0; i < total; i++) {
+    fullWidth += chipWidths[i] + (i > 0 ? gap : 0);
+  }
+  if (fullWidth <= availableWidth) {
+    return { visibleCount: total, hiddenCount: 0, truncateFirst: false };
+  }
+
+  const budget = Math.max(0, availableWidth - moreBtnReserve - gap);
+  let used = 0;
+  let count = 0;
+  for (let i = 0; i < total; i++) {
+    const needed = chipWidths[i] + (count > 0 ? gap : 0);
+    if (used + needed <= budget) {
+      used += needed;
+      count++;
+    } else {
+      break;
+    }
+  }
+  if (count === 0) {
+    // Either truncate the first chip cleanly beside "+N more", or show only "+N more" if ultra-narrow.
+    if (budget >= 96) {
+      return { visibleCount: 1, hiddenCount: total - 1, truncateFirst: true };
+    }
+    return { visibleCount: 0, hiddenCount: total, truncateFirst: false };
+  }
+  return { visibleCount: count, hiddenCount: total - count, truncateFirst: false };
+}
+
+function FinishStrip({
+  checking,
+  ready,
+  onOpenInspector,
+  onOpenMore,
+}: {
+  checking: readonly FloorStripChip[];
+  ready: readonly FloorStripChip[];
+  onOpenInspector: (targetKey: string) => void;
+  onOpenMore: (kind: "checking" | "ready") => void;
+}) {
+  const [stripRef, stripSize] = useElementSize<HTMLElement>();
+  const chkMeasureRef = useRef<HTMLDivElement | null>(null);
+  const rdyMeasureRef = useRef<HTMLDivElement | null>(null);
+  const chkLabelRef = useRef<HTMLSpanElement | null>(null);
+  const rdyLabelRef = useRef<HTMLSpanElement | null>(null);
+  const [widths, setWidths] = useState<{
+    chk: number[];
+    rdy: number[];
+    chkLbl: number;
+    rdyLbl: number;
+  }>({ chk: [], rdy: [], chkLbl: 74, rdyLbl: 54 });
+
+  useLayoutEffect(() => {
+    const measure = (el: HTMLElement | null) =>
+      el ? Array.from(el.children).map(c => Math.ceil((c as HTMLElement).getBoundingClientRect().width)) : [];
+    const next = {
+      chk: measure(chkMeasureRef.current),
+      rdy: measure(rdyMeasureRef.current),
+      chkLbl: Math.ceil(chkLabelRef.current?.getBoundingClientRect().width ?? 74),
+      rdyLbl: Math.ceil(rdyLabelRef.current?.getBoundingClientRect().width ?? 54),
+    };
+    setWidths(prev => {
+      if (
+        prev.chkLbl === next.chkLbl
+        && prev.rdyLbl === next.rdyLbl
+        && prev.chk.length === next.chk.length
+        && prev.rdy.length === next.rdy.length
+        && prev.chk.every((w, i) => w === next.chk[i])
+        && prev.rdy.every((w, i) => w === next.rdy[i])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [checking, ready, stripSize.w]);
+
+  const w = stripSize.w;
+  const stacked = w > 0 && w < 620;
+  const showNote = w >= 1220;
+  const padX = 24; // left+right padding + border
+  const noteReserve = showNote ? 310 : 0;
+  const arrowReserve = 34; // arrow + gaps
+  const emptyChipW = 46;
+  const stageGap = 7;
+
+  let chkBudget = 0;
+  let rdyBudget = 0;
+  if (w > 0) {
+    if (stacked) {
+      chkBudget = Math.max(0, w - padX - widths.chkLbl - stageGap - 8);
+      rdyBudget = Math.max(0, w - padX - widths.rdyLbl - stageGap - 8);
+    } else {
+      const totalChipsSpace = Math.max(
+        0,
+        w - padX - widths.chkLbl - widths.rdyLbl - stageGap * 2 - arrowReserve - noteReserve - 36,
+      );
+      if (checking.length === 0 && ready.length === 0) {
+        chkBudget = emptyChipW;
+        rdyBudget = emptyChipW;
+      } else if (checking.length === 0) {
+        chkBudget = emptyChipW;
+        rdyBudget = Math.max(0, totalChipsSpace - emptyChipW);
+      } else if (ready.length === 0) {
+        rdyBudget = emptyChipW;
+        chkBudget = Math.max(0, totalChipsSpace - emptyChipW);
+      } else {
+        // Split proportionally to demand while giving each side a fair floor.
+        const chkNeed = widths.chk.reduce((s, x) => s + x + 5, 0);
+        const rdyNeed = widths.rdy.reduce((s, x) => s + x + 5, 0);
+        const half = totalChipsSpace / 2;
+        if (chkNeed <= half) {
+          chkBudget = chkNeed;
+          rdyBudget = Math.max(0, totalChipsSpace - chkNeed);
+        } else if (rdyNeed <= half) {
+          rdyBudget = rdyNeed;
+          chkBudget = Math.max(0, totalChipsSpace - rdyNeed);
+        } else {
+          chkBudget = half;
+          rdyBudget = half;
+        }
+      }
+    }
+  }
+
+  const chkFit = computeChipFit(widths.chk, chkBudget);
+  const rdyFit = computeChipFit(widths.rdy, rdyBudget);
+  const visibleChk = checking.slice(0, chkFit.visibleCount);
+  const visibleRdy = ready.slice(0, rdyFit.visibleCount);
+
+  return (
+    <footer
+      ref={stripRef}
+      className={`floor-finish-strip${stacked ? " is-stacked" : ""}`}
+      aria-label="Finish strip"
+      data-testid="floor-finish-strip"
+    >
+      {/* Hidden measurement row (zero height, never affects layout) */}
+      <div className="floor-fs-measure" aria-hidden="true">
+        <div ref={chkMeasureRef} className="floor-fs-measure-row">
+          {checking.map(chip => (
+            <span key={chip.key} className="floor-fs-chip is-chk">{chip.title}</span>
+          ))}
+        </div>
+        <div ref={rdyMeasureRef} className="floor-fs-measure-row">
+          {ready.map(chip => (
+            <span key={chip.key} className="floor-fs-chip is-rdy">{chip.title}</span>
+          ))}
+        </div>
+      </div>
+
+      <div className={`floor-fs-stage${checking.length === 0 ? " is-empty" : ""}`}>
+        <span ref={chkLabelRef} className="floor-fs-label is-chk">Checking</span>
+        <div className="floor-fs-chips">
+          {checking.length > 0 ? (
+            <>
+              {visibleChk.map((chip, i) => (
+                <button
+                  type="button"
+                  key={chip.key}
+                  className={`floor-fs-chip is-chk${i === 0 && chkFit.truncateFirst ? " is-trunc" : ""}`}
+                  title={chip.title}
+                  onClick={() => onOpenInspector(chip.targetKey)}
+                >
+                  {chip.title}
+                </button>
+              ))}
+              {chkFit.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="floor-fs-more is-chk"
+                  data-testid="floor-fs-checking-more"
+                  onClick={() => onOpenMore("checking")}
+                >
+                  {`+${chkFit.hiddenCount} more`}
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="floor-fs-empty">none</span>
+          )}
+        </div>
+      </div>
+
+      {!stacked && <span className="floor-fs-arrow" aria-hidden="true">→</span>}
+
+      <div className={`floor-fs-stage${ready.length === 0 ? " is-empty" : ""}`}>
+        <span ref={rdyLabelRef} className="floor-fs-label is-rdy">Ready</span>
+        <div className="floor-fs-chips">
+          {ready.length > 0 ? (
+            <>
+              {visibleRdy.map((chip, i) => (
+                <button
+                  type="button"
+                  key={chip.key}
+                  className={`floor-fs-chip is-rdy${i === 0 && rdyFit.truncateFirst ? " is-trunc" : ""}`}
+                  title={chip.title}
+                  onClick={() => onOpenInspector(chip.targetKey)}
+                >
+                  {chip.title}
+                </button>
+              ))}
+              {rdyFit.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="floor-fs-more is-rdy"
+                  data-testid="floor-fs-ready-more"
+                  onClick={() => onOpenMore("ready")}
+                >
+                  {`+${rdyFit.hiddenCount} more`}
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="floor-fs-empty">none</span>
+          )}
+        </div>
+      </div>
+
+      {showNote && <span className="floor-fs-note">Live work appears in What finished above</span>}
+    </footer>
+  );
+}
+
 /** Compute how many moving cards fit as full cards vs compact 1-row cards (never half-cut). */
 function computeMovingFit(
   total: number,
@@ -177,6 +412,7 @@ function computeMovingFit(
   isWide: boolean,
 ): { fullCount: number; visibleCount: number; allFull: boolean } {
   if (total === 0) return { fullCount: 0, visibleCount: 0, allFull: true };
+  if (total === 1) return { fullCount: 1, visibleCount: 1, allFull: true };
   if (containerH <= 0) return { fullCount: total, visibleCount: total, allFull: true };
 
   const pad = isWide ? 18 : 14;
@@ -452,9 +688,12 @@ export function FloorView({
   const movingFit = computeMovingFit(model.moving.length, movingSize.h, isWide);
   const visibleMoving = model.moving.slice(0, movingFit.visibleCount);
   const hiddenMovingCount = Math.max(0, model.moving.length - visibleMoving.length);
+  const oneMovingFillLeft = model.moving.length === 1 && !showUnblock && model.nextUp.length > 0 && model.finished.length > 0;
+  const soloHasDetails = model.moving.length === 1 && (model.moving[0].pieces.length >= 2 || model.moving[0].waitsOn.length > 0 || model.moving[0].unblocks.length > 0);
+  const soloCompactBox = model.moving.length === 1 && !soloHasDetails;
 
   // Next up & What finished columns (avoid orphan lone items where possible).
-  const nextCols = model.nextUp.length >= 2 && (model.isQuiet || model.nextUp.length >= 5) ? 2 : 1;
+  const nextCols = model.nextUp.length >= 2 && (model.isQuiet || oneMovingFillLeft || model.nextUp.length >= 5) ? 2 : 1;
   const doneCols =
     model.finished.length >= 12 && (isWide || model.finished.length >= 15)
       ? 3
@@ -829,7 +1068,11 @@ export function FloorView({
                   )}
 
                   {/* Moving now */}
-                  <section className="floor-moving" aria-label="Moving now" data-testid="floor-moving">
+                  <section
+                    className={`floor-moving${soloCompactBox && oneMovingFillLeft ? " is-solo-tight" : ""}`}
+                    aria-label="Moving now"
+                    data-testid="floor-moving"
+                  >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">Moving now</span>
                       <span className="floor-sec-meta">
@@ -839,7 +1082,7 @@ export function FloorView({
                     {model.moving.length > 0 ? (
                       <div
                         ref={movingBoxRef}
-                        className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}`}
+                        className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}${soloCompactBox ? " is-solo-sparse" : ""}`}
                       >
                         {visibleMoving.map((card, idx) => {
                           const isSelected = selectedKey === card.key;
@@ -847,7 +1090,7 @@ export function FloorView({
                           const isCompact = idx >= movingFit.fullCount;
                           const isSolo = !isCompact && model.moving.length === 1;
                           const isSpacious = !isCompact && model.moving.length === 2;
-                          const elapsedText = formatLiveDuration(card.startedAt, card.elapsedText, activityNow);
+                          const turnElapsed = formatLiveDuration(card.turnStartedAt, card.turnElapsedText, activityNow);
 
                           if (isCompact) {
                             return (
@@ -869,12 +1112,12 @@ export function FloorView({
                                 }}
                               >
                                 <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
-                                <span className="floor-st-compact-step" title={card.stepText ?? card.pillLabel}>
-                                  {card.stepText ?? card.pillLabel}
+                                <span className="floor-st-compact-step" title={[card.checkLoopLabel, card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}>
+                                  {[card.checkLoopLabel, card.stepText ?? card.pillLabel].filter(Boolean).join(" · ")}
                                 </span>
                                 <span className="floor-st-right">
-                                  {elapsedText && (
-                                    <span className={`floor-st-elapsed state-${card.state}`}>{elapsedText}</span>
+                                  {turnElapsed && (
+                                    <span className={`floor-st-elapsed state-${card.state}`} title="Current turn">{turnElapsed}</span>
                                   )}
                                   <span
                                     className={`floor-hb is-sm state-${card.state}${card.stalled ? " is-flat" : ""}`}
@@ -890,8 +1133,9 @@ export function FloorView({
                             );
                           }
 
-                          const showPieces = (isSolo || isSpacious) && card.pieces.length >= 2;
+                          const showPieces = card.pieces.length >= 2;
                           const showDeps = (isSolo || isSpacious) && (card.waitsOn.length > 0 || card.unblocks.length > 0);
+                          const hasSparseSoloContent = isSolo && !showPieces && !showDeps;
 
                           return (
                             <div
@@ -900,7 +1144,7 @@ export function FloorView({
                               tabIndex={0}
                               data-testid={`floor-station-${card.rowKey}`}
                               data-changed={isChanged ? "true" : undefined}
-                              className={`floor-station state-${card.state}${isSolo ? " is-solo" : isSpacious ? " is-spacious" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
+                              className={`floor-station state-${card.state}${isSolo ? " is-solo" : isSpacious ? " is-spacious" : ""}${hasSparseSoloContent ? " is-sparse" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
                               aria-pressed={isSelected}
                               onClick={() => openInspector(card.key)}
                               onKeyDown={e => {
@@ -914,10 +1158,17 @@ export function FloorView({
                                 <span className="floor-st-title-wrap">
                                   <span className="floor-st-name" title={card.title}>{card.title}</span>
                                   <span className={`floor-st-pill state-${card.state}`}>{card.pillLabel}</span>
+                                  {card.checkLoopLabel && (
+                                    <span className="floor-st-checkloop" data-testid="floor-st-checkloop" title="Repeated review checks on this job">
+                                      {card.checkLoopLabel}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="floor-st-right">
-                                  {elapsedText && (
-                                    <span className={`floor-st-elapsed state-${card.state}`}>{elapsedText}</span>
+                                  {turnElapsed && (
+                                    <span className={`floor-st-elapsed state-${card.state}`} title="Current turn">
+                                      {turnElapsed}
+                                    </span>
                                   )}
                                   <span
                                     className={`floor-hb state-${card.state}${card.stalled ? " is-flat" : ""}`}
@@ -931,9 +1182,18 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText) && (
+                              {(card.workerLabel || card.stepText || card.startedLabel) && (
                                 <div className="floor-st-meta">
-                                  <span className="floor-st-worker" title={card.workerLabel ?? undefined}>{card.workerLabel ?? ""}</span>
+                                  <span className="floor-st-meta-left">
+                                    {card.workerLabel && (
+                                      <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
+                                    )}
+                                    {card.startedLabel && (
+                                      <span className="floor-st-started" data-testid="floor-st-started" title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                        {card.startedLabel}
+                                      </span>
+                                    )}
+                                  </span>
                                   {card.stepText && <span className="floor-st-step" title={card.stepText}>{card.stepText}</span>}
                                 </div>
                               )}
@@ -1011,11 +1271,62 @@ export function FloorView({
                       </div>
                     )}
                   </section>
+
+                  {oneMovingFillLeft && (
+                    <section
+                      className="floor-next is-under-solo"
+                      style={{ flexGrow: 1 }}
+                      aria-label="Next up"
+                      data-testid="floor-next"
+                    >
+                      <div className="floor-sec-head">
+                        <span className="floor-sec-label">Next up</span>
+                        <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
+                      </div>
+                      <div
+                        ref={nextBoxRef}
+                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
+                      >
+                        {visibleNext.map(item => (
+                          <button
+                            type="button"
+                            key={item.key}
+                            className={`floor-next-item${item.isApproved ? " is-approved" : ""}`}
+                            data-testid={`floor-next-${item.rowKey}`}
+                            onClick={() => openInspector(item.key)}
+                          >
+                            <span className="floor-next-head">
+                              <span className="floor-next-name" title={item.title}>{item.title}</span>
+                              {item.waitLabel && item.waitKind && (
+                                <span className={`floor-wait-tag kind-${item.waitKind}`}>{item.waitLabel}</span>
+                              )}
+                            </span>
+                            {item.detail && <span className="floor-next-detail" title={item.detail}>{item.detail}</span>}
+                            {(item.unlocksText || item.waitsOnText) && (
+                              <span className="floor-next-foot">
+                                {item.unlocksText ?? item.waitsOnText}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                        {hiddenNextCount > 0 && (
+                          <button
+                            type="button"
+                            className="floor-more-btn is-span-all"
+                            data-testid="floor-next-more"
+                            onClick={() => openListDrawer("next")}
+                          >
+                            {`+${hiddenNextCount} more queued`}
+                          </button>
+                        )}
+                      </div>
+                    </section>
+                  )}
                 </div>
 
-                {/* Right column: Next up + What finished */}
+                {/* Right column: Next up (unless stacked under solo moving card) + What finished */}
                 <div className="floor-work-col is-right">
-                  {model.nextUp.length > 0 && (
+                  {!oneMovingFillLeft && model.nextUp.length > 0 && (
                     <section
                       className="floor-next"
                       style={{ flexGrow: nextGrow }}
@@ -1268,50 +1579,12 @@ export function FloorView({
         )}
 
         {/* Zone C: Slim Finish Strip (Checking -> Ready) */}
-        <footer className="floor-finish-strip" aria-label="Finish strip" data-testid="floor-finish-strip">
-          <div className="floor-fs-stage">
-            <span className="floor-fs-label is-chk">Checking</span>
-            <div className="floor-fs-chips">
-              {model.checkingStrip.length > 0 ? (
-                model.checkingStrip.map(chip => (
-                  <button
-                    type="button"
-                    key={chip.key}
-                    className="floor-fs-chip is-chk"
-                    title={chip.title}
-                    onClick={() => openInspector(chip.targetKey)}
-                  >
-                    {chip.title}
-                  </button>
-                ))
-              ) : (
-                <span className="floor-fs-empty">none</span>
-              )}
-            </div>
-          </div>
-          <span className="floor-fs-arrow" aria-hidden="true">→</span>
-          <div className="floor-fs-stage">
-            <span className="floor-fs-label is-rdy">Ready</span>
-            <div className="floor-fs-chips">
-              {model.readyStrip.length > 0 ? (
-                model.readyStrip.map(chip => (
-                  <button
-                    type="button"
-                    key={chip.key}
-                    className="floor-fs-chip is-rdy"
-                    title={chip.title}
-                    onClick={() => openInspector(chip.targetKey)}
-                  >
-                    {chip.title}
-                  </button>
-                ))
-              ) : (
-                <span className="floor-fs-empty">none</span>
-              )}
-            </div>
-          </div>
-          <span className="floor-fs-note">Live work appears in What finished above</span>
-        </footer>
+        <FinishStrip
+          checking={model.checkingStrip}
+          ready={model.readyStrip}
+          onOpenInspector={openInspector}
+          onOpenMore={(kind) => openListDrawer(kind)}
+        />
       </div>
 
       {/* Overlay Inspector drawer — ~320px wide, never moves the Project Map */}
@@ -1329,9 +1602,20 @@ export function FloorView({
               <span>{inspector.badge}</span>
               {inspector.workerLabel && <span>{inspector.workerLabel}</span>}
               {inspector.stepText && inspector.stepText !== inspector.reason && <span>{inspector.stepText}</span>}
+              {inspector.checkLoopLabel && <span>{inspector.checkLoopLabel}</span>}
               {(() => {
-                const liveElapsed = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
-                return liveElapsed ? <span>{`Elapsed: ${liveElapsed}`}</span> : null;
+                const liveTurn = inspector.turnStartedAt !== undefined
+                  ? formatLiveDuration(inspector.turnStartedAt ?? null, inspector.turnElapsedText ?? null, activityNow)
+                  : null;
+                const liveTotal = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
+                return (
+                  <>
+                    {liveTurn && <span>{`Current turn: ${liveTurn}`}</span>}
+                    {liveTotal && (
+                      <span>{`${inspector.startedLabel ? `${inspector.startedLabel} · ` : ""}Total age: ${liveTotal}`}</span>
+                    )}
+                  </>
+                );
               })()}
             </div>
 
@@ -1440,16 +1724,37 @@ export function FloorView({
         </aside>
       )}
 
-      {/* Overflow list drawer (+N more for Moving, Next up, or What finished) */}
+      {/* Overflow list drawer (+N more for Moving, Next up, What finished, Checking, or Ready) */}
       {listDrawer && (
-        <aside ref={drawerRef} tabIndex={-1} className="floor-drawer" role="dialog" aria-label={listDrawer === "moving" ? "All moving work" : listDrawer === "next" ? "All queued items" : "All finished items"} data-testid="floor-list-drawer">
+        <aside
+          ref={drawerRef}
+          tabIndex={-1}
+          className="floor-drawer"
+          role="dialog"
+          aria-label={
+            listDrawer === "moving"
+              ? "All moving work"
+              : listDrawer === "next"
+                ? "All queued items"
+                : listDrawer === "done"
+                  ? "All finished items"
+                  : listDrawer === "checking"
+                    ? "All checking items"
+                    : "All ready items"
+          }
+          data-testid="floor-list-drawer"
+        >
           <div className="floor-drawer-head">
             <span className="floor-drawer-title">
               {listDrawer === "moving"
                 ? `Moving now (${model.moving.length})`
                 : listDrawer === "next"
                   ? `Next up (${model.nextUp.length})`
-                  : `What finished (${model.finished.length})`}
+                  : listDrawer === "done"
+                    ? `What finished (${model.finished.length})`
+                    : listDrawer === "checking"
+                      ? `Checking (${model.checkingStrip.length})`
+                      : `Ready (${model.readyStrip.length})`}
             </span>
             <button type="button" className="floor-btn" data-testid="floor-list-close" onClick={() => setListDrawer(null)}>
               Close
@@ -1465,9 +1770,9 @@ export function FloorView({
               >
                 <span className="floor-feed-top">
                   <span title={m.title}>{m.title}</span>
-                  <span className="floor-feed-time">{formatLiveDuration(m.startedAt, m.elapsedText, activityNow) ?? ""}</span>
+                  <span className="floor-feed-time">{formatLiveDuration(m.turnStartedAt, m.turnElapsedText, activityNow) ?? ""}</span>
                 </span>
-                <span className="floor-feed-detail">{[m.pillLabel, m.stepText].filter(Boolean).join(" · ")}</span>
+                <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText, m.startedLabel].filter(Boolean).join(" · ")}</span>
               </button>
             ))}
             {listDrawer === "next" && model.nextUp.map(item => (
@@ -1498,6 +1803,32 @@ export function FloorView({
                   <span className="floor-feed-time">{fn.timeLabel ?? ""}</span>
                 </span>
                 <span className="floor-feed-detail">{[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}</span>
+              </button>
+            ))}
+            {listDrawer === "checking" && model.checkingStrip.map(chip => (
+              <button
+                type="button"
+                key={chip.key}
+                className="floor-feed-row"
+                onClick={() => openInspector(chip.targetKey)}
+              >
+                <span className="floor-feed-top">
+                  <span title={chip.title}>{chip.title}</span>
+                  <span className="floor-feed-time">Checking</span>
+                </span>
+              </button>
+            ))}
+            {listDrawer === "ready" && model.readyStrip.map(chip => (
+              <button
+                type="button"
+                key={chip.key}
+                className="floor-feed-row"
+                onClick={() => openInspector(chip.targetKey)}
+              >
+                <span className="floor-feed-top">
+                  <span title={chip.title}>{chip.title}</span>
+                  <span className="floor-feed-time">Ready</span>
+                </span>
               </button>
             ))}
           </div>

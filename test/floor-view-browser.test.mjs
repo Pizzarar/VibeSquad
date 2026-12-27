@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { PROMISE_VIEW_KEY, PROMISE_VIEW_KEY_V2 } from "../src/timelinePromiseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -795,35 +795,36 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       page.on("pageerror", (err) => console.error("[floor-browser pageerror]", err.stack || err.message));
       page.on("console", (msg) => { if (msg.type() === "error") console.error("[floor-browser console.error]", msg.text()); });
 
-      // Default stays Map — verify switch metrics match base (ccb082f5e) outside Floor
-      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
-      assert.equal(await page.getByTestId("floor-view").count(), 0);
-      const mapSwitchMetrics = await readSwitchMetrics(page);
-      assert.deepEqual(mapSwitchMetrics, {
-        gap: "1px",
-        padding: "2px",
-        pressedBorderTop: "0px",
-        pressedFontWeight: "400",
-        inactiveBorderTop: "0px",
-      }, `Map switch metrics unchanged from base: ${JSON.stringify(mapSwitchMetrics)}`);
+      // Default opens on Floor even when legacy v1 key was "map"
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
-      // Donut switch metrics match base
+      // Open "Other views" menu and verify all 6 views are reachable (Map, Donut, Timeline, Features, Board, Waves)
+      await page.getByTestId("pv-other-views-btn").click();
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
+      for (const id of ["map", "donut", "timeline", "features", "board", "waves"]) {
+        assert.equal(await page.getByTestId(`pv-switch-${id}`).isVisible(), true, `Other views menu lists ${id}`);
+      }
+
+      // Switch to Map via menu
+      await page.getByTestId("pv-switch-map").click();
+      await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "map");
+
+      // Switch to Donut via menu
+      await page.getByTestId("pv-other-views-btn").click();
       await page.getByTestId("pv-switch-donut").click();
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 10_000 });
-      const donutSwitchMetrics = await readSwitchMetrics(page);
-      assert.deepEqual(donutSwitchMetrics, mapSwitchMetrics, `Donut switch metrics unchanged from base: ${JSON.stringify(donutSwitchMetrics)}`);
 
-      // Timeline switch metrics match base
+      // Switch to Timeline via menu
+      await page.getByTestId("pv-other-views-btn").click();
       await page.getByTestId("pv-switch-timeline").click();
-      await page.getByTestId("pv-switch-timeline").waitFor({ state: "visible", timeout: 10_000 });
       await page.waitForTimeout(150);
-      const timelineSwitchMetrics = await readSwitchMetrics(page);
-      assert.deepEqual(timelineSwitchMetrics, mapSwitchMetrics, `Timeline switch metrics unchanged from base: ${JSON.stringify(timelineSwitchMetrics)}`);
 
-      // Switch to Floor — Floor-scoped switch style applies
+      // Switch back to Floor — Floor-scoped switch style applies
       await page.getByTestId("pv-switch-floor").click();
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
-      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "floor");
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "floor");
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
       const floorSwitchMetrics = await readSwitchMetrics(page);
       assert.deepEqual(floorSwitchMetrics, {
@@ -834,10 +835,10 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         inactiveBorderTop: "1px",
       }, `Floor-scoped switch metrics preserved: ${JSON.stringify(floorSwitchMetrics)}`);
 
-      // Active view switch button is visually distinct from inactive buttons
+      // Active view switch button is visually distinct from inactive trigger
       const switchStyle = await page.evaluate(() => {
         const active = document.querySelector('[data-testid="pv-switch-floor"]');
-        const inactive = document.querySelector('[data-testid="pv-switch-map"]');
+        const inactive = document.querySelector('[data-testid="pv-other-views-btn"]');
         const a = getComputedStyle(active);
         const b = getComputedStyle(inactive);
         return {
@@ -1032,10 +1033,11 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
-      // Switch back to Map
+      // Switch back to Map via Other views menu
+      await page.getByTestId("pv-other-views-btn").click();
       await page.getByTestId("pv-switch-map").click();
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 10_000 });
-      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "map");
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "map");
 
       await context.close();
     }
@@ -1204,7 +1206,7 @@ test("Timeline toolbar pv-switch renders with opaque well/border, distinct activ
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
         initScript: makeInitScript(
           fx.agents,
-          `localStorage.setItem("vs.skin", "off"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");`,
+          `localStorage.setItem("vs.skin", "off"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "timeline");`,
           theme,
         ),
         routeHandlers: routeListOnly(makeRoutes(fx)),
@@ -1309,6 +1311,138 @@ test("Timeline toolbar pv-switch renders with opaque well/border, distinct activ
 
       await maybeShot(page, `timeline_toolbar_${theme}.png`);
       await context.close();
+    }
+  });
+});
+
+test("Floor finish strip never overlaps labels, caps chips with +N more drawer, and works at 1280/1920/narrow/phone", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const msAgo = (m) => now - m * 60_000;
+
+    const makeStripFx = (chipCount) => {
+      const readyUnits = Array.from({ length: chipCount }, (_, i) => ({
+        id: `strip-rdy-${String(i).padStart(2, "0")}`,
+        status: "done",
+        goal: `Ready Feature ${i + 1}`,
+        feature: `Ready Feature ${i + 1}`,
+        inRunningVersion: false,
+      }));
+      return {
+        agents: [
+          { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+          {
+            id: "hw-rev",
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            status: "running",
+            createdAt: min(12),
+            updatedAt: min(1),
+            activeTurn: { turnId: "t9", startedAt: min(8.5) },
+            openToolName: "Running tests",
+            openToolSince: msAgo(2),
+            cwd: `/home/u/.vibesquad/worktrees/${P}/hw-rev`,
+            labels: { team: P, lane: "dock", role: "worker", profile: "Review", unit: "w-rev", feature: "Review Loop" },
+          },
+        ],
+        runnerUp: true,
+        schedulerFail: false,
+        limits: { providers: [] },
+        promisesPayload: { promises: [] },
+        status: {
+          projects: {},
+          work: [
+            {
+              workId: "w-rev",
+              project: P,
+              lane: "dock",
+              state: "review",
+              nextAction: "Review Loop",
+              createdAt: min(24 * 60 + 20),
+              dispatch: {
+                attempts: [
+                  ...Array.from({ length: 8 }, (_, i) => ({ profile: "Review", agentId: `old-${i}`, outcome: "failed", ts: min(24 * 60 - i * 60) })),
+                  { profile: "Review", agentId: "hw-rev", ts: min(9) },
+                ],
+              },
+            },
+          ],
+          promises: [],
+          laneNext: { [`${P}/dock`]: readyUnits },
+          laneBlocked: {},
+          history: {
+            generatedAt: now,
+            runningVersionState: "checked",
+            units: readyUnits.map((u, i) => ({
+              unit: u.id,
+              feature: u.feature,
+              kind: "feature",
+              writerStartAt: msAgo(60 + i),
+              lastEventAt: msAgo(10 + i),
+              builtAt: msAgo(10 + i),
+              landedAt: null,
+              inRunningVersion: false,
+            })),
+          },
+        },
+      };
+    };
+
+    const viewports = [
+      { label: "1280x800", width: 1280, height: 800, forceW: null },
+      { label: "1920x1080", width: 1920, height: 1080, forceW: null },
+      { label: "narrow-720", width: 720, height: 800, forceW: null },
+      { label: "phone-390", width: 720, height: 844, forceW: 390 },
+    ];
+
+    for (const chipCount of [0, 1, 20]) {
+      const fx = makeStripFx(chipCount);
+      for (const vp of viewports) {
+        const { page, context } = await openPage({
+          contextOptions: { viewport: { width: vp.width, height: vp.height }, colorScheme: "dark" },
+          initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+          routeHandlers: routeListOnly(makeRoutes(fx)),
+          url,
+        });
+        await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+        if (vp.forceW) {
+          await page.evaluate((fw) => {
+            const el = document.querySelector('[data-testid="floor-view"]');
+            el.style.width = `${fw}px`;
+            el.style.maxWidth = `${fw}px`;
+            el.style.flex = "none";
+          }, vp.forceW);
+        }
+        await page.waitForTimeout(300);
+
+        const check = await page.evaluate(() => {
+          const strip = document.querySelector('[data-testid="floor-finish-strip"]');
+          const sr = strip.getBoundingClientRect();
+          const labels = Array.from(strip.querySelectorAll(".floor-fs-label")).map((el) => ({
+            text: el.textContent,
+            r: el.getBoundingClientRect(),
+          }));
+          const overlap =
+            labels.length === 2 &&
+            !(labels[0].r.right <= labels[1].r.left || labels[1].r.right <= labels[0].r.left || labels[0].r.bottom <= labels[1].r.top || labels[1].r.bottom <= labels[0].r.top);
+          const overflowRight = Array.from(strip.querySelectorAll(".floor-fs-more, .floor-fs-label, .floor-fs-empty"))
+            .filter((el) => el.getBoundingClientRect().right > sr.right + 1)
+            .map((el) => el.textContent);
+          return { overlap, overflowRight, hasMore: Boolean(strip.querySelector('[data-testid="floor-fs-ready-more"]')) };
+        });
+        assert.equal(check.overlap, false, `${vp.label} (${chipCount} chips): labels must not overlap`);
+        assert.deepEqual(check.overflowRight, [], `${vp.label} (${chipCount} chips): no label/more button clips past strip edge`);
+
+        if (chipCount === 20 && vp.label === "1280x800") {
+          assert.equal(check.hasMore, true, "20 chips at 1280x800 shows +N more button");
+          await page.getByTestId("floor-fs-ready-more").click();
+          await page.getByTestId("floor-list-drawer").waitFor({ state: "visible", timeout: 5_000 });
+          assert.equal(await page.locator('[data-testid="floor-list-drawer"] .floor-feed-row').count(), 20, "drawer lists all 20 ready items");
+        }
+        await context.close();
+      }
     }
   });
 });

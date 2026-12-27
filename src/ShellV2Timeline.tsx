@@ -15,12 +15,15 @@ import {
   parseTimelinePromisesResponse,
   PROMISE_REFRESH_MS,
   PROMISE_VIEW_KEY,
-  readPromiseViewMode,
+  readTimelineViewSelection,
   TIMELINE_PROMISES_PATH,
   writePromiseViewMode,
+  writeTimelineViewSelection,
+  type TimelineOtherViewMode,
   type TimelinePromise,
   type PromiseGitStatus,
   type TimelinePromiseViewMode,
+  type TimelineViewSelection,
 } from "./timelinePromiseLogic";
 import { buildFeatureTimeline, type ComingRow, type FeatureRow } from "./featureTimelineLogic";
 import { workWaitsOnOwner } from "./timelineBoardLogic";
@@ -945,7 +948,15 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const finalMock = useSkin();
   const inboxCards = useInboxCards();
   const view = useStationProject(project);
-  const [promiseViewMode, setPromiseViewMode] = useState<TimelinePromiseViewMode>(() => readPromiseViewMode(localStorageOrNull()));
+  const [viewSelection, setViewSelection] = useState<TimelineViewSelection>(() => readTimelineViewSelection(localStorageOrNull()));
+  const promiseViewMode: TimelinePromiseViewMode =
+    viewSelection === "features" || viewSelection === "board" || viewSelection === "waves"
+      ? "timeline"
+      : viewSelection;
+  const explicitOtherView: TimelineOtherViewMode | null =
+    viewSelection === "features" || viewSelection === "board" || viewSelection === "waves"
+      ? viewSelection
+      : null;
   const floorActive = promiseViewMode === "floor";
   const scheduler = useTimelineScheduler(project, finalMock || floorActive);
   const promisesFeed = useTimelinePromises(project);
@@ -1030,7 +1041,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const selectedCard = selection.kind === "card" ? model.cards.find(card => card.id === selection.id) : undefined;
   // The picked scheduled card becomes the shell's selected card (Hold card / Lift target), the route the removed track column was.
   // Resolve strictly from the view currently on screen (final-mock Gantt overrides any saved viewMode).
-  const ganttActive = finalMock && !!timing;
+  const ganttActive = finalMock && !!timing && !explicitOtherView;
   const pickedFeatureRow = useMemo(
     () => (ganttActive || viewMode === "features") && featurePick
       ? [...features.shown, ...features.quiet].find(r => r.key === featurePick) ?? null
@@ -1147,15 +1158,20 @@ export function ShellV2Timeline({ project }: { project: string }) {
     return { approve: slot ? () => setApproval(slot) : undefined, open: openId ? () => openAgent(openId) : undefined };
   };
   const askAboutSelection = () => askAbout(`${contextPrompt("")}\n`);
-  const chooseView = (mode: TimelineViewMode) => { setViewMode(mode); writeViewMode(localStorageOrNull(), mode); };
+  const chooseView = (mode: TimelineViewMode) => {
+    setViewMode(mode);
+    writeViewMode(localStorageOrNull(), mode);
+    setViewSelection(mode);
+    writeTimelineViewSelection(localStorageOrNull(), mode);
+  };
   const boardFeed = {
     scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading, startedAt: scheduler.startedAt },
     proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error, startedAt: pending.startedAt },
   };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); promisesFeed.refresh(); };
   const choosePromiseView = (mode: TimelinePromiseViewMode) => {
-    setPromiseViewMode(mode);
-    writePromiseViewMode(localStorageOrNull(), mode);
+    setViewSelection(mode);
+    writeTimelineViewSelection(localStorageOrNull(), mode);
   };
   const promiseList = promisesFeed.state.kind === "ok" ? promisesFeed.state.promises : [];
   const hasPromises = promiseList.length > 0;
@@ -1174,12 +1190,22 @@ export function ShellV2Timeline({ project }: { project: string }) {
   const activeSwitchMode: TimelinePromiseViewMode = !hasPromiseViews && promiseViewMode !== "floor"
     ? "timeline"
     : promiseViewMode;
-  const promiseSwitchNode = <PromiseViewSwitch mode={activeSwitchMode} onChange={choosePromiseView} modes={promiseSwitchModes} />;
+  const activeSelection: TimelineViewSelection = explicitOtherView
+    ? explicitOtherView
+    : !hasPromiseViews && promiseViewMode !== "floor"
+      ? "timeline"
+      : promiseViewMode;
+  const promiseSwitchNode = (
+    <PromiseViewSwitch
+      mode={activeSwitchMode}
+      onChange={choosePromiseView}
+      modes={promiseSwitchModes}
+      activeSelection={activeSelection}
+      onSelectOther={chooseView}
+    />
+  );
   const viewToggle = <div className="tb-viewtoggle" role="group" aria-label="Timeline view">
     {promiseSwitchNode}
-    <button type="button" aria-pressed={viewMode === "features"} onClick={() => chooseView("features")}>Features</button>
-    <button type="button" aria-pressed={viewMode === "board"} onClick={() => chooseView("board")}>Board</button>
-    <button type="button" aria-pressed={viewMode === "waves"} onClick={() => chooseView("waves")}>Waves</button>
   </div>;
 
   const renderRow = (space: TimelineSpace, compact = false) => {
@@ -1312,6 +1338,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         slow={promisesFeed.state.slow}
         mode={promiseViewMode === "donut" ? "donut" : "map"}
         onModeChange={choosePromiseView}
+        promiseSwitch={promiseSwitchNode}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
@@ -1329,6 +1356,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         promises={promiseList}
         mode={promiseViewMode === "donut" ? "donut" : "map"}
         onModeChange={choosePromiseView}
+        promiseSwitch={promiseSwitchNode}
         projectName={view?.team.name ?? ""}
         onAskOverlord={() => askOverlordDirect()}
         loading={false}
@@ -1342,7 +1370,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
     </section>;
   }
 
-  if (finalMock && timing) {
+  if (finalMock && timing && !explicitOtherView) {
     return <section className="shell-v2-timeline" data-testid="shell-v2-timeline" aria-label="Timeline station" data-skin-view="final-mock">
       <FeatureGantt
         timing={timing}
