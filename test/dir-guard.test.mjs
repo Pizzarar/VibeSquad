@@ -473,3 +473,47 @@ test("Solid612 H2: static TMPDIR/TEMP/TMP/VIBESQUAD_HOME assignments carry acros
     [join("/tmp", "tmp.XXXXXX")],
   );
 });
+
+test("Solid616 H1: dirsCreatedBy expands operands and assignment RHS against the active segment environment", () => {
+  const testTmp = join(home, ".cache", "vs-test-tmp", "u616");
+  const vsDir = join(home, ".vibesquad");
+  mkdirSync(vsDir, { recursive: true });
+  const check = (command, extra = {}, cwd = repo) =>
+    hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: { ...env, VS_TEST_TMPDIR: testTmp, VS_AGENT_ID: "rn-616", TMPDIR: testTmp, ...extra } });
+
+  // Operand "$TMPDIR/..." resolves against the segment-updated TMPDIR, not the stale initial TMPDIR
+  assert.deepEqual(
+    dirsCreatedBy('TMPDIR=/fixture/new && mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/new/example.XXXXXX"],
+  );
+  // RHS expansion uses the active environment before updating curEnv
+  assert.deepEqual(
+    dirsCreatedBy('export TMPDIR=/fixture/base && export TMPDIR="$TMPDIR/sub" && mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/base/sub/example.XXXXXX"],
+  );
+  // Same-segment sequential assignment in export expands RHS against updated curEnv
+  assert.deepEqual(
+    dirsCreatedBy('export TMPDIR=/fixture/a TMPDIR="$TMPDIR/b" && mktemp -d "$TMPDIR/x.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/a/b/x.XXXXXX"],
+  );
+  // Unset TMPDIR stops resolving to the initial TMPDIR
+  assert.deepEqual(
+    dirsCreatedBy('unset TMPDIR && mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    [],
+  );
+  // Dynamic assignment clears prior TMPDIR so later "$TMPDIR/..." is dynamic instead of stringifying "null"
+  assert.deepEqual(
+    dirsCreatedBy('TMPDIR="$(other)" && mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    [],
+  );
+  // Security regression: export TMPDIR=~/.vibesquad && mktemp -d "$TMPDIR/x.XXXXXX" is refused as VibeSquad internal state
+  assert.match(check('export TMPDIR=~/.vibesquad && mktemp -d "$TMPDIR/x.XXXXXX"') ?? "", /VibeSquad internal state/);
+  assert.match(check('TMPDIR=~/.vibesquad && mktemp -d "$TMPDIR/x.XXXXXX"') ?? "", /VibeSquad internal state/);
+  assert.equal(check('(export TMPDIR=~/.vibesquad) && mktemp -d "$TMPDIR/x.XXXXXX"'), null);
+  assert.equal(check('export TMPDIR=~/.vibesquad && TMPDIR=/tmp mktemp -d'), null);
+  // Inline prefix assignment on mktemp does not rewrite "$TMPDIR/..." operand expansion (matches POSIX/bash)
+  assert.deepEqual(
+    dirsCreatedBy('TMPDIR=/fixture/new mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/old/example.XXXXXX"],
+  );
+});

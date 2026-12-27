@@ -292,16 +292,22 @@ function guardEditPermissions(env, key, cwd, worker) {
   };
   if (worker) {
     const baseAction = typeof edit['*'] === 'string' ? edit['*'] : typeof permission['*'] === 'string' ? permission['*'] : 'allow';
+    const hasStar = Object.hasOwn(edit, '*');
     const priorRules = Object.entries(edit);
     const { deniedVs, allowedSubroots } = vibesquadBoundaryRoots(env);
     const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
     const homeRaw = env.HOME || env.USERPROFILE || os.homedir();
     const homes = [...new Set([path.resolve(homeRaw), physical(path.resolve(homeRaw))].map((h) => h.replaceAll('\\', '/').replace(/\/+$/, '')))];
     for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
-    for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    if (!hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    }
     if (deniedVs.length && allowedSubroots.length) {
       for (const [pattern, action] of priorRules) {
-        if (pattern === '*') continue;
+        if (pattern === '*') {
+          for (const m of allowedSubroots) setRule(path.join(m, '*'), action);
+          continue;
+        }
         const normPattern = pattern.replaceAll('\\', '/');
         if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
           delete edit[pattern];
@@ -322,6 +328,8 @@ function guardEditPermissions(env, key, cwd, worker) {
           }
         }
       }
+    } else if (hasStar) {
+      for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
     }
   }
   const { files, dirs } = worker ? workerRecords(env) : { files: [], dirs: [] };

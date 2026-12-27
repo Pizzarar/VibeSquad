@@ -142,50 +142,220 @@ function operands(words, valueOpts = new Set()) {
 }
 
 const TRACKED_ENV_VARS = new Set(['TMPDIR', 'TEMP', 'TMP', 'VIBESQUAD_HOME']);
+const RAW_OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
 const assignTrackedEnv = (target, word) => {
   const m = /^([A-Za-z_]\w*)=(.*)$/.exec(word.text);
   if (!m || !TRACKED_ENV_VARS.has(m[1])) return target;
   return { ...target, [m[1]]: word.dynamic ? null : word.quoted ? m[2] : expandHome(m[2], target) };
 };
 
+// Strip null markers (dynamic tracked env vars) before calling tokenize so $VAR stays dynamic instead of stringifying "null".
+function tokenizeEnv(envObj) {
+  let copy = null;
+  for (const [k, v] of Object.entries(envObj)) {
+    if (v === null) {
+      if (!copy) copy = { ...envObj };
+      delete copy[k];
+    }
+  }
+  return copy ?? envObj;
+}
+
+function readBalancedRaw(s, i, open, close) {
+  let depth = 1;
+  let q = '';
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (q) { if (c === q) q = ''; else if (c === '\\' && q === '"') i++; continue; }
+    if (c === "'" || c === '"') q = c;
+    else if (c === '\\') i++;
+    else if (c === open) depth++;
+    else if (c === close && --depth === 0) return i + 1;
+  }
+  return s.length;
+}
+
+// Split a command line into raw segment word slices WITHOUT expanding variables, so each segment/operand
+// can be tokenized against the active environment (curEnv / segEnv) in effect for that command.
+function splitRawSegments(src, { powershell = false } = {}) {
+  const s = String(src ?? '');
+  const segs = [];
+  let words = [];
+  let word = null;
+  const heredocs = [];
+  const start = () => { if (word === null) word = ''; };
+  const flushWord = () => { if (word !== null) { words.push(word); word = null; } };
+  const flushSeg = (op) => { segs.push({ words, op }); words = []; };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && !powershell) {
+      const m = /^<<-?[ \t]*(['"]?)([A-Za-z0-9_.-]+)\1/.exec(s.slice(i));
+      if (m) {
+        flushWord();
+        heredocs.push(m[2]);
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (c === '\n' && heredocs.length) {
+      flushWord();
+      flushSeg('\n');
+      i++;
+      while (heredocs.length && i < s.length) {
+        const nl = s.indexOf('\n', i);
+        const line = s.slice(i, nl < 0 ? s.length : nl);
+        i = nl < 0 ? s.length : nl + 1;
+        if (line.replace(/^\t+/, '').trimEnd() === heredocs[0]) heredocs.shift();
+      }
+      continue;
+    }
+    if (c === "'") {
+      start();
+      const end = s.indexOf("'", i + 1);
+      const next = end < 0 ? s.length : end + 1;
+      word += s.slice(i, next);
+      i = next;
+      continue;
+    }
+    if (c === '"') {
+      start();
+      word += c;
+      i++;
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === '\\' && !powershell && i + 1 < s.length && '$`"\\\n'.includes(s[i + 1])) {
+          word += s.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (s[i] === '$' && (s[i + 1] === '(' || s[i + 1] === '{')) {
+          const open = s[i + 1];
+          const next = readBalancedRaw(s, i + 2, open, open === '(' ? ')' : '}');
+          word += s.slice(i, next);
+          i = next;
+          continue;
+        }
+        if (s[i] === '`' && !powershell) {
+          const end = s.indexOf('`', i + 1);
+          const next = end < 0 ? s.length : end + 1;
+          word += s.slice(i, next);
+          i = next;
+          continue;
+        }
+        word += s[i++];
+      }
+      if (i < s.length) word += s[i++];
+      continue;
+    }
+    if (c === '\\' && !powershell) {
+      start();
+      word += s.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (c === '`' && !powershell) {
+      start();
+      const end = s.indexOf('`', i + 1);
+      const next = end < 0 ? s.length : end + 1;
+      word += s.slice(i, next);
+      i = next;
+      continue;
+    }
+    if (c === '$' && (s[i + 1] === '(' || s[i + 1] === '{')) {
+      start();
+      const open = s[i + 1];
+      const next = readBalancedRaw(s, i + 2, open, open === '(' ? ')' : '}');
+      word += s.slice(i, next);
+      i = next;
+      continue;
+    }
+    if (c === '#' && word === null) {
+      const nl = s.indexOf('\n', i);
+      i = nl < 0 ? s.length : nl;
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\r') {
+      flushWord();
+      i++;
+      continue;
+    }
+    const op = RAW_OPS.find((o) => s.startsWith(o, i));
+    if (op) {
+      if (op === '&' && (s[i - 1] === '>' || s[i + 1] === '>')) {
+        start();
+        word += c;
+        i++;
+        continue;
+      }
+      flushWord();
+      flushSeg(op);
+      i += op.length;
+      continue;
+    }
+    start();
+    word += c;
+    i++;
+  }
+  flushWord();
+  flushSeg(null);
+  return segs;
+}
+
 /** Absolute dirs `command` would newly create, best effort. `mktemp`: 'include' (default), 'exclude', or 'only'. */
 export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, mktemp = 'include' } = {}) {
   const out = [];
   if (depth > 3) return out;
-  const segs = [];
-  let cur = [];
-  for (const t of tokenize(command, { env, powershell }).tokens) {
-    if (t.type === 'op') { segs.push({ words: cur, op: t.op }); cur = []; } else cur.push(t);
-  }
-  segs.push({ words: cur, op: null });
+  const segs = splitRawSegments(command, { powershell });
+  const expandWord = (raw, envObj) => tokenize(raw, { env: tokenizeEnv(envObj), powershell }).tokens.filter((t) => t.type === 'word');
   let dir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
   let curEnv = env;
   const stack = [];
   const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
   const add = (p) => { if (p && !exists(p)) out.push(p); };
-  for (const { words, op } of segs) {
-    let ws = words;
+  for (const { words: rawWords, op } of segs) {
+    let idx = 0;
     let segEnv = curEnv;
-    while (ws.length && (/^[A-Za-z_]\w*=/.test(ws[0].text) || WRAPPERS.has(ws[0].text))) {
-      if (dir && ws[0].subs?.length) {
-        for (const sub of ws[0].subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
+    const prefixWords = [];
+    while (idx < rawWords.length) {
+      const toks = expandWord(rawWords[idx], segEnv);
+      if (!toks.length) { idx++; continue; }
+      const w = toks[0];
+      if (!/^[A-Za-z_]\w*=/.test(w.text) && !WRAPPERS.has(w.text)) break;
+      if (dir && w.subs?.length) {
+        for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
       }
-      segEnv = assignTrackedEnv(segEnv, ws[0]);
-      ws = ws.slice(1);
+      segEnv = assignTrackedEnv(segEnv, w);
+      prefixWords.push(w);
+      idx++;
     }
-    if (dir) {
-      for (const w of ws) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
+    const cmdToks = idx < rawWords.length ? expandWord(rawWords[idx], curEnv) : [];
+    const name = cmdToks.length ? path.basename(cmdToks[0].text).toLowerCase().replace(/\.exe$/, '') : '';
+    let ws;
+    if (name === 'export') {
+      ws = [...cmdToks];
+      for (let i = idx + 1; i < rawWords.length; i++) {
+        for (const w of expandWord(rawWords[i], curEnv)) {
+          if (dir && w.subs?.length) {
+            for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
+          }
+          if (/^[A-Za-z_]\w*=/.test(w.text)) curEnv = assignTrackedEnv(curEnv, w);
+          ws.push(w);
+        }
+      }
+    } else {
+      ws = [...cmdToks];
+      for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
+      if (dir) {
+        for (const w of ws) {
+          if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
+        }
       }
     }
-    const name = ws.length ? path.basename(ws[0].text).toLowerCase().replace(/\.exe$/, '') : '';
     let args = ws.slice(1);
     if (!name) {
-      if (words.length && !words.some((w) => WRAPPERS.has(w.text))) curEnv = segEnv;
+      if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) curEnv = segEnv;
     } else if (name === 'export') {
-      for (const w of args) {
-        if (/^[A-Za-z_]\w*=/.test(w.text)) curEnv = assignTrackedEnv(curEnv, w);
-      }
+      // Handled sequentially above so later assignments/args in the same export see earlier values.
     } else if (name === 'unset') {
       let unsetFuncs = false;
       let literal = false;

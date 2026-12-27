@@ -862,6 +862,30 @@ test('Solid612 M1: guardEditPermissions replays overlapping broad allow rules in
   const allowThenDeny = captureEditRules({ '*': 'allow', '*.ts': 'allow', [`${normHome}/**`]: 'deny' });
   assert.equal(evalEdit(allowThenDeny, wtTs), 'deny');
   assert.equal(evalEdit(allowThenDeny, vsServer), 'deny');
+
+  // Solid616 M1: '*' position is preserved so an earlier ask/deny rule followed by '*': 'allow' stays allow inside managed roots
+  const askBeforeStarAllow = captureEditRules(
+    { [`${normHome}/**`]: 'ask', '*': 'allow' },
+    { VIBESQUAD_PROFILES_PATH: profilesFile },
+  );
+  assert.equal(evalEdit(askBeforeStarAllow, wtTs), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, wtMd), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, path.join(vsDir, 'cache', 'P', 'x')), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllow, vsServer), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllow, vsTs), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllow, profilesFile), 'deny');
+
+  const extAskBeforeStarAllow = captureEditRules({ '*.ts': 'ask', '*': 'allow' });
+  assert.equal(evalEdit(extAskBeforeStarAllow, wtTs), 'allow');
+  assert.equal(evalEdit(extAskBeforeStarAllow, wtMd), 'allow');
+  assert.equal(evalEdit(extAskBeforeStarAllow, vsTs), 'deny');
+
+  // Rules after '*' still override '*' inside managed roots, while internal state remains denied
+  const askBeforeStarAllowThenDeny = captureEditRules({ [`${normHome}/**`]: 'ask', '*': 'allow', '*.secret': 'deny' });
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, wtTs), 'allow');
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, path.join(worktree, 'src', 'a.secret')), 'deny');
+  assert.equal(evalEdit(askBeforeStarAllowThenDeny, vsServer), 'deny');
 });
 
 // idea-3372: Grok ends the turn (stopReason cancelled) on its own right after our reject_once; the runner re-prompts.
