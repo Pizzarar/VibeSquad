@@ -327,7 +327,7 @@ test("2067-3: teams.json workerAutoResume defaults on; top-level and team-level 
   sent.length = 0;
   await guard.evaluateWorker({ ...w2, status: "running" }, { usedTokens: 155_000 });
   const leadPingOn = sent.find((s) => s.id === lead.id);
-  assert.equal(leadPingOn, undefined, "no lead ping when VS compacts or continues the worker itself");
+  assert.match(leadPingOn.text, /VS will continue the work itself if it ends with CONTINUE:/);
   assert.equal(hasWorkerContextMark("rn-cfg-on", VS_HOME), true);
   assert.equal(hasWorkerContextMark("rn-never-marked", VS_HOME), false);
 });
@@ -1616,17 +1616,15 @@ test("2067-27: L5 — soft-limit nudge only tells auto-resume-eligible workers t
 
   const normalW = makeWorker("rn-l5-normal", { status: "running" });
   const reviewerW = makeWorker("rn-l5-rev", { status: "running", title: "Review - Gemini", labels: { profile: "Review - Gemini" } });
-  const nonCompactRevW = makeWorker("rn-l5-rev-nc", { status: "running", provider: "codex", model: "gpt-6.2-sol", title: "Review - Codex", labels: { profile: "Review - Codex" } });
   const schedW = makeWorker("rn-l5-sched", { status: "running", labels: { "vs.scheduler-attempt": "att-9" } });
   const digestW = makeWorker("rn-l5-dig", { status: "running", labels: { role: "digest", digestFor: "rn-other" } });
 
-  for (const w of [normalW, reviewerW, nonCompactRevW, schedW, digestW]) {
+  for (const w of [normalW, reviewerW, schedW, digestW]) {
     await guard.evaluateWorker(w, { usedTokens: 155_000 });
   }
   const msgOf = (id) => sent.find((s) => s.id === id)?.text ?? "";
   assert.match(msgOf("rn-l5-normal"), /CONTINUE: <next step>/, "eligible worker gets CONTINUE: wording");
-  assert.match(msgOf("rn-l5-rev"), /CONTINUE: <next step>/, "compactable reviewer gets CONTINUE: to carry on after compaction");
-  assert.doesNotMatch(msgOf("rn-l5-rev-nc"), /CONTINUE:/, "non-compactable reviewer must not get CONTINUE:");
+  assert.doesNotMatch(msgOf("rn-l5-rev"), /CONTINUE:/, "reviewer must get earlier wording without CONTINUE:");
   assert.doesNotMatch(msgOf("rn-l5-sched"), /CONTINUE:/, "scheduler-owned worker must get earlier wording without CONTINUE:");
   assert.doesNotMatch(msgOf("rn-l5-dig"), /CONTINUE:/, "digest worker must get earlier wording without CONTINUE:");
 

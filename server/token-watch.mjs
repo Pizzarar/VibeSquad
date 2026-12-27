@@ -175,7 +175,6 @@ export function startTokenWatcher({
       listAgents: async () => [...live.values()],
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
       lastMessage: (id) => lastAssistantMessage(runner, id),
-      updateLabels: (id, labels) => runner.updateAgent(id, { labels }),
       // The runner's status now (tail of log), not the event's: a replayed usage event can read running for a turn long over.
       currentWorker: async (id) => (await runner.fetchAgent(id))?.agent,
     });
