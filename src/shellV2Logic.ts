@@ -182,7 +182,7 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
-export type SchedulerReviewVerdict = { line: string; at: number };
+export type SchedulerReviewVerdict = { line: string; at: number; branch?: string; profile?: string };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -285,6 +285,22 @@ export function maxReviewVerdictAt(verdicts: Record<string, SchedulerReviewVerdi
   return max;
 }
 
+/** Build the /scheduler/status URL; never sends verdictsSince without a scoped project. */
+export function timelineSchedulerQuery(opts: {
+  projectId: string;
+  includeProjectParam: boolean;
+  includeVerdicts: boolean;
+  verdictsSince?: number;
+}): { query: string; url: string; sendVerdicts: boolean } {
+  const sendProject = opts.includeProjectParam && Boolean(opts.projectId);
+  const sendVerdicts = opts.includeVerdicts && sendProject;
+  const qs = new URLSearchParams();
+  if (sendProject) qs.set("project", opts.projectId);
+  if (sendVerdicts) qs.set("verdictsSince", String(opts.verdictsSince ?? 0));
+  const query = qs.toString();
+  return { query, url: query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH, sendVerdicts };
+}
+
 /** Tolerant read of a /scheduler/status body; null when it is not one. */
 export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const b = body as { projects?: unknown; work?: unknown } | null;
@@ -322,10 +338,17 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawReviewVerdicts && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts)) {
     for (const [id, entry] of Object.entries(rawReviewVerdicts)) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as { line?: unknown; at?: unknown };
+      const e = entry as { line?: unknown; at?: unknown; branch?: unknown; profile?: unknown };
       if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
       if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
-      reviewVerdicts[id] = { line: e.line, at: e.at };
+      const branch = typeof e.branch === "string" && e.branch.trim() ? e.branch.trim() : undefined;
+      const profile = typeof e.profile === "string" && e.profile.trim() ? e.profile.trim() : undefined;
+      reviewVerdicts[id] = {
+        line: e.line,
+        at: e.at,
+        ...(branch ? { branch } : {}),
+        ...(profile ? { profile } : {}),
+      };
     }
   }
   const rawHistory = (body as { history?: unknown }).history;

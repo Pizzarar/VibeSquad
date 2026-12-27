@@ -2387,3 +2387,90 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
     await context.close();
   });
 });
+
+test("round 14 M3: Undo brings back only what the latest Dismiss hid, not an earlier dismissed error", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const overlord = { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } };
+    const compilerAgent = {
+      id: "r14-m3-compile",
+      provider: "claude",
+      title: "Builder",
+      status: "error",
+      errorTurnId: "t-compile-1",
+      lastError: "BUILD_FAILED: TypeScript compiler error in foo.ts",
+      updatedAt: min(10),
+      cwd: `/workspace/${P}`,
+      labels: { team: P, lane: "dock", role: "worker", "vs.work-id": "r14-m3-u", unit: "r14-m3-u", feature: "Harbor Compiler" },
+    };
+    const fixtureAgent = {
+      id: "r14-m3-fixture",
+      provider: "codex",
+      title: "Builder 2",
+      status: "error",
+      errorTurnId: "t-fixture-2",
+      lastError: "Fixture mismatch while loading seed snapshot",
+      updatedAt: min(2),
+      cwd: `/workspace/${P}`,
+      labels: { team: P, lane: "dock", role: "worker", "vs.work-id": "r14-m3-u", unit: "r14-m3-u", feature: "Harbor Compiler" },
+    };
+    const fx = {
+      agents: [overlord, compilerAgent],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 4 } },
+        work: [{
+          workId: "r14-m3-u",
+          project: P,
+          lane: "dock",
+          state: "blocked",
+          nextAction: "Harbor Compiler",
+          dispatch: { attempts: [{ id: "att-r14-1", agentId: "r14-m3-compile", ts: min(10), outcome: "failed" }] },
+        }],
+        promises: [],
+        laneNext: { [`${P}/dock`]: [{ id: "r14-m3-u", status: "blocked", goal: "Harbor Compiler", feature: "Harbor Compiler" }] },
+        laneBlocked: {},
+        history: { generatedAt: now, runningVersionState: "checked", units: [] },
+      },
+    };
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url,
+    });
+    const row = page.locator(".floor-unblock-row").filter({ hasText: "Harbor Compiler" });
+    await row.waitFor({ state: "visible", timeout: 20_000 });
+    assert.match(await row.innerText(), /TypeScript compiler error/i);
+
+    // Dismiss the compiler error.
+    await row.getByRole("button", { name: /Dismiss/i }).click();
+    await row.waitFor({ state: "hidden", timeout: 5_000 });
+
+    // Add a second worker with a fixture mismatch so the row resurfaces with the new error.
+    fx.agents = [overlord, compilerAgent, fixtureAgent];
+    fx.status.work[0].dispatch.attempts.push({ id: "att-r14-2", agentId: "r14-m3-fixture", ts: min(2), outcome: "failed" });
+    await page.evaluate((nextAgents) => {
+      window.__floorPushRoster(nextAgents);
+      window.dispatchEvent(new Event("vs:scheduler-changed"));
+    }, fx.agents);
+    await row.waitFor({ state: "visible", timeout: 10_000 });
+    assert.match(await row.innerText(), /Fixture mismatch/i, "resurfaced row must show fixture mismatch");
+
+    // Dismiss again, then click Undo: row must show Fixture mismatch, NOT the earlier compiler error.
+    await row.getByRole("button", { name: /Dismiss/i }).click();
+    await row.waitFor({ state: "hidden", timeout: 5_000 });
+    await page.getByTestId("floor-undo-btn").click();
+    await row.waitFor({ state: "visible", timeout: 5_000 });
+    const afterUndoText = await row.innerText();
+    assert.match(afterUndoText, /Fixture mismatch/i, `Undo must restore Fixture mismatch, got: ${afterUndoText}`);
+    assert.doesNotMatch(afterUndoText, /TypeScript compiler error/i, `Undo must not restore earlier compiler error, got: ${afterUndoText}`);
+    await context.close();
+  });
+});

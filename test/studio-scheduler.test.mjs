@@ -466,6 +466,58 @@ test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per
   assert.deepEqual(st2.reviewVerdicts["rv-a"], { line: `FAIL 1/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:30:00.000Z") });
 });
 
+test("round 14 M1: reviewVerdicts carries optional branch and profile when present", () => {
+  const opts = setup();
+  const cfg = {
+    teams: [{ id: "site", lanes: [{ id: "art" }], folder: "Studio" }],
+    folders: [{ name: "Studio", asleep: false }],
+  };
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const entries = [
+    {
+      ts: "2026-12-27T11:00:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-full", profile: "Review - Gemini", branch: "feat/keep", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: "2026-12-27T11:01:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-ux", profile: "UX Review", branch: "feat/keep", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: "2026-12-27T11:02:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-bare", profile: null, branch: "  ", line: `PASS 0/0/0 ${tip}` },
+    },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsSince: 0 });
+  assert.deepEqual(st.reviewVerdicts["rv-full"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:00:00.000Z"),
+    branch: "feat/keep",
+    profile: "Review - Gemini",
+  });
+  assert.deepEqual(st.reviewVerdicts["rv-ux"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:01:00.000Z"),
+    branch: "feat/keep",
+    profile: "UX Review",
+  });
+  assert.deepEqual(st.reviewVerdicts["rv-bare"], {
+    line: `PASS 0/0/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:02:00.000Z"),
+  });
+});
+
 test("round 13b: incremental append reader, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsSince gating", () => {
   const opts = setup();
   const teamDir = join(opts.homeDir, "teams", "site");

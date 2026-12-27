@@ -1012,9 +1012,18 @@ function processVerdictLine(rawLine, verdicts) {
   const line = `${v.verdict} ${counts} ${target}`;
   const ts = Date.parse(entry.ts ?? "");
   const at = Number.isFinite(ts) && ts >= 0 ? ts : 0;
+  const branch = typeof rv.branch === "string" && rv.branch.trim() ? rv.branch.trim() : undefined;
+  const profile = typeof entry.verdict?.profile === "string" && entry.verdict.profile.trim() ? entry.verdict.profile.trim() : undefined;
   const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
   // Forward scan: >= keeps the later line in the file on equal timestamps.
-  if (!prev || at >= prev.at) verdicts[reviewer] = { line, at };
+  if (!prev || at >= prev.at) {
+    verdicts[reviewer] = {
+      line,
+      at,
+      ...(branch ? { branch } : {}),
+      ...(profile ? { profile } : {}),
+    };
+  }
 }
 
 function readSquadReviewVerdicts(file) {

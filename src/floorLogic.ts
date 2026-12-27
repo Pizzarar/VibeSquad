@@ -13,7 +13,7 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
-import { GATE_EXIT, evaluateVerdictGate, reviewVerdict } from "../server/verdict.mjs";
+import { GATE_EXIT, evaluateVerdictGate, isReviewerAgent, reviewVerdict } from "../server/verdict.mjs";
 // @ts-expect-error Zero-dep shared redactor has no declarations.
 import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 import {
@@ -599,13 +599,37 @@ function memberBranchOf(m: Member): string {
   return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
 }
 
+type OffRosterVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number };
+
+function indexOffRosterVerdictsByBranch(
+  reviewVerdicts: SchedulerStatus["reviewVerdicts"] | undefined,
+  rosterAgentIds: { has(id: string): boolean },
+): Map<string, OffRosterVerdictRecord[]> {
+  const byBranch = new Map<string, OffRosterVerdictRecord[]>();
+  if (!reviewVerdicts) return byBranch;
+  for (const [id, rec] of Object.entries(reviewVerdicts)) {
+    if (!rec || rosterAgentIds.has(id)) continue;
+    const br = low(rec.branch);
+    const prof = clean(rec.profile);
+    if (!br || !prof || !isReviewerAgent({ profile: prof })) continue;
+    const rv = reviewVerdict(rec.line);
+    if (!rv || rv.kind !== "code") continue;
+    const tip = low(rv.sha);
+    if (!tip) continue;
+    let list = byBranch.get(br);
+    if (!list) { list = []; byBranch.set(br, list); }
+    list.push({ id, verdict: rv.verdict === "PASS" ? "pass" : "fail", tip, at: rec.at });
+  }
+  return byBranch;
+}
+
 function verdictFromMember(
   m: Member,
   expectedTip: string,
   branch: string,
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
-): "pass" | "fail" | null {
-  if (m.agent.status === "error") return "fail";
+): { verdict: "pass" | "fail"; at?: number } | null {
+  if (m.agent.status === "error") return { verdict: "fail" };
   if (m.agent.status === "running") return null;
   const tip = low(expectedTip);
   if (!tip) return null;
@@ -624,8 +648,9 @@ function verdictFromMember(
     tip,
     branch,
   });
-  if (res.code === GATE_EXIT.pass) return "pass";
-  if (res.code === GATE_EXIT.fail) return "fail";
+  const at = typeof rec.at === "number" && Number.isFinite(rec.at) && rec.at >= 0 ? rec.at : undefined;
+  if (res.code === GATE_EXIT.pass) return { verdict: "pass", ...(at !== undefined ? { at } : {}) };
+  if (res.code === GATE_EXIT.fail) return { verdict: "fail", ...(at !== undefined ? { at } : {}) };
   return null;
 }
 
@@ -1117,6 +1142,7 @@ export type UnitTruthInput = {
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"];
+  offRosterVerdictsByBranch?: ReadonlyMap<string, readonly OffRosterVerdictRecord[]>;
 };
 
 export function extractUnitKey(pieceKey: string): string {
@@ -1153,7 +1179,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts, offRosterVerdictsByBranch } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1219,6 +1245,11 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   // Canonical verdict parser (evaluateVerdictGate) rejects mismatched or missing commit SHAs.
   // H1: newest review for the same unit, branch, and tip always decides; a truncated or unknown
   // review is recorded as "unknown" so it never falls back to an older PASS.
+  const getOffRosterForBranch = (br: string): readonly OffRosterVerdictRecord[] => {
+    if (!br || !reviewVerdicts) return [];
+    if (offRosterVerdictsByBranch) return offRosterVerdictsByBranch.get(br) ?? [];
+    return indexOffRosterVerdictsByBranch(reviewVerdicts, new Set(allMembers.map(m => m.agent.id))).get(br) ?? [];
+  };
   const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
   if (unitKey && unitBranch && writerTip) {
     for (const w of matchedWorks) {
@@ -1248,10 +1279,18 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       if (low(labels.unit) !== unitKey || !candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
       const stampTip = low(labels["vs.review-tip"]);
       if (!tipsMatch(stampTip, writerTip)) continue;
-      const at = reviewAttemptStartedAt(m);
+      const attemptAt = reviewAttemptStartedAt(m);
       const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
-      if (v) verdicts.push({ verdict: v, at });
-      else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
+      if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
+      else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
+    }
+    for (const rec of getOffRosterForBranch(unitBranch)) {
+      if (!tipsMatch(rec.tip, writerTip)) continue;
+      if (branchUnitCount === 1) {
+        verdicts.push({ verdict: rec.verdict, at: rec.at });
+      } else if (rec.verdict === "fail") {
+        verdicts.push({ verdict: "unknown", at: rec.at, note: "Latest recorded verdict on this shared branch failed — still in review" });
+      }
     }
   } else if (!writerTip && unitKey) {
     // H2 narrow fallback ONLY when no writer tip exists:
@@ -1283,10 +1322,22 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         const reviewStartAt = parseMsOrNull(m.agent.createdAt);
         if (reviewStartAt === null) continue;
         if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
-        const at = reviewAttemptStartedAt(m) || reviewStartAt;
+        const attemptAt = reviewAttemptStartedAt(m) || reviewStartAt;
         const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
-        if (v) verdicts.push({ verdict: v, at });
-        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
+        if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
+        else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
+      }
+      const offRecs = getOffRosterForBranch(unitBranch);
+      if (offRecs.length > 0) {
+        let newest: OffRosterVerdictRecord | null = null;
+        for (const rec of offRecs) {
+          if (!newest || rec.at > newest.at || (rec.at === newest.at && rec.verdict === "fail" && newest.verdict !== "fail")) {
+            newest = rec;
+          }
+        }
+        if (newest && newest.verdict === "fail" && !hasBuildAttemptAfterReview(unitBranch, newest.at, allMembers, matchedWorks, matchingHistory, buildersByBranch)) {
+          verdicts.push({ verdict: "unknown", at: newest.at, note: "Latest recorded verdict failed — still in review" });
+        }
       }
     }
   }
@@ -1856,6 +1907,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       if (br) pushMember(buildersByBranch, br, m);
     }
   }
+  const offRosterVerdictsByBranch = indexOffRosterVerdictsByBranch(status?.reviewVerdicts, agentsById);
   const worksById = new Map<string, SchedulerWork>();
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
@@ -2104,6 +2156,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
       reviewVerdicts: status?.reviewVerdicts,
+      offRosterVerdictsByBranch,
     });
   };
 
@@ -3173,6 +3226,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
         reviewVerdicts: status?.reviewVerdicts,
+        offRosterVerdictsByBranch,
       });
     });
   };

@@ -5,7 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus } from "../src/shellV2Logic.ts";
+import * as shellV2 from "../src/shellV2Logic.ts";
+const { maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus } = shellV2;
 import {
   dismissLocal,
   isLocallyHidden,
@@ -4150,4 +4151,263 @@ test("round 13b: mergeReviewVerdicts keeps older entries, newest wins, never rol
   const reset = mergeReviewVerdicts({}, undefined);
   assert.deepEqual(reset, {});
   assert.equal(maxReviewVerdictAt(reset), 0);
+});
+
+test("round 14 M1: parseSchedulerStatus preserves optional branch and profile and tolerates their absence", () => {
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const parsed = parseSchedulerStatus({
+    projects: {},
+    work: [],
+    reviewVerdicts: {
+      full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini" },
+      bare: { line: `PASS 0/0/0 ${tip}`, at: 200 },
+      bad: { line: `PASS 0/0/0 ${tip}`, at: 300, branch: 123, profile: "   " },
+    },
+  });
+  assert.deepEqual(parsed?.reviewVerdicts, {
+    full: { line: `FAIL 0/1/0 ${tip}`, at: 100, branch: "feat/a", profile: "Review - Gemini" },
+    bare: { line: `PASS 0/0/0 ${tip}`, at: 200 },
+    bad: { line: `PASS 0/0/0 ${tip}`, at: 300 },
+  });
+});
+
+test("round 14 M1: archiving a reviewer preserves recorded verdicts without letting UX/wrong-branch/wrong-tip/shared-branch leak", () => {
+  const tip = "aaa1111";
+  const otherTip = "bbb2222";
+  const mkRev = (id, labels, ageMin, over = {}) => makeMember(
+    makeAgent(id, {
+      status: "idle",
+      agentType: "review",
+      createdAt: new Date(NOW - (ageMin + 5) * 60_000).toISOString(),
+      updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      lastUserMessageAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      labels: { profile: "Review", ...labels },
+      ...over,
+    }),
+    { agentType: "review" },
+  );
+  const baseWork = (id, br, sha) => ({
+    workId: id,
+    project: P,
+    lane: "core",
+    state: "done",
+    writerProvenance: [{ sha }],
+    dispatch: { branch: br, attempts: [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+  });
+
+  // 1. Older PASS (live) + newer FAIL (archived/off-roster) -> still review-failed
+  const failArchived = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-fail",
+    planUnit: { id: "u-m1-fail", status: "done", branch: "feat/m1-fail", inRunningVersion: false },
+    matchedWorks: [baseWork("u-m1-fail", "feat/m1-fail", tip)],
+    historyUnits: [{ unit: "u-m1-fail", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-pass", { unit: "u-m1-fail", "vs.review-branch": "feat/m1-fail", "vs.review-tip": tip }, 10)],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m1-fail", profile: "Review - Gemini" },
+      "r-fail-gone": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-fail", profile: "Review - Gemini" },
+    },
+  });
+  assert.equal(failArchived.state, "review-failed", "archiving the failed reviewer must keep review-failed");
+
+  // 2. Older FAIL (live) + newer PASS (archived/off-roster) -> still ready
+  const passArchived = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-pass",
+    planUnit: { id: "u-m1-pass", status: "done", branch: "feat/m1-pass", inRunningVersion: false },
+    matchedWorks: [baseWork("u-m1-pass", "feat/m1-pass", tip)],
+    historyUnits: [{ unit: "u-m1-pass", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-fail", { unit: "u-m1-pass", "vs.review-branch": "feat/m1-pass", "vs.review-tip": tip }, 10)],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m1-pass", profile: "Review" },
+      "r-pass-gone": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-pass", profile: "Review - Opus" },
+    },
+  });
+  assert.equal(passArchived.state, "ready", "archiving the passer must keep ready");
+
+  // 3. Archived FAIL on another tip, another branch, no branch, or from UX Review / Implement: ignored
+  const ignoredFails = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-ign",
+    planUnit: { id: "u-m1-ign", status: "done", branch: "feat/m1-ign", inRunningVersion: false },
+    matchedWorks: [baseWork("u-m1-ign", "feat/m1-ign", tip)],
+    historyUnits: [{ unit: "u-m1-ign", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-pass-ok", { unit: "u-m1-ign", "vs.review-branch": "feat/m1-ign", "vs.review-tip": tip }, 10)],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-pass-ok": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m1-ign", profile: "Review" },
+      "r-other-tip": { line: `FAIL 1/0/0 ${otherTip}`, at: NOW - 4 * 60_000, branch: "feat/m1-ign", profile: "Review" },
+      "r-other-br": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 3 * 60_000, branch: "feat/other", profile: "Review" },
+      "r-no-br": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 2 * 60_000, profile: "Review" },
+      "r-ux": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 1 * 60_000, branch: "feat/m1-ign", profile: "UX Review" },
+      "r-impl": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 30_000, branch: "feat/m1-ign", profile: "Implement" },
+    },
+  });
+  assert.equal(ignoredFails.state, "ready", "ignored archived FAILs must not override PASS");
+
+  // 4. Shared branch: FAIL prevents Ready (unknown/needs-review), PASS is ignored
+  const sharedFail = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-shared-f",
+    planUnit: { id: "u-m1-shared-f", status: "done", branch: "feat/shared", inRunningVersion: false },
+    matchedWorks: [baseWork("u-m1-shared-f", "feat/shared", tip)],
+    historyUnits: [{ unit: "u-m1-shared-f", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-live-pass", { unit: "u-m1-shared-f", "vs.review-branch": "feat/shared", "vs.review-tip": tip }, 10)],
+    branchUnitCount: 2,
+    reviewVerdicts: {
+      "r-live-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/shared", profile: "Review" },
+      "r-shared-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/shared", profile: "Review" },
+    },
+  });
+  assert.equal(sharedFail.isReady, false, "shared-branch archived FAIL must prevent Ready");
+  assert.equal(sharedFail.state, "needs-review", "shared-branch archived FAIL counts as unknown");
+
+  const sharedPass = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-shared-p",
+    planUnit: { id: "u-m1-shared-p", status: "done", branch: "feat/shared", inRunningVersion: false },
+    matchedWorks: [baseWork("u-m1-shared-p", "feat/shared", tip)],
+    historyUnits: [{ unit: "u-m1-shared-p", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [],
+    branchUnitCount: 2,
+    reviewVerdicts: {
+      "r-shared-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/shared", profile: "Review" },
+    },
+  });
+  assert.equal(sharedPass.state, "needs-review", "shared-branch archived PASS must be ignored");
+
+  // 5. Fallback (no writer tip, branchUnitCount === 1): newest off-roster FAIL without later build -> unknown; PASS ignored
+  const fbFail = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-fb-f",
+    planUnit: { id: "u-m1-fb-f", status: "done", branch: "feat/fb-f", inRunningVersion: false },
+    matchedWorks: [{ workId: "u-m1-fb-f", project: P, lane: "core", state: "done", dispatch: { branch: "feat/fb-f", attempts: [] } }],
+    historyUnits: [{ unit: "u-m1-fb-f", builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-fb-live-pass", { "vs.review-branch": "feat/fb-f", "vs.review-tip": tip }, 15)],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-fb-live-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 15 * 60_000, branch: "feat/fb-f", profile: "Review" },
+      "r-fb-arch-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/fb-f", profile: "Review" },
+    },
+  });
+  assert.equal(fbFail.isReady, false, "fallback newest archived FAIL must block Ready");
+  assert.equal(fbFail.state, "needs-review", "fallback archived FAIL counts as unknown");
+
+  const fbPass = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-fb-p",
+    planUnit: { id: "u-m1-fb-p", status: "done", branch: "feat/fb-p", inRunningVersion: false },
+    matchedWorks: [{ workId: "u-m1-fb-p", project: P, lane: "core", state: "done", dispatch: { branch: "feat/fb-p", attempts: [] } }],
+    historyUnits: [{ unit: "u-m1-fb-p", builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-fb-arch-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/fb-p", profile: "Review" },
+    },
+  });
+  assert.equal(fbPass.state, "needs-review", "fallback archived PASS must be ignored");
+
+  // Fallback: build attempt after archived FAIL clears it
+  const fbBuiltAfter = evaluateUnitTruth({
+    pieceKey: "next:core:u-m1-fb-b",
+    planUnit: { id: "u-m1-fb-b", status: "done", branch: "feat/fb-b", inRunningVersion: false },
+    matchedWorks: [{
+      workId: "u-m1-fb-b",
+      project: P,
+      lane: "core",
+      state: "done",
+      dispatch: {
+        branch: "feat/fb-b",
+        attempts: [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 2 * 60_000).toISOString() }],
+      },
+    }],
+    historyUnits: [{ unit: "u-m1-fb-b", builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-fb-old-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/fb-b", profile: "Review" },
+    },
+  });
+  assert.equal(fbBuiltAfter.reviewNote, undefined, "build attempt after archived FAIL clears unknown note");
+});
+
+test("round 14 M2: recorded verdict orders by rec.at, not follow-up prompt time; running follow-up stays in review", () => {
+  const tip = "ccc3333";
+  const mkRev = (id, status, lastUserMin, labels = {}, createdMin = 20) => makeMember(
+    makeAgent(id, {
+      status,
+      agentType: "review",
+      createdAt: new Date(NOW - createdMin * 60_000).toISOString(),
+      updatedAt: new Date(NOW - lastUserMin * 60_000).toISOString(),
+      lastUserMessageAt: new Date(NOW - lastUserMin * 60_000).toISOString(),
+      labels: { profile: "Review", unit: "u-m2", "vs.review-branch": "feat/m2", "vs.review-tip": tip, ...labels },
+    }),
+    { agentType: "review" },
+  );
+  const baseWork = {
+    workId: "u-m2",
+    project: P,
+    lane: "core",
+    state: "done",
+    writerProvenance: [{ sha: tip }],
+    dispatch: { branch: "feat/m2", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+  };
+  const verdicts = {
+    "r-pass-1": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m2", profile: "Review" },
+    "r-fail-2": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m2", profile: "Review" },
+  };
+
+  // Cancelled/answered follow-up on r-pass-1 (idle, lastUserMessageAt past r-fail-2): still review-failed
+  const cancelledFollowUp = evaluateUnitTruth({
+    pieceKey: "next:core:u-m2",
+    planUnit: { id: "u-m2", status: "done", branch: "feat/m2", inRunningVersion: false },
+    matchedWorks: [baseWork],
+    historyUnits: [{ unit: "u-m2", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-pass-1", "idle", 1), mkRev("r-fail-2", "idle", 5)],
+    branchUnitCount: 1,
+    reviewVerdicts: verdicts,
+  });
+  assert.equal(cancelledFollowUp.state, "review-failed", "follow-up prompt without new verdict must not let old PASS outrank newer FAIL");
+
+  // Running follow-up on r-pass-1: reads in review (needs-review, reviewNote present)
+  const runningFollowUp = evaluateUnitTruth({
+    pieceKey: "next:core:u-m2",
+    planUnit: { id: "u-m2", status: "done", branch: "feat/m2", inRunningVersion: false },
+    matchedWorks: [baseWork],
+    historyUnits: [{ unit: "u-m2", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [mkRev("r-pass-1", "running", 1), mkRev("r-fail-2", "idle", 5)],
+    branchUnitCount: 1,
+    reviewVerdicts: verdicts,
+  });
+  assert.equal(runningFollowUp.state, "needs-review", "running follow-up must read in review");
+  assert.equal(runningFollowUp.isReady, false);
+  assert.match(runningFollowUp.reviewNote ?? "", /in review/i);
+
+  // Fallback branch (no writer tip): same ordering by rec.at
+  const fbCancelled = evaluateUnitTruth({
+    pieceKey: "next:core:u-m2-fb",
+    planUnit: { id: "u-m2-fb", status: "done", branch: "feat/m2-fb", inRunningVersion: false },
+    matchedWorks: [{ workId: "u-m2-fb", project: P, lane: "core", state: "done", dispatch: { branch: "feat/m2-fb", attempts: [] } }],
+    historyUnits: [{ unit: "u-m2-fb", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [
+      mkRev("r-pass-1", "idle", 1, { unit: "", "vs.review-branch": "feat/m2-fb" }),
+      mkRev("r-fail-2", "idle", 5, { unit: "", "vs.review-branch": "feat/m2-fb" }),
+    ],
+    branchUnitCount: 1,
+    reviewVerdicts: verdicts,
+  });
+  assert.equal(fbCancelled.state, "review-failed", "fallback branch must also order recorded verdicts by rec.at");
+});
+
+test("round 14 M4: timelineSchedulerQuery sends verdictsSince only when project is set and sent", () => {
+  const noProj = shellV2.timelineSchedulerQuery({ projectId: "", includeProjectParam: true, includeVerdicts: true, verdictsSince: 0 });
+  assert.equal(noProj.sendVerdicts, false);
+  assert.equal(noProj.url.includes("verdictsSince"), false, "no project must not send verdictsSince");
+
+  const noProjParam = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: false, includeVerdicts: true, verdictsSince: 42 });
+  assert.equal(noProjParam.sendVerdicts, false);
+  assert.equal(noProjParam.url.includes("verdictsSince"), false, "missing project param must not send verdictsSince");
+
+  const withProj = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 42 });
+  assert.equal(withProj.sendVerdicts, true);
+  assert.equal(withProj.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=42");
+
+  const noVerdicts = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: false, verdictsSince: 42 });
+  assert.equal(noVerdicts.sendVerdicts, false);
+  assert.equal(noVerdicts.url, "/__vibesquad/scheduler/status?project=proj-a");
 });

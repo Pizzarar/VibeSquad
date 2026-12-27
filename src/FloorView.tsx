@@ -742,14 +742,17 @@ export function FloorView({
   ) => {
     if (dismissEntries.length === 0) return;
     const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
+    const newlyDismissedIds = dismissEntries
+      .filter(e => !isLocallyHidden(e.id, e.signature))
+      .map(e => e.id);
     const persisted = dismissManyLocal(dismissEntries).persisted;
     if (!persisted) setSessionOnlyDismissNotice(true);
-    setLastDismissed({ dismissIds: dismissEntries.map(e => e.id), ubKey, title, scrollTop: savedScrollTop });
+    setLastDismissed(newlyDismissedIds.length ? { dismissIds: newlyDismissedIds, ubKey, title, scrollTop: savedScrollTop } : null);
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
-    undoTimerRef.current = window.setTimeout(() => {
+    undoTimerRef.current = newlyDismissedIds.length ? window.setTimeout(() => {
       undoTimerRef.current = null;
       setLastDismissed(null);
-    }, 12_000);
+    }, 12_000) : null;
     setDismissTick(t => t + 1);
     if (fromDrawer) setSelectedKey(null);
     const focusAfter = () => {

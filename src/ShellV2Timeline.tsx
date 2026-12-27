@@ -42,7 +42,7 @@ import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHi
 import { stampFor } from "./shellV2Stamp";
 import { StampRow } from "./ShellV2Weird";
 import {
-  cockpitTrack, formatTokens, formatUsd, maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH,
+  cockpitTrack, formatTokens, formatUsd, maxReviewVerdictAt, mergeReviewVerdicts, parseSchedulerStatus, publishShellCard, SCHEDULER_CHANGED_EVENT, SCHEDULER_STATUS_PATH, timelineSchedulerQuery,
   type CockpitSlot, type ProposedSlot, type SchedulerReviewVerdict, type SchedulerStatus, type SchedulerWork,
 } from "./shellV2Logic";
 import { useSkin } from "./useSkin";
@@ -382,17 +382,18 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean, i
     const load = async () => {
       const at = ++revision;
       try {
-        const qs = new URLSearchParams();
-        if (includeProjectParam && projectId) qs.set("project", projectId);
-        if (includeVerdicts) qs.set("verdictsSince", String(maxReviewVerdictAt(verdictsRef.current.map)));
-        const query = qs.toString();
-        const url = query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH;
+        const { url, sendVerdicts } = timelineSchedulerQuery({
+          projectId,
+          includeProjectParam,
+          includeVerdicts,
+          verdictsSince: maxReviewVerdictAt(verdictsRef.current.map),
+        });
         const response = await fetch(url, { cache: "no-store" });
         const status = response.ok ? parseSchedulerStatus(await response.json()) : null;
         if (!status) throw new Error("Could not load scheduler status");
         if (current && at === revision) {
           let nextStatus = status;
-          if (includeVerdicts) {
+          if (sendVerdicts) {
             const merged = mergeReviewVerdicts(verdictsRef.current.map, status.reviewVerdicts);
             verdictsRef.current.map = merged;
             if (Object.keys(merged).length) nextStatus = { ...status, reviewVerdicts: merged };
