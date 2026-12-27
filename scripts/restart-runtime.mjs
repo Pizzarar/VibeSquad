@@ -1123,6 +1123,14 @@ export function takeRestartName(outDir, platform = process.platform, onError = n
   });
 }
 const releaseRestartName = (srv) => srv ? new Promise((r) => { try { srv.close(() => r()); } catch { r(); } }) : Promise.resolve();
+function lockSnapshot(file, now) {
+  let raw;
+  try { raw = readFileSync(file, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') return { exists: false, holder: null, ageMs: Infinity }; throw e; }
+  let holder = null;
+  try { holder = JSON.parse(raw); } catch { /* empty or torn */ }
+  if (typeof holder?.at === 'number' && Number.isFinite(holder.at)) return { exists: true, holder, ageMs: now - holder.at };
+  try { return { exists: true, holder, ageMs: now - statSync(file).mtimeMs }; } catch (e) { if (e?.code === 'ENOENT') return { exists: false, holder: null, ageMs: Infinity }; throw e; }
+}
 
 // ---- the run -------------------------------------------------------------------------------------------------------
 export async function restartRuntime(opts, deps = {}, env = process.env, log = (line) => console.log(line)) {
@@ -1213,57 +1221,39 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
   };
 
+  const LOCK_STALE_MS = 45 * 60000;
   const onNameError = (e) => step('restart mutex unavailable', { code: e?.code ?? null, error: e?.message ?? String(e) });
+  const refuseBusy = (holder) => {
+    const who = holder?.pid ? ` (pid ${holder.pid})` : '';
+    step('abort', { reason: `another restart is running${who}` });
+    emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
+    result.errors.push('already running'); result.alreadyRunning = true; return result;
+  };
   let restartName = await takeRestartName(outDir, d.platform, onNameError);
-  if (restartName === 'busy' && !existsSync(lockFile)) {
-    const waitStart = d.now();
-    const deadline = waitStart + 2000;
-    while (restartName === 'busy' && !existsSync(lockFile) && d.now() < deadline) {
-      await d.sleep(100);
-      restartName = await takeRestartName(outDir, d.platform, onNameError);
-    }
-    if (restartName === 'busy' && !existsSync(lockFile)) {
+  if (restartName === 'busy') {
+    const waitStart = d.now(), deadline = waitStart + 2000;
+    while (restartName === 'busy' && d.now() < deadline) { await d.sleep(100); restartName = await takeRestartName(outDir, d.platform, onNameError); }
+    if (restartName === 'busy') {
+      const snap = lockSnapshot(lockFile, d.now());
+      if (snap.ageMs < LOCK_STALE_MS) return refuseBusy(snap.holder);
       step('restart mutex busy without lock file', { waitedMs: d.now() - waitStart });
     }
   }
-  const nameServer = restartName && restartName !== 'busy' ? restartName : null;
-  if (restartName === 'busy' && existsSync(lockFile)) {
-    const holder = readJson(lockFile);
-    if (!(typeof holder?.at === 'number' && Number.isFinite(holder.at) && d.now() - holder.at >= 45 * 60000)) {
-      const who = holder?.pid ? ` (pid ${holder.pid})` : '';
-      step('abort', { reason: `another restart is running${who}` });
-      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
-      result.errors.push('already running');
-      result.alreadyRunning = true;
-      return result;
-    }
-  }
+  const busyNameless = restartName === 'busy', nameServer = restartName && restartName !== 'busy' ? restartName : null;
+  // Accepted: once a holder has hung for 45 min, contenders have only the base's file protection against each other.
+  let lockTaken = false;
   try {
     if (!takeLock()) {
-      const holder = readJson(lockFile);
-      if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
-        step('abort', { reason: `another restart is running (pid ${holder.pid})` });
-        emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
-        result.errors.push('already running');
-        result.alreadyRunning = true;
-        await releaseRestartName(nameServer);
-        return result;
-      }
+      const snap = busyNameless ? lockSnapshot(lockFile, d.now()) : { exists: false, holder: readJson(lockFile), ageMs: Infinity };
+      if (busyNameless && snap.exists && !snap.holder && snap.ageMs < LOCK_STALE_MS) return refuseBusy(null);
+      if (snap.holder && d.pidAlive(snap.holder.pid) && snap.holder.pid !== process.pid && d.now() - snap.holder.at < LOCK_STALE_MS) return refuseBusy(snap.holder);
       rmSync(lockFile, { force: true });
-      if (!takeLock()) {
-        emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
-        result.errors.push('could not take restart lock');
-        await releaseRestartName(nameServer);
-        return result;
-      }
+      if (!takeLock()) { emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' }); result.errors.push('could not take restart lock'); return result; }
     }
-  } catch (e) {
-    await releaseRestartName(nameServer);
-    throw e;
-  }
+    lockTaken = true;
+  } finally { if (!lockTaken) await releaseRestartName(nameServer); }
   // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
   const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });
-  progress('starting');
   let lastControl = null; // idea-673: the last control read (its nonce is the CLI's acknowledgement; kept on 'finished')
   const markerFile = path.join(configDir, 'server.restarting');
   const touchMarker = () => {
@@ -1341,6 +1331,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
   };
   try {
+    progress('starting');
     // Detection happens under the lock: a concurrent run can no longer change what we read.
     det = await detect(opts, d, env);
     result.oldHash = det.runner.health?.hash ?? null;
@@ -2405,23 +2396,26 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     if (e.message !== 'abort' && !result.errors.length) fail('restart', e);
     result.ok = false;
   } finally {
-    // 8. end the drain, clear marker, release lock, write the result file. A drain on a runner this restart stopped ended
-    // with it (the call then fails or meets a new runner's token: 401); a deferral or a failed stop leaves that runner up.
-    if (drainOn) {
-      try {
-        const r = await runnerCall(drainOn, d, 'DELETE', '/drain', 3000);
-        step(r.status === 200 ? 'drain cleared' : 'drain clear skipped', r.status === 200 ? { wasActive: r.body?.cleared === true } : { status: r.status, reason: 'not the drained runner any more' });
-      } catch (e) { step('drain clear skipped', { reason: `drained runner gone (${e.message})` }); }
+    try {
+      // 8. end the drain, clear marker, release lock, write the result file. A drain on a runner this restart stopped ended
+      // with it (the call then fails or meets a new runner's token: 401); a deferral or a failed stop leaves that runner up.
+      if (drainOn) {
+        try {
+          const r = await runnerCall(drainOn, d, 'DELETE', '/drain', 3000);
+          step(r.status === 200 ? 'drain cleared' : 'drain clear skipped', r.status === 200 ? { wasActive: r.body?.cleared === true } : { status: r.status, reason: 'not the drained runner any more' });
+        } catch (e) { step('drain clear skipped', { reason: `drained runner gone (${e.message})` }); }
+      }
+      if (markerTimer) clearInterval(markerTimer);
+      rmSync(markerFile, { force: true });
+      step('marker cleared');
+      writeResult(true);
+      // idea-673: an abort throws straight here; keeping its control nonce lets vs restart abort's ack poll still see it.
+      progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
+      const holder = readJson(lockFile);
+      if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
+    } finally {
+      await releaseRestartName(nameServer);
     }
-    if (markerTimer) clearInterval(markerTimer);
-    rmSync(markerFile, { force: true });
-    step('marker cleared');
-    writeResult(true);
-    // idea-673: an abort throws straight here; keeping its control nonce lets vs restart abort's ack poll still see it.
-    progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
-    const holder = readJson(lockFile);
-    if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
-    await releaseRestartName(nameServer);
   }
   return result;
 }
