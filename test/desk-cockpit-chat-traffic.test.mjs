@@ -95,7 +95,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     });
     await page.goto(baseUrl + "/?team=vibesquad&focus=needs-you");
     const chat = page.getByRole("region", { name: "Overlord chat" });
-    const fold = chat.getByRole("button", { name: "Agent traffic (5)", exact: true });
+    const fold = chat.getByRole("button", { name: "Agent traffic (6)", exact: true });
     const matchingBubbles = chat.locator(".tl-user").filter({ hasText: identicalText });
     await matchingBubbles.first().waitFor();
     assert.equal(await matchingBubbles.count(), 1);
@@ -126,7 +126,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     await work.press("Enter");
     assert.equal(await work.getAttribute("aria-expanded"), "false");
     const watchBubbles = chat.locator(".tl-user").filter({ hasText: "Watch w-abcdef12 complete" });
-    assert.equal(await watchBubbles.count(), 1);
+    assert.equal(await watchBubbles.count(), 0);
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     assert.ok((await fold.boundingBox()).height >= 24);
 
@@ -142,13 +142,13 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     assert.ok(await chat.getByText("Resume interrupted work").isVisible());
     assert.ok(await chat.getByText("Background work completed").isVisible());
     assert.equal(await watchBubbles.count(), 2);
-    assert.ok(await watchBubbles.filter({ hasText: "server" }).isVisible());
+    assert.equal(await watchBubbles.filter({ hasText: "server" }).count(), 2);
     await page.screenshot({ path: join(shots, "overlord-expanded.png") });
     await fold.press("Space");
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     assert.equal(await matchingBubbles.count(), 1);
 
-    assert.equal(await watchBubbles.count(), 1);
+    assert.equal(await watchBubbles.count(), 0);
 
     await page.addStyleTag({ content: ".shell-v2-right-stack { padding-inline: 24px; padding-block-end: 20px; }" });
     assert.ok((await fold.boundingBox()).height >= 24);

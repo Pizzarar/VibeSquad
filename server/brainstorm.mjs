@@ -28,6 +28,7 @@ import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mj
 import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-override.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { checkBuddyRestartSpike } from "./usage-lifecycle.mjs";
+import { isOwnerInputRow } from "./input-provenance.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -369,7 +370,7 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
     if (!e || typeof e !== "object") continue;
     const seq = Number(e.seq);
     if (Number.isFinite(seq)) lastSeq = Math.max(lastSeq, seq);
-    if (e.type === "input" && e.owner === true && typeof e.text === "string" && e.text.trim()) {
+    if (isOwnerInputRow(e) && typeof e.text === "string" && e.text.trim()) {
       pending.push({ seq, text: e.text.trim() });
       turnHadOwner = true;
     } else if (e.type === "error") {

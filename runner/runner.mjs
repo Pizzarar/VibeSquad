@@ -21,6 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
+import { inputSender, isRetiredLeadNudgeText } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
@@ -1868,11 +1869,13 @@ export class Runner {
     const turns = [];
     for (const e of events) {
       if (e.type === 'input' && typeof e.text === 'string') {
-        if (!dropped.has(e.seq)) {
-          const isPing = e.serverPing === true;
+        if (!dropped.has(e.seq) && !isRetiredLeadNudgeText(e.text)) {
+          const sender = inputSender(e);
+          const isSys = sender === 'server' || sender === 'resume';
+          const isAgent = !isSys && sender !== 'owner';
           turns.push({
-            who: isPing ? 'System' : 'User',
-            text: formatInputForModel(e.text, { serverPing: isPing, senderId: e.senderId }),
+            who: isSys ? 'System' : isAgent ? sender : 'User',
+            text: isSys ? formatServerPingForModel(e.text) : isAgent ? neutralizeServerPingMarker(e.text) : e.text,
           });
         }
       }
@@ -1884,7 +1887,12 @@ export class Runner {
     const kept = [];
     let size = 0;
     for (const t of turns.reverse()) {
-      const line = `${t.who}: ${t.text}`.slice(-Math.max(200, maxChars - size));
+      const budget = Math.max(200, maxChars - size);
+      const isSys = t.who === 'System';
+      const body = isSys && t.text.startsWith(SERVER_PING_PREFIX) ? t.text.slice(SERVER_PING_PREFIX.length).trimStart() : t.text;
+      const head = isSys ? `${t.who}: ${SERVER_PING_PREFIX} ` : `${t.who}: `;
+      const full = `${head}${body}`;
+      const line = full.length <= budget ? full : `${head}[…] ${body.slice(-Math.max(0, budget - head.length - 4))}`;
       if (size + line.length > maxChars) break;
       kept.unshift(line);
       size += line.length + 2;

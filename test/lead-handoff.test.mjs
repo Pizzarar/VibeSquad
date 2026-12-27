@@ -2522,13 +2522,19 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
     } finally { c.env.cleanup(); }
   }
 
-  // 4. VS itself asked for the handoff (handoff-nudged or handoff-write-prompted) -> allowed, reason logged
-  for (const label of ["handoff-nudged", "handoff-write-prompted"]) {
-    const c = mkCase({ [label]: "1" });
+  // 4. VS itself asked for the handoff (handoff-write-prompted) -> allowed, reason logged; legacy handoff-nudged no longer authorises self-handoff
+  {
+    const c = mkCase({ "handoff-write-prompted": "1" });
     try {
       const r = await c.run({ callerId: c.lead.id });
-      assert.equal(r.ok, true, label);
+      assert.equal(r.ok, true, "handoff-write-prompted");
       assert.match(c.readLog(), /reason=vs-requested/);
+    } finally { c.env.cleanup(); }
+  }
+  {
+    const c = mkCase({ "handoff-nudged": "1" });
+    try {
+      await assert.rejects(() => c.run({ callerId: c.lead.id }), /self-handoff refused/);
     } finally { c.env.cleanup(); }
   }
 
@@ -2772,11 +2778,16 @@ test("idea-3870: agent callers on performLeadHandoffHttp are restricted to manua
       labels: { role: "lead", team: "site", lane: "site-polish", ord: "1", "handoff-flagged": "1" },
     };
     assert.equal(selfHandoffVerdict(bareFlagged).refuse, true, "bare handoff-flagged=1 must not bypass self-handoff gate");
-    const withServerStamp = {
+    const withOldNudge = {
       ...bareFlagged,
       labels: { ...bareFlagged.labels, "handoff-nudged": "1" },
     };
-    assert.equal(selfHandoffVerdict(withServerStamp).refuse, false, "handoff-flagged=1 paired with server handoff-nudged=1 still counts as vs-requested");
+    assert.equal(selfHandoffVerdict(withOldNudge).refuse, true, "legacy handoff-nudged=1 must not authorise self-handoff");
+    const withServerStamp = {
+      ...bareFlagged,
+      labels: { ...bareFlagged.labels, "handoff-write-prompted": "1" },
+    };
+    assert.equal(selfHandoffVerdict(withServerStamp).refuse, false, "handoff-write-prompted=1 still counts as vs-requested");
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;

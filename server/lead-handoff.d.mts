@@ -67,17 +67,13 @@ export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
 export const HANDOFF_NO_HOLD_LINE: string;
 export const RECENT_OWNER_MESSAGES_HEADING: string;
-export const RECENT_OWNER_MAX_COUNT: number;
 export const RECENT_OWNER_MAX_TOTAL_CHARS: number;
-export const RECENT_OWNER_MAX_MESSAGE_CHARS: number;
 export function readRecentOwnerMessages(opts?: {
   agentId?: string;
   baseHome?: string;
   events?: any[];
-  maxCount?: number;
   maxTotalChars?: number;
-  maxMessageChars?: number;
-}): { readable: boolean; omittedOlder: boolean; messages: Array<{ ts: unknown; text: string; clipped: boolean }> };
+}): { readable: boolean; omittedOlder: boolean; omittedCount: number; scanTruncated: boolean; logPath: string; messages: Array<{ ts: unknown; text: string }> };
 export const WRITE_HANDOFF_PROMPT: string;
 export const TAKEOVER_CONFIRM_INSTRUCTION: string;
 /** idea-1077: the profile a failed-over agent was meant to run (lead successor or quota respawn). */
@@ -146,7 +142,7 @@ export function buildSuccessorPrompt(opts: {
   oldTitle: string;
   trigger: string;
   reason?: string;
-  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; messages: Array<{ ts?: unknown; text: string; clipped?: boolean }> } | null;
+  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; omittedCount?: number; scanTruncated?: boolean; logPath?: string; messages: Array<{ ts?: unknown; text: string }> } | null;
   packetPath: string;
   packetContent: string;
   summaryPath: string;
@@ -182,7 +178,7 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;
     confirmedTakeovers: Set<string>;
-    compactRetryWait: Map<string, { cap: number }>;
+    compactRetryWait: Map<string, { cap: number; waitCompactEnd?: boolean }>;
   };
 };
 export const AGENT_HANDOFF_TRIGGERS: Readonly<Set<string>>;

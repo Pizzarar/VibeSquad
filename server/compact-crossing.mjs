@@ -80,7 +80,10 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     const labels = agent?.labels ?? {};
     let stage = Number(labels[COMPACT_STAGE_LABEL]) || 0;
     let count = Number(labels[COMPACT_COUNT_LABEL]) || 0;
-    if (labels[COMPACTED_AT] && !stage) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
+    const outcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+    const retryable = outcome === "timeout" || outcome === "failed";
+    if (retryable) stage = 0; // a failed/timed-out compaction must stay retryable after restart
+    else if (labels[COMPACTED_AT] && !stage) stage = stages[0]; // pre-K2c: the one compaction was at the lowest stage
     if (labels[COMPACTED_AT] && !count) count = 1;
     const m = mem.get(agent?.id);
     if (m) {

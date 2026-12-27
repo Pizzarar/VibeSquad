@@ -328,7 +328,7 @@ export function startTokenWatcher({
     if (isAsleep(agent)) return { role: "skip", asleep: true };
     const role = effectiveAgentRole(agent);
     if (role === "lead") {
-      const result = await coord.evaluateLead(agent);
+      const result = await coord.evaluateLead(agent, source === "roster" ? { fromRoster: true } : undefined);
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
@@ -572,7 +572,8 @@ export function startTokenWatcher({
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
-      coord.state?.compactRetryWait?.delete(ev.agentId);
+      const retryWait = coord.state?.compactRetryWait?.get(ev.agentId);
+      if (retryWait?.waitCompactEnd) retryWait.waitCompactEnd = false;
       workers.endEpisode(ev.agentId); // not gated by `busy`: a dropped idle upsert must not carry the soft rung into the next turn
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
