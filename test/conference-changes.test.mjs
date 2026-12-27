@@ -4453,7 +4453,7 @@ test("Conf114 M2: unchanged rooms persisted with 5-part or 6-part legacy sourceR
     assert.equal(getRes.status, 200);
     assert.equal(getRes.changes.final, true, `${format} unchanged room must stay final`);
     assert.ok(!getRes.needsGenerate, `${format} unchanged room must not request regeneration`);
-    assert.equal(getRes.changes.sourceRevision, legacyRev);
+    assert.equal(getRes.changes.sourceRevision, gen1.changes.sourceRevision);
     assert.equal(getRes.changes.marks.cards[card.id]?.mark, "keep");
     assert.equal(getRes.changes.marks.roomNote, `Saved note (${format})`);
     assert.equal(stored().find(r => r.id === room.id).changesHistory, undefined);
@@ -4486,8 +4486,179 @@ test("Conf114 M2: unchanged rooms persisted with 5-part or 6-part legacy sourceR
     assert.equal(extractCalls, 1);
     const afterDisk = stored().find(r => r.id === room.id);
     assert.equal(afterDisk.changesHistory?.length, 1);
-    assert.equal(afterDisk.changesHistory[0].sourceRevision, legacyRev);
+    assert.equal(afterDisk.changesHistory[0].sourceRevision, gen1.changes.sourceRevision);
     assert.equal(afterDisk.changesHistory[0].marks.cards[card.id]?.mark, "keep");
     assert.equal(afterDisk.changesHistory[0].marks.roomNote, `Updated note (${format})`);
+  }
+});
+
+test("Conf116 M1: upgrading valid legacy sourceRevision before mutation catches title rename (5-part) and Slate indent (6-part)", async () => {
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeLegacyRevisions = room => {
+    const latest = latestCompletedRound(room);
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const imageIdSet = new Set();
+    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
+      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+    }
+    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
+      for (const img of Array.isArray(r?.images) ? r.images : []) {
+        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
+      }
+    }
+    const attach5 = legacyHash(`images:${Array.from(imageIdSet).sort().join(",")}`);
+    const attach6 = legacyHash(`images:${effectiveRoomImagesKey(room)}`);
+    const metaHash = legacyHash(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`);
+    if (!latest) {
+      return {
+        fivePart: `none::${slateHash}:${docsHash}:${attach5}`,
+        sixPart: `none::${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+      };
+    }
+    const repliesHash = legacyHash(
+      latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0"),
+    );
+    const roundPart = latest.roundId || "round";
+    return {
+      fivePart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach5}`,
+      sixPart: `${roundPart}:${repliesHash}:${slateHash}:${docsHash}:${attach6}:${metaHash}`,
+    };
+  };
+
+  const setupLegacyRoom = async ({ label, title, slate, format }) => {
+    let extractCalls = 0;
+    opts.baseHome = mkdtempSync(join(tmpdir(), `conf116-m1-${label}-`));
+    opts.runExtractor = async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf116 M1 ${label} card #${extractCalls}`,
+          today: "Not stated",
+          todayQuote: "",
+          change: "Keep sourceRevision pinned before edits",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    };
+    service = createConferenceRoom(opts);
+    const room = await service.create({ title, squad: "efi", lineup, slate });
+    const gen = await call("POST", `rooms/${room.id}/changes/generate`);
+    assert.equal(gen.status, 200);
+    assert.equal(gen.changes.final, true);
+    const preEditV2 = gen.changes.sourceRevision;
+    assert.match(preEditV2, /^v2:[0-9a-f]{24}$/);
+    const card = gen.changes.cards[0];
+    const oldCardsRev = revOf(gen.changes);
+
+    const mark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardsRevision: oldCardsRev,
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      mark: "keep",
+      note: `Card note (${label})`,
+      roomNote: `Room note (${label})`,
+    });
+    assert.equal(mark.status, 200);
+
+    // Rewrite persisted sourceRevision to the legacy format and reload a fresh service instance.
+    const roomsFile = join(opts.baseHome, "conference-rooms.json");
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const targetRoom = disk.rooms.find(r => r.id === room.id);
+    const legacyRev = computeLegacyRevisions(targetRoom)[format];
+    assert.ok(!legacyRev.startsWith("v2:"));
+    targetRoom.changes.sourceRevision = legacyRev;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    extractCalls = 0;
+    service = createConferenceRoom(opts);
+    return { room, card, oldCardsRev, preEditV2, legacyRev, roomsFile, getExtractCalls: () => extractCalls };
+  };
+
+  // 1) 5-part legacy fixture -> rename room FIRST (no prior GET /changes) -> invalidated, 409 on marks.
+  {
+    const fx = await setupLegacyRoom({ label: "rename-5part", title: "Original Title", slate: "## Plan\n- Keep", format: "fivePart" });
+    const patchRes = await call("PATCH", `rooms/${fx.room.id}`, { title: "Renamed Title" });
+    assert.equal(patchRes.status, 200);
+
+    const afterDisk = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(afterDisk.changes.sourceRevision, fx.preEditV2, "rename must pin pre-edit v2 sourceRevision before mutating title");
+
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, false);
+    assert.equal(getRes.needsGenerate, true);
+    assert.match(getRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.notEqual(getRes.changes.sourceRevision, fx.preEditV2);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: fx.oldCardsRev,
+      cardId: fx.card.id,
+      fingerprint: fx.card.fingerprint,
+      mark: "cut",
+    });
+    assert.equal(markRes.status, 409);
+  }
+
+  // 2) 6-part legacy fixture -> add leading Markdown indentation to Slate FIRST (no prior GET /changes) -> invalidated, 409 on marks.
+  {
+    const fx = await setupLegacyRoom({ label: "indent-6part", title: "Indent Room", slate: "- item", format: "sixPart" });
+    const patchRes = await call("PATCH", `rooms/${fx.room.id}`, { slate: "    - item" });
+    assert.equal(patchRes.status, 200);
+
+    const afterDisk = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(afterDisk.changes.sourceRevision, fx.preEditV2, "slate edit must pin pre-edit v2 sourceRevision before mutating slate");
+
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, false);
+    assert.equal(getRes.needsGenerate, true);
+    assert.match(getRes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.notEqual(getRes.changes.sourceRevision, fx.preEditV2);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: fx.oldCardsRev,
+      cardId: fx.card.id,
+      fingerprint: fx.card.fingerprint,
+      mark: "cut",
+    });
+    assert.equal(markRes.status, 409);
+  }
+
+  // 3) Unchanged 5-part and 6-part legacy fixtures -> stay final: true, upgrade to exact pre-edit v2 hash, preserve marks/notes, accept marks PATCH 200.
+  for (const format of ["fivePart", "sixPart"]) {
+    const fx = await setupLegacyRoom({ label: `unchanged-${format}`, title: `Unchanged ${format}`, slate: "- item", format });
+    const getRes = await call("GET", `rooms/${fx.room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.final, true);
+    assert.ok(!getRes.needsGenerate);
+    assert.equal(getRes.changes.sourceRevision, fx.preEditV2);
+    assert.equal(getRes.changes.marks.cards[fx.card.id]?.mark, "keep");
+    assert.equal(getRes.changes.marks.cards[fx.card.id]?.note, `Card note (unchanged-${format})`);
+    assert.equal(getRes.changes.marks.roomNote, `Room note (unchanged-${format})`);
+    assert.equal(fx.getExtractCalls(), 0);
+    assert.equal(stored().find(r => r.id === fx.room.id).changesHistory, undefined);
+
+    const markRes = await call("PATCH", `rooms/${fx.room.id}/changes/marks`, {
+      cardsRevision: revOf(getRes.changes),
+      roomNote: `Still editable (${format})`,
+    });
+    assert.equal(markRes.status, 200);
+    assert.equal(markRes.changes.sourceRevision, fx.preEditV2);
+    assert.equal(markRes.marks.cards[fx.card.id]?.mark, "keep");
+    assert.equal(markRes.marks.cards[fx.card.id]?.note, `Card note (unchanged-${format})`);
+    assert.equal(markRes.marks.roomNote, `Still editable (${format})`);
+    assert.equal(fx.getExtractCalls(), 0);
+
+    const persisted = JSON.parse(readFileSync(fx.roomsFile, "utf8")).rooms.find(r => r.id === fx.room.id);
+    assert.equal(persisted.changes.sourceRevision, fx.preEditV2);
   }
 });

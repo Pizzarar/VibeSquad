@@ -608,6 +608,19 @@ export function createConferenceRoom(opts = {}) {
   const savedSourceRoundId = changes => (
     changes?.sourceRoundId !== undefined ? changes.sourceRoundId : (changes?.roundId ?? null)
   );
+  // Pin a valid legacy 5-part or 6-part sourceRevision to the exact pre-edit v2 hash so
+  // subsequent mutations that only affect v2 fields (title, Slate indentation, doc delimiters,
+  // image names, seat legend) cannot continue matching the lossy legacy key.
+  const upgradeLegacyChangesRevision = room => {
+    const saved = room?.changes?.sourceRevision;
+    if (typeof saved !== "string" || !saved || saved.startsWith("v2:")) return false;
+    const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
+    if (savedSourceRoundId(room.changes) !== currentRoundId) return false;
+    const currentRev = roomSourceRevision(room);
+    if (!legacyRoomSourceRevisions(room).includes(saved)) return false;
+    room.changes.sourceRevision = currentRev;
+    return true;
+  };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
   const shouldGenerateChangesForRoom = (id, room) => {
     if (!hasStructuredSourceContent(room)) return false;
@@ -635,8 +648,13 @@ export function createConferenceRoom(opts = {}) {
   // Auto-generate after a round finishes in production or when an extractor is explicitly injected.
   const shouldAutoGenerate = opts.autoGenerateChanges ?? (typeof opts.runExtractor === "function" || typeof opts.runGuest !== "function");
   function read() {
-    try { return JSON.parse(readFileSync(file, "utf8")).rooms; }
-    catch (e) { if (e.code === "ENOENT") return []; throw e; }
+    try {
+      const rooms = JSON.parse(readFileSync(file, "utf8")).rooms;
+      if (Array.isArray(rooms)) {
+        for (const room of rooms) upgradeLegacyChangesRevision(room);
+      }
+      return rooms;
+    } catch (e) { if (e.code === "ENOENT") return []; throw e; }
   }
   async function write(change) {
     let room;
@@ -681,6 +699,7 @@ export function createConferenceRoom(opts = {}) {
       if (running(room) && ["lineup", "finalizer", "slate", "docs", "draftPitch"].some(k => input[k] !== undefined)) {
         throw new RoomError(409, "round in progress");
       }
+      upgradeLegacyChangesRevision(room);
       edit(room, input, capOpts);
       return room;
     });
@@ -690,6 +709,7 @@ export function createConferenceRoom(opts = {}) {
     const room = await write(rooms => {
       const current = roomById(rooms, id);
       if (running(current)) throw new RoomError(409, "round in progress");
+      upgradeLegacyChangesRevision(current);
       const { docs } = current;
       if (docId === undefined) {
         doc = newDoc();
@@ -717,6 +737,7 @@ export function createConferenceRoom(opts = {}) {
       const current = roomById(rooms, id);
       const round = current.rounds.at(-1);
       if (running(current) && (!expectedRoundId || round.roundId === expectedRoundId)) {
+        upgradeLegacyChangesRevision(current);
         round.status = "stopped";
         delete round.serverPid;
         current.slateFlagged = !round.slateParseOk;
@@ -752,6 +773,7 @@ export function createConferenceRoom(opts = {}) {
         if (round?.status === "interrupted") { current = room; throw noWrite; }
         if (!running(room)) throw new RoomError(409, "round is not running, nothing to mark interrupted");
         if (controllers.has(round.roundId)) throw new RoomError(409, "round is live, use Stop");
+        upgradeLegacyChangesRevision(room);
         round.status = "interrupted";
         delete round.serverPid;
         round.interruptedLabel = INTERRUPTED_LABEL;
@@ -777,7 +799,9 @@ export function createConferenceRoom(opts = {}) {
       room = await write(rooms => {
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
-        current.lineup = validateLineup(current.lineup, capOpts);
+        const validatedLineup = validateLineup(current.lineup, capOpts);
+        upgradeLegacyChangesRevision(current);
+        current.lineup = validatedLineup;
         const ts = timestamp();
         // Staged images belong to this pitch only: move them onto the round.
         const images = current.pendingImages;
@@ -842,6 +866,7 @@ export function createConferenceRoom(opts = {}) {
         const needsRetry = Boolean(current.slateFlagged) || !current.slate.trim() || !prevReply || prevReply.status !== "ok" || !latest.slateParseOk;
         if (!needsRetry) throw new RoomError(400, "last seat already wrote the outcome");
         const [validatedSeat] = validateLineup([current.lineup[seatIndex]], capOpts, 1);
+        upgradeLegacyChangesRevision(current);
         current.lineup[seatIndex] = validatedSeat;
         if (!Array.isArray(latest.docIds)) {
           latest.docIds = current.docs
@@ -904,6 +929,7 @@ export function createConferenceRoom(opts = {}) {
               const current = roomById(rooms, id);
               const active = current.rounds.at(-1);
               if (active.roundId !== roundId || !running(current)) return current;
+              upgradeLegacyChangesRevision(current);
               const ownerSavedDuringRetry = isLaterOwnerSlate(current, active)
                 || current.slate !== expectedSlate
                 || (current.slateEditedAt ?? null) !== expectedEditedAt;
@@ -988,6 +1014,7 @@ export function createConferenceRoom(opts = {}) {
           const current = roomById(rooms, id);
           const active = current.rounds.at(-1);
           if (active.roundId !== roundId || !running(current)) return current;
+          upgradeLegacyChangesRevision(current);
           active.replies.push(reply);
           if (isFinalizer) {
             if (result.slate) current.slate = result.slate;
@@ -1040,6 +1067,7 @@ export function createConferenceRoom(opts = {}) {
         // Re-check under the lock: the room may have been evicted or filled while the file was written.
         const current = roomById(rooms, id);
         if (current.pendingImages.length >= CONFERENCE_IMAGES_MAX) throw new RoomError(400, `at most ${CONFERENCE_IMAGES_MAX} images per pitch`);
+        upgradeLegacyChangesRevision(current);
         current.pendingImages.push(image);
         return current;
       });
@@ -1068,6 +1096,7 @@ export function createConferenceRoom(opts = {}) {
         if (findImage(current, imageId)) throw new RoomError(409, "image was already sent with a pitch");
         throw new RoomError(404, "image not found");
       }
+      upgradeLegacyChangesRevision(current);
       [image] = current.pendingImages.splice(index, 1);
       return current;
     });
@@ -1083,6 +1112,7 @@ export function createConferenceRoom(opts = {}) {
 
   function getChanges(id) {
     const room = roomById(read(), id);
+    upgradeLegacyChangesRevision(room);
     const currentRevision = roomSourceRevision(room);
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
@@ -1152,6 +1182,7 @@ export function createConferenceRoom(opts = {}) {
       try {
         await write(rooms => {
           const current = roomById(rooms, id);
+          upgradeLegacyChangesRevision(current);
           if (roomSourceRevision(current) !== targetRevision) {
             const currentRev = roomSourceRevision(current);
             const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
@@ -1209,6 +1240,7 @@ export function createConferenceRoom(opts = {}) {
   async function updateChangesMarks(id, input) {
     const saved = await write(rooms => {
       const current = roomById(rooms, id);
+      upgradeLegacyChangesRevision(current);
       const currentRevision = roomSourceRevision(current);
       const savedRoundId = savedSourceRoundId(current.changes);
       const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
