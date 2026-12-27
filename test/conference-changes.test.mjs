@@ -322,6 +322,30 @@ test("buildFallbackChanges uses completed replies when Slate is empty and never 
   });
   assert.equal(onlyQuestions.questions.length, 1);
   assert.equal(onlyQuestions.cards.length, 1);
+
+  const seatPrefixedSplits = buildFallbackChanges({
+    title: "Seat-prefixed splits",
+    lineup,
+    slate: [
+      "## Where the seats disagree",
+      "- Seat 2 vs Seats 1, 3, 5: Automation inherited through departing masters versus mechanical restoration independent of departure.",
+      "- Seat 1 vs Seat 2: Whether administrative exclusion sufficiently explains physical confinement.",
+    ].join("\n"),
+    rounds: [],
+  });
+  assert.equal(seatPrefixedSplits.cards.length, 2);
+  assert.deepEqual(seatPrefixedSplits.cards[0].picture, {
+    kind: "split",
+    leftLabel: "View A",
+    leftText: "Automation inherited through departing masters",
+    rightLabel: "View B",
+    rightText: "mechanical restoration independent of departure.",
+  });
+  assert.deepEqual(seatPrefixedSplits.cards[1].picture, {
+    kind: "swap",
+    before: "Not stated",
+    after: "Whether administrative exclusion sufficiently explains physical confinement.",
+  });
 });
 
 test("marks persist across service reload and reject invalid inputs or prototype keys", async () => {

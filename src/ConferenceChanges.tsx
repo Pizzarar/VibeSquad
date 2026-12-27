@@ -698,7 +698,11 @@ export function ConferenceChanges({
 
                       <h3 className="cc-card-title">{card.title}</h3>
 
-                      {card.picture && (
+                      {card.picture && !(
+                        card.picture.kind === "swap"
+                        && card.picture.before.trim() === (card.today?.trim() || "Not stated")
+                        && card.picture.after.trim() === card.change.trim()
+                      ) && (
                         <ChangePictureView roomId={room.id} cardTitle={card.title} picture={card.picture} />
                       )}
 

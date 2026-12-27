@@ -603,10 +603,12 @@ function extractModelNamesFromText(text, room) {
 
 function splitPictureFromText(text) {
   const cleaned = plainText(text, MAX_FIELD_LEN);
-  const match = /\s+(?:vs\.?|versus)\s+|\s+\|\s+/i.exec(cleaned);
+  const withoutSeatPrefix = cleaned.replace(/^seats?\s+[\d,\s–\-—&]+(?:vs\.?\s+seats?\s+[\d,\s–\-—&]+)*:\s*/i, "");
+  const body = withoutSeatPrefix || cleaned;
+  const match = /\s+(?:vs\.?|versus)\s+|\s+\|\s+/i.exec(body);
   if (match) {
-    const leftText = plainText(cleaned.slice(0, match.index), MAX_FIELD_LEN);
-    const rightText = plainText(cleaned.slice(match.index + match[0].length), MAX_FIELD_LEN);
+    const leftText = plainText(body.slice(0, match.index), MAX_FIELD_LEN);
+    const rightText = plainText(body.slice(match.index + match[0].length), MAX_FIELD_LEN);
     if (leftText && rightText) {
       return {
         kind: "split",
@@ -617,7 +619,7 @@ function splitPictureFromText(text) {
       };
     }
   }
-  return { kind: "swap", before: "Not stated", after: cleaned };
+  return { kind: "swap", before: "Not stated", after: body };
 }
 
 /**

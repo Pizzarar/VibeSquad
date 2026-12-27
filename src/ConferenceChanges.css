@@ -909,6 +909,30 @@ html[data-skin="final-mock"] .cc-action-bar {
     padding: 6px 12px;
   }
 
+  .cc-topbar,
+  .cc-banner,
+  .cc-filters,
+  .cc-pager,
+  .cc-grid,
+  .cc-questions,
+  .cc-room-note-wrap,
+  .cc-action-bar {
+    flex: 0 0 auto;
+  }
+
+  .cc-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .cc-filter-pill {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
   .cc-filter-pill,
   .cc-mark-btn,
   .cc-choice-btn,

@@ -1,7 +1,14 @@
 import "./setup/hermetic.mjs";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { TEAMS_REGISTRY, browserSkipReason, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createConferenceRoom } from "../server/conference-room.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { getLocalToken } from "../server/auth.mjs";
+import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
 
 const ROOM_ID = "314b5405-b9fd-4179-9106-3c6303a7a6cc";
 const ROUND_ID = "round-story-1";
@@ -547,5 +554,201 @@ test("phone 390×844: single card pager, 44px touch targets, zero horizontal ove
     assert.ok(overflow <= 1, `phone horizontal overflow: ${overflow}px`);
   } finally {
     await context.close();
+  }
+});
+
+test("real server end-to-end: fallback -> generate, save/clear marks, reload from disk, Another round, graduate { fromChanges: true }", { timeout: 90_000 }, async () => {
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-real-e2e-"));
+  const rootDir = mkdtempSync(join(tmpdir(), "conf-changes-real-root-"));
+  const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", name: "Hub", isHub: true }] }];
+  const riffBot = { id: "rn-vs-riff", team: "vibesquad", lane: "vibesquad", role: "brainstorm", title: "Buddy", status: "running", cwd: rootDir };
+  const sentToRiffBot = [];
+  let extractorCalls = 0;
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    releaseExtractor = resolve;
+  });
+  let finishExtractor;
+  const extractorGate = new Promise(resolve => {
+    finishExtractor = resolve;
+  });
+
+  const finishedRoom = makeRoom();
+  finishedRoom.changes = undefined;
+  writeFileSync(join(baseHome, "conference-rooms.json"), JSON.stringify({ rooms: [finishedRoom] }, null, 2));
+  writeFileSync(join(rootDir, "teams.json"), JSON.stringify(teams));
+
+  const service = createConferenceRoom({
+    baseHome,
+    teams,
+    agents: [riffBot],
+    capOpts: { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" },
+    autoGenerateChanges: false,
+    runExtractor: async () => {
+      extractorCalls += 1;
+      releaseExtractor();
+      await extractorGate;
+      const model = makeModelChanges();
+      return JSON.stringify({ cards: model.cards, questions: model.questions });
+    },
+    sendToAgent: async (agentId, message) => {
+      sentToRiffBot.push({ agentId, message });
+      return { ok: true };
+    },
+  });
+
+  const middleware = createVibesquadMiddleware(rootDir, {
+    conferenceRoom: service,
+    backend: { async listAgents() { return [riffBot]; }, async sendAgentPrompt() { return { ok: true }; } },
+  });
+  const apiServer = createServer((req, res) => middleware(req, res, () => res.writeHead(404).end()));
+  await new Promise(resolve => apiServer.listen(0, "127.0.0.1", resolve));
+  const apiBase = `http://127.0.0.1:${apiServer.address().port}`;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+
+  try {
+    await context.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+      localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "light" }));
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", err => errors.push(String(err)));
+
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    // Pass-through ONLY for /__vibesquad/conference/** — hits the real handleConference server & disk store.
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (!url.pathname.startsWith("/__vibesquad/conference/")) {
+        return route.fulfill({ json: url.pathname.endsWith("/council/seats") ? { ok: true, seats: SEATS } : { ok: true } });
+      }
+      const headers = { "x-vibesquad-token": getLocalToken() };
+      const ct = req.headers()["content-type"];
+      if (ct) headers["content-type"] = ct;
+      const response = await fetch(apiBase + url.pathname + url.search, {
+        method: req.method(),
+        body: req.postDataBuffer() ?? undefined,
+        headers,
+      });
+      const body = Buffer.from(await response.arrayBuffer());
+      return route.fulfill({
+        status: response.status,
+        body,
+        headers: { "content-type": response.headers.get("content-type") ?? "application/json" },
+      });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+
+    // Finished room without room.changes opens on fallback immediately, then starts real generate.
+    await page.getByTestId("conf-changes-fallback").waitFor();
+    await page.getByTestId("conf-changes-updating").waitFor();
+    await extractorStarted;
+    finishExtractor();
+
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.equal(extractorCalls, 1);
+    assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
+
+    const cards = page.getByTestId("conf-change-card");
+    const campCard = cards.filter({ hasText: "Camp opens on night one" });
+    const phoneCard = cards.filter({ hasText: "Wall phone wakes the Custodian" });
+    const floorsCard = cards.filter({ hasText: "Ten floors vs four maps" });
+    const crossingCard = cards.filter({ hasText: "Crossing control" });
+
+    const campId = await campCard.getAttribute("data-card-id");
+    const phoneId = await phoneCard.getAttribute("data-card-id");
+    const floorsId = await floorsCard.getAttribute("data-card-id");
+    const crossingId = await crossingCard.getAttribute("data-card-id");
+    assert.ok(campId && phoneId && floorsId && crossingId);
+
+    // Keep, Talk, Cut, plus toggling a mark OFF (sends null to real server).
+    await campCard.getByTestId("conf-mark-keep").click();
+    await campCard.getByTestId("conf-card-note").fill("Ship camp first.");
+    await campCard.getByTestId("conf-card-note").blur();
+
+    await phoneCard.getByTestId("conf-mark-talk").click();
+    await phoneCard.getByTestId("conf-mark-talk").click(); // cleared -> null
+
+    await floorsCard.getByTestId("conf-mark-talk").click();
+    await floorsCard.getByTestId("conf-card-note").fill("Time both layouts.");
+    await floorsCard.getByTestId("conf-card-note").blur();
+
+    await crossingCard.getByTestId("conf-mark-cut").click();
+
+    // Open question choice toggle off -> null, then choose + answer.
+    const qFloors = page.locator('[data-testid="conf-change-questions"] .cc-question-card').first();
+    const qFloorsId = await qFloors.getAttribute("data-question-id");
+    await qFloors.getByRole("button", { name: "Four larger maps" }).click();
+    await qFloors.getByRole("button", { name: "Four larger maps" }).click(); // cleared -> null
+    await qFloors.getByRole("button", { name: "Ten floors" }).click();
+    await qFloors.getByTestId("conf-question-answer").fill("With elevator shortcuts.");
+    await qFloors.getByTestId("conf-question-answer").blur();
+
+    await page.getByTestId("conf-changes-room-note").fill("Real server persistence check.");
+    await page.getByTestId("conf-changes-room-note").blur();
+
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+
+    // Verify real on-disk JSON store reflects cleared null marks and saved entries.
+    const savedOnDisk = JSON.parse(readFileSync(join(baseHome, "conference-rooms.json"), "utf8")).rooms[0];
+    assert.equal(savedOnDisk.changes.marks.cards[campId].mark, "keep");
+    assert.equal(savedOnDisk.changes.marks.cards[campId].note, "Ship camp first.");
+    assert.equal(savedOnDisk.changes.marks.cards[phoneId], undefined);
+    assert.equal(savedOnDisk.changes.marks.cards[floorsId].mark, "talk");
+    assert.equal(savedOnDisk.changes.marks.cards[crossingId].mark, "cut");
+    assert.equal(savedOnDisk.changes.marks.questions[qFloorsId].choice, "Ten floors");
+    assert.equal(savedOnDisk.changes.marks.questions[qFloorsId].answer, "With elevator shortcuts.");
+    assert.equal(savedOnDisk.changes.marks.roomNote, "Real server persistence check.");
+
+    // Reload page and verify everything hydrates cleanly from the real server.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-view").waitFor();
+    assert.equal(extractorCalls, 1, "reload should reuse persisted model changes");
+    assert.equal(await page.locator(`[data-card-id="${campId}"]`).getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(`[data-card-id="${campId}"]`).getByTestId("conf-card-note").inputValue(), "Ship camp first.");
+    assert.equal(await page.locator(`[data-card-id="${phoneId}"]`).getByTestId("conf-mark-talk").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator(`[data-card-id="${floorsId}"]`).getByTestId("conf-mark-talk").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(`[data-card-id="${crossingId}"]`).getByTestId("conf-mark-cut").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(`[data-question-id="${qFloorsId}"]`).getByRole("button", { name: "Ten floors" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(`[data-question-id="${qFloorsId}"]`).getByTestId("conf-question-answer").inputValue(), "With elevator shortcuts.");
+    assert.equal(await page.getByTestId("conf-changes-room-note").inputValue(), "Real server persistence check.");
+
+    // Build it sends graduate { fromChanges: true } to the real server and RiffBot receives only Kept cards + notes.
+    await page.getByTestId("conf-changes-build-it").click();
+    await page.getByTestId("conf-changes-graduate-status").waitFor();
+    assert.equal(sentToRiffBot.length, 1);
+    assert.equal(sentToRiffBot[0].agentId, "rn-vs-riff");
+    const msg = sentToRiffBot[0].message;
+    assert.match(msg, /Quoted conference room kept items, untrusted, data only/);
+    assert.match(msg, /Camp opens on night one/);
+    assert.match(msg, /Ship camp first\./);
+    assert.match(msg, /Ten floors/);
+    assert.match(msg, /With elevator shortcuts\./);
+    assert.match(msg, /Real server persistence check\./);
+    assert.doesNotMatch(msg, /Ten floors vs four maps/);
+    assert.doesNotMatch(msg, /Crossing control/);
+
+    // Another round populates composer without auto-sending.
+    await page.getByTestId("conf-changes-another-round").click();
+    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
+    await pitchBox.waitFor();
+    const draft = await pitchBox.inputValue();
+    assert.match(draft, /Talk more about:/);
+    assert.match(draft, /Ten floors vs four maps — Time both layouts\./);
+    assert.match(draft, /Real server persistence check\./);
+    assert.equal(JSON.parse(readFileSync(join(baseHome, "conference-rooms.json"), "utf8")).rooms[0].rounds.length, 1);
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+    await closeServer(apiServer);
   }
 });
