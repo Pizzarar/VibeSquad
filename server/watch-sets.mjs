@@ -607,17 +607,20 @@ export function classifyItem(item, set, ctx) {
     // A partial run is ignored: never done, never green.
     const anyRun = ANY_SUITE.has(item.ref.toLowerCase());
     const mine = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true;
-    const doneAt = (x) => timeOf(x.finishedAt ?? x.diedAt ?? x.startedAt);
-    const fulls = (ctx.suite?.fulls ?? []).filter(mine);
-    const newest = fulls.filter((x) => Number.isFinite(doneAt(x))).reduce((a, b) => (!a || doneAt(b) > doneAt(a) ? b : a), null);
     const sameRun = (a, b) => a.pid === b.pid && a.startedAt === b.startedAt;
+    const all = (ctx.suite?.fulls ?? []).filter(mine);
+    // A finished record beats a died record of the same run (a legacy mirror reclaimed after the PASS). A finished record counts
+    // if it finished after arming; a died one if its run started after arming or is the run this item already tracks (its death is
+    // reported). The newest by start is judged: full runs hold one slot, so start order is finish order (a same-millisecond tie
+    // cannot be told apart and reads as current).
+    const counts = all
+      .filter((x) => x.died !== true || !all.some((y) => y.died !== true && sameRun(x, y)))
+      .filter((x) => (x.died === true ? timeOf(x.startedAt) >= created || timeOf(item.phaseSince) === timeOf(x.startedAt) : timeOf(x.finishedAt) >= created));
+    const rec = counts.filter((x) => Number.isFinite(timeOf(x.startedAt))).reduce((a, b) => (!a || timeOf(b.startedAt) >= timeOf(a.startedAt) ? b : a), null);
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
-    // already published its record. A full run this item already tracks (phaseSince is its start) counts even once dead, so its
-    // death is reported. A newer live run never hides a result that landed after arming.
+    // already published its record. A newer live run never hides a result that landed after arming.
     const lock = ctx.suite?.lock;
-    const tracked = Boolean(lock) && item.phase === "running" && timeOf(item.phaseSince) === timeOf(lock.startedAt);
-    const liveLock = mine(lock) && !fulls.some((x) => sameRun(x, lock)) && (timeOf(lock.startedAt) >= created || tracked || ctx.alive(Number(lock.pid))) ? lock : null;
-    const rec = newest && doneAt(newest) >= created ? newest : null;
+    const liveLock = mine(lock) && !all.some((x) => sameRun(x, lock)) && (timeOf(lock.startedAt) >= created || timeOf(item.phaseSince) === timeOf(lock.startedAt) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };

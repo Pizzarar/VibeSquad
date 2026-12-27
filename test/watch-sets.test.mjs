@@ -990,6 +990,51 @@ test("H2: the newest full record across both folders is judged, whatever its out
   }
 });
 
+test("H1 (round 3): a legacy mirror reclaimed after the PASS leaves a died record of the same run: the PASS wins", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW - 2 * MIN, tests: 4, pass: 4, fail: 0, failingFiles: [] }));
+    recordDied(old, run); // the mirror in the legacy dir is stolen after the run published its PASS
+    assert.equal(readLast(old).died, true);
+    const arm = NOW - 10 * MIN;
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: arm });
+    const { engine, delivered } = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    await engine.tick();
+    assert.equal(engine.get(a.id).items[0].state, "done");
+    assert.match(delivered[0].text, /PASS 4\/4/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("M1 (round 3): armed against an already-dead holder, then reclaimed: tracks the replacement run, not the old death", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const dead = FULL(333, { startedAt: NOW - MIN });
+    writeFileSync(paths.lock, JSON.stringify(dead));
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
+    const ctl = engineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => pid === 222 });
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].phase, "queued", "a holder dead before arming is not tracked");
+    recordDied(paths, dead);
+    writeFileSync(paths.lock, JSON.stringify(FULL(222, { startedAt: NOW + 30000 })));
+    ctl.clock.t += MIN;
+    await ctl.engine.tick();
+    const item = ctl.engine.get(a.id).items[0];
+    assert.equal(item.phase, "running");
+    assert.equal(item.state, "waiting");
+    assert.equal(ctl.delivered.length, 0);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("H3: full then partial then partial keeps the full result; one write, an I/O error on it leaves the previous file whole", async () => {
   const sb = sandbox();
   try {

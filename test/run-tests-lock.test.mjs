@@ -212,9 +212,7 @@ test("a crashed holder is stolen and gets a died record", { timeout: 30000 }, as
   await k.exited;
   const slot = tryAcquireSlot(paths, { agentId: "agent-next" });
   assert.ok(slot, "dead holder's lock taken over");
-  const crashed = readLast(paths);
-  assert.equal(typeof crashed.diedAt, "number");
-  assert.deepEqual({ ...crashed, diedAt: undefined }, { agentId: "agent-crash", pid: k.pid, startedAt, diedAt: undefined, full: false, files: [], died: true });
+  assert.deepEqual(readLast(paths), { agentId: "agent-crash", pid: k.pid, startedAt, full: false, files: [], died: true });
   assert.equal(readLock(paths.lock).agentId, "agent-next");
   finishSlot(paths, slot, { tests: 1, pass: 1, fail: 0 });
   assert.equal(readLast(paths).agentId, "agent-next");
@@ -239,7 +237,7 @@ test("a live holder past the 2h stale age is taken over with a died record (reas
   utimesSync(paths.lock, old, old);
   const slot = tryAcquireSlot(paths, { alive: () => true });
   assert.ok(slot);
-  assert.deepEqual({ ...readLast(paths), diedAt: undefined }, { agentId: "agent-stuck", pid: DEAD_PID, startedAt: 7, diedAt: undefined, full: true, files: [], died: true, reason: "stale" }, "a died full run stays marked full");
+  assert.deepEqual(readLast(paths), { agentId: "agent-stuck", pid: DEAD_PID, startedAt: 7, full: true, files: [], died: true, reason: "stale" }, "a died full run stays marked full");
   finishSlot(paths, slot);
 });
 

@@ -2,7 +2,7 @@
 // The watcher (server/watch-sets.mjs) reads these file names and fields, so keep them stable.
 //   <dir>/vibesquad-npm-test.lock       {pid, agentId, startedAt, full, files}  O_EXCL, held for the run (runner/lock.mjs)
 //   <dir>/vibesquad-npm-test-last.json  {agentId, pid, startedAt, finishedAt, full, files, tests, pass, fail, failingFiles} on exit,
-//                                       or {agentId, pid, startedAt, full, files, died:true, diedAt} written by whoever steals a dead holder's lock
+//                                       or {agentId, pid, startedAt, full, files, died:true} written by whoever steals a dead holder's lock
 //                                       a non-full record also carries lastFull: the previous full run's record (idea-3088)
 // full: true only for a whole-suite run (no file args); files: the file args. A watch set's suite item accepts only full runs.
 //   <dir>/vibesquad-npm-test.queue      append-only JSON lines: join / beat / done, see readQueue
@@ -116,7 +116,7 @@ export function recordDied(paths, old, reason = "dead") {
   if (!Number.isInteger(old?.pid)) return;
   const prev = readLast(paths);
   if (sameRun(prev, old)) return;
-  const rec = { agentId: old.agentId ?? null, pid: old.pid, startedAt: old.startedAt ?? null, diedAt: Date.now(), full: old.full === true, files: Array.isArray(old.files) ? old.files : [], died: true };
+  const rec = { agentId: old.agentId ?? null, pid: old.pid, startedAt: old.startedAt ?? null, full: old.full === true, files: Array.isArray(old.files) ? old.files : [], died: true };
   if (reason !== "dead") rec.reason = reason; // "stale": alive but past SUITE_STALE_MS
   writeJsonAtomic(paths.last, withLastFull(rec, prev));
 }
