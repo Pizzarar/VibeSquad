@@ -163,7 +163,6 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
   state: {
     writePrompted250: Set<string>;
     autoHandedOff250: Set<string>;
-    turnRotated: Set<string>;
     forced300: Set<string>;
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;

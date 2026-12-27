@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -8,7 +8,7 @@ import { Runner } from "../runner/runner.mjs";
 import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import * as leadHandoffMod from "../server/lead-handoff.mjs";
 import { loadBrainstormThresholds, startTokenWatcher } from "../server/token-watch.mjs";
-import { buildBrainstormInitialPrompt } from "../server/brainstorm.mjs";
+import { buildBrainstormInitialPrompt, unansweredOwnerMessages } from "../server/brainstorm.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { buildNewSquadTeamDef } from "../src/newSquadDef.ts";
 import { getBrainstormThresholds, successorDue } from "../src/teams.ts";
@@ -246,6 +246,178 @@ test("r8 H3: Buddy at 260k defers while queued, starting, or mid-turn (event or 
   r.usage("rn-b-err", 260_000, "error");
   await tick();
   assert.ok(restarts.includes("rn-b-err"), "errored Buddy still restarts at 260k");
+});
+
+// r10 H1: dropped owner steerOnly input produces empty carry and never stamps owner: true.
+test("r10 H1: dropped owner steerOnly input gives empty carry", async (t) => {
+  const dir = mkTmp("r10-h1-");
+  const agentsDir = join(dir, "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const received = [];
+  const adapter = {
+    canPark: false,
+    start({ emit }) {
+      let open = false;
+      return {
+        pid: process.pid,
+        steerable: () => open,
+        send(text, opts = {}) {
+          if (opts.steerOnly) return false; // turn-ending / ACP drop -> runner logs steer_dropped
+          open = true;
+          received.push(text);
+          emit("status", { status: "running" });
+        },
+        cancel() {
+          open = false;
+          emit("turn_done", { stopReason: "cancelled" });
+        },
+        kill() { open = false; },
+        cleanup() {},
+      };
+    },
+    cleanup() {},
+  };
+  const runner = new Runner({ dir: agentsDir, adapters: { fake: adapter }, maxLive: 2 });
+  t.after(() => { runner.shutdown?.(); rmSync(dir, { recursive: true, force: true }); });
+
+  const id = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "original prompt" });
+  await tick(20);
+  const res = runner.send(id, "dropped owner steer", { owner: true, steerOnly: true });
+  assert.equal(res.delivered, false);
+  const agentSteer = runner.send(id, "non-owner steer", { owner: false, steerOnly: true });
+  assert.equal(agentSteer.delivered, false);
+  runner.cancel(id);
+  await tick(20);
+
+  const events = readFileSync(join(agentsDir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const steerRows = events.filter((e) => e.type === "input" && e.steerOnly === true);
+  assert.equal(steerRows.length, 2);
+  assert.notEqual(steerRows[0].owner, true, "steerOnly input row must not carry owner: true");
+  assert.equal(steerRows[1].owner, false, "steerOnly input row keeps owner: false");
+  assert.deepEqual(received, ["original prompt"]);
+  assert.equal(unansweredOwnerMessages(events).text, "", "dropped owner steer must produce empty carry");
+});
+
+// r10 M1: idle 260k lookup released after newer idle 100k snapshot gives 0 restarts, then later 260k gives 1.
+test("r10 M1: newer idle below-cap snapshot cancels stale 260k Buddy restart and leaves state armed for later crossing", async (t) => {
+  const rootDir = mkTmp("r10-m1-root-");
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const r = makeFakeRunner();
+  let releaseFetch = null;
+  const fetchStarted = new Promise((resolve) => {
+    r.fetchAgent = async (id) => {
+      const snap = { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } };
+      resolve();
+      await new Promise((res) => { releaseFetch = res; });
+      return { agent: snap };
+    };
+  });
+  const restarts = [];
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    restartBuddy: async (b) => { restarts.push(b.agentId); },
+  });
+  t.after(() => w.stop());
+
+  r.agents.set("rn-b-shrink", {
+    id: "rn-b-shrink",
+    provider: "claude",
+    status: "idle",
+    queued: false,
+    labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+  });
+  r.usage("rn-b-shrink", 260_000, "idle");
+  await fetchStarted;
+
+  // Newer idle snapshot below restart cap arrives while old 260k lookup is in flight.
+  r.agents.set("rn-b-shrink", { ...r.agents.get("rn-b-shrink"), status: "idle", queued: false, lastUsage: { contextWindowUsedTokens: 100_000 } });
+  r.emit({ kind: "agent", agent: { ...r.agents.get("rn-b-shrink") } });
+  await tick();
+
+  releaseFetch();
+  await tick(40);
+  assert.equal(restarts.length, 0, "stale 260k lookup must not restart after newer idle 100k snapshot");
+
+  // A later real crossing of 260k still restarts once.
+  r.fetchAgent = async (id) => ({ agent: { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } } });
+  r.usage("rn-b-shrink", 260_000, "idle");
+  await tick(40);
+  assert.deepEqual(restarts, ["rn-b-shrink"], "later real 260k crossing restarts once");
+
+  // A snapshot with no usage number does not count as small.
+  r.agents.set("rn-b-nousage", {
+    id: "rn-b-nousage",
+    provider: "claude",
+    status: "idle",
+    queued: false,
+    labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+  });
+  r.fetchAgent = async (id) => ({ agent: { id, provider: "claude", status: "idle", queued: false, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } } });
+  r.usage("rn-b-nousage", 260_000, "idle");
+  await tick(40);
+  assert.deepEqual(restarts, ["rn-b-shrink", "rn-b-nousage"], "no-usage snapshot must not suppress restart");
+});
+
+// r10 M2: append succeeds + first rename fails + second start gives one blocker and empty file.
+test("r10 M2: handOverLegacyPendingContextResumes deduplicates blocker on retry after failed rename", async (t) => {
+  const rootDir = mkTmp("r10-m2-root-");
+  const homeDir = mkTmp("r10-m2-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  const origRename = fs.renameSync;
+  t.after(() => {
+    fs.renameSync = origRename;
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const startOnce = async () => {
+    const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+    dispose.setPaseo({
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: () => ({ refresh: async () => ({ agent: null }), send: async () => {} }),
+      },
+    });
+    await tick(30);
+    dispose();
+  };
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-retry": {
+      deadId: "rn-retry",
+      where: { team: "alpha", lane: "feat" },
+      title: "WorkerRetry",
+      nextStep: "finish retry test",
+    },
+  }));
+
+  let failedOnce = false;
+  fs.renameSync = (from, to) => {
+    if (!failedOnce && String(to) === pendingFile) {
+      failedOnce = true;
+      throw Object.assign(new Error("simulated rename failure"), { code: "EPERM" });
+    }
+    return origRename(from, to);
+  };
+
+  await startOnce();
+  assert.equal(failedOnce, true, "rename failure was injected");
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1, "first start wrote one blocker");
+  assert.equal("rn-retry" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "entry stayed after failed rename");
+
+  await startOnce();
+  const rows = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 1, "second start must not duplicate the blocker");
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "pending file is emptied after second start");
 });
 
 // r9 H1: legacy context-resume-pending.json hands off undelivered follow-ups locally to team log once.

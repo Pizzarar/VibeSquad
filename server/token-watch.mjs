@@ -233,10 +233,12 @@ export function startTokenWatcher({
       restartWaiting.delete(agent.id);
       return;
     }
+    const belowRestartCap = (a) => { const u = a ? leadUsedTokens(a) : 0; return u > 0 && u < restartTokens; };
     if (isBusyForRestart(agent) || isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) {
       restartWaiting.add(agent.id);
       return;
     }
+    if (belowRestartCap(nowSnap) || belowRestartCap(live.get(agent.id))) { restartWaiting.delete(agent.id); return; }
     if (restartRetried.has(agent.id)) {
       if (typeof runner.fetchAgent === "function" && !nowSnap) {
         restartWaiting.delete(agent.id);
@@ -259,6 +261,7 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
+      if (belowRestartCap(live.get(agent.id))) { restartWaiting.delete(agent.id); return; }
     }
     restartWaiting.delete(agent.id);
     restarted.add(agent.id);

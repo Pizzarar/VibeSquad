@@ -58,7 +58,7 @@ import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
-import { tailLinesSync } from "../log-tail.mjs";
+import { linesFromEndSync, tailLinesSync } from "../log-tail.mjs";
 import { isForbiddenRealHome } from "../test-guard.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
@@ -10727,7 +10727,17 @@ ${detail}` : text, refs: [d.setId] };
         const head = `Legacy pending worker follow-up for ${title && title !== workerId ? `${title} (${workerId})` : workerId} (from context-resume-pending.json; auto-resume retired)`;
         const body = `${head}\n\n${parts.join("\n\n")}`;
         try {
-          appendLog(team, { agent: "plugin", lane, type: "blocker", text: body, refs: [workerId] }, { maxText: body.length });
+          let logged = false;
+          try {
+            for (const l of linesFromEndSync(logPath(team))) {
+              if (!l.includes('"blocker"')) continue;
+              try {
+                const r = JSON.parse(l) as LogEntry;
+                if (r.type === "blocker" && r.agent === "plugin" && (r.refs ?? []).includes(workerId) && r.text === body) { logged = true; break; }
+              } catch { /* skip malformed */ }
+            }
+          } catch (readErr: any) { if (readErr?.code !== "ENOENT") throw readErr; }
+          if (!logged) appendLog(team, { agent: "plugin", lane, type: "blocker", text: body, refs: [workerId] }, { maxText: body.length });
         } catch (err: any) {
           log(`context-resume-pending.json log write failed for ${workerId} (kept): ${err?.message ?? err}`);
           continue;

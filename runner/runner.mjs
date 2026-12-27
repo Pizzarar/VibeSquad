@@ -3404,7 +3404,7 @@ export class Runner {
     if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return drop('turn-ending');
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
-    const input = this._appendInput(id, text, images, opts, provenance, { steerOnly: true }).seq;
+    const input = this._appendInput(id, text, images, { owner: opts.owner === false ? false : undefined }, provenance, { steerOnly: true }).seq;
     let joined;
     try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });
