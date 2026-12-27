@@ -14,6 +14,8 @@
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
 import { GATE_EXIT, evaluateVerdictGate, reviewVerdict } from "../server/verdict.mjs";
+// @ts-expect-error Zero-dep shared redactor has no declarations.
+import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 import {
   groupCategory,
   groupFeatures,
@@ -128,6 +130,10 @@ export type FloorMovingCard = {
   workerLabel: string | null;
   agentId: string | null;
   stepText: string | null;
+  /** Feature-wide progress ratio like "0 done · 176 left" when >= 2 real pieces exist. */
+  stepRatio?: string | null;
+  /** Hover summary matching the row count (e.g. "73 done · 103 left"). */
+  chunksTitle?: string | null;
   /** Current turn start timestamp (epoch ms) when known from activeTurn / running lastUserMessageAt. Never falls back to total row age. */
   turnStartedAt: number | null;
   /** Current turn elapsed label (e.g. "8 min"). */
@@ -239,6 +245,7 @@ export type FloorInspectorTarget = {
   workerLabel: string | null;
   stepText: string | null;
   stepRatio?: string | null;
+  chunksTitle?: string | null;
   turnStartedAt?: number | null;
   turnElapsedText?: string | null;
   lastActiveAt?: number | null;
@@ -486,6 +493,85 @@ function isReviewerMember(m: Member | undefined): boolean {
   return low(labels.profile) === "review" || Boolean(clean(labels["vs.review-tip"]));
 }
 
+const MAX_FAILURE_INPUT_CHARS = 65_536;
+const MAX_FAILURE_REASON_CHARS = 240;
+
+/**
+ * Redact secrets and cap length once where failure text enters Floor.
+ * Reuses runner/redact-secrets.mjs so Unblock, Map tile, Inspect, and feed share cleaned text.
+ */
+export function cleanFailureText(raw: unknown): string {
+  const s = typeof raw === "string" ? raw : "";
+  if (!s.trim()) return "";
+  const bounded = boundHeadText(s, MAX_FAILURE_INPUT_CHARS, { margin: 2048, mask: "[REDACTED]" });
+  const redacted = bounded.early !== null
+    ? bounded.early
+    : redactSecrets(bounded.text, { mask: "[REDACTED]" });
+  const flat = redacted.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  if (flat.length <= MAX_FAILURE_REASON_CHARS) return flat;
+  const head = flat.slice(0, MAX_FAILURE_REASON_CHARS - 1);
+  const cut = head.lastIndexOf(" ");
+  return `${(cut > MAX_FAILURE_REASON_CHARS * 0.5 ? head.slice(0, cut) : head).trimEnd()}…`;
+}
+
+function firstSentence(text: string): string {
+  const s = text.trim();
+  if (!s) return "";
+  const m = /^(.+?[.!?])(?:\s|$)/.exec(s);
+  return (m ? m[1] : s).trim();
+}
+
+function compareNumeric(a: string, b: string): number {
+  if (a === b) return 0;
+  let i = 0;
+  let j = 0;
+  const la = a.length;
+  const lb = b.length;
+  while (i < la && j < lb) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(j);
+    const da = ca >= 48 && ca <= 57;
+    const db = cb >= 48 && cb <= 57;
+    if (da && db) {
+      let ia = i;
+      while (ia < la && a.charCodeAt(ia) === 48) ia++;
+      let ib = j;
+      while (ib < lb && b.charCodeAt(ib) === 48) ib++;
+      let ea = ia;
+      while (ea < la && a.charCodeAt(ea) >= 48 && a.charCodeAt(ea) <= 57) ea++;
+      let eb = ib;
+      while (eb < lb && b.charCodeAt(eb) >= 48 && b.charCodeAt(eb) <= 57) eb++;
+      const nla = ea - ia;
+      const nlb = eb - ib;
+      if (nla !== nlb) return nla - nlb;
+      for (let k = 0; k < nla; k++) {
+        const diff = a.charCodeAt(ia + k) - b.charCodeAt(ib + k);
+        if (diff !== 0) return diff;
+      }
+      if (ea - i !== eb - j) return (ea - i) - (eb - j);
+      i = ea;
+      j = eb;
+      continue;
+    }
+    const laChar = ca >= 65 && ca <= 90 ? ca + 32 : ca;
+    const lbChar = cb >= 65 && cb <= 90 ? cb + 32 : cb;
+    if (laChar !== lbChar) return laChar - lbChar;
+    i++;
+    j++;
+  }
+  return la - lb;
+}
+
+/** Label bare durations on Unblock rows so each timestamp explains itself. */
+export function formatUnblockAgeLabel(kind: FloorUnblockKind, ageText: string | null): string | null {
+  if (!ageText) return null;
+  if (kind === "failed") return `stopped ${ageText} ago`;
+  if (kind === "stalled") return `stalled ${ageText}`;
+  if (kind === "paused") return `paused ${ageText}`;
+  return `waiting ${ageText}`;
+}
+
 const NON_BUILDER_ROLE_RE = /^(?:(?:former|old)-)?(?:lead|brainstorm|buddy|overlord|digest|ux-review(?:er)?)$/i;
 
 function isBuilderMember(m: Member | undefined): boolean {
@@ -545,6 +631,7 @@ function hasBuildAttemptAfterReview(
   allMembers: readonly Member[],
   matchedWorks: readonly SchedulerWork[],
   matchingHistory: readonly NonNullable<NonNullable<FeatureGroupsExtra["history"]>["units"]>[number][],
+  buildersByBranch?: ReadonlyMap<string, Member[]>,
 ): boolean {
   for (const h of matchingHistory) {
     if (typeof h.builtAt === "number" && Number.isFinite(h.builtAt) && h.builtAt > reviewStartAt) return true;
@@ -559,11 +646,14 @@ function hasBuildAttemptAfterReview(
       if (attTs === null || attTs > reviewStartAt) return true;
     }
   }
-  for (const m of allMembers) {
-    if (!isBuilderMember(m)) continue;
-    const labels = (m.agent.labels ?? {}) as Record<string, string>;
-    const mb = low(labels.branch) || low(labels["vs.branch"]);
-    if (!mb || mb !== unitBranch) continue;
+  const builderList = buildersByBranch ? (buildersByBranch.get(unitBranch) ?? []) : allMembers;
+  for (const m of builderList) {
+    if (!buildersByBranch) {
+      if (!isBuilderMember(m)) continue;
+      const labels = (m.agent.labels ?? {}) as Record<string, string>;
+      const mb = low(labels.branch) || low(labels["vs.branch"]);
+      if (!mb || mb !== unitBranch) continue;
+    }
     const started = parseMsOrNull(m.agent.createdAt);
     const finished = parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull((m.agent as { lastActivityAt?: unknown }).lastActivityAt);
     if (started === null || started > reviewStartAt) return true;
@@ -697,36 +787,46 @@ const NON_PENDING_NEXT_STATE_SET = new Set([
   "errored",
 ]);
 const NO_PICKUP_REASON_RE = /^nobody has picked it up again\.?$/i;
-const NO_REASON_RECORDED_TEXT = "No reason was recorded";
-const USAGE_LIMIT_ERR_RE = /\b(?:rate[- ]?limit|usage[- ]?limit|quota|out of (?:usage|credits)|429|resource[_ ]exhausted|token limit)\b/i;
-const TIMEOUT_ERR_RE = /\b(?:timed?\s*out|timeout|deadline exceeded|etimedout)\b/i;
-const PERMISSION_ERR_RE = /\b(?:permission denied|eacces|eperm|not authorized|unauthorized)\b/i;
-const CRASH_ERR_RE = /\b(?:exited? (?:with )?(?:code|status)\s*[1-9]\d*|signal\s+sig(?:kill|term|segv|abrt|bus)|crashed?|segfault|oom|out of memory|panic)\b/i;
+const NO_REASON_RECORDED_TEXT = "Stopped with an error";
 
 function isPlaceholderReason(raw: string): boolean {
   const s = clean(raw);
   if (!s) return true;
-  if (/^(?:error|failed|no reason recorded|no reason was recorded)$/i.test(s)) return true;
+  if (/^(?:error|failed|no reason recorded|no reason was recorded|stopped with an error)$/i.test(s)) return true;
   if (NO_PICKUP_REASON_RE.test(s)) return true;
   return false;
 }
 
 function classifyPlainFailureText(raw: string): string | null {
-  const s = clean(raw);
+  const s = cleanFailureText(raw);
   if (isPlaceholderReason(s)) return null;
   const code = CODE_PREFIX_RE.exec(s)?.[1] || (/^[A-Z][A-Z0-9_]{2,}$/.test(s) ? s : "");
   if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
-  if (USAGE_LIMIT_ERR_RE.test(s)) return "Ran out of usage";
-  if (TIMEOUT_ERR_RE.test(s)) return "Timed out";
-  if (PERMISSION_ERR_RE.test(s)) return "Blocked by a permission check";
-  if (CRASH_ERR_RE.test(s)) return "The worker crashed";
   const mapped = floorOwnerReason(s, code || undefined);
   if (!isPlaceholderReason(mapped)) {
-    const cleaned = isHumanText(mapped);
-    if (cleaned) return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    const cleanedMapped = cleanFailureText(firstSentence(mapped));
+    const humanMapped = isHumanText(cleanedMapped);
+    if (humanMapped) return humanMapped.charAt(0).toUpperCase() + humanMapped.slice(1);
   }
-  const human = isHumanText(s);
-  return human ? human.charAt(0).toUpperCase() + human.slice(1) : null;
+  const sentence = firstSentence(s);
+  const human = isHumanText(sentence);
+  if (human) return human.charAt(0).toUpperCase() + human.slice(1);
+  if (sentence && !isPlaceholderReason(sentence) && !/^[A-Z][A-Z0-9_]{2,}$/.test(sentence)) {
+    return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+  }
+  return null;
+}
+
+function rowHasRecordedFailure(
+  row: FeatureRow,
+  agentsById: ReadonlyMap<string, Member>,
+): boolean {
+  if (row.state === "errored" || row.stopped) return true;
+  if ((row.errors?.length ?? 0) > 0) return true;
+  for (const id of row.agentIds ?? []) {
+    if (agentsById.get(id)?.agent.status === "error") return true;
+  }
+  return false;
 }
 
 function floorRowReason(
@@ -736,26 +836,27 @@ function floorRowReason(
   worksById: ReadonlyMap<string, SchedulerWork>,
 ): string | null {
   if (kind !== "failed") {
-    return floorOwnerReason(row.reason, row.reasonCode) || null;
+    const cleaned = cleanFailureText(floorOwnerReason(row.reason, row.reasonCode));
+    return cleaned || null;
   }
   const code = clean(row.reasonCode).toUpperCase();
   if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
 
   const candidates: string[] = [];
-  if (clean(row.reason)) candidates.push(clean(row.reason));
+  if (clean(row.reason)) candidates.push(cleanFailureText(row.reason));
   for (const e of row.errors ?? []) {
-    if (clean(e?.reason)) candidates.push(clean(e.reason));
+    if (clean(e?.reason)) candidates.push(cleanFailureText(e.reason));
   }
-  if (clean(row.dismissAgent?.reason)) candidates.push(clean(row.dismissAgent!.reason));
+  if (clean(row.dismissAgent?.reason)) candidates.push(cleanFailureText(row.dismissAgent!.reason));
   for (const id of row.agentIds ?? []) {
     const msg = clean(agentsById.get(id)?.agent.lastError);
-    if (msg) candidates.push(msg);
+    if (msg) candidates.push(cleanFailureText(msg));
   }
   for (const wid of row.workIds ?? []) {
     const w = worksById.get(low(wid));
     if (!w) continue;
     for (const v of [w.retired?.reasonCode, w.retired?.reason, w.blockReason, w.dispatch?.reason]) {
-      if (clean(v)) candidates.push(clean(v));
+      if (clean(v)) candidates.push(cleanFailureText(v));
     }
   }
   for (const c of candidates) {
@@ -794,6 +895,7 @@ function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string
 function classifyStoppedRow(
   row: FeatureRow,
   worksById: ReadonlyMap<string, SchedulerWork>,
+  hasAgentError = false,
 ): { kind: "waiting" | "paused" | "failed"; tag: "WAITING FOR YOU" | "PAUSED" | "STOPPED" | "FAILED"; badge: "Waiting for you" | "Paused" | "Stopped" | "Failed" } {
   const codes = extractReasonCodesForRow(row, worksById);
   const hasRealAsk = Boolean(row.ask) || (row.actionableItems?.length ?? 0) > 0;
@@ -818,7 +920,7 @@ function classifyStoppedRow(
   if (row.stopped || (clean(row.reason) !== "" && NO_PICKUP_REASON_RE.test(reasonText))) {
     return { kind: "paused", tag: "PAUSED", badge: "Paused" };
   }
-  if (row.errors.length > 0 || row.dismissAgent || (clean(row.reason) !== "" && reasonText)) {
+  if (row.errors.length > 0 || row.dismissAgent || hasAgentError || (clean(row.reason) !== "" && reasonText)) {
     return { kind: "failed", tag: "FAILED", badge: "Failed" };
   }
   return { kind: "paused", tag: "PAUSED", badge: "Paused" };
@@ -906,6 +1008,7 @@ export type UnitTruth = {
   unitKey: string; branch: string; writerTip: string;
   isLanded: boolean; isLive: boolean; inRunningUnknown: boolean; isWaitingRestart: boolean;
   isClosedOrBlocked: boolean; verdict: "pass" | "fail" | "none"; isReady: boolean; state: UnitTruthState;
+  reviewNote?: string;
 };
 export type UnitTruthInput = {
   pieceKey: string;
@@ -919,6 +1022,9 @@ export type UnitTruthInput = {
   workRunning?: Readonly<Record<string, boolean | "unknown">>;
   workRunningByKey?: ReadonlyMap<string, boolean | "unknown">;
   allMembers: readonly Member[];
+  reviewersByUnit?: ReadonlyMap<string, Member[]>;
+  reviewersByBranchNoUnit?: ReadonlyMap<string, Member[]>;
+  buildersByBranch?: ReadonlyMap<string, Member[]>;
   worksById?: ReadonlyMap<string, SchedulerWork>;
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
@@ -958,7 +1064,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, worksById, branchUnitCount, pieceAgentIds } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1022,7 +1128,9 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
 
   // Strict binding when writerTip exists: unit AND branch AND writer build tip must ALL match.
   // Canonical verdict parser (evaluateVerdictGate) rejects mismatched or missing commit SHAs.
-  const verdicts: { verdict: "pass" | "fail"; at: number }[] = [];
+  // H1: newest review for the same unit, branch, and tip always decides; a truncated or unknown
+  // review is recorded as "unknown" so it never falls back to an older PASS.
+  const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
   if (unitKey && unitBranch && writerTip) {
     for (const w of matchedWorks) {
       const wId = low(w.workId), wBranch = low((w.dispatch as { branch?: string } | undefined)?.branch) || unitBranch;
@@ -1034,12 +1142,16 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         const attTip = low((att as { tip?: string }).tip);
         if (attUnit !== unitKey || attBranch !== unitBranch || !attTip || !tipsMatch(attTip, writerTip)) continue;
         const out = low(att.outcome), at = parseMsOrNull(att.ts) ?? 0;
-        if (out === "passed") verdicts.push({ verdict: "pass", at });
+        const isTruncated = (att as { truncated?: boolean }).truncated === true || out === "truncated";
+        if (isTruncated) verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
+        else if (out === "passed") verdicts.push({ verdict: "pass", at });
         else if (out === "failed" || out === "unparseable") verdicts.push({ verdict: "fail", at });
+        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
       }
     }
-    for (const m of allMembers) {
-      if (!isReviewerMember(m)) continue;
+    const unitReviewers = reviewersByUnit ? (reviewersByUnit.get(unitKey) ?? []) : allMembers;
+    for (const m of unitReviewers) {
+      if (!reviewersByUnit && !isReviewerMember(m)) continue;
       const labels = (m.agent.labels ?? {}) as Record<string, string>;
       const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
       const candBranch = lblRevBr || lblBr;
@@ -1047,8 +1159,13 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       const stampTip = low(labels["vs.review-tip"]);
       if (!tipsMatch(stampTip, writerTip)) continue;
       const at = parseMsOrNull(m.agent.updatedAt) ?? parseMsOrNull(m.agent.createdAt) ?? 0;
-      const v = verdictFromMember(m, stampTip, candBranch);
-      if (v) verdicts.push({ verdict: v, at });
+      if (m.agent.reviewVerdictTruncated) {
+        verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
+      } else {
+        const v = verdictFromMember(m, stampTip, candBranch);
+        if (v) verdicts.push({ verdict: v, at });
+        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
+      }
     }
   } else if (!writerTip && unitKey) {
     // H2 narrow fallback ONLY when no writer tip exists:
@@ -1058,16 +1175,18 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
     if (!unitBranch) {
       const linkedIds = new Set([...(pieceAgentIds ?? []), ...(row?.agentIds ?? [])]);
       const branchCands = new Set<string>();
-      for (const m of allMembers) {
-        if (!linkedIds.has(m.agent.id)) continue;
+      for (const id of linkedIds) {
+        const m = allMembers.find(x => x.agent.id === id);
+        if (!m) continue;
         const mb = memberBranchOf(m);
         if (mb) branchCands.add(mb);
       }
       if (branchCands.size === 1) unitBranch = [...branchCands][0];
     }
     if (unitBranch && branchUnitCount === 1) {
-      for (const m of allMembers) {
-        if (!isReviewerMember(m)) continue;
+      const brReviewers = reviewersByBranchNoUnit ? (reviewersByBranchNoUnit.get(unitBranch) ?? []) : allMembers;
+      for (const m of brReviewers) {
+        if (!reviewersByBranchNoUnit && !isReviewerMember(m)) continue;
         const labels = (m.agent.labels ?? {}) as Record<string, string>;
         if (low(labels.unit)) continue;
         const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
@@ -1077,21 +1196,34 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         if (!stampTip) continue;
         const reviewStartAt = parseMsOrNull(m.agent.createdAt);
         if (reviewStartAt === null) continue;
-        if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory)) continue;
-        const v = verdictFromMember(m, stampTip, candBranch);
-        if (v) {
-          const at = parseMsOrNull(m.agent.updatedAt) ?? reviewStartAt;
-          verdicts.push({ verdict: v, at });
+        if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
+        const at = parseMsOrNull(m.agent.updatedAt) ?? reviewStartAt;
+        if (m.agent.reviewVerdictTruncated) {
+          verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
+        } else {
+          const v = verdictFromMember(m, stampTip, candBranch);
+          if (v) verdicts.push({ verdict: v, at });
+          else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
         }
       }
     }
   }
-  verdicts.sort((a, b) => (b.at !== a.at ? b.at - a.at : a.verdict === "fail" ? -1 : 1));
+  const verdictRank = (v: "pass" | "fail" | "unknown"): number => (v === "fail" ? 0 : v === "unknown" ? 1 : 2);
+  verdicts.sort((a, b) => (b.at !== a.at ? b.at - a.at : verdictRank(a.verdict) - verdictRank(b.verdict)));
   const latest = verdicts[0];
-  const verdict: "pass" | "fail" | "none" = !latest ? "none" : latest.verdict === "fail" ? "fail" : latest.at > 0 && latestWriterAt > latest.at ? "none" : "pass";
+  const reviewNote = latest?.verdict === "unknown" ? (latest.note ?? "Latest review verdict is unknown — still in review") : undefined;
+  const verdict: "pass" | "fail" | "none" = !latest
+    ? "none"
+    : latest.verdict === "fail"
+      ? "fail"
+      : latest.verdict === "unknown"
+        ? "none"
+        : latest.at > 0 && latestWriterAt > latest.at
+          ? "none"
+          : "pass";
   const isReady = !isLanded && !isClosedOrBlocked && verdict === "pass";
   const state: UnitTruthState = isLive ? "live" : isWaitingRestart ? "waiting-restart" : inRunningUnknown ? "landed" : isClosedOrBlocked ? "blocked" : verdict === "fail" ? "review-failed" : isReady ? "ready" : "needs-review";
-  return { unitKey, branch: unitBranch, writerTip, isLanded, isLive, inRunningUnknown, isWaitingRestart, isClosedOrBlocked, verdict, isReady, state };
+  return { unitKey, branch: unitBranch, writerTip, isLanded, isLive, inRunningUnknown, isWaitingRestart, isClosedOrBlocked, verdict, isReady, state, ...(reviewNote ? { reviewNote } : {}) };
 }
 
 function reviewLoopForRow(
@@ -1267,7 +1399,7 @@ function chunksForPieces(
   const done: FloorChunk[] = [];
   const active: FloorChunk[] = [];
   const pending: FloorChunk[] = [];
-  const sorted = [...pieces].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const sorted = [...pieces].sort((a, b) => compareNumeric(a.key, b.key));
   for (const p of sorted) {
     const label = plainStepTitle(p.title);
     if (isDonePiece(p)) {
@@ -1288,21 +1420,22 @@ function chunksForPieces(
   // For large backlogs (> 12 pieces), render a single proportional bar (at most 3 weighted segments)
   // instead of dozens or hundreds of tiny slivers.
   if (pieces.length > STEP_LIST_MAX_PIECES) {
+    const leftCount = pieces.length - done.length;
     const summary: FloorChunk[] = [];
     if (done.length > 0) {
-      summary.push({ key: "done", label: `${done.length} done`, state: "done", weight: done.length });
+      summary.push({ key: "done", label: `${done.length} done · ${leftCount} left`, state: "done", weight: done.length });
     }
     if (active.length > 0) {
       summary.push({
         key: "active",
-        label: `${active.length} active`,
+        label: `${active.length} active · ${done.length} done · ${leftCount} left`,
         state: rowState === "stalled" ? "stalled" : reworkCount ? "rework" : "now",
         weight: active.length,
         ...(reworkCount ? { reworkCount } : {}),
       });
     }
     if (pending.length > 0) {
-      summary.push({ key: "pending", label: `${pending.length} left`, state: "pending", weight: pending.length });
+      summary.push({ key: "pending", label: `${done.length} done · ${leftCount} left`, state: "pending", weight: pending.length });
     }
     return summary;
   }
@@ -1318,7 +1451,7 @@ function orderedOwnPiecesForList(
   const done: { key: string; title: string; state: FloorChunkState }[] = [];
   const active: { key: string; title: string; state: FloorChunkState }[] = [];
   const pending: { key: string; title: string; state: FloorChunkState }[] = [];
-  const sorted = [...pieces].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const sorted = [...pieces].sort((a, b) => compareNumeric(a.key, b.key));
   for (const p of sorted) {
     const title = plainStepTitle(p.title);
     if (isDonePiece(p)) done.push({ key: p.key, title, state: "done" });
@@ -1450,6 +1583,8 @@ function describeInspectorPiece(
     displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "building"; urgency = 5;
   } else if (truth.state === "ready") {
     displayState = "Ready"; displayTone = "built"; urgency = 6;
+  } else if (truth.reviewNote) {
+    displayState = "In review"; displayTone = "checking"; urgency = 6;
   } else if (truth.state === "waiting-restart") {
     displayState = "Waiting for restart"; displayTone = "planned"; urgency = 7;
   } else if (p.state === "idle") {
@@ -1467,9 +1602,11 @@ function describeInspectorPiece(
   } else {
     displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 12;
   }
-  const displayGoal = displayState === "Blocked" || displayState === "Paused"
-    ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle)
-    : null;
+  const displayGoal = truth.reviewNote
+    ? truth.reviewNote
+    : (displayState === "Blocked" || displayState === "Paused"
+        ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle)
+        : null);
   return { ...p, displayTitle, displayState, displayTone, displayGoal, urgency };
 }
 
@@ -1482,7 +1619,7 @@ function buildInspectorPieces(
 ): FloorInspectorPiece[] {
   return pieces
     .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById, goalByUnitId))
-    .sort((a, b) => a.urgency - b.urgency || a.displayTitle.localeCompare(b.displayTitle));
+    .sort((a, b) => a.urgency - b.urgency || compareNumeric(a.displayTitle, b.displayTitle));
 }
 
 function isUnmappedGroup(g: FeatureGroup): boolean {
@@ -1570,6 +1707,30 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     for (const m of lane.members) agentsById.set(m.agent.id, m);
   }
   const allMembers = [...agentsById.values()];
+  const reviewersByUnit = new Map<string, Member[]>();
+  const reviewersByBranchNoUnit = new Map<string, Member[]>();
+  const buildersByBranch = new Map<string, Member[]>();
+  const pushMember = (map: Map<string, Member[]>, key: string, m: Member) => {
+    if (!key) return;
+    let list = map.get(key);
+    if (!list) { list = []; map.set(key, list); }
+    list.push(m);
+  };
+  for (const m of allMembers) {
+    const labels = (m.agent.labels ?? {}) as Record<string, string>;
+    if (isReviewerMember(m)) {
+      const u = low(labels.unit);
+      if (u) {
+        pushMember(reviewersByUnit, u, m);
+      } else {
+        const br = low(labels["vs.review-branch"]) || low(labels.branch);
+        if (br) pushMember(reviewersByBranchNoUnit, br, m);
+      }
+    } else if (isBuilderMember(m)) {
+      const br = low(labels.branch) || low(labels["vs.branch"]);
+      if (br) pushMember(buildersByBranch, br, m);
+    }
+  }
   const worksById = new Map<string, SchedulerWork>();
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
@@ -1798,6 +1959,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       workRunning,
       workRunningByKey,
       allMembers,
+      reviewersByUnit,
+      reviewersByBranchNoUnit,
+      buildersByBranch,
       worksById,
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
@@ -1810,37 +1974,127 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   }
 
   // Precompute dismiss ids/signatures & which rows are currently locally dismissed so map tiles stay honest too.
+  // M1 / H2: dismissal identity uses ONLY worker/work id + stable event/turn id or failure timestamp —
+  // never failure wording, reason text, or raw error payloads.
   const isHidden = input.isHidden ?? (() => false);
-  const dismissMetaForRow = (row: FeatureRow, kind: FloorUnblockKind, reason: string | null) => {
-    const codes = extractReasonCodesForRow(row, worksById).sort();
-    const rawDetails = new Set<string>();
-    const addRaw = (v: unknown) => {
-      const s = clean(v);
-      if (s) rawDetails.add(s);
-    };
-    addRaw(row.reasonCode);
-    addRaw(row.reason);
-    for (const e of row.errors ?? []) addRaw(e?.reason);
-    addRaw(row.dismissAgent?.reason);
-    for (const id of row.agentIds ?? []) addRaw(agentsById.get(id)?.agent.lastError);
-    let totalAttempts = 0;
-    let latestAttemptTs = "";
-    for (const wid of row.workIds ?? []) {
-      const w = worksById.get(low(wid));
-      addRaw(w?.retired?.reasonCode);
-      addRaw(w?.retired?.reason);
-      addRaw(w?.blockReason);
-      addRaw(w?.dispatch?.reason);
-      for (const att of w?.dispatch?.attempts ?? []) {
-        totalAttempts++;
-        const ts = clean(att?.ts);
-        if (ts && ts > latestAttemptTs) latestAttemptTs = ts;
+  const sanitizeEventToken = (v: string): string => v.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 40);
+  const shortHashToken = (raw: string): string => {
+    let h = 0xcbf29ce484222325n;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= BigInt(raw.charCodeAt(i));
+      h = BigInt.asUintN(64, h * 0x100000001b3n);
+    }
+    return `h:${h.toString(16).padStart(16, "0")}`;
+  };
+  const dismissMetaCache = new Map<string, { dismissId: string; dismissSignature: string }>();
+  const rowReasonCache = new Map<string, string | null>();
+  const cachedRowReason = (row: FeatureRow, kind: FloorUnblockKind): string | null => {
+    const ck = `${row.key}\0${kind}`;
+    if (rowReasonCache.has(ck)) return rowReasonCache.get(ck) ?? null;
+    const val = floorRowReason(row, kind, agentsById, worksById);
+    rowReasonCache.set(ck, val);
+    return val;
+  };
+  const dismissMetaForRow = (row: FeatureRow, kind: FloorUnblockKind) => {
+    const ck = `${row.key}\0${kind}`;
+    const hit = dismissMetaCache.get(ck);
+    if (hit) return hit;
+    const dismissId = `floor:ub:${low(projectId)}:${row.key}`;
+    const eventTokens = new Set<string>();
+    const rt = timing.rows[row.key];
+    if (kind === "stalled") {
+      const stalledAt = rt?.lastSignAt ?? rt?.startedAt ?? 0;
+      eventTokens.add(`st:${Math.trunc(stalledAt)}`);
+    } else {
+      const errorAgentIds = new Set<string>();
+      for (const e of row.errors ?? []) if (clean(e?.id)) errorAgentIds.add(clean(e.id));
+      if (clean(row.dismissAgent?.id)) errorAgentIds.add(clean(row.dismissAgent!.id));
+      for (const id of row.agentIds ?? []) {
+        if (agentsById.get(id)?.agent.status === "error") errorAgentIds.add(id);
+      }
+      for (const aid of errorAgentIds) {
+        const a = agentsById.get(aid)?.agent;
+        const turnId = clean(a?.errorTurnId);
+        if (turnId) {
+          eventTokens.add(`a:${sanitizeEventToken(aid)}:t:${sanitizeEventToken(turnId)}`);
+        } else {
+          const ts = parseMsOrNull(a?.attentionTimestamp)
+            ?? parseMsOrNull(a?.updatedAt)
+            ?? parseMsOrNull(a?.activeTurn?.startedAt)
+            ?? parseMsOrNull(a?.lastUserMessageAt)
+            ?? 0;
+          eventTokens.add(`a:${sanitizeEventToken(aid)}:at:${Math.trunc(ts)}`);
+        }
+      }
+      for (const wid of row.workIds ?? []) {
+        const w = worksById.get(low(wid));
+        if (!w) continue;
+        const attempts = (w.dispatch?.attempts ?? []).filter(Boolean);
+        let latestFailed: (typeof attempts)[number] | null = null;
+        let latestFailedTs = -1;
+        for (const att of attempts) {
+          const out = low(att?.outcome);
+          const isFailed = out === "failed" || out === "error" || out === "unparseable";
+          const ts = parseMsOrNull(att?.ts) ?? 0;
+          if (isFailed && ts >= latestFailedTs) {
+            latestFailedTs = ts;
+            latestFailed = att;
+          }
+        }
+        const pick = latestFailed ?? (attempts.length ? attempts[attempts.length - 1] : null);
+        if (pick) {
+          const pm = pick as { id?: unknown; attemptId?: unknown; runId?: unknown; ts?: unknown };
+          const eid = clean(pm.id) || clean(pm.attemptId) || clean(pm.runId);
+          if (eid) {
+            eventTokens.add(`w:${sanitizeEventToken(wid)}:e:${sanitizeEventToken(eid)}`);
+          } else {
+            const ts = parseMsOrNull(pm.ts) ?? 0;
+            eventTokens.add(`w:${sanitizeEventToken(wid)}:at:${Math.trunc(ts)}`);
+          }
+        } else {
+          const ts = parseMsOrNull(w.retired?.ts)
+            ?? parseMsOrNull(w.heldAt)
+            ?? parseMsOrNull(w.parkedAt)
+            ?? parseMsOrNull(w.updatedAt)
+            ?? 0;
+          if (ts > 0) eventTokens.add(`w:${sanitizeEventToken(wid)}:at:${Math.trunc(ts)}`);
+        }
       }
     }
-    const sortedRaw = [...rawDetails].sort();
-    const dismissId = `floor:ub:${low(projectId)}:${row.key}`;
-    const dismissSignature = JSON.stringify([kind, codes.join(","), reason ?? "", sortedRaw, totalAttempts, latestAttemptTs]);
-    return { dismissId, dismissSignature };
+    const sorted = [...eventTokens].sort();
+    const joined = sorted.length > 0 ? sorted.join("|") : `ev:${sanitizeEventToken(kind)}:0`;
+    const dismissSignature = joined.length <= 120 && !/\s/.test(joined) ? joined : shortHashToken(joined);
+    const meta = { dismissId, dismissSignature };
+    dismissMetaCache.set(ck, meta);
+    return meta;
+  };
+  // M2: Single shared helper so Unblock, Map tile, and Inspect all pick failure reasons
+  // from non-dismissed rows only.
+  const failureKindRank: Record<FloorUnblockKind, number> = {
+    failed: 0,
+    "needs-you": 1,
+    waiting: 2,
+    stalled: 3,
+    paused: 4,
+  };
+  const rowHasAgentError = (r: FeatureRow): boolean =>
+    (r.agentIds ?? []).some(id => agentsById.get(id)?.agent.status === "error");
+  const activeFailureForRows = (
+    rows: readonly FeatureRow[],
+  ): { row: FeatureRow; kind: FloorUnblockKind; reason: string | null } | null => {
+    const active = rows.filter(r => !dismissedRowKeys.has(r.key));
+    if (!active.length) return null;
+    const ranked = active
+      .map(r => {
+        const hasFail = rowHasRecordedFailure(r, agentsById);
+        const rt = timing.rows[r.key];
+        const isStall = !disconnected && typeof rt?.frozenMs === "number" && !hasFail;
+        const kind: FloorUnblockKind = isStall ? "stalled" : classifyStoppedRow(r, worksById, rowHasAgentError(r)).kind;
+        return { row: r, kind, rank: failureKindRank[kind] };
+      })
+      .sort((a, b) => a.rank - b.rank);
+    const best = ranked[0];
+    return { row: best.row, kind: best.kind, reason: cachedRowReason(best.row, best.kind) };
   };
   const dismissedRowKeys = new Set<string>();
   for (const row of allRows) {
@@ -1848,12 +2102,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const hasOpenAsk = row.state === "needs-owner" || (row.actionableItems?.length ?? 0) > 0 || !!row.ask;
     if (hasOpenAsk) continue;
     const rt: FeatureRowTiming | undefined = timing.rows[row.key];
-    const isStalled = !disconnected && typeof rt?.frozenMs === "number" && row.state !== "errored" && !row.stopped;
-    const isStoppedOrErrored = row.state === "errored" || row.stopped;
-    if (!isStalled && !isStoppedOrErrored) continue;
-    const kind: FloorUnblockKind = isStalled ? "stalled" : classifyStoppedRow(row, worksById).kind;
-    const reason = floorRowReason(row, kind, agentsById, worksById);
-    const { dismissId, dismissSignature } = dismissMetaForRow(row, kind, reason);
+    const hasFailure = rowHasRecordedFailure(row, agentsById);
+    const isStalled = !disconnected && typeof rt?.frozenMs === "number" && !hasFailure;
+    if (!isStalled && !hasFailure) continue;
+    const kind: FloorUnblockKind = isStalled ? "stalled" : classifyStoppedRow(row, worksById, rowHasAgentError(row)).kind;
+    const { dismissId, dismissSignature } = dismissMetaForRow(row, kind);
     if (isHidden(dismissId, dismissSignature)) dismissedRowKeys.add(row.key);
   }
 
@@ -1866,11 +2119,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const reworkCount = reworkCountForWorks(workIds, worksById);
     const hasApproved = rowKeys.some(rk => approvedRowKeys.has(rk))
       || (g.groupedBy === "promise" && approvedPromiseIds.has(normPromiseKey(g.key)));
-    const allErroredRows = rowKeys.map(rk => rowByKey.get(rk)).filter((r): r is FeatureRow => !!r && (r.state === "errored" || r.stopped));
+    const allErroredRows = rowKeys.map(rk => rowByKey.get(rk)).filter((r): r is FeatureRow => !!r && rowHasRecordedFailure(r, agentsById));
     const erroredRows = allErroredRows.filter(r => !dismissedRowKeys.has(r.key));
     const hasErrored = erroredRows.length > 0;
     const allStoppedDismissed = allErroredRows.length > 0 && erroredRows.length === 0;
-    const stoppedClassifications = erroredRows.map(r => classifyStoppedRow(r, worksById));
+    const stoppedClassifications = erroredRows.map(r => classifyStoppedRow(r, worksById, rowHasAgentError(r)));
     const stoppedLabel = stoppedClassifications.some(c => c.kind === "failed")
       ? "Failed"
       : stoppedClassifications.some(c => c.kind === "waiting")
@@ -1958,12 +2211,15 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         tone = "planned";
         const waitingRestart = nonLive.some(u => u.isWaitingRestart);
         const unknownRunning = nonLive.some(u => u.inRunningUnknown);
+        const hasUnknownReview = nonLive.some(u => !!u.reviewNote);
         tileState = waitingRestart ? "waiting-restart" : unknownRunning ? "landed" : "needs-review";
         statusText = waitingRestart
           ? "Waiting for restart"
           : unknownRunning
             ? "Landed"
-            : "Needs review";
+            : hasUnknownReview
+              ? "In review"
+              : "Needs review";
       }
     } else if (!hasErrored && !hasStalled && (allStoppedDismissed || allStalledDismissed) && tileState === "blocked" && failedUnits.length === 0) {
       // Dismissed failure/stop/stall stays visible on the map only when NO sibling failure/stop/stall remains active.
@@ -1998,6 +2254,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
     let stepText: string | null = null;
     let blockedReason: string | null = null;
+    const firstReviewNote = unitTruths.find(u => u.reviewNote)?.reviewNote ?? null;
     if (tone === "live") {
       stepText = finishTimeLabel ?? (total >= 2 ? formatProgressRatio(builtCount, total) : null);
     } else if (tone === "building" || tone === "checking" || tone === "rework") {
@@ -2008,9 +2265,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     } else if (tone === "needs") {
       stepText = isHumanText(actionableItems[0]?.text) ?? null;
     } else if (tone === "blocked") {
-      const bRow = rowKeys.map(rk => rowByKey.get(rk)).find(r => r && (r.state === "errored" || r.stopped));
-      blockedReason = bRow ? floorRowReason(bRow, classifyStoppedRow(bRow, worksById).kind, agentsById, worksById) : null;
+      const picked = activeFailureForRows(erroredRows);
+      blockedReason = picked?.reason ?? null;
       stepText = blockedReason;
+    } else if (firstReviewNote && tileState === "needs-review") {
+      stepText = firstReviewNote;
     } else if (isUnmapped) {
       stepText = `${total} ${total === 1 ? "item" : "items"} with no recorded feature`;
     }
@@ -2063,7 +2322,16 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         )
       : [];
 
+    const chunksTitle = total >= 2 ? formatProgressRatio(builtCount, total) : null;
     stateSignatures[`tile:${g.key}`] = `${tone}:${statusText}`;
+    const inspActiveFailure = activeFailureForRows(erroredRows);
+    const inspReason = blockedReason
+      ?? inspActiveFailure?.reason
+      ?? (firstRow && !dismissedRowKeys.has(firstRow.key)
+        ? (rowHasRecordedFailure(firstRow, agentsById)
+            ? cachedRowReason(firstRow, classifyStoppedRow(firstRow, worksById, rowHasAgentError(firstRow)).kind)
+            : (cleanFailureText(floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask })) || null))
+        : (firstReviewNote && tileState === "needs-review" ? firstReviewNote : null));
     inspectors[g.key] = {
       key: g.key,
       title: g.title,
@@ -2072,14 +2340,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       workerLabel,
       stepText,
       stepRatio,
+      chunksTitle,
       startedAt,
       elapsedText,
       lastLine,
-      reason: blockedReason ?? (firstRow
-        ? (firstRow.state === "errored" || firstRow.stopped
-            ? floorRowReason(firstRow, classifyStoppedRow(firstRow, worksById).kind, agentsById, worksById)
-            : (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null))
-        : null),
+      reason: inspReason,
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
       pieces: buildInspectorPieces(g.pieces, unitTruths, rowByKey, worksById, goalByUnitId),
@@ -2106,11 +2371,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (isFinishedPromiseNoOpenWork(row.key, row)) continue;
     const rt: FeatureRowTiming | undefined = timing.rows[row.key];
     const items = row.actionableItems ?? [];
-    if (row.state === "needs-owner" || items.length > 0 || row.ask) {
+    const isNeedsYouRow = row.state === "needs-owner" || items.length > 0 || !!row.ask;
+    if (isNeedsYouRow) {
       const firstAction = items[0] ?? null;
       const reason = isHumanText(firstAction?.text)
         ?? isHumanText(row.ask?.text)
-        ?? (floorOwnerReason(row.reason, row.reasonCode, { askOpen: true }) || null);
+        ?? (cleanFailureText(floorOwnerReason(row.reason, row.reasonCode, { askOpen: true })) || null);
       const ageSinceAt = rt?.lastSignAt ?? null;
       const ageMs = ageSinceAt !== null ? Math.max(0, activityNow - ageSinceAt) : null;
       const key = `ub:${row.key}`;
@@ -2122,7 +2388,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tag: "NEEDS YOU",
           title: row.name,
           reason,
-          ageText: ageMs !== null ? formatDurationShort(ageMs) : null,
+          ageText: ageMs !== null ? formatUnblockAgeLabel("needs-you", formatDurationShort(ageMs)) : null,
           ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
@@ -2164,22 +2430,22 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       continue;
     }
 
-    const isStalled = !disconnected && typeof rt?.frozenMs === "number" && row.state !== "errored" && !row.stopped;
-    const isStoppedOrErrored = row.state === "errored" || row.stopped;
-    if (isStalled || isStoppedOrErrored) {
-      const stoppedCls = isStalled ? null : classifyStoppedRow(row, worksById);
+    const hasFailure = rowHasRecordedFailure(row, agentsById);
+    const isStalled = !disconnected && typeof rt?.frozenMs === "number" && !hasFailure;
+    if (isStalled || hasFailure) {
+      const stoppedCls = isStalled ? null : classifyStoppedRow(row, worksById, rowHasAgentError(row));
       const kind: FloorUnblockKind = isStalled ? "stalled" : stoppedCls!.kind;
       const tag = isStalled ? "STALLED" : stoppedCls!.tag;
       const badge = isStalled ? "Stalled" : stoppedCls!.badge;
       const tone: FloorTileTone = kind === "waiting" ? "needs" : kind === "paused" ? "planned" : "blocked";
-      const reason = floorRowReason(row, kind, agentsById, worksById);
+      const reason = cachedRowReason(row, kind);
       const ageSinceAt = isStalled ? null : (rt?.lastSignAt ?? null);
       const ageMs = isStalled
         ? rt!.frozenMs!
         : ageSinceAt !== null
           ? Math.max(0, activityNow - ageSinceAt)
           : null;
-      const { dismissId, dismissSignature } = dismissMetaForRow(row, kind, reason);
+      const { dismissId, dismissSignature } = dismissMetaForRow(row, kind);
       const isDismissed = isHidden(dismissId, dismissSignature);
       const key = `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
@@ -2190,7 +2456,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           tag,
           title: row.name,
           reason,
-          ageText: ageMs !== null ? formatDurationShort(ageMs) : null,
+          ageText: ageMs !== null ? formatUnblockAgeLabel(kind, formatDurationShort(ageMs)) : null,
           ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
@@ -2332,17 +2598,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       if (clean(labels.branch)) linkedWorkIdSet.add(low(labels.branch));
     }
     const linkedWorkIds = [...linkedWorkIdSet];
-    const rowAgentIdSet = new Set(row.agentIds);
-    const isSamePromiseGroup =
-      group?.groupedBy === "promise"
-      && (row.promiseIds ?? []).some(pid => normPromiseKey(pid) === normPromiseKey(group.key));
-    const ownPiecesRaw = (group?.pieces ?? []).filter(p =>
-      isOwnJobPiece(p, row, linkedWorkIdSet, rowAgentIdSet)
-      || (isSamePromiseGroup && !BOOKKEEPING_STEP_RE.test(clean(p.title))),
-    );
-    const hasStepList = ownPiecesRaw.length >= 2;
+    // UX M1: own-job rules still determine which worker owns the card,
+    // while progress counts and bar fill reflect the whole feature (same as Inspect).
+    const featurePieces = group?.pieces ?? [];
+    const hasStepList = featurePieces.length >= 2;
     const chunks = hasStepList
-      ? chunksForPieces(ownPiecesRaw, state, reworkCount)
+      ? chunksForPieces(featurePieces, state, reworkCount)
       : chunksForPieces(undefined, state, reworkCount);
     const workerLabel = workerLabelForAgent(primaryAgent, rt?.providers ?? []);
     // Current turn clock comes ONLY from the live agent's activeTurn (or running lastUserMessageAt) — never from total row age.
@@ -2352,21 +2613,21 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       : null;
     const turnStartedAt = rawTurnStart !== null && rawTurnStart <= activityNow ? rawTurnStart : null;
     const turnElapsedText = turnStartedAt !== null ? formatDurationShort(Math.max(0, activityNow - turnStartedAt)) : null;
+    // M5: "Last active" is the newest of every activity time recorded (owner message, turn start, agent update, open tool, lastPromptAt, timing.lastSignAt).
     const activityCandidates: number[] = [];
     for (const id of row.agentIds) {
       const m = agentsById.get(id);
       if (!m) continue;
-      const a = m.agent as typeof m.agent & { lastActivityAt?: unknown };
-      for (const raw of [a.lastActivityAt, a.updatedAt, a.openToolSince]) {
+      const a = m.agent as typeof m.agent & { lastActivityAt?: unknown; lastPromptAt?: unknown };
+      for (const raw of [a.lastActivityAt, a.updatedAt, a.openToolSince, a.lastUserMessageAt, a.activeTurn?.startedAt, a.lastPromptAt]) {
         const ms = parseMsOrNull(raw);
         if (ms !== null && ms <= activityNow) activityCandidates.push(ms);
       }
     }
-    const lastActiveAt = activityCandidates.length
-      ? Math.max(...activityCandidates)
-      : (typeof rt?.lastSignAt === "number" && Number.isFinite(rt.lastSignAt) && rt.lastSignAt <= activityNow
-          ? rt.lastSignAt
-          : null);
+    if (typeof rt?.lastSignAt === "number" && Number.isFinite(rt.lastSignAt) && rt.lastSignAt <= activityNow) {
+      activityCandidates.push(rt.lastSignAt);
+    }
+    const lastActiveAt = activityCandidates.length ? Math.max(...activityCandidates) : null;
     const lastActiveText = formatLastActiveLabel(lastActiveAt, activityNow, stalled);
     // Total start time: timing.startedAt, else earliest dispatch/createdAt of linked work items.
     let startedAt = typeof rt?.startedAt === "number" && Number.isFinite(rt.startedAt) ? rt.startedAt : null;
@@ -2383,14 +2644,16 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
     const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true);
-    const ownDoneCount = hasStepList ? countDonePieces(ownPiecesRaw) : 0;
-    const stepText = stepTextForRow(row, { done: ownDoneCount, total: hasStepList ? ownPiecesRaw.length : 0 });
+    const featureDoneCount = hasStepList ? countDonePieces(featurePieces) : 0;
+    const stepRatio = hasStepList ? formatProgressRatio(featureDoneCount, featurePieces.length) : null;
+    const stepText = stepTextForRow(row, { done: featureDoneCount, total: hasStepList ? featurePieces.length : 0 });
+    const chunksTitle = stepRatio;
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;
     const waitsOn = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unblocks = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
-    const orderedOwnPieces = hasStepList ? orderedOwnPiecesForList(ownPiecesRaw, state) : [];
+    const orderedPieces = hasStepList ? orderedOwnPiecesForList(featurePieces, state) : [];
 
     moving.push({
       key,
@@ -2400,6 +2663,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       workerLabel,
       agentId: primaryAgent?.agent.id ?? row.agentIds[0] ?? null,
       stepText,
+      stepRatio,
+      chunksTitle,
       turnStartedAt,
       turnElapsedText,
       lastActiveAt,
@@ -2409,7 +2674,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       startedLabel,
       lastLine,
       chunks,
-      pieces: orderedOwnPieces,
+      pieces: orderedPieces,
       waitsOn,
       unblocks,
       reworkCount,
@@ -2430,6 +2695,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tone: state === "stalled" ? "blocked" : state === "checking" ? "checking" : state === "rework" ? "rework" : "building",
       workerLabel,
       stepText,
+      stepRatio,
+      chunksTitle,
       turnStartedAt,
       turnElapsedText,
       lastActiveAt,
@@ -2442,7 +2709,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: stalled ? (floorOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
       detail: null,
       chunks: hasStepList ? chunks : [],
-      pieces: hasStepList ? buildInspectorPieces(ownPiecesRaw, ownPiecesRaw.map(truthForPiece), rowByKey, worksById, goalByUnitId) : [],
+      pieces: hasStepList ? buildInspectorPieces(featurePieces, featurePieces.map(truthForPiece), rowByKey, worksById, goalByUnitId) : [],
       waitsOn,
       unblocks,
       featureKey,
@@ -2695,6 +2962,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         workRunning,
         workRunningByKey,
         allMembers,
+        reviewersByUnit,
+        reviewersByBranchNoUnit,
+        buildersByBranch,
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       });

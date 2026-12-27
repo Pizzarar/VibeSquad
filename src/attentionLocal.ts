@@ -29,36 +29,56 @@ const store = (): Storage | null => {
 };
 
 const MAX_ENTRIES = 200;
+const MAX_FLOOR_SIG_LEN = 128;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Keep only well-typed entries, newest MAX_ENTRIES, and drop snoozes that already ended. */
-function parse(raw: string | null | undefined, now: number): Snapshot {
+/** Floor dismissals keep only a short event id token (never JSON arrays, whitespace, or raw failure text). */
+const isLegacyFloorSignature = (k: string, v: string): boolean =>
+  k.startsWith("floor:") && (v.length === 0 || v.length > MAX_FLOOR_SIG_LEN || v.startsWith("[") || /\s/.test(v));
+
+function parseWithMeta(raw: string | null | undefined, now: number): { snapshot: Snapshot; droppedLegacy: boolean } {
   const out: Snapshot = { snoozed: {}, dismissed: {}, unread: [] };
-  if (!raw) return out;
+  let droppedLegacy = false;
+  if (!raw) return { snapshot: out, droppedLegacy };
   let s: unknown;
   try {
     s = JSON.parse(raw);
   } catch {
-    return out;
+    return { snapshot: out, droppedLegacy };
   }
-  if (!isRecord(s)) return out;
+  if (!isRecord(s)) return { snapshot: out, droppedLegacy };
   if (isRecord(s.snoozed))
     for (const [k, v] of Object.entries(s.snoozed)) if (typeof v === "number" && Number.isFinite(v) && v > now) out.snoozed[k] = v;
-  if (isRecord(s.dismissed)) for (const [k, v] of Object.entries(s.dismissed)) if (typeof v === "string") out.dismissed[k] = v;
+  if (isRecord(s.dismissed)) {
+    for (const [k, v] of Object.entries(s.dismissed)) {
+      if (typeof v !== "string") continue;
+      if (isLegacyFloorSignature(k, v)) {
+        droppedLegacy = true;
+        continue;
+      }
+      out.dismissed[k] = v;
+    }
+  }
   if (Array.isArray(s.unread)) out.unread = s.unread.filter((v): v is string => typeof v === "string");
   out.snoozed = Object.fromEntries(Object.entries(out.snoozed).slice(-MAX_ENTRIES));
   out.dismissed = Object.fromEntries(Object.entries(out.dismissed).slice(-MAX_ENTRIES));
   out.unread = out.unread.slice(-MAX_ENTRIES);
-  return out;
+  return { snapshot: out, droppedLegacy };
+}
+
+/** Keep only well-typed entries, newest MAX_ENTRIES, and drop snoozes that already ended. */
+function parse(raw: string | null | undefined, now: number): Snapshot {
+  return parseWithMeta(raw, now).snapshot;
 }
 
 /** Exported for tests: parse a stored snapshot into the in-memory state. */
 export function loadAttentionLocal(raw: string | null | undefined, now: number = Date.now()) {
-  const s = parse(raw, now);
+  const { snapshot: s, droppedLegacy } = parseWithMeta(raw, now);
   snoozed = new Map(Object.entries(s.snoozed));
   dismissed = new Map(Object.entries(s.dismissed));
   unread = new Set(s.unread);
+  return droppedLegacy;
 }
 
 /** Exported for tests: the snapshot save() would persist (pruned and capped). */
@@ -72,7 +92,14 @@ try {
 } catch {
   storageUnavailable = true;
 }
-loadAttentionLocal(initialRaw);
+if (loadAttentionLocal(initialRaw)) {
+  try {
+    const target = store();
+    if (target) target.setItem(KEY, JSON.stringify(snapshotAttentionLocal()));
+  } catch {
+    storageUnavailable = true;
+  }
+}
 
 function save(kind: PersistKind = "update"): boolean {
   const s = snapshotAttentionLocal();
@@ -113,9 +140,19 @@ export function snoozeLocal(id: string, untilMs: number): PersistResult {
   return { persisted: save("hide") };
 }
 
-/** Hide an error/finished item until its signature (error text / attention reason) changes. */
+function shortLegacyHash(raw: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= BigInt(raw.charCodeAt(i));
+    h = BigInt.asUintN(64, h * 0x100000001b3n);
+  }
+  return `h:${h.toString(16).padStart(16, "0")}`;
+}
+
+/** Hide an error/finished item until its signature (or Floor event id) changes. */
 export function dismissLocal(id: string, signature: string): PersistResult {
-  dismissed.set(id, signature);
+  const safeSig = isLegacyFloorSignature(id, signature) ? shortLegacyHash(signature) : signature;
+  dismissed.set(id, safeSig);
   return { persisted: save("hide") };
 }
 
@@ -146,7 +183,8 @@ export const isMarkedUnread = (id: string) => unread.has(id);
 export function isLocallyHidden(id: string, signature: string, now: number = Date.now()): boolean {
   const until = snoozed.get(id);
   if (until !== undefined && until > now) return true;
-  return dismissed.get(id) === signature;
+  const safeSig = isLegacyFloorSignature(id, signature) ? shortLegacyHash(signature) : signature;
+  return dismissed.get(id) === safeSig;
 }
 
 export const localSnoozeUntil = (id: string) => snoozed.get(id);
