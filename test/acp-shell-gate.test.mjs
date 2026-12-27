@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
-import { pollCommandRefusal, shellCommandRefusal } from "../runner/rule-gates.mjs";
+import { acpGateRefusal, pollCommandRefusal, shellCommandRefusal } from "../runner/rule-gates.mjs";
 import { applyShellGate, SHELL_SHIM } from "../runner/shell-gate.mjs";
 
 const posix = process.platform !== "win32";
@@ -125,4 +125,50 @@ test("parity: the shell gate and the Claude hook share one check (rule-gates.mjs
   const drain = { until: Date.now() + 60_000, reason: "t" };
   assert.match(shellCommandRefusal("x &", { drain }), /backgrounds itself/);
   assert.equal(shellCommandRefusal("x &", { drain: { ...drain, until: Date.now() - 1 } }), null, "an expired drain allows");
+});
+
+test("idea-2049: ACP shell gate does not add hard refusal for worker mkdir / mktemp -d (R0)", { skip: !posix }, async () => {
+  closeDrain();
+  const safeTmp = join(base.HOME, ".cache", "vs-test-tmp", "acp-2049");
+  await allowed("mktemp -d -u /tmp/vs-acp-dir.XXXXXX >/dev/null");
+  assert.equal(shellCommandRefusal("mktemp -d /tmp/vs-acp-dir.XXXXXX", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+  assert.equal(shellCommandRefusal("mkdir /tmp/vs-acp-dir", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+  assert.equal(shellCommandRefusal("mktemp /tmp/vs-acp-file.XXXXXX", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+  assert.equal(shellCommandRefusal(`TMPDIR="${safeTmp}" bash -c 'mktemp -d'`, { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+});
+
+test("Solid602 H1: acpGateRefusal enforces state-only mktemp -d check for workers", { skip: !posix }, async () => {
+  closeDrain();
+  const vsDir = join(base.HOME, ".vibesquad");
+  const vsHome = join(root, "vs-home-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+  const workerEnv = { ...envFor("worker"), TMPDIR: "/tmp", VIBESQUAD_HOME: vsHome };
+  const leadEnv = { ...envFor("lead"), TMPDIR: "/tmp", VIBESQUAD_HOME: vsHome };
+
+  // Protected ~/.vibesquad and $VIBESQUAD_HOME internal-state targets are refused through acpGateRefusal
+  for (const cmd of [
+    "mktemp -d ~/.vibesquad/state.XXXXXX",
+    `mktemp -d ${vsDir}/state.XXXXXX`,
+    `mktemp -d ${vsHome}/state.XXXXXX`,
+    "TMPDIR=~/.vibesquad mktemp -d",
+    "TMPDIR=~/.vibesquad bash -c 'mktemp -d'",
+  ]) {
+    assert.match(acpGateRefusal(cmd, { cwd: root, env: workerEnv }) ?? "", /VibeSquad internal state/, cmd);
+  }
+  assert.match(acpGateRefusal("mktemp -d", { cwd: root, env: { ...workerEnv, TMPDIR: vsDir } }) ?? "", /VibeSquad internal state/);
+
+  // Ordinary /tmp targets, managed subroots, bare mktemp, and non-worker roles are allowed
+  for (const cmd of [
+    "mktemp -d /tmp/vs-acp-ok.XXXXXX",
+    "mktemp -d",
+    "mktemp /tmp/vs-acp-file.XXXXXX",
+    `mktemp -d ${join(vsDir, "scratch", "P", "u")}/sub.XXXXXX`,
+    `mktemp -d ${join(vsDir, "worktrees", "P", "u")}/sub.XXXXXX`,
+    `mktemp -d ${join(vsDir, "cache", "P")}/sub.XXXXXX`,
+    "TMPDIR=/tmp mktemp -d",
+  ]) {
+    assert.equal(acpGateRefusal(cmd, { cwd: root, env: workerEnv }), null, cmd);
+  }
+  assert.equal(acpGateRefusal("mktemp -d ~/.vibesquad/lead-ok.XXXXXX", { cwd: root, env: leadEnv }), null);
 });

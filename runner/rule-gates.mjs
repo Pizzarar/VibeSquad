@@ -12,8 +12,9 @@
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
+import path from 'node:path';
 import { depsArgvRefusal } from './deps-guard.mjs';
-import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir } from './dir-guard.mjs';
+import { analyzeDirsCreatedBy, dirGuardRefusal, dirsCreatedBy, isVibesquadInternalPath, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
@@ -115,11 +116,33 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** R19 for the Claude hook: any mkdir / git clone / cp -r in the command that creates a dir outside the managed roots. */
+const uncertainRefusalReason = (uncertain, uncertainReason) =>
+  uncertainReason ?? (uncertain === 'unresolved-target' ? 'unresolved-target' : 'state-overflow');
+
+/** R0 hard gate for worker shell gates: mktemp -d targeting ~/.vibesquad / $VIBESQUAD_HOME internal state protects secrets (auth tokens/credentials) and Tier A security review independence (agent/review/verdict state). */
+export function mktempStateRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
+  const src = String(command ?? '');
+  // Check the resolved parent directory rather than the literal template path: mktemp randomizes the basename inside that parent
+  // and does not follow a symlink at the literal template basename.
+  // No raw-string `mktemp` pre-check: shell word assembly (`mk""temp`, `mk\temp`, `'mk'temp`) only resolves to `mktemp` after tokenization.
+  const { dirs, uncertain, uncertainReason } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' });
+  const badState = dirs.find((p) => isVibesquadInternalPath(path.dirname(p), { env }));
+  if (badState) return dirGuardRefusal(badState, { reason: 'vibesquad-state' });
+  if (!uncertain) return null;
+  return dirGuardRefusal(uncertain, { reason: uncertainRefusalReason(uncertain, uncertainReason) });
+}
+
+/** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and R0 hard gate for mktemp -d targeting ~/.vibesquad internal state (protects secrets and Tier A security review independence). */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
-  if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
-  const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isWorkerAllowedDir(p, { env }));
-  return bad ? dirGuardRefusal(bad) : null;
+  const badState = mktempStateRefusal(command, { cwd, env, powershell });
+  if (badState) return badState;
+  const src = String(command ?? '');
+  if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(src)) return null;
+  const { dirs, uncertain, uncertainReason } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' });
+  const bad = dirs.find((p) => !isWorkerAllowedDir(p, { env }));
+  if (bad) return dirGuardRefusal(bad);
+  if (!uncertain) return null;
+  return dirGuardRefusal(uncertain, { reason: uncertainRefusalReason(uncertain, uncertainReason) });
 }
 
 /** The PreToolUse hook's worker-only checks for protected writes, R19 and R6. */
@@ -127,7 +150,7 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
   const protectedWrite = workerToolRefusal(input, input?.cwd, env);
   if (protectedWrite) return protectedWrite;
   const tool = input?.tool_name;
-  if (tool !== 'Bash' && tool !== 'PowerShell') return null;
+  if (tool !== 'Bash' && tool !== 'PowerShell') return writeGuardRefusal(input, { cwd: input?.cwd || process.cwd(), env });
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') return null;
   return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' }) ?? pollCommandRefusal(command);
@@ -138,9 +161,10 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
  * depth 0: during an open restart `drain` (activeDrain), a command that backgrounds itself is refused for every role (the Claude
  * hook's drainHookDecision on the same text); a worker's long sleep / poll loop is refused (R6, pollCommandRefusal).
  */
-export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd, env } = {}) {
+export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd = process.cwd(), env = process.env } = {}) {
   const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
-  return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
+  return drainHookDecision(tool, drain, now)
+    ?? (worker ? mktempStateRefusal(command, { cwd, env }) ?? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
 }
 
 /**

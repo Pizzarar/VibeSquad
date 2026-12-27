@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activeDrain } from './drain-hook.mjs';
+import { writeGuardRefusal } from './dir-guard.mjs';
 import { isLeadAgent, isWorkerAgent } from './git-guard.mjs';
 import { sourceToolRefusal, workerToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
@@ -71,8 +72,9 @@ export function agyHookDecision(input, { env = process.env, now = Date.now() } =
     return null;
   }
   if (AGY_EDIT_TOOLS.has(call?.name) && (isLeadAgent({}, env) || isWorkerAgent({}, env))) {
-    const check = isWorkerAgent({}, env) ? workerToolRefusal : sourceToolRefusal;
-    const reason = check(call, input.cwd, env);
+    const worker = isWorkerAgent({}, env);
+    const reason = (worker ? workerToolRefusal : sourceToolRefusal)(call, input.cwd, env)
+      ?? (worker ? writeGuardRefusal(call, { cwd: input.cwd || process.cwd(), env }) : null);
     return reason ? { decision: 'deny', reason } : null;
   }
   if (!AGY_COMMAND_TOOLS.has(call?.name)) return null;

@@ -66,7 +66,8 @@ test("pure: a worker's sleep 45 / poll loop is denied with the R6 text; echo, ot
   assert.match(d.hookSpecificOutput.permissionDecisionReason, /R6.*limit 30s/);
   assert.match(codexHookDecision(payload("while true; do sleep 5; done"), { env: w }).hookSpecificOutput.permissionDecisionReason, /poll loop/);
   assert.equal(codexHookDecision(payload("echo ok"), { env: w }), null);
-  assert.equal(codexHookDecision(payload("sleep 45", "apply_patch"), { env: w }), null);
+  assert.equal(codexHookDecision(payload("*** Begin Patch\n*** Update File: /tmp/codex-note.txt\n+sleep 45\n*** End Patch", "apply_patch"), { env: w }), null);
+  assert.match(codexHookDecision(payload("sleep 45", "apply_patch"), { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "", /no target path could be verified/);
   assert.equal(codexHookDecision(payload("sleep 45"), { env: { VS_ROLE: "lead" } }), null);
   assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: {} }, { env: w }), null);
 });
@@ -190,6 +191,32 @@ test("L1: an argv-array command is joined and judged; any other non-string warns
   assert.match(warned[1], /non-strings/);
   assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: {} }, { env: w, warn }), null);
   assert.equal(warned.length, 2, "a missing command is not a malformed one");
+});
+
+test("Solid652 H2: argv-array command preserves shell -c script boundaries", () => {
+  const vsDir = join(base.HOME, ".vibesquad");
+  mkdirSync(vsDir, { recursive: true });
+  const w = { ...base, VS_ROLE: "worker", TMPDIR: "/tmp" };
+  const bashArgv = ["bash", "-c", 'mktemp -d "$HOME/.vibesquad/x.XXXXXX"'];
+  const shArgv = ["sh", "-c", 'cd /tmp && mktemp -d "$HOME/.vibesquad/x.XXXXXX"'];
+  const loginArgv = ["bash", "-lc", "mktemp -d ~/.vibesquad/x.XXXXXX"];
+  const nestedQuoteArgv = ["bash", "-c", `mktemp -d '${join(vsDir, "x.XXXXXX")}'`];
+
+  assert.equal(codexCommandText({ tool_input: { command: bashArgv } }), `bash -c 'mktemp -d "$HOME/.vibesquad/x.XXXXXX"'`);
+  for (const cmd of [bashArgv, shArgv, loginArgv, nestedQuoteArgv]) {
+    assert.match(
+      codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: cmd } }, { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "",
+      /VibeSquad internal state/,
+      JSON.stringify(cmd),
+    );
+  }
+  // Safe multiword -c scripts remain allowed, and R6 inside -c still fires
+  assert.equal(codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "mktemp -d /tmp/codex-ok.XXXXXX"] } }, { env: w }), null);
+  assert.equal(codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "cd /tmp && mktemp -d ok.XXXXXX"] } }, { env: w }), null);
+  assert.match(
+    codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "sleep 45"] } }, { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "",
+    /R6/,
+  );
 });
 
 test("M1: node missing -> the injected hook command exits 127 with no stdout (codex runs past a failed hook: live 12-12)", { skip: POSIX_ONLY }, () => {
@@ -337,6 +364,32 @@ test("adapter startup canary queries the installed hook and refuses to open a se
       assert.deepEqual(methods, ["initialize", "_codex/hooks/list"]);
     }
   }
+});
+
+test("idea-2049: worker native write/edit hooks refuse ~/.vibesquad internal state and allow ordinary/managed paths", () => {
+  const vsDir = join(base.HOME, ".vibesquad");
+  mkdirSync(vsDir, { recursive: true });
+  const vsState = join(vsDir, "server.json");
+  const scratchNote = join(vsDir, "scratch", "P", "u", "note.md");
+  const workerEnv = { ...base, VS_ROLE: "worker" };
+  const leadEnv = { ...base, VS_ROLE: "lead" };
+  const edit = (tool_name, tool_input, env = workerEnv) =>
+    codexHookDecision({ cwd: root, tool_name, tool_input }, { env });
+
+  assert.match(edit("Write", { file_path: vsState })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.match(edit("edit_file", { path: "~/.vibesquad/runner/runner.json" })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.match(edit("apply_patch", { patch: "*** Begin Patch\n*** Update File: ~/.vibesquad/server.json\n@@\n*** End Patch" })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+
+  assert.equal(edit("Write", { file_path: "/tmp/codex-ordinary.txt" }), null);
+  assert.equal(edit("Write", { file_path: scratchNote }), null);
+  assert.equal(edit("Write", { file_path: vsState }, leadEnv), null);
+
+  // Solid602 H1: codex shell hook shares state-only mktemp -d check via acpGateRefusal
+  const shell = (command, env = workerEnv) =>
+    codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command } }, { env: { ...env, TMPDIR: "/tmp" } });
+  assert.match(shell("mktemp -d ~/.vibesquad/codex-state.XXXXXX")?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.equal(shell("mktemp -d /tmp/codex-ok.XXXXXX"), null);
+  assert.equal(shell("mktemp -d ~/.vibesquad/codex-lead.XXXXXX", leadEnv), null);
 });
 
 test("isolated trust probe rejects and cleans up when spawn emits error without close", { timeout: 2_000 }, async () => {
