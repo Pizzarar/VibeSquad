@@ -2691,6 +2691,51 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   }
 }
 
+/* Short desktop window: release nested box scrollers so .floor-body is the only scroller. */
+/* Keep 520px height using nested scroll per floor-view-browser's 1280x520 contract. */
+@media (max-height: 519px) {
+  @container floor-win (min-width: 761px) {
+    .floor-work,
+    .floor-work.is-quiet,
+    .floor-work.is-solo-work {
+      flex: 0 0 auto;
+      height: auto;
+      overflow: visible;
+    }
+    .floor-work-col {
+      height: auto;
+      overflow: visible;
+    }
+    .floor-moving,
+    .floor-moving.is-solo-left-share,
+    .floor-next,
+    .floor-next.is-quiet-full,
+    .floor-done {
+      flex: 0 0 auto !important;
+      max-height: none !important;
+      overflow: visible;
+    }
+    .floor-scroll-box-wrap {
+      flex: 0 0 auto;
+    }
+    .floor-stations-box,
+    .floor-next-box,
+    .floor-done-box {
+      flex: 0 0 auto;
+      max-height: none;
+      overflow: visible;
+    }
+    .floor-scroll-box-wrap.has-more-cue > .floor-stations-box,
+    .floor-scroll-box-wrap.has-more-cue > .floor-next-box,
+    .floor-scroll-box-wrap.has-more-cue > .floor-done-box {
+      border-bottom: 2px solid var(--fl-line);
+    }
+    .floor-scroll-more-cue {
+      display: none;
+    }
+  }
+}
+
 /* =========================
    4K / LARGE DESKTOP POLISH
    ========================= */

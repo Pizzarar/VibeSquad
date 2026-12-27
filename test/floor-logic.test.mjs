@@ -6023,17 +6023,30 @@ test("Floor followup M1/M2: running worker uses only its own message; stopped ro
     }),
     "Checking the layout.",
   );
-  // Newest checkpoint sanitizes to nothing -> null (never falls back to older checkpoint or nextAction).
+  // Newest checkpoint sanitizes to nothing -> falls through to row.next (never to an older checkpoint).
+  // (Two sentences ensure featureTimelineLogic puts nextAction into row.next rather than treating it as a short title.)
   assert.equal(
     runStoppedRow({
       id: "newest-empty",
-      nextAction: "Older fallback next sentence.",
+      nextAction: "Older fallback next sentence. Then check the layout again.",
       checkpoints: [
         { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Older readable checkpoint." },
         { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "```js\nconst rawCode = buildFloorModel\n```" },
       ],
     }),
-    null,
+    "Older fallback next sentence. Then check the layout again.",
+  );
+  // Newest checkpoint is bare status word `idle` -> falls through to row.next (never to an older checkpoint).
+  assert.equal(
+    runStoppedRow({
+      id: "newest-idle",
+      nextAction: "Check the layout. Then retry the scroll test.",
+      checkpoints: [
+        { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Older readable checkpoint." },
+        { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "idle" },
+      ],
+    }),
+    "Check the layout. Then retry the scroll test.",
   );
   // No checkpoints -> falls back to sanitized row.next.
   // (Note: featureTimelineLogic.ts:305 flattens raw work.nextAction before it reaches row.next;

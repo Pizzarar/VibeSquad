@@ -1457,7 +1457,8 @@ function lastMeaningfulLineForRow(
     }
   }
   if (bestSummary !== null) {
-    return cleanDoingText(bestSummary, avoidTitles);
+    const cleaned = cleanDoingText(bestSummary, avoidTitles);
+    if (cleaned) return cleaned;
   }
   return cleanDoingText(row.next, avoidTitles);
 }
