@@ -1493,7 +1493,6 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.reason || req.urgentReason) lines.push(`  reason: ${req.reason || req.urgentReason}`);
   if (req.mode === "server-only") lines.push("  mode: server-only (zero-drain fast path; runner stays live, no lead drain asks)");
   else if (req.mode === "full" && req.modeReason) lines.push(`  mode: full (${req.modeReason})`);
-  else if (!req.mode && req.modeReason) lines.push(`  mode: pending (${req.modeReason})`);
   else if (!req.mode && req.forceFull) lines.push("  mode: full (--force-full)");
   if (req.next) lines.push(`  next: ${req.next.id} (${req.next.state}, tip ${req.next.tip}, needs ${req.next.needs || "none"})`);
   if (req.promotedAt) lines.push(`  promoted from ${req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `the ${req.windowAt} window`} at ${req.promotedAt}`);
@@ -1578,7 +1577,6 @@ export function evaluateServerOnlyEligibility({
   req,
   syncResult = null,
   runnerHealth = null,
-  runnerState = null,
   stamp = null,
   runtimeDir = null,
   platform = process.platform,
@@ -1588,9 +1586,6 @@ export function evaluateServerOnlyEligibility({
   if (req?.forceFull === true) return { eligible: false, reason: "force-full requested" };
   if (platform === "win32") return { eligible: false, reason: "win32 platform requires full restart" };
   if (needsRunnerRestart(req?.needs)) return { eligible: false, reason: "request explicitly needs runner-restart" };
-  if (!runnerHealth && (runnerState?.alive || runnerState?.present)) {
-    return { eligible: false, defer: true, reason: "live runner /health timed out" };
-  }
   const bootCommit = typeof runnerHealth?.bootCommit === "string" ? runnerHealth.bootCommit.trim() : "";
   if (!bootCommit || !HEX_SHA_RE.test(bootCommit)) {
     return { eligible: false, reason: "runner /health missing valid bootCommit" };
@@ -2128,58 +2123,6 @@ export function createRestartRequestLoop({
     await releaseDrain();
   }
 
-  /** idea-4004: abort a request when a live/present runner keeps failing /health during server-only mode classification (never promote to full). */
-  async function abortOnHealthTimeout(req, rs, defers, asleep, leads) {
-    const pid = Number.isInteger(rs?.pid) && rs.pid > 0
-      ? rs.pid
-      : (Number.isInteger(rs?.lockPid) && rs.lockPid > 0 ? rs.lockPid : null);
-    const state = rs?.state ?? "unknown";
-    const abortReason = `server-only mode check refused: live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`;
-    const ny = fitLog(`restart-request ${req.id} refused (runner /health timeout): live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`, LOG_MAX);
-    let aborted = false;
-    let closeActions = [];
-    let reqRequesters = [];
-    await mutateAsync(home, (doc) => {
-      if (doc.current?.id !== req.id || TERMINAL.has(doc.current.state)) return;
-      aborted = true;
-      const nowMs = now();
-      const at = iso(nowMs);
-      reqRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
-      const fin = finishRequest(doc, doc.current, {
-        state: "aborted",
-        reason: abortReason,
-        result: { file: null, ok: false, refused: true, finishedAt: at },
-      }, { now: nowMs, actions: [], asleep, leads, requester: false }); // requesters get the needs-you below
-      closeActions = fin.actions;
-    });
-    if (!aborted) return;
-    log(`restart-request ${req.id}: ${abortReason}`);
-    const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-    if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
-    const closeSent = new Set();
-    for (const whoRaw of reqRequesters) {
-      const who = String(whoRaw ?? "");
-      if (!who || who === "owner" || closeSent.has(who)) continue;
-      closeSent.add(who);
-      const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-      if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
-    }
-    for (const ca of closeActions) {
-      if (ca.kind === "send") {
-        if (!ca.resolved) {
-          const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
-          if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
-          ca.leadId = to;
-        }
-        if (closeSent.has(ca.leadId)) continue;
-        closeSent.add(ca.leadId);
-      }
-      const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-      if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
-    }
-    await releaseDrain();
-  }
-
   /** idea-871: the id a notice for asked lead `id` goes to: itself while it is a current lead; else its lane's current lead; else itself (no lead at all: today's behaviour). */
   async function currentLeadFor(id, asked) {
     try {
@@ -2261,42 +2204,72 @@ export function createRestartRequestLoop({
             if (rs && !rs.present && rs.state === "absent") {
               preDisqualify = "runner is not running (absent)";
             } else {
-              const defers = Number(cur.healthTimeoutDefers) || 0;
-              const deadlineMs = Date.parse(cur.deadline ?? "");
-              const canDefer = defers < MAX_HEALTH_TIMEOUT_DEFERS
-                && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
               const pid = Number.isInteger(rs?.pid) && rs.pid > 0
                 ? rs.pid
                 : (Number.isInteger(rs?.lockPid) && rs.lockPid > 0 ? rs.lockPid : null);
               const state = rs?.state ?? "unknown";
-              if (canDefer) {
-                const nextDefers = defers + 1;
-                let didDefer = false;
-                await mutateAsync(home, (doc) => {
-                  if (!doc.current || doc.current.id !== cur.id || doc.current.mode || TERMINAL.has(doc.current.state)) return;
-                  didDefer = true;
-                  doc.current.healthTimeoutDefers = nextDefers;
-                  doc.current.modeReason = "deferred: live runner /health timed out";
-                  event(doc.current, iso(now()), `mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${nextDefers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
-                });
-                if (didDefer) {
-                  log(`restart-request ${cur.id}: mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${nextDefers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
-                  return { state: cur.state, actions: [], deferred: "runner-health-timeout" };
+              let outcome = null;
+              await mutateAsync(home, (doc) => {
+                const dcur = doc.current;
+                if (!dcur || dcur.id !== cur.id || TERMINAL.has(dcur.state) || dcur.mode
+                  || dcur.forceFull === true || needsRunnerRestart(dcur.needs)) {
+                  outcome = { kind: "skip", state: dcur?.state ?? null };
+                  return;
                 }
-                return { state: cur.state, actions: [] };
+                const nowMs = now();
+                const defers = Number(dcur.healthTimeoutDefers) || 0;
+                const deadlineMs = Date.parse(dcur.deadline ?? "");
+                if (defers < MAX_HEALTH_TIMEOUT_DEFERS && (!Number.isFinite(deadlineMs) || nowMs < deadlineMs)) {
+                  const nextDefers = defers + 1;
+                  dcur.healthTimeoutDefers = nextDefers;
+                  event(dcur, iso(nowMs), `mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${nextDefers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
+                  outcome = { kind: "defer", id: dcur.id, state: dcur.state, defers: nextDefers };
+                  return;
+                }
+                const abortReason = `server-only mode check refused: live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`;
+                const ny = fitLog(`restart-request ${dcur.id} refused (runner /health timeout): live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`, LOG_MAX);
+                const fin = finishRequest(doc, dcur, {
+                  state: "aborted",
+                  reason: abortReason,
+                  result: { file: null, ok: false, refused: true, finishedAt: iso(nowMs) },
+                }, { now: nowMs, actions: [], asleep, leads: null, requesterWatched: (final) => requesterWatch(final) });
+                outcome = {
+                  kind: "abort",
+                  req: { id: dcur.id, team: dcur.team, lane: dcur.lane, asked: dcur.asked },
+                  abortReason,
+                  ny,
+                  closeActions: fin.actions,
+                };
+              });
+              if (outcome?.kind === "defer") {
+                log(`restart-request ${outcome.id}: mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${outcome.defers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
+                return { state: outcome.state, actions: [], deferred: "runner-health-timeout" };
               }
-              await abortOnHealthTimeout(cur, rs, defers, asleep, null);
-              return { state: "aborted", actions: [] };
+              if (outcome?.kind === "abort") {
+                const { req: abortedReq, abortReason, ny, closeActions } = outcome;
+                log(`restart-request ${abortedReq.id}: ${abortReason}`);
+                const nr = await runVs(["log", "needs-you", ny, ...(abortedReq.team && abortedReq.lane ? ["--team", abortedReq.team, "--lane", abortedReq.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+                if (!nr?.ok) log(`restart-request ${abortedReq.id}: needs-you log failed: ${nr?.error}`);
+                const closeSent = new Set();
+                for (const ca of closeActions) {
+                  if (ca.kind === "send") {
+                    if (!ca.resolved) {
+                      const to = await currentLeadFor(ca.leadId, abortedReq.asked?.[ca.leadId]);
+                      if (to !== ca.leadId) log(`restart-request ${abortedReq.id}: notice for ${ca.leadId} routed to current lead ${to}`);
+                      ca.leadId = to;
+                    }
+                    if (closeSent.has(ca.leadId)) continue;
+                    closeSent.add(ca.leadId);
+                  }
+                  const cr = await runVs(ca.kind === "log" ? logArgs(abortedReq, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+                  if (!cr?.ok) log(`restart-request ${abortedReq.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
+                }
+                await releaseDrain();
+                return { state: "aborted", actions: [] };
+              }
+              return { state: outcome?.state ?? null, actions: [] };
             }
           } else {
-            if (cur.healthTimeoutDefers !== undefined || cur.modeReason === "deferred: live runner /health timed out") {
-              await mutateAsync(home, (doc) => {
-                if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
-                delete doc.current.healthTimeoutDefers;
-                if (doc.current.modeReason === "deferred: live runner /health timed out") delete doc.current.modeReason;
-                cur = doc.current;
-              });
-            }
             const bc = typeof health?.bootCommit === "string" ? health.bootCommit.trim() : "";
             if (!bc || !HEX_SHA_RE.test(bc)) preDisqualify = "runner /health missing valid bootCommit";
           }

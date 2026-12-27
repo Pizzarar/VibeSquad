@@ -4,7 +4,7 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,10 +12,10 @@ import { restartRuntime, GUARD_OUTCOME_PREFIX } from "../scripts/restart-runtime
 import {
   createRestartRequest,
   createRestartRequestLoop,
-  evaluateServerOnlyEligibility,
   formatRequestStatus,
   MAX_HEALTH_TIMEOUT_DEFERS,
   readRestartRequest,
+  requestPath,
 } from "../server/restart-request.mjs";
 
 const tmpDirs = [];
@@ -147,10 +147,11 @@ async function createHelperWorld({
     procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: outDir } : null),
     procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
     listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
-    httpCall: async (url) => {
+    httpCall: async (url, reqOpts) => {
       if (url.includes(`:${w.runnerPort}/health`)) {
         w.healthAttempts += 1;
         if (healthMode === "timeout") {
+          if (Number.isFinite(reqOpts?.timeoutMs)) w.nowMs += reqOpts.timeoutMs;
           const err = new Error("request timed out");
           err.code = "ETIMEDOUT";
           throw err;
@@ -227,7 +228,7 @@ async function createHelperWorld({
   };
 }
 
-// (a) Live runner, /health times out, server-only -> helper retries then refuses; no promotion, runner not stopped.
+// (a) Live runner, /health times out, server-only -> helper refuses after one detectRunner round; no promotion, runner not stopped.
 test("(a) server-only refuses without promoting or stopping when live runner /health times out", async () => {
   const { w, run, close: stop } = await createHelperWorld({
     runnerAlive: true,
@@ -244,11 +245,12 @@ test("(a) server-only refuses without promoting or stopping when live runner /he
     assert.ok(!w.termCalls.includes(w.runnerPid), "must not SIGTERM live runner");
     assert.ok(!w.killCalls.includes(w.runnerPid), "must not SIGKILL live runner");
     assert.ok(w.alive.has(w.runnerPid), "live runner must remain running");
-    assert.ok(w.healthAttempts >= 5, `expected bounded /health retries, got ${w.healthAttempts}`);
+    assert.equal(w.healthAttempts, 3, `expected exactly one detectRunner round (3 probes), got ${w.healthAttempts}`);
+    assert.ok(w.nowMs - T0 < 30_000, `expected refusal within 30s fake clock, got ${w.nowMs - T0}ms`);
     assert.match(res.errors.join("\n"), /did not answer \/health.*not promoted to full/i);
     assert.ok(res.runnerHealthTimeout && res.runnerHealthTimeout.pid === w.runnerPid);
-    assert.deepEqual(res.runnerHealthTimeout.outcomes, ["ETIMEDOUT"]);
-    assert.equal(res.runnerHealthTimeout.attempts, 5);
+    assert.deepEqual(res.runnerHealthTimeout.outcomes, ["ETIMEDOUT", "ETIMEDOUT", "ETIMEDOUT"]);
+    assert.equal(res.runnerHealthTimeout.attempts, 3);
     const guardLine = w.logs.find((l) => l.includes(GUARD_OUTCOME_PREFIX));
     assert.ok(guardLine && guardLine.includes("runner-health-timeout"), "guard outcome must report runner-health-timeout");
   } finally {
@@ -353,18 +355,6 @@ const timeoutHealth = async () => {
 
 // (d) Coordinator: defers (counter 1..4, never past deadline), then aborts; mode never "full".
 test("(d) coordinator defers 1..4 (and never past deadline), then aborts without setting mode: full", async () => {
-  // Pure eligibility helper check
-  const elig = evaluateServerOnlyEligibility({
-    req: { id: "req-1", tip: TARGET_SHA.slice(0, 7), needs: "server-restart" },
-    runnerHealth: null,
-    runnerState: { alive: true, present: true, state: "running", pid: 5001 },
-    stamp: { commit: TARGET_SHA },
-    platform: "linux",
-  });
-  assert.equal(elig.eligible, false);
-  assert.equal(elig.defer, true);
-  assert.match(elig.reason, /timed out/i);
-
   // Full 1..4 defer cycle then abort
   assert.equal(MAX_HEALTH_TIMEOUT_DEFERS, 4);
   const w = createCoordWorld({ deadlineMin: 15, healthFn: timeoutHealth });
@@ -373,8 +363,9 @@ test("(d) coordinator defers 1..4 (and never past deadline), then aborts without
     assert.equal(r.deferred, "runner-health-timeout");
     const req = readRestartRequest(w.home);
     assert.equal(req.mode, undefined, `tick ${i}: must never set mode: full`);
+    assert.equal(req.modeReason, undefined, `tick ${i}: must not write modeReason on deferral`);
     assert.equal(req.healthTimeoutDefers, i);
-    assert.match(formatRequestStatus(req, w.nowMs), /mode: pending \(deferred: live runner \/health timed out\)/);
+    assert.doesNotMatch(formatRequestStatus(req, w.nowMs), /mode:\s*pending/i);
     assert.equal(w.drainSetCalls.length, 0);
     assert.equal(w.fireCalls.length, 0);
     w.nowMs += 15_000;
@@ -385,8 +376,10 @@ test("(d) coordinator defers 1..4 (and never past deadline), then aborts without
   const aborted = readRestartRequest(w.home);
   assert.equal(aborted.state, "aborted");
   assert.equal(aborted.mode, undefined, "must never set mode: full on retry exhaustion");
+  assert.equal(aborted.modeReason, undefined, "must not leave modeReason on aborted request");
   assert.equal(aborted.healthTimeoutDefers, MAX_HEALTH_TIMEOUT_DEFERS);
   assert.match(aborted.abortReason ?? "", /did not answer \/health.*not promoted to full/i);
+  assert.doesNotMatch(formatRequestStatus(aborted, w.nowMs), /pending/i, "aborted status must not show pending");
   assert.equal(w.drainSetCalls.length, 0);
   assert.equal(w.fireCalls.length, 0);
 
@@ -439,8 +432,8 @@ test("(e) abort notice reaches requester and Hub (needs-you + restart-feedback),
   assert.equal(w.vsCalls.filter((c) => c[0] === "send" && c[1] === "rn-lead").length, 1);
 });
 
-// (f) /health recovers on tick 3 -> stays server-only, healthTimeoutDefers cleared.
-test("(f) /health recovers on tick 3 -> stays server-only and clears healthTimeoutDefers", async () => {
+// (f) /health recovers on tick 3 -> stays server-only.
+test("(f) /health recovers on tick 3 -> stays server-only", async () => {
   let calls = 0;
   const w = createCoordWorld({
     deadlineMin: 15,
@@ -464,7 +457,6 @@ test("(f) /health recovers on tick 3 -> stays server-only and clears healthTimeo
   await w.loop.tick();
   const req = readRestartRequest(w.home);
   assert.equal(req.mode, "server-only");
-  assert.equal(req.healthTimeoutDefers, undefined, "healthTimeoutDefers must be cleared on recovery");
   assert.equal(req.modeReason, "runner unchanged");
   assert.equal(w.fireCalls.length, 1, "should proceed to fire server-only after recovery");
   assert.equal(w.drainSetCalls.length, 0);
@@ -513,5 +505,194 @@ test("(g) second request after abort starts clean with no leftover healthTimeout
   await w.loop.tick();
   const doneReq = readRestartRequest(w.home);
   assert.equal(doneReq.mode, "server-only");
-  assert.equal(doneReq.healthTimeoutDefers, undefined);
+});
+
+function patchRequestDoc(home, fn) {
+  const file = requestPath(home);
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  fn(doc);
+  writeFileSync(file, JSON.stringify(doc, null, 2));
+}
+
+function writeWatches(home, sets) {
+  writeFileSync(path.join(home, "watches.json"), JSON.stringify({ version: 1, sets }));
+}
+
+// (h) M1: refusal happens after exactly one detectRunner round and total fake-clock time stays under 30 s.
+test("(h) M1: refusal after exactly one detectRunner round and < 30s fake clock with all probes timing out", async () => {
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+  });
+  try {
+    const startMs = w.nowMs;
+    const res = await run({ serverOnly: true });
+    const elapsedMs = w.nowMs - startMs;
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "server-only");
+    assert.equal(w.healthAttempts, 3, "must run exactly one detectRunner round (3 probes)");
+    assert.equal(res.runnerHealthTimeout?.attempts, 3, "attempts must equal recorded probe outcomes");
+    assert.equal(elapsedMs, 16_000, `expected 3000+1000+5000+2000+5000=16000ms, got ${elapsedMs}ms`);
+    assert.ok(elapsedMs < 30_000, `expected elapsed < 30000ms, got ${elapsedMs}ms`);
+  } finally {
+    await stop();
+  }
+});
+
+// (i) M2: --force-full folded in during the last probe -> not aborted, next tick goes full.
+test("(i) M2: --force-full folded in during the last probe -> not aborted, next tick goes full", async () => {
+  let mutated = false;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: timeoutHealth,
+    runnerStateFn: async () => {
+      if (!mutated) {
+        mutated = true;
+        patchRequestDoc(w.home, (doc) => { doc.current.forceFull = true; });
+      }
+      return { alive: true, present: true, state: "running", pid: 5001 };
+    },
+  });
+  patchRequestDoc(w.home, (doc) => { doc.current.healthTimeoutDefers = MAX_HEALTH_TIMEOUT_DEFERS; });
+
+  const r1 = await w.loop.tick();
+  assert.notEqual(r1.state, "aborted", "must not abort when forceFull was folded in during probe");
+  assert.equal(r1.deferred, undefined);
+  const after1 = readRestartRequest(w.home);
+  assert.equal(after1.state, "requested");
+  assert.equal(after1.mode, undefined);
+  assert.equal(w.vsCalls.length, 0, "must emit no abort notices");
+  assert.equal(w.drainClearCalls.length, 0, "must not release drain");
+
+  const r2 = await w.loop.tick();
+  assert.notEqual(r2.state, "aborted");
+  const after2 = readRestartRequest(w.home);
+  assert.equal(after2.mode, "full");
+  assert.equal(after2.modeReason, "force-full requested");
+});
+
+// (j) M2: deadline shortened during a probe -> no deferral past it; extended -> no early abort.
+test("(j) M2: deadline shortened during probe aborts; deadline extended during probe defers", async () => {
+  // Shortened during probe -> no deferral past deadline
+  const ws = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: timeoutHealth,
+    runnerStateFn: async () => {
+      patchRequestDoc(ws.home, (doc) => {
+        doc.current.deadline = new Date(ws.nowMs).toISOString();
+      });
+      return { alive: true, present: true, state: "running", pid: 5001 };
+    },
+  });
+  const rs = await ws.loop.tick();
+  assert.equal(rs.state, "aborted", "must not defer past shortened deadline");
+  assert.equal(readRestartRequest(ws.home).state, "aborted");
+  assert.equal(readRestartRequest(ws.home).healthTimeoutDefers, undefined);
+
+  // Extended during probe -> no early abort
+  const we = createCoordWorld({
+    deadlineMin: 1,
+    healthFn: timeoutHealth,
+    runnerStateFn: async () => {
+      patchRequestDoc(we.home, (doc) => {
+        doc.current.deadline = new Date(we.nowMs + 10 * 60_000).toISOString();
+      });
+      return { alive: true, present: true, state: "running", pid: 5001 };
+    },
+  });
+  we.nowMs += 60_000; // past original 1-min deadline
+  const re = await we.loop.tick();
+  assert.equal(re.deferred, "runner-health-timeout", "must defer when deadline was extended during probe");
+  assert.equal(readRestartRequest(we.home).state, "requested");
+  assert.equal(readRestartRequest(we.home).healthTimeoutDefers, 1);
+  assert.equal(we.vsCalls.length, 0);
+});
+
+// (k) M2: request cancelled and replaced during a probe -> replacement untouched and tick does not return "aborted".
+test("(k) M2: request cancelled and replaced during probe -> replacement untouched and tick does not return aborted", async () => {
+  let req2 = null;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: timeoutHealth,
+    runnerStateFn: async () => {
+      if (!req2) {
+        patchRequestDoc(w.home, (doc) => {
+          doc.current.state = "aborted";
+          doc.current.abortedAt = new Date(w.nowMs).toISOString();
+          doc.current.abortReason = "cancelled by owner";
+          doc.current.notifiedAt = new Date(w.nowMs).toISOString();
+        });
+        req2 = createRestartRequest(w.home, {
+          tip: TARGET_SHA.slice(0, 7),
+          needs: "server-restart",
+          requestedBy: "rn-lead",
+          team: "vibesquad",
+          lane: "bug-chaser",
+          deadlineMin: 15,
+          now: w.nowMs,
+        });
+      }
+      return { alive: true, present: true, state: "running", pid: 5001 };
+    },
+  });
+  patchRequestDoc(w.home, (doc) => { doc.current.healthTimeoutDefers = MAX_HEALTH_TIMEOUT_DEFERS; });
+
+  const r = await w.loop.tick();
+  assert.notEqual(r.state, "aborted", "tick must not report aborted for a replaced request");
+  assert.equal(r.state, req2.state);
+  const current = readRestartRequest(w.home);
+  assert.equal(current.id, req2.id);
+  assert.equal(current.state, "requested");
+  assert.equal(current.healthTimeoutDefers, undefined);
+  assert.equal(w.vsCalls.length, 0, "must emit no notices for the cancelled/replaced request");
+  assert.equal(w.drainClearCalls.length, 0);
+});
+
+// (l) L1: requester with bound watch gets 0 direct sends (watch delivers request-aborted); unwatched gets 1 direct send.
+test("(l) L1: watched requester gets no direct notice (one via watch); unwatched gets exactly one", async () => {
+  // Watched requester (bound to this request id in watches.json)
+  const ww = createCoordWorld({ deadlineMin: 15, healthFn: timeoutHealth });
+  const reqW = readRestartRequest(ww.home);
+  writeWatches(ww.home, [{
+    id: "ws-bound-1",
+    owner: "rn-lead",
+    team: "vibesquad",
+    lane: "bug-chaser",
+    createdAt: new Date(T0).toISOString(),
+    stallMin: 15,
+    items: [{ kind: "restart", ref: "", request: reqW.id, state: "waiting", since: new Date(T0).toISOString() }],
+    pings: [],
+  }]);
+  patchRequestDoc(ww.home, (doc) => { doc.current.healthTimeoutDefers = MAX_HEALTH_TIMEOUT_DEFERS; });
+  const rw = await ww.loop.tick();
+  assert.equal(rw.state, "aborted");
+  assert.equal(ww.vsCalls.filter((c) => c[0] === "send" && c[1] === "rn-lead").length, 0, "watched requester must not get a duplicate direct send");
+  assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1, "Hub still gets one needs-you log");
+  assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "restart-feedback").length, 1, "restart-feedback still logged");
+
+  // Unwatched requester
+  const wu = createCoordWorld({ deadlineMin: 15, healthFn: timeoutHealth });
+  patchRequestDoc(wu.home, (doc) => { doc.current.healthTimeoutDefers = MAX_HEALTH_TIMEOUT_DEFERS; });
+  const ru = await wu.loop.tick();
+  assert.equal(ru.state, "aborted");
+  const directSends = wu.vsCalls.filter((c) => c[0] === "send" && c[1] === "rn-lead");
+  assert.equal(directSends.length, 1, "unwatched requester must get exactly one direct notice");
+  assert.match(directSends[0][2], /not promoted to full/i);
+  assert.ok(directSends[0].includes("--server-ping"));
+  assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1, "Hub still gets one needs-you log");
+  assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "restart-feedback").length, 1, "restart-feedback still logged");
+});
+
+// (m) L2: status of the aborted request shows no "pending".
+test("(m) L2: status of aborted request shows no 'pending'", async () => {
+  const w = createCoordWorld({ deadlineMin: 15, healthFn: timeoutHealth });
+  for (let i = 0; i < MAX_HEALTH_TIMEOUT_DEFERS; i++) {
+    await w.loop.tick();
+    w.nowMs += 15_000;
+  }
+  await w.loop.tick();
+  const aborted = readRestartRequest(w.home);
+  assert.equal(aborted.state, "aborted");
+  assert.equal(aborted.modeReason, undefined);
+  assert.doesNotMatch(formatRequestStatus(aborted, w.nowMs), /pending/i);
 });
