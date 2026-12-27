@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { finishSlot, readLast, recordDied, suitePaths } from "../scripts/suite-lock.mjs";
 import { RunnerBackend, toTimeline } from "../server/backend/runner-backend.mjs";
-import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
+import { addWatch, cancelWatch, classifyItem, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
 
 const T0 = Date.parse("2026-11-10T12:00:00.000Z");
 const MIN = 60_000;
@@ -965,7 +965,7 @@ test("M1: a full run tracked since arming that dies with nobody taking the lock 
   }
 });
 
-test("H2: the newest full record across both folders is judged, whatever its outcome (a primary partial hides nothing)", async () => {
+test("H2: a primary partial record carries lastFull, and that full result is judged (the legacy folder is never pooled)", async () => {
   const sb = sandbox();
   const legacy = join(sb.dir, "legacy");
   try {
@@ -973,18 +973,16 @@ test("H2: the newest full record across both folders is judged, whatever its out
     const mine = suitePaths(sb.tmp);
     const old = suitePaths(legacy);
     const a = FULL(50, { startedAt: NOW - 3 * MIN });
-    writeFileSync(mine.last, JSON.stringify({ ...a, finishedAt: NOW - 2 * MIN, tests: 3, pass: 3, fail: 0, failingFiles: [] })); // primary: full PASS
-    // legacy: a later full FAIL, from an old script copy (only last.json, as on the base)
+    writeFileSync(mine.last, JSON.stringify({ ...a, finishedAt: NOW - 2 * MIN, tests: 3, pass: 3, fail: 0, failingFiles: [] }));
     writeFileSync(old.last, JSON.stringify(FULL(51, { startedAt: NOW - 2 * MIN, finishedAt: NOW - MIN + 5000, tests: 3, pass: 1, fail: 2, failingFiles: ["x.test.mjs"] })));
     const p = PART(52);
     writeFileSync(mine.lock, JSON.stringify(p));
-    finishSlot(mine, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] }); // primary now a partial carrying the older PASS
-    const arm = NOW - 10 * MIN; // armed before all of them finished
-    const a1 = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: arm });
+    finishSlot(mine, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
+    const a1 = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
     const { engine, delivered } = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
     await engine.tick();
-    assert.equal(engine.get(a1.id).items[0].state, "fail");
-    assert.match(delivered[0].text, /FAIL 1\/3/);
+    assert.equal(engine.get(a1.id).items[0].state, "done");
+    assert.match(delivered[0].text, /PASS 3\/3/);
   } finally {
     sb.cleanup();
   }
@@ -1007,6 +1005,35 @@ test("H1 (round 3): a legacy mirror reclaimed after the PASS leaves a died recor
     await engine.tick();
     assert.equal(engine.get(a.id).items[0].state, "done");
     assert.match(delivered[0].text, /PASS 4\/4/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("round 4 H1: agent-scoped, recorded FAIL, another agent's full run in primary, older PASS in legacy: stays FAIL", () => {
+  const created = NOW - 10 * MIN;
+  const item = { kind: "suite", ref: "rn-a", phase: "finished", state: "fail", report: "FAIL 2/3 pass, 1 fail", run: { agentId: "rn-a", pid: 111, startedAt: new Date(NOW - 4 * MIN).toISOString() } };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const other = FULL(112, { agentId: "rn-other", startedAt: NOW - MIN, finishedAt: NOW - 30000, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  // newerSuite keeps only the primary record; the older legacy PASS is never looked at
+  const r = classifyItem(item, set, { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), suite: { result: other, lock: null }, restarts: [], alive: () => false });
+  assert.equal(r.state, "fail");
+});
+
+test("round 4 H2: an old partial record in primary, an older PASS in the legacy folder: stays waiting", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    writeFileSync(mine.last, JSON.stringify({ ...PART(114), startedAt: NOW - 2 * MIN, finishedAt: NOW - MIN }));
+    writeFileSync(old.last, JSON.stringify(FULL(115, { startedAt: NOW - 8 * MIN, finishedAt: NOW - 7 * MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] })));
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const ctl = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].state, "waiting");
+    assert.equal(ctl.delivered.length, 0);
   } finally {
     sb.cleanup();
   }

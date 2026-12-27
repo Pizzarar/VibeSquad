@@ -171,11 +171,6 @@ export function deliveredWatchFinals({ home } = {}) {
 const iso = (ms) => new Date(ms).toISOString();
 const timeOf = (v) => (typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN);
 
-/** idea-3088: every full-run record in the suite results of both dirs: each result that is full, plus each `lastFull` it carries. */
-export function fullSuiteRecords(...results) {
-  return results.flatMap((r) => [r, r?.lastFull]).filter((x) => x && typeof x === "object" && x.full === true);
-}
-
 /** idea-1644 cutover: per field, the record with the later startedAt (the primary dir on a tie or when neither has a time). */
 export function newerSuite(primary, legacy) {
   const pick = (a, b) => {
@@ -518,7 +513,7 @@ function isLostAgent(o) {
 
 /**
  * Classify one non-done item. ctx: { now, startedAt, agents: Map<id, obs>, reports: Map<id, [{type, ts, text}]> (counted
- * entries only), suite: {result, lock, fulls: [full-run records, newest judged]}, restarts: [{name, rec}], alive(pid) }.
+ * entries only), suite: {result, lock}, restarts: [{name, rec}], alive(pid) }.
  * Returns { phase, phaseSince?, state: waiting | done | fail | stalled, reason?, report? }.
  */
 export function classifyItem(item, set, ctx) {
@@ -602,25 +597,21 @@ export function classifyItem(item, set, ctx) {
 
   if (item.kind === "suite") {
     // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that finished or died after registration
-    // counts, whenever it started (idea-1402: armed just after the run began). The newest full record, whatever its outcome, is
-    // judged (idea-3088: ctx.suite.fulls gathers last.json and its `lastFull` from both dirs, so a partial record hides nothing).
+    // counts, whenever it started (idea-1402: armed just after the run began). The one record newerSuite picks, whatever its outcome, is
+    // judged (idea-3088: last.json's `lastFull` keeps the last full result readable behind a partial record).
     // A partial run is ignored: never done, never green.
     const anyRun = ANY_SUITE.has(item.ref.toLowerCase());
     const mine = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true;
     const sameRun = (a, b) => a.pid === b.pid && a.startedAt === b.startedAt;
-    const all = (ctx.suite?.fulls ?? []).filter(mine);
-    // A finished record beats a died record of the same run (a legacy mirror reclaimed after the PASS). A finished record counts
-    // if it finished after arming; a died one if its run started after arming or is the run this item already tracks (its death is
-    // reported). The newest by start is judged: full runs hold one slot, so start order is finish order (a same-millisecond tie
-    // cannot be told apart and reads as current).
-    const counts = all
-      .filter((x) => x.died !== true || !all.some((y) => y.died !== true && sameRun(x, y)))
-      .filter((x) => (x.died === true ? timeOf(x.startedAt) >= created || timeOf(item.phaseSince) === timeOf(x.startedAt) : timeOf(x.finishedAt) >= created));
-    const rec = counts.filter((x) => Number.isFinite(timeOf(x.startedAt))).reduce((a, b) => (!a || timeOf(b.startedAt) >= timeOf(a.startedAt) ? b : a), null);
+    // The one record newerSuite picked, if it is full, else the full run it carries as `lastFull` (idea-3088). A finished one counts
+    // if it finished after arming; a died one if its run started after arming or is the run this item already tracks.
+    const last = ctx.suite?.result;
+    const cand = [last, last?.lastFull].find(mine) ?? null;
+    const rec = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || timeOf(item.phaseSince) === timeOf(cand.startedAt) : timeOf(cand.finishedAt) >= created) ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
-    // already published its record. A newer live run never hides a result that landed after arming.
+    // already published its record.
     const lock = ctx.suite?.lock;
-    const liveLock = mine(lock) && !all.some((x) => sameRun(x, lock)) && (timeOf(lock.startedAt) >= created || timeOf(item.phaseSince) === timeOf(lock.startedAt) || ctx.alive(Number(lock.pid))) ? lock : null;
+    const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || timeOf(item.phaseSince) === timeOf(lock.startedAt) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
@@ -1491,11 +1482,6 @@ export function createWatchEngine({
     return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
   }
 
-  function readSuites(td) {
-    const [a, b] = [readSuite(td), legacyTmpdir ? readSuite(legacyTmpdir) : {}];
-    return { ...newerSuite(a, b), fulls: fullSuiteRecords(a.result, b.result) };
-  }
-
   function readRestarts() {
     return listRestartRecords(vsHome(home), { cache: restartCache })
       .map(({ name, rec }) => ({ name, rec }))
@@ -1603,7 +1589,7 @@ export function createWatchEngine({
       alive,
       // An unsafe lock dir (symlink, another user's, group/other-writable: checkTestLockDir) reads as no result and no lock,
       // so a forged last-run record never satisfies a suite item. Each dir (new, idea-1644 legacy) is checked on its own.
-      suite: kinds.has("suite") ? readSuites(td) : {},
+      suite: kinds.has("suite") ? newerSuite(readSuite(td), legacyTmpdir ? readSuite(legacyTmpdir) : {}) : {},
       restarts: kinds.has("restart") ? readRestarts() : [],
       restartRequests: kinds.has("restart") ? readRestartRequests() : [],
     };
