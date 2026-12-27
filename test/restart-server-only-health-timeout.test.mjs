@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { restartRuntime, GUARD_OUTCOME_PREFIX } from "../scripts/restart-runtime.mjs";
 import {
+  abortRestartRequest,
   createRestartRequest,
   createRestartRequestLoop,
   formatRequestStatus,
@@ -322,7 +323,9 @@ test("(c) explicit full restart is unchanged when runner /health times out", asy
 
 function createCoordWorld({
   deadlineMin = 15,
+  needs = "server-restart",
   healthFn,
+  syncFn = async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } }),
   runnerStateFn = async () => ({ alive: true, present: true, state: "running", pid: 5001 }),
   useDefaultRunnerState = false,
 } = {}) {
@@ -343,7 +346,7 @@ function createCoordWorld({
 
   createRestartRequest(home, {
     tip: TARGET_SHA.slice(0, 7),
-    needs: "server-restart",
+    needs,
     requestedBy: "rn-lead",
     team: "vibesquad",
     lane: "bug-chaser",
@@ -364,7 +367,7 @@ function createCoordWorld({
     ...(useDefaultRunnerState ? {} : { runnerState: runnerStateFn }),
     runnerCheck: () => ({ needed: false, failClosed: false, reason: "no runner files changed", changed: [], closureSize: 12 }),
     stampOf: () => ({ commit: TARGET_SHA }),
-    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } }),
+    sync: syncFn,
     runVs: async (args) => { w.vsCalls.push(args); return { ok: true, out: "" }; },
     fire: async (req) => { w.fireCalls.push(req); return { ok: true, out: "launched" }; },
     drain: {
@@ -1378,4 +1381,83 @@ test("r6: eligible server-only restart and plain full restart still behave as be
       await stop();
     }
   }
+});
+
+// idea-4011 (a): cancel during a succeeding runner health check must win — never overwrite aborted state, never launch, release drain.
+test("idea-4011 (a): cancel during a successful health probe after recovery -> stays aborted, no launch, drain released", async () => {
+  let calls = 0;
+  let cancelled = false;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("request timed out");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      // Cancel arrives while the recovering /health probe is succeeding.
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during recovery", now: w.nowMs });
+      cancelled = true;
+      return { ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] };
+    },
+  });
+
+  const t1 = await w.loop.tick();
+  assert.equal(t1.deferred, "runner-health-timeout");
+  assert.equal(readRestartRequest(w.home).healthTimeoutDefers, 1);
+
+  w.nowMs += 15_000;
+  const t2 = await w.loop.tick();
+  assert.equal(cancelled, true);
+  assert.equal(t2.state, "aborted", "tick must return aborted when cancel arrived during succeeding /health probe");
+  assert.equal(w.fireCalls.length, 0, "cancelled request must never launch");
+  assert.equal(w.drainClearCalls.length, 1, "drain must be released when cancelled during /health probe");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined, "cancelled request must not be overwritten with mode: server-only/full");
+  assert.match(after.abortReason ?? "", /aborted by owner: cancel during recovery/);
+});
+
+test("idea-4011 (a): cancel during sync inside server-only mode check -> stays aborted, no launch, drain released", async () => {
+  let syncCalls = 0;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    needs: "server-restart,build",
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    syncFn: async () => {
+      syncCalls += 1;
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during sync", now: w.nowMs });
+      return { ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } };
+    },
+  });
+
+  const r = await w.loop.tick();
+  assert.equal(syncCalls, 1);
+  assert.equal(r.state, "aborted");
+  assert.equal(w.fireCalls.length, 0, "cancelled request must never launch");
+  assert.equal(w.drainClearCalls.length, 1, "drain must be released");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined);
+  assert.equal(after.sync, undefined, "sync result must not be written onto cancelled request");
+  assert.match(after.abortReason ?? "", /aborted by owner: cancel during sync/);
+});
+
+test("idea-4011 (a): cancel during failing pre-disqualify health probe -> stays aborted, mode not overwritten", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => {
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during bad health", now: w.nowMs });
+      return { hash: "no-boot-commit" };
+    },
+  });
+
+  const r = await w.loop.tick();
+  assert.equal(r.state, "aborted");
+  assert.equal(w.fireCalls.length, 0);
+  assert.equal(w.drainClearCalls.length, 1);
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined, "mode must not be overwritten on an aborted request");
 });

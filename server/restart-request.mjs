@@ -2087,7 +2087,7 @@ export function createRestartRequestLoop({
     let closeActions = [];
     let syncRequesters = [];
     await mutateAsync(home, (doc) => {
-      if (doc.current?.id !== req.id) return;
+      if (!doc.current || doc.current.id !== req.id || TERMINAL.has(doc.current.state)) return;
       const nowMs = now();
       const at = iso(nowMs);
       const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(failed.reason ?? "unknown", 240)}`;
@@ -2160,7 +2160,7 @@ export function createRestartRequestLoop({
     if (drainGatePending && drainGatePending.id === cur.id && !drainGatePending.exhausted && !activeGatePending(cur.id, now())) {
       expireGatePending(cur.id, "gate TTL or rediscovery window elapsed");
     }
-    const open = !TERMINAL.has(cur.state) && cur.state !== "firing";
+    let open = !TERMINAL.has(cur.state) && cur.state !== "firing";
     // Before the scheduled time the queue needs no agent list, held list or log scan.
     const due = queueDue(cur, now());
     // L5: share one drain-admission wait budget across the entire tick (never stall 2x drainAdmitTimeoutMs).
@@ -2281,130 +2281,162 @@ export function createRestartRequestLoop({
             if (!bc || !HEX_SHA_RE.test(bc)) preDisqualify = "runner /health missing valid bootCommit";
           }
         }
+        let modeReplaced = false;
+        const canApplyModeCheck = (dcur) => {
+          if (!dcur || dcur.id !== cur.id) { modeReplaced = true; cur = dcur; return false; }
+          if (TERMINAL.has(dcur.state) || dcur.mode || (dcur.state !== "requested" && dcur.state !== "queued")) { cur = dcur; return false; }
+          return true;
+        };
         if (preDisqualify) {
           await mutateAsync(home, (doc) => {
-            if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
+            if (!canApplyModeCheck(doc.current)) return;
             doc.current.mode = "full";
             doc.current.modeReason = preDisqualify;
             event(doc.current, iso(now()), `mode: full (${preDisqualify})`);
             cur = doc.current;
           });
         } else {
+          // Re-read request state before sync/eligibility work so a cancel during runnerHealth() wins immediately.
+          try { canApplyModeCheck(readRestartRequest(home)); } catch {}
           let preStamp = null;
-          try { preStamp = stampOf(); } catch { preStamp = null; }
-          let autoBuild = Boolean(cur.autoBuild);
-          if (!needsBuild(cur.needs) && !autoBuild) {
-            const tipsToCheck = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
-            const mismatch = tipsToCheck
-              .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
-              .find((x) => x.check.checked && !x.check.match);
-            if (mismatch) {
-              autoBuild = true;
+          if (!modeReplaced && cur && !TERMINAL.has(cur.state) && !cur.mode && (cur.state === "requested" || cur.state === "queued")) {
+            try { preStamp = stampOf(); } catch { preStamp = null; }
+            let autoBuild = Boolean(cur.autoBuild);
+            if (!needsBuild(cur.needs) && !autoBuild) {
+              const tipsToCheck = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
+              const mismatch = tipsToCheck
+                .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
+                .find((x) => x.check.checked && !x.check.match);
+              if (mismatch) {
+                autoBuild = true;
+                await mutateAsync(home, (doc) => {
+                  if (!canApplyModeCheck(doc.current)) return;
+                  doc.current.autoBuild = true;
+                  event(doc.current, iso(now()), `marked autoBuild before mode check (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
+                  cur = doc.current;
+                });
+              }
+            }
+            let syncRes = null;
+            if (!modeReplaced && cur && !TERMINAL.has(cur.state) && !cur.mode && (cur.state === "requested" || cur.state === "queued") && (needsBuild(cur.needs) || autoBuild)) {
+              try { syncRes = await sync(cur); } catch (e) { syncRes = { ok: false, reason: String(e?.message ?? e) }; }
+              if (!syncRes?.ok) {
+                const defers = Number(cur.syncLockDefers) || 0;
+                const deadlineMs = Date.parse(cur.deadline ?? "");
+                const canDefer = isSyncLockContention(syncRes?.reason)
+                  && defers < MAX_SYNC_LOCK_DEFERS
+                  && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
+                if (canDefer) {
+                  const nextDefers = defers + 1;
+                  let deferredApplied = false;
+                  await mutateAsync(home, (doc) => {
+                    if (!canApplyModeCheck(doc.current)) return;
+                    doc.current.syncLockDefers = nextDefers;
+                    event(doc.current, iso(now()), `sync deferred: sync.lock busy (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+                    deferredApplied = true;
+                    cur = doc.current;
+                  });
+                  if (deferredApplied) {
+                    log(`restart-request ${cur.id}: sync deferred on sync.lock (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
+                    return { state: cur.state, actions: [], deferred: "sync-lock" };
+                  }
+                } else {
+                  let refusedSkipped = false;
+                  try {
+                    const latest = readRestartRequest(home);
+                    if (!canApplyModeCheck(latest)) refusedSkipped = true;
+                  } catch {}
+                  if (!refusedSkipped) {
+                    await abortOnSyncRefusal(cur, syncRes, preStamp, asleep, null);
+                    return { state: "aborted", actions: [] };
+                  }
+                }
+              } else {
+                const syncText = syncFeedbackText(cur, syncRes);
+                let syncApplied = false;
+                await mutateAsync(home, (doc) => {
+                  if (!canApplyModeCheck(doc.current)) return;
+                  const at = iso(now());
+                  const warnings = Array.isArray(syncRes.warnings) ? syncRes.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
+                  const targetSha = syncRes.targetSha ?? syncRes.commit ?? null;
+                  const baseSha = syncRes.baseSha ?? null;
+                  doc.current.sync = {
+                    ok: true,
+                    at,
+                    commit: targetSha,
+                    ...(baseSha ? { baseSha } : {}),
+                    ...(targetSha ? { targetSha } : {}),
+                    forTip: doc.current.tip,
+                    forTips: Array.isArray(doc.current.tips) && doc.current.tips.length ? [...doc.current.tips] : [doc.current.tip],
+                    built: Boolean(syncRes.built),
+                    ...(warnings.length ? { warnings } : {}),
+                  };
+                  delete doc.current.syncLockDefers;
+                  event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
+                  for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
+                  cur = doc.current;
+                  syncApplied = true;
+                });
+                if (syncApplied) {
+                  log(syncText);
+                  const lr = await runVs(logArgs(cur, syncText)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+                  if (!lr?.ok) log(`restart-request ${cur.id}: sync log failed: ${lr?.error}`);
+                }
+              }
+            }
+            if (!modeReplaced && cur && !TERMINAL.has(cur.state) && !cur.mode && (cur.state === "requested" || cur.state === "queued")) {
+              const elig = evaluateServerOnlyEligibility({
+                req: cur,
+                syncResult: syncRes,
+                runnerHealth: health,
+                stamp: preStamp,
+                runtimeDir: runtimeDirOf(env),
+                platform,
+                runnerCheck,
+                repoRoot: syncRepoRoot(env) ?? rootDir,
+              });
               await mutateAsync(home, (doc) => {
-                if (!doc.current || doc.current.id !== cur.id) return;
-                doc.current.autoBuild = true;
-                event(doc.current, iso(now()), `marked autoBuild before mode check (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
+                if (!canApplyModeCheck(doc.current)) return;
+                // If a concurrent fold added a new tip while sync ran, leave mode unset so the next tick re-syncs & re-evaluates.
+                const curTips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
+                const docTips = Array.isArray(doc.current.tips) && doc.current.tips.length ? doc.current.tips : [doc.current.tip];
+                if (doc.current.tip !== cur.tip || docTips.length !== curTips.length || docTips.some((t) => !curTips.includes(t))) {
+                  cur = doc.current;
+                  return;
+                }
+                const ms = now();
+                const at = iso(ms);
+                // Re-check forceFull and needs under lock in case a concurrent fold changed them while sync ran.
+                if (elig.eligible && doc.current.forceFull !== true && !needsRunnerRestart(doc.current.needs)) {
+                  if (doc.current.state === "queued") {
+                    const min = Number.isInteger(doc.current.deadlineMin) && doc.current.deadlineMin >= 1 ? doc.current.deadlineMin : DEFAULT_DEADLINE_MIN;
+                    doc.current.state = "requested";
+                    if (doc.current.cooldownUntil) doc.current.urgent = true;
+                    doc.current.requestedAt = at;
+                    doc.current.deadline = iso(ms + min * 60_000);
+                  }
+                  doc.current.mode = "server-only";
+                  doc.current.targetSha = elig.targetSha;
+                  doc.current.modeReason = "runner unchanged";
+                  doc.current.state = "ready";
+                  doc.current.readyAt = at;
+                  doc.current.readyReason = "server-only";
+                  event(doc.current, at, `server-only fast path: skipping lead drain and runner drain (${elig.bootCommit.slice(0, 7)} -> ${elig.targetSha.slice(0, 7)})`);
+                } else {
+                  const reason = doc.current.forceFull === true ? "force-full requested"
+                    : needsRunnerRestart(doc.current.needs) ? "request explicitly needs runner-restart"
+                    : elig.reason;
+                  doc.current.mode = "full";
+                  doc.current.modeReason = reason;
+                  event(doc.current, at, `mode: full (${reason})`);
+                }
                 cur = doc.current;
               });
             }
           }
-          let syncRes = null;
-          if (needsBuild(cur.needs) || autoBuild) {
-            try { syncRes = await sync(cur); } catch (e) { syncRes = { ok: false, reason: String(e?.message ?? e) }; }
-            if (!syncRes?.ok) {
-              const defers = Number(cur.syncLockDefers) || 0;
-              const deadlineMs = Date.parse(cur.deadline ?? "");
-              const canDefer = isSyncLockContention(syncRes?.reason)
-                && defers < MAX_SYNC_LOCK_DEFERS
-                && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
-              if (canDefer) {
-                const nextDefers = defers + 1;
-                await mutateAsync(home, (doc) => {
-                  if (!doc.current || doc.current.id !== cur.id) return;
-                  doc.current.syncLockDefers = nextDefers;
-                  event(doc.current, iso(now()), `sync deferred: sync.lock busy (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
-                });
-                log(`restart-request ${cur.id}: sync deferred on sync.lock (${nextDefers}/${MAX_SYNC_LOCK_DEFERS})`);
-                return { state: cur.state, actions: [], deferred: "sync-lock" };
-              }
-              await abortOnSyncRefusal(cur, syncRes, preStamp, asleep, null);
-              return { state: "aborted", actions: [] };
-            }
-            const syncText = syncFeedbackText(cur, syncRes);
-            await mutateAsync(home, (doc) => {
-              if (!doc.current || doc.current.id !== cur.id) return;
-              const at = iso(now());
-              const warnings = Array.isArray(syncRes.warnings) ? syncRes.warnings.map((w) => clean(w, 240)).filter(Boolean) : [];
-              const targetSha = syncRes.targetSha ?? syncRes.commit ?? null;
-              const baseSha = syncRes.baseSha ?? null;
-              doc.current.sync = {
-                ok: true,
-                at,
-                commit: targetSha,
-                ...(baseSha ? { baseSha } : {}),
-                ...(targetSha ? { targetSha } : {}),
-                forTip: doc.current.tip,
-                forTips: Array.isArray(doc.current.tips) && doc.current.tips.length ? [...doc.current.tips] : [doc.current.tip],
-                built: Boolean(syncRes.built),
-                ...(warnings.length ? { warnings } : {}),
-              };
-              delete doc.current.syncLockDefers;
-              event(doc.current, at, `synced the runtime to ${String(targetSha ?? "?").slice(0, 7)}`);
-              for (const w of warnings) event(doc.current, at, `sync warning: ${w}`);
-              cur = doc.current;
-            });
-            log(syncText);
-            const lr = await runVs(logArgs(cur, syncText)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-            if (!lr?.ok) log(`restart-request ${cur.id}: sync log failed: ${lr?.error}`);
-          }
-          const elig = evaluateServerOnlyEligibility({
-            req: cur,
-            syncResult: syncRes,
-            runnerHealth: health,
-            stamp: preStamp,
-            runtimeDir: runtimeDirOf(env),
-            platform,
-            runnerCheck,
-            repoRoot: syncRepoRoot(env) ?? rootDir,
-          });
-          await mutateAsync(home, (doc) => {
-            if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
-            // If a concurrent fold added a new tip while sync ran, leave mode unset so the next tick re-syncs & re-evaluates.
-            const curTips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
-            const docTips = Array.isArray(doc.current.tips) && doc.current.tips.length ? doc.current.tips : [doc.current.tip];
-            if (doc.current.tip !== cur.tip || docTips.length !== curTips.length || docTips.some((t) => !curTips.includes(t))) {
-              cur = doc.current;
-              return;
-            }
-            const ms = now();
-            const at = iso(ms);
-            // Re-check forceFull and needs under lock in case a concurrent fold changed them while sync ran.
-            if (elig.eligible && doc.current.forceFull !== true && !needsRunnerRestart(doc.current.needs)) {
-              if (doc.current.state === "queued") {
-                const min = Number.isInteger(doc.current.deadlineMin) && doc.current.deadlineMin >= 1 ? doc.current.deadlineMin : DEFAULT_DEADLINE_MIN;
-                doc.current.state = "requested";
-                if (doc.current.cooldownUntil) doc.current.urgent = true;
-                doc.current.requestedAt = at;
-                doc.current.deadline = iso(ms + min * 60_000);
-              }
-              doc.current.mode = "server-only";
-              doc.current.targetSha = elig.targetSha;
-              doc.current.modeReason = "runner unchanged";
-              doc.current.state = "ready";
-              doc.current.readyAt = at;
-              doc.current.readyReason = "server-only";
-              event(doc.current, at, `server-only fast path: skipping lead drain and runner drain (${elig.bootCommit.slice(0, 7)} -> ${elig.targetSha.slice(0, 7)})`);
-            } else {
-              const reason = doc.current.forceFull === true ? "force-full requested"
-                : needsRunnerRestart(doc.current.needs) ? "request explicitly needs runner-restart"
-                : elig.reason;
-              doc.current.mode = "full";
-              doc.current.modeReason = reason;
-              event(doc.current, at, `mode: full (${reason})`);
-            }
-            cur = doc.current;
-          });
         }
+        if (modeReplaced) return { state: cur?.state ?? null, actions: [] };
+        if (!cur || TERMINAL.has(cur.state) || cur.state === "firing") open = false;
       }
     }
     const skipDrainInputs = cur.mode === "server-only" && cur.state === "ready";
