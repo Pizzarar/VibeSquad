@@ -407,11 +407,12 @@ describe("remote --gui flow", () => {
     assert.deepEqual(hScp.names(), ["query", "setup", "unstage"]);
   });
 
-  test("idea-3760: hash mismatch at launch refuses to run and cleans up", async () => {
+  test("idea-3760: hash mismatch at launch refuses to run, cleans up, and emits integrity-failed", async () => {
     const h = harness({ answers: { launch: { stdout: "VSGUI_HASH_MISMATCH wrapper\n", code: 24 } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), 1);
     assert.match(h.stderr.text, /staged file hash mismatch/);
     assert.deepEqual(h.names().slice(-2), ["cleanup", "unstage"]);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=integrity-failed"]);
   });
 
   test("idea-3760: dismiss (voided) and post-consume scp failure remove staged folder; spec.json is never written before consume", async () => {
@@ -1191,6 +1192,130 @@ describe("remote --gui flow", () => {
     } finally {
       finishHung?.();
       await runP;
+    }
+  });
+
+  test("idea-4050 M3: table test asserting every --gui outcome line matches strict metric format", async () => {
+    const METRIC_RE = /^remote: host=\S+ mode=(gui|gui-dry) outcome=[a-z-]+$/;
+    const slotPool = await import("../cli/slot-pool.mjs");
+    const { ensureTestLockDir } = await import("../cli/fifo-queue.mjs");
+    const cases = [
+      {
+        name: "ok (gui)",
+        want: "remote: host=winbox mode=gui outcome=ok",
+        wantCode: 0,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "ok (gui-dry)",
+        want: "remote: host=winbox mode=gui-dry outcome=ok",
+        wantCode: 0,
+        run: (h) => runRemote(gui("--gui-dry-run", "--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "invalid-request (unknown host)",
+        want: "remote: host=unknown mode=gui outcome=invalid-request",
+        wantCode: "reject",
+        run: (h) => runRemote({ ...gui("--", "notepad.exe"), host: "bad host" }, h.deps),
+      },
+      {
+        name: "invalid-request (oversized cmd)",
+        want: "remote: host=winbox mode=gui outcome=invalid-request",
+        wantCode: 1,
+        run: (h) => runRemote(gui("--", "app.exe", "x".repeat(MAX_WIN_CMD_LEN)), h.deps),
+      },
+      {
+        name: "preflight-failed",
+        harnessOpts: { wrapperPath: path.join(tmpRoot, "missing-wrapper-table.ps1") },
+        want: "remote: host=winbox mode=gui outcome=preflight-failed",
+        wantCode: 1,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "session-unavailable",
+        harnessOpts: { answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } },
+        want: "remote: host=winbox mode=gui outcome=session-unavailable",
+        wantCode: EXIT_GUI_NO_SESSION,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "refused",
+        harnessOpts: { pollStatuses: ["pending", "denied"] },
+        want: "remote: host=winbox mode=gui outcome=refused",
+        wantCode: EXIT_GUI_NOT_APPROVED,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "busy",
+        want: "remote: host=winbox mode=gui outcome=busy",
+        wantCode: EXIT_BUSY,
+        run: async (h) => {
+          const paths = slotPool.poolPaths("remote-winbox", ensureTestLockDir(h.deps.lockDir));
+          const held = slotPool.tryAcquirePoolSlot(paths, { max: 1, agentId: "other", cmd: "x" });
+          assert.ok(held);
+          try {
+            return await runRemote(gui("--wait", "0.05", "--", "notepad.exe"), h.deps);
+          } finally {
+            slotPool.releasePoolSlot(held);
+          }
+        },
+      },
+      {
+        name: "integrity-failed",
+        harnessOpts: { answers: { launch: { stdout: "VSGUI_HASH_MISMATCH spec\n", code: 24 } } },
+        want: "remote: host=winbox mode=gui outcome=integrity-failed",
+        wantCode: 1,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "failed",
+        harnessOpts: { answers: { wait: { stdout: resultLine({ exitCode: 2, timedOut: false, secs: 1 }) } } },
+        want: "remote: host=winbox mode=gui outcome=failed",
+        wantCode: 2,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "timeout",
+        harnessOpts: { answers: { wait: { stdout: resultLine({ exitCode: null, timedOut: true, killed: 1, secs: 30 }) } } },
+        want: "remote: host=winbox mode=gui outcome=timeout",
+        wantCode: EXIT_TIMEOUT,
+        run: (h) => runRemote(gui("--timeout", "30", "--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "cleanup-failed",
+        harnessOpts: { answers: { cleanup: { stdout: "VSGUI_TASK_LEFT\n", code: 30 } } },
+        want: "remote: host=winbox mode=gui outcome=cleanup-failed",
+        wantCode: EXIT_GUI_CLEANUP,
+        run: (h) => runRemote(gui("--", "notepad.exe"), h.deps),
+      },
+      {
+        name: "interrupted",
+        want: "remote: host=winbox mode=gui outcome=interrupted",
+        wantCode: "signal",
+        run: async (h) => {
+          h.deps.guiDeps.registerSignals = (handler) => {
+            setTimeout(() => handler("SIGTERM"), 1);
+            return () => {};
+          };
+          await runRemote(gui("--", "notepad.exe"), h.deps);
+          await new Promise((r) => setTimeout(r, 30));
+          return h.exits[0];
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const h = harness(c.harnessOpts);
+      if (c.wantCode === "reject") {
+        await assert.rejects(() => c.run(h));
+      } else {
+        const code = await c.run(h);
+        if (c.wantCode === "signal") assert.equal(code, 143, c.name);
+        else assert.equal(code, c.wantCode, c.name);
+      }
+      assert.equal(h.metrics.length, 1, `${c.name}: expected exactly 1 metric line, got ${JSON.stringify(h.metrics)}`);
+      assert.match(h.metrics[0], METRIC_RE, `${c.name}: ${h.metrics[0]}`);
+      assert.equal(h.metrics[0], c.want, c.name);
     }
   });
 

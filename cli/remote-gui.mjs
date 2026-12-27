@@ -698,7 +698,7 @@ export async function runRemoteGui(
       if (state.aborted) return 130;
       const lout = String(launch.stdout ?? "");
       if (/^VSGUI_HASH_MISMATCH\b/m.test(lout)) {
-        state.outcome = "refused";
+        state.outcome = "integrity-failed";
         say(`staged file hash mismatch on ${hostCfg.name} before launch (refusing to run): ${capTail(maskOutputSecrets(lout), 500).text.trim()}`);
         return 1;
       }
