@@ -138,7 +138,7 @@ export function isTeamAsleep(
 }
 
 export const BRAINSTORM_WARN_DEFAULT = 80_000;
-export const BRAINSTORM_RESTART_DEFAULT = 150_000;
+export const BRAINSTORM_RESTART_DEFAULT = 250_000;
 
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs, shared with the server and the lead notes).
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "../server/lead-thresholds.mjs";
@@ -1540,13 +1540,12 @@ export function ordOf(a: PaseoAgent): number {
   return identityOrdOf({ labels: labelsOf(a) });
 }
 
-/** Lead is due a successor if an older build stamped handoff-nudged / handoff-flagged, the lead wrote handoff-ready,
- *  or context reached autoHandoffTokens (250k). Hub80 removed the 150k wrap-up nudge; old labels are still read safely. */
+/** Lead is due a successor if handoff-flagged or handoff-ready is set, or context reached autoHandoffTokens (250k).
+ *  Retired handoff-nudged stamps no longer show Spawn successor. */
 export const successorDue = (m: Member): boolean =>
   m.kind === "lead" &&
   !m.agent.archivedAt &&
   (usedTokens(m) >= getLeadThresholds(m.team).autoHandoffTokens ||
-    !!labelsOf(m.agent)["handoff-nudged"] ||
     !!labelsOf(m.agent)["handoff-flagged"] ||
     !!labelsOf(m.agent)["handoff-ready"]);
 

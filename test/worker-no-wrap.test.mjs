@@ -507,6 +507,13 @@ test("H2: startup releases archived stranded worker from legacy context-resume-p
     await h.side.backend.updateAgent(successorId, { labels: { respawnOf: replacedId } });
     // Archive both workers WITHOUT vs.auto-archived (simulating crash between archive and successor spawn).
     await h.side.backend.archiveAgent(strandedId);
+    const liveWorkerId = (await h.side.backend.createAgent({
+      config: { provider: "claude", model: "claude-sonnet-4-6", cwd: CWD, title: "W-live" },
+      initialPrompt: "keep working",
+      labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId },
+    })).id;
+    const longFollowUp = "FULL_FOLLOW_UP_START " + "x".repeat(1900) + " FULL_FOLLOW_UP_END";
+    const hugeFollowUp = "HUGE_START " + "y".repeat(17_000) + " HUGE_END";
     await h.side.backend.archiveAgent(replacedId);
     await h.side.stop();
 
@@ -521,7 +528,17 @@ test("H2: startup releases archived stranded worker from legacy context-resume-p
           cwd: CWD,
           labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId },
           nextStep: "finish step 2",
-          droppedInputs: ["accepted follow-up message"],
+          droppedInputs: [longFollowUp, hugeFollowUp],
+          createdAt: Date.now(),
+        },
+        [liveWorkerId]: {
+          deadId: liveWorkerId,
+          where: { team: "vibesquad", lane: "hub" },
+          title: "W-live",
+          cwd: CWD,
+          labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId },
+          nextStep: "still running",
+          droppedInputs: ["live worker owed message"],
           createdAt: Date.now(),
         },
         [replacedId]: {
@@ -542,11 +559,14 @@ test("H2: startup releases archived stranded worker from legacy context-resume-p
 
     await until(() => !existsSync(pendingFile), 6000, "context-resume-pending.json cleared");
     const stranded = (await restarted.backend.fetchAgent(strandedId)).agent;
-    assert.equal(stranded.labels?.["vs.auto-archived"], "1", "stranded worker marked wakeable");
+    assert.ok(stranded.archivedAt, "already-archived worker stays archived");
+    assert.notEqual(stranded.labels?.["vs.auto-archived"], "1", "migration must not mark stranded worker wakeable");
     const replaced = (await restarted.backend.fetchAgent(replacedId)).agent;
     assert.notEqual(replaced.labels?.["vs.auto-archived"], "1", "replaced worker must not be marked wakeable");
+    const liveWorker = (await restarted.backend.fetchAgent(liveWorkerId)).agent;
+    assert.ok(!liveWorker.archivedAt, "live worker must NEVER be archived by migration");
 
-    // Coordinator told once with the follow-up intact.
+    // Coordinator told once with the worker name, never-delivered wording, and full follow-up (saved to file when over inline limit).
     await until(
       () => h.adapters.claude.textsOf(leadId).some((t) => typeof t === "string" && t.includes(strandedId)),
       6000,
@@ -554,15 +574,14 @@ test("H2: startup releases archived stranded worker from legacy context-resume-p
     );
     const leadMsgs = h.adapters.claude.textsOf(leadId).filter((t) => typeof t === "string" && t.includes(strandedId));
     assert.equal(leadMsgs.length, 1, "coordinator told exactly once");
-    assert.ok(leadMsgs[0].includes("accepted follow-up message"), "follow-up preserved in notice");
-
-    // Normal send wakes the stranded worker!
-    await restarted.backend.sendAgentPrompt(strandedId, "resume with follow-up");
-    await until(
-      () => h.adapters.claude.textsOf(strandedId).some((t) => t === "resume with follow-up"),
-      6000,
-      "stranded worker revived by normal send",
-    );
+    assert.match(leadMsgs[0], /W-stranded/, "notice names the worker");
+    assert.match(leadMsgs[0], /never delivered/i, "notice states the follow-up was never delivered");
+    const savedMatch = leadMsgs[0].match(/saved in full\): ([^\n]+)/);
+    assert.ok(savedMatch, "over-limit follow-up must be saved in full with its path");
+    const savedBody = readFileSync(savedMatch[1].trim(), "utf8");
+    assert.ok(savedBody.includes(longFollowUp), "1900-char follow-up preserved in full");
+    assert.ok(savedBody.includes(hugeFollowUp), "17k-char follow-up preserved in full");
+    assert.ok(!h.adapters.claude.textsOf(leadId).some((t) => typeof t === "string" && t.includes(liveWorkerId)), "live worker must not trigger recovery notice");
   } finally {
     await h.close();
   }

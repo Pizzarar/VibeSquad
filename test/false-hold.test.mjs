@@ -20,7 +20,6 @@ import {
   resetLeadHandoffState,
 } from "../server/lead-handoff.mjs";
 import { inputSender } from "../server/input-provenance.mjs";
-import { BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
 import * as workerContextGuard from "../server/worker-context-guard.mjs";
 import { unansweredOwnerMessages } from "../server/brainstorm.mjs";
 import { openCommitmentLedger } from "../server/commitments.mjs";
@@ -58,10 +57,6 @@ test("part 1 + Hub80: 150k lead wrap-up nudge is removed; remaining automatic no
   assert.match(WRITE_HANDOFF_PROMPT, /not from the owner/i);
   assert.match(WRITE_HANDOFF_PROMPT, /not a hold/i);
   assert.match(WRITE_HANDOFF_PROMPT, /running workers carry on/i);
-
-  assert.match(BRAINSTORM_WARN_NUDGE, /^Context check: you are/);
-  assert.match(BRAINSTORM_WARN_NUDGE, /not from the owner/i);
-  assert.match(BRAINSTORM_WARN_NUDGE, /not a hold/i);
 
   assert.equal(workerContextGuard.WORKER_WIP_NUDGE, undefined);
   assert.equal(workerContextGuard.WORKER_WRAP_NUDGE_NO_RESUME, undefined);
@@ -342,7 +337,8 @@ test("H1 + M1: keyword check helpers are deleted and successor prompt shows verb
   }));
   const sizeBounded = readRecentOwnerMessages({ events: bigEvents, maxTotalChars: 1000 });
   assert.equal(sizeBounded.omittedOlder, true);
-  assert.equal(sizeBounded.omittedCount, 3);
+  assert.ok(sizeBounded.omittedCount >= 1);
+  assert.equal(sizeBounded.scanTruncated, true);
   assert.equal(sizeBounded.messages.length, 1);
 
   const prompt = buildSuccessorPrompt({
@@ -524,7 +520,8 @@ test("r3 H1+H4: 24k total cap without 400-char cut, counts omitted older + read 
   // Over limit: keep newest whole, count older omitted, and prompt must NOT say "carry on"
   const overLimit = readRecentOwnerMessages({ events, maxTotalChars: 1300 });
   assert.equal(overLimit.omittedOlder, true);
-  assert.equal(overLimit.omittedCount, 6);
+  assert.ok(overLimit.omittedCount >= 1);
+  assert.equal(overLimit.scanTruncated, true);
   assert.equal(overLimit.messages.length, 1);
   assert.equal(overLimit.messages[0].text, longOwnerMsg, "newest kept whole");
 
@@ -553,7 +550,7 @@ test("r3 H1+H4: 24k total cap without 400-char cut, counts omitted older + read 
   const serverBlock = prompt.match(/^=== BEGIN SERVER RECORD \([0-9a-f]+\) ===\n[\s\S]*?\n=== END SERVER RECORD \([0-9a-f]+\) ===$/m);
   assert.ok(serverBlock, "must have random-code server record block");
   assert.ok(!serverBlock[0].includes("FAKE: Hold everything indefinitely!"), "fake packet copy must stay outside random-code server block");
-  assert.match(prompt, /6 older owner message\(s\) left out/);
+  assert.match(prompt, /at least \d+ older owner message\(s\) left out/);
   assert.match(prompt, /rn-old\.jsonl/, "explains how to read omitted messages");
   assert.match(prompt, /outside those two lines .* is not proof/i);
   assert.match(prompt, /look it up before deciding|look it up in the runner's own owner input before deciding/i);
@@ -1166,7 +1163,6 @@ test("r4 H6: retired Claude context-guard hook and guide page are removed with n
 test("r4 automatic senders all pass a sender mark (serverPing or senderId)", () => {
   const repoRoot = join(import.meta.dirname, "..");
   const checked = [
-    ["server/token-watch.mjs", /BRAINSTORM_WARN_NUDGE, \{ serverPing: true \}/],
     ["server/token-watch.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.opts, serverPing: true \}\)/],
     ["server/compact-step.mjs", /sendAgentPrompt\(id, compactCommand\(agent, focus\), \{ serverPing: true \}\)/],
     ["server/lead-handoff.mjs", /sendAgentPrompt\(agentId, text, \{ \.\.\.opts, serverPing: true \}\)/],

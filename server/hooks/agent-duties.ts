@@ -3919,6 +3919,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           title: payload.title,
           prompt: payload.prompt,
           labels: payload.labels,
+          serverPing: true,
           ...(payload.env ? { env: payload.env } : {}),
         });
         const created = handle?.agent ?? handle;
@@ -7485,6 +7486,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           title,
           prompt: spawnPrompt,
           labels: newLabels,
+          serverPing: true,
           env: { VS_PROFILE: alt.name },
         });
         newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
@@ -8489,6 +8491,7 @@ ${detail}` : text, refs: [d.setId] };
           title: `${DIGEST_ROLE} digest`,
           prompt,
           labels: { team, lane, role: "worker", profile: DIGEST_ROLE, digestFor: d.setId },
+          serverPing: true,
           env: { VS_PROFILE: DIGEST_ROLE },
           autoArchive: true,
         });
@@ -10707,37 +10710,40 @@ ${detail}` : text, refs: [d.setId] };
           Boolean(String(a?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim()) ||
           all.some((x: any) => x?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (!a || !archived || hasSuccessor) continue;
-        if (a.labels?.[AUTO_ARCHIVED_LABEL] !== "1") {
-          try {
-            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" });
-          } catch (err) {
-            if (!isAgentNotFoundError(err)) {
-              log(`legacy context-resume-pending mark failed for ${deadId}: ${err}`);
-              remaining[key] = entry;
-              continue;
-            }
-          }
-        }
         const labels: Labels = { ...(a.labels ?? {}), ...(entry?.labels ?? {}) };
         const where = entry?.where?.team && entry?.where?.lane ? entry.where : teamOf(labels, a.cwd || entry?.cwd);
         const title = String(entry?.title || a.title || deadId).trim();
         const followUps = Array.isArray(entry?.droppedInputs) ? entry.droppedInputs.map((s: any) => String(s ?? "").trim()).filter(Boolean) : [];
         const nextStep = String(entry?.nextStep ?? "").trim();
+        const fullFollowUpText = followUps.join("\n\n---\n\n");
+        const LEGACY_NOTICE_INLINE_LIMIT = 16_000;
+        let followUpDetail = "";
+        if (followUps.length) {
+          if (fullFollowUpText.length <= LEGACY_NOTICE_INLINE_LIMIT) {
+            followUpDetail = `Never-delivered follow-up(s) (in full):\n${fullFollowUpText}`;
+          } else {
+            const safeId = deadId.replace(/[^A-Za-z0-9._-]/g, "_");
+            const outDir = path.join(path.dirname(file), "legacy-context-recovery");
+            const outPath = path.join(outDir, `${safeId}.txt`);
+            try {
+              fs.mkdirSync(outDir, { recursive: true });
+              fs.writeFileSync(outPath, fullFollowUpText, { encoding: "utf8", mode: 0o600 });
+              followUpDetail = `Never-delivered follow-up(s) (${fullFollowUpText.length} chars, saved in full): ${outPath}`;
+            } catch (err) {
+              log(`legacy context-resume-pending save failed for ${deadId}: ${err}`);
+              remaining[key] = entry;
+              continue;
+            }
+          }
+        }
         const details = [
-          followUps.length ? `Follow-up: ${followUps.join(" | ").slice(0, 1500)}` : "",
-          nextStep ? `Next step: ${nextStep.slice(0, 400)}` : "",
+          followUpDetail,
+          nextStep ? `Next step: ${nextStep}` : "",
         ].filter(Boolean).join("\n");
         const notice =
           `Legacy context-size handoff recovery (automatic VibeSquad notice, not from the owner): ` +
-          `${title} (${deadId}) was archived before a successor was spawned and has been marked wakeable — ` +
-          `a normal send can wake it.${details ? `\n${details}` : ""}`;
-        if (where?.team && where?.lane) {
-          try {
-            appendLog(where.team, { agent: deadId, lane: where.lane, type: "blocker", text: notice, refs: [deadId] });
-          } catch (err) {
-            log(`legacy context-resume-pending log failed for ${deadId}: ${err}`);
-          }
-        }
+          `${title} (${deadId}) was archived before a successor was spawned and stays archived. ` +
+          `Its owed follow-up was never delivered.${details ? `\n${details}` : ""}`;
         let lead: AgentSnap | null = null;
         const pid = parentOf({ labels });
         if (pid) {
@@ -10747,10 +10753,24 @@ ${detail}` : text, refs: [d.setId] };
         if (!lead && where?.team && where?.lane) {
           lead = await findLead(paseo, teamIdOf(where.team, currentTeams()), where.lane).catch(() => null);
         }
-        if (lead && lead.id !== deadId && typeof paseo?.agents?.ref === "function") {
-          await paseo.agents.ref(lead.id).send(notice, { serverPing: true }).catch((err: unknown) => {
-            log(`legacy context-resume-pending lead ping failed for ${deadId}: ${err}`);
-          });
+        if (!lead || lead.id === deadId || typeof paseo?.agents?.ref !== "function") {
+          log(`legacy context-resume-pending no live coordinator for ${deadId}; keeping pending record`);
+          remaining[key] = entry;
+          continue;
+        }
+        try {
+          await paseo.agents.ref(lead.id).send(notice, { serverPing: true });
+        } catch (err) {
+          log(`legacy context-resume-pending lead ping failed for ${deadId}: ${err}`);
+          remaining[key] = entry;
+          continue;
+        }
+        if (where?.team && where?.lane) {
+          try {
+            appendLog(where.team, { agent: deadId, lane: where.lane, type: "blocker", text: notice, refs: [deadId] });
+          } catch (err) {
+            log(`legacy context-resume-pending log failed for ${deadId}: ${err}`);
+          }
         }
       }
       if (Object.keys(remaining).length === 0) {
