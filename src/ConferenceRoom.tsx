@@ -561,15 +561,38 @@ const CONTEXT_DESKTOP_MAX_WIDTH = 460;
 const CONTEXT_DESKTOP_MIN_WIDTH = 280;
 const CONTEXT_DESKTOP_MAX_HEIGHT = 560;
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+  "[contenteditable='true']",
+].join(",");
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(el => {
+    if (el.getAttribute("aria-hidden") === "true" || el.closest("[hidden], [inert]")) return false;
+    if (el.tabIndex < 0) return false;
+    const style = window.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
 type ContextPopoverRect = { top: number; left: number; width: number; maxHeight: number };
 
 function computeContextPopoverRect(anchorRect: DOMRect | null, vw: number, vh: number): ContextPopoverRect {
   const width = Math.min(CONTEXT_DESKTOP_MAX_WIDTH, Math.max(CONTEXT_DESKTOP_MIN_WIDTH, vw - CONTEXT_VIEWPORT_MARGIN * 2));
+  const maxAvailable = Math.max(0, vh - CONTEXT_VIEWPORT_MARGIN * 2);
   const validAnchor = anchorRect && (anchorRect.width > 0 || anchorRect.height > 0) ? anchorRect : null;
   if (!validAnchor) {
-    const maxHeight = Math.max(160, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, vh - CONTEXT_VIEWPORT_MARGIN * 2));
+    const top = CONTEXT_VIEWPORT_MARGIN;
+    const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, vh - top - CONTEXT_VIEWPORT_MARGIN));
     return {
-      top: CONTEXT_VIEWPORT_MARGIN,
+      top,
       left: Math.max(CONTEXT_VIEWPORT_MARGIN, vw - width - CONTEXT_VIEWPORT_MARGIN),
       width,
       maxHeight,
@@ -579,12 +602,12 @@ function computeContextPopoverRect(anchorRect: DOMRect | null, vw: number, vh: n
   const spaceBelow = vh - validAnchor.bottom - CONTEXT_ANCHOR_GAP - CONTEXT_VIEWPORT_MARGIN;
   const spaceAbove = validAnchor.top - CONTEXT_ANCHOR_GAP - CONTEXT_VIEWPORT_MARGIN;
   if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
-    const maxHeight = Math.max(160, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, spaceBelow));
-    const top = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.bottom + CONTEXT_ANCHOR_GAP, vh - CONTEXT_VIEWPORT_MARGIN - maxHeight));
+    const top = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.bottom + CONTEXT_ANCHOR_GAP, vh - CONTEXT_VIEWPORT_MARGIN));
+    const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, vh - top - CONTEXT_VIEWPORT_MARGIN));
     return { top, left, width, maxHeight };
   }
-  const maxHeight = Math.max(160, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, spaceAbove));
-  const top = Math.max(CONTEXT_VIEWPORT_MARGIN, validAnchor.top - CONTEXT_ANCHOR_GAP - maxHeight);
+  const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, Math.min(spaceAbove, maxAvailable)));
+  const top = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.top - CONTEXT_ANCHOR_GAP - maxHeight, vh - CONTEXT_VIEWPORT_MARGIN - maxHeight));
   return { top, left, width, maxHeight };
 }
 
@@ -956,25 +979,57 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     openInboxBtnRef.current?.focus();
   }, [createdCards, inboxPreview]);
 
-  // Escape closes the Make Inbox to-dos preview, moving focus back to the trigger; opening moves focus to Create and scrolls into view on phone.
+  // Opening the Make Inbox to-dos preview moves focus to Create and scrolls into view on phone.
   useEffect(() => {
     if (!inboxPreview) return;
     toInboxConfirmRef.current?.focus();
     if (typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches) {
       toInboxPreviewRef.current?.scrollIntoView({ block: "nearest" });
     }
+  }, [inboxPreview]);
+
+  // Escape priority (independent of open/effect order): Room menu > Context > Make Inbox to-dos preview > Pin.
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setInboxPreview(false);
-      setShowPreviewList(false);
-      setCardsError("");
-      toInboxBtnRef.current?.focus();
+      if (skinOn) {
+        const menu = roomMenuRef.current;
+        if (menu?.open) {
+          menu.open = false;
+          menu.querySelector("summary")?.focus();
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (contextOpen) {
+          closeContext(true);
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          return;
+        }
+      }
+      if (inboxPreview) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        setInboxPreview(false);
+        setShowPreviewList(false);
+        setCardsError("");
+        toInboxBtnRef.current?.focus();
+        return;
+      }
+      if (skinOn && pinning) {
+        setPinning(false);
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [inboxPreview]);
+  }, [skinOn, contextOpen, inboxPreview, pinning, closeContext]);
 
   // Keep the Context panel anchored to its toolbar trigger on desktop and switched to a bottom sheet at <=680px.
   useLayoutEffect(() => {
@@ -1006,16 +1061,40 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     contextDrawerRef.current?.focus({ preventScroll: true });
   }, [skinOn, contextOpen]);
 
-  // Esc leaves pinning or closes Context / Room menu; clicking outside closes the open popover.
+  // Focus trap for the modal narrow Context sheet (aria-modal="true").
+  useEffect(() => {
+    if (!skinOn || !contextOpen || !contextNarrow) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+      const drawer = contextDrawerRef.current;
+      if (!drawer) return;
+      const focusables = getFocusableElements(drawer);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (!active || !drawer.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && (active === first || active === drawer)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [skinOn, contextOpen, contextNarrow]);
+
+  // Clicking outside closes the open Room menu or Context popover.
   useEffect(() => {
     if (!skinOn) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      const menu = roomMenuRef.current;
-      if (menu?.open) { menu.open = false; menu.querySelector("summary")?.focus(); event.preventDefault(); event.stopPropagation(); }
-      else if (contextOpen) { closeContext(true); event.preventDefault(); event.stopPropagation(); }
-      else if (pinning) { setPinning(false); event.preventDefault(); event.stopPropagation(); }
-    };
     const onDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -1037,10 +1116,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
         }
       }
     };
-    document.addEventListener("keydown", onKey, true);
     document.addEventListener("pointerdown", onDown, true);
-    return () => { document.removeEventListener("keydown", onKey, true); document.removeEventListener("pointerdown", onDown, true); };
-  }, [skinOn, contextOpen, pinning, closeContext]);
+    return () => { document.removeEventListener("pointerdown", onDown, true); };
+  }, [skinOn, contextOpen, closeContext]);
 
   useEffect(() => {
     const abort = new AbortController();

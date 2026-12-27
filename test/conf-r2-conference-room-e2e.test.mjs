@@ -834,7 +834,11 @@ for (const phone of [false, true]) {
       } else {
         assert.equal(await shell.getByTestId("conf-context-backdrop").count(), 0);
         assert.ok(drawerBox.y >= toggleBox.y + toggleBox.height - 1, "desktop panel must anchor below toggle");
-        assert.ok(Math.abs(drawerBox.x - toggleBox.x) <= 24 || drawerBox.x + drawerBox.width <= vp.width - 11, "desktop panel must align near toggle");
+        const expectedX = Math.max(12, Math.min(toggleBox.x, vp.width - drawerBox.width - 12));
+        assert.ok(
+          Math.abs(drawerBox.x - expectedX) <= 2,
+          `desktop panel x (${drawerBox.x}) must match clamped toggle anchor (${expectedX})`,
+        );
       }
 
       // Preview screenshot hook (when VS_TEST_CONF_CONTEXT_SHOTS is set).
@@ -903,6 +907,41 @@ for (const phone of [false, true]) {
       await toggle.click();
       await drawer.waitFor();
       if (phone) {
+        // M1: phone sheet is aria-modal="true" and must trap Tab / Shift+Tab inside the drawer.
+        const closeBtn = drawer.getByTestId("conf-context-close");
+        await closeBtn.focus();
+        let sawWrapToFirst = false;
+        const seen = new Set();
+        for (let step = 0; step < 80; step += 1) {
+          await page.keyboard.press("Tab");
+          const state = await drawer.evaluate(el => {
+            const active = document.activeElement;
+            return {
+              inside: active instanceof Node && el.contains(active),
+              tag: active?.tagName ?? "",
+              text: (active?.getAttribute("aria-label") || active?.textContent || "").trim().slice(0, 40),
+              isClose: active?.getAttribute("data-testid") === "conf-context-close",
+            };
+          });
+          assert.equal(state.inside, true, `Tab step ${step + 1} escaped phone Context sheet to <${state.tag}> "${state.text}"`);
+          if (state.isClose && seen.size > 1) {
+            sawWrapToFirst = true;
+            break;
+          }
+          seen.add(`${state.tag}:${state.text}`);
+        }
+        assert.equal(sawWrapToFirst, true, "repeated Tab in phone Context sheet must wrap back to first control");
+        await closeBtn.focus();
+        await page.keyboard.press("Shift+Tab");
+        const shiftWrapped = await drawer.evaluate(el => {
+          const active = document.activeElement;
+          return {
+            inside: active instanceof Node && el.contains(active),
+            isClose: active?.getAttribute("data-testid") === "conf-context-close",
+          };
+        });
+        assert.equal(shiftWrapped.inside, true, "Shift+Tab from first control must stay inside phone Context sheet");
+        assert.equal(shiftWrapped.isClose, false, "Shift+Tab from first control must wrap to last control inside sheet");
         await shell.getByTestId("conf-context-backdrop").click({ position: { x: 12, y: 12 } });
       } else {
         await page.mouse.click(vp.width - 20, vp.height - 80);
@@ -910,6 +949,38 @@ for (const phone of [false, true]) {
       }
       assert.equal(await drawer.count(), 0);
       assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
+
+      if (!phone) {
+        // M2: Escape closes ONLY the highest-priority overlay (Context before Make Inbox to-dos preview).
+        const toInboxBtn = shell.getByTestId("conf-to-inbox-btn");
+        await toInboxBtn.waitFor();
+        assert.equal(await toInboxBtn.isEnabled(), true, "Make Inbox to-dos button must be enabled with a completed round");
+        await toInboxBtn.click();
+        const preview = shell.getByTestId("conf-to-inbox-preview");
+        await preview.waitFor();
+        await toggle.click();
+        await drawer.waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await drawer.count(), 0, "first Escape must close Context");
+        assert.equal(await preview.count(), 1, "first Escape must leave Make Inbox to-dos preview open");
+        assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "first Escape must restore focus to Context toggle");
+        await page.keyboard.press("Escape");
+        assert.equal(await preview.count(), 0, "second Escape must close Make Inbox to-dos preview");
+        assert.equal(await toInboxBtn.evaluate(el => el === document.activeElement), true, "second Escape must restore focus to Make Inbox to-dos button");
+
+        // L1: on a very short viewport (1280×150), popover maxHeight clamps to viewport bounds (no 160px floor overflow).
+        await page.setViewportSize({ width: 1280, height: 150 });
+        await toggle.click();
+        await drawer.waitFor();
+        const shortBox = await drawer.boundingBox();
+        assert.ok(shortBox.y >= 11.5, `short viewport drawer y (${shortBox.y}) must be >= 12px margin`);
+        assert.ok(
+          shortBox.y + shortBox.height <= 150.5,
+          `short viewport drawer bottom (${shortBox.y + shortBox.height}) must fit inside 150px viewport`,
+        );
+        await page.keyboard.press("Escape");
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
 
       // Zero layout shift after close.
       const relayAfter = await relay.boundingBox();
