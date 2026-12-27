@@ -10,11 +10,16 @@ import { createConferenceRoom } from "../server/conference-room.mjs";
 import {
   buildChangesPrompt,
   buildFallbackChanges,
+  cardProposalFingerprint,
   extractRoomChanges,
   friendlyModelName,
   makeCardId,
+  MAX_EXTRACTOR_PACKET_CHARS,
   mergeChangeMarks,
+  pickExtractorSeat,
   reconcileMarks,
+  replaceSeatRefs,
+  stripSeatAttribution,
   validateChangesPayload,
 } from "../server/conference-changes.mjs";
 import { getLocalToken } from "../server/auth.mjs";
@@ -82,6 +87,7 @@ test("changes routes are owner-only and enforce HTTP methods", async () => {
 test("validateChangesPayload enforces strict schema, safe pictures, model names, defaults, and stable IDs", () => {
   const room = {
     lineup,
+    slate: "## Existing material\n- Fixed sidebar today.\n- One step flow today.\n- Manual setup today.",
     pendingImages: [{ id: "img-pending-1", name: "pending.png" }],
     rounds: [{ roundId: "r1", images: [{ id: "img-round-1", name: "wireframe.png" }] }],
   };
@@ -594,6 +600,319 @@ test("M1: module-scope inFlightChanges shares generating state and dedupes acros
   assert.equal(resA.source, "model");
   assert.equal(resB.source, "model");
   assert.equal(serviceB.getChanges(room.id).generating, false);
+});
+
+test("H1: reconcileMarks refuses opposite polarity and divergent text; graduate rejects changed fingerprints with 409", async () => {
+  // Opposite polarity fallback -> model card MUST NOT inherit Keep.
+  const prevOpposite = [
+    { id: "fb-toolbar", section: "UI", title: "Keep the shared toolbar visible", change: "Keep the shared toolbar visible on mobile and desktop" },
+    { id: "fb-diverge", section: "Flow", title: "Shorten intro chapter", change: "Shorten the intro chapter for faster pacing" },
+  ];
+  const nextOpposite = [
+    { id: "m-toolbar", section: "UI", title: "Remove the shared toolbar", change: "Remove the shared toolbar on mobile and desktop" },
+    { id: "m-diverge", section: "Flow", title: "Shorten intro chapter", change: "Add a multiplayer lobby with voice chat and matchmaking" },
+  ];
+  const marks = {
+    cards: {
+      "fb-toolbar": { mark: "keep", note: "Keep it visible!" },
+      "fb-diverge": { mark: "keep", note: "Tight intro" },
+    },
+    questions: {},
+  };
+  const reconciled = reconcileMarks(prevOpposite, nextOpposite, marks);
+  assert.equal(reconciled.cards["m-toolbar"], undefined, "opposite polarity must never inherit keep");
+  assert.equal(reconciled.cards["m-diverge"], undefined, "materially diverged change must never inherit keep");
+
+  // Same-ID collision with flipped polarity must also drop the mark from the flipped card.
+  const flippedSameId = reconcileMarks(
+    [{ id: "same-id", section: "UI", title: "Shared toolbar", change: "Allow users to export reports" }],
+    [{ id: "same-id", section: "UI", title: "Shared toolbar", change: "Forbid users from exporting reports" }],
+    { cards: { "same-id": { mark: "keep" } }, questions: {} },
+  );
+  assert.equal(flippedSameId.cards["same-id"], undefined);
+
+  // Negation flip ("Show X" -> "Do not show X") must also refuse transfer.
+  const negated = reconcileMarks(
+    [{ id: "fb-neg", section: "UI", title: "Show the toolbar", change: "Show the shared toolbar in the header" }],
+    [{ id: "m-neg", section: "UI", title: "Do not show the toolbar", change: "Don't show the shared toolbar in the header" }],
+    { cards: { "fb-neg": { mark: "keep" } }, questions: {} },
+  );
+  assert.equal(negated.cards["m-neg"], undefined);
+
+  // Server graduate rejects with 409 when expectedKept fingerprint doesn't match current card text.
+  const room = await service.create({
+    title: "Fingerprint Guard",
+    squad: "efi",
+    lineup,
+    slate: "## UI\n- Keep the shared toolbar visible on mobile and desktop",
+  });
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "UI",
+      title: "Shared toolbar",
+      today: "Not stated",
+      change: "Keep the shared toolbar visible on mobile and desktop",
+      why: "Consistent navigation",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const gen1 = await call("POST", `rooms/${room.id}/changes/generate`);
+  const card = gen1.changes.cards[0];
+  assert.ok(card.fingerprint, "card must expose deterministic fingerprint");
+  assert.equal(card.fingerprint, cardProposalFingerprint(card));
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: card.id, mark: "keep" });
+
+  // Matching fingerprint succeeds.
+  const okGrad = await call("POST", `rooms/${room.id}/graduate`, {
+    fromChanges: true,
+    expectedKept: [{ cardId: card.id, fingerprint: card.fingerprint }],
+  });
+  assert.equal(okGrad.status, 200);
+
+  // Simulate proposal changing underneath the same card ID on disk.
+  const dbPath = join(opts.baseHome, "conference-rooms.json");
+  const disk = JSON.parse(readFileSync(dbPath, "utf8"));
+  disk.rooms[0].changes.cards[0].change = "Remove the shared toolbar on mobile and desktop";
+  disk.rooms[0].changes.cards[0].fingerprint = cardProposalFingerprint(disk.rooms[0].changes.cards[0]);
+  writeFileSync(dbPath, JSON.stringify(disk, null, 2));
+
+  const staleGrad = await call("POST", `rooms/${room.id}/graduate`, {
+    fromChanges: true,
+    expectedKept: [{ cardId: card.id, fingerprint: card.fingerprint }],
+  });
+  assert.equal(staleGrad.status, 409);
+  assert.match(staleGrad.error, /Some kept cards changed after regeneration/i);
+  assert.ok(staleGrad.changes, "409 response should include refreshed changes");
+  assert.equal(sends.length, 1, "stale graduate must never send to RiffBot");
+});
+
+test("M1 (round 2 race): completing round 2 while round 1 extraction is pending does not reuse or save round 1", async () => {
+  const room = await service.create({ title: "Round Race", squad: "efi", lineup, slate: "## Round 1\n- First decision" });
+  const dbPath = join(opts.baseHome, "conference-rooms.json");
+
+  // Seed completed round 1.
+  const seed = JSON.parse(readFileSync(dbPath, "utf8"));
+  seed.rooms[0].rounds = [{
+    roundId: "r-1",
+    ts: "2026-12-26T10:00:00.000Z",
+    completedAt: "2026-12-26T10:01:00.000Z",
+    owner: "pitch 1",
+    status: "done",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 1 reply" }],
+  }];
+  writeFileSync(dbPath, JSON.stringify(seed, null, 2));
+
+  let releaseR1;
+  let r1Started;
+  const r1Ready = new Promise(resolve => { r1Started = resolve; });
+  const seenCalls = [];
+  opts.runExtractor = async ({ room: snap }) => {
+    const rid = snap.rounds.at(-1)?.roundId;
+    seenCalls.push(rid);
+    if (rid === "r-1") {
+      r1Started();
+      await new Promise(resolve => { releaseR1 = resolve; });
+      return JSON.stringify({
+        cards: [{ section: "R1", title: "Stale round 1 card", change: "From round 1", modelsFor: [seatA.label] }],
+      });
+    }
+    return JSON.stringify({
+      cards: [{ section: "R2", title: "Fresh round 2 card", change: "From round 2", modelsFor: [seatA.label] }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const r1Promise = service.generateChanges(room.id);
+  await r1Ready;
+
+  // Complete round 2 while round 1 extraction is still pending.
+  const disk = JSON.parse(readFileSync(dbPath, "utf8"));
+  disk.rooms[0].slate = "## Round 2\n- Second decision";
+  disk.rooms[0].rounds.push({
+    roundId: "r-2",
+    ts: "2026-12-26T10:05:00.000Z",
+    completedAt: "2026-12-26T10:06:00.000Z",
+    owner: "pitch 2",
+    status: "done",
+    replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 2 reply" }],
+  });
+  writeFileSync(dbPath, JSON.stringify(disk, null, 2));
+
+  // Starting generation for round 2 must NOT reuse round 1's job.
+  assert.equal(service.getChanges(room.id).generating, false);
+  assert.equal(service.getChanges(room.id).needsGenerate, true);
+  const r2Promise = service.generateChanges(room.id);
+  assert.notEqual(r1Promise, r2Promise);
+
+  const r2Result = await r2Promise;
+  assert.equal(r2Result.sourceRoundId, "r-2");
+  assert.equal(r2Result.cards[0].title, "Fresh round 2 card");
+  assert.equal(service.getChanges(room.id).needsGenerate, undefined);
+
+  // Now let round 1 finish — it must be discarded and NOT overwrite round 2!
+  releaseR1();
+  await r1Promise;
+  const finalState = service.getChanges(room.id);
+  assert.equal(finalState.needsGenerate, undefined);
+  assert.equal(finalState.changes.sourceRoundId, "r-2");
+  assert.equal(finalState.changes.cards[0].title, "Fresh round 2 card");
+  assert.deepEqual(seenCalls, ["r-1", "r-2"]);
+});
+
+test("M2 (stale IDs): PATCH /changes/marks rejects retired cardId and mismatched cardsRevision with 409", async () => {
+  const room = await service.create({ title: "Stale Marks", squad: "efi", lineup, slate: "## Plan\n- Old card" });
+  const initial = await call("GET", `rooms/${room.id}/changes`);
+  const oldId = initial.changes.cards[0].id;
+
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{ section: "New", title: "Completely replaced card", change: "New proposal", modelsFor: [seatA.label] }],
+  });
+  const upgraded = await call("POST", `rooms/${room.id}/changes/generate`);
+  const newId = upgraded.changes.cards[0].id;
+  assert.notEqual(oldId, newId);
+
+  const staleRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: oldId, mark: "keep" });
+  assert.equal(staleRes.status, 409);
+  assert.ok(staleRes.changes);
+  assert.equal(staleRes.changes.cards[0].id, newId);
+
+  const badRevRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: newId,
+    mark: "keep",
+    cardsRevision: "stale|fallback|old",
+  });
+  assert.equal(badRevRes.status, 409);
+});
+
+test("M4: fabricated Today is downgraded, packet <= 12,000 chars, and baseline headings are prioritized intact", () => {
+  // (i) Fabricated price with zero docs/replies -> "Not stated"
+  const bareRoom = { title: "Pricing", lineup, slate: "## Plan\n- Simplify onboarding flow", docs: [], rounds: [] };
+  const fabricated = validateChangesPayload(JSON.stringify({
+    cards: [{ section: "Pricing", title: "Lower fee", today: "Currently costs $49/month per seat", change: "Drop fee to free", modelsFor: [seatA.label] }],
+  }), bareRoom);
+  assert.equal(fabricated.cards[0].today, "Not stated");
+
+  // Legitimate grounded Today with spelled-out number word vs digit survives.
+  const groundedRoom = {
+    title: "Story",
+    lineup,
+    slate: "## Existing material\n- Eight existing squadmates and 17 hideout rooms.",
+    docs: [{ name: "PLAN_HOME_BASE.md", text: "## For the last seat only: today's game\n- There is no hunter. No trader leads trapping, fishing or cooking." }],
+    rounds: [],
+  };
+  const grounded = validateChangesPayload(JSON.stringify({
+    cards: [
+      { section: "Home", title: "Add Hunter", today: "There is no hunter; no trader leads trapping, fishing, or cooking.", change: "Add the Hunter trader.", modelsFor: [seatA.label] },
+      { section: "Squad", title: "Trim squad", today: "There are 8 squadmates and 17 hideout rooms.", change: "Keep 6 squadmates.", modelsFor: [seatA.label] },
+    ],
+  }), groundedRoom);
+  assert.match(grounded.cards[0].today, /no hunter/i);
+  assert.match(grounded.cards[1].today, /8 squadmates/i);
+
+  // (ii) Many-doc fixture packet strictly <= 12,000 chars.
+  const manyDocs = Array.from({ length: 12 }, (_, i) => ({
+    name: `docs/LONG_DOC_${i + 1}.md`,
+    text: `# Doc ${i + 1}\n` + `Long prose line for doc ${i + 1}. `.repeat(200),
+  }));
+  const bigRoom = {
+    title: "Big Room",
+    lineup,
+    slate: "# Slate\n" + Array.from({ length: 80 }, (_, i) => `- Decision ${i + 1}: keep everything compact and clear.`).join("\n"),
+    docs: manyDocs,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: lineup.map((seat, i) => ({ seatIndex: i, seat, status: "ok", text: "Reply detail ".repeat(300) })),
+    }],
+  };
+  const bigPrompt = buildChangesPrompt(bigRoom);
+  const packetMatch = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(bigPrompt);
+  assert.ok(packetMatch, "prompt must contain <packet>...</packet>");
+  assert.ok(packetMatch[1].length <= MAX_EXTRACTOR_PACKET_CHARS, `packet length ${packetMatch[1].length} exceeds ${MAX_EXTRACTOR_PACKET_CHARS}`);
+
+  // (iii) Heading-priority extraction preserves tail baseline sections in both Slate and docs.
+  const tailBaselineRoom = {
+    title: "EFI Story Redux",
+    lineup,
+    slate: "# Header\n" + "Filler discussion bullet about factions and pacing. ".repeat(140)
+      + "\n\n## Existing material\n- TAIL_SLATE_BASELINE: eight existing squadmates and 17 hideout rooms.",
+    docs: [
+      {
+        name: "docs/PLAN_HOME_BASE.md",
+        text: "# Brief\n" + "Intro text about the conference question. ".repeat(80)
+          + "\n\n## For the last seat only: today's game\n- TAIL_DOC_BASELINE: There is no hunter.",
+      },
+      { name: "docs/PLAN_MAP_VIBES.md", text: "# Map Vibes\n" + "Art direction text. ".repeat(400) },
+    ],
+    rounds: [],
+  };
+  const prioPrompt = buildChangesPrompt(tailBaselineRoom);
+  const prioPacket = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prioPrompt)[1];
+  assert.ok(prioPacket.length <= MAX_EXTRACTOR_PACKET_CHARS, `packet length ${prioPacket.length} exceeds ${MAX_EXTRACTOR_PACKET_CHARS}`);
+  assert.ok(prioPacket.includes("TAIL_SLATE_BASELINE: eight existing squadmates"), "Slate ## Existing material must be preserved");
+  assert.ok(prioPacket.includes("TAIL_DOC_BASELINE: There is no hunter."), "Doc ## For the last seat only: today's game must be preserved");
+});
+
+test("M5: generateChanges for missing room returns clean 404 without TDZ error or stuck cache", async () => {
+  const res = await call("POST", "rooms/does-not-exist-999/changes/generate");
+  assert.equal(res.status, 404);
+  assert.doesNotMatch(res.error, /before initialization|ReferenceError/i);
+  await assert.rejects(() => service.generateChanges("does-not-exist-999"), err => err.status === 404 && !/before initialization/i.test(err.message));
+});
+
+test("M6: pickExtractorSeat never falls back to a tool-capable guest", async () => {
+  const toolsOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      toolonly: {
+        models: [{ id: "tool-model", label: "ToolModel", family: "custom", status: "active" }],
+        oneShotToolsOff: { probedAt: "2026-12-20", toolsAllowed: ["search_web"] },
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat({ lineup: [{ provider: "toolonly", model: "tool-model" }] }, toolsOnlyCaps), null);
+
+  let guestInvoked = false;
+  const fallback = await extractRoomChanges(
+    { title: "No Tools Off", lineup: [], slate: "## Plan\n- Keep it simple", rounds: [] },
+    {
+      capOpts: toolsOnlyCaps,
+      runGuest: () => { guestInvoked = true; throw new Error("must not invoke tool-capable guest"); },
+    },
+  );
+  assert.equal(guestInvoked, false);
+  assert.equal(fallback.source, "fallback");
+  assert.match(fallback.error, /no available/i);
+});
+
+test("L1: compact Seat1 / Seat99 references are sanitized in titles, text, and picture steps", () => {
+  const room = {
+    lineup: [
+      { provider: "codex", model: "gpt-6.2-sol", label: "Sol" },
+      { provider: "claude", model: "claude-sonnet-5-5", label: "Sonnet" },
+    ],
+    rounds: [],
+  };
+  assert.equal(replaceSeatRefs("Seat1 and Seat99 agreed", room), "Sol and the models agreed");
+  assert.equal(stripSeatAttribution("Seat1 vs Seat2: Keep intro short", room), "Keep intro short");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Flow",
+      title: "Tighten intro (Seat1, Seat99)",
+      change: "Seat1 proposed trimming; Seat99 objected.",
+      modelsFor: ["Seat1", "Seat99"],
+      picture: { kind: "steps", items: ["Seat1 drafts", "Seat2 reviews", "Seat99 approves"] },
+    }],
+  }), room);
+  const serialized = JSON.stringify(parsed);
+  assert.doesNotMatch(serialized, /\bseats?\s*\d/i);
+  assert.deepEqual(parsed.cards[0].modelsFor, ["Sol"]);
+  assert.deepEqual(parsed.cards[0].picture.items, ["Sol drafts", "Sonnet reviews", "the models approves"]);
 });
 
 test("M2: reconcileMarks maps marks from fallback cards onto renamed/regrouped model cards and preserves unmatched marks", async () => {

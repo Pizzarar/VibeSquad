@@ -70,6 +70,7 @@ function makeModelChanges(marks = { cards: {}, questions: {} }) {
         change: "Camp opens on the first night to keep patrols back.",
         why: "Gives outdoor survival purpose from day one.",
         size: "M",
+        fingerprint: "fp-card-camp",
         modelsFor: ["Claude Sonnet", "Sol"],
         picture: { kind: "swap", before: "Bushmastery 10 gate", after: "Night 1 camp" },
       },
@@ -324,10 +325,11 @@ test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS d
     assert.equal(await phoneCard.locator(".cc-compare-cell").count(), 1);
     assert.match(await phoneCard.textContent(), /Today:\s*not stated/i);
 
-    // Verify Build it is disabled with zero Keeps even though room.slate is non-empty
+    // Verify Build it is disabled with zero Keeps even though room.slate is non-empty, with on-screen hint
     const buildItBtn = page.getByTestId("conf-changes-build-it");
     assert.equal(await buildItBtn.isDisabled(), true);
     assert.equal(await buildItBtn.getAttribute("title"), "Mark at least one card Keep first");
+    assert.match(await page.getByTestId("conf-changes-build-hint").textContent(), /Mark a Keep to build/i);
 
     // Verify Split badge and friendly modelsFor / modelsAgainst
     const floorsCard = page.locator('[data-card-id="card-floors"]');
@@ -394,10 +396,14 @@ test("desktop 1280×800: view switch, persistence, filters, safe pictures, XSS d
     assert.equal(await page.locator('[data-question-id="q-floors"]').getByTestId("conf-question-answer").inputValue(), "With shortcuts unlocked.");
     assert.equal(await page.getByTestId("conf-changes-room-note").inputValue(), "Keep scope tight for Slice 1.");
 
-    // Build it triggers graduate with { fromChanges: true }
+    // Hint disappears once a Keep is marked, and Build it triggers graduate with { fromChanges: true, expectedKept }
+    assert.equal(await page.getByTestId("conf-changes-build-hint").count(), 0);
     await page.getByTestId("conf-changes-build-it").click();
     await page.getByTestId("conf-changes-graduate-status").waitFor();
-    assert.deepEqual(state.graduateBodies, [{ fromChanges: true }]);
+    assert.deepEqual(state.graduateBodies, [{
+      fromChanges: true,
+      expectedKept: [{ cardId: "card-camp", fingerprint: "fp-card-camp" }],
+    }]);
 
     // Another round fills normal pitch composer and does NOT auto-send
     await page.getByTestId("conf-changes-another-round").click();
@@ -903,5 +909,143 @@ test("M1 & M3: polls while generating=true, serializes/flushes saves before Buil
     assert.ok(notePatchIdx >= 0 && gradIdx > notePatchIdx, "debounced note must flush before graduate");
   } finally {
     await ctxSave.close();
+  }
+});
+
+test("H1/M2/M3 client regressions: flush lock, post-flush pitch, fallback->model mark hydration, and 409 refresh", { timeout: 60_000 }, async () => {
+  // Part A: M2 fallback->model upgrade with local edit + stale-ID 409 re-sync
+  let mode = "fallback";
+  let getCount = 0;
+  let serverMarks = { cards: {}, questions: {} };
+  const ctxM2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxM2.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxM2.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (getCount === 1) {
+          return route.fulfill({ json: { ok: true, generating: true, changes: makeFallbackChanges(serverMarks) } });
+        }
+        mode = "model";
+        // Simulate server having remapped fallback mark slate-1 -> card-camp.
+        serverMarks = { cards: { "card-camp": { mark: "keep", note: "Remapped from fallback" } }, questions: {} };
+        return route.fulfill({ json: { ok: true, generating: false, changes: makeModelChanges(serverMarks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (body.cardId === "slate-1" && mode === "model") {
+          return route.fulfill({
+            status: 409,
+            json: { ok: false, error: "Cards changed after you loaded them.", changes: makeModelChanges(serverMarks), marks: serverMarks },
+          });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-fallback").waitFor();
+    // Edit mark on fallback card BEFORE poll upgrades to model cards.
+    await page.locator('[data-card-id="slate-1"]').getByTestId("conf-mark-keep").click();
+    // Wait for poll to upgrade card set; remapped mark on card-camp MUST hydrate instead of vanishing!
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note").inputValue(), "Remapped from fallback");
+  } finally {
+    await ctxM2.close();
+  }
+
+  // Part B: M3 flush lock disables controls while slow save settles & H1 409 refreshes view on Build it
+  let releaseSlowSave;
+  const slowSaveStarted = new Promise(resolve => { releaseSlowSave = resolve; });
+  let finishSlowSave;
+  const slowSaveGate = new Promise(resolve => { finishSlowSave = resolve; });
+  let graduateAttempt = 0;
+  let marks = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
+
+  const ctxM3 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxM3.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxM3.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        releaseSlowSave();
+        await slowSaveGate;
+        marks = applyServerPatch(marks, body);
+        return route.fulfill({ json: { ok: true, marks } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
+        graduateAttempt += 1;
+        const updated = makeModelChanges(marks);
+        updated.cards[0].change = "Updated proposal after regeneration.";
+        updated.cards[0].fingerprint = "fp-card-camp-v2";
+        return route.fulfill({
+          status: 409,
+          json: { ok: false, error: "Some kept cards changed after regeneration. Review them and click Build it again.", changes: updated },
+        });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.waitFor();
+
+    // Queue a note edit and immediately click Build it -> controls must lock while flushing!
+    await campCard.getByTestId("conf-card-note").fill("Flush-locked note");
+    await page.getByTestId("conf-changes-build-it").click();
+    await slowSaveStarted;
+    assert.equal(await campCard.getByTestId("conf-mark-keep").isDisabled(), true, "mark buttons must be disabled during flush");
+    assert.equal(await campCard.getByTestId("conf-card-note").isDisabled(), true, "note input must be disabled during flush");
+    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true, "Another round must be disabled during flush");
+
+    finishSlowSave();
+    // 409 response must refresh cards and show conflict error.
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Updated proposal after regeneration."));
+    assert.equal(graduateAttempt, 1);
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Some kept cards changed/i);
+  } finally {
+    await ctxM3.close();
   }
 });

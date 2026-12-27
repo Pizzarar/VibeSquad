@@ -14,12 +14,15 @@ import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, cre
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
 import {
   buildFallbackChanges,
+  cardProposalFingerprint,
   ChangesError,
   extractRoomChanges,
   formatGraduateFromChangesMessage,
   hasKeptChangeCards,
   mergeChangeMarks,
+  normalizeMarks,
   reconcileMarks,
+  withCardFingerprints,
 } from "./conference-changes.mjs";
 import {
   CONFERENCE_SEAT_TIMEOUT_MS as SEAT_TIMEOUT_MS,
@@ -480,7 +483,7 @@ const running = room => room.rounds.at(-1)?.status === "running";
 const withRelay = room => running(room) ? { ...room, relayActive: controllers.has(room.rounds.at(-1).roundId) } : room;
 export const INTERRUPTED_LABEL = "interrupted by restart";
 const controllers = new Map(); // keyed by server-generated round UUID
-const inFlightChanges = new Map(); // keyed by `${file}:${roomId}` so per-request services share state
+const inFlightChanges = new Map(); // keyed by `${file}:${roomId}::${sourceRevision}` so per-request services share state
 
 function graduateLabel(value) {
   return clean(value, 200).replace(/[\p{Cc}\p{Zl}\p{Zp}`]+/gu, " ").trim().slice(0, 120);
@@ -526,7 +529,29 @@ export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
-  const changesKey = id => `${file}:${id}`;
+  const latestCompletedRoundForChanges = room => {
+    const rounds = Array.isArray(room?.rounds) ? room.rounds : [];
+    for (let i = rounds.length - 1; i >= 0; i--) {
+      const r = rounds[i];
+      if (r?.status === "done" || (Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))) {
+        return r;
+      }
+    }
+    return null;
+  };
+  const roomSourceRevision = room => {
+    const latest = latestCompletedRoundForChanges(room);
+    const slateHash = hashSlate(room?.slate ?? "").slice(0, 12);
+    if (!latest) return `none::${slateHash}`;
+    const stamp = latest.completedAt || latest.updatedAt || latest.ts || "";
+    const okCount = Array.isArray(latest.replies) ? latest.replies.filter(r => r?.status === "ok").length : 0;
+    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}`;
+  };
+  const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
+  const currentCardsRevision = changes => {
+    const ids = Array.isArray(changes?.cards) ? changes.cards.map(c => c?.id ?? "").join(",") : "";
+    return `${changes?.generatedAt ?? ""}|${changes?.source ?? ""}|${ids}`;
+  };
   // Auto-generate after a round finishes in production or when an extractor is explicitly injected.
   const shouldAutoGenerate = opts.autoGenerateChanges ?? (typeof opts.runExtractor === "function" || typeof opts.runGuest !== "function");
   function read() {
@@ -812,6 +837,7 @@ export function createConferenceRoom(opts = {}) {
                 active.slateAfter = current.slate;
               }
               active.status = "done";
+              active.completedAt = timestamp();
               delete active.serverPid;
               const included = new Set(activeDocs.map(d => d.id));
               for (const doc of current.docs) {
@@ -891,6 +917,7 @@ export function createConferenceRoom(opts = {}) {
           }
           if (i === current.lineup.length - 1) {
             active.status = "done";
+            active.completedAt = timestamp();
             delete active.serverPid;
             const included = new Set(activeDocs.map(d => d.id));
             for (const doc of current.docs) {
@@ -976,57 +1003,141 @@ export function createConferenceRoom(opts = {}) {
 
   function getChanges(id) {
     const room = roomById(read(), id);
-    const generating = inFlightChanges.has(changesKey(id));
-    if (room.changes) return { changes: room.changes, generating };
+    const currentRevision = roomSourceRevision(room);
+    const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
+    const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
+    if (room.changes) {
+      const changes = withCardFingerprints(room.changes);
+      const savedRoundId = changes.sourceRoundId ?? changes.roundId ?? null;
+      const revMatches = changes.sourceRevision === currentRevision && savedRoundId === currentRoundId;
+      return revMatches ? { changes, generating } : { changes, generating, needsGenerate: true };
+    }
     return { changes: buildFallbackChanges(room), generating, needsGenerate: true };
   }
 
   function generateChanges(id) {
-    const key = changesKey(id);
-    const inFlight = inFlightChanges.get(key);
-    if (inFlight) return inFlight;
-    const job = (async () => {
+    let snapshot;
+    try {
+      snapshot = roomById(read(), id);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const targetRevision = roomSourceRevision(snapshot);
+    const targetRoundId = latestCompletedRoundForChanges(snapshot)?.roundId ?? null;
+    const key = changesJobKey(id, targetRevision);
+    const existing = inFlightChanges.get(key);
+    if (existing) return existing;
+
+    const run = async () => {
+      const extracted = await extractRoomChanges(snapshot, {
+        runExtractor: opts.runExtractor,
+        timeoutMs: opts.changesTimeoutMs,
+        baseHome: opts.baseHome,
+        capOpts: council.withLastQuota(opts.capOpts),
+      });
+      extracted.sourceRevision = targetRevision;
+      extracted.sourceRoundId = targetRoundId;
+
+      const noWrite = Symbol("superseded-changes");
+      let result = null;
       try {
-        const snapshot = roomById(read(), id);
-        const extracted = await extractRoomChanges(snapshot, {
-          runExtractor: opts.runExtractor,
-          timeoutMs: opts.changesTimeoutMs,
-          baseHome: opts.baseHome,
-          capOpts: council.withLastQuota(opts.capOpts),
-        });
-        const saved = await write(rooms => {
+        await write(rooms => {
           const current = roomById(rooms, id);
-          // Preserve marks saved before or while extraction was in flight, matching fallback -> model cards.
+          if (roomSourceRevision(current) !== targetRevision) {
+            result = current.changes ? withCardFingerprints(current.changes) : buildFallbackChanges(current);
+            throw noWrite;
+          }
+          // Preserve marks saved before or while extraction was in flight, matching fallback -> model cards safely.
           const prevCards = current.changes?.cards ?? snapshot.changes?.cards ?? [];
           extracted.marks = reconcileMarks(prevCards, extracted.cards, current.changes?.marks);
-          current.changes = extracted;
+          current.changes = withCardFingerprints(extracted);
+          result = current.changes;
           return current;
         });
-        return saved.changes;
-      } finally {
-        if (inFlightChanges.get(key) === job) inFlightChanges.delete(key);
+      } catch (err) {
+        if (err !== noWrite) throw err;
       }
-    })();
-    inFlightChanges.set(key, job);
-    return job;
+      return result;
+    };
+
+    const p = Promise.resolve().then(run).finally(() => {
+      if (inFlightChanges.get(key) === p) inFlightChanges.delete(key);
+    });
+    inFlightChanges.set(key, p);
+    return p;
   }
 
   async function updateChangesMarks(id, input) {
     const saved = await write(rooms => {
       const current = roomById(rooms, id);
-      if (!current.changes) current.changes = buildFallbackChanges(current);
+      if (!current.changes) current.changes = withCardFingerprints(buildFallbackChanges(current));
+      const activeChanges = withCardFingerprints(current.changes);
+      const validCardIds = new Set((activeChanges.cards ?? []).map(c => c?.id).filter(Boolean));
+      const conflict = () => {
+        throw new ChangesError(409, "Cards changed after you loaded them. Review the updated cards and try again.", {
+          changes: activeChanges,
+          marks: normalizeMarks(activeChanges.marks),
+        });
+      };
+      if (input && typeof input === "object" && !Array.isArray(input)) {
+        if (typeof input.cardsRevision === "string" && input.cardsRevision && input.cardsRevision !== currentCardsRevision(activeChanges)) {
+          conflict();
+        }
+        if (typeof input.cardId === "string") {
+          const trimmed = input.cardId.trim();
+          if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed) && !validCardIds.has(trimmed)) {
+            conflict();
+          }
+        }
+        if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
+          && input.marks.cards && typeof input.marks.cards === "object" && !Array.isArray(input.marks.cards)) {
+          for (const cardId of Object.keys(input.marks.cards)) {
+            if (!["__proto__", "constructor", "prototype"].includes(cardId) && !validCardIds.has(cardId)) {
+              conflict();
+            }
+          }
+        }
+      }
       current.changes.marks = mergeChangeMarks(current.changes.marks, input);
       return current;
     });
     return { marks: saved.changes.marks };
   }
 
-  function graduationRoom(id, { fromChanges = false } = {}) {
+  function graduationRoom(id, { fromChanges = false, expectedKept } = {}) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
     if (fromChanges) {
       if (!hasKeptChangeCards(room)) {
         throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
+      }
+      if (expectedKept !== undefined) {
+        const activeChanges = withCardFingerprints(room.changes);
+        const cardById = new Map((activeChanges?.cards ?? []).map(c => [c.id, c]));
+        const cardMarks = activeChanges?.marks?.cards ?? {};
+        const currentKeptIds = new Set(
+          (activeChanges?.cards ?? []).filter(c => cardMarks[c.id]?.mark === "keep").map(c => c.id),
+        );
+        const conflict = () => {
+          throw new ChangesError(409, "Some kept cards changed after regeneration. Review them and click Build it again.", {
+            changes: activeChanges,
+            marks: normalizeMarks(activeChanges?.marks),
+          });
+        };
+        if (!Array.isArray(expectedKept) || !expectedKept.length) conflict();
+        const seen = new Set();
+        for (const item of expectedKept) {
+          if (!item || typeof item !== "object" || typeof item.cardId !== "string" || typeof item.fingerprint !== "string") {
+            conflict();
+          }
+          if (seen.has(item.cardId)) conflict();
+          seen.add(item.cardId);
+          const card = cardById.get(item.cardId);
+          if (!card || cardMarks[item.cardId]?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
+            conflict();
+          }
+        }
+        if (seen.size !== currentKeptIds.size) conflict();
       }
       return room;
     }
@@ -1036,12 +1147,12 @@ export function createConferenceRoom(opts = {}) {
     return room;
   }
 
-  async function graduate(id, { backend, rootDir, fromChanges = false } = {}) {
-    graduationRoom(id, { fromChanges });
+  async function graduate(id, { backend, rootDir, fromChanges = false, expectedKept } = {}) {
+    graduationRoom(id, { fromChanges, expectedKept });
     const agents = opts.agents ?? await backend.listAgents();
     const teams = opts.teams ?? loadTeamsRegistry(rootDir);
-    // A round may have started while the runner was listing agents.
-    const room = graduationRoom(id, { fromChanges });
+    // A round may have started or cards may have changed while the runner was listing agents.
+    const room = graduationRoom(id, { fromChanges, expectedKept });
     const riffBot = agents.find(agent => council.riffBotOf(agent, teams)?.teamId === room.squad);
     if (!riffBot) throw new RoomError(404, "no live RiffBot found for this Squad");
     const docNames = (room.docs ?? []).map(doc => graduateLabel(stripDocTags(doc.name)));
@@ -1210,7 +1321,10 @@ export async function handleConference(req, res, ctx) {
         catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
       }
       const fromChanges = Boolean(body && typeof body === "object" && !Array.isArray(body) && body.fromChanges === true);
-      return ok(await service.graduate(graduate[1], { ...ctx, fromChanges }));
+      const expectedKept = fromChanges && body && typeof body === "object" && !Array.isArray(body) && body.expectedKept !== undefined
+        ? body.expectedKept
+        : undefined;
+      return ok(await service.graduate(graduate[1], { ...ctx, fromChanges, expectedKept }));
     }
     if (retryFinalizer) {
       const { room, round, roundId } = await service.startRetryFinalizer(retryFinalizer[1]);
@@ -1236,7 +1350,8 @@ export async function handleConference(req, res, ctx) {
     }
     return ok({ room: detail ? await service.patch(detail[1], body) : await service.create(body) });
   } catch (e) {
-    if (e instanceof RoomError || e instanceof AttachmentError || e instanceof ChangesError) return fail(e.status, e.message);
+    if (e instanceof ChangesError) return ctx.sendJson(res, e.status, { ok: false, error: e.message, ...(e.extra ?? {}) });
+    if (e instanceof RoomError || e instanceof AttachmentError) return fail(e.status, e.message);
     console.warn("conference request failed", e);
     return fail(500, "conference request failed");
   }

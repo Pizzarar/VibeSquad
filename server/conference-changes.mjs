@@ -42,9 +42,10 @@ const PREFERRED_EXTRACTOR_MODELS = [
 const timestamp = () => new Date().toISOString();
 
 export class ChangesError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = undefined) {
     super(message);
     this.status = status;
+    if (extra && typeof extra === "object") this.extra = extra;
   }
 }
 
@@ -83,6 +84,26 @@ function slugify(value, max = 48) {
 
 function shortHash(value) {
   return createHash("sha256").update(String(value ?? "")).digest("hex").slice(0, 6);
+}
+
+/** Deterministic per-card proposal fingerprint derived from normalized title + change text. */
+export function cardProposalFingerprint(card) {
+  const norm = value => plainLine(String(value ?? ""), 1000).toLowerCase().replace(/[^a-z0-9']+/g, " ").trim();
+  return createHash("sha256")
+    .update(`${norm(card?.title)}\n${norm(card?.change)}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** Return a copy of a RoomChangesState with per-card proposal fingerprints attached. */
+export function withCardFingerprints(changes) {
+  if (!changes || typeof changes !== "object" || !Array.isArray(changes.cards)) return changes;
+  return {
+    ...changes,
+    cards: changes.cards.map(card => (card && typeof card === "object"
+      ? { ...card, fingerprint: cardProposalFingerprint(card) }
+      : card)),
+  };
 }
 
 /** Deterministic, deduplicated card ID derived from normalized section + title. */
@@ -257,18 +278,18 @@ function expandSeatNumbers(spec) {
   return [...new Set(nums)];
 }
 
-/** Replace inline "Seat N" / "Seats 1-3, 5" references with friendly model names, stripping unresolved seat numbers. */
+/** Replace inline "Seat N" / "Seat1" / "Seats 1-3, 5" references with friendly model names, stripping unresolved seat numbers. */
 export function replaceSeatRefs(text, room) {
   if (typeof text !== "string" || !text) return "";
   if (!/\bseats?\s*\d/i.test(text)) return text;
   const seats = seatNameMap(room);
   return text
-    .replace(/\(\s*seats?\s+(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
+    .replace(/\(\s*seats?\s*(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
       const nums = expandSeatNumbers(String(spec).replace(/\band\b/gi, ","));
       const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
       return names.length ? `(${names.join(", ")})` : "";
     })
-    .replace(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
+    .replace(/\bseats?\s*(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
       const nums = expandSeatNumbers(spec);
       const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
       if (names.length) return names.join(", ");
@@ -328,21 +349,21 @@ function sanitizeCardText(text, room) {
 export function stripSeatAttribution(text, room) {
   if (typeof text !== "string" || !text) return "";
   let s = text.trim();
-  const seatGroup = "seats?\\s+\\d+(?:\\s*(?:[–\\-—,&]|and)\\s*\\d+)*";
+  const seatGroup = "seats?\\s*\\d+(?:\\s*(?:[–\\-—,&]|and)\\s*\\d+)*";
   const sideGroup = `${seatGroup}(?:\\s+(?:vs\\.?|versus|and)\\s+${seatGroup})*`;
   // Strip leading "Seat 2 vs Seats 1, 3, 5: " or "Seats 1–5: "
   s = s.replace(new RegExp(`^${sideGroup}\\s*:\\s*`, "i"), "");
   // Strip trailing "(Seat 1 vs Seat 2)" or "(Seats 1–5)"
   s = s.replace(new RegExp(`\\s*\\(${sideGroup}\\)\\s*$`, "i"), "");
-  // Replace any remaining inline "Seat N" with the real friendly model name, or strip bare unmapped mentions
+  // Replace any remaining inline "Seat N" / "Seat1" with the real friendly model name, or strip bare unmapped mentions
   const seats = seatNameMap(room);
   s = s
-    .replace(/\(\s*seats?\s+(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
+    .replace(/\(\s*seats?\s*(\d+(?:\s*(?:[–\-—,&]|and)\s*\d+)*)\s*\)/gi, (_full, spec) => {
       const nums = expandSeatNumbers(String(spec).replace(/\band\b/gi, ","));
       const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
       return names.length ? `(${names.join(", ")})` : "";
     })
-    .replace(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
+    .replace(/\bseats?\s*(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi, (_full, spec) => {
       const nums = expandSeatNumbers(spec);
       const names = [...new Set(nums.map(n => seats.get(n)).filter(Boolean))];
       return names.join(", ");
@@ -365,7 +386,7 @@ function normalizeModelList(rawList, room) {
   for (const item of rawList) {
     const rawName = plainLine(item, MAX_MODEL_NAME_LEN);
     if (!rawName) continue;
-    const seatMatch = /^seats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)$/i.exec(rawName);
+    const seatMatch = /^seats?\s*(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)$/i.exec(rawName);
     const expanded = seatMatch
       ? expandSeatNumbers(seatMatch[1]).map(n => seatMap.get(n)).filter(Boolean)
       : [rawName];
@@ -444,6 +465,117 @@ function stripOptionalJsonFence(raw) {
   return trimmed;
 }
 
+const TODAY_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+  "can", "currently", "do", "does", "each", "for", "from", "has", "have",
+  "if", "in", "into", "is", "it", "its", "many", "more", "most", "much",
+  "no", "none", "not", "nothing", "now", "of", "on", "only", "or", "other",
+  "our", "out", "over", "same", "so", "some", "still", "such", "than",
+  "that", "the", "their", "them", "then", "there", "these", "they", "this",
+  "those", "through", "to", "today", "up", "very", "was", "were", "what",
+  "when", "where", "which", "while", "who", "will", "with", "within", "without",
+]);
+
+const WORD_NUMBERS = new Map([
+  ["zero", "0"], ["one", "1"], ["two", "2"], ["three", "3"], ["four", "4"],
+  ["five", "5"], ["six", "6"], ["seven", "7"], ["eight", "8"], ["nine", "9"],
+  ["ten", "10"], ["eleven", "11"], ["twelve", "12"], ["thirteen", "13"], ["fourteen", "14"],
+  ["fifteen", "15"], ["sixteen", "16"], ["seventeen", "17"], ["eighteen", "18"], ["nineteen", "19"],
+  ["twenty", "20"],
+]);
+
+function stemToken(token) {
+  if (token.length >= 5 && token.endsWith("ies")) return token.slice(0, -3) + "y";
+  if (token.length >= 4 && token.endsWith("es") && /(?:sh|ch|x|z|s)es$/.test(token)) return token.slice(0, -2);
+  if (token.length >= 4 && token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
+  return token;
+}
+
+function buildSourceCorpus(room) {
+  const pieces = [];
+  if (typeof room?.slate === "string" && room.slate.trim()) pieces.push(room.slate);
+  for (const doc of room?.docs ?? []) {
+    if (doc && typeof doc.text === "string" && doc.text.trim()) pieces.push(doc.text);
+  }
+  const completed = latestCompletedRound(room);
+  if (completed) {
+    for (const rep of completed.replies ?? []) {
+      if (rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()) pieces.push(rep.text);
+    }
+  }
+  const text = pieces.join("\n").toLowerCase();
+  const tokens = new Set();
+  const stems = new Set();
+  const numbers = new Set();
+  for (const raw of text.split(/[^a-z0-9]+/)) {
+    if (!raw) continue;
+    if (/^\d+$/.test(raw)) {
+      numbers.add(raw);
+      continue;
+    }
+    const mapped = WORD_NUMBERS.get(raw);
+    if (mapped !== undefined) numbers.add(mapped);
+    if (raw.length >= 2) {
+      tokens.add(raw);
+      stems.add(stemToken(raw));
+    }
+  }
+  return { text, tokens, stems, numbers, hasContent: text.trim().length > 0 };
+}
+
+function groundTodayField(rawToday, corpus) {
+  const today = plainText(rawToday, MAX_FIELD_LEN);
+  if (!today || /^not\s+stated\.?$/i.test(today)) return "Not stated";
+  if (!corpus?.hasContent) return "Not stated";
+
+  const lower = today.toLowerCase();
+
+  // Reject fabricated currency amounts or percentages not present in the source corpus.
+  const currencyOrPct = lower.match(/(?:[$€£]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*%)/g) ?? [];
+  for (const literal of currencyOrPct) {
+    const compact = literal.replace(/\s+/g, "");
+    const digits = literal.match(/\d+(?:[.,]\d+)?/)?.[0];
+    if (!corpus.text.includes(compact) && !(digits && corpus.text.includes(digits) && (literal.includes("$") ? corpus.text.includes("$") : literal.includes("%") ? corpus.text.includes("%") : true))) {
+      return "Not stated";
+    }
+  }
+
+  // Extract standalone numbers (including spelled-out 0..20) and verify each appears in the source corpus.
+  const todayNumbers = new Set();
+  const contentTokens = [];
+  for (const word of lower.split(/[^a-z0-9]+/)) {
+    if (!word) continue;
+    if (/^\d+$/.test(word)) {
+      todayNumbers.add(word);
+      continue;
+    }
+    const mapped = WORD_NUMBERS.get(word);
+    if (mapped !== undefined) {
+      todayNumbers.add(mapped);
+      continue;
+    }
+    if (word.length >= 3 && !TODAY_STOPWORDS.has(word)) {
+      contentTokens.push(word);
+    }
+  }
+  for (const num of todayNumbers) {
+    if (!corpus.numbers.has(num)) return "Not stated";
+  }
+
+  if (!contentTokens.length) {
+    return todayNumbers.size > 0 ? today : "Not stated";
+  }
+  let matched = 0;
+  for (const tok of contentTokens) {
+    if (corpus.tokens.has(tok) || corpus.stems.has(stemToken(tok))) matched += 1;
+  }
+  const ratio = matched / contentTokens.length;
+  if (matched === 0 || (contentTokens.length >= 3 && ratio < 0.35)) {
+    return "Not stated";
+  }
+  return today;
+}
+
 /**
  * Strictly parse and validate a model-returned JSON payload for conference change cards.
  * Throws an Error when JSON is invalid, not an object, missing `cards`, or yields zero valid cards.
@@ -470,6 +602,7 @@ export function validateChangesPayload(raw, room = {}) {
   }
 
   const validImageIds = collectRoomImageIds(room);
+  const corpus = buildSourceCorpus(room);
   const usedCardIds = new Set();
   const rawIdToCardId = new Map();
   const cards = [];
@@ -484,7 +617,8 @@ export function validateChangesPayload(raw, room = {}) {
     const section = plainLine(sanitizeCardText(item.section, room), MAX_SECTION_LEN) || "Summary";
     const resolvedTitle = title || plainLine(change, 84) || "Change";
     const resolvedChange = change || resolvedTitle;
-    const today = plainText(sanitizeCardText(item.today, room), MAX_FIELD_LEN) || "Not stated";
+    const sanitizedToday = sanitizeCardText(item.today, room);
+    const today = groundTodayField(sanitizedToday, corpus);
     const why = plainText(sanitizeCardText(item.why, room), MAX_WHY_LEN) || "";
     const rawSize = typeof item.size === "string" ? item.size.trim().toUpperCase() : "";
     const size = ALLOWED_SIZES.has(rawSize) ? rawSize : "M";
@@ -507,6 +641,7 @@ export function validateChangesPayload(raw, room = {}) {
       size,
       modelsFor,
     };
+    baseCard.fingerprint = cardProposalFingerprint(baseCard);
     if (modelsAgainst.length) baseCard.modelsAgainst = modelsAgainst;
     if (split) baseCard.split = true;
     baseCard.picture = sanitizePicture(item.picture, baseCard, validImageIds, room);
@@ -548,14 +683,69 @@ const MARK_STOPWORDS = new Set([
   "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "with",
 ]);
 
-function cardMatchTokens(card) {
-  const raw = `${card?.title ?? ""} ${card?.change ?? ""}`.toLowerCase();
+const POSITIVE_POLARITY_WORDS = new Set([
+  "keep", "add", "show", "enable", "allow", "use", "preserve", "retain",
+  "maintain", "include", "open", "unlock", "restore", "support", "require",
+  "display", "visible",
+]);
+
+const NEGATIVE_POLARITY_WORDS = new Set([
+  "remove", "drop", "hide", "disable", "forbid", "cut", "delete", "no",
+  "not", "don't", "dont", "never", "without", "block", "ban", "eliminate",
+  "prevent", "exclude", "avoid", "won't", "wont", "can't", "cant",
+  "shouldn't", "shouldnt", "isn't", "isnt", "doesn't", "doesnt", "didn't", "didnt",
+]);
+
+function textTokens(raw) {
   const tokens = new Set();
-  for (const word of raw.split(/[^a-z0-9]+/)) {
+  for (const word of String(raw ?? "").toLowerCase().split(/[^a-z0-9]+/)) {
     if (!word || MARK_STOPWORDS.has(word)) continue;
     if (word.length >= 2 || /^\d+$/.test(word)) tokens.add(word);
   }
   return tokens;
+}
+
+function cardMatchTokens(card) {
+  return textTokens(`${card?.title ?? ""} ${card?.change ?? ""}`);
+}
+
+function cardChangeTokens(card) {
+  return textTokens(card?.change ?? "");
+}
+
+function polaritySignals(card) {
+  const fullWords = `${card?.title ?? ""} ${card?.change ?? ""}`
+    .toLowerCase()
+    .split(/[^a-z0-9']+/)
+    .filter(Boolean);
+  const pos = new Set();
+  const neg = new Set();
+  for (const w of fullWords) {
+    if (POSITIVE_POLARITY_WORDS.has(w)) pos.add(w);
+    if (NEGATIVE_POLARITY_WORDS.has(w)) neg.add(w);
+  }
+  const leadWords = `${card?.title ?? ""}`
+    .toLowerCase()
+    .split(/[^a-z0-9']+/)
+    .filter(Boolean)
+    .slice(0, 3);
+  const leadPos = leadWords.some(w => POSITIVE_POLARITY_WORDS.has(w));
+  const leadNeg = leadWords.some(w => NEGATIVE_POLARITY_WORDS.has(w));
+  return { pos, neg, leadPos, leadNeg };
+}
+
+function polarityCompatible(cardA, cardB) {
+  const a = polaritySignals(cardA);
+  const b = polaritySignals(cardB);
+  // Direct leading verb polarity reversal (e.g. "Keep ..." vs "Remove ...")
+  if ((a.leadPos && b.leadNeg) || (a.leadNeg && b.leadPos)) return false;
+  // Pure positive vs pure negative direction
+  const aSign = a.neg.size > 0 && a.pos.size === 0 ? -1 : a.pos.size > 0 && a.neg.size === 0 ? 1 : 0;
+  const bSign = b.neg.size > 0 && b.pos.size === 0 ? -1 : b.pos.size > 0 && b.neg.size === 0 ? 1 : 0;
+  if (aSign !== 0 && bSign !== 0 && aSign !== bSign) return false;
+  // Adding or dropping negation/removal words flips proposal meaning
+  if ((a.neg.size > 0) !== (b.neg.size > 0)) return false;
+  return true;
 }
 
 function jaccardSimilarity(setA, setB) {
@@ -570,8 +760,10 @@ function jaccardSimilarity(setA, setB) {
 
 /**
  * Reconcile saved card marks when upgrading from previous cards to new cards (e.g. fallback -> model).
- * Exact ID matches stay put first; remaining marks match one-to-one by best normalized Jaccard word overlap
- * (>= 0.4 over title + change tokens). Unmatched marks remain preserved on `marks.cards`.
+ * Exact ID matches stay put ONLY if polarity is compatible and change text hasn't materially diverged;
+ * remaining marks match one-to-one only when polarity is compatible AND both overall (title+change >= 0.6)
+ * and change-text (>= 0.5) Jaccard overlap are genuinely high. Unmatched old-ID marks remain preserved
+ * on `marks.cards` (off active cards) so no user notes are silently lost.
  */
 export function reconcileMarks(prevCards, nextCards, marks) {
   const out = normalizeMarks(marks);
@@ -581,7 +773,10 @@ export function reconcileMarks(prevCards, nextCards, marks) {
   const markEntries = Object.entries(out.cards);
   if (!markEntries.length) return out;
 
-  const nextIdSet = new Set(nextCards.map(c => c?.id).filter(Boolean));
+  const nextById = new Map();
+  for (const card of nextCards) {
+    if (card?.id) nextById.set(card.id, card);
+  }
   const prevById = new Map();
   for (const card of prevCards) {
     if (card?.id) prevById.set(card.id, card);
@@ -590,26 +785,51 @@ export function reconcileMarks(prevCards, nextCards, marks) {
   const claimedNextIds = new Set();
   const unmatchedOldIds = [];
   for (const [oldId] of markEntries) {
-    if (nextIdSet.has(oldId)) {
-      claimedNextIds.add(oldId);
+    if (nextById.has(oldId)) {
+      const prevCard = prevById.get(oldId);
+      const nextCard = nextById.get(oldId);
+      if (prevCard && (cardProposalFingerprint(prevCard) === cardProposalFingerprint(nextCard)
+        || (polarityCompatible(prevCard, nextCard) && jaccardSimilarity(cardChangeTokens(prevCard), cardChangeTokens(nextCard)) >= 0.5))) {
+        claimedNextIds.add(oldId);
+      } else if (!prevCard) {
+        claimedNextIds.add(oldId);
+      } else {
+        // Proposal flipped or diverged under the same ID: never carry the mark onto it.
+        delete out.cards[oldId];
+      }
     } else if (prevById.has(oldId)) {
       unmatchedOldIds.push(oldId);
     }
   }
   if (!unmatchedOldIds.length) return out;
 
-  const nextTokens = nextCards
-    .map((card, index) => ({ card, index, tokens: cardMatchTokens(card) }))
+  const nextCandidates = nextCards
+    .map((card, index) => ({
+      card,
+      index,
+      tokens: cardMatchTokens(card),
+      changeTokens: cardChangeTokens(card),
+    }))
     .filter(({ card }) => card?.id && !claimedNextIds.has(card.id));
 
   const candidates = [];
   for (let oldIdx = 0; oldIdx < unmatchedOldIds.length; oldIdx++) {
     const oldId = unmatchedOldIds[oldIdx];
-    const oldTokens = cardMatchTokens(prevById.get(oldId));
-    for (const candidate of nextTokens) {
-      const score = jaccardSimilarity(oldTokens, candidate.tokens);
-      if (score >= 0.4) {
-        candidates.push({ oldId, nextId: candidate.card.id, score, oldIdx, nextIdx: candidate.index });
+    const oldCard = prevById.get(oldId);
+    const oldTokens = cardMatchTokens(oldCard);
+    const oldChangeTokens = cardChangeTokens(oldCard);
+    for (const candidate of nextCandidates) {
+      if (!polarityCompatible(oldCard, candidate.card)) continue;
+      const overallScore = jaccardSimilarity(oldTokens, candidate.tokens);
+      const changeScore = jaccardSimilarity(oldChangeTokens, candidate.changeTokens);
+      if (overallScore >= 0.6 && changeScore >= 0.5) {
+        candidates.push({
+          oldId,
+          nextId: candidate.card.id,
+          score: (overallScore + changeScore) / 2,
+          oldIdx,
+          nextIdx: candidate.index,
+        });
       }
     }
   }
@@ -864,7 +1084,7 @@ function extractModelNamesFromText(text, room) {
     found.push(clean);
   };
   const source = String(text ?? "");
-  for (const match of source.matchAll(/\bseats?\s+(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi)) {
+  for (const match of source.matchAll(/\bseats?\s*(\d+(?:\s*(?:[–\-—,&]\s*\d+))*)\b/gi)) {
     for (const n of expandSeatNumbers(match[1])) {
       const mapped = seatMap.get(n);
       if (mapped) add(mapped);
@@ -913,6 +1133,7 @@ export function buildFallbackChanges(room, error) {
         modelsFor: extractModelNamesFromText(item.text, room),
         ...(split ? { split: true } : {}),
       };
+      card.fingerprint = cardProposalFingerprint(card);
       cards.push(card);
     }
 
@@ -930,13 +1151,15 @@ export function buildFallbackChanges(room, error) {
     if (!cards.length && questionCandidates.length) {
       for (const q of questionCandidates.slice(0, MAX_CARDS)) {
         const title = plainLine(formatSlateCardTitle(q.text, 84), MAX_TITLE_LEN) || "Open question";
-        cards.push({
+        const card = {
           id: makeCardId(q.section, title, usedCardIds),
           section: q.section,
           title,
           change: q.text,
           modelsFor: extractModelNamesFromText(q.raw, room),
-        });
+        };
+        card.fingerprint = cardProposalFingerprint(card);
+        cards.push(card);
       }
     }
   } else {
@@ -949,13 +1172,15 @@ export function buildFallbackChanges(room, error) {
         const body = plainText(stripSeatAttribution(cleanSlateItemText(reply.text), room), MAX_FIELD_LEN);
         if (!body) continue;
         const title = plainLine(formatSlateCardTitle(body, 84), MAX_TITLE_LEN) || `${modelName} reply`;
-        cards.push({
+        const card = {
           id: makeCardId("Round replies", title, usedCardIds),
           section: "Round replies",
           title,
           change: body,
           modelsFor: /^seats?\s*\d/i.test(modelName) ? [] : [modelName],
-        });
+        };
+        card.fingerprint = cardProposalFingerprint(card);
+        cards.push(card);
       }
     }
   }
@@ -976,9 +1201,44 @@ export function buildFallbackChanges(room, error) {
 }
 
 function clipForPrompt(text, limit) {
+  if (limit <= 0) return "";
   const s = council.stripFrameTags(String(text ?? "")).trim();
   if (s.length <= limit) return s;
-  return clipSurrogateSafe(s, Math.max(0, limit - 8)) + " …(cut)";
+  if (limit <= 10) return clipSurrogateSafe(s, limit);
+  return clipSurrogateSafe(s, limit - 8) + " …(cut)";
+}
+
+const BASELINE_HEADING_RE = /existing material|today'?s game|current state|as-is|baseline|what exists/i;
+
+/**
+ * Split markdown text into priority baseline sections (matching BASELINE_HEADING_RE)
+ * and the remaining head content so baseline facts at the tail of long Slate/docs aren't clipped.
+ */
+function splitBaselineSections(rawText) {
+  const cleaned = council.stripFrameTags(String(rawText ?? "")).replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) return { priority: [], rest: "" };
+  const lines = cleaned.split("\n");
+  const sections = [];
+  let current = { heading: "", lines: [] };
+  for (const line of lines) {
+    if (/^#{1,6}\s+/.test(line)) {
+      if (current.heading || current.lines.length) sections.push(current);
+      current = { heading: line, lines: [line] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  if (current.heading || current.lines.length) sections.push(current);
+
+  const priority = [];
+  const restParts = [];
+  for (const sec of sections) {
+    const body = sec.lines.join("\n").trim();
+    if (!body) continue;
+    if (sec.heading && BASELINE_HEADING_RE.test(sec.heading)) priority.push(body);
+    else restParts.push(body);
+  }
+  return { priority, rest: restParts.join("\n\n").trim() };
 }
 
 /** Build the short extraction prompt reading Slate, completed replies (by model name), docs, and image IDs. */
@@ -1026,29 +1286,36 @@ export function buildChangesPrompt(room) {
     "<packet>",
   ].join("\n");
 
-  const parts = [];
-  let budget = MAX_EXTRACTOR_PACKET_CHARS;
+  const blocks = [];
+  let remaining = MAX_EXTRACTOR_PACKET_CHARS;
+  const pushBlock = (text, priority = false) => {
+    const clean = String(text ?? "").trim();
+    if (!clean) return false;
+    const sep = blocks.length ? 2 : 0; // "\n\n"
+    if (clean.length + sep > remaining) return false;
+    blocks.push({ text: clean, priority });
+    remaining -= clean.length + sep;
+    return true;
+  };
 
+  // Header metadata (Room title, lineup legend, room images)
   const titleLine = `Room title: ${plainLine(room?.title, 160) || "Conference"}`;
-  parts.push(titleLine);
-  budget -= titleLine.length;
+  pushBlock(clipForPrompt(titleLine, Math.min(titleLine.length, remaining)), true);
 
   const seats = seatNameMap(room);
-  if (seats.size) {
+  if (seats.size && remaining > 40) {
     const legend = "Lineup legend (use these model names, NEVER write Seat N):\n"
       + Array.from(seats.entries())
         .sort((a, b) => a[0] - b[0])
         .map(([num, name]) => `- Seat ${num} = ${name}`)
         .join("\n");
-    parts.push(legend);
-    budget -= legend.length;
+    pushBlock(clipForPrompt(legend, Math.min(legend.length, Math.max(0, remaining - 2))), true);
   }
 
   const images = collectRoomImages(room);
-  if (images.length) {
+  if (images.length && remaining > 40) {
     const imgBlock = "Room images (only valid imageId values):\n" + images.map(img => `- ${img.id}: ${img.name}`).join("\n");
-    parts.push(imgBlock);
-    budget -= imgBlock.length;
+    pushBlock(clipForPrompt(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
   }
 
   const slate = typeof room?.slate === "string" ? room.slate.trim() : "";
@@ -1058,28 +1325,70 @@ export function buildChangesPrompt(room) {
     : [];
   const docs = (room?.docs ?? []).filter(d => d && typeof d.text === "string" && d.text.trim());
 
-  // Always keep a balanced budget across Slate, docs, and replies so `Today` stays grounded even with a rich Slate.
-  const sections = [];
-  if (slate) sections.push({ key: "slate", cap: 5500, rawLen: slate.length });
-  if (docs.length) {
-    const rawDocsLen = docs.reduce((sum, d) => sum + d.text.length + (d.name?.length ?? 0) + 12, 0);
-    sections.push({ key: "docs", cap: 3500, rawLen: rawDocsLen });
+  const slateSplit = splitBaselineSections(slate);
+  const docSplits = docs.map(d => ({
+    name: plainLine(d.name, 120) || "doc",
+    ...splitBaselineSections(d.text),
+  }));
+
+  // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
+  const priorityPieces = [];
+  for (const sec of slateSplit.priority) {
+    priorityPieces.push({ label: "[Slate baseline]", text: sec });
   }
-  if (okReplies.length) {
-    const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length + 24, 0);
-    sections.push({ key: "replies", cap: 3000, rawLen: rawRepliesLen });
+  for (const d of docSplits) {
+    for (const sec of d.priority) {
+      priorityPieces.push({ label: `[Doc baseline: ${d.name}]`, text: sec });
+    }
+  }
+  if (priorityPieces.length && remaining > 80) {
+    const header = "Baseline context (existing state — ground 'today' here):\n";
+    const availForPriority = Math.max(0, remaining - 2 - header.length);
+    const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
+    const kept = [];
+    let usedInPriority = 0;
+    for (const piece of priorityPieces) {
+      const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
+      if (pieceAvail < 60) break;
+      const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail));
+      if (!body) continue;
+      const entry = `${piece.label}\n${body}`;
+      kept.push(entry);
+      usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+    }
+    if (kept.length) {
+      pushBlock(header + kept.join("\n\n"), true);
+    }
   }
 
-  const usableBudget = Math.max(0, budget - sections.length * 48);
+  // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
+  const slateRest = slateSplit.rest;
+  const docRests = docSplits.filter(d => d.rest);
+  const sections = [];
+  if (slateRest) sections.push({ key: "slate", cap: 4500, headerLen: 7, rawLen: slateRest.length });
+  if (docRests.length) {
+    const headerLen = "Attached docs (excerpts):\n".length;
+    const perOverhead = docRests.reduce((sum, d) => sum + d.name.length + 12, 0);
+    const rawDocsLen = docRests.reduce((sum, d) => sum + d.rest.length, 0) + headerLen + perOverhead;
+    sections.push({ key: "docs", cap: 3000, headerLen, rawLen: rawDocsLen });
+  }
+  if (okReplies.length) {
+    const headerLen = "Completed round replies (excerpts):\n".length;
+    const perOverhead = okReplies.reduce((sum, r) => sum + seatLabelForReply(r, room).length + 6, 0);
+    const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length, 0) + headerLen + perOverhead;
+    sections.push({ key: "replies", cap: 2600, headerLen, rawLen: rawRepliesLen });
+  }
+
+  const sepBudget = sections.length * 2;
+  const usable = Math.max(0, remaining - sepBudget);
   const allocated = new Map();
   let used = 0;
   for (const sec of sections) {
-    const share = Math.min(sec.rawLen, sec.cap, Math.max(0, usableBudget - used));
+    const share = Math.min(sec.rawLen, sec.cap, Math.max(0, usable - used));
     allocated.set(sec.key, share);
     used += share;
   }
-  // If any section used less than its cap, redistribute spare room within the packet budget.
-  let spare = Math.max(0, usableBudget - used);
+  let spare = Math.max(0, usable - used);
   if (spare > 0) {
     for (const sec of sections) {
       if (spare <= 0) break;
@@ -1093,46 +1402,85 @@ export function buildChangesPrompt(room) {
     }
   }
 
-  if (slate && (allocated.get("slate") ?? 0) > 0) {
-    parts.push("Slate:\n" + clipForPrompt(slate, allocated.get("slate")));
+  const slateBudget = allocated.get("slate") ?? 0;
+  if (slateRest && slateBudget > 20) {
+    const header = "Slate:\n";
+    const body = clipForPrompt(slateRest, slateBudget - header.length);
+    if (body) pushBlock(header + body);
   }
 
-  if (docs.length && (allocated.get("docs") ?? 0) > 0) {
-    const docsBudget = allocated.get("docs");
-    const perDoc = Math.max(120, Math.floor(docsBudget / docs.length));
-    const docLines = docs.map(d => `[Doc: ${plainLine(d.name, 120) || "doc"}]\n${clipForPrompt(d.text, perDoc)}`);
-    parts.push("Attached docs (excerpts):\n" + docLines.join("\n\n"));
+  const docsBudget = allocated.get("docs") ?? 0;
+  if (docRests.length && docsBudget > 30) {
+    const header = "Attached docs (excerpts):\n";
+    let docRem = docsBudget - header.length;
+    const docLines = [];
+    for (let i = 0; i < docRests.length; i++) {
+      const d = docRests[i];
+      const left = docRests.length - i;
+      const label = `[Doc: ${d.name}]\n`;
+      const sepLen = docLines.length ? 2 : 0;
+      const slot = Math.floor((docRem - sepLen) / left);
+      const bodyBudget = slot - label.length;
+      if (bodyBudget < 10) continue;
+      const body = clipForPrompt(d.rest, bodyBudget);
+      if (!body) continue;
+      const entry = label + body;
+      docLines.push(entry);
+      docRem -= entry.length + sepLen;
+    }
+    if (docLines.length) pushBlock(header + docLines.join("\n\n"));
   }
 
-  if (okReplies.length && (allocated.get("replies") ?? 0) > 0) {
-    const replyBudget = allocated.get("replies");
-    const perReply = Math.max(120, Math.floor(replyBudget / okReplies.length));
-    const lines = okReplies.map(r => `- ${seatLabelForReply(r, room)}: ${clipForPrompt(r.text, perReply)}`);
-    parts.push("Completed round replies (excerpts):\n" + lines.join("\n"));
+  const replyBudget = allocated.get("replies") ?? 0;
+  if (okReplies.length && replyBudget > 25) {
+    const header = "Completed round replies (excerpts):\n";
+    let repRem = replyBudget - header.length;
+    const lines = [];
+    for (let i = 0; i < okReplies.length; i++) {
+      const r = okReplies[i];
+      const left = okReplies.length - i;
+      const label = `- ${seatLabelForReply(r, room)}: `;
+      const sepLen = lines.length ? 1 : 0;
+      const slot = Math.floor((repRem - sepLen) / left);
+      const bodyBudget = slot - label.length;
+      if (bodyBudget < 10) continue;
+      const body = clipForPrompt(r.text, bodyBudget);
+      if (!body) continue;
+      const entry = label + body;
+      lines.push(entry);
+      repRem -= entry.length + sepLen;
+    }
+    if (lines.length) pushBlock(header + lines.join("\n"));
   }
 
-  return `${instructions}\n${parts.join("\n\n")}\n</packet>`;
+  // Hard mathematical cap on <packet> contents.
+  let packetBody = blocks.map(b => b.text).join("\n\n");
+  if (packetBody.length > MAX_EXTRACTOR_PACKET_CHARS) {
+    packetBody = clipSurrogateSafe(packetBody, MAX_EXTRACTOR_PACKET_CHARS);
+  }
+  return `${instructions}\n${packetBody}\n</packet>`;
 }
 
-/** Pick the fastest available tools-off model for card extraction. */
+function isToolsOffSeat(seat) {
+  return Boolean(seat && Array.isArray(seat.toolsAllowed) && seat.toolsAllowed.length === 0);
+}
+
+/** Pick the fastest available tools-off model for card extraction. Never returns a tool-capable guest. */
 export function pickExtractorSeat(room, capOpts = {}) {
-  const available = council.guestSeats(council.withLastQuota(capOpts)).filter(s => s.available);
+  const available = council.guestSeats(council.withLastQuota(capOpts)).filter(s => s.available && isToolsOffSeat(s));
   if (!available.length) return null;
 
   for (const modelId of PREFERRED_EXTRACTOR_MODELS) {
-    const match = available.find(s => s.model === modelId && (!s.toolsAllowed || s.toolsAllowed.length === 0));
+    const match = available.find(s => s.model === modelId);
     if (match) return match;
   }
 
   const lineupKeys = new Set((room?.lineup ?? []).map(s => `${s?.provider}:${s?.model}`.toLowerCase()));
-  const lineupNoTools = available.find(s => lineupKeys.has(`${s.provider}:${s.model}`.toLowerCase()) && (!s.toolsAllowed || s.toolsAllowed.length === 0));
+  const lineupNoTools = available.find(s => lineupKeys.has(`${s.provider}:${s.model}`.toLowerCase()));
   if (lineupNoTools) return lineupNoTools;
 
-  const nonOllamaNoTools = available.find(s => !s.model.startsWith("ollama/") && (!s.toolsAllowed || s.toolsAllowed.length === 0));
+  const nonOllamaNoTools = available.find(s => !s.model.startsWith("ollama/"));
   if (nonOllamaNoTools) return nonOllamaNoTools;
-
-  const lineupAny = available.find(s => lineupKeys.has(`${s.provider}:${s.model}`.toLowerCase()));
-  if (lineupAny) return lineupAny;
 
   return available[0];
 }

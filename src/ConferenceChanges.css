@@ -878,6 +878,13 @@ html[data-skin="final-mock"] .cc-action-bar {
   font-weight: 700;
 }
 
+.cc-build-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cc-muted);
+  opacity: 0.85;
+}
+
 .cc-count.is-keep { color: var(--cc-keep-ink); }
 .cc-count.is-talk { color: var(--cc-talk-ink); }
 .cc-count.is-cut { color: var(--cc-cut-ink); }
@@ -1133,5 +1140,10 @@ html[data-skin="final-mock"] .cc-action-bar {
     width: 100%;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cc-build-hint {
+    margin-left: auto;
+    font-size: 11px;
   }
 }

@@ -26,10 +26,16 @@ export type ChangeCard = {
   change: string;
   why?: string;
   size?: ChangeSize;
+  fingerprint?: string;
   modelsFor: string[];
   modelsAgainst?: string[];
   split?: boolean;
   picture?: ChangePicture;
+};
+
+export type ExpectedKeptCard = {
+  cardId: string;
+  fingerprint: string;
 };
 
 export type ChangeQuestion = {
@@ -48,6 +54,8 @@ export type OwnerChangeMarks = {
 
 export type RoomChangesState = {
   roundId: string | null;
+  sourceRoundId?: string | null;
+  sourceRevision?: string;
   generatedAt: string;
   source: "model" | "fallback";
   extractorModel?: string;
@@ -65,6 +73,7 @@ export type SaveChangeMarksInput = {
   choice?: string | null;
   answer?: string;
   roomNote?: string;
+  cardsRevision?: string;
 };
 /** Set by the server relay: images this seat got, or why it did not. */
 export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
@@ -196,13 +205,30 @@ const roomPath = (id: string) => `${roomsPath}/${encodeURIComponent(id)}`;
 const docsPath = (id: string) => `${roomPath(id)}/docs`;
 const docPath = (id: string, docId: string) => `${docsPath(id)}/${encodeURIComponent(docId)}`;
 
+export class ConferenceRequestError extends Error {
+  status: number;
+  data: Record<string, unknown>;
+  constructor(status: number, message: string, data: Record<string, unknown>) {
+    super(message);
+    this.name = "ConferenceRequestError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 async function request<T>(url: string, method = "GET", body?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, {
     method, signal, cache: "no-store",
     ...(body && { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }),
   });
   const data = await response.json();
-  if (!response.ok || !data.ok) throw new Error(data.error || `Conference request failed (${response.status})`);
+  if (!response.ok || !data.ok) {
+    throw new ConferenceRequestError(
+      response.status,
+      data.error || `Conference request failed (${response.status})`,
+      data && typeof data === "object" ? data : {},
+    );
+  }
   return data;
 }
 
@@ -468,8 +494,17 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
-  graduate: (id: string, options?: { fromChanges?: boolean }) =>
-    request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST", options?.fromChanges ? { fromChanges: true } : undefined),
+  graduate: (id: string, options?: { fromChanges?: boolean; expectedKept?: ExpectedKeptCard[] }) =>
+    request<{ agentId: string; roomId: string; message: string }>(
+      `${roomPath(id)}/graduate`,
+      "POST",
+      options?.fromChanges
+        ? {
+            fromChanges: true,
+            ...(options.expectedKept !== undefined ? { expectedKept: options.expectedKept } : {}),
+          }
+        : undefined,
+    ),
   getChanges: (id: string, signal?: AbortSignal) =>
     request<{ changes: RoomChangesState; generating?: boolean; needsGenerate?: boolean }>(`${roomPath(id)}/changes`, "GET", undefined, signal),
   generateChanges: (id: string, signal?: AbortSignal) =>
