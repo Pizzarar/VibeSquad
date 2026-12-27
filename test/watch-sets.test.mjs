@@ -1,7 +1,7 @@
 // Watch sets (docs/PLAN_COMPLETION_DIGEST_RELAY.md W1): registry, state machine, one-shot fire, persistence across a restart,
 // stall pings, retired-owner reroute, and the hold-back of watched items from the normal per-event wakes.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -844,7 +844,7 @@ const NOW = Date.now();
 const FULL = (pid, extra = {}) => ({ pid, agentId: "rn-a", startedAt: NOW - 5 * MIN, full: true, files: [], ...extra });
 const PART = (pid) => ({ pid, agentId: "rn-p", startedAt: NOW + 1000, full: false, files: ["a", "b", "c", "d", "e"] });
 async function suiteWatch(sb, armAt) {
-  const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: armAt, tmpdir: sb.tmp, alive: (pid) => pid === 111 || pid === 222 });
+  const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: armAt });
   const ctl = engineFor(sb, { clock: { t: armAt + MIN }, alive: (pid) => pid === 111 || pid === 222 });
   await ctl.engine.tick();
   return { ...ctl, item: () => ctl.engine.get(a.id).items[0] };
@@ -916,6 +916,55 @@ test("H1: back-to-back full runs: run #1's old record never fires a watch armed 
   }
 });
 
+test("H1: a died run followed by a queued full run before the next tick reports the death once; a FAIL then a queued full run reports that FAIL", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    recordDied(paths, FULL(333, { startedAt: NOW - MIN }));
+    writeFileSync(paths.lock, JSON.stringify(FULL(222, { startedAt: Date.now() })));
+    const w = await suiteWatch(sb, NOW - 10 * MIN);
+    assert.equal(w.delivered.length, 1);
+    assert.match(w.delivered[0].text, /died/);
+    w.clock.t += MIN;
+    await w.engine.tick();
+    assert.equal(w.delivered.length, 1, "the death is reported once");
+    rmSync(paths.last);
+    const run = FULL(111, { startedAt: NOW - MIN });
+    writeFileSync(paths.lock, JSON.stringify(run));
+    finishSlot(paths, run, { tests: 5, pass: 4, fail: 1, failingFiles: ["f.test.mjs"] });
+    writeFileSync(paths.lock, JSON.stringify(FULL(222, { startedAt: Date.now() })));
+    const w2 = await suiteWatch(sb, NOW - 10 * MIN);
+    assert.equal(w2.item().state, "fail");
+    assert.match(w2.delivered[0].text, /FAIL 4\/5/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("M1: a full run tracked since arming that dies with nobody taking the lock reports holder-dead; an untracked dead lock from before arming stays ignored", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const alive = new Set([111]);
+    writeFileSync(paths.lock, JSON.stringify(FULL(111)));
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
+    const ctl = engineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => alive.has(pid) });
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].phase, "running");
+    alive.delete(111);
+    ctl.clock.t += MIN;
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].reason, "holder-dead");
+    // never tracked: dead before arming
+    const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
+    ctl.clock.t += MIN;
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(b.id).items[0].phase, "queued");
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("H2: the newest full record across both folders is judged, whatever its outcome (a primary partial hides nothing)", async () => {
   const sb = sandbox();
   const legacy = join(sb.dir, "legacy");
@@ -959,16 +1008,18 @@ test("H3: full then partial then partial keeps the full result; one write, an I/
     assert.equal(last.full, false);
     assert.deepEqual(last.lastFull, full, "the full record is carried, not nested");
     assert.equal(last.lastFull.lastFull, undefined);
-    // I/O error on the one write: the rename onto a directory fails; the previous record is untouched.
+    // I/O error on the one write (dir not writable): the previous last.json is untouched and no .tmp stays.
     const before = readFileSync(paths.last, "utf8");
     const p = PART(63);
     writeFileSync(paths.lock, JSON.stringify(p));
-    rmSync(paths.last);
-    mkdirSync(paths.last);
-    assert.throws(() => finishSlot(paths, p, { tests: 1, pass: 1, fail: 0, failingFiles: [] }));
-    rmSync(paths.last, { recursive: true });
-    writeFileSync(paths.last, before);
+    chmodSync(sb.tmp, 0o500);
+    try {
+      assert.throws(() => finishSlot(paths, p, { tests: 1, pass: 1, fail: 0, failingFiles: [] }));
+    } finally {
+      chmodSync(sb.tmp, 0o700);
+    }
     assert.equal(readFileSync(paths.last, "utf8"), before);
+    assert.deepEqual(readdirSync(sb.tmp).filter((n) => n.endsWith(".tmp")), []);
     // the reader: armed before the full run finished, the carried full PASS is still read
     const w = await suiteWatch(sb, NOW - 10 * MIN);
     assert.match(w.delivered[0].text, /PASS 3\/3/);
