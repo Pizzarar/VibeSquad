@@ -2117,8 +2117,9 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       assert.match(movingText, /active now/i, `desk ${theme}: shows active now`);
       assert.match(movingText, /last active 4 min ago/i, `desk ${theme}: shows last active 4 min ago`);
       assert.doesNotMatch(movingText, /\bthis turn\b|Started yesterday|\b9h \d+m\b/i, `desk ${theme}: no turn age / Started yesterday on cards`);
-      assert.match(floorText, /The worker crashed/, `desk ${theme}: crash failure reason`);
-      assert.match(floorText, /No reason was recorded/, `desk ${theme}: missing failure reason`);
+      assert.match(floorText, /Anchor winch solver exited with code 1/, `desk ${theme}: cleaned failure reason without guessing`);
+      assert.match(floorText, /Stopped with an error/, `desk ${theme}: missing failure reason`);
+      assert.match(floorText, /stopped .+ ago/i, `desk ${theme}: labeled age on failed row`);
 
       // Inspect shows same done/left wording & clearly labelled total age
       await page.locator('[data-testid^="floor-tile-"]').filter({ hasText: "Harbor Lights" }).click();
@@ -2132,9 +2133,11 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       assert.match(mvInsp, /Current turn age:/i, `desk ${theme}: Inspect labels current turn age`);
       await page.getByTestId("floor-inspector-close").click();
 
-      // Dismiss one row so "N dismissed · Show" appears and check desktop min 24px
+      // Dismiss one row so Undo bar + "N dismissed · Show" appear and check desktop min 24px
       await page.locator(".floor-unblock-row").filter({ hasText: "Anchor Winch" }).getByRole("button", { name: /Dismiss/i }).click();
       await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByTestId("floor-undo-bar").waitFor({ state: "visible", timeout: 5_000 });
+      assert.match((await page.getByTestId("floor-undo-bar").innerText()), /Dismissed Anchor Winch/i, `desk ${theme}: Undo bar names dismissed row`);
       const smallDesk = await page.evaluate(() => [...document.querySelectorAll(".floor-win button, .floor-win a, .floor-win [role=button]")]
         .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.height < 23.5; })
         .map((e) => `${(e.textContent || e.getAttribute("aria-label") || "").trim().slice(0, 24)}:${Math.round(e.getBoundingClientRect().width)}x${Math.round(e.getBoundingClientRect().height)}`));
@@ -2143,8 +2146,10 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       const contrastFails = await measureContrast(page);
       assert.deepEqual(contrastFails, [], `desk ${theme}: contrast failures: ${JSON.stringify(contrastFails)}`);
 
-      // Restore so tab-stop check sees FAILED/STOPPED rows cleanly
-      await page.getByTestId("floor-unblock-restore").click();
+      // Undo restores the single dismissed row
+      await page.getByTestId("floor-undo-btn").click();
+      await page.locator(".floor-unblock-row").filter({ hasText: "Anchor Winch" }).waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(await page.getByTestId("floor-undo-bar").count(), 0, `desk ${theme}: Undo bar closes after Undo`);
       await page.waitForTimeout(100);
       const extraStops = await page.evaluate(() => [...document.querySelectorAll(".floor-unblock-row")]
         .filter((row) => row.querySelector("button")?.textContent?.trim() === "Inspect" && row.getAttribute("tabindex") === "0")

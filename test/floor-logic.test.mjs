@@ -744,9 +744,10 @@ test("moving card separates current turn clock from total age, shows check loop,
   assert.equal(card.checkRound, 9);
   assert.equal(card.failedChecks, 8);
   assert.equal(card.checkLoopLabel, "Check 9 · failed 8 times");
-  // Unrelated steps from the same feature must NOT appear on this job's card.
-  assert.deepEqual(card.pieces, []);
-  assert.equal(card.stepText, "Running tests");
+  // UX M1: Moving card counts & piece list reflect the whole feature (same as Inspect).
+  assert.equal(card.stepRatio, "0 done · 4 left");
+  assert.equal(card.stepText, "0 done · 4 left · Running tests");
+  assert.equal(card.pieces.length, 4);
   assert.doesNotMatch(card.stepText ?? "", /Step \d+\/\d+/);
 });
 
@@ -1471,9 +1472,9 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
       unblockTag: null,
     },
     {
-      name: "H3: reviewer stamped for A saying PASS 0/0/0 B is unusable (stays Needs review, never Ready)",
+      name: "H3: reviewer stamped for A saying PASS 0/0/0 B is unusable (stays In review, never Ready)",
       feature: "H3 Mismatched Sha",
-      tileStatus: "Needs review",
+      tileStatus: "In review",
       tileLive: false,
       inReady: false,
       finishedIsLive: null,
@@ -2557,7 +2558,7 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED: dismiss persists, returns on chang
     assert.equal(mHidden.dismissedUnblock.length, 1);
     assert.doesNotMatch(mHidden.tickerText, /Feature-based Timeline/);
 
-    // 5. Changed reason brings the row back automatically.
+    // 5. Same event reworded STAYS dismissed (round 9 M1: dismissal tracks event identity, never wording).
     const changedReasonStatus = {
       ...baseStatus,
       work: baseStatus.work.map((w) =>
@@ -2571,8 +2572,8 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED: dismiss persists, returns on chang
       ),
     };
     const mChanged = build({ status: changedReasonStatus, views, isHidden: isLocallyHidden });
-    assert.ok(mChanged.unblock.some((u) => u.title === "Feature-based Timeline"), "changed failure reason must resurface dismissed row");
-    assert.equal(mChanged.dismissedUnblock.length, 0);
+    assert.equal(mChanged.unblock.some((u) => u.title === "Feature-based Timeline"), false, "rewording the same event must stay dismissed");
+    assert.equal(mChanged.dismissedUnblock.length, 1);
 
     // 6. New attempt brings the row back even with the same reason.
     const newAttemptStatus = {
@@ -2734,13 +2735,13 @@ test("round 8: N done · N left at every size, last-active labels on cards, and 
     assert.equal(tile?.stepText, expectedReason, `${feat} tile reason`);
     assert.equal(m.inspectors[tile.key]?.reason, expectedReason, `${feat} tile inspector reason`);
   };
-  expectFail("Anchor Winch", "The worker crashed");
-  expectFail("Chart Export", "Ran out of usage");
-  expectFail("Buoy Sync", "Timed out");
-  expectFail("Flare Cap", "Blocked by a permission check");
+  expectFail("Anchor Winch", "Anchor winch solver exited with code 1");
+  expectFail("Chart Export", "Rate limit exceeded (429)");
+  expectFail("Buoy Sync", "Export timed out");
+  expectFail("Flare Cap", "Permission denied: bash");
   expectFail("Cargo Chute", "Latch check failed twice");
-  expectFail("Signal Rig", "The worker crashed");
-  expectFail("Mystery Rig", "No reason was recorded");
+  expectFail("Signal Rig", "Process exited (signal SIGKILL)");
+  expectFail("Mystery Rig", "Stopped with an error");
 
   // Keep: real owner ask can never be dismissed
   const askUb = m.unblock.find((u) => u.kind === "needs-you");
@@ -2819,7 +2820,7 @@ test("round 8 code review M2/M3/M4/M5/L2/L3: raw dismiss detail, sibling failure
     assert.ok(ub2a?.dismissId && ub2a?.dismissSignature);
     dismissLocal(ub2a.dismissId, ub2a.dismissSignature);
     const m2b = build({ status: mkStale("dependency was cancelled"), views: [makeView([{ id: "core", members: [] }])], isHidden: isLocallyHidden });
-    assert.equal(m2b.unblock.some((u) => u.title === "Stale Unit"), true, "changed raw DISPATCH_STALE detail must resurface dismissed row");
+    assert.equal(m2b.unblock.some((u) => u.title === "Stale Unit"), false, "reworded same DISPATCH_STALE event stays dismissed (R9 M1)");
     resetAttentionLocal();
 
     // M3 & M4: shared named feature with stalled Alpha and failed Beta.
@@ -2919,4 +2920,396 @@ test("round 8 code review M2/M3/M4/M5/L2/L3: raw dismiss detail, sibling failure
   } finally {
     resetAttentionLocal();
   }
+});
+
+test("round 9 H1: newer truncated or unknown review never falls back to an older PASS", () => {
+  const tip = "aaa1111deadbeef";
+  const olderPass = makeAgent("rev-old-pass", {
+    status: "idle",
+    agentType: "review",
+    createdAt: new Date(NOW - 120_000).toISOString(),
+    updatedAt: new Date(NOW - 90_000).toISOString(),
+    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: tip, kind: "code", validForStamp: true },
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r9-h1", branch: "feat/r9-h1", "vs.review-tip": tip, feature: "Stale Ready Feature" },
+  });
+  const newerTrunc = makeAgent("rev-new-trunc", {
+    status: "idle",
+    agentType: "review",
+    createdAt: new Date(NOW - 60_000).toISOString(),
+    updatedAt: new Date(NOW - 30_000).toISOString(),
+    reviewVerdictTruncated: true,
+    lastMessage: `PASS 0/0/0 ${tip}`,
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r9-h1", branch: "feat/r9-h1", "vs.review-tip": tip, feature: "Stale Ready Feature" },
+  });
+  const status = makeStatus({
+    work: [{
+      workId: "u-r9-h1",
+      project: P,
+      lane: "core",
+      state: "done",
+      nextAction: "Stale Ready Feature",
+      publish: { state: "unpublished", sha: tip },
+      writerProvenance: [{ sha: tip, family: "claude" }],
+      dispatch: { branch: "feat/r9-h1", attempts: [{ agentId: "w-r9-h1", profile: "implement", ts: new Date(NOW - 180_000).toISOString() }] },
+    }],
+    laneNext: { [`${P}/core`]: [{ id: "u-r9-h1", status: "done", branch: "feat/r9-h1", goal: "Stale Ready Feature", feature: "Stale Ready Feature" }] },
+  });
+  const mTrunc = build({ status, views: [makeView([{ id: "core", members: [makeMember(olderPass, { agentType: "review" }), makeMember(newerTrunc, { agentType: "review" })] }])] });
+  const tileTrunc = mTrunc.mapTiles.find((t) => t.title === "Stale Ready Feature");
+  assert.ok(tileTrunc);
+  assert.equal(mTrunc.readyStrip.some((r) => r.title.includes("Stale Ready Feature")), false, "truncated newer review must block Ready");
+  assert.equal(tileTrunc.tileState, "needs-review");
+  assert.equal(tileTrunc.statusText, "In review");
+  assert.match(tileTrunc.stepText ?? "", /too long|still in review/i);
+
+  const newerUnknown = makeAgent("rev-new-unk", {
+    status: "idle",
+    agentType: "review",
+    createdAt: new Date(NOW - 60_000).toISOString(),
+    updatedAt: new Date(NOW - 20_000).toISOString(),
+    lastMessage: "No verdict line here",
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r9-h1", branch: "feat/r9-h1", "vs.review-tip": tip, feature: "Stale Ready Feature" },
+  });
+  const mUnk = build({ status, views: [makeView([{ id: "core", members: [makeMember(olderPass, { agentType: "review" }), makeMember(newerUnknown, { agentType: "review" })] }])] });
+  assert.equal(mUnk.readyStrip.some((r) => r.title.includes("Stale Ready Feature")), false, "unknown newer review must block Ready");
+});
+
+test("round 9 H2: failure text redacts secrets and caps size once; dismissal storage keeps short id only and drops legacy entries", () => {
+  resetAttentionLocal();
+  try {
+    const fakeToken = "sk_live_FAKE9876543210secretXYZ";
+    const huge = `Error: Authorization: Bearer ${fakeToken} failed while syncing. ` + "payload ".repeat(800_000);
+    const worker = makeAgent("ag-sec", {
+      status: "error",
+      errorTurnId: "turn-sec-1",
+      lastError: huge,
+      updatedAt: new Date(NOW - 30_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: "u-sec", feature: "Secret Feature" },
+    });
+    const status = makeStatus({
+      work: [{ workId: "u-sec", project: P, lane: "core", state: "blocked", nextAction: "Secret Feature", dispatch: { attempts: [{ agentId: "ag-sec", ts: new Date(NOW - 30_000).toISOString(), outcome: "failed" }] } }],
+      laneNext: { [`${P}/core`]: [{ id: "u-sec", status: "blocked", goal: "Secret Feature", feature: "Secret Feature" }] },
+    });
+    const views = [makeView([{ id: "core", members: [makeMember(worker, { attention: { tone: "error", reason: huge } })] }])];
+    const m = build({ status, views });
+    const ub = m.unblock.find((u) => u.title === "Secret Feature");
+    const tile = m.mapTiles.find((t) => t.title === "Secret Feature");
+    assert.ok(ub && tile);
+    assert.equal(ub.reason?.includes(fakeToken), false, "token must never appear in Unblock");
+    assert.equal(tile.stepText?.includes(fakeToken), false, "token must never appear on Map tile");
+    assert.equal(m.inspectors[ub.key]?.reason?.includes(fakeToken), false, "token must never appear in Inspect");
+    assert.equal(m.inspectors[tile.key]?.reason?.includes(fakeToken), false, "token must never appear in Tile Inspect");
+    assert.ok((ub.reason ?? "").length <= 240, "failure reason must be capped");
+    assert.match(ub.reason ?? "", /\[REDACTED\]/);
+
+    dismissLocal(ub.dismissId, ub.dismissSignature);
+    const snap = JSON.stringify(snapshotAttentionLocal(NOW));
+    assert.equal(snap.includes(fakeToken), false, "storage must never contain token");
+    assert.ok(snap.length < 512, `storage payload must be tiny, got ${snap.length}`);
+
+    // Legacy JSON-array dismissal containing failure text must not crash and must be purged on load.
+    const legacy = JSON.stringify({
+      snoozed: {},
+      dismissed: {
+        "floor:ub:vibesquad:old": JSON.stringify(["failed", "ERR", huge.slice(0, 5000)]),
+        "non-floor-id": "ok-sig",
+      },
+      unread: [],
+    });
+    const dropped = loadAttentionLocal(legacy, NOW);
+    assert.equal(dropped, true, "legacy Floor dismissal must be flagged as dropped");
+    const afterLoad = snapshotAttentionLocal(NOW);
+    assert.equal("floor:ub:vibesquad:old" in afterLoad.dismissed, false, "legacy Floor entry must not stay in storage");
+    assert.equal(afterLoad.dismissed["non-floor-id"], "ok-sig", "non-Floor entries must be preserved");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 9 M1: dismissal tracks worker+event/turn id (reworded stays dismissed; new failed turn resurfaces with same text)", () => {
+  resetAttentionLocal();
+  try {
+    const mk = (turnId, errorText, updatedIso) => {
+      const a = makeAgent("ag-m1", {
+        status: "error",
+        errorTurnId: turnId,
+        lastError: errorText,
+        updatedAt: updatedIso,
+        labels: { role: "worker", lane: "core", team: P, unit: "u-m1", feature: "Turn Identity" },
+      });
+      return {
+        views: [makeView([{ id: "core", members: [makeMember(a, { attention: { tone: "error", reason: errorText } })] }])],
+        status: makeStatus({
+          work: [{ workId: "u-m1", project: P, lane: "core", state: "blocked", nextAction: "Turn Identity", blockReason: `DISPATCH_STALE: ${errorText}`, dispatch: { attempts: [{ id: "att-1", agentId: "ag-m1", ts: new Date(NOW - 60_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-m1", status: "blocked", goal: "Turn Identity", feature: "Turn Identity" }] },
+        }),
+      };
+    };
+    const t0 = new Date(NOW - 60_000).toISOString();
+    const first = mk("turn-100", "First wording of error", t0);
+    const m1 = build(first);
+    const ub1 = m1.unblock.find((u) => u.title === "Turn Identity");
+    assert.ok(ub1?.dismissId && ub1?.dismissSignature);
+    dismissLocal(ub1.dismissId, ub1.dismissSignature);
+
+    // Same event reworded -> stays dismissed
+    const reworded = mk("turn-100", "Completely different wording", t0);
+    const m2 = build({ ...reworded, isHidden: isLocallyHidden });
+    assert.equal(m2.unblock.some((u) => u.title === "Turn Identity"), false, "reworded same event must stay dismissed");
+
+    // New failed turn with IDENTICAL wording -> shows again
+    const newTurn = mk("turn-101", "First wording of error", t0);
+    const m3 = build({ ...newTurn, isHidden: isLocallyHidden });
+    assert.equal(m3.unblock.some((u) => u.title === "Turn Identity"), true, "new failed turn with identical text must resurface");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 9 M2: dismissing Alpha updates shared Map tile and Inspect reason to Beta's failure", () => {
+  resetAttentionLocal();
+  try {
+    const alpha = makeAgent("ag-a", {
+      status: "error",
+      errorTurnId: "t-a1",
+      lastError: "Alpha disk failure",
+      updatedAt: new Date(NOW - 50_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: "u-a", feature: "Dual Fail" },
+    });
+    const beta = makeAgent("ag-b", {
+      status: "error",
+      errorTurnId: "t-b1",
+      lastError: "Beta network failure",
+      updatedAt: new Date(NOW - 30_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: "u-b", feature: "Dual Fail" },
+    });
+    const status = makeStatus({
+      work: [
+        { workId: "u-a", project: P, lane: "core", state: "blocked", nextAction: "Alpha piece", dispatch: { attempts: [{ id: "aa", agentId: "ag-a", ts: new Date(NOW - 50_000).toISOString(), outcome: "failed" }] } },
+        { workId: "u-b", project: P, lane: "core", state: "blocked", nextAction: "Beta piece", dispatch: { attempts: [{ id: "bb", agentId: "ag-b", ts: new Date(NOW - 30_000).toISOString(), outcome: "failed" }] } },
+      ],
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "u-a", status: "blocked", goal: "Alpha piece", feature: "Dual Fail" },
+          { id: "u-b", status: "blocked", goal: "Beta piece", feature: "Dual Fail" },
+        ],
+      },
+    });
+    const views = [makeView([{ id: "core", members: [makeMember(alpha, { attention: { tone: "error", reason: "Alpha disk failure" } }), makeMember(beta, { attention: { tone: "error", reason: "Beta network failure" } })] }])];
+    const m1 = build({ status, views });
+    const tile1 = m1.mapTiles.find((t) => t.title === "Dual Fail");
+    assert.equal(tile1?.stepText, "Alpha disk failure", "before dismiss, Alpha is the active failure reason on shared tile");
+    assert.equal(m1.inspectors[tile1.key]?.reason, "Alpha disk failure");
+    const alphaUb = m1.unblock.find((u) => u.title === "Alpha piece");
+    assert.ok(alphaUb?.dismissId && alphaUb?.dismissSignature);
+    dismissLocal(alphaUb.dismissId, alphaUb.dismissSignature);
+
+    const m2 = build({ status, views, isHidden: isLocallyHidden });
+    const tile = m2.mapTiles.find((t) => t.title === "Dual Fail");
+    assert.ok(tile);
+    assert.equal(m2.unblock.map((u) => u.title).includes("Alpha piece"), false);
+    assert.equal(m2.unblock.map((u) => u.title).includes("Beta piece"), true);
+    assert.equal(tile.stepText, "Beta network failure", "shared tile must show Beta after Alpha dismissed");
+    assert.equal(m2.inspectors[tile.key]?.reason, "Beta network failure", "shared tile Inspect must show Beta after Alpha dismissed");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 9 M3: recorded failure always gets an Unblock entry even while a sibling is running", () => {
+  const runner = makeAgent("ag-sib-run", {
+    status: "running",
+    activeTurn: { turnId: "t-run", startedAt: new Date(NOW - 20_000).toISOString() },
+    lastActivityAt: new Date(NOW - 5_000).toISOString(),
+    updatedAt: new Date(NOW - 5_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-sib", feature: "Shared Running Row" },
+  });
+  const failed = makeAgent("ag-sib-err", {
+    status: "error",
+    errorTurnId: "t-err",
+    lastError: "Sibling crashed hard",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-sib", feature: "Shared Running Row" },
+  });
+  const status = makeStatus({
+    work: [
+      { workId: "u-sib", project: P, lane: "core", state: "active", nextAction: "Shared Running Row", dispatch: { attempts: [{ agentId: "ag-sib-run", ts: new Date(NOW - 20_000).toISOString() }, { agentId: "ag-sib-err", ts: new Date(NOW - 10_000).toISOString() }] } },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-sib", status: "running", goal: "Shared Running Row", feature: "Shared Running Row" },
+      ],
+    },
+  });
+  const views = [makeView([{ id: "core", members: [makeMember(runner), makeMember(failed, { attention: { tone: "error", reason: "Sibling crashed hard" } })] }])];
+  const m = build({ status, views });
+  assert.ok(m.moving.some((c) => c.title.includes("Shared Running Row")), "feature still shows as Building in Moving");
+  const ub = m.unblock.find((u) => u.title.includes("Shared Running Row"));
+  assert.ok(ub, "recorded sibling failure must always get an Unblock entry");
+  assert.equal(ub.kind, "failed");
+  assert.equal(ub.reason, "Sibling crashed hard");
+});
+
+test("round 9 M4: failure wording never guesses causes from free-text keywords", () => {
+  const cancelled = makeAgent("ag-m4-c", {
+    status: "error",
+    lastError: "The request was cancelled by the owner before its timeout",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m4-c", feature: "Owner Cancel" },
+  });
+  const empty = makeAgent("ag-m4-e", {
+    status: "error",
+    lastError: "",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m4-e", feature: "Empty Error" },
+  });
+  const status = makeStatus({
+    work: [
+      { workId: "u-m4-c", project: P, lane: "core", state: "blocked", nextAction: "Owner Cancel", dispatch: { attempts: [{ agentId: "ag-m4-c", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } },
+      { workId: "u-m4-e", project: P, lane: "core", state: "blocked", nextAction: "Empty Error", dispatch: { attempts: [{ agentId: "ag-m4-e", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-m4-c", status: "blocked", goal: "Owner Cancel", feature: "Owner Cancel" },
+        { id: "u-m4-e", status: "blocked", goal: "Empty Error", feature: "Empty Error" },
+      ],
+    },
+  });
+  const views = [makeView([{ id: "core", members: [makeMember(cancelled, { attention: { tone: "error", reason: "The request was cancelled by the owner before its timeout" } }), makeMember(empty, { attention: { tone: "error", reason: "" } })] }])];
+  const m = build({ status, views });
+  assert.equal(m.unblock.find((u) => u.title === "Owner Cancel")?.reason, "The request was cancelled by the owner before its timeout");
+  assert.equal(m.unblock.find((u) => u.title === "Empty Error")?.reason, "Stopped with an error");
+});
+
+test("round 9 M5: last active picks newest of owner message, turn start, and agent update", () => {
+  const a = makeAgent("ag-m5-act", {
+    status: "running",
+    updatedAt: new Date(NOW - 10 * 60_000).toISOString(),
+    lastUserMessageAt: new Date(NOW - 10_000).toISOString(),
+    activeTurn: { turnId: "t-now", startedAt: new Date(NOW - 10_000).toISOString() },
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m5-act", feature: "Recent Turn" },
+  });
+  const status = makeStatus({
+    work: [{ workId: "u-m5-act", project: P, lane: "core", state: "active", nextAction: "Recent Turn", dispatch: { attempts: [{ agentId: "ag-m5-act", ts: new Date(NOW - 10 * 60_000).toISOString() }] } }],
+    laneNext: { [`${P}/core`]: [{ id: "u-m5-act", status: "running", goal: "Recent Turn", feature: "Recent Turn" }] },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(a)] }])] });
+  const card = m.moving.find((c) => c.title === "Recent Turn");
+  assert.ok(card);
+  assert.equal(card.lastActiveAt, NOW - 10_000, "lastActiveAt must pick newest of owner message / turn start / update");
+  assert.equal(card.lastActiveText === "active now" || card.lastActiveText === "last active < 1 min ago", true);
+});
+
+test("round 9 L1 & UX m4/m6: bar hover matches row count, Unblock times are labeled, Inspect pieces sort numerically", () => {
+  const items = [];
+  const laneNext = [];
+  const hist = [];
+  for (let i = 0; i < 176; i++) {
+    const id = `bk-${i + 1}`;
+    const isLive = i < 73;
+    const isActive = i === 73;
+    items.push({
+      workId: id,
+      project: P,
+      lane: "core",
+      promiseRef: "prom-r9-176",
+      state: isLive ? "done" : isActive ? "active" : "queued",
+      nextAction: `piece ${i + 1}`,
+      ...(isActive ? { dispatch: { attempts: [{ agentId: "ag-176", ts: new Date(NOW - 15_000).toISOString() }] } } : {}),
+      ...(isLive ? { publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } } : {}),
+    });
+    laneNext.push({ id, status: isLive ? "done" : isActive ? "running" : "todo", goal: `piece ${i + 1}`, feature: "Big 176" });
+    if (isLive) hist.push({ unit: id, landedAt: NOW - 5_000, inRunningVersion: true });
+  }
+  const w176 = makeAgent("ag-176", {
+    status: "running",
+    activeTurn: { turnId: "t-176", startedAt: new Date(NOW - 15_000).toISOString() },
+    labels: { role: "worker", lane: "core", team: P, unit: "bk-74" },
+  });
+  const errA = makeAgent("ag-err-age", {
+    status: "error",
+    lastError: "Disk full",
+    updatedAt: new Date(NOW - 61 * 60_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-err-age", feature: "Age Test" },
+  });
+  const status = makeStatus({
+    promises: [{ proposalId: "prom-r9-176", project: P, lane: "core", title: "Big 176", state: "in-progress", workIds: items.map((w) => w.workId) }],
+    work: [...items, { workId: "u-err-age", project: P, lane: "core", state: "blocked", nextAction: "Age Test", dispatch: { attempts: [{ agentId: "ag-err-age", ts: new Date(NOW - 61 * 60_000).toISOString(), outcome: "failed" }] } }],
+    laneNext: { [`${P}/core`]: [...laneNext, { id: "u-err-age", status: "blocked", goal: "Age Test", feature: "Age Test" }] },
+    history: { generatedAt: NOW, runningVersionState: "checked", units: hist },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(w176), makeMember(errA, { attention: { tone: "error", reason: "Disk full" } })] }])] });
+  const card = m.moving.find((c) => c.workIds.includes("bk-74"));
+  const tile = m.mapTiles.find((t) => t.title === "Big 176");
+  assert.ok(card && tile);
+  // L1 & UX M1: same count everywhere, no "102 left" on any chunk segment
+  assert.equal(card.stepRatio, "73 done · 103 left");
+  assert.equal(tile.stepRatio, "73 done · 103 left");
+  assert.equal(card.chunksTitle, "73 done · 103 left");
+  assert.equal(m.inspectors[tile.key]?.chunksTitle, "73 done · 103 left");
+  for (const ch of card.chunks) {
+    assert.doesNotMatch(ch.label, /\b102 left\b/);
+    assert.match(ch.label, /73 done · 103 left/);
+  }
+  // m4: Unblock age labels
+  const ub = m.unblock.find((u) => u.title === "Age Test");
+  assert.ok(ub?.ageText);
+  assert.match(ub.ageText, /^stopped .+ ago$/);
+  // m6: Numeric piece ordering in Inspect (same-urgency pieces: "Piece 75" before "Piece 100")
+  const pendingTitles = (m.inspectors[tile.key]?.pieces ?? []).filter((p) => p.displayState === "Not started").map((p) => p.displayTitle);
+  const idx75 = pendingTitles.findIndex((t) => /piece 75$/i.test(t));
+  const idx100 = pendingTitles.findIndex((t) => /piece 100$/i.test(t));
+  assert.ok(idx75 >= 0 && idx100 >= 0 && idx75 < idx100, `expected piece 75 before piece 100, got ${idx75} vs ${idx100} in ${JSON.stringify(pendingTitles.slice(0, 10))}`);
+});
+
+test("round 9 M6: prior M5 (real doneNoCode piece) and prior H1 (writerProvenance tip) guards fail independently", () => {
+  // Prior M5 with real doneNoCode piece (via laneFeatureUnits so it doesn't enter timeline.coming)
+  const mDnc = build({
+    status: makeStatus({
+      work: [{ workId: "dnc-1", project: P, lane: "core", state: "active", nextAction: "Active code piece", dispatch: { attempts: [{ agentId: "ag-dnc", ts: new Date(NOW - 10_000).toISOString() }] } }],
+      laneNext: {
+        [`${P}/core`]: [
+          { id: "dnc-1", status: "running", goal: "Active code piece", feature: "Real DNC" },
+          { id: "dnc-2", status: "todo", goal: "Pending code piece", feature: "Real DNC" },
+        ],
+      },
+      laneFeatureUnits: {
+        [`${P}/core`]: [
+          { id: "dnc-0", status: "done", codeState: "missing", goal: "Skipped doc piece", feature: "Real DNC" },
+        ],
+      },
+      history: { generatedAt: NOW, runningVersionState: "checked", units: [] },
+    }),
+    views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-dnc", { status: "running", activeTurn: { turnId: "t1", startedAt: new Date(NOW - 10_000).toISOString() }, labels: { role: "worker", lane: "core", team: P, unit: "dnc-1", feature: "Real DNC" } }))] }])],
+  });
+  const dncTile = mDnc.mapTiles.find((t) => t.title === "Real DNC");
+  assert.ok(dncTile);
+  assert.equal(dncTile.pieces.some((p) => p.state === "doneNoCode"), true, "fixture must contain a real doneNoCode piece");
+  assert.equal(dncTile.stepRatio, "0 done · 3 left", "doneNoCode must NOT be counted as done");
+
+  // Prior H1 with writerProvenance tip (reviewer stamped for old SHA must NOT make piece Ready)
+  const revOld = makeAgent("rev-old-sha", {
+    status: "idle",
+    agentType: "review",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: "oldtip0000", kind: "code", validForStamp: true },
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-prov", branch: "feat/prov", "vs.review-tip": "oldtip0000", feature: "Prov Feature" },
+  });
+  const res = evaluateUnitTruth({
+    pieceKey: "u-prov",
+    pieceState: "built",
+    planUnit: { id: "u-prov", status: "done", branch: "feat/prov" },
+    matchedWorks: [{
+      workId: "u-prov",
+      project: P,
+      lane: "core",
+      state: "done",
+      writerProvenance: [{ sha: "newtip1111", family: "claude" }],
+      dispatch: { branch: "feat/prov", attempts: [{ agentId: "w-prov", profile: "implement", ts: new Date(NOW - 60_000).toISOString() }] },
+    }],
+    historyUnits: [],
+    allMembers: [makeMember(revOld, { agentType: "review" })],
+  });
+  assert.equal(res.writerTip, "newtip1111");
+  assert.equal(res.isReady, false, "PASS for old SHA must NOT satisfy newer writerProvenance tip");
 });

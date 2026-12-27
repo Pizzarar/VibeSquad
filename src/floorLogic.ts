@@ -835,35 +835,39 @@ function floorRowReason(
   agentsById: ReadonlyMap<string, Member>,
   worksById: ReadonlyMap<string, SchedulerWork>,
 ): string | null {
-  if (kind !== "failed") {
-    const cleaned = cleanFailureText(floorOwnerReason(row.reason, row.reasonCode));
-    return cleaned || null;
-  }
-  const code = clean(row.reasonCode).toUpperCase();
-  if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
-
-  const candidates: string[] = [];
-  if (clean(row.reason)) candidates.push(cleanFailureText(row.reason));
-  for (const e of row.errors ?? []) {
-    if (clean(e?.reason)) candidates.push(cleanFailureText(e.reason));
-  }
-  if (clean(row.dismissAgent?.reason)) candidates.push(cleanFailureText(row.dismissAgent!.reason));
-  for (const id of row.agentIds ?? []) {
-    const msg = clean(agentsById.get(id)?.agent.lastError);
-    if (msg) candidates.push(cleanFailureText(msg));
-  }
-  for (const wid of row.workIds ?? []) {
-    const w = worksById.get(low(wid));
-    if (!w) continue;
-    for (const v of [w.retired?.reasonCode, w.retired?.reason, w.blockReason, w.dispatch?.reason]) {
-      if (clean(v)) candidates.push(cleanFailureText(v));
+  if (kind === "failed") {
+    const code = clean(row.reasonCode).toUpperCase();
+    if (code && FLOOR_PLAIN_CODE_REASON[code]) return FLOOR_PLAIN_CODE_REASON[code];
+    const candidates: string[] = [];
+    // Prefer recorded agent/work failure messages over generic row status notes.
+    for (const e of row.errors ?? []) {
+      if (clean(e?.reason)) candidates.push(cleanFailureText(e.reason));
     }
+    if (clean(row.dismissAgent?.reason)) candidates.push(cleanFailureText(row.dismissAgent!.reason));
+    for (const id of row.agentIds ?? []) {
+      const a = agentsById.get(id)?.agent;
+      if (a?.status === "error" && clean(a.lastError)) candidates.push(cleanFailureText(a.lastError));
+    }
+    for (const wid of row.workIds ?? []) {
+      const w = worksById.get(low(wid));
+      if (!w) continue;
+      for (const v of [w.retired?.reasonCode, w.retired?.reason, w.blockReason, w.dispatch?.reason]) {
+        if (clean(v)) candidates.push(cleanFailureText(v));
+      }
+    }
+    if (clean(row.reason)) candidates.push(cleanFailureText(row.reason));
+    for (const id of row.agentIds ?? []) {
+      const msg = clean(agentsById.get(id)?.agent.lastError);
+      if (msg) candidates.push(cleanFailureText(msg));
+    }
+    for (const c of candidates) {
+      const plain = classifyPlainFailureText(c);
+      if (plain) return plain;
+    }
+    return NO_REASON_RECORDED_TEXT;
   }
-  for (const c of candidates) {
-    const plain = classifyPlainFailureText(c);
-    if (plain) return plain;
-  }
-  return NO_REASON_RECORDED_TEXT;
+  const cleaned = cleanFailureText(floorOwnerReason(row.reason, row.reasonCode));
+  return cleaned || null;
 }
 
 function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string, SchedulerWork>): string[] {
@@ -915,7 +919,14 @@ function classifyStoppedRow(
   if (codes.some(c => PAUSED_REASON_CODES.has(c)) || row.hold || /^hold\s*:/i.test(clean(row.reason))) {
     return { kind: "paused", tag: "PAUSED", badge: "Paused" };
   }
-  // Stopped / no-pickup rows fail ONLY with an explicit failure reason code in the data.
+  const isParkedWork = (row.workIds ?? []).some(id => {
+    const w = worksById.get(low(id));
+    return low(w?.state) === "parked" || low(w?.retired?.outcome) === "parked";
+  });
+  if (!isParkedWork && (row.errors.length > 0 || row.dismissAgent || (!row.stopped && hasAgentError))) {
+    return { kind: "failed", tag: "FAILED", badge: "Failed" };
+  }
+  // Stopped / no-pickup rows (including parked work with stale errored agents) fail ONLY with an explicit failure reason code.
   // "Nobody has picked it up again" with no such code is always PAUSED, regardless of roster state.
   if (row.stopped || (clean(row.reason) !== "" && NO_PICKUP_REASON_RE.test(reasonText))) {
     return { kind: "paused", tag: "PAUSED", badge: "Paused" };
