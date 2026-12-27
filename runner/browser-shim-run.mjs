@@ -15,6 +15,7 @@ import {
   hasExplicitUserDataDirArg,
   isBrowserShim,
   isExecutableFile,
+  isOtherSnapCommonTmpdir,
   isSnapBrowser,
   removeBoundDir,
   resolveInstalledSnapName,
@@ -302,13 +303,21 @@ if (safeTmp && safeTmp !== "/tmp") {
 } else if (needsArgStaging || !alreadyIsolated) {
   if (common) {
     stageBase = common;
-  } else if (curTmp && path.relative("/tmp", curTmp).startsWith("..")) {
+  } else if (
+    curTmp &&
+    safeTmp !== "/tmp" &&
+    path.relative("/tmp", curTmp).startsWith("..") &&
+    !isOtherSnapCommonTmpdir(curTmp, { home, snapName })
+  ) {
     stageBase = validateSnapDirInsideHome(curTmp, { home });
   }
 }
 
-if (!stageBase && !alreadyIsolated) {
-  process.stderr.write("vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)\n");
+if (!stageBase && (needsArgStaging || !alreadyIsolated)) {
+  const msg = !alreadyIsolated
+    ? "vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)\n"
+    : "vs browser-shim: refusing snap Chromium launch (argument staging required, but no snap-visible staging directory available)\n";
+  process.stderr.write(msg);
   process.exit(1);
 }
 

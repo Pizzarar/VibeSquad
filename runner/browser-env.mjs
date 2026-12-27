@@ -464,15 +464,26 @@ function isVarTmpOrInsideVarTmp(p) {
   return isDirOrInside(p, "/var/tmp");
 }
 
+/** True when `dir` is lexically inside a snap `common` dir for a snap other than `snapName`. */
+function isLexicalOtherSnapCommon(dir, home, snapName) {
+  if (!dir || !home) return false;
+  const rel = path.relative(home, dir);
+  const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+  if (!underHome) return false;
+  const parts = rel.split(path.sep);
+  return parts[0] === "snap" && parts.length >= 3 && parts[2] === "common" && parts[1] !== snapName;
+}
+
 /**
  * Inspect `tmpdir` on Linux beyond lexical path checks:
  * - Reject non-directories, broken symlinks, and symlink loops (`invalid: true`).
  * - When `requireExisting` is true, also reject nonexistent (`ENOENT`) paths.
  * - Resolve symlinks (including symlinked ancestors) to check whether the real destination
- *   lives under a snap-hidden directory in `home`, under `/tmp`, or under `/var/tmp`
- *   (Chromium's AppArmor profile only permits reads and `etilqs_*` writes under `/var/tmp`).
+ *   lives under a snap-hidden directory in `home`, under `/tmp`, under `/var/tmp`
+ *   (Chromium's AppArmor profile only permits reads and `etilqs_*` writes under `/var/tmp`),
+ *   or (when `snapName` is provided) inside another snap's `~/snap/<other>/common` directory.
  */
-function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false }) {
+function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false, snapName }) {
   const absTmp = path.resolve(tmpdir);
   let invalid = false;
   let realTmp = null;
@@ -536,15 +547,28 @@ function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false }) 
       invalid = true;
     }
   }
-  if (invalid) return { hidden: true, privateTmp: false, varTmp: false };
-  if (!realTmp) return { hidden: requireExisting, privateTmp: false, varTmp: false };
+  if (invalid) return { hidden: true, privateTmp: false, varTmp: false, otherSnapCommon: false };
+  if (!realTmp) return { hidden: requireExisting, privateTmp: false, varTmp: false, otherSnapCommon: false };
   const realHome = tryRealpath(home) ?? home;
   const rel = path.relative(realHome, realTmp);
   const underRealHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const hidden = isSnapHiddenPath(realTmp, { home: realHome, platform });
   const privateTmp = !underRealHome && isTmpOrInsideTmp(realTmp);
   const varTmp = !underRealHome && isVarTmpOrInsideVarTmp(realTmp);
-  return { hidden, privateTmp, varTmp };
+  const otherSnapCommon = snapName !== undefined
+    ? isLexicalOtherSnapCommon(realTmp, realHome, snapName)
+    : false;
+  return { hidden, privateTmp, varTmp, otherSnapCommon };
+}
+
+/**
+ * True when `tmpdir` is lexically or canonically (via symlinks or symlinked ancestors)
+ * inside another snap's `~/snap/<other>/common` directory. Always false off Linux.
+ */
+export function isOtherSnapCommonTmpdir(tmpdir, { home = os.homedir(), platform = process.platform, snapName = "chromium" } = {}) {
+  if (platform !== "linux" || !tmpdir || !home) return false;
+  if (isLexicalOtherSnapCommon(tmpdir, home, snapName)) return true;
+  return inspectSnapTmpdir(tmpdir, { home, platform, snapName }).otherSnapCommon;
 }
 
 /**
@@ -608,17 +632,16 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const resolvedSnapName = snapName !== undefined
     ? snapName
     : (exe ? resolveSnapNameFromBinary(exe, readHead ? { readHead } : undefined) : "chromium");
-  // TMPDIR left inside a different snap's common dir (e.g. ~/snap/chromium/common while launching chromium_alt).
-  const otherSnapCommon = underHome && (() => {
-    const parts = rel.split(path.sep);
-    return parts[0] === "snap" && parts.length >= 3 && parts[2] === "common" && parts[1] !== resolvedSnapName;
-  })();
+  // TMPDIR left inside a different snap's common dir (e.g. ~/snap/chromium/common while launching chromium_alt),
+  // either lexically or via a symlink / symlinked ancestor.
+  const lexicalOtherSnapCommon = isLexicalOtherSnapCommon(tmpdir, home, resolvedSnapName);
   const inspected = lexicalHidden || lexicalPrivateTmp || lexicalVarTmp
-    ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp, varTmp: lexicalVarTmp }
-    : inspectSnapTmpdir(tmpdir, { home, platform });
+    ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp, varTmp: lexicalVarTmp, otherSnapCommon: false }
+    : inspectSnapTmpdir(tmpdir, { home, platform, snapName: resolvedSnapName });
   const hidden = lexicalHidden || inspected.hidden;
   const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
   const varTmp = lexicalVarTmp || inspected.varTmp;
+  const otherSnapCommon = lexicalOtherSnapCommon || inspected.otherSnapCommon;
   if (!hidden && !privateTmp && !varTmp && !otherSnapCommon) return null; // a visible dir: snap and host agree on it
   const rawCommon = snapCommon === undefined
     ? (resolvedSnapName ? snapCommonDir({ home, platform, exists, snapName: resolvedSnapName }) : null)
