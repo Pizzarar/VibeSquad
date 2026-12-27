@@ -389,8 +389,6 @@ export function respawnLabels(labels: Labels, profile: string, deadId: string): 
 const MIDRUN_DIFF_MAX_CHARS = 6000;
 const MIDRUN_PROMPT_MAX_CHARS = 12000;
 const MIDRUN_REPORT_MAX_CHARS = 2500;
-/** Context-limit wrap-up handoff note cap: keeps all capped sections + headers under MIDRUN_BRIEF_MAX_CHARS so the original task prompt is never truncated. */
-const MIDRUN_CONTEXT_REPORT_MAX_CHARS = 4000;
 /** idea-1101 M2: `git status --short`, `diff --stat` and the commit list are line-capped too (thousands of untracked files). */
 const MIDRUN_STATUS_MAX_CHARS = 3000;
 const MIDRUN_DIFFSTAT_MAX_CHARS = 3000;
@@ -425,27 +423,6 @@ export function extractOriginalPrompt(entries: Array<{ item?: any }>): string {
     }
   }
   return "";
-}
-
-const RESUME_BRIEF_PREFIXES = ["[CONTEXT-LIMIT RESUME from ", "[MID-RUN QUOTA RESUME from "];
-const ORIGINAL_PROMPT_MARKER = "<!-- vs:orig-prompt -->";
-const ORIGINAL_PROMPT_HEADER = "\n## Original task prompt\n";
-const ORIGINAL_PROMPT_SENTINEL = `\n${ORIGINAL_PROMPT_MARKER}${ORIGINAL_PROMPT_HEADER}`;
-
-/** Strip our own resume-brief wrapper on chained resumes so the original prompt never nests inside itself. Pure. */
-export function unwrapOriginalPrompt(prompt: string): string {
-  let out = String(prompt ?? "").trim();
-  while (RESUME_BRIEF_PREFIXES.some((p) => out.startsWith(p))) {
-    const sentinelIdx = out.indexOf(ORIGINAL_PROMPT_SENTINEL);
-    if (sentinelIdx >= 0) {
-      out = out.slice(sentinelIdx + ORIGINAL_PROMPT_SENTINEL.length).trim();
-      continue;
-    }
-    const idx = out.indexOf(ORIGINAL_PROMPT_HEADER);
-    if (idx < 0) break;
-    out = out.slice(idx + ORIGINAL_PROMPT_HEADER.length).trim();
-  }
-  return out;
 }
 
 /** Last substantive assistant message before the quota wall (ignoring the quota notice itself). Pure. */
@@ -551,9 +528,8 @@ function clampHeadTail(text: string, max: number, marker = "\n...(middle truncat
   return `${t.slice(0, headLen)}${marker}${t.slice(-tailLen)}`;
 }
 
-/** Pure formatter for the mid-run quota or context-limit resume brief passed to the successor worker. */
+/** Pure formatter for the mid-run quota resume brief passed to the successor worker. */
 export function formatMidRunResumeBrief(spec: {
-  mode?: "quota" | "context";
   deadId: string;
   fromFam: string;
   toFam: string;
@@ -566,44 +542,22 @@ export function formatMidRunResumeBrief(spec: {
   diff: string;
   lastReport: string;
   originalPrompt: string;
-  droppedInputs?: string[];
-  interruptedTurn?: boolean;
 }): string {
   const orig = spec.originalPrompt.length > MIDRUN_PROMPT_MAX_CHARS
     ? `${spec.originalPrompt.slice(0, MIDRUN_PROMPT_MAX_CHARS)}\n...(original prompt truncated)`
     : spec.originalPrompt;
-  const reportMax = spec.mode === "context" ? MIDRUN_CONTEXT_REPORT_MAX_CHARS : MIDRUN_REPORT_MAX_CHARS;
-  const lateClipped = spec.droppedInputs?.length
-    ? clampHeadTail(
-        spec.droppedInputs
-          .map((m, i) => (spec.droppedInputs!.length > 1 ? `${i + 1}. ${m}` : m))
-          .join("\n\n"),
-        3_000,
-      )
-    : "";
-  // Bug707 M1: carve any late-message section out of the diff budget so all capped sections + 12k prompt stay under MIDRUN_BRIEF_MAX_CHARS.
-  const lateReserve = lateClipped ? lateClipped.length + 140 : (spec.interruptedTurn ? 160 : 0);
-  const diffMax = Math.max(1_000, MIDRUN_DIFF_MAX_CHARS - lateReserve);
   // idea-1101 M2: every section is bounded here too (the formatter is exported; callers may pass raw git output).
   spec = {
     ...spec,
     commits: clampLines(spec.commits, MIDRUN_COMMITS_MAX_CHARS, "commits"),
     status: clampLines(spec.status, MIDRUN_STATUS_MAX_CHARS, "status lines"),
     diffStat: clampLines(spec.diffStat, MIDRUN_DIFFSTAT_MAX_CHARS, "diff-stat lines"),
-    diff: spec.diff.length > diffMax ? `${spec.diff.slice(0, diffMax)}\n...(diff truncated)` : spec.diff,
-    lastReport: clampHeadTail(spec.lastReport, reportMax),
+    diff: spec.diff.length > MIDRUN_DIFF_MAX_CHARS ? `${spec.diff.slice(0, MIDRUN_DIFF_MAX_CHARS)}\n...(diff truncated)` : spec.diff,
+    lastReport: clampHeadTail(spec.lastReport, MIDRUN_REPORT_MAX_CHARS),
   };
-  const header = spec.mode === "context"
-    ? [
-        `[CONTEXT-LIMIT RESUME from ${spec.deadId} (${spec.fromFam})]`,
-        `The previous worker (${spec.deadId}) wrapped up at VibeSquad's context limit and requested continuation (${spec.why}).`,
-      ]
-    : [
-        `[MID-RUN QUOTA RESUME from ${spec.deadId} (${spec.fromFam} -> ${spec.toFam})]`,
-        `The previous worker (${spec.deadId}) hit a provider quota wall (${spec.why}) mid-run and was stopped.`,
-      ];
   const sections: string[] = [
-    ...header,
+    `[MID-RUN QUOTA RESUME from ${spec.deadId} (${spec.fromFam} -> ${spec.toFam})]`,
+    `The previous worker (${spec.deadId}) hit a provider quota wall (${spec.why}) mid-run and was stopped.`,
     `Continue its work in this SAME linked worktree (\`${spec.worktreeCwd}\`, branch \`${spec.branch}\`).`,
     `Do NOT redo already-committed or already-applied changes; inspect the worktree state below, finish the remaining work, run the required tests, and report your final result.`,
     `Never run git writes in the main checkout (R17).`,
@@ -616,13 +570,7 @@ export function formatMidRunResumeBrief(spec: {
   if (spec.diff) sections.push("### Diff so far", "```diff", spec.diff, "```");
   if (!spec.commits && !spec.status && !spec.diff) sections.push("(no commits or uncommitted diff yet)");
   if (spec.lastReport) sections.push("", "## Previous worker's last message", spec.lastReport);
-  if (lateClipped) {
-    sections.push("", `## Late message(s) sent to ${spec.deadId} during archive (handle these too)`, lateClipped);
-  } else if (spec.interruptedTurn) {
-    sections.push("", `## Note: ${spec.deadId} had an in-flight turn interrupted during archive; check with the lead if any follow-up was sent.`);
-  }
-  const prefix = sections.join("\n").replaceAll(ORIGINAL_PROMPT_MARKER, "<!-- vs:orig-prompt (quoted) -->");
-  const brief = `${prefix}\n\n${ORIGINAL_PROMPT_MARKER}\n## Original task prompt\n${orig}`;
+  const brief = `${sections.join("\n")}\n\n## Original task prompt\n${orig}`;
   return brief.length > MIDRUN_BRIEF_MAX_CHARS ? `${brief.slice(0, MIDRUN_BRIEF_MAX_CHARS)}\n...(resume brief truncated)` : brief;
 }
 

@@ -5775,3 +5775,56 @@ test(
     }
   }),
 );
+
+test(
+  "2067-14 & 2067-21(d): worker with respawnedAs still gets [done] digest (with or without legacy guard mark) and unmarked auto-closes",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const t0 = "2026-12-26T10:00:00.000Z";
+    const mk = (id: string, succId: string) => ({
+      id,
+      title: id,
+      cwd: briefRoot,
+      status: "idle",
+      lastPromptAt: t0,
+      turns: 1,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "worker", job: "unit-2067-demo", respawnedAs: succId },
+    });
+    const agents = new Map<string, any>([
+      ["lead-1", { id: "lead-1", title: "★ Lead", cwd: briefRoot, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } }],
+      ["w-revived", mk("w-revived", "w-old-succ")],
+      ["w-revived-guarded", mk("w-revived-guarded", "w-old-succ-2")],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-revived", [
+        { item: { type: "user_message", text: "do task" } },
+        { item: { type: "assistant_message", text: "PASS: revived worker finished cleanly." }, turnEnd: true },
+      ]],
+      ["w-revived-guarded", [
+        { item: { type: "user_message", text: "do task" } },
+        { item: { type: "assistant_message", text: "PASS: guarded worker with respawnedAs finished." }, turnEnd: true },
+      ]],
+    ]);
+    writeFileSync(join(vsHome, "worker-context-guard.json"), JSON.stringify({ "w-revived-guarded": { soft: t0 } }));
+    const h = harness(agents, { briefRoot, timelineByAgent, leadWakeCooldownMs: 10 });
+    try {
+      await h.onTurnEnded(agents.get("w-revived"), { kind: "completed" }, "t-rev-1");
+      await h.onTurnEnded(agents.get("w-revived-guarded"), { kind: "completed" }, "t-rev-g1");
+      await wait(120);
+      const entries = readLogEntries(vsHome);
+      const unmarkedDone = entries.filter((e) => e.type === "done" && (e.agent === "w-revived" || e.refs?.includes("w-revived")));
+      assert.equal(unmarkedDone.length, 1, "unmarked worker with respawnedAs gets [done] digest");
+      assert.match(unmarkedDone[0].text, /revived worker finished cleanly/);
+      const guardedDone = entries.filter((e) => e.type === "done" && (e.agent === "w-revived-guarded" || e.refs?.includes("w-revived-guarded")));
+      assert.equal(guardedDone.length, 1, "guarded worker with respawnedAs gets [done] digest");
+      assert.match(guardedDone[0].text, /guarded worker with respawnedAs finished/);
+
+      // Once scanLogs sees [done], another turn_ended auto-closes the unmarked revived worker.
+      h.scanLogs(false);
+      await h.onTurnEnded(agents.get("w-revived"), { kind: "completed" }, "t-rev-2");
+      await wait(120);
+      assert.ok(agents.get("w-revived").archivedAt, "unmarked revived worker auto-closes after [done]");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);

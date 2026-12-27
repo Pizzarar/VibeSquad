@@ -2,7 +2,7 @@
 // Hard limit under test: a FAIL, an unclear line or a contradictory line never becomes a PASS.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CONTRADICTORY_PASS_TAG, digestVerdictText, entryVerdict, evaluateVerdictGate, failureVerdictLine, reviewVerdict } from "../server/verdict.mjs";
+import { CONTRADICTORY_PASS_TAG, digestVerdictText, entryVerdict, evaluateVerdictGate, failureVerdictLine, parseContinueSignal, reviewVerdict } from "../server/verdict.mjs";
 
 const TIP = "abc1234def5678abc1234def5678abc1234def5";
 const OTHER = "fff1234def5678abc1234def5678abc1234def5";
@@ -112,4 +112,17 @@ test("3556: a contradictory PASS digests as contradictory, never as a PASS", () 
   assert.equal(d.noVerdict, true);
   assert.ok(d.text.startsWith(`NO-VERDICT: ${CONTRADICTORY_PASS_TAG}`), d.text);
   assert.equal(failureVerdictLine("PASS 0/3/3/0 abc1234"), "PASS 0/3/3/0 abc1234");
+});
+
+test("2067-1: parseContinueSignal matches only exact line-start CONTINUE: on the last non-empty line", () => {
+  assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests"), "finish tests");
+  assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests\n\n  \n"), "finish tests");
+  assert.equal(parseContinueSignal("CONTINUE: mid-text\nActually all done."), null);
+  assert.equal(parseContinueSignal("  CONTINUE: indented"), null);
+  assert.equal(parseContinueSignal("- CONTINUE: bulleted"), null);
+  assert.equal(parseContinueSignal("**CONTINUE:** bold"), null);
+  assert.equal(parseContinueSignal("continue: lowercase"), null);
+  assert.equal(parseContinueSignal("CONTINUE:   "), null);
+  assert.equal(parseContinueSignal("PASS: all done"), null);
+  assert.equal(parseContinueSignal(""), null);
 });
