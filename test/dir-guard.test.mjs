@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
-import { hookRuleRefusal } from "../runner/rule-gates.mjs";
+import { argvRuleRefusal, hookRuleRefusal, shellCommandRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-dirguard-"));
@@ -112,20 +112,22 @@ test("idea-2185: TMPDIR symlinked to / never re-admits / after realpath", { skip
   assert.equal(isManagedDir("/vs-escape", { env: { ...env, TMPDIR: rootLink } }), false);
 });
 
-test("idea-2049: mktemp -d and mktemp in /tmp or outside managed roots are refused; managed/test-tmp allowed", () => {
+test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mktemp and managed/test-tmp allowed", () => {
   const testTmp = join(home, ".cache", "vs-test-tmp", "u2049");
   const scratchUnit = join(root, "base", "scratch", "P", "u2049");
   const worktreeUnit = join(root, "base", "worktrees", "P", "u2049");
   const mkEnv = (extra = {}) => ({ ...env, VS_TEST_TMPDIR: testTmp, VS_AGENT_ID: "rn-mkt", ...extra });
   const check = (command, extra = {}, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: mkEnv(extra) });
+  const badTmp = process.platform === "win32" ? tmp : "/tmp";
 
-  // Refused forms: bare, explicit /tmp, -p /tmp, --tmpdir=/tmp, file mktemp, command substitution, TMPDIR= override, -t
+  // Refused forms: mktemp -d / --directory creating dirs outside managed roots
   for (const cmd of [
     "mktemp -d",
-    "mktemp",
+    "mktemp --directory",
     "mktemp -d /tmp/foo.XXXXXX",
-    "mktemp /tmp/file.XXXXXX",
+    "mktemp --directory /tmp/foo.XXXXXX",
     "mktemp -d -p /tmp",
+    "mktemp -p /tmp -d",
     "mktemp -d -p /tmp foo.XXXXXX",
     "mktemp -d -p/tmp foo.XXXXXX",
     "mktemp -dp /tmp foo.XXXXXX",
@@ -134,26 +136,49 @@ test("idea-2049: mktemp -d and mktemp in /tmp or outside managed roots are refus
     "mktemp -d --tmpdir foo.XXXXXX",
     "mktemp -d --suffix=.log /tmp/foo.XXXXXX",
     "mktemp -d -t foo.XXXXXX",
+    "mktemp -dt foo.XXXXXX",
     "d=$(mktemp -d)",
     "d=$(mktemp -d -p /tmp)",
     "bash -c 'mktemp -d /tmp/nested.XXXXXX'",
     `mktemp -d ${fw(home)}/loose.XXXXXX`,
     `mktemp -d -p ${fw(tmp)} foo.XXXXXX`,
   ]) {
-    assert.match(check(cmd, { TMPDIR: process.platform === "win32" ? tmp : "/tmp" }) ?? "", /vs dir-guard: refused/, cmd);
+    assert.match(check(cmd, { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/, cmd);
   }
-  // TMPDIR=/tmp prefix overrides a managed outer TMPDIR
+  // TMPDIR=/tmp prefix overrides a managed outer TMPDIR (direct and nested subshells)
   if (process.platform !== "win32") {
     assert.match(check("TMPDIR=/tmp mktemp -d", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
     assert.match(check("env TMPDIR=/tmp mktemp -d", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
+    assert.match(check("TMPDIR=/tmp bash -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
+    assert.match(check("env TMPDIR=/tmp sh -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
+    assert.match(check("TMPDIR=$(mktemp -d) echo ok", { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/);
   }
   // Unmanaged VS_TEST_TMPDIR still refuses (R19: only under ~/.cache/vs-test-tmp)
   assert.match(check('mktemp -d "$VS_TEST_TMPDIR/foo.XXXXXX"', { VS_TEST_TMPDIR: tmp }) ?? "", /vs dir-guard: refused/);
-  // Relative mktemp outside a git checkout refuses
+  // Relative mktemp -d outside a git checkout refuses
   assert.match(check("mktemp -d rel.XXXXXX", {}, home) ?? "", /vs dir-guard: refused/);
   // Bare mktemp -d with TMPDIR unset falls back to /tmp on POSIX
   if (process.platform !== "win32") {
     assert.match(check("mktemp -d", { TMPDIR: "" }) ?? "", /vs dir-guard: refused/);
+  }
+  // shellCommandRefusal and argvRuleRefusal enforce mktemp -d parity
+  assert.match(shellCommandRefusal("mktemp -d /tmp/sh-gate.XXXXXX", { worker: true, cwd: repo, env: mkEnv({ TMPDIR: badTmp }) }) ?? "", /vs dir-guard: refused/);
+  assert.equal(shellCommandRefusal("mktemp /tmp/sh-gate-file.XXXXXX", { worker: true, cwd: repo, env: mkEnv({ TMPDIR: badTmp }) }), null);
+  assert.match(argvRuleRefusal("mktemp", ["-d", "/tmp/argv.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "worker" }) }) ?? "", /vs dir-guard: refused/);
+  assert.equal(argvRuleRefusal("mktemp", ["/tmp/argv-file.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "worker" }) }), null);
+  assert.equal(argvRuleRefusal("mktemp", ["-d", "/tmp/argv-lead.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "lead" }) }), null);
+
+  // R0: non-`-d` mktemp single temp files are NOT hard-refused even in /tmp
+  for (const cmd of [
+    "mktemp",
+    "mktemp /tmp/file.XXXXXX",
+    "mktemp -p /tmp file.XXXXXX",
+    "mktemp -t file.XXXXXX",
+    "mktemp -pd",
+    "d=$(mktemp)",
+    "bash -c 'mktemp /tmp/file.XXXXXX'",
+  ]) {
+    assert.equal(check(cmd, { TMPDIR: badTmp }), null, cmd);
   }
 
   // Allowed forms: $VS_TEST_TMPDIR, $HOME/.cache/vs-test-tmp, managed scratch/worktree, dry-run, quoted text, TMPDIR under test-tmp, in repo
@@ -176,21 +201,29 @@ test("idea-2049: mktemp -d and mktemp in /tmp or outside managed roots are refus
   ]) {
     assert.equal(check(cmd, { TMPDIR: testTmp }), null, cmd);
   }
-  // Managed TMPDIR= prefix overrides an unmanaged outer TMPDIR
-  assert.equal(check(`TMPDIR="${fw(testTmp)}" mktemp -d`, { TMPDIR: tmp }), null);
+  // M1: managed inline TMPDIR= / env TMPDIR= overrides an unmanaged outer TMPDIR (direct, nested shells, and w.subs)
+  for (const cmd of [
+    `TMPDIR="${fw(testTmp)}" mktemp -d`,
+    `TMPDIR="${fw(testTmp)}" bash -c 'mktemp -d'`,
+    `TMPDIR="${fw(testTmp)}" sh -c 'mktemp -d'`,
+    `env TMPDIR="${fw(testTmp)}" bash -c 'mktemp -d'`,
+    `env TMPDIR="${fw(testTmp)}" sh -c 'd=$(mktemp -d)'`,
+    `TMPDIR="${fw(testTmp)}" d=$(mktemp -d)`,
+  ]) {
+    assert.equal(check(cmd, { TMPDIR: badTmp }), null, cmd);
+  }
   // Dynamic TMPDIR= / dynamic template is ignored (matches dir-guard contract)
-  assert.equal(check('TMPDIR="$(other)" mktemp -d', { TMPDIR: tmp }), null);
-  assert.equal(check('mktemp -d "$(other)/x"', { TMPDIR: tmp }), null);
+  assert.equal(check('TMPDIR="$(other)" mktemp -d', { TMPDIR: badTmp }), null);
+  assert.equal(check('mktemp -d "$(other)/x"', { TMPDIR: badTmp }), null);
 });
 
-test("idea-2049: Write/Edit tool payloads refuse /tmp, loose paths, and ~/.vibesquad internal state; allow managed roots", () => {
+test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp and loose paths are NOT hard-refused (R0)", () => {
   const testTmp = join(home, ".cache", "vs-test-tmp", "w2049");
   const scratchUnit = join(root, "base", "scratch", "P", "w2049");
   const worktreeUnit = join(root, "base", "worktrees", "P", "w2049");
   const wEnv = { ...env, VS_TEST_TMPDIR: testTmp, VS_AGENT_ID: "rn-wrt" };
   const hookWrite = (tool_name, tool_input, cwd = repo) => hookRuleRefusal({ tool_name, cwd, tool_input }, { env: wEnv });
 
-  // Existing files outside managed roots must still be refused on Edit/Write
   const existingLoose = join(tmp, "already-there.txt");
   writeFileSync(existingLoose, "x");
   const vsDir = join(home, ".vibesquad");
@@ -198,16 +231,16 @@ test("idea-2049: Write/Edit tool payloads refuse /tmp, loose paths, and ~/.vibes
   const vsServerJson = join(vsDir, "server.json");
   writeFileSync(vsServerJson, "{}");
 
-  // Disallowed: /tmp, tmp, loose sibling, relative escape, ~/.vibesquad internal state
-  assert.match(hookWrite("Write", { file_path: process.platform === "win32" ? join(tmp, "foo.txt") : "/tmp/foo.txt", content: "x" }) ?? "", /vs dir-guard: refused/);
-  assert.match(hookWrite("Write", { file_path: join(home, "loose-sibling", "foo.txt"), content: "x" }) ?? "", /vs dir-guard: refused/);
-  assert.match(hookWrite("Edit", { file_path: existingLoose, old_string: "x", new_string: "y" }) ?? "", /vs dir-guard: refused/);
-  assert.match(hookWrite("MultiEdit", { file_path: join(tmp, "multi.txt"), edits: [] }) ?? "", /vs dir-guard: refused/);
-  assert.match(hookWrite("NotebookEdit", { notebook_path: join(tmp, "nb.ipynb") }) ?? "", /vs dir-guard: refused/);
-  assert.match(hookWrite("Write", { file_path: "../../loose.txt", content: "x" }) ?? "", /vs dir-guard: refused/);
+  // Refused: ~/.vibesquad internal state (outside worktrees/, scratch/, cache/)
   assert.match(hookWrite("Write", { file_path: vsServerJson, content: "{}" }) ?? "", /VibeSquad internal state/);
   assert.match(hookWrite("Edit", { file_path: "~/.vibesquad/server.json", old_string: "{", new_string: "{" }) ?? "", /VibeSquad internal state/);
+  assert.match(hookWrite("MultiEdit", { file_path: join(vsDir, "runner", "runner.json"), edits: [] }) ?? "", /VibeSquad internal state/);
+  assert.match(hookWrite("NotebookEdit", { notebook_path: join(vsDir, "state.ipynb") }) ?? "", /VibeSquad internal state/);
   assert.match(hookWrite("Edit", { file_path: join(vsDir, "runner", "runner.json"), old_string: "{", new_string: "{" }) ?? "", /VibeSquad internal state/);
+  // Generic ACP kind-based write/edit tools
+  assert.match(writeGuardRefusal({ kind: "edit", name: "custom_edit", rawInput: { path: vsServerJson } }, { cwd: repo, env: wEnv }) ?? "", /VibeSquad internal state/);
+  assert.match(writeGuardRefusal({ kind: "write", locations: [{ path: "~/.vibesquad/server.json" }] }, { cwd: repo, env: wEnv }) ?? "", /VibeSquad internal state/);
+  assert.equal(writeGuardRefusal({ kind: "read", name: "edit_file", rawInput: { path: vsServerJson } }, { cwd: repo, env: wEnv }), null);
   assert.equal(isVibesquadInternalPath(vsServerJson, { env: wEnv }), true);
   assert.equal(isVibesquadInternalPath(worktreeUnit, { env: wEnv }), false);
   assert.equal(isVibesquadInternalPath(scratchUnit, { env: wEnv }), false);
@@ -217,18 +250,13 @@ test("idea-2049: Write/Edit tool payloads refuse /tmp, loose paths, and ~/.vibes
   assert.equal(isVibesquadInternalPath(vsServerJson, { env: { HOME: home } }), true);
   // Even if XDG_DATA_HOME were set to ~/.vibesquad, internal state stays refused
   assert.match(writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: vsServerJson } }, { cwd: repo, env: { ...wEnv, XDG_DATA_HOME: vsDir } }) ?? "", /VibeSquad internal state/);
-  // Symlink inside repo pointing to /tmp is refused
-  if (process.platform !== "win32") {
-    const sym = join(repo, "tmp-escape-link");
-    symlinkSync("/tmp", sym);
-    try {
-      assert.match(hookWrite("Write", { file_path: join(sym, "out.txt"), content: "x" }) ?? "", /vs dir-guard: refused/);
-    } finally {
-      rmSync(sym);
-    }
-  }
-  // Allowed: repo/worktree, managed scratch, ~/.cache/vs-test-tmp, $VS_TEST_TMPDIR, Read tool anywhere
+
+  // R0: ordinary Write/Edit paths outside ~/.vibesquad are NOT hard-refused
   for (const p of [
+    process.platform === "win32" ? join(tmp, "foo.txt") : "/tmp/foo.txt",
+    join(home, "loose-sibling", "foo.txt"),
+    existingLoose,
+    "../../loose.txt",
     join(repo, "src", "ok.ts"),
     "src/rel.ts",
     join(worktreeUnit, "src", "ok.ts"),
@@ -240,18 +268,26 @@ test("idea-2049: Write/Edit tool payloads refuse /tmp, loose paths, and ~/.vibes
   }
   assert.equal(hookWrite("Read", { file_path: join(tmp, "foo.txt") }), null);
   assert.equal(hookWrite("Read", { file_path: vsServerJson }), null);
-  // agy worker edit tool parity
+  // agy worker edit + command parity
   const agyWorkerEnv = { ...wEnv, VS_ROLE: "worker" };
-  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: join(tmp, "agy-bad.txt") } } }, { env: agyWorkerEnv })?.decision, "deny");
+  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: join(tmp, "agy-ok.txt") } } }, { env: agyWorkerEnv }), null);
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: vsServerJson } } }, { env: agyWorkerEnv })?.decision, "deny");
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: join(scratchUnit, "agy-ok.md") } } }, { env: agyWorkerEnv }), null);
+  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "run_command", args: { CommandLine: "mktemp -d /tmp/agy-dir.XXXXXX" } } }, { env: agyWorkerEnv })?.decision, "deny");
+  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "run_command", args: { CommandLine: "mktemp /tmp/agy-file.XXXXXX" } } }, { env: agyWorkerEnv }), null);
   // End-to-end Claude hook subprocess for Write
   const hook = fileURLToPath(new URL("../runner/drain-hook.mjs", import.meta.url));
-  const r = spawnSync(process.execPath, [hook, "-", "--git-guard"], {
+  const rState = spawnSync(process.execPath, [hook, "-", "--git-guard"], {
+    input: JSON.stringify({ tool_name: "Write", cwd: repo, tool_input: { file_path: vsServerJson, content: "{}" } }),
+    env: { ...wEnv, PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(rState.status, 2, rState.stderr);
+  assert.match(rState.stderr, /VibeSquad internal state/);
+  const rTmp = spawnSync(process.execPath, [hook, "-", "--git-guard"], {
     input: JSON.stringify({ tool_name: "Write", cwd: repo, tool_input: { file_path: join(tmp, "hook-write.txt"), content: "x" } }),
     env: { ...wEnv, PATH: process.env.PATH },
     encoding: "utf8",
   });
-  assert.equal(r.status, 2, r.stderr);
-  assert.match(r.stderr, /vs dir-guard: refused.*hook-write\.txt/s);
+  assert.equal(rTmp.status, 0, rTmp.stderr);
 });

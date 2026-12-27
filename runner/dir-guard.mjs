@@ -1,11 +1,11 @@
 // R19 scratch gate (idea-2040 C, hardened to a refusal by docs/lanes/model-agnostic-ops/SPEC.md B4): when a worker's Bash/PowerShell
-// call is about to create a dir/temp outside the managed roots (mkdir, mktemp, git clone, cp -r targets), or a Write/Edit tool call
-// targets a path outside them (incl. ~/.vibesquad internal state; idea-2049), it is refused: by the Claude PreToolUse hook
-// (runner/drain-hook.mjs, workers only), by agy's PreToolUse hook (runner/agy-hook.mjs, workers' edit tools), and, for every other
-// provider's mkdir, by the PATH shim (runner/git-shim/mkdir) through runner/rule-gates.mjs. Dynamic shell paths are ignored.
-// Allowed: the managed worktree / scratch / cache roots, the test temp root ~/.cache/vs-test-tmp (and a $TMPDIR/$VS_TEST_TMPDIR that
-// resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout that is not under the temp dir
-// (project work, not scratch). For shell commands, a target that already exists creates nothing; Write/Edit always checks the path.
+// call is about to create a dir outside the managed roots (mkdir, mktemp -d, git clone, cp -r targets), or a Write/Edit tool call
+// targets ~/.vibesquad / $VIBESQUAD_HOME internal state outside worktrees/, scratch/, cache/ (idea-2049), it is refused: by the
+// Claude PreToolUse hook (runner/drain-hook.mjs, workers only), by agy's PreToolUse hook (runner/agy-hook.mjs), by ACP shell/permission
+// gates (runner/rule-gates.mjs, runner/adapters/acp.mjs), and, for every other provider's mkdir, by the PATH shim (runner/git-shim/mkdir).
+// Under R0, non-`-d` mktemp single temp files and ordinary Write/Edit paths outside ~/.vibesquad are NOT hard-refused; dynamic shell paths
+// are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp (and a $TMPDIR/$VS_TEST_TMPDIR
+// that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout not under the temp dir.
 import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,8 +42,9 @@ function defaultTmpBase(env) {
   return '/tmp';
 }
 
-/** Absolute path(s) `mktemp` would create, best effort. Dry-runs, help/version, and dynamic dirs return []. */
+/** Absolute dir(s) `mktemp -d` / `--directory` would create, best effort. Non-`-d` temp files, dry-runs, help/version, and dynamic dirs return []. */
 function mktempTargets(args, dir, env, at) {
+  let isDir = false;
   let useTmpFlag = false;
   let hasTmpdirOpt = false;
   let tmpdirWord = null;
@@ -56,6 +57,7 @@ function mktempTargets(args, dir, env, at) {
     const t = w.text;
     if (!literal && t === '--') { literal = true; continue; }
     if (!literal && (t === '--dry-run' || t === '--help' || t === '--version')) return [];
+    if (!literal && t === '--directory') { isDir = true; continue; }
     if (!literal && t === '--tmpdir') { hasTmpdirOpt = true; tmpdirDynamic = false; tmpdirWord = null; continue; }
     if (!literal && t.startsWith('--tmpdir=')) {
       hasTmpdirOpt = true;
@@ -70,7 +72,8 @@ function mktempTargets(args, dir, env, at) {
       for (let j = 1; j < t.length; j++) {
         const ch = t[j];
         if (ch === 'u') return [];
-        if (ch === 't') useTmpFlag = true;
+        if (ch === 'd') isDir = true;
+        else if (ch === 't') useTmpFlag = true;
         else if (ch === 'p') {
           hasTmpdirOpt = true;
           if (j + 1 < t.length) {
@@ -88,6 +91,7 @@ function mktempTargets(args, dir, env, at) {
     }
     templates.push(w);
   }
+  if (!isDir) return [];
   if (!templates.length) {
     if (tmpdirDynamic) return [];
     const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env);
@@ -140,17 +144,20 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
   const add = (p) => { if (p && !exists(p)) out.push(p); };
   for (const { words, op } of segs) {
-    if (dir) {
-      for (const w of words) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env, depth: depth + 1 }));
-      }
-    }
     let ws = words;
     let segEnv = env;
     while (ws.length && (/^[A-Za-z_]\w*=/.test(ws[0].text) || WRAPPERS.has(ws[0].text))) {
+      if (dir && ws[0].subs?.length) {
+        for (const sub of ws[0].subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1 }));
+      }
       const m = /^TMPDIR=(.*)$/.exec(ws[0].text);
       if (m) segEnv = ws[0].dynamic ? { ...segEnv, TMPDIR: null } : { ...segEnv, TMPDIR: m[1] };
       ws = ws.slice(1);
+    }
+    if (dir) {
+      for (const w of ws) {
+        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1 }));
+      }
     }
     const name = ws.length ? path.basename(ws[0].text).toLowerCase().replace(/\.exe$/, '') : '';
     let args = ws.slice(1);
@@ -193,7 +200,7 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
       add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
     } else if (SHELLS.has(name)) {
       const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
-      if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env, depth: depth + 1 }));
+      if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1 }));
     }
     if (op === '(') stack.push(dir);
     else if (op === ')' && stack.length) dir = stack.pop();
@@ -287,16 +294,26 @@ function writeToolPaths(tool) {
     .filter((p) => typeof p === 'string' && p.trim());
 }
 
-/** R19 for non-Bash Write/Edit PreToolUse payloads (idea-2049): refuses paths outside managed roots and ~/.vibesquad internal state. */
+function isWriteTool(tool) {
+  if (tool && typeof tool === 'object' && Object.hasOwn(tool, 'kind') && tool.kind !== undefined) {
+    return typeof tool.kind === 'string' && WRITE_TOOLS.test(tool.kind);
+  }
+  const name = tool?.tool_name ?? tool?.name;
+  return typeof name === 'string' && WRITE_TOOLS.test(name);
+}
+
+/**
+ * R19/harness boundary for non-Bash Write/Edit PreToolUse and ACP tool payloads (idea-2049): refuses only writes into
+ * ~/.vibesquad (or VIBESQUAD_HOME) internal state outside worktrees/, scratch/, cache/. Under R0, ordinary paths outside
+ * ~/.vibesquad are not hard-refused.
+ */
 export function writeGuardRefusal(tool, { cwd = tool?.cwd || process.cwd(), env = process.env } = {}) {
-  const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
-  if (typeof name !== 'string' || !WRITE_TOOLS.test(name)) return null;
+  if (!isWriteTool(tool)) return null;
   const base = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
   for (const raw of writeToolPaths(tool)) {
     const expanded = msysToWin(expandHome(raw.trim(), env));
     const target = joinRaw(base, expanded);
     if (isVibesquadInternalPath(target, { env })) return dirGuardRefusal(target, { reason: 'vibesquad-state' });
-    if (!isWorkerAllowedDir(target, { env })) return dirGuardRefusal(target);
   }
   return null;
 }

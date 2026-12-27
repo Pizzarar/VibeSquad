@@ -487,6 +487,37 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
   }
 });
 
+test('idea-2049: ACP worker permission gate enforces mktemp -d (not bare mktemp) and ~/.vibesquad internal-state writes (not ordinary /tmp)', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // 100: execute mktemp -d /tmp -> denied
+      { toolCall: { toolCallId: 't0', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/acp-bad.XXXXXX' } } },
+      // 101: execute bare mktemp /tmp -> allowed (R0)
+      { toolCall: { toolCallId: 't1', kind: 'execute', rawInput: { command: 'mktemp /tmp/acp-file.XXXXXX' } } },
+      // 102: generic ACP kind: 'edit' targeting ~/.vibesquad internal state -> denied
+      { toolCall: { toolCallId: 't2', kind: 'edit', name: 'custom_edit', rawInput: { path: '~/.vibesquad/server.json' } } },
+      // 103: generic ACP kind: 'write' via locations targeting ~/.vibesquad internal state -> denied
+      { toolCall: { toolCallId: 't3', kind: 'write', locations: [{ path: '~/.vibesquad/runner/runner.json' }] } },
+      // 104: ordinary write outside ~/.vibesquad -> allowed (R0)
+      { toolCall: { toolCallId: 't4', kind: 'edit', name: 'write_file', rawInput: { path: '/tmp/acp-ordinary.txt' } } },
+      // 105: write inside ~/.vibesquad/scratch -> allowed
+      { toolCall: { toolCallId: 't5', kind: 'edit', name: 'write_file', rawInput: { path: '~/.vibesquad/scratch/P/u/note.md' } } },
+    ],
+  });
+  assert.equal(byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /vs dir-guard: refused/);
+  assert.equal(byId.get(101)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(102)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);
+  assert.equal(byId.get(103)?.outcome?.optionId, 'ro');
+  assert.match(byId.get(103)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);
+  assert.equal(byId.get(104)?.outcome?.optionId, 'ao');
+  assert.equal(byId.get(105)?.outcome?.optionId, 'ao');
+});
+
 // idea-3372: Grok ends the turn (stopReason cancelled) on its own right after our reject_once; the runner re-prompts.
 const NPX_REQ = { toolCall: { toolCallId: 'c1', kind: 'execute', title: 'Execute `npx vite build --outDir /x/dist`' } };
 const grokRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [NPX_REQ], requestsEveryPrompt: false, ...o });

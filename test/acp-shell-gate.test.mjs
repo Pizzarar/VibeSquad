@@ -126,3 +126,11 @@ test("parity: the shell gate and the Claude hook share one check (rule-gates.mjs
   assert.match(shellCommandRefusal("x &", { drain }), /backgrounds itself/);
   assert.equal(shellCommandRefusal("x &", { drain: { ...drain, until: Date.now() - 1 } }), null, "an expired drain allows");
 });
+
+test("idea-2049: ACP shell gate refuses worker mktemp -d outside managed roots and allows bare mktemp / managed TMPDIR", { skip: !posix }, async () => {
+  closeDrain();
+  const safeTmp = join(base.HOME, ".cache", "vs-test-tmp", "acp-2049");
+  await refused("mktemp -d /tmp/vs-acp-dir.XXXXXX", /vs dir-guard: refused/);
+  assert.equal(shellCommandRefusal("mktemp /tmp/vs-acp-file.XXXXXX", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+  assert.equal(shellCommandRefusal(`TMPDIR="${safeTmp}" bash -c 'mktemp -d'`, { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+});

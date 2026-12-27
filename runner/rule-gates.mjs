@@ -115,7 +115,14 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** R19 for the Claude hook: any mkdir / mktemp / git clone / cp -r in the command that creates a dir/temp outside the managed roots. */
+/** R19 for `mktemp <args>`: only `-d` / `--directory` creations outside the managed roots are refused (R0). */
+export function mktempArgvRefusal(args, { cwd = process.cwd(), env = process.env } = {}) {
+  const quoted = (args ?? []).map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
+  const bad = dirsCreatedBy(`mktemp ${quoted}`, { cwd, env }).find((p) => !isWorkerAllowedDir(p, { env }));
+  return bad ? dirGuardRefusal(bad) : null;
+}
+
+/** R19 for worker shell hooks: any mkdir / mktemp -d / git clone / cp -r in the command that creates a dir outside the managed roots. */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   if (!/\b(mkdir|md|mktemp|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
   const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isWorkerAllowedDir(p, { env }));
@@ -138,9 +145,10 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
  * depth 0: during an open restart `drain` (activeDrain), a command that backgrounds itself is refused for every role (the Claude
  * hook's drainHookDecision on the same text); a worker's long sleep / poll loop is refused (R6, pollCommandRefusal).
  */
-export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd, env } = {}) {
+export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd = process.cwd(), env = process.env } = {}) {
   const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
-  return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
+  return drainHookDecision(tool, drain, now)
+    ?? (worker ? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) ?? scratchCommandRefusal(command, { cwd, env }) : null);
 }
 
 /**
@@ -161,6 +169,7 @@ export function argvRuleRefusal(cmd, args, opts) {
   if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') return depsArgvRefusal(cmd, args, opts);
   if (opts?.sourceGuard || usesSourceGuard({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
+  if (cmd === 'mktemp') return mktempArgvRefusal(args, opts);
   return null;
 }
 
