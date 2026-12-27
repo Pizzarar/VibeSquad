@@ -948,6 +948,9 @@ for (const phone of [false, true]) {
         await drawer.waitFor({ state: "detached" });
       }
       assert.equal(await drawer.count(), 0);
+      // Focus restoration is deferred past the drawer detaching: wait for it, then assert.
+      const toggleHandle = await toggle.elementHandle();
+      await page.waitForFunction(el => el === document.activeElement, toggleHandle, { timeout: 5000 }).catch(() => {});
       assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
 
       if (!phone) {

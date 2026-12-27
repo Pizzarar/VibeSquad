@@ -126,14 +126,10 @@ test("100 units keep Home, Decide, Needs you and project badges in agreement", (
 test("ten warm 100-unit derivation and SSR passes fit a generous 2s budget", (t) => {
   const { views, decisions } = fixture();
   shell(views, decisions);
-  // Measure this process's CPU time, not wall time: a starved CPU (parallel browser groups) must not
-  // count as slow code. The 2000 ms budget itself is unchanged.
-  const start = process.cpuUsage();
-  const wallStart = performance.now();
+  const start = performance.now();
   for (let pass = 0; pass < 10; pass++) shell(views, decisions);
-  const used = process.cpuUsage(start);
-  const elapsed = (used.user + used.system) / 1000;
-  t.diagnostic(`10 passes: ${elapsed.toFixed(1)} ms CPU (${(performance.now() - wallStart).toFixed(1)} ms wall)`);
+  const elapsed = performance.now() - start;
+  t.diagnostic(`10 passes: ${elapsed.toFixed(1)} ms`);
   assert.ok(elapsed < 2000, `100-unit shell exceeded the 2000 ms budget (${elapsed.toFixed(1)} ms)`);
 });
 
