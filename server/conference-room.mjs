@@ -16,6 +16,9 @@ import {
   buildFallbackChanges,
   cardProposalFingerprint,
   ChangesError,
+  effectiveRoomImagesKey,
+  effectiveRoomTitle,
+  effectiveSeatLegendKey,
   extractRoomChanges,
   hasStructuredSourceContent,
   isContributingReply,
@@ -537,18 +540,9 @@ export function createConferenceRoom(opts = {}) {
       .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
       .join("\0");
     const docsHash = hashSlate(activeDocs).slice(0, 12);
-    const imageIdSet = new Set();
-    for (const img of Array.isArray(room?.pendingImages) ? room.pendingImages : []) {
-      if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
-    }
-    for (const r of Array.isArray(room?.rounds) ? room.rounds : []) {
-      for (const img of Array.isArray(r?.images) ? r.images : []) {
-        if (typeof img?.id === "string" && img.id.trim()) imageIdSet.add(img.id.trim());
-      }
-    }
-    const imageIds = Array.from(imageIdSet).sort();
-    const attachmentsHash = hashSlate(`images:${imageIds.join(",")}`).slice(0, 12);
-    if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}`;
+    const attachmentsHash = hashSlate(`images:${effectiveRoomImagesKey(room)}`).slice(0, 12);
+    const metaHash = hashSlate(`${effectiveRoomTitle(room)}\0${effectiveSeatLegendKey(room)}`).slice(0, 12);
+    if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}:${metaHash}`;
     const contributingReplies = Array.isArray(latest.replies)
       ? latest.replies
         .filter(isContributingReply)
@@ -556,7 +550,7 @@ export function createConferenceRoom(opts = {}) {
         .join("\0")
       : "";
     const repliesHash = hashSlate(contributingReplies).slice(0, 12);
-    return `${latest.roundId || "round"}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHash}`;
+    return `${latest.roundId || "round"}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHash}:${metaHash}`;
   };
   const savedSourceRoundId = changes => (
     changes?.sourceRoundId !== undefined ? changes.sourceRoundId : (changes?.roundId ?? null)

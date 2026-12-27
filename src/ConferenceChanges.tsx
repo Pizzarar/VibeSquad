@@ -36,6 +36,12 @@ const FRIENDLY_MODEL_RULES: Array<[RegExp, string]> = [
   [/^(?:claude\s+)?fable(?:\s+\d+(?:\.\d+)*)?$/i, "Fable"],
   [/^(?:[\w-]+\/)?kimi[\w.-]*$/i, "Kimi"],
   [/^(?:[\w-]+\/)?grok[\w.-]*$/i, "Grok"],
+  [/^sol$/i, "Sol"],
+  [/^astra$/i, "Astra"],
+  [/^neon$/i, "Neon"],
+  [/^carbon$/i, "Carbon"],
+  [/^hydrogen$/i, "Hydrogen"],
+  [/^helium$/i, "Helium"],
 ];
 
 const INLINE_MODEL_RULES: Array<[RegExp, string]> = [
@@ -524,7 +530,74 @@ function latestCompletedRoundForChanges(roomRounds: Room["rounds"]) {
   return null;
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+function plainLineForKey(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/\r\n?/g, "\n").replace(CONTROL_CHARS_RE, "").trim();
+  const clipped = cleaned.length <= max ? cleaned : cleaned.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+  return clipped.trim().replace(/\s+/g, " ").trim();
+}
+
+function effectiveSeatLegendKey(lineup: Room["lineup"], rounds: Room["rounds"]): string {
+  const seatMap = new Map<number, string>();
+  const canonicalByAlias = new Map<string, string>();
+  const registerSeat = (seat: { label?: string; model?: string } | null | undefined, oneBasedIndex = 0) => {
+    if (!seat || typeof seat !== "object") return;
+    const label = plainLineForKey(seat.label, 80);
+    const model = plainLineForKey(seat.model, 80);
+    const friendly = friendlyModelName(label || model);
+    if (!friendly) return;
+    if (oneBasedIndex > 0 && !seatMap.has(oneBasedIndex)) {
+      seatMap.set(oneBasedIndex, friendly);
+    }
+    const candidates = [friendly, label, model];
+    if (model.includes("/")) candidates.push(model.slice(model.lastIndexOf("/") + 1));
+    for (const c of candidates) {
+      const clean = plainLineForKey(c, 80);
+      if (!clean) continue;
+      canonicalByAlias.set(clean.toLowerCase(), friendly);
+    }
+  };
+  const seatList = Array.isArray(lineup) ? lineup : [];
+  for (let i = 0; i < seatList.length; i += 1) {
+    registerSeat(seatList[i], i + 1);
+  }
+  for (const round of Array.isArray(rounds) ? rounds : []) {
+    for (const reply of Array.isArray(round?.replies) ? round.replies : []) {
+      const idx = Number.isInteger(reply?.seatIndex) ? reply.seatIndex + 1 : 0;
+      registerSeat(reply?.seat, idx);
+    }
+  }
+  const legend = Array.from(seatMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([num, name]) => `${num}=${name}`);
+  const aliases = Array.from(canonicalByAlias.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([alias, friendly]) => `${alias}->${friendly}`);
+  return JSON.stringify([legend, aliases]);
+}
+
+function effectiveRoomImagesKey(rounds: Room["rounds"], pendingImages: Room["pendingImages"]): string {
+  const seen = new Set<string>();
+  const list: Array<[string, string]> = [];
+  const add = (img: { id?: string; name?: string } | null | undefined) => {
+    const id = typeof img?.id === "string" ? img.id.trim() : "";
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    list.push([id, plainLineForKey(img?.name, 120) || "image"]);
+  };
+  for (const r of Array.isArray(rounds) ? rounds : []) {
+    for (const img of Array.isArray(r?.images) ? r.images : []) add(img);
+  }
+  for (const img of Array.isArray(pendingImages) ? pendingImages : []) add(img);
+  list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify(list);
+}
+
 function roomSourceInputsKey(
+  title: Room["title"],
+  lineup: Room["lineup"],
   rounds: Room["rounds"],
   slate: Room["slate"],
   docs: Room["docs"],
@@ -536,18 +609,9 @@ function roomSourceInputsKey(
     .filter(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))
     .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.chars ?? 0}:${typeof d.text === "string" ? d.text : ""}`)
     .join("\0");
-  const imageIdSet = new Set<string>();
-  for (const img of Array.isArray(pendingImages) ? pendingImages : []) {
-    const id = typeof img?.id === "string" ? img.id.trim() : "";
-    if (id) imageIdSet.add(id);
-  }
-  for (const r of Array.isArray(rounds) ? rounds : []) {
-    for (const img of Array.isArray(r?.images) ? r.images : []) {
-      const id = typeof img?.id === "string" ? img.id.trim() : "";
-      if (id) imageIdSet.add(id);
-    }
-  }
-  const imageIds = Array.from(imageIdSet).sort().join(",");
+  const imageKey = effectiveRoomImagesKey(rounds, pendingImages);
+  const titleKey = plainLineForKey(title, 160) || "Conference";
+  const legendKey = effectiveSeatLegendKey(lineup, rounds);
   const contributingReplies = latest && Array.isArray(latest.replies)
     ? latest.replies
       .filter(isContributingReply)
@@ -557,7 +621,7 @@ function roomSourceInputsKey(
   const roundPart = latest
     ? `${latest.roundId || "round"}:${contributingReplies}`
     : "none";
-  return JSON.stringify([roundPart, slateText, activeDocs, imageIds]);
+  return JSON.stringify([roundPart, slateText, activeDocs, imageKey, titleKey, legendKey]);
 }
 
 function hasExtractableRoomContent(room: Room): boolean {
@@ -631,8 +695,8 @@ export function ConferenceChanges({
   const failedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const roomIdRef = useRef(room.id);
   const sourceInputsKey = useMemo(
-    () => roomSourceInputsKey(room.rounds, room.slate, room.docs, room.pendingImages),
-    [room.rounds, room.slate, room.docs, room.pendingImages],
+    () => roomSourceInputsKey(room.title, room.lineup, room.rounds, room.slate, room.docs, room.pendingImages),
+    [room.title, room.lineup, room.rounds, room.slate, room.docs, room.pendingImages],
   );
   const [loadedSourceRoomId, setLoadedSourceRoomId] = useState<string | null>(null);
   const [loadedSourceInputsKey, setLoadedSourceInputsKey] = useState<string | null>(null);

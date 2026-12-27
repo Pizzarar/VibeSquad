@@ -253,6 +253,38 @@ function seatNameMap(room) {
   return buildRoomRoster(room).seatMap;
 }
 
+/** Canonical room title fed into the extractor packet header (matches buildChangesPacketWithBaseline). */
+export function effectiveRoomTitle(room) {
+  return plainLine(room?.title, 160) || "Conference";
+}
+
+/**
+ * Canonical key for the effective seat legend and roster aliases fed into the
+ * extractor packet, sanitizer, and fallback builder (matches buildRoomRoster).
+ */
+export function effectiveSeatLegendKey(room) {
+  const { seatMap, canonicalByAlias } = buildRoomRoster(room);
+  const legend = Array.from(seatMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([num, name]) => `${num}=${name}`);
+  const aliases = Array.from(canonicalByAlias.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([alias, friendly]) => `${alias}->${friendly}`);
+  return JSON.stringify([legend, aliases]);
+}
+
+/**
+ * Canonical key for room images (id + sanitized display name) fed into the
+ * extractor packet header and image validation (matches collectRoomImages).
+ */
+export function effectiveRoomImagesKey(room) {
+  return JSON.stringify(
+    collectRoomImages(room)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map(img => [img.id, img.name]),
+  );
+}
+
 function seatLabelForReply(reply, room) {
   const direct = friendlyModelName(reply?.seat?.label || reply?.seat?.model);
   if (direct) return direct;
@@ -1436,7 +1468,7 @@ export function buildChangesPacketWithBaseline(room) {
   };
 
   // Header metadata (Room title, lineup legend, room images)
-  const titleLine = `Room title: ${plainLine(room?.title, 160) || "Conference"}`;
+  const titleLine = `Room title: ${effectiveRoomTitle(room)}`;
   pushBlock(clipForPrompt(titleLine, Math.min(titleLine.length, remaining)), true);
 
   const seats = seatNameMap(room);

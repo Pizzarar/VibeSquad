@@ -13,6 +13,9 @@ import {
   buildFallbackChanges,
   buildTodayBaselineCorpus,
   cardProposalFingerprint,
+  effectiveRoomImagesKey,
+  effectiveRoomTitle,
+  effectiveSeatLegendKey,
   extractRoomChanges,
   friendlyModelName,
   hasStructuredSourceContent,
@@ -4166,4 +4169,122 @@ test("Conf110 M2: failed retryFinalizer rewriting completedAt does not change so
   assert.notEqual(afterOkRetry.changes.sourceRevision, r1Revision, "new ok reply must change sourceRevision");
   assert.equal(afterOkRetry.changes.final, true);
   assert.equal(afterOkRetry.changes.cards[0].title, "Conf110 M2 extract #2");
+});
+
+test("Conf112 M1: removing a seat mid-extraction changes roomSourceRevision via effectiveSeatLegendKey and discards stale attribution", async () => {
+  assert.notEqual(
+    friendlyModelName(seatA.label || seatA.model),
+    friendlyModelName(seatB.label || seatB.model),
+    "test requires two distinct model names",
+  );
+  const nameA = friendlyModelName(seatA.label || seatA.model);
+  const nameB = friendlyModelName(seatB.label || seatB.model);
+
+  const room = await service.create({
+    title: "Lineup Legend Race",
+    squad: "efi",
+    lineup: [seatA, seatB],
+    slate: "## Plan\n- Ship the compact header",
+  });
+
+  // Confirm helper outputs match the packet header inputs.
+  const initialStored = stored().find(r => r.id === room.id);
+  assert.equal(effectiveRoomTitle(initialStored), "Lineup Legend Race");
+  const legendBefore = effectiveSeatLegendKey(initialStored);
+  const packetBefore = buildChangesPacket(initialStored);
+  assert.match(packetBefore, new RegExp(`- Seat 1 = ${nameA}`));
+  assert.match(packetBefore, new RegExp(`- Seat 2 = ${nameB}`));
+
+  // Confirm image key tracks name changes and roomSourceRevision tracks title edits.
+  assert.notEqual(
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "before.png" }], rounds: [] }),
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "after.png" }], rounds: [] }),
+  );
+  assert.equal(
+    effectiveRoomImagesKey({ pendingImages: [{ id: "img-1", name: "same.png" }], rounds: [] }),
+    effectiveRoomImagesKey({ pendingImages: [], rounds: [{ images: [{ id: "img-1", name: "same.png" }] }] }),
+  );
+
+  let extractCount = 0;
+  let releaseFirst;
+  const firstStarted = new Promise(resolve => {
+    opts.runExtractor = async ({ prompt }) => {
+      extractCount += 1;
+      if (extractCount === 1) {
+        assert.match(prompt, new RegExp(`- Seat 1 = ${nameA}`));
+        resolve();
+        await new Promise(r => { releaseFirst = r; });
+        return JSON.stringify({
+          cards: [{
+            section: "Header",
+            title: "Stale Sonnet attribution card",
+            today: "Not stated",
+            todayQuote: "",
+            change: `Use compact header (${nameA} proposal).`,
+            modelsFor: [nameA],
+          }],
+        });
+      }
+      assert.match(prompt, new RegExp(`- Seat 1 = ${nameB}`));
+      assert.doesNotMatch(prompt, new RegExp(`- Seat 1 = ${nameA}`));
+      return JSON.stringify({
+        cards: [{
+          section: "Header",
+          title: "Fresh Sol card",
+          today: "Not stated",
+          todayQuote: "",
+          change: `Use compact header (${nameB} proposal).`,
+          modelsFor: [nameB],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const revBefore = service.getChanges(room.id).changes.sourceRevision;
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await firstStarted;
+
+  // Remove Seat 1 (Sonnet) while extraction is still in flight -> Seat 1 becomes Sol.
+  const patchRes = await call("PATCH", `rooms/${room.id}`, { lineup: [seatB] });
+  assert.equal(patchRes.status, 200);
+  const updatedStored = stored().find(r => r.id === room.id);
+  const legendAfter = effectiveSeatLegendKey(updatedStored);
+  assert.notEqual(legendAfter, legendBefore, "effectiveSeatLegendKey must change when Seat 1 is removed");
+  assert.match(buildChangesPacket(updatedStored), new RegExp(`- Seat 1 = ${nameB}`));
+  assert.doesNotMatch(buildChangesPacket(updatedStored), new RegExp(`- Seat 1 = ${nameA}`));
+
+  const revAfterRemove = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revAfterRemove, revBefore, "roomSourceRevision must change when lineup changes");
+
+  // Resolve the old extraction -> MUST be discarded as stale (NOT final: true with stale Sonnet attribution).
+  releaseFirst();
+  const staleRes = await genPromise;
+  assert.equal(staleRes.status, 200);
+  assert.equal(staleRes.changes.final, false);
+  assert.doesNotMatch(JSON.stringify(staleRes.changes), /Stale Sonnet attribution card/);
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), /Stale Sonnet attribution card/);
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined);
+
+  // Fresh extraction against the new lineup succeeds with final: true.
+  const freshRes = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(freshRes.status, 200);
+  assert.equal(freshRes.changes.final, true);
+  assert.equal(freshRes.changes.source, "model");
+  assert.equal(freshRes.changes.sourceRevision, revAfterRemove);
+  assert.equal(freshRes.changes.cards[0].title, "Fresh Sol card");
+  assert.deepEqual(freshRes.changes.cards[0].modelsFor, [nameB]);
+
+  // Title changes also invalidate sourceRevision (since Room title is in the extractor packet).
+  const titlePatch = await call("PATCH", `rooms/${room.id}`, { title: "Renamed Lineup Legend Race" });
+  assert.equal(titlePatch.status, 200);
+  const afterTitleGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.notEqual(afterTitleGet.changes.sourceRevision, revAfterRemove);
+  assert.equal(afterTitleGet.changes.final, false);
+  assert.equal(afterTitleGet.needsGenerate, true);
 });
