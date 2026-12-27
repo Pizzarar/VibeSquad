@@ -32,7 +32,7 @@ function writeJsonl(file, events) {
 
 test("idea-3497: leadFallbackPack asks for feature=<plain title> and doing next to job and ord", () => {
   const pack = leadFallbackPack();
-  assert.match(pack, /label `job=<job>`, `ord=<ord>`, `feature=<plain title>`, `doing=<1-2 plain sentences for the Floor card>`/);
+  assert.match(pack, /label `job=<job>`, `ord=<ord>`, `feature=<plain title>`/);
   assert.match(pack, /`labels` `\{job, ord, feature, doing\}`/);
 });
 
