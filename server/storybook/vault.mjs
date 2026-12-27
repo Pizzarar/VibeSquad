@@ -1325,11 +1325,47 @@ function undoStatusFor(state, currentBranch, currentHead) {
   return { canUndo: true, undoUnavailableReason: null };
 }
 
+function storedUndoState(la) {
+  if (!la || !la.afterHead || !la.beforeHead || la.undoneAt) {
+    return { canUndo: false, undoUnavailableReason: null };
+  }
+  return {
+    canUndo: typeof la.canUndo === "boolean" ? la.canUndo : true,
+    undoUnavailableReason: la.undoUnavailableReason ?? null,
+  };
+}
+
+async function resolveFreshLastApply(initial, { key, home, repoPath, allowedGitRoots, now, readFreshSheetFn = readLiveReviewSheet, beforeFreshSheetReadFn }) {
+  let current = initial ?? null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (typeof beforeFreshSheetReadFn === "function") await beforeFreshSheetReadFn(attempt);
+    let fresh = null;
+    try {
+      fresh = await readFreshSheetFn(repoPath, { allowedGitRoots, now });
+    } catch {
+      const afterErrState = readState(key, home);
+      if (afterErrState) current = afterErrState.lastApply ?? null;
+      return current ? { ...current, ...storedUndoState(current) } : null;
+    }
+    const afterState = readState(key, home);
+    const after = afterState ? (afterState.lastApply ?? null) : current;
+    if (hashJson(after ?? null) === hashJson(current ?? null)) {
+      return current ? { ...current, ...undoStatusFor({ lastApply: current }, fresh.branch, fresh.sha) } : null;
+    }
+    current = after;
+    if (!current) return null;
+    if (current.undoneAt) {
+      return { ...current, ...storedUndoState(current) };
+    }
+  }
+  return current ? { ...current, ...storedUndoState(current) } : null;
+}
+
 /**
  * Read the vault (or fall back to cached copy if unreachable), diff against baseline + live game sheet,
  * and snapshot changed reads into `vault-history/`.
  */
-export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault, afterSheetReadFn } = {}) {
+export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault, afterSheetReadFn, beforeFreshSheetReadFn, readFreshSheetFn } = {}) {
   const key = String(projectKey ?? "").trim().toLowerCase();
   const cfg = await resolveVaultConfig(key, { rootDir, teams, settings, vaultConfig });
   if (!cfg) {
@@ -1539,15 +1575,15 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   if (nextState.lastApply) {
     if (lastApplyChanged && !nextState.lastApply.undoneAt) {
       // Do not judge a newer interleaved lastApply against the stale sheetInfo HEAD read earlier.
-      let fresh = null;
-      try {
-        fresh = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
-      } catch {
-        fresh = null;
-      }
-      lastApply = fresh
-        ? { ...nextState.lastApply, ...undoStatusFor(nextState, fresh.branch, fresh.sha) }
-        : { ...nextState.lastApply };
+      lastApply = await resolveFreshLastApply(nextState.lastApply, {
+        key,
+        home,
+        repoPath,
+        allowedGitRoots,
+        now,
+        readFreshSheetFn,
+        beforeFreshSheetReadFn,
+      });
     } else {
       lastApply = { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) };
     }
