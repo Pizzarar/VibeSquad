@@ -2399,3 +2399,68 @@ test("idea-4011 r4 H1: cancel A then queue B before next tick releases held drai
     runner.shutdown();
   }
 });
+
+test("idea-4011 r4 M1: queuing B while A's cancellation log is in flight still sends A's close/lift notice", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  const sends = [];
+  const logs = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [
+      { id: "rn-lead", status: "running", title: "Lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" } },
+      { id: "rn-other", status: "running", title: "Other", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+    ],
+    heldList: async () => null,
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async (args) => {
+      if (args[0] === "log" && args[1] === "restart-feedback" && String(args[2]).includes("aborted") && !reqB) {
+        // Queue B while A's cancellation log is in flight (A is already marked notifiedAt on disk).
+        reqB = createRestartRequest(w.home, {
+          tip: TARGET_SHA.slice(0, 7),
+          requestedBy: "owner",
+          team: "vibesquad",
+          lane: "bug-chaser",
+          window: true,
+          now: w.nowMs + 10,
+        });
+      }
+      if (args[0] === "log") logs.push(args);
+      if (args[0] === "send") sends.push({ to: args[1], text: String(args[2]) });
+      return { ok: true, out: "" };
+    },
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  // Tick 1: A asks rn-other to hold.
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "draining");
+  assert.ok(readRestartRequest(w.home).asked?.["rn-other"], "rn-other was asked to hold for A");
+
+  // Cancel A before Tick 2; Tick 2 logs abort, B queues mid-log, A's lift notice MUST still send.
+  abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs + 5 });
+  sends.length = 0;
+  logs.length = 0;
+  await loop.tick();
+
+  assert.ok(reqB && reqB.id !== reqA.id, "B replaced current while A's cancellation log was in flight");
+  assert.equal(readRestartRequest(w.home).id, reqB.id);
+  assert.equal(readRestartRequest(w.home).state, "queued");
+  const sendsForA = sends.filter((s) => s.to === "rn-other" && s.text.includes(reqA.id) && /lift your background-suite hold/i.test(s.text));
+  assert.equal(sendsForA.length, 1, `expected sendsForA=1, got ${JSON.stringify(sends)}`);
+});

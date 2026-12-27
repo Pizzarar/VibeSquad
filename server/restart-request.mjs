@@ -2051,11 +2051,12 @@ export function createRestartRequestLoop({
     const live = readLiveCurrent();
     return Boolean(live && live.id === id && requestHoldsDrain(live, now()));
   }
-  function isNoticeValid(id, actionReq, promotedSuccessor = null) {
+  function isNoticeValid(id, actionReq) {
     const live = readLiveCurrent();
     if (!live) return false;
     if (live.id === id) return true;
-    if (promotedSuccessor && live.id === promotedSuccessor.id && TERMINAL.has(actionReq?.state)) return true;
+    // Terminal close/lift notices belong to their already-notified request (`id`) and are harmless to any replacement.
+    if (TERMINAL.has(actionReq?.state)) return true;
     return false;
   }
 
@@ -2823,7 +2824,7 @@ export function createRestartRequestLoop({
       }
       // idea-871: a done/aborted notice goes to the lane's CURRENT lead; an asked lead that handed off since gets nothing.
       if (a.kind === "send") {
-        if (!isNoticeValid(req.id, req, successor)) continue;
+        if (!(TERMINAL.has(req.state) ? isNoticeValid(req.id, req) : isCurrentOpen(req.id))) continue;
         if (!a.resolved) {
           const to = await currentLeadFor(a.leadId, req.asked?.[a.leadId]);
           if (to !== a.leadId) log(`restart-request ${req.id}: notice for ${a.leadId} routed to current lead ${to}`);
@@ -2843,7 +2844,7 @@ export function createRestartRequestLoop({
               catch (e) { log(`restart-request: cannot determine slot pressure for ${lead.leadId}: ${e.message}`); }
             }
             const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure: pressure, warmSessionMinIdleMs });
-            if (!isNoticeValid(req.id, req, successor)) continue;
+            if (!isNoticeValid(req.id, req)) continue;
             try { await updateLeadLabels?.(lead.leadId, plan.labels); }
             catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
             a.text += plan.context;
@@ -2853,8 +2854,8 @@ export function createRestartRequestLoop({
       // Re-check immediately before every send/ask/log so a cancelled or replaced request never emits from a stale snapshot.
       const canEmit = a.kind === "ask"
         ? isCurrentOpen(req.id)
-        : (a.kind === "send" || (a.kind === "log" && TERMINAL.has(req.state)))
-          ? isNoticeValid(req.id, req, successor)
+        : ((a.kind === "send" || a.kind === "log") && TERMINAL.has(req.state))
+          ? isNoticeValid(req.id, req)
           : isCurrentOpen(req.id);
       if (!canEmit) continue;
       const r = await runVs(a.kind === "log" ? logArgs(req, a.text) : ["send", a.leadId, a.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
