@@ -130,7 +130,7 @@ async function runAcpPermissions(t, {
   t.after(() => handle.kill());
   handle.send('review');
   await finished;
-  return { byId: new Map(responses.map((r) => [r.id, r.result])), warnings, permissions, prompts, turnDones };
+  return { byId: new Map(responses.map((r) => [r.id, r.result])), responses, warnings, permissions, prompts, turnDones };
 }
 
 test('isReviewProfile and isReviewWorkerEnv identify Review / UX Review workers and read-only workers', () => {
@@ -1684,4 +1684,157 @@ test('idea-4003 r3: deeply nested equal Arguments refuses without throwing and l
   assert.equal(res.turnDones.length, 1, 'adapter must stay up and finish the turn');
   assert.equal(res.warnings.length, 1);
   assert.match(res.warnings[0], /no readable command/);
+});
+
+function assertNoPendingPermissions(permissions, label) {
+  const pending = new Set();
+  for (const ev of permissions) {
+    if (ev.phase === 'request') {
+      assert.equal(pending.has(ev.id), false, `${label}: duplicate request ${ev.id}`);
+      pending.add(ev.id);
+    } else if (ev.phase === 'resolved') {
+      assert.equal(pending.has(ev.id), true, `${label}: resolved without request ${ev.id}`);
+      pending.delete(ev.id);
+    }
+  }
+  assert.equal(pending.size, 0, `${label}: pending permissions left: ${[...pending].join(', ')}`);
+}
+
+test('idea-4003 r4: MCP frame with optionId { toString: 1 } cancels without throwing, keeps adapter alive, and preserves 1/"1" collision', async (t) => {
+  // Captured MCP frame with valid allow_once plus optionId: { toString: 1 } -> cancelled, next list frame allowed once, turn completes.
+  const badOpt = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-badopt-4003' },
+    requests: [
+      {
+        toolCall: agyMcpToolCall('spawn_worker'),
+        options: [
+          { optionId: 'ao', kind: 'allow_once' },
+          { optionId: { toString: 1 }, kind: 'other' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+  assert.equal(badOpt.responses.filter((r) => r.id === 100).length, 1, 'bad optionId: exactly one reply');
+  assert.deepEqual(badOpt.byId.get(100), { outcome: { outcome: 'cancelled' } }, 'bad optionId must cancel');
+  assert.equal(badOpt.responses.filter((r) => r.id === 101).length, 1, 'follow-up list: exactly one reply');
+  assert.equal(badOpt.byId.get(101)?.outcome?.optionId, 'ao', 'follow-up list must allow_once');
+  assert.equal(badOpt.turnDones.length, 1, 'adapter must stay up and complete turn after bad optionId');
+  assertNoPendingPermissions(badOpt.permissions, 'bad optionId');
+  assert.equal(badOpt.permissions.filter((p) => p.phase === 'request').length, 2);
+  assert.equal(badOpt.permissions.filter((p) => p.phase === 'resolved').length, 2);
+
+  // Number 1 and string "1" still collide in isUniqueOptionId.
+  const collide = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-collide-4003' },
+    requests: [
+      {
+        toolCall: agyMcpToolCall('list'),
+        options: [
+          { optionId: '1', kind: 'allow_once' },
+          { optionId: 1, kind: 'allow_always' },
+          { optionId: 'ro', kind: 'reject_once' },
+        ],
+      },
+    ],
+  });
+  assert.equal(collide.byId.get(100)?.outcome?.optionId, 'ro', 'numeric 1 and string "1" must still collide');
+});
+
+test('idea-4003 r4: throw before request event (toolCallId { toString: 1 }) fails closed with one reply and no pending permission', async (t) => {
+  const badToolCallId = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-badid-4003' },
+    requests: [
+      { toolCall: agyMcpToolCall('spawn_worker', { toolCallId: { toString: 1 } }) },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+  assert.equal(badToolCallId.responses.filter((r) => r.id === 100).length, 1, 'bad toolCallId: exactly one reply');
+  assert.deepEqual(badToolCallId.byId.get(100), { outcome: { outcome: 'cancelled' } }, 'bad toolCallId must cancel');
+  assert.equal(badToolCallId.warnings.length, 1, 'bad toolCallId must emit one warning');
+  assert.doesNotMatch(badToolCallId.warnings[0], /spawn_worker|toString/, 'warning must be fixed text without quoting request');
+  assert.equal(badToolCallId.byId.get(101)?.outcome?.optionId, 'ao', 'follow-up list must allow_once');
+  assert.equal(badToolCallId.turnDones.length, 1, 'adapter must stay up after bad toolCallId');
+  assertNoPendingPermissions(badToolCallId.permissions, 'bad toolCallId');
+  assert.equal(badToolCallId.permissions.filter((p) => p.phase === 'request').length, 1);
+  assert.equal(badToolCallId.permissions.filter((p) => p.phase === 'resolved').length, 1);
+});
+
+test('idea-4003 r4: throw after request event (tool_name { toString: 1 }) fails closed with cancelled resolved event and one reply', async (t) => {
+  const throwAfterReq = await runAcpPermissions(t, {
+    provider: 'opencode',
+    mcp: false,
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      {
+        toolCall: {
+          toolCallId: 'call_throw_after',
+          kind: 'execute',
+          title: 'secret-marker-should-not-appear',
+          tool_name: { toString: 1 },
+          rawInput: { command: 'echo ok' },
+        },
+      },
+      {
+        toolCall: {
+          toolCallId: 'call_ok_after',
+          kind: 'execute',
+          title: 'echo ok',
+          rawInput: { command: 'echo ok' },
+        },
+      },
+    ],
+  });
+  assert.equal(throwAfterReq.responses.filter((r) => r.id === 100).length, 1, 'throw after request: exactly one reply');
+  assert.deepEqual(throwAfterReq.byId.get(100), { outcome: { outcome: 'cancelled' } }, 'throw after request must cancel');
+  assert.equal(throwAfterReq.warnings.length, 1, 'throw after request must emit one warning');
+  assert.doesNotMatch(throwAfterReq.warnings[0], /secret-marker|toString|echo ok/, 'warning must be fixed text without quoting request');
+  assert.equal(throwAfterReq.byId.get(101)?.outcome?.optionId, 'ao', 'follow-up execute must allow_once');
+  assert.equal(throwAfterReq.turnDones.length, 1, 'adapter must stay up after throw');
+  assertNoPendingPermissions(throwAfterReq.permissions, 'throw after request');
+  assert.equal(throwAfterReq.permissions.filter((p) => p.phase === 'request').length, 2);
+  assert.equal(throwAfterReq.permissions.filter((p) => p.phase === 'resolved').length, 2);
+  assert.equal(throwAfterReq.permissions.find((p) => p.phase === 'resolved' && p.id === 'call_throw_after')?.outcome, 'cancelled');
+});
+
+test('idea-4003 r4: ordinary allow, deny, and reject_once replies remain unchanged', async (t) => {
+  const ordinaryAllow = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-allow-4003' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.deepEqual(ordinaryAllow.byId.get(100), { outcome: { outcome: 'selected', optionId: 'ao' } });
+
+  const ordinaryDeny = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini', permissionMode: 'deny' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-deny-4003' },
+    requests: [{ toolCall: agyMcpToolCall('list') }],
+  });
+  assert.deepEqual(ordinaryDeny.byId.get(100), { outcome: { outcome: 'selected', optionId: 'ro' } });
+
+  const ordinaryReject = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-ord-rej-4003' },
+    requests: [{ toolCall: { toolCallId: 'rej-1', kind: 'execute' } }],
+  });
+  assert.equal(ordinaryReject.byId.get(100)?.outcome?.outcome, 'selected');
+  assert.equal(ordinaryReject.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(ordinaryReject.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
 });
