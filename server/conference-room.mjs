@@ -549,10 +549,18 @@ export function createConferenceRoom(opts = {}) {
     const imageIds = Array.from(imageIdSet).sort();
     const attachmentsHash = hashSlate(`images:${imageIds.join(",")}`).slice(0, 12);
     if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}`;
-    const stamp = latest.completedAt || latest.updatedAt || latest.ts || "";
-    const okCount = Array.isArray(latest.replies) ? latest.replies.filter(isContributingReply).length : 0;
-    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}:${docsHash}:${attachmentsHash}`;
+    const contributingReplies = Array.isArray(latest.replies)
+      ? latest.replies
+        .filter(isContributingReply)
+        .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+        .join("\0")
+      : "";
+    const repliesHash = hashSlate(contributingReplies).slice(0, 12);
+    return `${latest.roundId || "round"}:${repliesHash}:${slateHash}:${docsHash}:${attachmentsHash}`;
   };
+  const savedSourceRoundId = changes => (
+    changes?.sourceRoundId !== undefined ? changes.sourceRoundId : (changes?.roundId ?? null)
+  );
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
   const shouldGenerateChangesForRoom = (id, room) => {
     if (!hasStructuredSourceContent(room)) return false;
@@ -561,7 +569,7 @@ export function createConferenceRoom(opts = {}) {
     if (inFlightChanges.has(changesJobKey(id, currentRevision))) return false;
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     if (room.changes) {
-      const savedRoundId = room.changes.sourceRoundId ?? room.changes.roundId ?? null;
+      const savedRoundId = savedSourceRoundId(room.changes);
       if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) return false;
     }
     return true;
@@ -1042,7 +1050,7 @@ export function createConferenceRoom(opts = {}) {
       return { changes: empty, generating: false, needsGenerate: false };
     }
     if (room.changes) {
-      const savedRoundId = room.changes.sourceRoundId ?? room.changes.roundId ?? null;
+      const savedRoundId = savedSourceRoundId(room.changes);
       if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) {
         return { changes: { ...withCardFingerprints(room.changes), final: !generating }, generating };
       }
@@ -1100,7 +1108,7 @@ export function createConferenceRoom(opts = {}) {
           if (roomSourceRevision(current) !== targetRevision) {
             const currentRev = roomSourceRevision(current);
             const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
-            const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
+            const savedRoundId = savedSourceRoundId(current.changes);
             const isCurrentFinal = Boolean(current.changes && current.changes.sourceRevision === currentRev && savedRoundId === currentRoundId);
             result = isCurrentFinal
               ? { ...withCardFingerprints(current.changes), final: true }
@@ -1108,7 +1116,7 @@ export function createConferenceRoom(opts = {}) {
             throw noWrite;
           }
           const existing = current.changes;
-          const existingRoundId = existing?.sourceRoundId ?? existing?.roundId ?? null;
+          const existingRoundId = savedSourceRoundId(existing);
           const existingIsSameRevision = Boolean(
             existing
             && existing.sourceRevision === targetRevision
@@ -1155,7 +1163,7 @@ export function createConferenceRoom(opts = {}) {
     const saved = await write(rooms => {
       const current = roomById(rooms, id);
       const currentRevision = roomSourceRevision(current);
-      const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
+      const savedRoundId = savedSourceRoundId(current.changes);
       const currentRoundId = latestCompletedRound(current)?.roundId ?? null;
       const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
       const isFinal = Boolean(current.changes && current.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);

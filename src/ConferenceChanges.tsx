@@ -530,7 +530,7 @@ function roomSourceInputsKey(
   docs: Room["docs"],
   pendingImages: Room["pendingImages"],
 ): string {
-  const latest = latestCompletedRoundForChanges(rounds) as (Room["rounds"][number] & { completedAt?: string; updatedAt?: string }) | null;
+  const latest = latestCompletedRoundForChanges(rounds);
   const slateText = typeof slate === "string" ? slate : "";
   const activeDocs = (Array.isArray(docs) ? docs : [])
     .filter(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))
@@ -548,8 +548,14 @@ function roomSourceInputsKey(
     }
   }
   const imageIds = Array.from(imageIdSet).sort().join(",");
+  const contributingReplies = latest && Array.isArray(latest.replies)
+    ? latest.replies
+      .filter(isContributingReply)
+      .map(r => `${r.seatIndex ?? ""}:${r.seat?.label ?? ""}:${r.seat?.model ?? ""}:${r.text.trim()}`)
+      .join("\0")
+    : "";
   const roundPart = latest
-    ? `${latest.roundId || "round"}:${latest.completedAt || latest.updatedAt || latest.ts || ""}:${Array.isArray(latest.replies) ? latest.replies.filter(isContributingReply).length : 0}`
+    ? `${latest.roundId || "round"}:${contributingReplies}`
     : "none";
   return JSON.stringify([roundPart, slateText, activeDocs, imageIds]);
 }

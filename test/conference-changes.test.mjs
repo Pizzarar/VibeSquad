@@ -3993,3 +3993,177 @@ test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevis
   assert.equal(afterErr.changes.sourceRevision, r1Revision);
   assert.equal(Boolean(afterErr.needsGenerate), false);
 });
+
+test("Conf110 M1: explicit sourceRoundId null from saved Slate after all-failed first round stays final and allows PATCH marks", async () => {
+  let extractCalls = 0;
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf110-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async () => ({ ok: false, error: "provider unavailable" }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf110 Slate card #${extractCalls}`,
+          today: "Blank room",
+          change: "Keep saved Slate card.",
+          modelsFor: [],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  const m1Middleware = createVibesquadMiddleware(process.env.VIBESQUAD_HOME, {
+    conferenceRoom: m1Service,
+    verifyAgent: async ({ id }) => ({ id, team: "efi", role: "lead" }),
+  });
+  const m1Srv = http.createServer((req, res) => m1Middleware(req, res, () => { res.writeHead(404).end(); }));
+  await new Promise(resolve => m1Srv.listen(0, "127.0.0.1", resolve));
+  const m1Call = async (method, path, body) => {
+    const res = await fetch(`http://127.0.0.1:${m1Srv.address().port}/__vibesquad/conference/${path}`, {
+      method,
+      headers: { ...ownerHeaders, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, ...(await res.json()) };
+  };
+
+  try {
+    const room = await m1Service.create({ title: "Conf110 M1", squad: "efi", lineup });
+    const r1 = await m1Service.round(room.id, { message: "All seats fail" });
+    assert.equal(r1.round.status, "done");
+    assert.equal(r1.round.replies.filter(isContributingReply).length, 0);
+    assert.equal(extractCalls, 0);
+
+    // Save a Slate after the all-failed first round and generate final cards (sourceRoundId: null).
+    await m1Service.patch(room.id, { slate: "## Plan\n- Ship the saved Slate card" });
+    const generated = await m1Service.generateChanges(room.id);
+    assert.equal(extractCalls, 1);
+    assert.equal(generated.sourceRoundId, null);
+    assert.equal(generated.roundId, r1.round.roundId, "legacy roundId still points to the failed round");
+    assert.equal(generated.final, true);
+
+    const getRes = await m1Call("GET", `rooms/${room.id}/changes`);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.changes.sourceRoundId, null);
+    assert.equal(getRes.changes.final, true);
+    assert.ok(!getRes.needsGenerate, "GET /changes must not request regeneration when sourceRoundId is explicitly null");
+
+    const card = getRes.changes.cards[0];
+    const cardsRevision = revOf(getRes.changes);
+    const patchRes = await m1Call("PATCH", `rooms/${room.id}/changes/marks`, {
+      cardId: card.id,
+      fingerprint: card.fingerprint,
+      cardsRevision,
+      mark: "keep",
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.marks.cards[card.id].mark, "keep");
+
+    const storedRoom = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+    assert.equal(storedRoom.changes.sourceRoundId, null);
+    assert.equal(storedRoom.changes.marks.cards[card.id].mark, "keep");
+  } finally {
+    await new Promise(resolve => m1Srv.close(resolve));
+  }
+});
+
+test("Conf110 M2: failed retryFinalizer rewriting completedAt does not change sourceRevision, re-extract, or archive marks; successful retryFinalizer does", async () => {
+  let extractCalls = 0;
+  let guestCalls = 0;
+  let finalizerMode = "fail";
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf110-m2-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m2Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      guestCalls += 1;
+      if (guestCalls >= 2) {
+        if (finalizerMode === "fail") return { ok: false, error: "finalizer down" };
+        return { ok: true, text: `${seat.label} retried finalizer reply` };
+      }
+      return { ok: true, text: `${seat.label} round 1 contribution` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf110 M2 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  const room = await m2Service.create({ title: "Conf110 M2", squad: "efi", lineup });
+  const r1 = await m2Service.round(room.id, { message: "Seat 1 succeeds, finalizer fails" });
+  assert.equal(r1.round.replies[0].status, "ok");
+  assert.equal(r1.round.replies[1].status, "error");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+
+  const r1State = m2Service.getChanges(room.id);
+  assert.equal(r1State.changes.final, true);
+  const r1Revision = r1State.changes.sourceRevision;
+  const r1Card = r1State.changes.cards[0];
+  const r1CardsRev = revOf(r1State.changes);
+  const r1CompletedAtBefore = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id).rounds[0].completedAt;
+
+  await m2Service.updateChangesMarks(room.id, {
+    cardId: r1Card.id,
+    fingerprint: r1Card.fingerprint,
+    cardsRevision: r1CardsRev,
+    mark: "keep",
+    note: "Keep across failed retry",
+  });
+  await m2Service.updateChangesMarks(room.id, {
+    cardsRevision: r1CardsRev,
+    roomNote: "Room note across failed retry",
+  });
+  const savedMarksBefore = structuredClone(
+    JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id).changes.marks,
+  );
+
+  // Wait so retryFinalizer writes a strictly later completedAt timestamp.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await m2Service.retryFinalizer(room.id);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  const afterFailedRetryStored = JSON.parse(readFileSync(file, "utf8")).rooms.find(r => r.id === room.id);
+  assert.notEqual(
+    afterFailedRetryStored.rounds[0].completedAt,
+    r1CompletedAtBefore,
+    "failed retryFinalizer must have rewritten completedAt",
+  );
+  const afterFailedRetry = m2Service.getChanges(room.id);
+  assert.equal(afterFailedRetry.changes.sourceRevision, r1Revision, "sourceRevision must ignore completedAt");
+  assert.equal(afterFailedRetry.changes.final, true);
+  assert.ok(!afterFailedRetry.needsGenerate);
+  assert.equal(extractCalls, 1, "failed retryFinalizer must NOT trigger re-extraction");
+  assert.deepEqual(afterFailedRetryStored.changes.marks, savedMarksBefore);
+  assert.equal(afterFailedRetryStored.changesHistory ?? undefined, undefined, "changesHistory must remain empty");
+
+  // When retryFinalizer succeeds with a new ok reply, sourceRevision advances and extraction runs once.
+  finalizerMode = "ok";
+  await m2Service.retryFinalizer(room.id);
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  assert.equal(extractCalls, 2, "successful retryFinalizer must trigger extraction once");
+  const afterOkRetry = m2Service.getChanges(room.id);
+  assert.notEqual(afterOkRetry.changes.sourceRevision, r1Revision, "new ok reply must change sourceRevision");
+  assert.equal(afterOkRetry.changes.final, true);
+  assert.equal(afterOkRetry.changes.cards[0].title, "Conf110 M2 extract #2");
+});
