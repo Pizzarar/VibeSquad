@@ -2016,7 +2016,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
-    leadModelPick,
+    leadModelPick: leadModelPick || (!requested ? String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim() : ""),
   };
 }
 

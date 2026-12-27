@@ -876,3 +876,58 @@ test("idea-3947 r9: non-stock rows and non-head default chain keep base successo
     });
   }
 });
+
+test("idea-3947 r10: picked 5.5 keeps vs.lead-model-pick across a second handoff while 5.5 is off and returns to 5.5 when re-enabled; requested profile drops it", async () => {
+  const writeModelModes = (profilesPath, modelModes) => {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }));
+  };
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { "vs.route-override": `provider=claude model=${O55}` } },
+    onAdmission({ profilesPath, index }) {
+      if (index === 0) writeModelModes(profilesPath, { [O55]: "off" });
+    },
+  }, async ({ handoff, posted, seenLabels, agents, profilesPath }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.profile, "Lead - Codex");
+    assert.equal(s1?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    const r2 = await handoff({ agentId: r1.successorId });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s2?.labels?.profile, "Lead - Codex");
+    assert.equal(s2?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    writeModelModes(profilesPath, {});
+    const r3 = await handoff({ agentId: r2.successorId });
+    const s3 = agents.get(r3.successorId);
+    assert.equal(`${posted[2].provider}/${posted[2].model}`, `claude/${O55}`);
+    assert.equal(s3?.labels?.profile, "Lead - Claude");
+    assert.equal(s3?.labels?.["vs.profile-owner"], "1");
+    assert.equal(s3?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s3?.labels?.["vs.route-override"], undefined);
+  });
+
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { "vs.route-override": `provider=claude model=${O55}` } },
+    onAdmission({ profilesPath, index }) {
+      if (index === 0) writeModelModes(profilesPath, { [O55]: "off" });
+    },
+  }, async ({ handoff, posted, seenLabels, agents }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    const r2 = await handoff({ agentId: r1.successorId, profile: "Lead - Codex" });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s2?.labels?.profile, "Lead - Codex");
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+  });
+});
