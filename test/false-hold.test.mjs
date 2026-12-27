@@ -997,3 +997,187 @@ test("r12 M3: 10-minute compaction cooldown belongs to its own threshold across 
     rmSync(bRoot, { recursive: true, force: true });
   }
 });
+
+test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attempt label) across lead and Buddy", async () => {
+  const { startTokenWatcher } = await import("../server/token-watch.mjs");
+  const compactCrossing = await import("../server/compact-crossing.mjs");
+  const {
+    COMPACT_ATTEMPT_AT_LABEL,
+    COMPACT_COUNT_LABEL,
+    COMPACT_OUTCOME_LABEL,
+    COMPACT_STAGE_LABEL,
+    COMPACTED_AT,
+    formatCompactAttempt,
+    latestCompactAttempt,
+  } = compactCrossing;
+  const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+  const baseMs = Date.UTC(2026, 11, 27, 12, 0, 0);
+  const oldIso = new Date(baseMs - 15 * 60_000).toISOString();
+  const nowIso = new Date(baseMs).toISOString();
+  const newerIso = new Date(baseMs + 60_000).toISOString();
+
+  // Lead: 15-min-old failed 150k attempt, then native 260k -> 255k (still-over) -> goes straight to prompt-250, no second /compact.
+  {
+    const rootDir = mkTmp("r13-m1-lead-root-");
+    const homeDir = mkTmp("r13-m1-lead-home-");
+    try {
+      resetLeadHandoffState();
+      const lead = {
+        id: "rn-lead-r13m1",
+        provider: "claude",
+        status: "idle",
+        cwd: rootDir,
+        labels: {
+          team: "vibesquad",
+          lane: "vibesquad",
+          role: "lead",
+          ord: "1",
+          [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(oldIso, 150_000),
+          [COMPACTED_AT]: oldIso,
+          [COMPACT_STAGE_LABEL]: "",
+          [COMPACT_COUNT_LABEL]: "1",
+          [COMPACT_OUTCOME_LABEL]: "failed",
+        },
+        lastUsage: { contextWindowUsedTokens: 255_000 },
+      };
+      const compacts = [];
+      const sent = [];
+      const coord = createLeadHandoffCoordinator({
+        rootDir,
+        baseHome: homeDir,
+        now: () => baseMs,
+        listAgents: async () => [{ ...lead, labels: { ...lead.labels } }],
+        getAgent: async () => ({ ...lead, labels: { ...lead.labels } }),
+        setLabels: async (_id, patch = {}) => { lead.labels = { ...lead.labels, ...patch }; },
+        clearLabelsIf: async (_id, op = {}) => {
+          if (op.labels) lead.labels = { ...lead.labels, ...op.labels };
+          return { applied: true };
+        },
+        sendMessage: async (id, text, opts) => { sent.push({ id, text, opts }); return { queued: false }; },
+        compactStep: async (_a, opts) => { compacts.push(opts.cap); return { outcome: "ok", after: 80_000 }; },
+      });
+      await coord.recordAutoCompact({ ...lead, labels: { ...lead.labels } }, { before: 260_000, after: 255_000, trigger: "auto", seq: 1 });
+      const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
+      assert.deepEqual(compacts, [], "stale 15m-old 150k attempt must not shadow fresh native 250k boundary");
+      assert.equal(res.stage, "prompt-250");
+      assert.equal(sent.length, 1);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Lead: newer manual attempt after an older native compaction -> respects the newer manual attempt's cooldown.
+  {
+    const rootDir = mkTmp("r13-m1-manual-root-");
+    const homeDir = mkTmp("r13-m1-manual-home-");
+    try {
+      resetLeadHandoffState();
+      const lead = {
+        id: "rn-lead-r13m1-man",
+        provider: "claude",
+        status: "idle",
+        cwd: rootDir,
+        labels: {
+          team: "vibesquad",
+          lane: "vibesquad",
+          role: "lead",
+          ord: "1",
+          [COMPACTED_AT]: oldIso,
+          [COMPACT_STAGE_LABEL]: "",
+          [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, 250_000),
+          [COMPACT_COUNT_LABEL]: "2",
+          [COMPACT_OUTCOME_LABEL]: "failed",
+        },
+        lastUsage: { contextWindowUsedTokens: 255_000 },
+      };
+      const compacts = [];
+      const sent = [];
+      const coord = createLeadHandoffCoordinator({
+        rootDir,
+        baseHome: homeDir,
+        now: () => baseMs + 60_000,
+        listAgents: async () => [{ ...lead, labels: { ...lead.labels } }],
+        getAgent: async () => ({ ...lead, labels: { ...lead.labels } }),
+        setLabels: async (_id, patch = {}) => { lead.labels = { ...lead.labels, ...patch }; },
+        clearLabelsIf: async (_id, op = {}) => {
+          if (op.labels) lead.labels = { ...lead.labels, ...op.labels };
+          return { applied: true };
+        },
+        sendMessage: async (id, text, opts) => { sent.push({ id, text, opts }); return { queued: false }; },
+        compactStep: async (_a, opts) => { compacts.push(opts.cap); return { outcome: "ok", after: 80_000 }; },
+      });
+      const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
+      assert.deepEqual(compacts, [], "newer manual 250k attempt after older native compaction must cool down");
+      assert.equal(res.stage, "prompt-250");
+      assert.equal(sent.length, 1);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Buddy: 15-min-old failed 150k manual attempt, then newer native compacted-at + stage=150000 -> no second /compact.
+  {
+    const bRoot = mkTmp("r13-m1-broot-");
+    try {
+      const buddy = {
+        id: "rn-buddy-r13m1",
+        provider: "claude",
+        status: "idle",
+        labels: {
+          team: "vibesquad",
+          lane: "vibesquad",
+          role: "brainstorm",
+          [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(oldIso, 150_000),
+          [COMPACTED_AT]: nowIso,
+          [COMPACT_STAGE_LABEL]: "150000",
+          [COMPACT_COUNT_LABEL]: "2",
+        },
+        lastUsage: { contextWindowUsedTokens: 155_000 },
+      };
+      const bAttempts = [];
+      const listeners = new Set();
+      const runner = {
+        subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        listAgents: async () => [],
+        fetchAgent: async () => ({ agent: { ...buddy, labels: { ...buddy.labels } } }),
+        updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+        sendAgentPrompt: async () => ({ queued: false }),
+        deleteHeartbeat: async () => {},
+      };
+      const compactor = {
+        run: async (_a, opts) => { bAttempts.push(opts.cap); return { outcome: "timeout", after: 155_000 }; },
+      };
+      const bw = startTokenWatcher({ runner, rootDir: bRoot, compactor, now: () => baseMs + 60_000, restartBuddy: async () => {} });
+      try {
+        for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+        await tick(30);
+        assert.deepEqual(bAttempts, [], "Buddy must honor newer native vs.compacted-at over stale 15m-old attempt label");
+      } finally {
+        bw.stop();
+      }
+    } finally {
+      rmSync(bRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Direct helper checks: newer wins, tie goes to vs.compact-attempt-at, compacted-at uses vs.compact-stage else defaultThreshold.
+  assert.deepEqual(
+    latestCompactAttempt({ [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(oldIso, 150_000), [COMPACTED_AT]: nowIso, [COMPACT_STAGE_LABEL]: "250000" }, 150_000),
+    { ms: baseMs, threshold: 250_000 },
+  );
+  assert.deepEqual(
+    latestCompactAttempt({ [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, 150_000), [COMPACTED_AT]: nowIso, [COMPACT_STAGE_LABEL]: "250000" }, 150_000),
+    { ms: baseMs, threshold: 150_000 },
+  );
+  assert.deepEqual(
+    latestCompactAttempt({ [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(newerIso, 250_000), [COMPACTED_AT]: nowIso, [COMPACT_STAGE_LABEL]: "150000" }, 150_000),
+    { ms: baseMs + 60_000, threshold: 250_000 },
+  );
+  assert.deepEqual(
+    latestCompactAttempt({ [COMPACTED_AT]: nowIso }, 150_000),
+    { ms: baseMs, threshold: 150_000 },
+  );
+});

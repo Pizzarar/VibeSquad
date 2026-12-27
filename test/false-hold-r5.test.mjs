@@ -338,12 +338,18 @@ test("r5 M5: turn-count rotation is removed and leftover leadTurnHandoff setting
   assert.equal(created.length, 0);
 });
 
-test("r5 L1: usage analytics uses sender mark; owner quote or unmarked row is not counted as automatic", () => {
+test("r5 L1 / r13 L3: usage analytics uses sender mark; owner quote or unmarked row is not counted, historical server-marked rows remain wrap-up", () => {
   const retired = "Wrap up: stop dispatching new blocks, let in-flight workers finish";
+  const retiredBuddy = "Context check: you are past the warn threshold. Update your brief now.";
   assert.equal(classifyTurnTrigger({ owner: true, text: retired }), "send", "owner quote must classify as send, not wrap-up");
   assert.equal(classifyTurnTrigger({ text: retired }), "none", "unmarked row must not count as automatic");
   assert.equal(classifyTurnTrigger({ serverPing: true, text: WRITE_HANDOFF_PROMPT }), "wrap-up", "server-marked 250k prompt classifies as wrap-up");
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: retired }), "none", "retired wording no longer matches wrap-up");
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: retired }), "wrap-up", "historical server-marked lead soft-flag row stays wrap-up");
+  assert.equal(classifyTurnTrigger({ owner: false, text: retired }), "wrap-up", "historical owner:false lead soft-flag row stays wrap-up");
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: retiredBuddy }), "wrap-up", "historical server-marked Buddy warning stays wrap-up");
+  assert.equal(classifyTurnTrigger({ owner: true, text: retiredBuddy }), "send", "owner quote of Buddy warning stays send");
+  assert.equal(classifyTurnTrigger({ text: retiredBuddy }), "none", "unmarked Buddy warning stays none");
+  assert.equal(classifyTurnTrigger({ senderId: "rn-1", text: retiredBuddy }), "send", "agent send of Buddy warning stays send");
   assert.equal(classifyTurnTrigger({ owner: false, text: "Watch w-1234abcd complete: all 1 item done." }), "watch", "owner:false server row classifies");
   assert.equal(classifyTurnTrigger({ text: "Watch w-1234abcd complete: all 1 item done." }), "none", "unmarked row does not classify as watch");
   assert.equal(inputSender({ owner: true, text: retired }), "owner");

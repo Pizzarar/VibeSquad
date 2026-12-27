@@ -425,10 +425,12 @@ function bucketFor(st, day) {
 import { inputSender } from "./input-provenance.mjs";
 
 const COMPACT_INPUT_RE = /^\s*\/compact\b/i;
-// usa-38 EXP3: predecessor wrap-up prompts (lead-handoff.mjs) mark the note/handoff-writing turn. Derived from the exported
-// prompt strings (case-insensitive, leading words) so a wording change can't silently desync the metric.
+// usa-38 EXP3: predecessor wrap-up prompts (lead-handoff.mjs) mark the note/handoff-writing turn. Includes fixed historical
+// leading words of retired SOFT_FLAG_NUDGE / BRAINSTORM_WARN_NUDGE (reader-only, server-marked rows only).
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const WRAP_UP_NUDGE_RES = [WRITE_HANDOFF_PROMPT].map(
+const LEGACY_SOFT_FLAG_NUDGE_PREFIX = "Wrap up: stop dispatching";
+const LEGACY_BRAINSTORM_WARN_NUDGE_PREFIX = "Context check: you are";
+const WRAP_UP_NUDGE_RES = [LEGACY_SOFT_FLAG_NUDGE_PREFIX, WRITE_HANDOFF_PROMPT].map(
   (prompt) => new RegExp(escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+"), "i"),
 );
 
@@ -441,7 +443,7 @@ const RESTART_DONE_RE = new RegExp(`^${escapeRe(DONE_TEXT)}:\\s+the\\s+VS\\s+res
 // "Restart request rr-<id> (tip ..." (drain ask) and "... was aborted" notices: server pings that drain leads before a restart.
 // Kept apart from restart-done (the lift-your-hold ping): they are the restart's cost on the way in, not on the way out.
 const RESTART_REQUEST_RE = /^Restart request rr-[0-9A-Za-z-]+ \(tip /;
-const WRAP_UP_TRIGGER_RES = [WRITE_HANDOFF_PROMPT].map(
+const WRAP_UP_TRIGGER_RES = [LEGACY_SOFT_FLAG_NUDGE_PREFIX, WRITE_HANDOFF_PROMPT, LEGACY_BRAINSTORM_WARN_NUDGE_PREFIX].map(
   (prompt) => new RegExp(`^${escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+")}`, "i"),
 );
 const IDLE_KICK_RE = /^(?:You are idle with open work: |Lane \S+ went idle again on ")/;
@@ -702,7 +704,7 @@ function foldEvent(st, ev) {
     st.msgVerdict = null;
     st.pass = st.priorPass;
     if (typeof ev.text === "string" && COMPACT_INPUT_RE.test(ev.text)) st.compactPending = { costUsd: 0, inputTokens: 0, outputTokens: 0 };
-    if (typeof ev.text === "string" && WRAP_UP_NUDGE_RES.some((re) => re.test(ev.text))) st.wrapUpPending = true;
+    if (inputSender(ev) === "server" && typeof ev.text === "string" && WRAP_UP_NUDGE_RES.some((re) => re.test(ev.text))) st.wrapUpPending = true;
     if (!st.roleOnly && typeof ev.text === "string" && /^\s*(?:ROLE:\s*reviewer\b|You are (?:acting as )?a READ-ONLY\b)/i.test(ev.text)) {
       st.roleOnly = true;
     }

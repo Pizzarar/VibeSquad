@@ -32,6 +32,7 @@ import {
   FAILOVER_FROM_LABEL,
   createLeadHandoffCoordinator,
   currentLeadModel,
+  isAgentNotFoundError,
 } from "../lead-handoff.mjs";
 import {
   UNASSIGNED_TEAM_ID,
@@ -11083,28 +11084,53 @@ ${detail}` : text, refs: [d.setId] };
       }
       const entries = Object.entries(raw);
       if (entries.length === 0) return;
-      let allAgents: any[] | null = null;
-      const findExistingSuccessor = async (id: string): Promise<{ oldSnap: any; existingId: string } | null> => {
-        if (allAgents === null) {
-          try {
-            const { entries: all } = await p!.agents.list({ filter: { includeArchived: true } });
-            allAgents = (all ?? []).map((x: any) => x?.agent ?? x);
-          } catch { allAgents = []; }
-        }
-        const oldSnap = (allAgents ?? []).find((a: any) => a?.id === id);
-        const prior = (allAgents ?? []).find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === id);
+      let allAgents: any[];
+      try {
+        const { entries: all } = await p!.agents.list({ filter: { includeArchived: true } });
+        allAgents = (all ?? []).map((x: any) => x?.agent ?? x);
+      } catch (err: any) {
+        log(`context-resume-pending.json roster read failed; keeping ${entries.length} pending entry(ies) for retry: ${err?.message ?? err}`);
+        return;
+      }
+      const findExistingSuccessor = (id: string): { oldSnap: any; existingId: string } | null => {
+        const oldSnap = allAgents.find((a: any) => a?.id === id);
+        const prior = allAgents.find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === id);
         const existingId = String(prior?.id ?? oldSnap?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim();
         return existingId ? { oldSnap, existingId } : null;
       };
       const remaining: Record<string, any> = { ...raw };
+      const writeRemaining = (what: string) => {
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          const tmp = `${file}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(remaining), "utf8");
+          fs.renameSync(tmp, file);
+        } catch (err: any) {
+          log(`context-resume-pending.json update failed ${what}: ${err?.message ?? err}`);
+        }
+      };
       for (const [key, entry] of entries) {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
           log(`context-resume-pending.json entry ${key} is not an object (kept)`);
           continue;
         }
         const e = entry as Record<string, any>;
-        if (e.fallbackPingSent === true) continue;
         const workerId = String(e.deadId ?? key ?? "").trim() || key;
+        if (e.fallbackPingSent === true) {
+          const effMarkAutoArchived = e.pendingFallbackMarkAutoArchived ?? true;
+          if (!effMarkAutoArchived || e.fallbackLabelSet === true) continue;
+          try {
+            await deps.setLabels(workerId, { [AUTO_ARCHIVED_LABEL]: "1" });
+          } catch (err: unknown) {
+            if (!isAgentNotFoundError(err)) {
+              log(`context-resume fallback auto-archive label failed for ${workerId} (kept): ${err}`);
+              continue;
+            }
+          }
+          delete remaining[key];
+          writeRemaining(`after setting auto-archive label for ${workerId}`);
+          continue;
+        }
         const nextStep = String(e.nextStep ?? "").trim();
         const rawLast = String(e.rawLast ?? "").trim();
         const dropped = Array.isArray(e.droppedInputs)
@@ -11128,7 +11154,7 @@ ${detail}` : text, refs: [d.setId] };
         const head = `Legacy pending worker follow-up for ${title && title !== workerId ? `${title} (${workerId})` : workerId} (from context-resume-pending.json; auto-resume retired)`;
         const body = `${head}\n\n${parts.join("\n\n")}`;
         try {
-          const existing = await findExistingSuccessor(workerId);
+          const existing = findExistingSuccessor(workerId);
           if (existing) {
             const { oldSnap, existingId } = existing;
             if (oldSnap && oldSnap.labels?.[RESPAWNED_AS_LABEL] !== existingId) {
@@ -11157,14 +11183,7 @@ ${detail}` : text, refs: [d.setId] };
           continue;
         }
         delete remaining[key];
-        try {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          const tmp = `${file}.${process.pid}.tmp`;
-          fs.writeFileSync(tmp, JSON.stringify(remaining), "utf8");
-          fs.renameSync(tmp, file);
-        } catch (err: any) {
-          log(`context-resume-pending.json update failed after logging ${workerId}: ${err?.message ?? err}`);
-        }
+        writeRemaining(`after logging ${workerId}`);
       }
     }
 

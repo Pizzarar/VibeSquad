@@ -244,7 +244,9 @@ for (const [mode, outcome, reason] of [["timeout", "timeout", "turn"], ["no-boun
     await step(r, "rn-l", FLAG + 13);
     assert.equal(compacts(r).length, 1, "does not retry within 10-min cooldown");
     // Once more than 10 minutes have passed since the last attempt: retries compaction on idle
-    r.agents.get("rn-l").labels["vs.compact-attempt-at"] = new Date(Date.now() - 11 * 60_000).toISOString();
+    const pastCooldown = new Date(Date.now() - 11 * 60_000).toISOString();
+    r.agents.get("rn-l").labels["vs.compact-attempt-at"] = pastCooldown;
+    r.agents.get("rn-l").labels["vs.compacted-at"] = pastCooldown;
     await step(r, "rn-l", FLAG + 15, () => compactLogs() >= 2 && !compactPending.has("rn-l"));
     assert.equal(compacts(r).length, 2);
     assert.deepEqual(texts(r), ["/compact", "/compact"]);

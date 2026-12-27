@@ -19,7 +19,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, parseCompactAttempt } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -45,7 +45,7 @@ export function loadBrainstormThresholds(agent, rootDir = REPO_ROOT) {
 }
 
 /**
- * Watches runner usage and acts by role (leads: coordinator stages; Buddies: warn then restart; workers and digest workers: metric-only size logging).
+ * Watches runner usage and acts by role (leads: coordinator stages; Buddies: compact first at 150k, restart at the cap with no warning; workers and digest workers: metric-only size logging).
  * deps (all optional, for tests): restartExtra (merged into the default restart body: agentClient, profilesPath, ...), runner, rootDir, coordinator, restartBuddy, getBuddyThresholds, workerGuard, baseHome, profilesPath.
  * Returns { stop, evaluate }.
  */
@@ -187,8 +187,7 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
-      const lastAttempt = parseCompactAttempt(labels[COMPACT_ATTEMPT_AT_LABEL], compactTokens);
-      const attempt = lastAttempt.ms > 0 ? lastAttempt : parseCompactAttempt(labels[COMPACTED_AT], compactTokens);
+      const attempt = latestCompactAttempt(labels, compactTokens);
       if (!(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === compactTokens && attempt.ms > 0 && now() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS) {
         return;
       }
@@ -323,7 +322,7 @@ export function startTokenWatcher({
     return { role };
   }
 
-  const recheck = new Set(); // waiting Buddies whose event landed while their evaluation was busy: re-run on the latest snapshot
+  const recheck = new Set(); // waiting Buddies (or Buddies at/over restartTokens) whose event landed while their evaluation was busy: re-run on the latest snapshot
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
   function runEvaluate(agent, source) {
     busy.add(agent.id);
@@ -332,7 +331,15 @@ export function startTokenWatcher({
       .finally(() => {
         busy.delete(agent.id);
         const retry = leadRecheck.delete(agent.id);
-        const next = recheck.delete(agent.id) && (restartWaiting.has(agent.id) || retry) ? live.get(agent.id) : null;
+        const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
+        const waiting = restartWaiting.has(agent.id);
+        const overRestartCap = Boolean(
+          cur && !waiting && !retry &&
+          isLiveBuddy(cur) && !restarted.has(cur.id) &&
+          !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id) &&
+          leadUsedTokens(cur) >= getBuddyThresholds(cur).restartTokens,
+        );
+        const next = cur && (waiting || retry || overRestartCap) ? cur : null;
         if (next) runEvaluate(next, "agent");
       });
   }
@@ -552,8 +559,14 @@ export function startTokenWatcher({
       reviveCappedPredecessor(agent, false);
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
-        // G1 R2: a turn's idle upsert and its turn_ended arrive back to back; a waiting restart must not lose the second one.
-        if (restartWaiting.has(agent.id)) recheck.add(agent.id);
+        // G1 R2 / r13 M2: a turn's idle upsert and its turn_ended arrive back to back; a waiting restart or a Buddy
+        // at/over restartTokens must not lose the newer event while an earlier evaluation (e.g. compaction) is busy.
+        if (
+          restartWaiting.has(agent.id) ||
+          (isLiveBuddy(agent) && !restarted.has(agent.id) && leadUsedTokens(agent) >= getBuddyThresholds(agent).restartTokens)
+        ) {
+          recheck.add(agent.id);
+        }
         continue; // one evaluation per agent at a time; the next usage event re-checks
       }
       runEvaluate(agent, source);

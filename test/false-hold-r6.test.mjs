@@ -451,16 +451,30 @@ test("r11 M2: handOverLegacyPendingContextResumes skips existing live/archived r
   assert.equal(existsSync(logFile), false, "existing live/archived respawnOf agents must produce 0 blockers");
   assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "pending file must be emptied");
 
-  // Case 2: roster read failure -> 1 blocker, empty file (duplicate better than lost work).
+  // Case 2 (updated for r13 L1): roster read failure -> 0 blockers, logs once, keeps every row for next start.
   writeFileSync(pendingFile, JSON.stringify({
     "rn-list-fail": { deadId: "rn-list-fail", where: { team: "alpha", lane: "feat" }, nextStep: "must not be lost" },
   }));
-  const d2 = await runStart(async () => { throw new Error("roster unavailable"); });
-  d2();
-  const rows = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(rows.length, 1, "roster read failure must log 1 blocker");
-  assert.ok(rows[0].text.includes("rn-list-fail"));
-  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "pending file must be emptied after logging");
+  const d2Logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { d2Logs.push(args.join(" ")); };
+  try {
+    const d2Plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+    const d2 = d2Plugin({ before: () => () => {}, on: () => () => {}, log: (m) => d2Logs.push(String(m)) });
+    d2.setPaseo({
+      agents: {
+        list: async () => { throw new Error("roster unavailable"); },
+        ref: () => ({ refresh: async () => ({ agent: null }), send: async () => {} }),
+      },
+    });
+    await tick(30);
+    d2();
+  } finally {
+    console.log = origLog;
+  }
+  assert.equal(existsSync(logFile), false, "roster read failure must log 0 blockers");
+  assert.equal("rn-list-fail" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "pending row must be kept on roster read failure");
+  assert.equal(d2Logs.filter((l) => l.includes("roster read failed")).length, 1, "roster read failure must log once");
 
   // Case 3: concurrent setPaseo calls do not overlap.
   writeFileSync(pendingFile, JSON.stringify({
@@ -855,4 +869,180 @@ test("r12 M2: handOverLegacyPendingContextResumes repairs respawnedAs and retarg
   });
   assert.equal("rn-old-e" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "row kept when watch retarget fails");
   assert.equal(existsSync(logFile), false);
+});
+
+test("r13 M2: Buddy over restart cap during busy lower-cap compaction is re-evaluated at settle time without dropping, double-restarting, or restarting after drop", async (t) => {
+  const runProbe = async ({ dropToAfter = null, compactOutcome = "still-over", emitCount = 1 }) => {
+    const rootDir = mkTmp("r13-m2-root-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    let releaseCompact;
+    const calls = [];
+    const buddy = {
+      id: "rn-buddy-r13m2",
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: 155_000 },
+    };
+    const emit = (tok) => {
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      buddy.status = "idle";
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      fetchAgent: async () => ({ agent: { ...buddy, labels: { ...buddy.labels } } }),
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = {
+      run: async (_a, opts) => {
+        calls.push(["manual", opts.cap]);
+        if (opts.labels) buddy.labels = { ...buddy.labels, ...opts.labels };
+        await new Promise((r) => { releaseCompact = r; });
+        return { outcome: compactOutcome, after: dropToAfter ?? 255_000 };
+      },
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartBuddy: async () => { calls.push(["restart"]); return { ok: true }; },
+    });
+    try {
+      emit(155_000);
+      await tick(20);
+      for (let i = 0; i < emitCount; i += 1) emit(255_000);
+      if (dropToAfter !== null) emit(dropToAfter);
+      releaseCompact();
+      await tick(50);
+    } finally {
+      w.stop();
+    }
+    return calls;
+  };
+
+  assert.deepEqual(await runProbe({}), [["manual", 150_000], ["restart"]], "reviewer probe: 255k idle during 150k compaction restarts after settle");
+  assert.deepEqual(await runProbe({ dropToAfter: 80_000, compactOutcome: "ok" }), [["manual", 150_000]], "compaction succeeded and reading dropped: no restart");
+  assert.deepEqual(await runProbe({ emitCount: 3 }), [["manual", 150_000], ["restart"]], "multiple 255k events during compaction produce one restart only");
+});
+
+test("r13 L1: roster failure keeps pending row, watch target, and logs once; next start repairs", async (t) => {
+  const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
+  const rootDir = mkTmp("r13-l1-root-");
+  const homeDir = mkTmp("r13-l1-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  const wId = addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref: "rn-old-l1" }] }, { home: homeDir }).id;
+  const watchTarget = () => listWatches({ home: homeDir }).find((s) => s.id === wId)?.items?.[0]?.ref;
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-old-l1": { deadId: "rn-old-l1", where: { team: "alpha", lane: "feat" }, nextStep: "keep me" },
+  }));
+
+  const writes = [];
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(" ")); };
+  t.after(() => { console.log = origLog; });
+  const runOnce = async (listFn) => {
+    const plugin = createPlugin({
+      startWatcher: false,
+      doneSweepOnStart: false,
+      setLabels: async (id, labels) => { writes.push({ id, labels }); },
+    });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: (m) => logs.push(String(m)) });
+    dispose.setPaseo({
+      agents: { list: listFn, ref: () => ({ refresh: async () => ({ agent: null }), send: async () => {} }) },
+    });
+    await tick(40);
+    dispose();
+  };
+
+  await runOnce(async () => { throw new Error("temporary roster outage"); });
+  assert.equal("rn-old-l1" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "row kept on roster failure");
+  assert.equal(watchTarget(), "rn-old-l1", "watch stays on predecessor");
+  assert.deepEqual(writes, [], "zero backlink writes");
+  assert.equal(existsSync(logFile), false, "zero blockers logged");
+  assert.equal(logs.filter((m) => m.includes("roster read failed")).length, 1, "logged once");
+
+  await runOnce(async () => ({
+    entries: [
+      { id: "rn-old-l1", labels: {} },
+      { id: "rn-new-l1", labels: { respawnOf: "rn-old-l1" } },
+    ],
+  }));
+  assert.deepEqual(writes, [{ id: "rn-old-l1", labels: { respawnedAs: "rn-new-l1" } }]);
+  assert.equal(watchTarget(), "rn-new-l1");
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {});
+});
+
+test("r13 L2: legacy fallback row with fallbackPingSent and missing archive label sets label, sends no second ping, keeps row on write failure", async (t) => {
+  const rootDir = mkTmp("r13-l2-root-");
+  const homeDir = mkTmp("r13-l2-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  const runOnce = async (setLabels) => {
+    let sent = 0;
+    const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false, setLabels });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+    dispose.setPaseo({
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: () => ({ refresh: async () => ({ agent: null }), send: async () => { sent += 1; } }),
+      },
+    });
+    await tick(40);
+    dispose();
+    return sent;
+  };
+
+  // Write succeeds -> sets vs.auto-archived, removes row, 0 pings, 0 blockers.
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-fallback": { deadId: "rn-fallback", where: { team: "alpha", lane: "feat" }, fallbackPingSent: true, fallbackLabelSet: false },
+  }));
+  const writes = [];
+  const sent1 = await runOnce(async (id, labels) => { writes.push({ id, labels }); });
+  assert.equal(sent1, 0, "no second ping");
+  assert.deepEqual(writes, [{ id: "rn-fallback", labels: { "vs.auto-archived": "1" } }]);
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {});
+  assert.equal(existsSync(logFile), false);
+
+  // Write fails (non-404) -> row stays on disk.
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-fb-fail": { deadId: "rn-fb-fail", where: { team: "alpha", lane: "feat" }, fallbackPingSent: true, fallbackLabelSet: false },
+  }));
+  await runOnce(async () => { throw new Error("runner write failed"); });
+  assert.equal("rn-fb-fail" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "row kept when archive label write fails");
+
+  // Agent not found (404) -> treated as done (same as base), row removed.
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-fb-gone": { deadId: "rn-fb-gone", where: { team: "alpha", lane: "feat" }, fallbackPingSent: true, fallbackLabelSet: false },
+  }));
+  await runOnce(async () => { const e = new Error("agent not found"); e.status = 404; throw e; });
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {}, "404 removes row like base");
 });

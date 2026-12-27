@@ -69,8 +69,8 @@ test('classifyTurnTrigger: structured runner fields and anchored server headers 
   assert.equal(classifyTurnTrigger({ serverPing: true, text: `${doneText('2026-11-25T13:00:00Z')} (restart-request rr-1, tip abc1234)` }), 'restart-done');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: WRITE_HANDOFF_PROMPT }), 'wrap-up');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_SOFT_FLAG_NUDGE }), 'none');
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: 'Wrap up: stop dispatching new blocks' }), 'none');
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_BUDDY_WARN_NUDGE }), 'none');
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: 'Wrap up: stop dispatching new blocks' }), 'wrap-up');
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_BUDDY_WARN_NUDGE }), 'wrap-up');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: kickText('usa-63') }), 'idle-kick');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: escalateText('usage', 'usa-63', 30) }), 'idle-kick');
 
@@ -393,4 +393,38 @@ test('clampLeadLongThreshold and ?leadLongThreshold=N query param on usage-expor
   const a55 = await getUsageAsync({ home, git: noGit, leadLongThreshold: 55 });
   assert.equal(a55.leadLongTurns.threshold, 55);
   assert.equal(sum(a55.leadLongTurns.pooled), 10);
+});
+
+test('r13 L3: historical server-marked wrap-up rows stay in wrap-up trigger and wrapUp cost, while owner/unmarked rows do not', () => {
+  const home = tmp();
+  let t = T0;
+  const nextTs = () => (t += 1000);
+  let cost = 0;
+  const done = (delta) => { cost = Math.round((cost + delta) * 1e6) / 1e6; return { ts: nextTs(), type: 'turn_done', costUsd: cost }; };
+  const softFlag = 'Wrap up: stop dispatching new blocks, let in-flight workers finish.';
+  const buddyWarn = 'Context check: you are past the warn threshold. Update your brief now.';
+
+  writeAgent(home, 'rn-lead-hist', [
+    { ts: nextTs(), type: 'created', provider: 'claude', model: 'claude-opus-5-5', meta: { lane: 'usage', role: 'lead', team: 'alpha' } },
+    { ts: nextTs(), type: 'input', text: 'You are Lead.' },
+    done(0.10),
+    // Server-marked historical soft-flag -> wrap-up trigger AND wrapUpCostUsd ($0.30)
+    { ts: nextTs(), type: 'input', serverPing: true, text: softFlag },
+    done(0.30),
+    // Server-marked historical Buddy warning -> wrap-up trigger ($0.20)
+    { ts: nextTs(), type: 'input', serverPing: true, text: buddyWarn },
+    done(0.20),
+    // Owner-marked quote of soft-flag -> send trigger, NOT wrapUpCostUsd ($0.40)
+    { ts: nextTs(), type: 'input', owner: true, text: softFlag },
+    done(0.40),
+    // Unmarked quote of soft-flag -> none trigger, NOT wrapUpCostUsd ($0.50)
+    { ts: nextTs(), type: 'input', text: softFlag },
+    done(0.50),
+  ]);
+
+  const u = getUsage({ home, git: noGit });
+  assert.equal(u.turnTriggers.totals['wrap-up'].turns, 2);
+  assert.ok(Math.abs(u.turnTriggers.totals['wrap-up'].costUsd - 0.50) < 1e-6);
+  assert.equal(u.compaction.predecessorWrapUpTurns, 1);
+  assert.ok(Math.abs(u.compaction.predecessorWrapUpCostUsd - 0.30) < 1e-6);
 });
