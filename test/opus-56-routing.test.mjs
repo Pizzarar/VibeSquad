@@ -761,9 +761,9 @@ test("idea-3947 M1: owner-marked Lead - Sonnet, custom Claude row, and Lead - Cl
   });
 });
 
-async function runM2ModeChange(mode) {
+async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {}, oldLead = {}, onAdmission } = {}, fn) {
   resetLeadHandoffState();
-  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-m2-"));
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r3-"));
   const vsHome = join(dir, ".vibesquad");
   mkdirSync(vsHome, { recursive: true });
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
@@ -771,7 +771,8 @@ async function runM2ModeChange(mode) {
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
   const profilesPath = join(vsHome, "profiles.json");
   const cappedProvidersPath = join(vsHome, "capped-providers.json");
-  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
+  writeFileSync(profilesPath, JSON.stringify({ profiles }));
+  writeFileSync(cappedProvidersPath, JSON.stringify(cappedProviders));
   const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
   Object.assign(process.env, {
     VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
@@ -780,15 +781,17 @@ async function runM2ModeChange(mode) {
   let before;
   let now = 0;
   const stop = createPlugin({
-    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders: {},
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders,
     setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
   })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
   try {
+    const { labels: oldLabels = {}, ...oldRest } = oldLead;
     const agents = new Map([
       ["lead-1", {
         id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD,
         status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
-        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1" },
+        ...oldRest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1", ...oldLabels },
       }],
       ["buddy", {
         id: "buddy", title: "buddy", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
@@ -798,7 +801,6 @@ async function runM2ModeChange(mode) {
     ]);
     const posted = [];
     const seenLabels = [];
-    let mutateOnAdmission = true;
     const rc = {
       vs: vsHome,
       home: join(vsHome, "runner"),
@@ -831,18 +833,35 @@ async function runM2ModeChange(mode) {
       async before(name, ctx) {
         now += 10;
         seenLabels.push({ ...(ctx.request?.labels ?? {}) });
-        if (mutateOnAdmission) {
-          mutateOnAdmission = false;
-          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-        }
+        if (onAdmission) onAdmission({ ctx, profilesPath, index: seenLabels.length - 1 });
         return before(ctx);
       },
     });
-    const res = await performLeadHandoffHttp(
+    const handoff = () => performLeadHandoffHttp(
       { agentId: "lead-1", trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true },
       dir,
       { baseHome: vsHome },
     );
+    await fn({ handoff, backend, posted, seenLabels, profilesPath });
+  } finally {
+    stop();
+    clearModelProbeCache();
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function runM2ModeChange(mode) {
+  let mutateOnAdmission = true;
+  return withRunnerHandoff({
+    onAdmission({ profilesPath }) {
+      if (mutateOnAdmission) {
+        mutateOnAdmission = false;
+        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+      }
+    },
+  }, async ({ handoff, backend, posted, seenLabels, profilesPath }) => {
+    const res = await handoff();
     assert.ok(res.successorId, `${mode}: successor created`);
     assert.equal(posted.length, 1, `${mode}: one runner POST /agents`);
     assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${mode}: mode change restores 5.5`);
@@ -858,13 +877,38 @@ async function runM2ModeChange(mode) {
     assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, `${mode}: explicit 5.5 pick launches 5.5`);
     assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 pick is never marked profile-derived`);
     assert.equal(posted[1].meta?.labels?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 POST never marked profile-derived`);
-  } finally {
-    stop();
-    clearModelProbeCache();
-    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 test("idea-3947 M2 (manual-only): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("manual-only"));
 test("idea-3947 M2 (off): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("off"));
+
+test("idea-3947 r3 M1 (codex failover): effort-edited legacy Lead - Codex is not marked profile-derived and launches Sol", async () => {
+  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "low" };
+  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex];
+  await withRunnerHandoff({
+    profiles,
+    cappedProviders: { claude: { reason: "test cap" } },
+  }, async ({ handoff, posted, seenLabels }) => {
+    const res = await handoff();
+    assert.ok(res.successorId, "successor created");
+    assert.equal(posted.length, 1, "one runner POST /agents");
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "codex failover must not mark model profile-derived");
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol", "codex failover launches Sol");
+  });
+});
+
+test("idea-3947 r3 M1 (gemini failover): effort-edited legacy Lead - Gemini is not marked profile-derived and launches Neon", async () => {
+  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "low" };
+  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyGemini];
+  await withRunnerHandoff({
+    profiles,
+    cappedProviders: { claude: { reason: "test cap" }, codex: { reason: "test cap" } },
+  }, async ({ handoff, posted, seenLabels }) => {
+    const res = await handoff();
+    assert.ok(res.successorId, "successor created");
+    assert.equal(posted.length, 1, "one runner POST /agents");
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "gemini failover must not mark model profile-derived");
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "antigravity-cli/gemini-4-neon", "gemini failover launches Neon");
+  });
+});

@@ -1990,6 +1990,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // idea-3109 r5 H1: an automatic/failover pick of a legacy shipped Lead model (effort-edited records skip migration) runs
   // the current one. The stock Lead - Claude row lifts to Opus 5.6 on every handoff, including owner-marked picks.
   const currentModel = auto || failover || isLeadUpgradeProvider(profile?.provider) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
+  const liftedStockLead = Boolean(currentModel && isLeadUpgradeProvider(profile?.provider) && !currentShippedLeadModel(profile));
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -1999,6 +2000,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
+    liftedStockLead,
   };
 }
 
@@ -2635,7 +2637,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
-    const { profileName, spawnCfg, failover, auto: autoProfile } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const { profileName, spawnCfg, failover, auto: autoProfile, liftedStockLead } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
       slots: dispatchSlots,
@@ -2764,6 +2766,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         labels: newLabels,
         // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
         env: { VS_ROLE: "lead", ...(profileName ? { VS_PROFILE: profileName } : {}), ...(failoverText ? { VS_FAILOVER: failoverText } : {}) },
+        ...(liftedStockLead ? { liftedStockLead: true } : {}),
       });
     }
 
@@ -4466,11 +4469,10 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       },
       async createAgent(payload) {
         if (connected && client && typeof backend.createAgent === "function") {
-          // The handoff's config.model comes from resolveLeadProfile unless an explicit override names a model;
-          // mark it profile-derived so runner admission re-checks routing modes instead of treating it as an owner pin.
+          // Mark only a stock Lead - Claude lift to Opus 5.6 so runner admission re-checks routing modes
+          // without changing legacy Codex/Gemini failover picks.
           const derived = String(payload.labels?.["vs.profile-derived"] ?? "").split(",").map((f) => f.trim()).filter(Boolean);
-          const explicitModel = /\bmodel=/.test(String(payload.labels?.["vs.route-override"] ?? payload.env?.VS_ROUTE_OVERRIDE ?? ""));
-          const labels = payload.config?.model && !explicitModel && !derived.includes("model")
+          const labels = payload.liftedStockLead && !derived.includes("model")
             ? { ...payload.labels, "vs.profile-derived": [...derived, "model"].join(",") }
             : payload.labels;
           return await backend.createAgent({
