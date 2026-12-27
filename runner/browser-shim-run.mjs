@@ -15,6 +15,7 @@ import {
   snapCommonDir,
   snapSafeTmpdir,
   stageSnapArgs,
+  validateSnapDirInsideHome,
 } from "./browser-env.mjs";
 
 /**
@@ -211,13 +212,8 @@ if (safeTmp && safeTmp !== "/tmp") {
   const common = snapCommonDir({ home });
   if (common) {
     stageBase = common;
-  } else if (
-    curTmp &&
-    !isSnapHiddenPath(curTmp, { home }) &&
-    path.relative("/tmp", curTmp).startsWith("..") &&
-    fs.existsSync(curTmp)
-  ) {
-    stageBase = curTmp;
+  } else if (curTmp && path.relative("/tmp", curTmp).startsWith("..")) {
+    stageBase = validateSnapDirInsideHome(curTmp, { home });
   }
 }
 
@@ -226,7 +222,7 @@ let runArgs = argv;
 let outputs = [];
 
 if (stageBase) {
-  stageDir = createSnapStageDir(stageBase);
+  stageDir = createSnapStageDir(stageBase, { home });
   if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });

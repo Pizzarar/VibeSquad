@@ -7,6 +7,10 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 import {
+  createSnapStageDir,
+  snapCommonDir,
+} from "../runner/browser-env.mjs";
+import {
   applySnapSafeTmpdir,
   BROWSER_LOG_TAIL_BYTES,
   buildSnapIsolationWrapper,
@@ -872,19 +876,23 @@ test("M3/M1/L1: launchPersistentContext and launchServer capture real Playwright
         launchPersistentContext: async (_dir, opts) => {
           // Real Playwright BrowserContext does NOT expose browserLogsCollector on its own impl;
           // it exposes context.browser(), whose _connection.toImpl(owner) holds options.browserLogsCollector.
+          // Real Playwright also disposes the dispatcher before emitting "close".
           const isCrash = opts.args.includes("--crash");
+          let disposed = false;
+          const collector = { recentLogs: () => (isCrash ? ["[pid=2][err] persistent stderr"] : []) };
           const ownerBrowser = {
             _connection: {
-              toImpl: (b) => b === ownerBrowser
-                ? { options: { browserLogsCollector: { recentLogs: () => (isCrash ? ["[pid=2][err] persistent stderr"] : []) } } }
+              toImpl: (b) => !disposed && b === ownerBrowser
+                ? { options: { browserLogsCollector: collector } }
                 : undefined,
             },
           };
           const ctx = new EventEmitter();
           ctx._isoDir = seedLog(opts, isCrash ? "FATAL persistent boom\n" : "");
+          ctx._disposeDispatcher = () => { disposed = true; };
           ctx.browser = () => ownerBrowser;
-          ctx._connection = { toImpl: () => ({ _browser: { options: {} } }) };
-          ctx.close = async () => { ctx.emit("close"); };
+          ctx._connection = { toImpl: () => (disposed ? undefined : { _browser: { options: {} } }) };
+          ctx.close = async () => { disposed = true; ctx.emit("close"); };
           ctx[Symbol.asyncDispose] = async () => { await ctx.close(); };
           return ctx;
         },
@@ -909,9 +917,10 @@ test("M3/M1/L1: launchPersistentContext and launchServer capture real Playwright
       isolateBrowser: true,
     });
 
-    // 1. Simulated crash on launchPersistentContext reads stderr via context.browser() and saves crash log before cleanup.
+    // 1. Simulated crash on launchPersistentContext reads stderr via eagerly-captured collector even after dispatcher disposal.
     const crashedCtx = await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p1"), { args: ["--crash"] });
     assert.ok(fs.existsSync(crashedCtx._isoDir));
+    crashedCtx._disposeDispatcher();
     crashedCtx.emit("close");
     assert.equal(fs.existsSync(crashedCtx._isoDir), false);
     const ctxWarn = warns.find((w) => w.includes("FATAL persistent boom"));
@@ -1069,7 +1078,7 @@ test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap com
 
   const linkCommon = path.join(fakeHome, "snap", "chromium", "common");
 
-  // 1. Symlink pointing outside home: returns null, leaves TMPDIR unchanged, neither sweeps nor creates dirs.
+  // 1. Symlink pointing outside home: rejected as snapCommon (falls back to /tmp for hidden TMPDIR), neither sweeps nor creates dirs.
   fs.symlinkSync(outsideDir, linkCommon);
   const outEnv = { TMPDIR: hiddenCache };
   const outRes = applySnapSafeTmpdir("/snap/bin/chromium", {
@@ -1080,11 +1089,11 @@ test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap com
     targetEnv: outEnv,
     readHead: () => "",
   });
-  assert.equal(outRes, null);
-  assert.equal(outEnv.TMPDIR, hiddenCache);
+  assert.equal(outRes, "/tmp");
+  assert.equal(outEnv.TMPDIR, "/tmp");
   assert.deepEqual(fs.readdirSync(outsideDir), ["vs-pw-stale-out"]);
 
-  // 2. Symlink pointing to a hidden dir inside home: returns null, leaves TMPDIR unchanged, neither sweeps nor creates dirs.
+  // 2. Symlink pointing to a hidden dir inside home: rejected as snapCommon (falls back to /tmp), neither sweeps nor creates dirs.
   fs.unlinkSync(linkCommon);
   fs.symlinkSync(hiddenCommonTarget, linkCommon);
   const hiddenEnv = { TMPDIR: hiddenCache };
@@ -1096,8 +1105,8 @@ test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap com
     targetEnv: hiddenEnv,
     readHead: () => "",
   });
-  assert.equal(hiddenRes, null);
-  assert.equal(hiddenEnv.TMPDIR, hiddenCache);
+  assert.equal(hiddenRes, "/tmp");
+  assert.equal(hiddenEnv.TMPDIR, "/tmp");
   assert.deepEqual(fs.readdirSync(hiddenCommonTarget), ["vs-pw-stale-hidden"]);
 
   // 3. Real directory inside home: sweeps stale vs-pw-* and creates a fresh run dir.
@@ -1438,4 +1447,352 @@ test("L2 (Solid537): setup write error removes partial vs-b-* directory", (t) =>
     /ENOSPC/,
   );
   assert.deepEqual(fs.readdirSync(base), [], "partial vs-b-* directory must be cleaned up on setup failure");
+});
+
+test("H1 (Solid540): snap aliases resolve to real snap wrapper and unresolvable snap executables fail closed", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-s540-h1-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+
+  // 1. Known alias /snap/bin/chromium-browser and arbitrary alias /snap/bin/chromium-alias resolve to "chromium"
+  //    when /snap/chromium/current/bin/chromium.launcher exists, producing a snap wrapper (never wrapper: false).
+  for (const aliasExe of ["/snap/bin/chromium-browser", "/snap/bin/chromium-alias"]) {
+    const existsWithChromiumLauncher = (p) =>
+      p === aliasExe ||
+      p === "/usr/bin/snap" ||
+      p === "/snap/chromium/current/bin/chromium.launcher" ||
+      p === fakeCommon ||
+      p === fakeHome;
+    assert.equal(
+      resolveSnapName(aliasExe, { exists: existsWithChromiumLauncher, readHead: () => "" }),
+      "chromium",
+    );
+    assert.equal(
+      isRealSnapChromium(aliasExe, { platform: "linux", exists: existsWithChromiumLauncher, readHead: () => "" }),
+      true,
+    );
+    const iso = createBrowserIsolation({
+      exe: aliasExe,
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: fakeCommon,
+      env: { TMPDIR: "/tmp" },
+      exists: existsWithChromiumLauncher,
+      readHead: () => "",
+    });
+    assert.ok(iso, `expected snap isolation for ${aliasExe}`);
+    try {
+      assert.equal(iso.isSnap, true);
+      assert.ok(iso.wrapperPath && fs.existsSync(iso.wrapperPath), `expected snap wrapper for ${aliasExe}`);
+      const script = fs.readFileSync(iso.wrapperPath, "utf8");
+      assert.ok(script.includes("run --shell chromium -c"), `expected resolved snap package name in wrapper: ${script}`);
+    } finally {
+      iso.cleanup();
+    }
+  }
+
+  // 2. Confirmed snap executable whose launcher cannot be resolved MUST fail closed (return null),
+  //    never silently falling through to non-snap launch (wrapperPath: null).
+  for (const aliasExe of ["/snap/bin/chromium-browser", "/snap/bin/custom-alias"]) {
+    const existsNoLauncher = (p) =>
+      p === aliasExe ||
+      p === "/usr/bin/snap" ||
+      p === fakeCommon ||
+      p === fakeHome;
+    assert.equal(
+      isRealSnapChromium(aliasExe, { platform: "linux", exists: existsNoLauncher, readHead: () => "" }),
+      false,
+    );
+    const iso = createBrowserIsolation({
+      exe: aliasExe,
+      platform: "linux",
+      home: fakeHome,
+      snapCommon: fakeCommon,
+      env: { TMPDIR: "/tmp" },
+      exists: existsNoLauncher,
+      readHead: () => "",
+    });
+    assert.equal(iso, null, `expected fail-closed null isolation when snap launcher missing for ${aliasExe}`);
+  }
+});
+
+test("H2 (Solid540): snapSafeTmpdir, snapCommonDir, and createSnapStageDir reject common symlinks outside home", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s540-h2-");
+  const fakeHome = path.join(root, "home");
+  const outsideDir = mkTmp("vs-s540-h2-out-");
+  const hiddenDir = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const hiddenTarget = path.join(fakeHome, ".cache", "hidden-common");
+  fs.mkdirSync(path.join(fakeHome, "snap", "chromium"), { recursive: true });
+  fs.mkdirSync(hiddenDir, { recursive: true });
+  fs.mkdirSync(hiddenTarget, { recursive: true });
+
+  const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+  const outsideStale = path.join(outsideDir, "vs-pw-stale-outside");
+  fs.mkdirSync(outsideStale);
+  fs.utimesSync(outsideStale, old, old);
+
+  const commonLink = path.join(fakeHome, "snap", "chromium", "common");
+  fs.symlinkSync(outsideDir, commonLink);
+
+  // 1. snapCommonDir and snapSafeTmpdir refuse the outside symlink (never return commonLink).
+  assert.equal(snapCommonDir({ home: fakeHome, platform: "linux" }), null);
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: hiddenDir, home: fakeHome, platform: "linux" }),
+    "/tmp",
+  );
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: "/tmp", home: fakeHome, platform: "linux" }),
+    null,
+  );
+  assert.equal(
+    snapSafeTmpdir({
+      exe: "/snap/bin/chromium",
+      snap: true,
+      tmpdir: hiddenDir,
+      home: fakeHome,
+      platform: "linux",
+      snapCommon: commonLink,
+    }),
+    "/tmp",
+  );
+
+  // 2. createSnapStageDir refuses to sweep or create inside a symlink pointing outside home (with or without home).
+  assert.throws(
+    () => createSnapStageDir(commonLink, { home: fakeHome, platform: "linux", now: Date.now() }),
+    /Refusing to sweep or create snap stage dir outside home/,
+  );
+  assert.throws(
+    () => createSnapStageDir(commonLink, { now: Date.now() }),
+    /Refusing to sweep or create snap stage dir/,
+  );
+  assert.throws(
+    () => createSnapStageDir(outsideDir, { home: fakeHome, platform: "linux", now: Date.now() }),
+    /Refusing to sweep or create snap stage dir outside home/,
+  );
+  assert.deepEqual(fs.readdirSync(outsideDir), ["vs-pw-stale-outside"], "outside directory must remain untouched");
+
+  // 3. Symlink pointing to a hidden dir inside home is also rejected by snapCommonDir, snapSafeTmpdir, and createSnapStageDir.
+  fs.unlinkSync(commonLink);
+  fs.symlinkSync(hiddenTarget, commonLink);
+  assert.equal(snapCommonDir({ home: fakeHome, platform: "linux" }), null);
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: hiddenDir, home: fakeHome, platform: "linux" }),
+    "/tmp",
+  );
+  assert.throws(
+    () => createSnapStageDir(commonLink, { home: fakeHome, platform: "linux", now: Date.now() }),
+    /Refusing to sweep or create snap stage dir outside home/,
+  );
+});
+
+test("M1 (Solid540): prepareLaunch validates Node process.env.TMPDIR and child opts.env.TMPDIR independently", { skip: process.platform !== "linux" }, async () => {
+  const fakeHome = mkTmp("vs-s540-m1-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const nodeHidden = path.join(fakeHome, ".cache", "node-hidden");
+  const childHidden = path.join(fakeHome, ".cache", "child-hidden");
+  const nodeVisible = path.join(fakeHome, "node-visible");
+  const childVisible = path.join(fakeHome, "child-visible");
+  for (const d of [fakeCommon, nodeHidden, childHidden, nodeVisible, childVisible]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const prevTmpdir = process.env.TMPDIR;
+  const seenOpts = [];
+  const mod = {
+    chromium: {
+      launch: async (opts) => {
+        seenOpts.push(opts);
+        const b = new EventEmitter();
+        b.isConnected = () => true;
+        b.newContext = async () => ({ browser: () => b });
+        b.close = async () => { b.emit("disconnected"); };
+        return b;
+      },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: (targetExe, opts) =>
+      applySnapSafeTmpdir(targetExe, {
+        ...opts,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+    isolateBrowser: true,
+    createIsolation: (args) =>
+      createBrowserIsolation({
+        ...args,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+  });
+
+  try {
+    // Case 1: Node TMPDIR is hidden, child opts.env.TMPDIR is visible -> Node TMPDIR gets redirected, child keeps visible.
+    process.env.TMPDIR = nodeHidden;
+    const b1 = await wrapped.chromium.launch({
+      env: { TMPDIR: childVisible },
+      args: ["--no-sandbox"],
+    });
+    assert.ok(
+      process.env.TMPDIR.startsWith(fs.realpathSync(fakeCommon) + path.sep),
+      `expected Node TMPDIR redirected under snap common, got ${process.env.TMPDIR}`,
+    );
+    assert.equal(seenOpts.at(-1).env.TMPDIR, childVisible, "visible child TMPDIR must be preserved");
+    await b1.close();
+
+    // Case 2: Node TMPDIR is visible, child opts.env.TMPDIR is hidden -> Node keeps visible, child TMPDIR gets redirected.
+    process.env.TMPDIR = nodeVisible;
+    const b2 = await wrapped.chromium.launch({
+      env: { TMPDIR: childHidden, KEEP_ME: "yes" },
+      args: ["--no-sandbox"],
+    });
+    assert.equal(process.env.TMPDIR, nodeVisible, "visible Node TMPDIR must be preserved");
+    assert.ok(
+      seenOpts.at(-1).env.TMPDIR.startsWith(fs.realpathSync(fakeCommon) + path.sep),
+      `expected hidden child TMPDIR redirected under snap common, got ${seenOpts.at(-1).env.TMPDIR}`,
+    );
+    assert.equal(seenOpts.at(-1).env.KEEP_ME, "yes");
+    await b2.close();
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+  }
+});
+
+test("M2 (Solid540): stderr-only crash still persists report when Playwright disposes dispatcher before disconnected/close", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-s540-m2-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    let rawBrowser = null;
+    let rawCtx = null;
+    const mod = {
+      chromium: {
+        launch: async () => {
+          let disposed = false;
+          const collector = { recentLogs: () => ["[pid=7][err] browser stderr-only crash"] };
+          const b = new EventEmitter();
+          b.connected = true;
+          b.isConnected = () => b.connected;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { disposed = true; b.connected = false; b.emit("disconnected"); };
+          b._disposeBeforeEvent = () => { disposed = true; };
+          b._connection = {
+            toImpl: () => {
+              if (disposed) throw new Error("Object has been disposed");
+              return { options: { browserLogsCollector: collector } };
+            },
+          };
+          rawBrowser = b;
+          return b;
+        },
+        launchPersistentContext: async () => {
+          let disposed = false;
+          const collector = { recentLogs: () => ["[pid=8][err] persistent stderr-only crash"] };
+          const owner = {
+            _connection: {
+              toImpl: () => (disposed ? undefined : { options: { browserLogsCollector: collector } }),
+            },
+          };
+          const ctx = new EventEmitter();
+          ctx.browser = () => (disposed ? null : owner);
+          ctx._connection = { toImpl: () => undefined };
+          ctx._disposeBeforeEvent = () => { disposed = true; };
+          ctx.close = async () => { disposed = true; ctx.emit("close"); };
+          rawCtx = ctx;
+          return ctx;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/usr/bin/google-chrome",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+
+    // 1. Browser stderr-only crash with empty browser.log and disposed dispatcher before "disconnected".
+    await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+    rawBrowser._disposeBeforeEvent();
+    rawBrowser.connected = false;
+    rawBrowser.emit("disconnected");
+    const browserWarn = warns.find((w) => w.includes("browser stderr-only crash"));
+    assert.ok(browserWarn, `expected browser stderr-only crash warning, got ${JSON.stringify(warns)}`);
+    const browserSaved = browserWarn.match(/log: ([^\n)]+)\)/)?.[1];
+    assert.ok(browserSaved && fs.existsSync(browserSaved));
+    assert.ok(fs.readFileSync(browserSaved, "utf8").includes("browser stderr-only crash"));
+
+    // 2. Persistent context stderr-only crash with empty browser.log and disposed dispatcher before "close".
+    warns.length = 0;
+    await wrapped.chromium.launchPersistentContext(path.join(isoRoot, "p-empty"), { args: ["--no-sandbox"] });
+    rawCtx._disposeBeforeEvent();
+    rawCtx.emit("close");
+    const ctxWarn = warns.find((w) => w.includes("persistent stderr-only crash"));
+    assert.ok(ctxWarn, `expected persistent stderr-only crash warning, got ${JSON.stringify(warns)}`);
+    const ctxSaved = ctxWarn.match(/log: ([^\n)]+)\)/)?.[1];
+    assert.ok(ctxSaved && fs.existsSync(ctxSaved));
+    assert.ok(fs.readFileSync(ctxSaved, "utf8").includes("persistent stderr-only crash"));
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("L1 (Solid540): ENOSPC during profile dir creation in applyOptions cleans up vs-b-* immediately", { skip: process.platform !== "linux" }, async (t) => {
+  const fakeHome = mkTmp("vs-s540-l1-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const fakeRunDir = path.join(fakeCommon, "vs-pw-run");
+  const hiddenProf = path.join(fakeHome, ".cache", "hidden-prof");
+  fs.mkdirSync(fakeRunDir, { recursive: true });
+  fs.mkdirSync(hiddenProf, { recursive: true });
+
+  const realMkdirSync = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (p, opts) => {
+    if (String(p).endsWith(`${path.sep}profile`)) {
+      const err = new Error("ENOSPC: no space left on device");
+      err.code = "ENOSPC";
+      throw err;
+    }
+    return realMkdirSync.call(fs, p, opts);
+  });
+
+  const mod = {
+    chromium: {
+      launch: async () => { throw new Error("should not reach launch"); },
+    },
+  };
+  const wrapped = withDefaultBrowserExecutable(mod, {
+    exe: "/snap/bin/chromium",
+    applyTmpdir: () => {},
+    isolateBrowser: true,
+    createIsolation: (args) =>
+      createBrowserIsolation({
+        ...args,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        env: { TMPDIR: fakeRunDir },
+        readHead: () => "",
+      }),
+  });
+
+  await assert.rejects(
+    () => wrapped.chromium.launch({ args: [`--user-data-dir=${hiddenProf}`] }),
+    /ENOSPC/,
+  );
+  assert.deepEqual(
+    fs.readdirSync(fakeRunDir).filter((n) => n.startsWith("vs-b-")),
+    [],
+    "vs-b-* directory must be cleaned up immediately when applyOptions throws",
+  );
 });

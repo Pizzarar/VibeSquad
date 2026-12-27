@@ -138,11 +138,50 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
 // Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/vs-pw-XXXXXX/org.chromium.Chromium.XXXXXX/SingletonSocket.
 const SNAP_COMMON_MAX_LEN = 107 - 13 - 45;
 
+function isPathInside(child, parent) {
+  if (!child || !parent) return false;
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
+/**
+ * Validate that `dir` is a snap-visible real directory strictly inside `home` (not a symlink resolving
+ * outside `home`, not a hidden path under `home`, and not a non-directory). Returns the validated real
+ * path (or `absDir` when a custom virtual `exists` mock is used on a non-existent path), or `null`.
+ */
+export function validateSnapDirInsideHome(dir, { home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
+  if (platform !== "linux" || !dir || !home) return null;
+  const absDir = path.resolve(dir);
+  const absHome = path.resolve(home);
+  if (!isPathInside(absDir, absHome)) return null;
+  if (isSnapHiddenPath(absDir, { home: absHome, platform })) return null;
+  if (!exists(absDir)) return null;
+  let lst;
+  try {
+    lst = fs.lstatSync(absDir);
+  } catch (err) {
+    if (err?.code === "ENOENT" && exists !== fs.existsSync) return absDir;
+    return null;
+  }
+  try {
+    const st = lst.isSymbolicLink() ? fs.statSync(absDir) : lst;
+    if (!st.isDirectory()) return null;
+    const realDir = fs.realpathSync(absDir);
+    const realHome = fs.realpathSync(absHome);
+    if (!isPathInside(realDir, realHome)) return null;
+    if (isSnapHiddenPath(realDir, { home: realHome, platform })) return null;
+    return realDir;
+  } catch {
+    return null;
+  }
+}
+
 /** Existing snap common directory within the unix socket path length budget, or null. */
 export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
   if (platform !== "linux" || !home) return null;
   const common = path.join(home, "snap", "chromium", "common");
-  return common.length <= SNAP_COMMON_MAX_LEN && exists(common) ? common : null;
+  if (common.length > SNAP_COMMON_MAX_LEN) return null;
+  return validateSnapDirInsideHome(common, { home, platform, exists });
 }
 
 /** True on Linux when `targetPath` lives under a hidden directory inside `home` (e.g. ~/.vibesquad, ~/.cache), which snap AppArmor blocks. */
@@ -252,7 +291,8 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const hidden = lexicalHidden || inspected.hidden;
   const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
   if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
-  const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
+  const rawCommon = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
+  const common = rawCommon ? validateSnapDirInsideHome(rawCommon, { home, platform, exists }) : null;
   if (common) return common;
   return hidden ? "/tmp" : null;
 }
@@ -290,18 +330,37 @@ export function isStageDirOwnerAlive(dir, { pidAlive = defaultPidAlive } = {}) {
  * Sweep stale `vs-pw-*` stage dirs under `base` (skipping any whose owner PID is still alive, and never touching
  * CDP `vs-c-*` dirs) and create a fresh one owned by `ownerPid` for this run.
  */
-export function createSnapStageDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, ownerPid = process.pid, pidAlive = defaultPidAlive } = {}) {
+export function createSnapStageDir(
+  base,
+  { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, ownerPid = process.pid, pidAlive = defaultPidAlive, home, platform = process.platform } = {},
+) {
+  let safeBase = base;
+  if (home !== undefined) {
+    safeBase = validateSnapDirInsideHome(base, { home, platform });
+    if (!safeBase) {
+      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir outside home: ${base}`);
+    }
+  } else {
+    let lst;
+    try { lst = fs.lstatSync(base); } catch {
+      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir in invalid base: ${base}`);
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error(`[browser-env] Refusing to sweep or create snap stage dir in symlink/non-directory: ${base}`);
+    }
+    safeBase = fs.realpathSync(base);
+  }
   const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
   try {
-    for (const e of fs.readdirSync(base, { withFileTypes: true })) {
+    for (const e of fs.readdirSync(safeBase, { withFileTypes: true })) {
       if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
-      const p = path.join(base, e.name);
+      const p = path.join(safeBase, e.name);
       try { if (now - fs.statSync(p).mtimeMs <= maxAgeMs) continue; } catch { continue; }
       if (isStageDirOwnerAlive(p, { pidAlive })) continue;
       rm(p);
     }
   } catch {}
-  const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  const dir = fs.mkdtempSync(path.join(safeBase, SNAP_RUN_PREFIX));
   if (Number.isInteger(ownerPid) && ownerPid > 0) {
     try { fs.writeFileSync(path.join(dir, SNAP_OWNER_PID_FILE), `${ownerPid}\n`, { mode: 0o600 }); } catch {}
   }

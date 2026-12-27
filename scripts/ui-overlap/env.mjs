@@ -330,18 +330,48 @@ function shSingleQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-/** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`. */
+const SNAP_NAME_ALIASES = Object.freeze({ "chromium-browser": "chromium" });
+
+function isSymlinkToSnap(p) {
+  if (!p) return false;
+  try {
+    const lst = fs.lstatSync(p);
+    if (!lst.isSymbolicLink()) return false;
+    const link = fs.readlinkSync(p);
+    const resolved = path.resolve(path.dirname(p), link);
+    if (resolved === "/usr/bin/snap" || resolved.startsWith("/snap/")) return true;
+    const real = fs.realpathSync(p);
+    return real === "/usr/bin/snap" || real.startsWith("/snap/");
+  } catch {
+    return false;
+  }
+}
+
+/** Detect snap name from `/snap/<name>/...` or a wrapper script referencing `/snap/bin/<name>`, resolving snap aliases. */
 export function resolveSnapName(
   exe,
   { platform = process.platform, env = process.env, exists, readHead = readFileHeadSafe } = {},
 ) {
   const target = resolveShimTarget(exe, { platform, env, exists, readHead }) ?? exe;
-  const fromPath = String(target ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\/|$)/);
-  if (fromPath && fromPath[1] !== "bin") return fromPath[1];
-  const head = readHead(target);
-  const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)/);
-  if (fromHead) return fromHead[1];
-  return "chromium";
+  let rawName = null;
+  const fromPath = String(target ?? "").match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
+  if (fromPath && fromPath[1] !== "bin") rawName = fromPath[1];
+  if (!rawName) {
+    const head = readHead(target);
+    const fromHead = String(head ?? "").match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
+    if (fromHead) rawName = fromHead[1];
+  }
+  if (!rawName) return "chromium";
+  if (exists) {
+    if (exists(`/snap/${rawName}/current/bin/chromium.launcher`)) return rawName;
+    const aliased = SNAP_NAME_ALIASES[rawName];
+    if (aliased && exists(`/snap/${aliased}/current/bin/chromium.launcher`)) return aliased;
+    if (rawName !== "chromium" && !exists(`/snap/${rawName}/current`) && exists("/snap/chromium/current/bin/chromium.launcher")) {
+      return "chromium";
+    }
+    return aliased ?? rawName;
+  }
+  return SNAP_NAME_ALIASES[rawName] ?? rawName;
 }
 
 /**
@@ -357,9 +387,9 @@ export function isRealSnapChromium(
   const has = exists ?? fs.existsSync;
   const target = resolveShimTarget(exe, { platform, env, exists, readHead });
   if (!target) return false;
-  if (!isSnapBrowser(target, { readHead })) return false;
+  if (!isSnapBrowser(target, { readHead }) && !isSymlinkToSnap(target)) return false;
   if (!has(target) || !has(snapBin)) return false;
-  const snapName = resolveSnapName(target, { platform, env, exists, readHead });
+  const snapName = resolveSnapName(target, { platform, env, exists: has, readHead });
   return has(`/snap/${snapName}/current/bin/chromium.launcher`);
 }
 
@@ -429,7 +459,16 @@ export function createBrowserIsolation({
   snapCommon,
 } = {}) {
   const has = exists ?? fs.existsSync;
-  const snap = isSnap ?? isRealSnapChromium(exe, { platform, env, snapBin, exists, readHead });
+  let snap = isSnap;
+  if (snap === undefined) {
+    snap = isRealSnapChromium(exe, { platform, env, snapBin, exists, readHead });
+    if (!snap && platform === "linux" && exe) {
+      const target = resolveShimTarget(exe, { platform, env, exists, readHead });
+      if (target && has(target) && (isSnapBrowser(target, { readHead }) || isSymlinkToSnap(target))) {
+        return null;
+      }
+    }
+  }
   let parent = baseDir;
   if (!parent) {
     if (snap) {
@@ -467,7 +506,7 @@ export function createBrowserIsolation({
   try {
     for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     if (snap) {
-      const snapName = resolveSnapName(exe, { platform, env, exists, readHead });
+      const snapName = resolveSnapName(exe, { platform, env, exists: has, readHead });
       wrapperPath = path.join(isoDir, "launch.sh");
       fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
     }
@@ -572,31 +611,48 @@ export function persistBrowserCrashLog(text, { env = process.env, pid = process.
   }
 }
 
-function getPlaywrightRecentLogs(target) {
-  if (!target) return [];
-  const logsFromBrowser = (b) => {
+function capturePlaywrightLogsCollector(target) {
+  if (!target) return null;
+  const collectorFromBrowser = (b) => {
     try {
       const impl = b?._connection?.toImpl?.(b);
-      const logs = impl?.options?.browserLogsCollector?.recentLogs?.();
-      return Array.isArray(logs) ? logs : null;
+      const collector = impl?.options?.browserLogsCollector;
+      return collector && typeof collector.recentLogs === "function" ? collector : null;
     } catch {
       return null;
     }
   };
-  const direct = logsFromBrowser(target);
+  const direct = collectorFromBrowser(target);
   if (direct) return direct;
   try {
     const owner = typeof target.browser === "function" ? target.browser() : null;
     if (owner && owner !== target) {
-      const fromOwner = logsFromBrowser(owner);
+      const fromOwner = collectorFromBrowser(owner);
       if (fromOwner) return fromOwner;
     }
   } catch {}
   try {
     const impl = target?._connection?.toImpl?.(target);
-    const fromImplBrowser = impl?._browser?.options?.browserLogsCollector?.recentLogs?.();
-    if (Array.isArray(fromImplBrowser)) return fromImplBrowser;
+    const collector = impl?._browser?.options?.browserLogsCollector;
+    if (collector && typeof collector.recentLogs === "function") return collector;
   } catch {}
+  return null;
+}
+
+function getPlaywrightRecentLogs(target, collector = null) {
+  if (collector) {
+    try {
+      const logs = collector.recentLogs();
+      if (Array.isArray(logs)) return logs;
+    } catch {}
+  }
+  const live = capturePlaywrightLogsCollector(target);
+  if (live) {
+    try {
+      const logs = live.recentLogs();
+      if (Array.isArray(logs)) return logs;
+    } catch {}
+  }
   return [];
 }
 
@@ -687,17 +743,30 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   };
   const prepareLaunch = (options) => {
     const opts = options ?? {};
-    const effectiveEnv = opts.env ? { ...process.env, ...opts.env } : process.env;
     const shimEnv = opts.env ?? process.env;
     const rawResolvedExe = opts.executablePath || (opts.channel ? undefined : exe);
     const shimTarget = rawResolvedExe && isBrowserShim(rawResolvedExe)
       ? resolveShimTarget(rawResolvedExe, { env: shimEnv })
       : null;
     const resolvedExe = shimTarget || rawResolvedExe;
-    if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe, { env: effectiveEnv, targetEnv: process.env });
-    const withExe = resolvedExe && (shimTarget || !opts.executablePath)
+    let childEnv = opts.env;
+    if (resolvedExe && applyTmpdir) {
+      // Validate Node's TMPDIR independently (Playwright creates its profile/artifacts under os.tmpdir()).
+      applyTmpdir(resolvedExe, { env: process.env, targetEnv: process.env });
+      // Independently validate a caller-supplied child env so a hidden/invalid opts.env.TMPDIR is also redirected.
+      if (opts.env) {
+        const nextChildEnv = { ...opts.env };
+        applyTmpdir(resolvedExe, { env: { ...process.env, ...nextChildEnv }, targetEnv: nextChildEnv });
+        if (nextChildEnv.TMPDIR !== opts.env.TMPDIR) childEnv = nextChildEnv;
+      }
+    }
+    const effectiveEnv = childEnv ? { ...process.env, ...childEnv } : process.env;
+    let withExe = resolvedExe && (shimTarget || !opts.executablePath)
       ? { ...opts, executablePath: resolvedExe }
       : options;
+    if (childEnv && childEnv !== opts.env) {
+      withExe = { ...(withExe ?? opts), env: childEnv };
+    }
     const withGpu = withHeadlessGpuFlag(withExe);
     if (!defaultIsolate) {
       return { launchOpts: withGpu, iso: null };
@@ -709,10 +778,15 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         `[browser-env] Refusing unisolated browser launch for ${targetDesc}: no snap-visible isolation directory is available (would share ~/.pki/nssdb).`,
       );
     }
-    return { launchOpts: iso.applyOptions(withGpu), iso };
+    try {
+      return { launchOpts: iso.applyOptions(withGpu), iso };
+    } catch (err) {
+      iso.cleanup();
+      throw err;
+    }
   };
-  const surfaceCrash = (iso, browser, extraLogs = []) => {
-    const recentLogs = [...getPlaywrightRecentLogs(browser), ...extraLogs];
+  const surfaceCrash = (iso, browser, extraLogs = [], collector = null) => {
+    const recentLogs = [...getPlaywrightRecentLogs(browser, collector), ...extraLogs];
     const text = formatBrowserCrashLog({ logFile: iso?.logFile, recentLogs });
     if (!text) return null;
     const saved = persistBrowserCrashLog(text);
@@ -761,26 +835,27 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     }
     let current = initial;
     let currentIso = initialIso;
+    let currentCollector = capturePlaywrightLogsCollector(initial);
     let callerClosed = false;
     let crashHandledForCurrent = false;
     let lastCrashInfo = null;
     let relaunches = 0;
     let relaunching = null;
-    const handleDisconnect = (b, iso) => {
+    const handleDisconnect = (b, iso, collector) => {
       if (callerClosed || b !== current) {
         iso?.cleanup();
         return;
       }
       if (!crashHandledForCurrent) {
         crashHandledForCurrent = true;
-        lastCrashInfo = surfaceCrash(iso, b);
+        lastCrashInfo = surfaceCrash(iso, b, [], collector);
       }
       iso?.cleanup();
     };
-    const bindDisconnect = (b, iso) => {
-      if (typeof b?.on === "function") b.on("disconnected", () => handleDisconnect(b, iso));
+    const bindDisconnect = (b, iso, collector) => {
+      if (typeof b?.on === "function") b.on("disconnected", () => handleDisconnect(b, iso, collector));
     };
-    bindDisconnect(initial, initialIso);
+    bindDisconnect(initial, initialIso, currentCollector);
     const ensureConnected = async () => {
       if (callerClosed || current.isConnected()) return current;
       if (relaunches >= maxCrashRelaunches) return current;
@@ -795,10 +870,12 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
               return current;
             }
             const oldIso = currentIso;
+            const nextCollector = capturePlaywrightLogsCollector(next);
             current = next;
             currentIso = nextIso;
+            currentCollector = nextCollector;
             crashHandledForCurrent = false;
-            bindDisconnect(next, nextIso);
+            bindDisconnect(next, nextIso, nextCollector);
             oldIso?.cleanup();
             return next;
           })
@@ -828,7 +905,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
             return info;
           }
           if (!crashHandledForCurrent && currentIso) {
-            const text = formatBrowserCrashLog({ logFile: currentIso.logFile, recentLogs: getPlaywrightRecentLogs(current) });
+            const text = formatBrowserCrashLog({ logFile: currentIso.logFile, recentLogs: getPlaywrightRecentLogs(current, currentCollector) });
             if (text) {
               crashHandledForCurrent = true;
               const saved = persistBrowserCrashLog(text);
@@ -868,13 +945,14 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     }
     let callerClosed = false;
     let crashHandled = false;
+    const collector = capturePlaywrightLogsCollector(res);
     const stderrCapture = attachStderrCapture(res);
     res.on("close", () => {
       const captured = stderrCapture.getLines();
       stderrCapture.detach();
       if (!callerClosed && !crashHandled) {
         crashHandled = true;
-        surfaceCrash(iso, res, captured);
+        surfaceCrash(iso, res, captured, collector);
       }
       iso.cleanup();
     });
