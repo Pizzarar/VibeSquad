@@ -272,7 +272,7 @@ export function formatHiddenStagedLabel(
   const shown = names.slice(0, Math.max(1, maxNames));
   const rest = names.length - shown.length;
   const list = rest > 0 ? `${shown.join(", ")}, +${rest} more` : shown.join(", ");
-  const suffix = list ? ` · +${summary.total} hidden (${list})` : ` (+${summary.total} hidden)`;
+  const suffix = list ? ` · +${summary.total} in other projects (${list})` : ` (+${summary.total} in other projects)`;
   const title = names.length > 0
     ? `${summary.total} staged ${summary.total === 1 ? "answer" : "answers"} hidden in: ${names.join(", ")}`
     : `${summary.total} staged ${summary.total === 1 ? "answer" : "answers"} hidden`;

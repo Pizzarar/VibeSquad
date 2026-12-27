@@ -2312,7 +2312,7 @@ test("M2: focus is not stolen when the owner moved elsewhere", async (t) => {
 test("m4: an empty batch reads Send; hidden or note labels keep their counts", () => {
   assert.equal(M.formatSendButtonLabel(0), "Send");
   assert.equal(M.formatSendButtonLabel(1), "Send 1 answer");
-  assert.equal(M.formatSendButtonLabel(0, "", " · +1 hidden (VibeSquad)"), "Send 0 answers · +1 hidden (VibeSquad)");
+  assert.equal(M.formatSendButtonLabel(0, "", " · +1 in other projects (VibeSquad)"), "Send 0 answers · +1 in other projects (VibeSquad)");
 });
 
 test("m2: gone notices with a saved draft show Discard draft in both list and dock; others keep Close", async (t) => {
