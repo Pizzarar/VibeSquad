@@ -1624,7 +1624,6 @@ export function ConferenceChanges({
     <div
       className={[
         "conf-changes",
-        mock ? "is-mock" : "is-classic",
         isFallback ? "is-fallback" : "",
       ].filter(Boolean).join(" ")}
       data-testid="conf-changes-view"
@@ -1677,7 +1676,7 @@ export function ConferenceChanges({
                 return (
                   <li key={fieldKey} className="cc-orphaned-draft-item">
                     <span className="cc-orphaned-draft-label">{desc.label}:</span>{" "}
-                    <span className="cc-orphaned-draft-value">{desc.value}</span>
+                    {desc.value}
                   </li>
                 );
               })}

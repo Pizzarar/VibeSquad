@@ -163,7 +163,8 @@ html[data-skin="final-mock"] .cc-pill {
   border-radius: 0;
 }
 
-.cc-pill.is-updating {
+.cc-pill.is-updating,
+.cc-pill.is-saving {
   border-color: var(--cc-accent);
   color: var(--cc-accent);
 }
@@ -484,6 +485,12 @@ html[data-skin="final-mock"] .cc-pic {
   min-width: 0;
 }
 
+.cc-swap-box.is-before {
+  border-color: var(--cc-line);
+  background: var(--cc-card);
+  color: var(--cc-muted);
+}
+
 .cc-swap-box.is-after {
   border-color: var(--cc-keep-line);
   background: var(--cc-keep-bg);
@@ -737,6 +744,12 @@ html[data-skin="final-mock"] .cc-map-node {
   color: var(--cc-ink);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.conf-changes:not(.is-fallback) .cc-model-chip.is-for {
+  background: var(--cc-keep-bg);
+  border-color: var(--cc-keep-line);
+  color: var(--cc-keep-ink);
 }
 
 .cc-model-chip.is-against {
