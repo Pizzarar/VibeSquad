@@ -1622,6 +1622,12 @@ export function FloorView({
                                 );
                               })()}
 
+                              {card.doing && (
+                                <div className="floor-st-doing" data-testid="floor-st-doing" title={card.doing}>
+                                  {card.doing}
+                                </div>
+                              )}
+
                               <ChunkStrip chunks={card.chunks} title={card.chunksTitle} />
 
                               {card.stalled && !showPieces && card.reason && (
@@ -1631,12 +1637,26 @@ export function FloorView({
                               )}
 
                               {showPieces && (
-                                <div className="floor-st-pieces">
-                                  {card.pieces.slice(0, isSolo ? 9 : 4).map((p, i) => (
-                                    <span key={p.key} className={`floor-st-piece state-${p.state}`} title={p.title}>
-                                      {card.pieces.length > 4 ? p.title : `${i + 1}. ${p.title}`}
-                                    </span>
-                                  ))}
+                                <div className={`floor-st-pieces-row${!isPhone && card.agentId && onOpenAgent ? " has-chat" : ""}`}>
+                                  <div className="floor-st-pieces">
+                                    {card.pieces.slice(0, isSolo ? 9 : 4).map((p, i) => (
+                                      <span key={p.key} className={`floor-st-piece state-${p.state}`} title={p.title}>
+                                        {card.pieces.length > 4 ? p.title : `${i + 1}. ${p.title}`}
+                                      </span>
+                                    ))}
+                                  </div>
+                                  {!isPhone && card.agentId && onOpenAgent && (
+                                    <button
+                                      type="button"
+                                      className="floor-btn floor-st-chat-btn"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        onOpenAgent(card.agentId!);
+                                      }}
+                                    >
+                                      Chat
+                                    </button>
+                                  )}
                                 </div>
                               )}
 
@@ -1657,28 +1677,18 @@ export function FloorView({
                                 </div>
                               )}
 
-                              {(card.lastLine || (card.agentId && onOpenAgent)) && (
+                              {card.agentId && onOpenAgent && (!showPieces || isPhone) && (
                                 <div className="floor-st-foot">
-                                  {card.lastLine ? (
-                                    <span className="floor-st-last" title={card.lastLine}>
-                                      <strong>Last: </strong>
-                                      {card.lastLine}
-                                    </span>
-                                  ) : (
-                                    <span />
-                                  )}
-                                  {card.agentId && onOpenAgent && (
-                                    <button
-                                      type="button"
-                                      className="floor-btn"
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        onOpenAgent(card.agentId!);
-                                      }}
-                                    >
-                                      Chat
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    className="floor-btn"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      onOpenAgent(card.agentId!);
+                                    }}
+                                  >
+                                    Chat
+                                  </button>
                                 </div>
                               )}
                             </div>
@@ -2191,6 +2201,20 @@ export function FloorView({
                 <span>{inspector.reason}</span>
               </div>
             )}
+
+            {inspector.doing && (() => {
+              const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+              const d = norm(inspector.doing);
+              if (d === norm(inspector.title)) return null;
+              if (inspector.reason && d === norm(inspector.reason)) return null;
+              if (inspector.lastLine && d === norm(inspector.lastLine)) return null;
+              return (
+                <div className="floor-insp-kv" data-testid="floor-insp-doing">
+                  <span className="floor-insp-lbl">Doing</span>
+                  <span>{inspector.doing}</span>
+                </div>
+              );
+            })()}
 
             {inspector.lastLine && (
               <div className="floor-insp-kv">

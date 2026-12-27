@@ -5547,3 +5547,171 @@ test("floor-reachable item 5: branch/unit-id moving names prefer shared feature 
   assert.deepEqual(dupTitles, ["Restart Safety · Lock order", "Restart Safety · Restart mutex"]);
   assert.deepEqual(dupes.checkingStrip.map(c => c.title).sort(), dupTitles);
 });
+
+test("Floor doing: label wins, newest running worker wins, fallback to lastLine, jargon-only gives null, no title repeat", () => {
+  // 1. labels.doing wins over lastMessage.
+  const labelWins = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-doing-1", {
+        status: "running",
+        lastMessage: "Old assistant line from earlier turn.",
+        createdAt: new Date(NOW - 5 * 60_000).toISOString(),
+        labels: {
+          team: P, lane: "dock", role: "worker", unit: "floor-doing-a",
+          feature: "Scroll Reach",
+          doing: "Fixing the Floor lists so every card can be reached by scrolling. Next it takes screenshots.",
+        },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-a", project: P, lane: "dock", state: "active", nextAction: "Scroll Reach", dispatch: { attempts: [{ agentId: "w-doing-1", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c1 = labelWins.moving.find(m => m.agentId === "w-doing-1");
+  assert.equal(c1?.doing, "Fixing the Floor lists so every card can be reached by scrolling. Next it takes screenshots.");
+  assert.equal(labelWins.inspectors[c1.key]?.doing, c1.doing);
+  assert.equal(labelWins.inspectors[c1.key]?.lastLine, "Old assistant line from earlier turn.");
+
+  // 2. Newest running worker wins when several running workers have doing labels; idle newer worker ignored.
+  const newestWins = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-old-run", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Older worker was updating the layout.",
+          },
+        })),
+        makeMember(makeAgent("w-new-run", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Newer reviewer is checking the scrolling changes.",
+          },
+        })),
+        makeMember(makeAgent("w-newest-idle", {
+          status: "idle",
+          createdAt: new Date(NOW - 30_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Idle worker should not win.",
+          },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-multi", project: P, lane: "dock", state: "active", nextAction: "Multi Worker", dispatch: { attempts: [{ agentId: "w-old-run", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-new-run", ts: new Date(NOW - 2 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c2 = newestWins.moving.find(m => m.title === "Multi Worker");
+  assert.equal(c2?.doing, "Newer reviewer is checking the scrolling changes.");
+
+  // 3. Fallback to lastMeaningfulLineForRow when no running worker has labels.doing.
+  const fallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-fb", {
+        status: "running",
+        lastMessage: "Retaking the light and phone screenshots now.",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-fb", feature: "Shot Refresh" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-fb", project: P, lane: "dock", state: "active", nextAction: "Shot Refresh", dispatch: { attempts: [{ agentId: "w-fb", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c3 = fallback.moving.find(m => m.agentId === "w-fb");
+  assert.equal(c3?.doing, "Retaking the light and phone screenshots now.");
+
+  // 4. Jargon-only (ids, hashes, verdict lines, paths, markdown) gives null.
+  const jargonCases = [
+    "PASS 0/0/0 (rn-abc12345)",
+    "FAIL 1/2/0 — src/FloorView.tsx:42",
+    "rn-deadbeef12 8c81a5084d8dc1c335dcfa55fafd76c2cf2f28b9",
+    "`src/floorLogic.ts`",
+    "/home/alice/.vibesquad/worktrees/app/feat/file.mjs",
+    "C:\\Users\\alice\\repo\\src\\main.ts",
+    "## **8c81a5084** `idea-3993` prop-09954ade",
+    "VERDICT: PASS",
+  ];
+  for (const [i, text] of jargonCases.entries()) {
+    const res = build({
+      views: [makeView([{
+        id: "dock",
+        name: "Dock",
+        members: [makeMember(makeAgent(`w-jargon-${i}`, {
+          status: "running",
+          lastMessage: text,
+          labels: { team: P, lane: "dock", role: "worker", unit: `floor-doing-jargon-${i}`, feature: `Jargon Case ${i}`, doing: text },
+        }))],
+      }])],
+      status: makeStatus({
+        work: [{ workId: `floor-doing-jargon-${i}`, project: P, lane: "dock", state: "active", nextAction: `Jargon Case ${i}`, dispatch: { attempts: [{ agentId: `w-jargon-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+      }),
+    });
+    const card = res.moving.find(m => m.agentId === `w-jargon-${i}`);
+    assert.equal(card?.doing, null, `jargon case ${JSON.stringify(text)} should give null, got ${JSON.stringify(card?.doing)}`);
+  }
+
+  // 5. Markdown / id / path inside a readable sentence gets cleaned cleanly.
+  const mixed = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-clean", {
+        status: "running",
+        labels: {
+          team: P, lane: "dock", role: "worker", unit: "floor-doing-clean", feature: "Clean Text",
+          doing: "Checking **scroll cues** in [Floor view](https://example.com) now.",
+        },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-clean", project: P, lane: "dock", state: "active", nextAction: "Clean Text", dispatch: { attempts: [{ agentId: "w-clean", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(mixed.moving.find(m => m.agentId === "w-clean")?.doing, "Checking scroll cues in Floor view now.");
+
+  // 6. Never repeat the card's title (falls back to clean lastLine, else null).
+  const repeatNoFallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-rep-1", {
+        status: "running",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-rep1", feature: "Beacon Mirror", doing: "Beacon Mirror" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-rep1", project: P, lane: "dock", state: "active", nextAction: "Beacon Mirror", dispatch: { attempts: [{ agentId: "w-rep-1", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(repeatNoFallback.moving.find(m => m.agentId === "w-rep-1")?.doing, null);
+
+  const repeatWithFallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-rep-2", {
+        status: "running",
+        lastMessage: "Calibrating the upper mirror angle.",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-rep2", feature: "Beacon Mirror", doing: "beacon mirror!" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-rep2", project: P, lane: "dock", state: "active", nextAction: "Beacon Mirror", dispatch: { attempts: [{ agentId: "w-rep-2", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(repeatWithFallback.moving.find(m => m.agentId === "w-rep-2")?.doing, "Calibrating the upper mirror angle.");
+});

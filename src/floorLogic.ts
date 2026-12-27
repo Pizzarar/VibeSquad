@@ -155,6 +155,7 @@ export type FloorMovingCard = {
   elapsedText: string | null;
   /** Separate human-readable start label (e.g. "Started yesterday", "Started 8:30 PM ET"). */
   startedLabel: string | null;
+  doing: string | null;
   lastLine: string | null;
   chunks: FloorChunk[];
   /** Real own-job step entries shown when >= 2 steps belong to this job (empty otherwise). */
@@ -261,6 +262,7 @@ export type FloorInspectorTarget = {
   elapsedText: string | null;
   startedLabel?: string | null;
   checkLoopLabel?: string | null;
+  doing?: string | null;
   lastLine: string | null;
   reason: string | null;
   detail: string | null;
@@ -1459,6 +1461,112 @@ function lastMeaningfulLineForRow(
   const next = isHumanText(row.next);
   if (next && low(next) !== low(row.name)) return next;
   return null;
+}
+
+const DOING_MAX_CHARS = 240;
+const VERDICT_LINE_RE = /^(?:verdict\s*[:=-]?\s*)?(?:pass|fail|blocked|lgtm|approved|rejected)\b(?:\s+\d+\/\d+(?:\/\d+)?|\s*[:—–-]|$)/i;
+const BARE_STATUS_WORD_RE = /^(?:ok|done|hold|park|idle|running|error|attention|finished|permission|failed|todo|queued|notstarted|neverstarted|donenocode)$/i;
+const DOING_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const DOING_RECORD_ID_RE = /\b(?:prop|idea|work|rn|pv)[-_][0-9a-z]*\d[0-9a-z]*(?:\s+rev\s?\d+)?\b/gi;
+const DOING_HEX_HASH_RE = /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/gi;
+const DOING_WIN_PATH_RE = /\b[A-Za-z]:\\[A-Za-z0-9._\\-]+/g;
+const DOING_ABS_PATH_RE = /(?:^|[\s(`"'])\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._-]+/g;
+const DOING_HOME_REL_PATH_RE = /(?:~|\.\.?)\/[A-Za-z0-9._\-/]+(?::\d+(?:-\d+)?)?/g;
+const DOING_REPO_PATH_RE = /\b(?:(?:src|server|test|tests|docs|cli|scripts|runner|dist|app|web|lib|pkg|packages)\/[A-Za-z0-9._\-/]+(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?)\b/g;
+
+function normalizeTitleCompare(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const keptLines: string[] = [];
+  let inCodeFence = false;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence || !trimmed) continue;
+    const unprefixed = trimmed
+      .replace(/^(?:#+\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "")
+      .trim();
+    if (!unprefixed || /^[-=_*]{3,}$/.test(unprefixed)) continue;
+    if (VERDICT_LINE_RE.test(unprefixed)) continue;
+    keptLines.push(unprefixed);
+  }
+  if (!keptLines.length) return null;
+  const safe = cleanFailureText(keptLines.join(" "));
+  if (!safe) return null;
+  let text = safe
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(\*\*|__|~~)([\s\S]+?)\1/g, "$2")
+    .replace(/\*([^*]+)\*/g, "$1");
+  text = text.replace(/\b(?:PASS|FAIL)\s+\d+\/\d+(?:\/\d+)?\b/gi, " ");
+  const beforeStrip = text;
+  text = text
+    .replace(DOING_WIN_PATH_RE, " ")
+    .replace(DOING_HOME_REL_PATH_RE, " ")
+    .replace(DOING_REPO_PATH_RE, " ")
+    .replace(DOING_ABS_PATH_RE, (m) => (/^\s|^[(`"']/.test(m) ? m[0] : " "))
+    .replace(DOING_UUID_RE, " ")
+    .replace(DOING_RECORD_ID_RE, " ")
+    .replace(DOING_HEX_HASH_RE, " ");
+  const strippedAny = text !== beforeStrip;
+  text = text
+    .replace(/\(\s*[,;:\s·\-–—]*\)/g, " ")
+    .replace(/\[\s*[,;:\s·\-–—]*\]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:;,\-–—·/]+|[\s:;,\-–—·/]+$/g, "")
+    .trim();
+  if (!text) return null;
+  if (VERDICT_LINE_RE.test(text)) return null;
+  if (BARE_STATUS_WORD_RE.test(text)) return null;
+  if (isRawMachineLine(text)) return null;
+  if (isRawIdText(text)) return null;
+  const words = text.match(/[A-Za-z]{2,}/g) ?? [];
+  if (!/[A-Za-z]{3}/.test(text)) return null;
+  if (strippedAny && words.length < 2) return null;
+  const normText = normalizeTitleCompare(text);
+  if (!normText) return null;
+  for (const t of avoidTitles) {
+    const nt = normalizeTitleCompare(t);
+    if (nt && normText === nt) return null;
+  }
+  if (text.length <= DOING_MAX_CHARS) return text;
+  const head = text.slice(0, DOING_MAX_CHARS - 1);
+  const cut = head.lastIndexOf(" ");
+  return `${(cut > DOING_MAX_CHARS * 0.5 ? head.slice(0, cut) : head).trimEnd()}…`;
+}
+
+function workerRecencyMs(m: Member): number {
+  const a = m.agent as typeof m.agent & { lastActivityAt?: unknown; lastPromptAt?: unknown };
+  return parseMsOrNull(a.createdAt)
+    ?? parseMsOrNull(a.activeTurn?.startedAt)
+    ?? parseMsOrNull(a.lastPromptAt)
+    ?? parseMsOrNull(a.lastUserMessageAt)
+    ?? parseMsOrNull(a.updatedAt)
+    ?? parseMsOrNull(a.lastActivityAt)
+    ?? 0;
+}
+
+function doingForMovingRow(
+  rowAgents: readonly Member[],
+  lastLine: string | null,
+  avoidTitles: readonly string[],
+): string | null {
+  const runningWithDoing = rowAgents
+    .filter(m => m.agent.status === "running")
+    .map((m, idx) => ({ m, idx, ts: workerRecencyMs(m) }))
+    .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
+  for (const { m } of runningWithDoing) {
+    const labels = (m.agent.labels ?? {}) as Record<string, unknown>;
+    const cleaned = cleanDoingText(labels.doing, avoidTitles);
+    if (cleaned) return cleaned;
+  }
+  return cleanDoingText(lastLine, avoidTitles);
 }
 
 const STEP_LIST_MAX_PIECES = 12;
@@ -2977,6 +3085,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       : [];
     const stalledReason = stalled ? (cachedRowReason(row, "stalled") ?? "Worker has been quiet") : null;
     const cleanedRowActions = (row.actionableItems ?? []).map(cleanActionItem);
+    const doing = doingForMovingRow(rowAgents, lastLine, [cleanedMovingTitle, row.name]);
     movingUnitIdByKey.set(key, primaryUnitId);
 
     moving.push({
@@ -2998,6 +3107,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       startedAt,
       elapsedText,
       startedLabel,
+      doing,
       lastLine,
       chunks,
       pieces: orderedPieces,
@@ -3031,6 +3141,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       elapsedText,
       startedLabel,
       checkLoopLabel: checkLoop.checkLoopLabel,
+      doing,
       lastLine,
       reason: stalledReason,
       detail: null,

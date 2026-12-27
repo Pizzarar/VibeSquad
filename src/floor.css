@@ -49,6 +49,7 @@
 
   position: relative;
   container-type: inline-size;
+  container-name: floor-win;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1512,9 +1513,19 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   height: 18px;
 }
 
-.floor-station.is-solo.is-sparse .floor-st-last {
-  font-size: var(--fl-fs-sm);
-  padding: 8px 10px;
+.floor-st-doing {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--fl-font-ui);
+  font-size: var(--fl-fs-base);
+  line-height: 1.35;
+  color: var(--fl-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .floor-st-worker {
@@ -1627,6 +1638,18 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 /* Real pieces grid on solo/spacious cards */
+.floor-st-pieces-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.floor-st-pieces-row .floor-st-pieces {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .floor-st-pieces {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1670,41 +1693,18 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 .floor-st-dep-box strong { color: var(--fl-text); }
 
-.floor-st-last {
-  font-size: var(--fl-fs-sm);
-  color: var(--fl-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.floor-station.is-solo .floor-st-last {
-  background: var(--fl-well);
-  border: 1px solid var(--fl-line);
-  padding: 9px 12px;
-  font-size: var(--fl-fs-sm);
-  white-space: normal;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  flex: 0 1 auto;
-}
-
+.floor-station:not(.is-compact) .floor-st-chat-btn,
 .floor-station:not(.is-compact) .floor-st-foot .floor-btn {
   font-size: var(--fl-fs-xs);
   padding: 4px 10px;
   line-height: 1.2;
-}
-
-.floor-st-last strong {
-  color: var(--fl-text);
-  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .floor-st-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   min-width: 0;
   flex-shrink: 0;
@@ -2556,7 +2556,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   }
 }
 
-@container (max-width: 480px) {
+@container floor-win (max-width: 480px) {
   .floor-head {
     flex-wrap: wrap;
     gap: 4px 8px;
@@ -2568,6 +2568,9 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-body {
     padding: 5px;
     gap: 5px;
+  }
+  .floor-st-doing {
+    -webkit-line-clamp: 1;
   }
   .floor-win .floor-btn,
   .floor-win .floor-ticker-wrap .floor-btn,

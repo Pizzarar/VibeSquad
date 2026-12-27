@@ -648,6 +648,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const asLead = requestedRole === LEAD_ROLE || profileRole === LEAD_ROLE;
   let partWarning = "";
   let featureWarning = "";
+  let doingWarning = "";
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
     if (callerRole !== "brainstorm" && callerRole !== LEAD_ROLE) throw new Error(`cannot spawn a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or the Squad's hub lead may`);
@@ -691,6 +692,11 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       const canonFeature = resolveCanonicalFeature(clean(labels.team), labels.feature);
       if (canonFeature) labels.feature = canonFeature;
     }
+    if ("doing" in labels) {
+      const normDoing = normalizeDoingLabel(labels.doing);
+      if (normDoing) labels.doing = normDoing;
+      else delete labels.doing;
+    }
     if (typeof labels.part === "string" && labels.part.trim()) {
       labels.part = labels.part.trim();
       const partCheck = checkTimelinePromisePartLabel(clean(labels.team), labels.part, { homeDir: homeOf(ctx.env) });
@@ -698,6 +704,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     }
     if (clean(ctx.identity.role).toLowerCase() === LEAD_ROLE && !clean(labels.feature)) {
       featureWarning = 'missing labels.feature="<plain title>" (Timeline groups workers by it)';
+    }
+    if (clean(ctx.identity.role).toLowerCase() === LEAD_ROLE && !clean(labels.doing)) {
+      doingWarning = 'missing labels.doing="<1-2 plain sentences>" (Floor moving cards show it above the bar)';
     }
   }
   let spawn = {};
@@ -955,7 +964,7 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
     : await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) => b.createAgent(spawnBody));
   const agent = agentOf(created);
   const result = { id: agent?.id ?? created?.agentId ?? created?.id, title: agent?.title || title };
-  const spawnWarnings = [featureWarning, partWarning].filter(Boolean);
+  const spawnWarnings = [featureWarning, doingWarning, partWarning].filter(Boolean);
   if (spawnWarnings.length) result.warning = spawnWarnings.join("; ");
   // R2 (PLAN_PER_ROLES_LADDER_1125): `Role · model · reason`, read back from the created agent (the runner returns it after
   // the spawn hook ran), so the result names what actually runs: the agent's model, else the hook's `vs.model`. The reason is
@@ -1676,6 +1685,18 @@ const WORK_ID_INFERRED_LABEL = "vs.work-id-inferred";
 const WORK_ID_INFERRED_ENV = "VS_WORK_ID_INFERRED";
 // idea-3135 r2 M3: null is accepted as omitted by both handlers, so the schema says so too (pattern applies to strings only).
 const PROMISE_REF_PARAM = { type: ["string", "null"], pattern: `^(?:${PROMISE_REF_RE.source.slice(1, -1)})?$`, description: "Authorized proposal reference (proposal:<id>); empty or omitted means a plain dispatch. An explicit vs.promise-ref label wins." };
+const DOING_MAX_CHARS = 240;
+function normalizeDoingLabel(raw) {
+  if (typeof raw !== "string") return "";
+  const flat = raw.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  if (flat.length <= DOING_MAX_CHARS) return flat;
+  const head = flat.slice(0, DOING_MAX_CHARS);
+  if (/\s/.test(flat[DOING_MAX_CHARS])) return head.trimEnd();
+  const cut = head.lastIndexOf(" ");
+  return (cut > 0 ? head.slice(0, cut) : head).trimEnd();
+}
+
 const SPAWN_LABELS = obj({
   [ALLOW_MAIN_CHECKOUT_LABEL]: {
     ...S,
@@ -1688,6 +1709,10 @@ const SPAWN_LABELS = obj({
   feature: {
     ...S,
     description: 'Plain feature title for Timeline grouping (lead worker spawns warn, never refuse, when omitted).',
+  },
+  doing: {
+    ...S,
+    description: 'One or two plain sentences for the owner describing what this worker is doing (trimmed, whitespace collapsed, cut at 240 chars on a word; lead worker spawns warn, never refuse, when omitted). Example: "Fixing the Floor lists so every card can be reached by scrolling. Next it takes before and after screenshots."',
   },
 });
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };

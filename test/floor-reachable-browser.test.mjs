@@ -73,14 +73,46 @@ function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
   const msAgo = (m) => now - m * 60_000;
 
   const movingSpecs = [
-    { id: "mv-1", feat: "Tide Lock Controls", unit: "tide-lock-controls", profile: "review", pieces: 0 },
-    { id: "mv-2", feat: "Restart Safety Mutex", unit: "solid-w42-restart-mutex", profile: "review", pieces: 2 },
-    { id: "mv-3", feat: "Work through the saved ideas", unit: "saved-ideas-sweep", profile: "implement", pieces: 9 },
-    { id: "mv-4", feat: "Beacon Mirror Calibration", unit: "beacon-mirror-cal", profile: "implement", pieces: 9 },
-    { id: "mv-5", feat: "Channel Buoy Telemetry", unit: "channel-buoy-tel", profile: "implement", pieces: 4 },
-    { id: "mv-6", feat: "Dock Crane Counterweight", unit: "crane-counterweight", profile: "implement", pieces: 3 },
-    { id: "mv-7", feat: "Fog Horn Acoustic Gate", unit: "fog-horn-gate", profile: "review", pieces: 2 },
-    { id: "mv-8", feat: "Storm Gate Backup Latch", unit: "storm-gate-latch", profile: "implement", pieces: 5 },
+    {
+      id: "mv-1",
+      feat: "Tide Lock Controls",
+      unit: "tide-lock-controls",
+      profile: "review",
+      pieces: 0,
+      doing: "Checking the gate scroll layout across every desktop window size and both themes so nothing gets clipped off screen. Next it runs the full browser test pass and captures fresh before and after screenshots for the owner to inspect.",
+      lastMessage: "Reviewing tide lock scroll checks from an earlier turn.",
+    },
+    {
+      id: "mv-2",
+      feat: "Restart Safety Mutex",
+      unit: "solid-w42-restart-mutex",
+      profile: "review",
+      pieces: 2,
+      doing: "Checking that only one restart runs at a time when two requests arrive together.",
+      lastMessage: "Inspecting lock ordering tests.",
+    },
+    {
+      id: "mv-3",
+      feat: "Work through the saved ideas",
+      unit: "saved-ideas-sweep",
+      profile: "implement",
+      pieces: 9,
+      doing: "",
+      lastMessage: "",
+    },
+    {
+      id: "mv-4",
+      feat: "Beacon Mirror Calibration",
+      unit: "beacon-mirror-cal",
+      profile: "implement",
+      pieces: 9,
+      doing: "Adjusting mirror alignment stops so the beam stays centered in fog.",
+      lastMessage: "Working on Beacon Mirror Calibration",
+    },
+    { id: "mv-5", feat: "Channel Buoy Telemetry", unit: "channel-buoy-tel", profile: "implement", pieces: 4, doing: "Checking buoy battery alerts over long quiet stretches.", lastMessage: "Working on Channel Buoy Telemetry" },
+    { id: "mv-6", feat: "Dock Crane Counterweight", unit: "crane-counterweight", profile: "implement", pieces: 3, doing: "Tuning counterweight limits for safe boom swings.", lastMessage: "Working on Dock Crane Counterweight" },
+    { id: "mv-7", feat: "Fog Horn Acoustic Gate", unit: "fog-horn-gate", profile: "review", pieces: 2, doing: "Verifying echo damping on the harbor horn schedule.", lastMessage: "Working on Fog Horn Acoustic Gate" },
+    { id: "mv-8", feat: "Storm Gate Backup Latch", unit: "storm-gate-latch", profile: "implement", pieces: 5, doing: "Testing manual override latch release under load.", lastMessage: "Working on Storm Gate Backup Latch" },
   ].slice(0, movingCount);
 
   const agents = [
@@ -104,7 +136,7 @@ function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
       updatedAt: min(0.1),
       openToolName: spec.profile === "review" ? "Inspect diff" : "Edit module",
       openToolSince: msAgo(1),
-      lastMessage: `Working on ${spec.feat}`,
+      ...(spec.lastMessage ? { lastMessage: spec.lastMessage } : {}),
       labels: {
         team: P,
         lane: "dock",
@@ -112,6 +144,7 @@ function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
         profile: spec.profile,
         unit: spec.unit,
         feature: spec.feat,
+        ...(spec.doing ? { doing: spec.doing } : {}),
       },
     })),
   ];
@@ -554,5 +587,90 @@ test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60
         await context.close();
       }
     }
+  });
+});
+
+test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap without doing, inspector keeps both", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeReachFixtures(3, 15, 22);
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1244, height: 880 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, "dark"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(200);
+
+    const check = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll(".floor-station")];
+      const byTitle = (t) => cards.find(c => c.querySelector(".floor-st-name")?.textContent?.trim() === t);
+      const tide = byTitle("Tide Lock Controls");
+      const mutex = byTitle("Restart Safety Mutex");
+      const ideas = byTitle("Work through the saved ideas");
+      const info = (c) => {
+        if (!c) return null;
+        const meta = c.querySelector(".floor-st-meta")?.getBoundingClientRect();
+        const doingEl = c.querySelector('[data-testid="floor-st-doing"]');
+        const doing = doingEl?.getBoundingClientRect();
+        const chunks = c.querySelector(".floor-chunks")?.getBoundingClientRect();
+        const chatBtn = c.querySelector(".floor-btn")?.getBoundingClientRect();
+        const piecesRow = c.querySelector(".floor-st-pieces-row")?.getBoundingClientRect();
+        const cs = doingEl ? getComputedStyle(doingEl) : null;
+        const lineH = cs ? Number.parseFloat(cs.lineHeight) : 0;
+        return {
+          hasDoing: Boolean(doingEl),
+          hasLastLabel: /\bLast:/i.test(c.textContent ?? ""),
+          hasEmptyFoot: Boolean(c.querySelector(".floor-st-foot") && !c.querySelector(".floor-st-foot button")),
+          titleAttr: doingEl?.getAttribute("title") ?? "",
+          doingTop: doing?.top ?? null,
+          doingBottom: doing?.bottom ?? null,
+          doingH: doing?.height ?? null,
+          lineH,
+          clamp: cs?.webkitLineClamp ?? "",
+          fontFamily: cs?.fontFamily ?? "",
+          fontSize: cs ? Number.parseFloat(cs.fontSize) : 0,
+          metaFontSize: c.querySelector(".floor-st-meta") ? Number.parseFloat(getComputedStyle(c.querySelector(".floor-st-meta")).fontSize) : 0,
+          scrollH: doingEl?.scrollHeight ?? 0,
+          clientH: doingEl?.clientHeight ?? 0,
+          metaBottom: meta?.bottom ?? null,
+          chunksTop: chunks?.top ?? null,
+          gapMetaToChunks: meta && chunks ? Math.round(chunks.top - meta.bottom) : null,
+          chatBesidePieces: Boolean(chatBtn && piecesRow && chatBtn.top >= piecesRow.top - 4 && chatBtn.bottom <= piecesRow.bottom + 4),
+          chatInFooter: Boolean(c.querySelector(".floor-st-foot .floor-btn")),
+        };
+      };
+      return { tide: info(tide), mutex: info(mutex), ideas: info(ideas) };
+    });
+
+    assert.ok(check.tide?.hasDoing, "card 1 must show doing sentence");
+    assert.equal(check.tide.hasLastLabel, false, "card 1 must not show Last:");
+    assert.ok(check.tide.doingTop >= check.tide.metaBottom - 1, `doing must sit below worker line (${JSON.stringify(check.tide)})`);
+    assert.ok(check.tide.doingBottom <= check.tide.chunksTop + 1, `doing must sit above progress bar (${JSON.stringify(check.tide)})`);
+    assert.equal(check.tide.clamp, "2", `full card doing must clamp to 2 lines (got ${check.tide.clamp})`);
+    assert.ok(check.tide.doingH <= check.tide.lineH * 2 + 4, `doing height ${check.tide.doingH} exceeds 2 lines (lineH=${check.tide.lineH})`);
+    assert.ok(check.tide.scrollH > check.tide.clientH + 1, "long doing text must truncate at 2 lines");
+    assert.match(check.tide.titleAttr, /captures fresh before and after screenshots/, "full doing text must be in title attribute");
+    assert.ok(check.tide.fontSize > check.tide.metaFontSize, `doing fontSize ${check.tide.fontSize} should be easier to read than meta ${check.tide.metaFontSize}`);
+
+    assert.ok(check.mutex?.hasDoing, "card 2 must show doing sentence");
+    assert.equal(check.mutex.hasLastLabel, false, "card 2 must not show Last:");
+    assert.equal(check.mutex.hasEmptyFoot, false, "card 2 must not leave an empty footer row");
+    assert.equal(check.mutex.chatBesidePieces, true, "card 2 with piece chips puts Chat beside piece chips");
+
+    assert.equal(check.ideas?.hasDoing, false, "card 3 without doing/lastMessage must not render doing element");
+    assert.equal(check.ideas?.hasLastLabel, false, "card 3 must not show Last:");
+    assert.ok(check.ideas.gapMetaToChunks <= 20, `card 3 without doing must close up without an empty gap (gap=${check.ideas.gapMetaToChunks}px)`);
+
+    // Open inspector for card 1: must show Doing AND Last line (since they differ), never repeating the same text.
+    await page.locator(".floor-station").filter({ hasText: "Tide Lock Controls" }).click();
+    const insp = page.getByTestId("floor-inspector");
+    await insp.waitFor({ state: "visible", timeout: 5_000 });
+    const inspText = await insp.textContent();
+    assert.match(inspText ?? "", /Checking the gate scroll layout across every desktop window size/);
+    assert.match(inspText ?? "", /Reviewing tide lock scroll checks from an earlier turn\./);
+    assert.equal(await insp.getByTestId("floor-insp-doing").count(), 1);
+    await context.close();
   });
 });

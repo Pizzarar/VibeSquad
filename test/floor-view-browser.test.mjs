@@ -716,7 +716,7 @@ async function checkFloorLayout(page, label) {
     for (const btn of document.querySelectorAll(".floor-win .floor-btn")) {
       const br = btn.getBoundingClientRect();
       if (br.width === 0 || br.height === 0) continue;
-      if (btn.closest(".floor-st-foot")) footerBtnCount++;
+      if (btn.closest(".floor-st-foot") || btn.classList.contains("floor-st-chat-btn")) footerBtnCount++;
       if (btn.scrollHeight > btn.clientHeight + 1 || btn.scrollWidth > btn.clientWidth + 1) {
         clippedBtns.push({
           reason: "label-clipped",

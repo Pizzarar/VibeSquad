@@ -30,10 +30,10 @@ function writeJsonl(file, events) {
 // idea-3497: lead spawn rule + non-refusing warning when labels.feature missing
 // ---------------------------------------------------------------------------
 
-test("idea-3497: leadFallbackPack asks for feature=<plain title> next to job and ord", () => {
+test("idea-3497: leadFallbackPack asks for feature=<plain title> and doing next to job and ord", () => {
   const pack = leadFallbackPack();
-  assert.match(pack, /label `job=<job>`, `ord=<ord>`, `feature=<plain title>`/);
-  assert.match(pack, /`labels` `\{job, ord, feature\}`/);
+  assert.match(pack, /label `job=<job>`, `ord=<ord>`, `feature=<plain title>`, `doing=<1-2 plain sentences for the Floor card>`/);
+  assert.match(pack, /`labels` `\{job, ord, feature, doing\}`/);
 });
 
 test("idea-3497: spawn_worker warns without refusing when a lead spawns a worker without labels.feature", async (t) => {
@@ -76,19 +76,19 @@ test("idea-3497: spawn_worker warns without refusing when a lead spawns a worker
   assert.match(noFeat.warning ?? "", /labels\.feature/);
   assert.equal(calls.length, 1);
 
-  // With labels.feature: no warning.
+  // With labels.feature and labels.doing: no warning.
   const withFeat = await VS_TOOLS.spawn_worker.run(ctx, {
     title: "Desk2 · fix titles",
     profile: "Implement",
     prompt: "Do the work",
     cwd: home,
-    labels: { job: "fix titles", feature: "Timeline titles" },
+    labels: { job: "fix titles", feature: "Timeline titles", doing: "Fixing timeline titles." },
   });
   assert.ok(withFeat.id);
   assert.equal(withFeat.warning, undefined);
   assert.equal(calls.length, 2);
 
-  // Non-lead caller (brainstorm) without labels.feature: no warning.
+  // Non-lead caller (brainstorm) without labels.feature or labels.doing: no warning.
   const buddyCtx = {
     ...ctx,
     env: { ...ctx.env, VS_ROLE: "brainstorm" },
@@ -104,6 +104,96 @@ test("idea-3497: spawn_worker warns without refusing when a lead spawns a worker
   });
   assert.ok(buddySpawn.id);
   assert.equal(buddySpawn.warning, undefined);
+});
+
+test("Floor doing: spawn_worker schema documents labels.doing, keeps/trims/cuts at 240 on a word, and warns without refusing", async (t) => {
+  const schema = VS_TOOLS.spawn_worker.inputSchema.properties.labels.properties.doing;
+  assert.ok(schema, "spawn_worker labels schema must define doing");
+  assert.match(schema.description, /Fixing the Floor lists so every card can be reached by scrolling\. Next it takes before and after screenshots\./);
+
+  const home = mkTempDir("vs-doing-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const calls = [];
+  const callerRec = {
+    id: "rn-lead00000002",
+    status: "running",
+    labels: { role: "lead", team: "sq", lane: "desk" },
+  };
+  const ctx = {
+    env: { VIBESQUAD_HOME: home, VS_AGENT_ID: callerRec.id, VS_AGENT_TOKEN: "tok", VS_ROLE: "lead", VS_TEAM: "sq", VS_LANE: "desk" },
+    identity: { agentId: callerRec.id, token: "tok", role: "lead", team: "sq", lane: "desk" },
+    verifyAgent: async () => ({ id: callerRec.id, role: "lead", team: "sq", lane: "desk" }),
+    loadProfiles: async () => [{ name: "Implement", roleKey: "implement", provider: "claude", model: "claude-sonnet-4-6" }],
+    resolveProfile: async () => ({ profile: { name: "Implement", roleKey: "implement" }, spawn: { provider: "claude", model: "claude-sonnet-4-6" } }),
+    implementerArms: [],
+    readCaps: () => ({}),
+    writeLog: async () => {},
+    withBackend: async (_opts, fn) => fn({
+      fetchAgents: async () => ({ entries: [{ agent: callerRec }] }),
+      listAgents: async () => [callerRec],
+      createAgent: async (req) => {
+        calls.push(req);
+        return { agent: { id: `rn-do${String(calls.length).padStart(7, "0")}`, title: req.title, labels: req.labels, provider: req.provider, model: req.model } };
+      },
+    }),
+  };
+
+  // Missing doing: spawns and warns without refusing.
+  const noDoing = await VS_TOOLS.spawn_worker.run(ctx, {
+    title: "Desk1 · scroll",
+    profile: "Implement",
+    prompt: "Do it",
+    cwd: home,
+    labels: { job: "scroll", feature: "Floor scrolling" },
+  });
+  assert.ok(noDoing.id, "must still spawn without doing");
+  assert.match(noDoing.warning ?? "", /labels\.doing/);
+  assert.equal(calls.at(-1).labels.doing, undefined);
+
+  // Whitespace-only doing: treated as missing, spawns and warns.
+  const blankDoing = await VS_TOOLS.spawn_worker.run(ctx, {
+    title: "Desk2 · scroll",
+    profile: "Implement",
+    prompt: "Do it",
+    cwd: home,
+    labels: { job: "scroll", feature: "Floor scrolling", doing: "   \n\t  " },
+  });
+  assert.ok(blankDoing.id);
+  assert.match(blankDoing.warning ?? "", /labels\.doing/);
+  assert.equal(calls.at(-1).labels.doing, undefined);
+
+  // Trimmed & whitespace collapsed: kept with no warning.
+  const trimmed = await VS_TOOLS.spawn_worker.run(ctx, {
+    title: "Desk3 · scroll",
+    profile: "Implement",
+    prompt: "Do it",
+    cwd: home,
+    labels: {
+      job: "scroll",
+      feature: "Floor scrolling",
+      doing: "  Fixing the Floor lists\n   so every card\tcan be reached.  Next it takes shots.  ",
+    },
+  });
+  assert.ok(trimmed.id);
+  assert.equal(trimmed.warning, undefined);
+  assert.equal(calls.at(-1).labels.doing, "Fixing the Floor lists so every card can be reached. Next it takes shots.");
+
+  // Cut at 240 chars on a word boundary.
+  const longText = "Checking " + "scrollbar behavior across themes and zoom levels ".repeat(8);
+  const longRes = await VS_TOOLS.spawn_worker.run(ctx, {
+    title: "Desk4 · scroll",
+    profile: "Implement",
+    prompt: "Do it",
+    cwd: home,
+    labels: { job: "scroll", feature: "Floor scrolling", doing: longText },
+  });
+  assert.ok(longRes.id);
+  assert.equal(longRes.warning, undefined);
+  const saved = calls.at(-1).labels.doing;
+  assert.ok(saved.length <= 240, `expected <= 240 chars, got ${saved.length}: ${saved}`);
+  assert.ok(longText.startsWith(saved), "cut must be a clean prefix");
+  assert.ok(/\s/.test(longText[saved.length]), `must cut on a word boundary, next char was ${JSON.stringify(longText[saved.length])}`);
+  assert.ok(!/\s$/.test(saved), "cut must not leave trailing whitespace");
 });
 
 // ---------------------------------------------------------------------------
@@ -408,7 +498,7 @@ test("Solid158 L3: vs spawn --feature forwards labels.feature to spawn_worker", 
     _: [],
   }, ctx);
   assert.equal(received?.labels?.feature, "Timeline titles");
-  assert.equal(res.warning, undefined);
+  assert.doesNotMatch(res.warning ?? "", /labels\.feature/);
 });
 
 // ---------------------------------------------------------------------------
