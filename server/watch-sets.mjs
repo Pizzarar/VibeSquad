@@ -596,12 +596,29 @@ export function classifyItem(item, set, ctx) {
   }
 
   if (item.kind === "suite") {
-    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that started after registration counts.
-    // A partial run (e.g. a queued 17-test run that overwrote the last-run record) is ignored: never done, never green.
+    // Only a FULL run (no file args; W3's `full: true`, a missing field is not full) that finished or died after registration
+    // counts, whenever it started (idea-1402: armed just after the run began). The one record newerSuite picks, whatever its outcome, is
+    // judged (idea-3088: last.json's `lastFull` keeps the last full result readable behind a partial record).
+    // A partial run is ignored: never done, never green.
     const anyRun = ANY_SUITE.has(item.ref.toLowerCase());
-    const ours = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && timeOf(x.startedAt) >= created;
-    const rec = ctx.suite?.result;
-    if (ours(rec)) {
+    const mine = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true;
+    const sameRun = (a, b) => a.pid === b.pid && a.startedAt === b.startedAt;
+    // The one record newerSuite picked, if it is full, else the full run it carries as `lastFull` (idea-3088). A finished one counts
+    // if it finished after arming; a died one if its run started after arming or is the run this item already tracks.
+    const last = ctx.suite?.result;
+    const full = last?.full === true ? last : last?.lastFull;
+    const cand = mine(full) ? full : null;
+    // The run this item tracks (item.tracked, stored when a live full lock of ours was seen; survives a queued phase and a restart).
+    const isTracked = (x) => Boolean(item.tracked) && sameRun(item.tracked, x);
+    const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || isTracked(cand) : timeOf(cand.finishedAt) >= created);
+    // A saved verdict is replaced only by a run that started strictly later (never by a record of the same or an older run).
+    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
+    const rec = counts && replaces ? cand : null;
+    // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
+    // already published its record.
+    const lock = ctx.suite?.lock;
+    const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || isTracked(lock) || ctx.alive(Number(lock.pid))) ? lock : null;
+    if (rec) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
@@ -611,11 +628,12 @@ export function classifyItem(item, set, ctx) {
     }
     // A full run's verdict already seen stays put when a later partial run overwrites the record (only a new full run replaces it).
     if (item.run) return { phase: item.phase, state: item.state, ...(item.reason ? { reason: item.reason } : {}), report: item.report };
-    const lock = ctx.suite?.lock;
-    if (ours(lock)) {
-      if (!ctx.alive(Number(lock.pid))) return { phase: "running", state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
+    if (liveLock) {
+      const lock = liveLock;
+      const tracked = { pid: lock.pid, startedAt: lock.startedAt };
+      if (!ctx.alive(Number(lock.pid))) return { phase: "running", tracked, state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
       const lockAt = timeOf(lock.startedAt);
-      return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, state: "waiting" };
+      return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, tracked, state: "waiting" };
     }
     const ps = since("queued");
     return t - ps > stallMs ? { phase: "queued", state: "stalled", reason: "not-started" } : { phase: "queued", state: "waiting" };
@@ -1044,6 +1062,7 @@ export function stepSet(set, ctx) {
     if (c.report !== undefined && c.report !== item.report) item.report = c.report;
     if (c.verdictLine !== undefined) item.verdictLine = c.verdictLine;
     if (c.final && c.final !== item.final) item.final = c.final;
+    if (c.tracked) item.tracked = c.tracked;
     if (c.run && JSON.stringify(c.run) !== JSON.stringify(item.run)) item.run = c.run;
   }
   set.pings ??= [];
@@ -1468,7 +1487,9 @@ export function createWatchEngine({
   /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
   function readSuite(dir) {
     if (checkTestLockDir(dir)) return {};
-    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
+    // Lock first, then the record: a finish or a death writes the record before it removes the lock, so a lock seen gone comes with its record.
+    const lock = readJson(path.join(dir, SUITE_LOCK_FILE));
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock };
   }
 
   function readRestarts() {
