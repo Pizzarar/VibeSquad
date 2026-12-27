@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
-import { argvRuleRefusal, hookRuleRefusal, shellCommandRefusal } from "../runner/rule-gates.mjs";
+import { hookRuleRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-dirguard-"));
@@ -161,12 +161,13 @@ test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mkt
   if (process.platform !== "win32") {
     assert.match(check("mktemp -d", { TMPDIR: "" }) ?? "", /vs dir-guard: refused/);
   }
-  // shellCommandRefusal and argvRuleRefusal enforce mktemp -d parity
-  assert.match(shellCommandRefusal("mktemp -d /tmp/sh-gate.XXXXXX", { worker: true, cwd: repo, env: mkEnv({ TMPDIR: badTmp }) }) ?? "", /vs dir-guard: refused/);
-  assert.equal(shellCommandRefusal("mktemp /tmp/sh-gate-file.XXXXXX", { worker: true, cwd: repo, env: mkEnv({ TMPDIR: badTmp }) }), null);
-  assert.match(argvRuleRefusal("mktemp", ["-d", "/tmp/argv.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "worker" }) }) ?? "", /vs dir-guard: refused/);
-  assert.equal(argvRuleRefusal("mktemp", ["/tmp/argv-file.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "worker" }) }), null);
-  assert.equal(argvRuleRefusal("mktemp", ["-d", "/tmp/argv-lead.XXXXXX"], { cwd: repo, env: mkEnv({ TMPDIR: badTmp, VS_ROLE: "lead" }) }), null);
+  // M2: inline TMPDIR= scopes to the command/nested shell, NOT command substitutions in arguments (which evaluate with outer env).
+  if (process.platform !== "win32") {
+    assert.equal(check("TMPDIR=/tmp echo $(mktemp -d)", { TMPDIR: testTmp }), null);
+    assert.match(check('TMPDIR="$VS_TEST_TMPDIR" echo $(mktemp -d)', { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/);
+    assert.equal(check('TMPDIR="$VS_TEST_TMPDIR" bash -c \'mktemp -d\'', { TMPDIR: badTmp }), null);
+    assert.match(check("TMPDIR=/tmp bash -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
+  }
 
   // R0: non-`-d` mktemp single temp files are NOT hard-refused even in /tmp
   for (const cmd of [
@@ -273,7 +274,7 @@ test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp a
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: join(tmp, "agy-ok.txt") } } }, { env: agyWorkerEnv }), null);
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: vsServerJson } } }, { env: agyWorkerEnv })?.decision, "deny");
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "write_file", args: { Path: join(scratchUnit, "agy-ok.md") } } }, { env: agyWorkerEnv }), null);
-  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "run_command", args: { CommandLine: "mktemp -d /tmp/agy-dir.XXXXXX" } } }, { env: agyWorkerEnv })?.decision, "deny");
+  assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "run_command", args: { CommandLine: "mktemp -d /tmp/agy-dir.XXXXXX" } } }, { env: agyWorkerEnv }), null);
   assert.equal(agyHookDecision({ cwd: repo, toolCall: { name: "run_command", args: { CommandLine: "mktemp /tmp/agy-file.XXXXXX" } } }, { env: agyWorkerEnv }), null);
   // End-to-end Claude hook subprocess for Write
   const hook = fileURLToPath(new URL("../runner/drain-hook.mjs", import.meta.url));

@@ -487,13 +487,13 @@ test('non-readOnly ACP Review and UX Review sessions enforce own-session, onceOn
   }
 });
 
-test('idea-2049: ACP worker permission gate enforces mktemp -d (not bare mktemp) and ~/.vibesquad internal-state writes (not ordinary /tmp)', async (t) => {
+test('idea-2049: ACP worker permission gate enforces ~/.vibesquad internal-state writes without hard-refusing execute mktemp -d (R0)', async (t) => {
   const { byId } = await runAcpPermissions(t, {
     provider: 'opencode',
     meta: { role: 'worker' },
     env: { TMPDIR: '/tmp' },
     requests: [
-      // 100: execute mktemp -d /tmp -> denied
+      // 100: execute mktemp -d /tmp -> allowed (R0: no new hard refusal on ACP execute)
       { toolCall: { toolCallId: 't0', kind: 'execute', rawInput: { command: 'mktemp -d /tmp/acp-bad.XXXXXX' } } },
       // 101: execute bare mktemp /tmp -> allowed (R0)
       { toolCall: { toolCallId: 't1', kind: 'execute', rawInput: { command: 'mktemp /tmp/acp-file.XXXXXX' } } },
@@ -507,8 +507,7 @@ test('idea-2049: ACP worker permission gate enforces mktemp -d (not bare mktemp)
       { toolCall: { toolCallId: 't5', kind: 'edit', name: 'write_file', rawInput: { path: '~/.vibesquad/scratch/P/u/note.md' } } },
     ],
   });
-  assert.equal(byId.get(100)?.outcome?.optionId, 'ro');
-  assert.match(byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /vs dir-guard: refused/);
+  assert.equal(byId.get(100)?.outcome?.optionId, 'ao');
   assert.equal(byId.get(101)?.outcome?.optionId, 'ao');
   assert.equal(byId.get(102)?.outcome?.optionId, 'ro');
   assert.match(byId.get(102)?._meta?.['vibesquad/denyReason'] ?? '', /VibeSquad internal state/);

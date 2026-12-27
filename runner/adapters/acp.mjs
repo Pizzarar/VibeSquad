@@ -19,9 +19,8 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { writeGuardRefusal } from '../dir-guard.mjs';
-import { scratchCommandRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -666,9 +665,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
               : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
-                ?? (reviewToolKind(m.params?.toolCall) === 'execute'
-                  ? scratchCommandRefusal(toolCommandText(m.params?.toolCall) ?? '', { cwd, env, powershell: String(m.params?.toolCall?.kind ?? m.params?.toolCall?.tool_name ?? '').toLowerCase() === 'powershell' })
-                  : writeGuardRefusal(m.params?.toolCall, { cwd, env })))
+                ?? writeGuardRefusal(m.params?.toolCall, { cwd, env }))
               : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });

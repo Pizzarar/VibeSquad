@@ -31,6 +31,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard, isWorkerAgent } from './git-guard.mjs';
 import { sourceToolRefusal, workerToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
@@ -61,7 +62,7 @@ export function codexHookDecision(input, { env = process.env, now = Date.now(), 
     const command = codexCommandText(input, warn);
     if (!command?.trim()) return null;
     why = acpGateRefusal(command, { env, now, cwd: input.tool_input?.workdir || input.cwd });
-  } else if (isWorkerAgent({}, env)) why = workerToolRefusal(input, input.cwd, env);
+  } else if (isWorkerAgent({}, env)) why = workerToolRefusal(input, input.cwd, env) ?? writeGuardRefusal(input, { cwd: input.cwd || process.cwd(), env });
   else if (usesSourceGuard({}, env)) why = sourceToolRefusal(input, input.cwd, env);
   if (!why) return null;
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };

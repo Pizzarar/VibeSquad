@@ -339,6 +339,25 @@ test("adapter startup canary queries the installed hook and refuses to open a se
   }
 });
 
+test("idea-2049: worker native write/edit hooks refuse ~/.vibesquad internal state and allow ordinary/managed paths", () => {
+  const vsDir = join(base.HOME, ".vibesquad");
+  mkdirSync(vsDir, { recursive: true });
+  const vsState = join(vsDir, "server.json");
+  const scratchNote = join(vsDir, "scratch", "P", "u", "note.md");
+  const workerEnv = { ...base, VS_ROLE: "worker" };
+  const leadEnv = { ...base, VS_ROLE: "lead" };
+  const edit = (tool_name, tool_input, env = workerEnv) =>
+    codexHookDecision({ cwd: root, tool_name, tool_input }, { env });
+
+  assert.match(edit("Write", { file_path: vsState })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.match(edit("edit_file", { path: "~/.vibesquad/runner/runner.json" })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.match(edit("apply_patch", { patch: "*** Begin Patch\n*** Update File: ~/.vibesquad/server.json\n@@\n*** End Patch" })?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+
+  assert.equal(edit("Write", { file_path: "/tmp/codex-ordinary.txt" }), null);
+  assert.equal(edit("Write", { file_path: scratchNote }), null);
+  assert.equal(edit("Write", { file_path: vsState }, leadEnv), null);
+});
+
 test("isolated trust probe rejects and cleans up when spawn emits error without close", { timeout: 2_000 }, async () => {
   const spawnError = new Error("spawn codex ENOENT");
   spawnError.code = "ENOENT";

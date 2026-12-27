@@ -242,7 +242,7 @@ test("agy hook contract: missing Node exits 127 with no decision on stdout", { s
   assert.match(r.stderr, /not found|No such file/);
 });
 
-test("idea-2049: agy command hook enforces mktemp -d (not bare mktemp) and edit hook enforces ~/.vibesquad state boundary", { skip: !posix }, () => {
+test("idea-2049: agy command hook does not hard-refuse mktemp -d (R0); edit hook enforces ~/.vibesquad state boundary", { skip: !posix }, () => {
   closeDrain();
   const vsDir = join(base.HOME, ".vibesquad");
   mkdirSync(vsDir, { recursive: true });
@@ -251,8 +251,8 @@ test("idea-2049: agy command hook enforces mktemp -d (not bare mktemp) and edit 
   const safeTmp = join(base.HOME, ".cache", "vs-test-tmp", "agy-2049");
   const workerEnv = { ...envFor("worker", { withDrain: false }), TMPDIR: "/tmp", VS_TEST_TMPDIR: safeTmp };
 
-  assert.match(agyHookDecision(payload("mktemp -d /tmp/agy-bad.XXXXXX"), { env: workerEnv })?.reason ?? "", /vs dir-guard: refused/);
-  assert.match(agyHookDecision(task("send_input", "mktemp -d /tmp/agy-in.XXXXXX\n"), { env: workerEnv })?.reason ?? "", /vs dir-guard: refused/);
+  assert.equal(agyHookDecision(payload("mktemp -d /tmp/agy-bad.XXXXXX"), { env: workerEnv }), null);
+  assert.equal(agyHookDecision(task("send_input", "mktemp -d /tmp/agy-in.XXXXXX\n"), { env: workerEnv }), null);
   assert.equal(agyHookDecision(payload("mktemp /tmp/agy-file.XXXXXX"), { env: workerEnv }), null);
   assert.equal(agyHookDecision(payload(`TMPDIR="${safeTmp}" bash -c 'mktemp -d'`), { env: workerEnv }), null);
   assert.equal(agyHookDecision(payload("mktemp -d /tmp/agy-lead.XXXXXX"), { env: envFor("lead", { withDrain: false }) }), null);

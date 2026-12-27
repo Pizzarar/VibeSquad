@@ -156,7 +156,7 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
     }
     if (dir) {
       for (const w of ws) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1 }));
+        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env, depth: depth + 1 }));
       }
     }
     const name = ws.length ? path.basename(ws[0].text).toLowerCase().replace(/\.exe$/, '') : '';

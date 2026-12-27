@@ -127,10 +127,12 @@ test("parity: the shell gate and the Claude hook share one check (rule-gates.mjs
   assert.equal(shellCommandRefusal("x &", { drain: { ...drain, until: Date.now() - 1 } }), null, "an expired drain allows");
 });
 
-test("idea-2049: ACP shell gate refuses worker mktemp -d outside managed roots and allows bare mktemp / managed TMPDIR", { skip: !posix }, async () => {
+test("idea-2049: ACP shell gate does not add hard refusal for worker mkdir / mktemp -d (R0)", { skip: !posix }, async () => {
   closeDrain();
   const safeTmp = join(base.HOME, ".cache", "vs-test-tmp", "acp-2049");
-  await refused("mktemp -d /tmp/vs-acp-dir.XXXXXX", /vs dir-guard: refused/);
+  await allowed("mktemp -d -u /tmp/vs-acp-dir.XXXXXX >/dev/null");
+  assert.equal(shellCommandRefusal("mktemp -d /tmp/vs-acp-dir.XXXXXX", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
+  assert.equal(shellCommandRefusal("mkdir /tmp/vs-acp-dir", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
   assert.equal(shellCommandRefusal("mktemp /tmp/vs-acp-file.XXXXXX", { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
   assert.equal(shellCommandRefusal(`TMPDIR="${safeTmp}" bash -c 'mktemp -d'`, { worker: true, cwd: root, env: { ...base, TMPDIR: "/tmp" } }), null);
 });
