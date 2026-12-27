@@ -404,6 +404,7 @@ test("M1: a failed copy keeps the old runtime and never advances build-stamp.jso
   const { runtime, env } = install(base);
   put(runtime, "server/serve.mjs", "s-live");
   put(runtime, "runner/runner.mjs", "r-live");
+  put(dir, "dist/index.html", "ui"); // the staging guard needs a built index so the copy reaches the injected rename failure
   let n = 0;
   const rename = (a, b) => {
     if (++n === 3) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
@@ -464,7 +465,7 @@ test("L: viteBuild reads output as utf8 and falls back to stdout for the error l
     opts = o;
     throw Object.assign(new Error("Command failed"), { stderr: "", stdout: "vite v6\nerror: Could not resolve ./boring.css\n" });
   };
-  const r = viteBuild("/repo", { exec, exists: () => true });
+  const r = viteBuild(tmp(), { exec, exists: () => true });
   assert.equal(opts.encoding, "utf8");
   assert.equal(r.ok, false);
   assert.match(r.error, /Could not resolve \.\/boring\.css/);

@@ -1,6 +1,8 @@
 node_modules/
 .vite/
 dist/
+.vs-dist-stage-*/
+.vs-dist-old-*/
 dist-remote/
 .dist-build.lock
 src-tauri/target/
