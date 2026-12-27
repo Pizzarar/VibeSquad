@@ -13,7 +13,7 @@
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { depsArgvRefusal } from './deps-guard.mjs';
-import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir } from './dir-guard.mjs';
+import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
@@ -115,9 +115,9 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** R19 for the Claude hook: any mkdir / git clone / cp -r in the command that creates a dir outside the managed roots. */
+/** R19 for the Claude hook: any mkdir / mktemp / git clone / cp -r in the command that creates a dir/temp outside the managed roots. */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
-  if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
+  if (!/\b(mkdir|md|mktemp|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
   const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isWorkerAllowedDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
 }
@@ -127,7 +127,7 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
   const protectedWrite = workerToolRefusal(input, input?.cwd, env);
   if (protectedWrite) return protectedWrite;
   const tool = input?.tool_name;
-  if (tool !== 'Bash' && tool !== 'PowerShell') return null;
+  if (tool !== 'Bash' && tool !== 'PowerShell') return writeGuardRefusal(input, { cwd: input?.cwd || process.cwd(), env });
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') return null;
   return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' }) ?? pollCommandRefusal(command);
