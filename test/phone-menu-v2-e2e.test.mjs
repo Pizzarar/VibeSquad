@@ -637,6 +637,62 @@ test("Home -> Needs you -> Timeline -> Needs you restores Timeline then Home on 
   } finally { await context.close(); }
 });
 
+test("Home -> Needs you -> Timeline -> Back -> Forward restores Timeline and preserves history.state fields (idea-3808 M1)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  try {
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+
+    // Seed an unrelated history.state field on Home and confirm it survives tab stamping.
+    await page.evaluate(() => {
+      history.replaceState({ ...(history.state ?? {}), keepMe: "home-entry" }, "", location.href);
+    });
+
+    // 1. Home -> Needs you.
+    await page.locator("#shell-v2-phone-tab-needs").tap();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+
+    // 2. Needs you -> Timeline (plain tab switch leaving Decide).
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-timeline")?.getAttribute("aria-selected") === "true");
+    await page.waitForFunction(() => !new URLSearchParams(location.search).has("view"));
+    const timelineState = await page.evaluate(() => history.state);
+    assert.equal(timelineState?.phoneTab?.utility, "Timeline");
+
+    // 3. Back -> Needs you.
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+
+    // 4. Forward -> Timeline (must NOT fall back to Chat).
+    await page.goForward();
+    await page.waitForFunction(() => !new URLSearchParams(location.search).has("view"));
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-timeline")?.getAttribute("aria-selected") === "true");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "false");
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "false");
+
+    // 5. Back -> Needs you -> Back -> Home, keeping seeded history.state field.
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs")?.getAttribute("aria-selected") === "true");
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-home")?.getAttribute("aria-selected") === "true");
+    await page.getByTestId("phone-home").waitFor();
+    const homeState = await page.evaluate(() => history.state);
+    assert.equal(homeState?.keepMe, "home-entry");
+    assert.equal(homeState?.phoneTab?.utility, "Home");
+
+    // 6. Plain tab switch on Home -> Try preserves existing history.state fields.
+    await page.locator("#shell-v2-phone-tab-try").tap();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-try")?.getAttribute("aria-selected") === "true");
+    const tryState = await page.evaluate(() => history.state);
+    assert.equal(tryState?.keepMe, "home-entry");
+    assert.equal(tryState?.phoneTab?.utility, "Try");
+  } finally { await context.close(); }
+});
+
 test("CouncilAskModal late prefill does not overwrite a cleared question field (idea-3808 L1)", { timeout: 120_000 }, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const context = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark", hasTouch: true, isMobile: true });

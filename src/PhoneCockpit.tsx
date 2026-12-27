@@ -310,31 +310,45 @@ function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" 
   return { utility: "Home", decide: false };
 }
 
-type PhoneDecideReturn = { utility: "Home" | "Timeline" | "Try" | null; surface: Exclude<PhoneSurface, "decide"> };
+export type PhoneTabSurface = "overlord" | "riffbot" | "bugs" | "decide";
+export type PhoneTabState = { utility: "Home" | "Timeline" | "Try" | null; surface: PhoneTabSurface };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isPhoneUtilityTab = (v: unknown): v is "Home" | "Timeline" | "Try" => v === "Home" || v === "Timeline" || v === "Try";
-const isPhoneReturnSurface = (v: unknown): v is Exclude<PhoneSurface, "decide"> => v === "overlord" || v === "riffbot" || v === "bugs";
+const isPhoneTabSurface = (v: unknown): v is PhoneTabSurface => v === "overlord" || v === "riffbot" || v === "bugs" || v === "decide";
+const normalizePhoneTabSurface = (s: PhoneSurface): PhoneTabSurface =>
+  s === "decide" ? "decide" : (s === "riffbot" || s === "bugs" ? s : "overlord");
+const normalizePhoneReturnSurface = (s: PhoneSurface): Exclude<PhoneTabSurface, "decide"> =>
+  s === "riffbot" || s === "bugs" ? s : "overlord";
+
+let activePhoneHistoryTab: PhoneTabState | undefined;
+/** Live phone tab for App's URL-sync effect (published from PhoneCockpit's child effect in the same commit). */
+export function getPhoneHistoryTab(): PhoneTabState | undefined {
+  return activePhoneHistoryTab;
+}
+
+export function withPhoneTab(state: unknown, tab: PhoneTabState): Record<string, unknown> {
+  const base = isRecord(state) ? state : {};
+  return { ...base, phoneTab: tab };
+}
 
 function isDecideSearch(search: string): boolean {
   const params = new URLSearchParams(search);
   return params.get("view") === "decisions" || params.get("focus") === "needs-you";
 }
 
-function readPhoneDecideReturn(state: unknown): PhoneDecideReturn {
-  const raw = isRecord(state) ? state.phoneDecideReturn : null;
-  if (!isRecord(raw)) return { utility: null, surface: "overlord" };
+function readPhoneTab(state: unknown): PhoneTabState | null {
+  const raw = isRecord(state) ? state.phoneTab : null;
+  if (!isRecord(raw)) return null;
   return {
     utility: isPhoneUtilityTab(raw.utility) ? raw.utility : null,
-    surface: isPhoneReturnSurface(raw.surface) ? raw.surface : "overlord",
+    surface: isPhoneTabSurface(raw.surface) ? raw.surface : "overlord",
   };
 }
 
-function stampPhoneDecideReturn(prev: PhoneDecideReturn): void {
+function stampPhoneTab(tab: PhoneTabState): void {
   if (typeof history === "undefined" || typeof location === "undefined") return;
-  if (isDecideSearch(location.search)) return;
-  const base = isRecord(history.state) ? history.state : {};
-  history.replaceState({ ...base, phoneDecideReturn: prev }, "", location.href);
+  history.replaceState(withPhoneTab(history.state, tab), "", location.href);
 }
 
 export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, overlordError, onSettings }: Props) {
@@ -354,15 +368,23 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const utilityTabRef = useRef<"Home" | "Timeline" | "Try" | null>(utilityTab);
   utilityTabRef.current = utilityTab;
   const surfaceRef = useRef<PhoneSurface>("overlord");
+  const lastNonDecideSurfaceRef = useRef<Exclude<PhoneTabSurface, "decide">>("overlord");
+  const currentPhoneHistoryTabRef = useRef<PhoneTabState>({ utility: utilityTab, surface: "overlord" });
+  const workerAgentIdRef0 = useRef<string | null>(null);
   const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
-  const pick = useCallback((s: PhoneSurface) => {
-    if (shellV2 && s === "decide" && (utilityTabRef.current !== null || surfaceRef.current !== "decide")) {
-      stampPhoneDecideReturn({
-        utility: utilityTabRef.current,
-        surface: surfaceRef.current === "decide" ? "overlord" : surfaceRef.current,
-      });
+  const pick = useCallback((s: PhoneSurface, stampTarget = false) => {
+    if (shellV2 && typeof location !== "undefined" && !isDecideSearch(location.search)) {
+      if (s === "decide") {
+        if (utilityTabRef.current !== null || surfaceRef.current !== "decide") {
+          stampPhoneTab(currentPhoneHistoryTabRef.current);
+        }
+      } else if (stampTarget && !workerAgentIdRef0.current) {
+        stampPhoneTab({ utility: null, surface: normalizePhoneTabSurface(s) });
+      } else if (typeof history !== "undefined" && !readPhoneTab(history.state)) {
+        stampPhoneTab(currentPhoneHistoryTabRef.current);
+      }
     }
     setUtilityTab(null);
     setPendingTryItem(null);
@@ -388,7 +410,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             params.set("view", "decisions");
             const qs = params.toString();
             const base = withoutPhoneLayers(history.state);
-            history.pushState(base, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+            history.pushState(withPhoneTab(base, { utility: null, surface: "decide" }), "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
           }
         }
         setAttentionAgentId(undefined);
@@ -436,6 +458,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     return defaultSurface(needsYou);
   });
   surfaceRef.current = surface;
+  if (surface !== "decide") lastNonDecideSurfaceRef.current = normalizePhoneReturnSurface(surface);
   const prevShellV2 = useRef(shellV2);
   useEffect(() => {
     if (shellV2 && !prevShellV2.current && (surface === "riffbot" || surface === "bugs")) {
@@ -448,6 +471,22 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     if (typeof location === "undefined") return null;
     return new URLSearchParams(location.search).get("agent")?.trim() || null;
   });
+  workerAgentIdRef0.current = workerAgentId;
+  const currentPhoneHistoryTab: PhoneTabState =
+    utilityTab !== null
+      ? { utility: utilityTab, surface: lastNonDecideSurfaceRef.current }
+      : workerAgentId
+        ? { utility: null, surface: lastNonDecideSurfaceRef.current }
+        : { utility: null, surface: normalizePhoneTabSurface(surface) };
+  currentPhoneHistoryTabRef.current = currentPhoneHistoryTab;
+  useEffect(() => {
+    if (!shellV2) {
+      activePhoneHistoryTab = undefined;
+      return;
+    }
+    activePhoneHistoryTab = currentPhoneHistoryTab;
+  }, [shellV2, currentPhoneHistoryTab.utility, currentPhoneHistoryTab.surface]);
+  useEffect(() => () => { activePhoneHistoryTab = undefined; }, []);
   const [workerTeamParam, setWorkerTeamParam] = useState<string | null>(() => {
     if (typeof location === "undefined") return null;
     return new URLSearchParams(location.search).get("team")?.trim() || null;
@@ -714,6 +753,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       const nextAgent = params.get("agent")?.trim() || null;
       const nextTeam = params.get("team")?.trim() || null;
       const urlDecide = params.get("view") === "decisions" || params.get("focus") === "needs-you";
+      const poppedTab = readPhoneTab(e.state ?? history.state);
       setFinishedWorkerNote(null);
       if (nextAgent) {
         const changed = nextAgent !== workerAgentIdRef.current || nextTeam !== workerTeamParamRef.current;
@@ -732,12 +772,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setWorkerTeamParam(null);
         setBoringShownAgent(null);
         setWorkerFromDecide(false);
-        setUtilityTab(null);
         if (toDecide) {
+          setUtilityTab(null);
           setSurface("decide");
           writeSavedPhoneTab("Needs");
+        } else if (poppedTab?.utility) {
+          setUtilityTab(poppedTab.utility);
+          setSurface(poppedTab.surface === "decide" ? "overlord" : poppedTab.surface);
+          writeSavedPhoneTab(poppedTab.utility);
         } else {
-          setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+          setUtilityTab(null);
+          setSurface(poppedTab && poppedTab.surface !== "decide" ? poppedTab.surface : (surfaceRef.current === "decide" ? "overlord" : surfaceRef.current));
           writeSavedPhoneTab("Chat");
         }
         pendingPopFocusRef.current = toDecide ? "decide" : "chat";
@@ -750,16 +795,21 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           pendingPopFocusRef.current = "decide";
           setPopFocusSeq((n) => n + 1);
         }
-      } else if (utilityTabRef.current === null && surfaceRef.current === "decide") {
-        const prev = readPhoneDecideReturn(e.state ?? history.state);
-        if (prev.utility) {
-          setUtilityTab(prev.utility);
-          setSurface(prev.surface);
-          writeSavedPhoneTab(prev.utility);
-        } else {
-          setSurface(prev.surface);
-          writeSavedPhoneTab("Chat");
+      } else if (poppedTab) {
+        const nextUtility = poppedTab.utility;
+        const nextSurface: PhoneSurface = nextUtility
+          ? (poppedTab.surface === "decide" ? "overlord" : poppedTab.surface)
+          : poppedTab.surface;
+        if (utilityTabRef.current !== nextUtility || surfaceRef.current !== nextSurface) {
+          setUtilityTab(nextUtility);
+          setSurface(nextSurface);
+          writeSavedPhoneTab(nextUtility ?? (nextSurface === "decide" ? "Needs" : "Chat"));
+          pendingPopFocusRef.current = nextSurface === "decide" ? "decide" : "chat";
+          setPopFocusSeq((n) => n + 1);
         }
+      } else if (utilityTabRef.current === null && surfaceRef.current === "decide") {
+        setSurface("overlord");
+        writeSavedPhoneTab("Chat");
         pendingPopFocusRef.current = "chat";
         setPopFocusSeq((n) => n + 1);
       }
@@ -834,7 +884,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       else params.delete("view");
       if (targetId) params.set("team", targetId);
       const qs = params.toString();
-      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      const nextTab: PhoneTabState = stationFallback.target === "Try" || stationFallback.target === "Home"
+        ? { utility: stationFallback.target, surface: lastNonDecideSurfaceRef.current }
+        : stationFallback.target === "Decide"
+          ? { utility: null, surface: "decide" }
+          : { utility: null, surface: "overlord" };
+      history.replaceState(withPhoneTab(history.state, nextTab), "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
     }
     setBoringShownAgent(null);
     setWorkerAgentId(null);
@@ -873,7 +928,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       params.delete("view");
       params.set("team", targetId);
       const qs = params.toString();
-      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      history.replaceState(withPhoneTab(history.state, { utility: null, surface: "overlord" }), "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
     }
     setBoringShownAgent(null);
     setWorkerAgentId(null);
@@ -902,13 +957,16 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setWorkerTeamParam(teamId);
       setBoringShownAgent(agentId);
       if (typeof history !== "undefined" && typeof location !== "undefined") {
+        if (!isDecideSearch(location.search) && !workerAgentId && !readPhoneTab(history.state)) {
+          stampPhoneTab(currentPhoneHistoryTabRef.current);
+        }
         const params = new URLSearchParams(location.search);
         params.set("team", teamId);
         params.set("agent", agentId);
         params.delete("view");
         const next = `${location.pathname}?${params.toString()}${location.hash}`;
         const base = withoutPhoneLayers(history.state) ?? {};
-        history.pushState({ ...base, phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+        history.pushState(withPhoneTab({ ...base, phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, { utility: null, surface: lastNonDecideSurfaceRef.current }), "", next);
       }
       if (view?.team.id !== teamId) onSquad(teamId);
       setSurface((cur) => (cur === "decide" ? "overlord" : cur));
@@ -946,7 +1004,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       params.delete("agent");
       if (backToDecide) params.set("view", "decisions");
       const qs = params.toString();
-      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      const nextTab: PhoneTabState = backToDecide
+        ? { utility: null, surface: "decide" }
+        : { utility: null, surface: "overlord" };
+      history.replaceState(withPhoneTab(history.state, nextTab), "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
     }
     setSurface(backToDecide ? "decide" : "overlord");
   };
@@ -1183,8 +1244,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const pickShellTab = (next: ShellV2PhoneTab) => {
     setAttentionAgentId(undefined);
     if (next === "Needs") pick("decide");
-    else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown);
+    else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown, true);
     else {
+      if (shellV2 && typeof location !== "undefined" && !isDecideSearch(location.search) && !workerAgentId) {
+        stampPhoneTab({ utility: next, surface: lastNonDecideSurfaceRef.current });
+      }
       setWorkerAgentId(null);
       setWorkerFromDecide(false);
       setFinishedWorkerNote(null);
@@ -1679,7 +1743,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
-          {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
+          {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot", true)}>RiffBot</button>}
           {shellV2 && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => openPhoneCouncil(zones.riffbot.member!.agent.id, view?.team.id ?? "")}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
             const next = shellV2 ? "classic" : "v2";
@@ -1939,6 +2003,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               onOpenProject={id => { onSquad(id); pick("overlord"); }}
               onOpenNeeds={projectId => { if (projectId) onSquad(projectId); pick("decide"); }}
               onOpenTryItem={(projectId, itemKey) => {
+                if (shellV2 && typeof location !== "undefined" && !isDecideSearch(location.search) && !workerAgentId) {
+                  if (projectId === view?.team.id) {
+                    stampPhoneTab({ utility: "Try", surface: lastNonDecideSurfaceRef.current });
+                  } else if (typeof history !== "undefined" && !readPhoneTab(history.state)) {
+                    stampPhoneTab(currentPhoneHistoryTabRef.current);
+                  }
+                }
                 onSquad(projectId);
                 setPendingTryItem({ projectId, key: itemKey });
                 setWorkerAgentId(null);
@@ -1951,6 +2022,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setSquadMenu(false);
               }}
               onOpenTryTab={() => {
+                if (shellV2 && typeof location !== "undefined" && !isDecideSearch(location.search) && !workerAgentId) {
+                  stampPhoneTab({ utility: "Try", surface: lastNonDecideSurfaceRef.current });
+                }
                 setPendingTryItem(null);
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
