@@ -518,12 +518,56 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
   });
 
-  test("8100 cap: an oversized program line is refused before ssh or a card", async () => {
+  test("8100 cap: an oversized program line is refused before ssh or a card and emits invalid-request without command text", async () => {
     const h = harness();
-    const code = await runRemote(gui("--", "app.exe", "x".repeat(MAX_WIN_CMD_LEN)), h.deps);
+    const secretPayload = "secretcmdpayload";
+    const code = await runRemote(gui("--", "app.exe", secretPayload + "x".repeat(MAX_WIN_CMD_LEN)), h.deps);
     assert.equal(code, 1);
     assert.equal(h.steps.length + h.posts.length, 0);
     assert.match(h.stderr.text, /exceeds the 8100-char limit/);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=invalid-request"]);
+    assert.doesNotMatch(h.metrics[0], /app\.exe|secretcmdpayload|xxxx/);
+  });
+
+  test("idea-4050 M2: all early validation exits emit invalid-request once (host=unknown before host validation)", async () => {
+    // Missing/blank program -> host=unknown, exit 1
+    const hMissing = harness();
+    assert.equal(await runRemote({ ...gui("--", "notepad.exe"), argv: [] }, hMissing.deps), 1);
+    assert.deepEqual(hMissing.metrics, ["remote: host=unknown mode=gui outcome=invalid-request"]);
+
+    // Blank program in dry-run -> host=unknown, mode=gui-dry, exit 1
+    const hBlankDry = harness();
+    assert.equal(await runRemote({ ...gui("--gui-dry-run", "--", "notepad.exe"), argv: ["   "] }, hBlankDry.deps), 1);
+    assert.deepEqual(hBlankDry.metrics, ["remote: host=unknown mode=gui-dry outcome=invalid-request"]);
+
+    // Invalid/unknown host -> host=unknown, never echoes raw host input
+    const badHost = "bad host secret-token-999";
+    const hBadHost = harness();
+    await assert.rejects(() => runRemote({ ...gui("--", "notepad.exe"), host: badHost }, hBadHost.deps), /invalid remote host/);
+    assert.deepEqual(hBadHost.metrics, ["remote: host=unknown mode=gui outcome=invalid-request"]);
+    assert.doesNotMatch(hBadHost.metrics[0], /bad|secret-token-999/);
+
+    const hUnknownHost = harness();
+    await assert.rejects(() => runRemote({ ...gui("--", "notepad.exe"), host: "nopebox" }, hUnknownHost.deps), /unknown remote host/);
+    assert.deepEqual(hUnknownHost.metrics, ["remote: host=unknown mode=gui outcome=invalid-request"]);
+    assert.doesNotMatch(hUnknownHost.metrics[0], /nopebox/);
+
+    // screenshot > timeout -> validated host, exit 1
+    const hShot = harness();
+    assert.equal(await runRemote(gui("--timeout", "5", "--screenshot", "10", "--", "notepad.exe"), hShot.deps), 1);
+    assert.deepEqual(hShot.metrics, ["remote: host=winbox mode=gui outcome=invalid-request"]);
+
+    // Missing agent identity -> validated host, exit 1
+    const hNoAgent = harness();
+    delete hNoAgent.deps.env.VS_AGENT_ID;
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hNoAgent.deps), 1);
+    assert.deepEqual(hNoAgent.metrics, ["remote: host=winbox mode=gui outcome=invalid-request"]);
+
+    // Missing guiApi -> validated host, exit 1
+    const hNoApi = harness();
+    hNoApi.deps.guiDeps.guiApi = undefined;
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hNoApi.deps), 1);
+    assert.deepEqual(hNoApi.metrics, ["remote: host=winbox mode=gui outcome=invalid-request"]);
   });
 
   test("approval comes before the host lock; a busy host after approval cancels the approval and removes staged folder (exit 75)", async () => {

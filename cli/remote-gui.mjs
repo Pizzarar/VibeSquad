@@ -347,9 +347,16 @@ export async function runRemoteGui(
   const argv = Array.isArray(opts.argv) ? opts.argv.map(String) : [];
   if (!argv.length || !argv[0].trim()) {
     stderr.write("vs remote --gui: missing <program> after --\n");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
-  const hostCfg = resolveHost(opts.host, { env, configPath });
+  let hostCfg;
+  try {
+    hostCfg = resolveHost(opts.host, { env, configPath });
+  } catch (e) {
+    await emitMetricOnce("invalid-request");
+    throw e;
+  }
   metricHost = hostCfg.name;
   const agentId = String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
   const timeoutSec = Number(opts.timeoutSec);
@@ -361,19 +368,23 @@ export async function runRemoteGui(
 
   if (screenshotSec > timeoutSec) {
     say(`--screenshot ${screenshotSec} is after --timeout ${timeoutSec}`);
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   // The 8100 cap (Windows cmd.exe line limit, as for headless calls): the program line and every remote step.
   if (cmdLine.length > MAX_WIN_CMD_LEN) {
     say(`program command line is ${cmdLine.length} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   if (!dryRun && !agentId) {
     say("needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN): the owner's approval card is attributed to the calling agent");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   if (!dryRun && !guiApi) {
     say("no VS server client for the approval card");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
 
