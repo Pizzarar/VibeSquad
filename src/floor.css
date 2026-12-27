@@ -2691,63 +2691,6 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   }
 }
 
-/* Short desktop window: release nested box scrollers so .floor-body is the only scroller. */
-/* Keep 520px height using nested scroll per floor-view-browser's 1280x520 contract. */
-@media (max-height: 519px) {
-  @container floor-win (min-width: 761px) {
-    .floor-map {
-      flex: 0 0 auto;
-      max-height: none;
-      overflow: visible;
-    }
-    .floor-map-scroll {
-      flex: 0 0 auto;
-      overflow: visible;
-    }
-    .floor-live-group {
-      position: static;
-    }
-    .floor-work,
-    .floor-work.is-quiet,
-    .floor-work.is-solo-work {
-      flex: 0 0 auto;
-      height: auto;
-      overflow: visible;
-    }
-    .floor-work-col {
-      height: auto;
-      overflow: visible;
-    }
-    .floor-moving,
-    .floor-moving.is-solo-left-share,
-    .floor-next,
-    .floor-next.is-quiet-full,
-    .floor-done {
-      flex: 0 0 auto !important;
-      max-height: none !important;
-      overflow: visible;
-    }
-    .floor-scroll-box-wrap {
-      flex: 0 0 auto;
-    }
-    .floor-stations-box,
-    .floor-next-box,
-    .floor-done-box {
-      flex: 0 0 auto;
-      max-height: none;
-      overflow: visible;
-    }
-    .floor-scroll-box-wrap.has-more-cue > .floor-stations-box,
-    .floor-scroll-box-wrap.has-more-cue > .floor-next-box,
-    .floor-scroll-box-wrap.has-more-cue > .floor-done-box {
-      border-bottom: 2px solid var(--fl-line);
-    }
-    .floor-scroll-more-cue {
-      display: none;
-    }
-  }
-}
-
 /* =========================
    4K / LARGE DESKTOP POLISH
    ========================= */
@@ -2784,6 +2727,78 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-hb span:nth-child(4) { height: 11px; }
   .floor-more-btn { height: 32px; }
   .floor-scroll-more-cue { height: 26px; }
+}
+
+/* Short window (all widths): release nested box scrollers so .floor-body is the only scroller. */
+/* Placed after narrow and 4K rules so no height cap or nested overflow comes back. */
+/* Keep 520px height using nested scroll per floor-view-browser's 1280x520 contract. */
+@media (max-height: 519px) {
+  .floor-body {
+    scroll-padding-bottom: 6px;
+  }
+  .floor-map {
+    flex: 0 0 auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .floor-map-scroll {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  .floor-live-group {
+    position: static;
+  }
+  .floor-live-group.is-cue-only,
+  .floor-map-more-cue {
+    display: none;
+  }
+  .floor-work,
+  .floor-work.is-quiet,
+  .floor-work.is-solo-work {
+    flex: 0 0 auto;
+    height: auto;
+    overflow: visible;
+    padding-bottom: 0;
+    scroll-padding-bottom: 0;
+  }
+  .floor-work.has-below-cue {
+    border-bottom: none;
+  }
+  .floor-below-cue {
+    display: none;
+  }
+  .floor-work-col {
+    height: auto;
+    overflow: visible;
+  }
+  /* !important overrides inline maxHeight/flexShrink applied by FloorView.tsx right-column sharing. */
+  .floor-moving,
+  .floor-moving.is-solo-left-share,
+  .floor-next,
+  .floor-next.is-quiet-full,
+  .floor-done {
+    flex: 0 0 auto !important;
+    max-height: none !important;
+    overflow: visible;
+  }
+  .floor-scroll-box-wrap {
+    flex: 0 0 auto;
+  }
+  .floor-stations-box,
+  .floor-next-box,
+  .floor-done-box {
+    flex: 0 0 auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .floor-scroll-box-wrap.has-more-cue > .floor-stations-box,
+  .floor-scroll-box-wrap.has-more-cue > .floor-next-box,
+  .floor-scroll-box-wrap.has-more-cue > .floor-done-box {
+    border-bottom: 2px solid var(--fl-line);
+  }
+  .floor-scroll-more-cue {
+    display: none;
+  }
 }
 
 /* =========================
