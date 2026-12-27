@@ -198,6 +198,13 @@ test("idea-3478: test harness points NODE_COMPILE_CACHE at one shared dir across
     sharedCompileCacheDir({ NODE_COMPILE_CACHE: custom, TMPDIR: testTmp }, { home: fakeHome, platform: "linux" }),
     null,
   );
+  // NODE_DISABLE_COMPILE_CACHE keeps the cache off.
+  assert.equal(
+    sharedCompileCacheDir({ NODE_DISABLE_COMPILE_CACHE: "1", VS_TEST_TMPDIR: testTmp }, { home: fakeHome, platform: "linux" }),
+    null,
+  );
+  // The shared dir stays outside ~/.vibesquad.
+  assert.ok(!sharedCompileCacheDir({ VS_TEST_TMPDIR: testTmp }, { home: fakeHome, platform: "linux" }).startsWith(join(fakeHome, ".vibesquad")));
   // A NODE_COMPILE_CACHE inside ~/.vibesquad is replaced with the safe shared dir.
   const env = { NODE_COMPILE_CACHE: join(fakeHome, ".vibesquad", "cache"), VS_TEST_TMPDIR: testTmp, TMPDIR: join(testTmp, "vs-t-ccc333") };
   hermeticizeEnv(env, { home: fakeHome, platform: "linux" });
