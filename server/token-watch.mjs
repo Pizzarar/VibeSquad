@@ -151,15 +151,10 @@ export function startTokenWatcher({
   const isLiveBuddy = (a) =>
     Boolean(a && !a.archivedAt && a.status !== "closed" && !a.labels?.["vs.restarted-into"] && effectiveAgentRole(a) === "brainstorm");
 
-  function otherLiveBuddyIn(roster, agent) {
+  function otherLiveBuddyIn(agent) {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     const topic = String(agent.labels?.topic ?? "").trim().toLowerCase();
-    const candidates = new Map(live);
-    for (const item of Array.isArray(roster) ? roster : []) {
-      const a = item?.agent ?? item;
-      if (a?.id) candidates.set(a.id, a);
-    }
-    for (const other of candidates.values()) {
+    for (const other of live.values()) {
       if (!other?.id || other.id === agent.id || !isLiveBuddy(other)) continue;
       const o = resolveTeamAndLane(other, rootDir);
       const oTopic = String(other.labels?.topic ?? "").trim().toLowerCase();
@@ -248,11 +243,6 @@ export function startTokenWatcher({
     // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
     if (isBusyForRestart(agent) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     const isRetry = restartRetried.has(agent.id);
-    let roster = null;
-    if (isRetry && typeof runner.listAgents === "function") {
-      try { roster = await runner.listAgents(); } catch { restartWaiting.delete(agent.id); return; }
-      if (goneOrStopped()) return;
-    }
     const nowSnap = await readFreshAgent(agent.id);
     if (goneOrStopped()) return;
     const current = nowSnap ?? live.get(agent.id) ?? agent;
@@ -260,17 +250,19 @@ export function startTokenWatcher({
     if (isAsleep(current)) { restartWaiting.delete(agent.id); return; }
     if (isBusyForRestart(current) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     const currentUsed = leadUsedTokens(current);
-    if (currentUsed > 0 && currentUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
+    const finalUsed = currentUsed > 0 ? currentUsed : used;
+    const finalCap = getBuddyThresholds(current).restartTokens;
+    if (finalUsed < finalCap) { restartWaiting.delete(agent.id); return; }
     if (isRetry) {
       if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
-      if (otherLiveBuddyIn(roster, current)) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
+      if (otherLiveBuddyIn(current)) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
     }
     restartWaiting.delete(agent.id);
     restarted.add(agent.id);
     let res;
     let err = null;
     try {
-      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: (nowSnap ? currentUsed : 0) > 0 ? currentUsed : used, oldAgent: current });
+      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: finalUsed, oldAgent: current });
     } catch (e) {
       err = e;
     }
