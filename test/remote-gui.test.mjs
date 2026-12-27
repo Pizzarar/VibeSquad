@@ -428,6 +428,75 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=integrity-failed"]);
   });
 
+  test("idea-4050 M2: cleanup/unstage failure never overwrites a primary failure outcome (exit code still 79)", async () => {
+    const h = harness({
+      answers: {
+        launch: { stdout: "VSGUI_HASH_MISMATCH wrapper\n", code: 24 },
+        unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 },
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=integrity-failed"]);
+
+    const hRefused = harness({
+      pollStatuses: ["pending", "denied"],
+      answers: { unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 } },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hRefused.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(hRefused.metrics, ["remote: host=winbox mode=gui outcome=refused"]);
+
+    const hPreflight = harness({
+      answers: {
+        scp: 255,
+        unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 },
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hPreflight.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(hPreflight.metrics, ["remote: host=winbox mode=gui outcome=preflight-failed"]);
+
+    const hFailed = harness({
+      answers: {
+        wait: { stdout: resultLine({ exitCode: 2, timedOut: false, secs: 1 }) },
+        cleanup: { stdout: "VSGUI_TASK_LEFT\n", code: 30 },
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hFailed.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(hFailed.metrics, ["remote: host=winbox mode=gui outcome=failed"]);
+
+    const hTimeout = harness({
+      answers: {
+        wait: { stdout: resultLine({ exitCode: null, timedOut: true, killed: 1, secs: 30 }) },
+        cleanup: { stdout: "VSGUI_TASK_LEFT\n", code: 30 },
+      },
+    });
+    assert.equal(await runRemote(gui("--timeout", "30", "--", "notepad.exe"), hTimeout.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(hTimeout.metrics, ["remote: host=winbox mode=gui outcome=timeout"]);
+
+    const hSession = harness({
+      answers: {
+        query: (n) => (n === 1 ? { stdout: QUERY_ACTIVE } : { stdout: "VSGUI_USER winuser\nNo User exists for *\n" }),
+        unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 },
+      },
+    });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), hSession.deps), EXIT_GUI_CLEANUP);
+    assert.deepEqual(hSession.metrics, ["remote: host=winbox mode=gui outcome=session-unavailable"]);
+
+    const slotPool = await import("../cli/slot-pool.mjs");
+    const { ensureTestLockDir } = await import("../cli/fifo-queue.mjs");
+    const hBusy = harness({
+      answers: { unstage: { stdout: "VSGUI_STAGE_LEFT\n", code: 31 } },
+    });
+    const paths = slotPool.poolPaths("remote-winbox", ensureTestLockDir(hBusy.deps.lockDir));
+    const held = slotPool.tryAcquirePoolSlot(paths, { max: 1, agentId: "other", cmd: "x" });
+    assert.ok(held);
+    try {
+      assert.equal(await runRemote(gui("--wait", "0.05", "--", "notepad.exe"), hBusy.deps), EXIT_GUI_CLEANUP);
+      assert.deepEqual(hBusy.metrics, ["remote: host=winbox mode=gui outcome=busy"]);
+    } finally {
+      slotPool.releasePoolSlot(held);
+    }
+  });
+
   test("idea-3760: dismiss (voided) and post-consume scp failure remove staged folder; spec.json is never written before consume", async () => {
     const hDismiss = harness({ pollStatuses: ["pending", "voided"] });
     assert.equal(await runRemote(gui("--", "notepad.exe", "--secret=nope"), hDismiss.deps), EXIT_GUI_NOT_APPROVED);

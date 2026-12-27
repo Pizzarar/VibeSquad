@@ -772,7 +772,7 @@ export async function runRemoteGui(
       releaseSlot();
       if (!cleanupOk || !unstageOk) {
         if (!threw) code = EXIT_GUI_CLEANUP;
-        if (!state.aborted) state.outcome = "cleanup-failed";
+        if (!state.aborted && state.outcome === "ok") state.outcome = "cleanup-failed";
       }
       await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
     } finally {
