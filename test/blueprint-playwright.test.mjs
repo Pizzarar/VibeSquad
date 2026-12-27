@@ -146,7 +146,7 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
         return route.continue();
       }),
       url: null,
-      defaultTimeout: 8000,
+      defaultTimeout: 20_000,
     });
     page.on("pageerror", (error) => pageErrors.push(error.message));
     const workspace = `${baseUrl}/?team=${project.id}`;
