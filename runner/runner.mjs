@@ -253,7 +253,7 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // brainstorm, failover respawn, the spawn hook) and the owner UI. vs.route-override on a Lead may come only from the owner or the
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
 export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner', LEAD_MODEL_PICK_LABEL];
-const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL, LEAD_MODEL_PICK_LABEL];
+const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
 export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
@@ -276,7 +276,7 @@ const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-
 const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
-const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName']);
+const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL]);
 
 export function secretEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
@@ -3604,8 +3604,11 @@ export class Runner {
       });
       return { appliesFrom: 'next-turn', busy };
     }
-    if (isLead && ownerPin && source !== 'profile-enforce' && patch.model !== undefined && patch.model.split('/').pop() === 'claude-opus-5-5') {
-      this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: 'claude-opus-5-5' } }, source });
+    if (isLead && ownerPin && source !== 'profile-enforce' && patch.model !== undefined) {
+      const pick = patch.model.split('/').pop();
+      if (pick.startsWith('claude-')) {
+        this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: pick } }, source });
+      }
     }
     this.store.append(id, 'meta', { patch, source });
     if (handle) {

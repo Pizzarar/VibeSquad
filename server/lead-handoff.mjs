@@ -1940,14 +1940,12 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     (!wantedRow.role || wantedRow.role === "lead") &&
     String(wantedRow.model ?? "").trim().split("/").pop() === stockModel &&
     (!wantedRow.modeId || !stockDef.modeId || wantedRow.modeId === stockDef.modeId));
-  const validNote = stockModel && String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim() === stockModel ? stockModel : "";
-  const oldOnClaude = isLeadUpgradeProvider(oldLead?.provider);
-  const oldOverride = !requested && oldOnClaude ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
+  const note = String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim();
+  const oldOverride = !requested && !note && isLeadUpgradeProvider(oldLead?.provider) ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
   const overrideModel = oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) ? oldOverride.model : "";
-  const liveModel = String(oldLead?.model ?? "").trim().split("/").pop();
-  const leadModelPick = requested || !stockModel ? "" : !oldOnClaude ? validNote
-    : liveModel && liveModel !== stockModel ? ""
-    : validNote || (overrideModel === stockModel ? stockModel : "");
+  const leadModelPick = requested || !stockModel ? ""
+    : note ? (note === stockModel ? stockModel : "")
+    : overrideModel === stockModel ? stockModel : "";
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
