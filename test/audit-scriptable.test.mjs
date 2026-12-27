@@ -156,3 +156,27 @@ test('fixed-shape input with real output (median >= 1000) is not-scriptable: in 
   assert.match(f[0].text, /stall/);
   assert.match(f[0].key, /^scriptable:[0-9a-f]{8}$/);
 });
+
+test('Bug904 L1: scriptableTurnsBucket skips windowOnly usage events so tokens are not double-counted', () => {
+  const dir = tmp('vs-windowonly-');
+  const writeRun = (name, ts0, turnCount) => {
+    const ev = [{ seq: 0, ts: ts0, type: 'created', meta: { role: 'worker', lane: 'bug' } }];
+    let cost = 0;
+    for (let i = 0; i < turnCount; i++) {
+      const ts = ts0 + 1000 + i * 60000;
+      cost += 0.01;
+      ev.push({ type: 'input', ts, text: 'check status please' });
+      ev.push({ type: 'usage', ts, model: 'claude-sonnet-5-5', contextTokens: 1250, inputTokens: 1200, outputTokens: 50 });
+      ev.push({ type: 'usage', ts: ts + 10, model: 'claude-sonnet-5-5', contextTokens: 1250, contextMax: 1_000_000, inputTokens: 1200, outputTokens: 50, windowOnly: true });
+      ev.push({ type: 'output', ts: ts + 20, text: 'ok' });
+      ev.push({ type: 'turn_done', ts: ts + 30, costUsd: Number(cost.toFixed(6)) });
+    }
+    fs.writeFileSync(path.join(dir, name), jl(ev));
+  };
+  writeRun('rn-w1.jsonl', T0, 3);
+  writeRun('rn-w2.jsonl', T0 + DAY, 2);
+  const r = scriptableTurnsBucket(dir, {});
+  assert.equal(r.clusters.length, 1);
+  assert.equal(r.clusters[0].n, 5);
+  assert.equal(r.clusters[0].tokens, 6250);
+});

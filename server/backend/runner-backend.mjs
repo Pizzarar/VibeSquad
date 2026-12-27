@@ -24,7 +24,7 @@ import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
 import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies, resolveUsageContextMax } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
@@ -205,13 +205,16 @@ const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
  */
 function usageFields(u) {
   if (!u || !Number.isFinite(u.contextTokens)) return {};
+  const model = typeof u.model === "string" && u.model.trim() ? u.model.trim() : null;
+  const contextMax = resolveUsageContextMax(u);
   const lastUsage = {
     contextWindowUsedTokens: u.contextTokens,
-    ...(Number.isFinite(u.contextMax) ? { contextWindowMaxTokens: u.contextMax } : {}),
+    ...(contextMax != null ? { contextWindowMaxTokens: contextMax } : {}),
+    ...(model ? { model } : {}),
     inputTokens: u.inputTokens ?? u.contextTokens,
     ...(Number.isFinite(u.outputTokens) ? { outputTokens: u.outputTokens } : {}),
     ...(Number.isFinite(u.costUsd) ? { costUsd: u.costUsd } : {}),
-    // K2b: the ACP adapter's post-compact estimate (agy has no real reading until the next turn): never re-arms a crossing.
+    // K2b: only an explicit compacted === true flag marks a post-compact estimate; never inferred from comparing values.
     ...(u.compacted === true ? { compactEstimate: true } : {}),
   };
   return { lastUsage, tokenUsage: { ...lastUsage, usedTokens: u.contextTokens } };
@@ -293,7 +296,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -389,7 +392,7 @@ export function newFoldState() {
   };
 }
 
-const USAGE_KEYS = ["contextTokens", "contextMax", "inputTokens", "outputTokens", "costUsd", "compacted"]; // all usageFields() reads
+const USAGE_KEYS = ["contextTokens", "contextMax", "model", "inputTokens", "outputTokens", "costUsd", "compacted"]; // all usageFields() reads
 
 export function feedFoldLine(st, line) {
   if (!line) return;
@@ -474,7 +477,7 @@ export const ROSTER_FOLD = {
     if (foldVersion) return foldVersion;
     let tools = "";
     try { tools = fs.readFileSync(path.join(REPO_ROOT, "runner", "open-tools.mjs"), "utf8"); } catch { tools = String(Math.random()); } // unreadable: never trust an old index
-    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS])).digest("hex").slice(0, 16);
+    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
     return foldVersion;
   },
 };
