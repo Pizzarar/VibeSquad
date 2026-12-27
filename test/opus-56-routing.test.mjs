@@ -5,14 +5,19 @@ import test from "node:test";
 import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, isUiPhaseLabel, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { resolveLeadProfile } from "../server/lead-handoff.mjs";
-import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
+import { performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
+import { Runner, spawnMetaForAgent } from "../runner/runner.mjs";
+import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, LEAD_MODEL_PICK_LABEL } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { modelProbeCache } from "../server/model-advertisements.mjs";
@@ -559,5 +564,992 @@ test("r3 M1: 5.6 off respects last reserved Claude slot (94% + 1 lease >= 95% ->
     }
   } finally {
     prevSoft === undefined ? delete process.env.VS_QUOTA_SOFT_PCT : (process.env.VS_QUOTA_SOFT_PCT = prevSoft);
+  }
+});
+
+// ---- idea-3947 round 9: stock Lead - Claude lifts to Opus 5.6 despite vs.profile-owner unless 5.5 was picked ----
+async function withRunnerHandoff({ profiles = USER_PROFILES, providers, cappedProviders = {}, oldLead = {}, onAdmission, extraLanes = [], extraAgents = [] } = {}, fn) {
+  resetLeadHandoffState();
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r9-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }, ...extraLanes], paths: ["VibeSquad"] }] }));
+  const profilesPath = join(vsHome, "profiles.json");
+  const cappedProvidersPath = join(vsHome, "capped-providers.json");
+  writeFileSync(profilesPath, JSON.stringify({ profiles, ...(providers ? { providers } : {}) }));
+  writeFileSync(cappedProvidersPath, JSON.stringify(cappedProviders));
+  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
+    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: cappedProvidersPath,
+  });
+  let before;
+  let now = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders,
+    setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
+  })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
+  try {
+    const { labels: oldLabels = {}, ...oldRest } = oldLead;
+    const oldId = oldRest.id || "lead-1";
+    const agents = new Map([
+      [oldId, {
+        id: oldId, title: `★ ${oldId}`, provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        ...oldRest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1", ...oldLabels },
+      }],
+      ["buddy", {
+        id: "buddy", title: "buddy", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      }],
+      ...extraAgents.map((a) => [a.id, a]),
+    ]);
+    const posted = [];
+    const seenLabels = [];
+    const configs = [];
+    const rc = {
+      vs: vsHome,
+      home: join(vsHome, "runner"),
+      requireRunning: async () => {},
+      async request(method, path, body) {
+        if (method === "POST" && path === "/agents") {
+          posted.push(body);
+          const a = {
+            ...toAgent({ id: `succ-${posted.length}`, provider: body.provider, model: body.model, cwd: body.cwd, status: "running", meta: body.meta }),
+            modeId: body.meta?.permissionMode ?? body.meta?.acpMode,
+            createdAt: new Date().toISOString(),
+          };
+          agents.set(a.id, a);
+          return { id: a.id, agent: a };
+        }
+        if (method === "POST" && /^\/agents\/[^/]+\/config$/.test(path)) {
+          const id = path.split("/")[2];
+          configs.push({ id, body });
+          const a = agents.get(id);
+          if (a && body.model !== undefined) a.model = body.model;
+          return { appliesFrom: "next-turn", busy: false };
+        }
+        if (method === "POST" && /^\/agents\/[^/]+\/labels-if$/.test(path)) {
+          const id = path.split("/")[2];
+          const a = agents.get(id);
+          if (!a) return { applied: false };
+          for (const [k, allowed] of Object.entries(body.ifLabels ?? {})) {
+            if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+          }
+          a.labels = { ...a.labels, ...(body.labels ?? {}) };
+          return { applied: true };
+        }
+        throw new Error(`unexpected runner request: ${method} ${path}`);
+      },
+      stream: () => ({ close() {} }),
+    };
+    const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "", whosHere: async () => {} });
+    backend.fetchAgents = async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } });
+    backend.fetchAgent = async (id) => ({ agent: agents.get(id) ?? null });
+    backend.updateAgent = async (id, { name, labels }) => {
+      const a = agents.get(id);
+      if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
+    };
+    backend.sendAgentPrompt = async () => {};
+    backend.deleteHeartbeat = async () => {};
+    backend.hookHost = async () => ({
+      async before(_name, ctx) {
+        now += 10;
+        seenLabels.push({ ...(ctx.request?.labels ?? {}) });
+        if (onAdmission) await onAdmission({ ctx, profilesPath, cappedProvidersPath, cappedProviders, agents, index: seenLabels.length - 1 });
+        return before(ctx);
+      },
+    });
+    const handoff = (extra = {}) => performLeadHandoffHttp(
+      { agentId: oldId, trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true, ...extra },
+      dir,
+      { baseHome: vsHome },
+    );
+    await fn({ handoff, posted, seenLabels, configs, backend, profilesPath, cappedProvidersPath, cappedProviders, agents, vsHome });
+  } finally {
+    stop();
+    clearModelProbeCache();
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("idea-3947 r9: bug-stuck stock Lead - Claude (vs.profile-owner=1, no pick) launches 5.6 across two handoffs", async () => {
+  await withRunnerHandoff({}, async ({ handoff, posted, seenLabels }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    assert.ok(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+    assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
+    assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(seenLabels[0]?.["vs.route-override"], undefined);
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined);
+    const r2 = await handoff({ agentId: r1.successorId });
+    assert.ok(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O56}`);
+    assert.equal(seenLabels[1]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[1]?.["vs.profile-owner"], undefined);
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(seenLabels[1]?.["vs.route-override"], undefined);
+    assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined);
+  });
+});
+
+test("idea-3947 r9/r14: saved 5.5 note launches 5.5 across two handoffs; bare vs.route-override without note hands off to 5.6", async () => {
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+  }, async ({ handoff, posted, seenLabels, agents }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, "note: first handoff");
+    assert.equal(seenLabels[0]?.["vs.profile-owner"], "1", "note: owner mark kept");
+    assert.equal(seenLabels[0]?.["vs.profile-auto"], undefined, "note: not auto");
+    assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], O55, "note: pick carried as note");
+    assert.equal(seenLabels[0]?.["vs.route-override"], undefined, "note: never carries vs.route-override");
+    assert.equal(posted[0].meta?.labels?.[LEAD_MODEL_PICK_LABEL], O55, "note: runner keeps pick label");
+    assert.equal(agents.get(r1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55, "note: successor retains pick label");
+
+    const r2 = await handoff({ agentId: r1.successorId });
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, "note: second handoff");
+    assert.equal(seenLabels[1]?.["vs.profile-owner"], "1");
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(seenLabels[1]?.["vs.route-override"], undefined);
+    assert.equal(posted[1].meta?.labels?.["vs.route-override"], undefined);
+  });
+
+  // Requesting Lead - Claude by name is not a model pick and ignores an older pick.
+  for (const oldLabels of [{ "vs.route-override": `provider=claude model=${O55}` }, { [LEAD_MODEL_PICK_LABEL]: O55 }]) {
+    await withRunnerHandoff({
+      oldLead: { model: O55, labels: oldLabels },
+    }, async ({ handoff, posted, seenLabels }) => {
+      const r = await handoff({ agentId: "lead-1", profile: "Lead - Claude" });
+      assert.ok(r.successorId);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+      assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+      assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+      assert.equal(seenLabels[0]?.["vs.route-override"], undefined);
+    });
+  }
+
+  // r14 M2: no route override (5.5, model-only, foreign provider, or 5.6) counts as an owner pick without vs.lead-model-pick.
+  for (const override of [`provider=claude model=${O55}`, `model=${O55}`, `provider=codex model=${O55}`, `provider=claude model=${O56}`]) {
+    await withRunnerHandoff({
+      oldLead: { model: O55, labels: { "vs.route-override": override } },
+    }, async ({ handoff, posted, seenLabels }) => {
+      await handoff({ agentId: "lead-1" });
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`, override);
+      assert.equal(seenLabels[0]?.["vs.profile-auto"], "1", override);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined, override);
+      assert.equal(seenLabels[0]?.["vs.route-override"], undefined, override);
+    });
+  }
+});
+
+for (const mode of ["off", "manual-only"]) {
+  test(`idea-3947 r9: picked 5.5 with 5.5 changed to ${mode} before admission matches base`, async () => {
+    const runCase = async (oldLabels) => {
+      let result;
+      await withRunnerHandoff({
+        oldLead: { model: O55, labels: oldLabels },
+        onAdmission({ profilesPath }) {
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O55]: mode } } }));
+        },
+      }, async ({ handoff, posted, agents }) => {
+        const r = await handoff({ agentId: "lead-1" });
+        const a = agents.get(r.successorId);
+        result = {
+          model: `${posted[0].provider}/${posted[0].model}`,
+          profile: a?.labels?.profile,
+          auto: a?.labels?.["vs.profile-auto"],
+          owner: a?.labels?.["vs.profile-owner"],
+          failoverFrom: a?.labels?.["vs.failover-from"],
+          override: a?.labels?.["vs.route-override"],
+          pick: a?.labels?.[LEAD_MODEL_PICK_LABEL],
+        };
+      });
+      return result;
+    };
+    const picked = await runCase({ [LEAD_MODEL_PICK_LABEL]: O55 });
+    assert.equal(picked.model, "codex/gpt-6.2-sol");
+    assert.equal(picked.profile, "Lead - Codex");
+    assert.equal(picked.auto, "1");
+    assert.equal(picked.owner, undefined);
+    assert.equal(picked.failoverFrom, "Lead - Claude");
+    assert.equal(picked.override, undefined);
+    assert.equal(picked.pick, O55);
+    // Same admission payload as base (vs.profile-owner=1, model=5.5, no vs.route-override) gives identical admission result.
+    await withHook(USER_PROFILES, async ({ spawn }) => {
+      const baseOut = await spawn(
+        { provider: "claude", model: O55 },
+        { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "4", profile: "Lead - Claude", "vs.profile-owner": "1", "vs.handoff-from": "lead-1", "vs.handoff-trigger": "buddy" },
+        undefined,
+        CALLERS.owner,
+      );
+      assert.equal(landedOn(baseOut), picked.model);
+      assert.equal(baseOut.labels?.profile, picked.profile);
+      assert.equal(baseOut.labels?.["vs.profile-auto"], picked.auto);
+      assert.equal(baseOut.labels?.["vs.profile-owner"], picked.owner);
+      assert.equal(baseOut.labels?.["vs.failover-from"], picked.failoverFrom);
+      assert.equal(baseOut.labels?.["vs.route-override"], picked.override);
+    }, { modelModes: { [O55]: mode } });
+  });
+}
+
+test("idea-3947 r9: picked 5.5 with Claude capped after resolution lands on Codex without vs.route-override and restores 5.5 back on Claude", async () => {
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    onAdmission({ cappedProvidersPath, cappedProviders, index }) {
+      if (index === 0) {
+        cappedProviders.claude = { reason: "test cap" };
+        writeFileSync(cappedProvidersPath, JSON.stringify({ claude: { reason: "test cap" } }));
+      }
+    },
+  }, async ({ handoff, posted, agents, cappedProvidersPath, cappedProviders }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.profile, "Lead - Codex");
+    assert.equal(s1?.labels?.["vs.route-override"], undefined);
+    assert.equal(s1?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    delete cappedProviders.claude;
+    writeFileSync(cappedProvidersPath, JSON.stringify({}));
+    const r2 = await handoff({ agentId: r1.successorId });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`);
+    assert.equal(s2?.labels?.profile, "Lead - Claude");
+    assert.equal(s2?.labels?.["vs.profile-owner"], "1");
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s2?.labels?.["vs.route-override"], undefined);
+  });
+});
+
+test("idea-3947 r9: 5.6 off before coordinator resolves launches 5.5; switched off after returns MODEL_DISABLED with zero successors and one attempt", async () => {
+  await withRunnerHandoff({
+    providers: { modelModes: { [O56]: "off" } },
+  }, async ({ handoff, posted, seenLabels }) => {
+    const r = await handoff({ agentId: "lead-1" });
+    assert.ok(r.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+    assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
+  });
+
+  await withRunnerHandoff({
+    onAdmission({ profilesPath }) {
+      writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: "off" } } }));
+    },
+  }, async ({ handoff, posted, seenLabels, agents }) => {
+    await assert.rejects(() => handoff({ agentId: "lead-1" }), (e) => e.code === "MODEL_DISABLED");
+    assert.equal(seenLabels.length, 1, "one attempt only (no retry)");
+    assert.equal(posted.length, 0, "zero successors created");
+    assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
+    assert.equal(agents.get("lead-1")?.labels?.role, "lead", "old lead keeps the lane");
+  });
+});
+
+test("idea-3947 r9: non-stock rows and non-head default chain keep base successor and labels", async () => {
+  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
+  const editedMode = { name: "Lead - Claude", role: "lead", provider: "claude", model: O55, modeId: "plan", thinkingOptionId: "high" };
+  const editedModel = { name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "high" };
+  const editedProvider = { name: "Lead - Claude", role: "lead", provider: "codex", model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high" };
+  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" };
+  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "high" };
+
+  const cases = [
+    { name: "Lead - Sonnet", profiles: [...USER_PROFILES, SONNET_LEAD], oldLead: { model: "claude-sonnet-5-5", labels: { profile: "Lead - Sonnet" } }, want: "claude/claude-sonnet-5-5", wantProfile: "Lead - Sonnet", wantOwner: "1" },
+    { name: "Lead - Custom", profiles: [...USER_PROFILES, customClaude], oldLead: { model: O55, labels: { profile: "Lead - Custom" } }, want: `claude/${O55}`, wantProfile: "Lead - Custom", wantOwner: "1" },
+    { name: "edited mode", profiles: [editedMode, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { model: O55, labels: { profile: "Lead - Claude" } }, want: `claude/${O55}`, wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "edited model", profiles: [editedModel, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { model: "claude-sonnet-5-5", labels: { profile: "Lead - Claude" } }, want: "claude/claude-sonnet-5-5", wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "edited provider", profiles: [editedProvider, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { provider: "codex", model: "gpt-6.2-sol", labels: { profile: "Lead - Claude" } }, want: "codex/gpt-6.2-sol", wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "Lead - Codex (legacy)", profiles: [legacyCodex, ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex")], oldLead: { provider: "codex", model: "gpt-6.3-astra", labels: { profile: "Lead - Codex" } }, want: "codex/gpt-6.3-astra", wantProfile: "Lead - Codex", wantOwner: "1" },
+    { name: "Lead - Gemini (legacy)", profiles: [legacyGemini, ...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini")], oldLead: { provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", labels: { profile: "Lead - Gemini" } }, want: "antigravity-cli/gemini-4-neon", wantProfile: "Lead - Gemini", wantOwner: "1" },
+    // With 5.5 set to manual-only, defaultCoordinatorProfile("lead") heads on Lead - Codex (not Lead - Claude).
+    // On base, coordinator failover from an owner-marked Lead - Claude sets vs.failover-from and omits both profile-owner and profile-auto.
+    { name: "chain head not Lead - Claude", profiles: USER_PROFILES, providers: { modelModes: { [O55]: "manual-only" } }, oldLead: { model: O55, labels: { profile: "Lead - Claude" } }, want: "codex/gpt-6.2-sol", wantProfile: "Lead - Codex", wantOwner: undefined, wantAuto: undefined, wantFailoverFrom: "Lead - Claude" },
+  ];
+
+  for (const c of cases) {
+    await withRunnerHandoff({ profiles: c.profiles, providers: c.providers, oldLead: c.oldLead }, async ({ handoff, posted, agents }) => {
+      const r = await handoff({ agentId: "lead-1" });
+      const s = agents.get(r.successorId);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, c.want, `${c.name}: model`);
+      assert.equal(s?.labels?.profile, c.wantProfile, `${c.name}: profile`);
+      assert.equal(s?.labels?.["vs.profile-owner"], c.wantOwner, `${c.name}: vs.profile-owner`);
+      assert.equal(s?.labels?.["vs.profile-auto"], c.wantAuto, `${c.name}: vs.profile-auto`);
+      assert.equal(s?.labels?.["vs.failover-from"], c.wantFailoverFrom, `${c.name}: vs.failover-from`);
+      assert.equal(s?.labels?.[LEAD_MODEL_PICK_LABEL], undefined, `${c.name}: no vs.lead-model-pick`);
+      assert.equal(s?.labels?.["vs.route-override"], undefined, `${c.name}: no vs.route-override`);
+    });
+  }
+});
+
+test("idea-3947 r10: picked 5.5 keeps vs.lead-model-pick across a second handoff while 5.5 is off and returns to 5.5 when re-enabled; requested profile drops it", async () => {
+  const writeModelModes = (profilesPath, modelModes) => {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }));
+  };
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    onAdmission({ profilesPath, index }) {
+      if (index === 0) writeModelModes(profilesPath, { [O55]: "off" });
+    },
+  }, async ({ handoff, posted, seenLabels, agents, profilesPath }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.profile, "Lead - Codex");
+    assert.equal(s1?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    const r2 = await handoff({ agentId: r1.successorId });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s2?.labels?.profile, "Lead - Codex");
+    assert.equal(s2?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    writeModelModes(profilesPath, {});
+    const r3 = await handoff({ agentId: r2.successorId });
+    const s3 = agents.get(r3.successorId);
+    assert.equal(`${posted[2].provider}/${posted[2].model}`, `claude/${O55}`);
+    assert.equal(s3?.labels?.profile, "Lead - Claude");
+    assert.equal(s3?.labels?.["vs.profile-owner"], "1");
+    assert.equal(s3?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s3?.labels?.["vs.route-override"], undefined);
+  });
+
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    onAdmission({ profilesPath, index }) {
+      if (index === 0) writeModelModes(profilesPath, { [O55]: "off" });
+    },
+  }, async ({ handoff, posted, seenLabels, agents }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    const r2 = await handoff({ agentId: r1.successorId, profile: "Lead - Codex" });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s2?.labels?.profile, "Lead - Codex");
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+  });
+});
+
+test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malformed notes, failover, requested, owner-marked stock)", async () => {
+  const writeModelModes = (profilesPath, modelModes) => {
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }));
+  };
+  const makeRunnerLead = async (opts = {}) => {
+    const {
+      startModel = O55,
+      labels = { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55 },
+      switchTo = O56,
+      setConfigOpts = { source: "ui-picker" },
+      expectNote = "expectNote" in opts ? opts.expectNote : O55,
+      refuseSwitch = false,
+    } = opts;
+    const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r11-runner-"));
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0, null); };
+    const spawnImpl = () => {
+      setImmediate(() => child.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "s-r11", model: startModel }) + "\n"));
+      return child;
+    };
+    const runner = new Runner({
+      dir: join(dir, "agents"),
+      adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
+      parkGraceMs: 60_000,
+      turnCaps: { claude: 2 },
+      bgProbe: null,
+    });
+    const cleanup = () => {
+      runner.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    };
+    try {
+      const id = runner.create({
+        provider: "claude",
+        model: startModel,
+        cwd: dir,
+        prompt: "hi",
+        meta: {
+          permissionMode: "auto",
+          team: "vibesquad",
+          lane: "vibesquad",
+          role: "lead",
+          ord: 3,
+          profile: "Lead - Claude",
+          labels,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      child.stdout.write(JSON.stringify({ type: "result", subtype: "success" }) + "\n");
+      await new Promise((r) => setTimeout(r, 25));
+      if (switchTo !== undefined) {
+        if (refuseSwitch) {
+          assert.throws(() => runner.setConfig(id, { model: switchTo, ...setConfigOpts }));
+        } else {
+          const res = runner.setConfig(id, { model: switchTo, ...setConfigOpts });
+          assert.deepEqual(res, { appliesFrom: "next-turn", busy: false });
+        }
+      }
+      const rec = runner.status(id);
+      assert.equal(rec.provider, "claude");
+      assert.equal(rec.model, refuseSwitch ? startModel : (switchTo ?? startModel));
+      const oldLead = toAgent(rec);
+      assert.equal(oldLead.labels?.[LEAD_MODEL_PICK_LABEL], expectNote, "runner lead note after setConfig");
+      return { oldLead, cleanup };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+  };
+
+  const rows = [
+    {
+      // r13: owner switches to 5.6 (note becomes 5.6, no longer relying on live model); non-owner switch is covered below.
+      name: "note 5.5 + owner switch to 5.6 (via runner.setConfig)",
+      setup: () => makeRunnerLead({ setConfigOpts: { source: "ui-picker", ownerPin: true }, expectNote: O56 }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
+    },
+    {
+      // r13: owner switches to 5.6, recording 5.6 note which supersedes the spawn-time 5.5 route override.
+      name: "route override 5.5 + owner switch to 5.6 (via runner.setConfig)",
+      setup: () => makeRunnerLead({ labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55, "vs.route-override": `provider=claude model=${O55}` }, setConfigOpts: { source: "ui-picker", ownerPin: true }, expectNote: O56 }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
+    },
+    {
+      // r13: saved note alone decides; live model and route override are ignored when a note is present.
+      name: "note 5.5 + Claude route override 5.6",
+      oldLead: { provider: "claude", model: O56, labels: { [LEAD_MODEL_PICK_LABEL]: O55, "vs.route-override": `provider=claude model=${O56}` } },
+      steps: [{ wantModel: `claude/${O55}`, wantNote: O55 }],
+    },
+    {
+      name: "note 5.5 + live model 5.5",
+      oldLead: { provider: "claude", model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+      steps: [{ wantModel: `claude/${O55}`, wantNote: O55 }],
+    },
+    {
+      // r14 M2: saved note alone proves an owner pick; a bare route override is ignored.
+      name: "no note + route override 5.5 -> 5.6",
+      oldLead: { provider: "claude", model: O55, labels: { "vs.route-override": `provider=claude model=${O55}` } },
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+    ...["garbage/claude-opus-5-5", "codex/claude-opus-5-5", "garbage", O56].map((badNote) => ({
+      name: `malformed note ${JSON.stringify(badNote)}`,
+      oldLead: { provider: "claude", model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: badNote } },
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
+    })),
+    {
+      name: "Codex lead with valid note, 5.5 off then back on",
+      providers: { modelModes: { [O55]: "off" } },
+      oldLead: {
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        labels: {
+          profile: "Lead - Codex",
+          "vs.failover-from": "Lead - Claude",
+          "vs.profile-owner": undefined,
+          "vs.route-override": "provider=codex model=gpt-6.2-sol",
+          [LEAD_MODEL_PICK_LABEL]: O55,
+        },
+      },
+      steps: [
+        { wantModel: SOL, wantNote: O55 },
+        { beforeStep: ({ profilesPath }) => writeModelModes(profilesPath, {}), wantModel: `claude/${O55}`, wantNote: O55 },
+      ],
+    },
+    {
+      name: "requested profile drops note",
+      oldLead: { provider: "claude", model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+      steps: [{ requestedProfile: "Lead - Claude", wantModel: `claude/${O56}`, wantNote: undefined }],
+    },
+    {
+      name: "no note, vs.profile-owner=1, stock row -> 5.6 twice",
+      oldLead: { provider: "claude", model: O55, labels: { "vs.profile-owner": "1" } },
+      steps: [
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+      ],
+    },
+    {
+      name: "no note, vs.profile-auto=1, stock row -> 5.6 twice",
+      oldLead: { provider: "claude", model: O55, labels: { "vs.profile-auto": "1" } },
+      steps: [
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+      ],
+    },
+    {
+      name: "owner-marked stock lead, live 5.6 -> 5.5 by owner caller -> 5.5 twice",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+      ],
+    },
+    {
+      name: "owner-marked stock lead with spawn-time 5.6 override, live 5.6 -> 5.5 by owner caller -> 5.5 twice",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1", "vs.route-override": `provider=claude model=${O56}` },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+      ],
+    },
+    {
+      name: "automatic lead, live 5.6 -> 5.5 by owner caller -> 5.5 twice, then live 5.6 -> 5.6 no note",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-auto": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        {
+          beforeStep: async ({ currentId, agents }) => {
+            const cur = agents.get(currentId);
+            // r13: owner switching to 5.6 replaces the saved note with 5.6.
+            const switched = await makeRunnerLead({
+              startModel: cur.model,
+              labels: { ...cur.labels },
+              switchTo: O56,
+              setConfigOpts: { source: "ui-picker", ownerPin: true },
+              expectNote: O56,
+            });
+            try {
+              cur.model = switched.oldLead.model;
+              cur.labels = { ...cur.labels, ...switched.oldLead.labels };
+            } finally {
+              switched.cleanup();
+            }
+          },
+          wantModel: `claude/${O56}`,
+          wantNote: undefined,
+          wantAuto: "1",
+          wantOwner: undefined,
+        },
+      ],
+    },
+    {
+      name: "live 5.6 -> 5.5 by agent caller records no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "rn-lead", ownerPin: false },
+        expectNote: undefined,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+    {
+      name: "live 5.6 -> 5.5 by profile-enforce records no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "profile-enforce", ownerPin: false },
+        expectNote: undefined,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+    {
+      name: "refused model change to 5.5 writes no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { modeId: "yolo", source: "ui-picker", ownerPin: true },
+        expectNote: undefined,
+        refuseSwitch: true,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+  ];
+
+  const failures = [];
+  for (const row of rows) {
+    const built = row.setup ? await row.setup() : { oldLead: row.oldLead, cleanup: () => {} };
+    try {
+      await withRunnerHandoff({ oldLead: built.oldLead, providers: row.providers }, async ({ handoff, posted, seenLabels, agents, profilesPath }) => {
+        let currentId = built.oldLead.id || "lead-1";
+        for (let i = 0; i < row.steps.length; i++) {
+          const step = row.steps[i];
+          await step.beforeStep?.({ profilesPath, currentId, agents });
+          const r = await handoff({ agentId: currentId, ...(step.requestedProfile ? { profile: step.requestedProfile } : {}) });
+          assert.ok(r.successorId, `${row.name} step ${i + 1}: successorId`);
+          assert.equal(`${posted[i].provider}/${posted[i].model}`, step.wantModel, `${row.name} step ${i + 1}: model`);
+          assert.equal(seenLabels[i]?.[LEAD_MODEL_PICK_LABEL], step.wantNote, `${row.name} step ${i + 1}: seen note`);
+          assert.equal(agents.get(r.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], step.wantNote, `${row.name} step ${i + 1}: stored note`);
+          if (Object.hasOwn(step, "wantAuto")) assert.equal(seenLabels[i]?.["vs.profile-auto"], step.wantAuto, `${row.name} step ${i + 1}: auto`);
+          if (Object.hasOwn(step, "wantOwner")) assert.equal(seenLabels[i]?.["vs.profile-owner"], step.wantOwner, `${row.name} step ${i + 1}: owner`);
+          currentId = r.successorId;
+        }
+      });
+    } catch (err) {
+      failures.push(`${row.name}: ${err.message}`);
+    } finally {
+      built.cleanup();
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
+test("idea-3947 r13: saved note alone decides; owner records every claude-* model; non-owner and direct spawns never steer handoffs", async () => {
+  const SONNET = "claude-sonnet-5-5";
+  const makeAgentRunner = async ({ provider = "claude", startModel = O56, role = "lead", labels = {} } = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r13-runner-"));
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.kill = () => { child.exitCode = 0; child.emit("exit", 0, null); };
+    const adapters = provider === "claude"
+      ? { claude: createClaudeAdapter({ spawnImpl: () => { setImmediate(() => child.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "s-r13", model: startModel }) + "\n")); return child; }, mcp: false }) }
+      : { codex: { name: "codex", start() { return { send() {}, cancel() {}, kill() {}, close() {} }; } } };
+    const runner = new Runner({
+      dir: join(dir, "agents"),
+      adapters,
+      parkGraceMs: 60_000,
+      turnCaps: { claude: 2, codex: 2 },
+      bgProbe: null,
+    });
+    const id = runner.create({
+      provider,
+      model: startModel,
+      cwd: dir,
+      prompt: "hi",
+      meta: {
+        ...(provider === "claude" ? { permissionMode: "auto" } : {}),
+        team: "vibesquad",
+        lane: "vibesquad",
+        role,
+        ord: 3,
+        profile: provider === "claude" ? "Lead - Claude" : "Lead - Codex",
+        labels,
+      },
+    });
+    if (provider === "claude") {
+      await new Promise((r) => setTimeout(r, 25));
+      child.stdout.write(JSON.stringify({ type: "result", subtype: "success" }) + "\n");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return {
+      id,
+      setConfig: (opts) => runner.setConfig(id, opts),
+      agent: () => toAgent(runner.status(id)),
+      cleanup: () => {
+        runner.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+  };
+
+  // 1. Owner picks 5.5, then the lead (agent caller) switches itself to 5.6: next two handoffs 5.5, note kept.
+  {
+    const r = await makeAgentRunner({ startModel: O56, labels: { "vs.profile-owner": "1" } });
+    try {
+      await r.setConfig({ model: O55, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      await r.setConfig({ model: O56, source: r.id, ownerPin: false });
+      assert.equal(r.agent().model, O56);
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, posted, seenLabels, agents }) => {
+        const h1 = await handoff({ agentId: r.id });
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+        assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], O55);
+        assert.equal(agents.get(h1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+        const h2 = await handoff({ agentId: h1.successorId });
+        assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`);
+        assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], O55);
+        assert.equal(agents.get(h2.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // 2. Owner picks 5.5, then owner picks 5.6, then an agent or profile-enforce goes back to 5.5: next two handoffs 5.6.
+  for (const backOpts of [{ source: "rn-lead", ownerPin: false }, { source: "profile-enforce", ownerPin: false }, { source: "profile-enforce", ownerPin: true }]) {
+    const r = await makeAgentRunner({ startModel: O56, labels: { "vs.profile-owner": "1", "vs.route-override": `provider=claude model=${O55}` } });
+    try {
+      await r.setConfig({ model: O55, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      await r.setConfig({ model: O56, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O56);
+      await r.setConfig({ model: O55, ...backOpts });
+      assert.equal(r.agent().model, O55);
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O56, `note stays 5.6 after ${JSON.stringify(backOpts)}`);
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, posted, seenLabels, agents }) => {
+        const h1 = await handoff({ agentId: r.id });
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`, `h1 ${JSON.stringify(backOpts)}`);
+        assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+        assert.equal(agents.get(h1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+        const h2 = await handoff({ agentId: h1.successorId });
+        assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O56}`, `h2 ${JSON.stringify(backOpts)}`);
+        assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], undefined);
+        assert.equal(agents.get(h2.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // 3. Owner picks 5.5, then Sonnet 5.5: note is Sonnet, next handoff 5.6.
+  {
+    const r = await makeAgentRunner({ startModel: O56, labels: { "vs.profile-owner": "1", "vs.route-override": `provider=claude model=${O55}` } });
+    try {
+      await r.setConfig({ model: O55, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      await r.setConfig({ model: SONNET, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], SONNET);
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, posted, seenLabels, agents }) => {
+        const h1 = await handoff({ agentId: r.id });
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+        assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+        assert.equal(agents.get(h1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // 4. Failed-over lead on GPT with a 5.5 note, owner switches it to another GPT model: note kept, return to Claude runs 5.5.
+  {
+    const r = await makeAgentRunner({
+      provider: "codex",
+      startModel: "gpt-6.2-sol",
+      labels: { "vs.failover-from": "Lead - Claude", [LEAD_MODEL_PICK_LABEL]: O55 },
+    });
+    try {
+      await r.setConfig({ model: "gpt-6.3-astra", source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().model, "gpt-6.3-astra");
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, posted, seenLabels, agents }) => {
+        const h1 = await handoff({ agentId: r.id });
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+        assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], O55);
+        assert.equal(agents.get(h1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // 5. Overlord, Buddy, and worker direct spawns supplying vs.lead-model-pick: dropped; Overlord's automatic lead hands off to 5.6.
+  {
+    const ov = spawnMetaForAgent(
+      { id: "rn-ov", role: "lead", overlord: true, team: "vibesquad", lane: "vibesquad" },
+      { role: "lead", lane: "art", labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    );
+    assert.equal(ov.labels[LEAD_MODEL_PICK_LABEL], undefined, "Overlord direct spawn drops note");
+    const bu = spawnMetaForAgent(
+      { id: "rn-buddy", role: "brainstorm", team: "vibesquad", lane: "art" },
+      { role: "lead", lane: "art", labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    );
+    assert.equal(bu.labels[LEAD_MODEL_PICK_LABEL], undefined, "Buddy direct spawn drops note");
+    const wk = spawnMetaForAgent(
+      { id: "rn-worker", role: "worker", team: "vibesquad", lane: "art" },
+      { role: "worker", lane: "art", labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
+    );
+    assert.equal(wk.labels[LEAD_MODEL_PICK_LABEL], undefined, "worker direct spawn drops note");
+    await withRunnerHandoff({
+      oldLead: { provider: "claude", model: O55, labels: { "vs.profile-auto": "1", ...ov.labels, lane: "vibesquad" } },
+    }, async ({ handoff, posted, seenLabels }) => {
+      await handoff({ agentId: "lead-1" });
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    });
+  }
+
+  // 6. Real handoffs from each trigger (self, buddy, overlord, auto-250, hard-300, capped) still carry the 5.5 note.
+  for (const trigger of ["self", "buddy", "overlord", "auto-250", "hard-300", "capped"]) {
+    const isOverlord = trigger === "overlord";
+    const isCapped = trigger === "capped";
+    const extraLanes = isOverlord ? [{ id: "art", paths: ["VibeSquad"] }] : [];
+    const extraAgents = isOverlord ? [{
+      id: "art-lead", title: "★ art-lead", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
+      status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1", profile: "Lead - Claude", "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55 },
+    }] : [];
+    const usedTokens = trigger === "auto-250" ? 260_000 : trigger === "hard-300" ? 310_000 : isCapped ? 160_000 : undefined;
+    await withRunnerHandoff({
+      oldLead: {
+        model: O56,
+        ...(usedTokens ? { lastUsage: { contextWindowUsedTokens: usedTokens } } : {}),
+        labels: {
+          "vs.profile-owner": "1",
+          [LEAD_MODEL_PICK_LABEL]: O55,
+          ...(trigger === "auto-250" ? { "vs.compact-outcome": "failed" } : {}),
+        },
+      },
+      cappedProviders: isCapped ? { claude: true } : {},
+      extraLanes,
+      extraAgents,
+    }, async ({ handoff, posted, seenLabels, agents, vsHome }) => {
+      if (trigger === "auto-250") {
+        const pktDir = join(vsHome, "teams", "vibesquad");
+        mkdirSync(pktDir, { recursive: true });
+        writeFileSync(join(pktDir, "packet-vibesquad.md"), "# packet\n");
+      }
+      const targetId = isOverlord ? "art-lead" : "lead-1";
+      const callerProps = trigger === "self" ? { callerId: "lead-1", reason: "test self handoff" }
+        : trigger === "buddy" ? { callerId: "buddy" }
+        : isOverlord ? { callerId: "lead-1" }
+        : { callerId: undefined, usedTokens };
+      const r = await handoff({ agentId: targetId, trigger, ...callerProps });
+      assert.ok(r.successorId, `${trigger}: successorId (got ${JSON.stringify(r)})`);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, isCapped ? SOL : `claude/${O55}`, `${trigger}: model`);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], O55, `${trigger}: seen note`);
+      assert.equal(agents.get(r.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55, `${trigger}: stored note`);
+    });
+  }
+
+  // r14 M1: owner pick made during successor creation reaches the successor (labels + profile-enforce model) and the next handoff.
+  {
+    const r = await makeAgentRunner({ startModel: O56, labels: { "vs.profile-owner": "1" } });
+    try {
+      await withRunnerHandoff({
+        oldLead: r.agent(),
+        async onAdmission({ index, agents }) {
+          if (index === 0) {
+            const before = agents.get(r.id);
+            assert.equal(before.model, O56);
+            await r.setConfig({ model: O55, source: "ui-picker", ownerPin: true });
+            agents.set(r.id, { ...before, ...r.agent() });
+            assert.equal(agents.get(r.id).model, O55);
+          }
+        },
+      }, async ({ handoff, posted, configs, agents }) => {
+        const res = await handoff({ agentId: r.id, trigger: "self", callerId: undefined, retireImmediately: true });
+        assert.ok(res.successorId);
+        const successor = agents.get(res.successorId);
+        assert.equal(successor?.model, O55, "successor updated to 5.5");
+        assert.equal(successor?.labels?.[LEAD_MODEL_PICK_LABEL], O55, "successor carries 5.5 note");
+        assert.equal(successor?.labels?.["vs.profile-auto"], "", "successor clears vs.profile-auto");
+        assert.equal(successor?.labels?.["vs.profile-owner"], "1", "successor sets vs.profile-owner");
+        assert.equal(configs.length, 1, "setAgentConfig called once");
+        assert.equal(configs[0].id, res.successorId);
+        assert.deepEqual(configs[0].body, { model: O55, source: "profile-enforce" });
+        const again = await handoff({ agentId: res.successorId, trigger: "self", callerId: undefined, retireImmediately: true });
+        assert.ok(again.successorId);
+        assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, "second handoff keeps 5.5");
+        assert.equal(agents.get(again.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // r14 M1: owner switches 5.5 -> 5.6 during successor creation clears note and lifts successor and next handoff to 5.6.
+  {
+    const r = await makeAgentRunner({ startModel: O55, labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55 } });
+    try {
+      await withRunnerHandoff({
+        oldLead: r.agent(),
+        async onAdmission({ index, agents }) {
+          if (index === 0) {
+            const before = agents.get(r.id);
+            await r.setConfig({ model: O56, source: "ui-picker", ownerPin: true });
+            agents.set(r.id, { ...before, ...r.agent() });
+          }
+        },
+      }, async ({ handoff, posted, configs, agents }) => {
+        const res = await handoff({ agentId: r.id, trigger: "self", callerId: undefined, retireImmediately: true });
+        const successor = agents.get(res.successorId);
+        assert.equal(successor?.model, O56);
+        assert.equal(successor?.labels?.[LEAD_MODEL_PICK_LABEL], "");
+        assert.equal(successor?.labels?.["vs.profile-auto"], "1");
+        assert.equal(successor?.labels?.["vs.profile-owner"], "");
+        assert.deepEqual(configs[0].body, { model: O56, source: "profile-enforce" });
+        const again = await handoff({ agentId: res.successorId, trigger: "self", callerId: undefined, retireImmediately: true });
+        assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O56}`);
+        assert.equal(agents.get(again.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // r14 M1: a failed post-create re-read warns and still completes the handoff.
+  {
+    const r = await makeAgentRunner({ startModel: O56, labels: { "vs.profile-owner": "1" } });
+    try {
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, backend, agents }) => {
+        const origFetch = backend.fetchAgent;
+        let reads = 0;
+        backend.fetchAgent = async (id) => {
+          if (id === r.id && ++reads >= 2) throw new Error("transient runner error");
+          return origFetch(id);
+        };
+        const res = await handoff({ agentId: r.id, trigger: "self", callerId: undefined, retireImmediately: true });
+        assert.ok(res.successorId, "handoff completed despite failed re-read");
+        assert.ok(agents.get(res.successorId), "successor exists");
+      });
+    } finally {
+      r.cleanup();
+    }
+  }
+
+  // r14 M2: Overlord 5.5 route override without a note hands off to 5.6 and leaves no note.
+  {
+    const caller = { kind: "agent", id: "rn-overlord", team: "vibesquad", lane: "vibesquad", role: "lead", overlord: true };
+    const meta = spawnMetaForAgent(caller, { role: "lead", lane: "vibesquad", labels: { profile: "Lead - Claude", "vs.route-override": `provider=claude model=${O55}` } });
+    assert.equal(meta.labels?.["vs.route-override"], `provider=claude model=${O55}`);
+    assert.equal(meta.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+    await withRunnerHandoff({
+      oldLead: { provider: "claude", model: O55, labels: { "vs.profile-owner": undefined, ...meta.labels } },
+    }, async ({ handoff, posted, seenLabels, agents }) => {
+      const res = await handoff();
+      assert.ok(res.successorId);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+      assert.equal(agents.get(res.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], undefined);
+    });
+  }
+
+  // r14 M3: role "Lead" records the owner's 5.5 pick and hands off to 5.5.
+  {
+    const r = await makeAgentRunner({ startModel: O56, role: "Lead", labels: { "vs.profile-owner": "1" } });
+    try {
+      await r.setConfig({ model: O55, source: "ui-picker", ownerPin: true });
+      assert.equal(r.agent().labels?.[LEAD_MODEL_PICK_LABEL], O55, "role Lead records pick");
+      await withRunnerHandoff({ oldLead: r.agent() }, async ({ handoff, posted, agents }) => {
+        const res = await handoff({ agentId: r.id, trigger: "self", callerId: undefined, retireImmediately: true });
+        assert.ok(res.successorId);
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+        assert.equal(agents.get(res.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+      });
+    } finally {
+      r.cleanup();
+    }
   }
 });

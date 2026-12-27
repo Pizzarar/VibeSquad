@@ -2201,14 +2201,15 @@ test("idea-3109 r16 H3: a live Lead failover records vs.failover-from (the origi
     try {
       const none = await h2.spawn({ provider: C }, { labels: LABELS("Lead - Claude", { role: "lead" }) });
       assert.deepEqual([none.labels["vs.failover-from"], none.labels["vs.profile-auto"]], [undefined, undefined]);
-      const forgedNoFo = await h2.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini", "vs.profile-auto": "1" }) });
-      assert.deepEqual([forgedNoFo.labels?.["vs.failover-from"], forgedNoFo.labels?.["vs.profile-auto"]], [undefined, undefined]);
+      const forgedNoFo = await h2.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini", "vs.profile-auto": "1", "vs.lead-model-pick": "claude-opus-5-5" }) });
+      assert.deepEqual([forgedNoFo.labels?.["vs.failover-from"], forgedNoFo.labels?.["vs.profile-auto"], forgedNoFo.labels?.["vs.lead-model-pick"]], [undefined, undefined, undefined]);
     } finally {
       h2.stop();
     }
-    const forged = await h.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini" }) });
+    const forged = await h.spawnAs(buddy, { provider: C }, { labels: LABELS("Lead - Claude", { role: "lead", "vs.failover-from": "Lead - Gemini", "vs.lead-model-pick": "claude-opus-5-5" }) });
     assert.equal(forged.labels["vs.failover-from"], "Lead - Claude");
     assert.equal(forged.labels["vs.profile-auto"], "1");
+    assert.equal(forged.labels["vs.lead-model-pick"], undefined);
   } finally {
     h.stop();
   }

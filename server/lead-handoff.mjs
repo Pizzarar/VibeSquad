@@ -7,7 +7,7 @@ import { readPreview } from "./branch-preview.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { COORDINATOR_PROFILES, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
 import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { lstat as lstatAsync, open as openAsync } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -1924,10 +1924,23 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const ownerPick = ownerCoordinatorChoice(oldLabels);
   const inherited = ownerPick || fallbackProfileName;
   const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
-  const auto = !requested && !ownerPick;
+  let auto = !requested && !ownerPick;
 
   const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
   const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", profileOpts)];
+  // Stock Lead - Claude is the default chain head; vs.profile-owner remembers the profile name, not the model, so lift it
+  // like an automatic pick unless the row was edited or the outgoing lead keeps a valid pick of the saved model.
+  const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
+  const stockDef = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) ?? null;
+  const stockModel = stockDef?.model ?? "";
+  const wantedRow = !fallback?.custom && stockDef && desiredKey.toLowerCase() === stockLeadName &&
+    String(fallbackProfileName).trim().toLowerCase() === stockLeadName ? findProfile(desiredKey, profiles, lane) : null;
+  const isStockRow = Boolean(wantedRow && wantedRow.provider === stockDef.provider &&
+    (!wantedRow.role || wantedRow.role === "lead") &&
+    String(wantedRow.model ?? "").trim().split("/").pop() === stockModel &&
+    (!wantedRow.modeId || !stockDef.modeId || wantedRow.modeId === stockDef.modeId));
+  const note = String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim();
+  const leadModelPick = !requested && stockModel && note === stockModel ? stockModel : "";
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -1987,6 +2000,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
+  if (isStockRow && !failover) auto = !leadModelPick;
   // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
   const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
@@ -1998,6 +2012,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
+    leadModelPick,
+    isStockRow,
   };
 }
 
@@ -2634,14 +2650,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
-    const { profileName, spawnCfg, failover, auto: autoProfile } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const resolveOpts = {
       requestedProfile,
       lane: laneId,
       slots: dispatchSlots,
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
       ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
       ...(liveQuota ? { usageProviders: liveQuota } : {}),
-    });
+    };
+    const resolved = resolveLeadProfile(oldLead, deps.profilesPath, resolveOpts);
+    const { profileName, spawnCfg, failover, auto: autoProfile, leadModelPick } = resolved;
     // R2: no silent swap. The label shows on the successor; the hook reads it (or the env twin) for `vs.route ... why=failover`.
     const failoverText = failoverLabelText(failover);
 
@@ -2740,6 +2758,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
       // idea-3109 r18 H2: the successor runs the owner's choice: mark it positively so the next successor keeps it.
       ...(!autoProfile && !(failover?.from && failover.from !== profileName) ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
+      ...(leadModelPick ? { [LEAD_MODEL_PICK_LABEL]: leadModelPick } : {}),
     };
 
     timer.mark("prep");
@@ -2783,6 +2802,28 @@ export function createLeadHandoffCoordinator(deps = {}) {
       labels: { ...(created?.labels ?? {}), ...newLabels },
       prompt,
     };
+
+    if (!adoptable && !requestedProfile && resolved.isStockRow) {
+      try {
+        const fresh = await getAgent(oldLead.id);
+        const pickOf = (a) => String(a?.labels?.[LEAD_MODEL_PICK_LABEL] ?? "").trim();
+        if (fresh && pickOf(fresh) !== pickOf(oldLead)) {
+          const next = resolveLeadProfile(fresh, deps.profilesPath, resolveOpts);
+          if (next.isStockRow && next.spawnCfg?.provider === spawnCfg.provider && (next.spawnCfg.model !== spawnCfg.model || next.leadModelPick !== leadModelPick)) {
+            const owner = !next.auto && !(next.failover?.from && next.failover.from !== next.profileName);
+            const pickPatch = { [LEAD_MODEL_PICK_LABEL]: next.leadModelPick, [LEAD_PROFILE_AUTO_LABEL]: next.auto ? "1" : "", [LEAD_PROFILE_OWNER_LABEL]: owner ? "1" : "" };
+            await setLabels(successor.id, pickPatch);
+            Object.assign(successor.labels, pickPatch);
+            if (next.spawnCfg.model !== spawnCfg.model && typeof deps.setAgentConfig === "function") {
+              await deps.setAgentConfig(successor.id, { model: next.spawnCfg.model, source: "profile-enforce" });
+              successor.model = next.spawnCfg.model;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(`[vibesquad] lead-handoff: post-create pick sync failed for ${successor.id}: ${e?.message ?? e}`);
+      }
+    }
 
     if (adoptable && (inherited.length || chipsLane)) {
       const target = agentTeamAndLane(adoptable, teams);
@@ -4450,6 +4491,11 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       async setLabels(agentId, labels, name) {
         if (connected && client && typeof backend.updateAgent === "function") {
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
+        }
+      },
+      async setAgentConfig(agentId, config) {
+        if (connected && client && typeof backend.setAgentConfig === "function") {
+          return await backend.setAgentConfig(agentId, config);
         }
       },
       async clearLabelsIf(agentId, op) {
