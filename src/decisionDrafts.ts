@@ -326,7 +326,15 @@ export type AnswerNotice = { key: number; id: string; text: string; tone: "ok" |
 let notices: readonly AnswerNotice[] = [];
 let noticeSeq = 0;
 const noticeSubs = new Set<() => void>();
-const setNotices = (next: readonly AnswerNotice[]) => { notices = next; noticeSubs.forEach((f) => f()); };
+const setNotices = (next: readonly AnswerNotice[]) => {
+  notices = next;
+  // Keys only grow, so a shown-key for a notice that is gone can never be asked about again: drop it.
+  if (shownNotices.size > 0) {
+    const live = new Set(next.map((n) => n.key));
+    for (const k of [...shownNotices]) if (!live.has(k)) shownNotices.delete(k);
+  }
+  noticeSubs.forEach((f) => f());
+};
 /** Keep a notice about an ask's answer on screen after its row is gone, until the owner closes it. One per id. */
 export function pushAnswerNotice(id: string, text: string, tone: "ok" | "warn" = "warn", askIds?: readonly string[], opts?: { savedDraft?: boolean }): void {
   const entry: AnswerNotice = {

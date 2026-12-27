@@ -19,6 +19,7 @@ import { rolePickRows, useProfiles } from "./profiles";
 import { triggerUpdateInstall, useUpdaterStatus } from "./userName";
 import { clearSession, isRemote } from "./remoteSession";
 import { KeybindingsEditor } from "./KeybindingsEditor";
+import { requestFailureText } from "./requestFailureCopy.ts";
 import {
   allSettings,
   exportPrefs,
@@ -520,7 +521,7 @@ function UnstickButton() {
       const close = ask.close?.map(({ pid, startedMs, sig }) => ({ pid, startedMs, sig }));
       const r = await fetch("/__vibesquad/unstick/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ close, confirmRestart: ask.confirmRestart === true }) });
       const reply = (await r.json().catch(() => null)) as UnstickResult | null;
-      setRes(r.ok && reply && (reply.found || !reply.ok) ? reply : { ok: false, old: !reply && (r.ok || r.status === 404), error: reply?.error ?? `HTTP ${r.status}` });
+      setRes(r.ok && reply && (reply.found || !reply.ok) ? reply : { ok: false, old: !reply && (r.ok || r.status === 404), error: reply?.error ?? requestFailureText(r.status) });
     } catch (e) {
       setRes({ ok: false, error: String((e as Error)?.message ?? e) });
     } finally {
@@ -613,7 +614,7 @@ function RestartRunnerButton() {
     setConfirming(false);
     try {
       const r = await fetch("/__vibesquad/restart-runner", { method: "POST" });
-      setRes((await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }))) as RestartRunnerResult);
+      setRes((await r.json().catch(() => ({ ok: false, error: requestFailureText(r.status) }))) as RestartRunnerResult);
     } catch (e) {
       setRes({ ok: false, error: String((e as Error)?.message ?? e) });
     } finally {
