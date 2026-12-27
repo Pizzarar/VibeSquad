@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
 import { acpGateRefusal, hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
@@ -1607,4 +1607,85 @@ test("Solid649 H1: writeGuardRefusal preserves leading and trailing whitespace i
   assert.equal(writeGuardRefusal({ kind: "delete", rawInput: { path: "lead.txt" } }, { cwd: wt, env: wEnv }), null);
   assert.equal(writeGuardRefusal({ kind: "write", rawInput: { path: join(sHome, ".vibesquad", "worktrees", "wt", "ok.txt") } }, { cwd: repo, env: wEnv }), null);
   assert.equal(writeGuardRefusal({ tool_name: "apply_patch", tool_input: { patch: `*** Begin Patch\n*** Update File: ${safeFile}\n*** End Patch` } }, { cwd: repo, env: wEnv }), null);
+});
+
+test("Solid652 H1: overlapping or symlinked managed roots never expose ~/.vibesquad internal state", () => {
+  const sHome = join(root, "h652-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const vsTeams = join(vsDir, "teams", "t1");
+  const vsWorktrees = join(vsDir, "worktrees", "P", "u");
+  const vsScratch = join(vsDir, "scratch", "P", "u");
+  const vsCache = join(vsDir, "cache", "P");
+  const vsServer = join(vsDir, "server.json");
+  mkdirSync(vsTeams, { recursive: true });
+  mkdirSync(vsWorktrees, { recursive: true });
+  mkdirSync(vsScratch, { recursive: true });
+  mkdirSync(vsCache, { recursive: true });
+  writeFileSync(vsServer, "{}");
+  const vsTeamFile = join(vsTeams, "roster.json");
+  writeFileSync(vsTeamFile, "{}");
+  const wtFile = join(vsWorktrees, "a.ts");
+  const scratchFile = join(vsScratch, "note.md");
+  const cacheFile = join(vsCache, "c.bin");
+
+  // Normal non-overlapping default config: canonical subdirs allowed, internal state denied
+  const defaultEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-652-h1", VS_ROLE: "worker" };
+  assert.equal(isVibesquadInternalPath(vsServer, { env: defaultEnv }), true);
+  assert.equal(isVibesquadInternalPath(vsTeamFile, { env: defaultEnv }), true);
+  assert.equal(isVibesquadInternalPath(wtFile, { env: defaultEnv }), false);
+  assert.equal(isVibesquadInternalPath(scratchFile, { env: defaultEnv }), false);
+  assert.equal(isVibesquadInternalPath(cacheFile, { env: defaultEnv }), false);
+
+  // VIBESQUAD_SCRATCH_DIR=~/.vibesquad: overlapping root rejected, internal state stays denied
+  const scratchEqVsEnv = { ...defaultEnv, VIBESQUAD_SCRATCH_DIR: vsDir };
+  const bScratchEq = vibesquadBoundaryRoots(scratchEqVsEnv);
+  assert.ok(bScratchEq.deniedVs.includes(vsDir), `deniedVs should include ${vsDir}: ${JSON.stringify(bScratchEq)}`);
+  assert.equal(bScratchEq.allowedSubroots.includes(vsDir), false);
+  assert.equal(isVibesquadInternalPath(vsServer, { env: scratchEqVsEnv }), true);
+  assert.equal(isVibesquadInternalPath(vsTeamFile, { env: scratchEqVsEnv }), true);
+  assert.equal(isVibesquadInternalPath(scratchFile, { env: scratchEqVsEnv }), true);
+  assert.equal(isVibesquadInternalPath(wtFile, { env: scratchEqVsEnv }), false);
+  assert.equal(isVibesquadInternalPath(cacheFile, { env: scratchEqVsEnv }), false);
+  assert.match(writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: vsServer } }, { cwd: repo, env: scratchEqVsEnv }) ?? "", /internal state/);
+  assert.match(mktempStateRefusal('mktemp -d "$HOME/.vibesquad/x.XXXXXX"', { cwd: repo, env: scratchEqVsEnv }) ?? "", /internal state/);
+
+  // VIBESQUAD_WORKTREES_DIR=~/.vibesquad/.. (home): containing root rejected, internal state stays denied
+  const wtParentEnv = { ...defaultEnv, VIBESQUAD_WORKTREES_DIR: join(vsDir, "..") };
+  const bWtParent = vibesquadBoundaryRoots(wtParentEnv);
+  assert.ok(bWtParent.deniedVs.includes(vsDir), `deniedVs should include ${vsDir}: ${JSON.stringify(bWtParent)}`);
+  assert.equal(bWtParent.allowedSubroots.length, 0, `expected no allowedSubroots: ${JSON.stringify(bWtParent)}`);
+  assert.equal(isVibesquadInternalPath(vsServer, { env: wtParentEnv }), true);
+  assert.equal(isVibesquadInternalPath(vsTeamFile, { env: wtParentEnv }), true);
+  assert.equal(isVibesquadInternalPath(wtFile, { env: wtParentEnv }), true);
+  assert.match(writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: vsServer } }, { cwd: repo, env: wtParentEnv }) ?? "", /internal state/);
+  assert.match(mktempStateRefusal('mktemp -d "$HOME/.vibesquad/x.XXXXXX"', { cwd: repo, env: wtParentEnv }) ?? "", /internal state/);
+
+  // Direct non-canonical managed root inside ~/.vibesquad (teams) is rejected
+  const scratchTeamsEnv = { ...defaultEnv, VIBESQUAD_SCRATCH_DIR: vsTeams };
+  const bScratchTeams = vibesquadBoundaryRoots(scratchTeamsEnv);
+  assert.equal(bScratchTeams.allowedSubroots.includes(vsTeams), false);
+  assert.equal(isVibesquadInternalPath(vsTeamFile, { env: scratchTeamsEnv }), true);
+  assert.equal(isVibesquadInternalPath(wtFile, { env: scratchTeamsEnv }), false);
+  assert.equal(isVibesquadInternalPath(cacheFile, { env: scratchTeamsEnv }), false);
+
+  if (process.platform !== "win32") {
+    // Symlinked managed root pointing to ~/.vibesquad/teams is rejected
+    const symTeams = join(root, "sym-managed-teams-652");
+    symlinkSync(vsTeams, symTeams);
+    const symEnv = { ...defaultEnv, VIBESQUAD_SCRATCH_DIR: symTeams };
+    const bSym = vibesquadBoundaryRoots(symEnv);
+    assert.ok(bSym.deniedVs.includes(vsDir));
+    assert.equal(bSym.allowedSubroots.includes(vsTeams), false);
+    assert.equal(bSym.allowedSubroots.includes(symTeams), false);
+    assert.equal(isVibesquadInternalPath(join(symTeams, "roster.json"), { env: symEnv }), true);
+    assert.equal(isVibesquadInternalPath(vsTeamFile, { env: symEnv }), true);
+    assert.equal(isVibesquadInternalPath(wtFile, { env: symEnv }), false);
+    assert.equal(isVibesquadInternalPath(cacheFile, { env: symEnv }), false);
+    assert.match(writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: join(symTeams, "roster.json") } }, { cwd: repo, env: symEnv }) ?? "", /internal state/);
+
+    // Symlink inside a normal managed root pointing into ~/.vibesquad/teams is denied
+    const innerSym = join(vsWorktrees, "teams-link");
+    symlinkSync(vsTeams, innerSym);
+    assert.equal(isVibesquadInternalPath(join(innerSym, "roster.json"), { env: defaultEnv }), true);
+  }
 });

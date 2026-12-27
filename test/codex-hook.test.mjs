@@ -193,6 +193,32 @@ test("L1: an argv-array command is joined and judged; any other non-string warns
   assert.equal(warned.length, 2, "a missing command is not a malformed one");
 });
 
+test("Solid652 H2: argv-array command preserves shell -c script boundaries", () => {
+  const vsDir = join(base.HOME, ".vibesquad");
+  mkdirSync(vsDir, { recursive: true });
+  const w = { ...base, VS_ROLE: "worker", TMPDIR: "/tmp" };
+  const bashArgv = ["bash", "-c", 'mktemp -d "$HOME/.vibesquad/x.XXXXXX"'];
+  const shArgv = ["sh", "-c", 'cd /tmp && mktemp -d "$HOME/.vibesquad/x.XXXXXX"'];
+  const loginArgv = ["bash", "-lc", "mktemp -d ~/.vibesquad/x.XXXXXX"];
+  const nestedQuoteArgv = ["bash", "-c", `mktemp -d '${join(vsDir, "x.XXXXXX")}'`];
+
+  assert.equal(codexCommandText({ tool_input: { command: bashArgv } }), `bash -c 'mktemp -d "$HOME/.vibesquad/x.XXXXXX"'`);
+  for (const cmd of [bashArgv, shArgv, loginArgv, nestedQuoteArgv]) {
+    assert.match(
+      codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: cmd } }, { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "",
+      /VibeSquad internal state/,
+      JSON.stringify(cmd),
+    );
+  }
+  // Safe multiword -c scripts remain allowed, and R6 inside -c still fires
+  assert.equal(codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "mktemp -d /tmp/codex-ok.XXXXXX"] } }, { env: w }), null);
+  assert.equal(codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "cd /tmp && mktemp -d ok.XXXXXX"] } }, { env: w }), null);
+  assert.match(
+    codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command: ["bash", "-c", "sleep 45"] } }, { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "",
+    /R6/,
+  );
+});
+
 test("M1: node missing -> the injected hook command exits 127 with no stdout (codex runs past a failed hook: live 12-12)", { skip: POSIX_ONLY }, () => {
   const env = { ...gatedEnv("worker"), VS_SHELL_GATE_NODE: join(root, "no-such-node") };
   const r = runHookRaw("sleep 45", env);

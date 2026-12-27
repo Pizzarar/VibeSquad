@@ -1188,26 +1188,47 @@ export function isWorkerAllowedDir(target, { env = process.env } = {}) {
   return isManagedDir(target, { env }) || isToolStateDir(target, { env });
 }
 
-/** Lexical and resolved VibeSquad internal-state roots and managed worktree/scratch/cache subroots inside them. */
-export function vibesquadBoundaryRoots(env = process.env) {
+const VS_MANAGED_SUBDIRS = ['worktrees', 'scratch', 'cache'];
+const isSafeManagedRoot = (p, vsRoots) =>
+  !vsRoots.some((vs) => within(vs, p))
+  && vsRoots.every((vs) => !within(p, vs) || VS_MANAGED_SUBDIRS.some((sub) => within(p, path.join(vs, sub))));
+
+function resolveVibesquadBoundary(env = process.env) {
   const home = path.resolve(env.HOME || env.USERPROFILE || os.homedir());
   const managedRaw = [resolveManagedWorktreeRoot(env, home), resolveManagedScratchRoot(env, home), resolveManagedCacheRoot(env, home)];
   const vsRaw = [env.VIBESQUAD_HOME, path.join(home, '.vibesquad')].filter(Boolean);
-  const managed = [...new Set(managedRaw.flatMap((r) => [path.resolve(r), real(r)]))];
-  const vsHomes = [...new Set(vsRaw.flatMap((r) => [path.resolve(r), real(r)]))];
-  const deniedVs = vsHomes.filter((vs) => !managed.some((m) => within(vs, m)));
-  const allowedSubroots = managed.filter((m) => deniedVs.some((vs) => within(m, vs)));
+  const vsReal = [...new Set(vsRaw.map((r) => real(r)))];
+  const deniedVs = [...new Set(vsRaw.flatMap((r) => [path.resolve(r), real(r)]))];
+  const safeManaged = [];
+  const safeManagedReal = [];
+  for (const r of managedRaw) {
+    const lex = path.resolve(r);
+    const resolved = real(r);
+    if (isSafeManagedRoot(lex, deniedVs) && isSafeManagedRoot(resolved, deniedVs)) {
+      safeManaged.push(lex, resolved);
+      safeManagedReal.push(resolved);
+    }
+  }
+  return {
+    vsReal,
+    deniedVs,
+    safeManagedReal: [...new Set(safeManagedReal)],
+    allowedSubroots: [...new Set(safeManaged)].filter((m) => deniedVs.some((vs) => within(m, vs))),
+  };
+}
+
+/** Lexical and resolved VibeSquad internal-state roots and safe managed worktree/scratch/cache subroots inside them. */
+export function vibesquadBoundaryRoots(env = process.env) {
+  const { deniedVs, allowedSubroots } = resolveVibesquadBoundary(env);
   return { deniedVs, allowedSubroots };
 }
 
 /** True when `target` is inside ~/.vibesquad (or VIBESQUAD_HOME) outside the managed worktree/scratch/cache roots. */
 export function isVibesquadInternalPath(target, { env = process.env } = {}) {
   const at = real(target);
-  const home = path.resolve(env.HOME || os.homedir());
-  const managed = [resolveManagedWorktreeRoot(env, home), resolveManagedScratchRoot(env, home), resolveManagedCacheRoot(env, home)].map((r) => real(r));
-  if (managed.some((r) => within(at, r))) return false;
-  const vsHomes = [env.VIBESQUAD_HOME, path.join(home, '.vibesquad')].filter(Boolean).map((r) => real(r));
-  return vsHomes.some((vs) => within(at, vs));
+  const { vsReal, safeManagedReal } = resolveVibesquadBoundary(env);
+  if (safeManagedReal.some((r) => within(at, r))) return false;
+  return vsReal.some((vs) => within(at, vs));
 }
 
 function isMoveTool(tool) {

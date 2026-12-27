@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
@@ -1099,5 +1099,93 @@ test('Solid647 H2: ACP refuses move permission requests missing either source or
   for (const id of [107, 108]) {
     assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `protected move ${id} must refuse`);
     assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /internal state/, `request ${id}`);
+  }
+});
+
+test('Solid652 H1: guardEditPermissions keeps protected ~/.vibesquad roots denied when managed roots overlap or symlink into them', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-overlap-652-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const vsTeams = path.join(vsDir, 'teams', 't1');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  const scratch = path.join(vsDir, 'scratch', 'P', 'u');
+  const cache = path.join(vsDir, 'cache', 'P');
+  mkdirSync(vsTeams, { recursive: true });
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  mkdirSync(cache, { recursive: true });
+
+  const captureEditRules = (editConfig, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: process.env.PATH,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: editConfig } }),
+      ...extraEnv,
+    };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role: 'worker' }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  const normVs = vsDir.replaceAll('\\', '/');
+  const vsServer = path.join(vsDir, 'server.json');
+  const vsTeamFile = path.join(vsTeams, 'roster.json');
+  const wtFile = path.join(worktree, 'a.ts');
+  const scratchFile = path.join(scratch, 'note.md');
+  const cacheFile = path.join(cache, 'c.bin');
+
+  // Default non-overlapping config: canonical subdirs allowed, protected internal state denied
+  const defRules = captureEditRules({ '*': 'allow' });
+  assert.equal(evalEdit(defRules, vsServer), 'deny');
+  assert.equal(evalEdit(defRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(defRules, wtFile), 'allow');
+  assert.equal(evalEdit(defRules, scratchFile), 'allow');
+  assert.equal(evalEdit(defRules, cacheFile), 'allow');
+
+  // VIBESQUAD_SCRATCH_DIR=~/.vibesquad: protected root must stay denied even with broad allow rules
+  const scratchEqRules = captureEditRules({ '*': 'allow', [`${normVs}/**`]: 'allow' }, { VIBESQUAD_SCRATCH_DIR: vsDir });
+  assert.equal(evalEdit(scratchEqRules, vsServer), 'deny');
+  assert.equal(evalEdit(scratchEqRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(scratchEqRules, scratchFile), 'deny');
+  assert.equal(evalEdit(scratchEqRules, wtFile), 'allow');
+  assert.equal(evalEdit(scratchEqRules, cacheFile), 'allow');
+
+  // VIBESQUAD_WORKTREES_DIR=~/.vibesquad/.. (home): containing root must not drop deniedVs
+  const wtParentRules = captureEditRules({ '*': 'allow' }, { VIBESQUAD_WORKTREES_DIR: path.join(vsDir, '..') });
+  assert.equal(evalEdit(wtParentRules, vsServer), 'deny');
+  assert.equal(evalEdit(wtParentRules, vsTeamFile), 'deny');
+  assert.equal(evalEdit(wtParentRules, wtFile), 'deny');
+  assert.equal(evalEdit(wtParentRules, path.join(home, 'ok.txt')), 'allow');
+
+  if (process.platform !== 'win32') {
+    const symTeams = path.join(dir, 'sym-teams');
+    symlinkSync(vsTeams, symTeams);
+    const symRules = captureEditRules({ '*': 'allow' }, { VIBESQUAD_SCRATCH_DIR: symTeams });
+    assert.equal(evalEdit(symRules, vsServer), 'deny');
+    assert.equal(evalEdit(symRules, vsTeamFile), 'deny');
+    assert.equal(evalEdit(symRules, wtFile), 'allow');
+    assert.equal(evalEdit(symRules, cacheFile), 'allow');
   }
 });

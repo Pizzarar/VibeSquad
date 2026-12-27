@@ -46,11 +46,14 @@ const CONFIG_ENV = 'CODEX_CONFIG';
 /** Records the scoped trust entry and feature changes for cleanup of an inherited gated env. */
 export const CODEX_GATE_MARK_ENV = 'VS_CODEX_GATE';
 
-/** The command text a payload hands the shell: a string, or an argv array joined with spaces; null when there is none. */
+const sq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const quoteArg = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : sq(s));
+
+/** The command text a payload hands the shell: a string, or an argv array joined with POSIX quoting when needed to preserve boundaries; null when there is none. */
 export function codexCommandText(input, warn = (m) => process.stderr.write(`${m}\n`)) {
   const c = input?.tool_input?.command;
   if (typeof c === 'string') return c;
-  if (Array.isArray(c) && c.every((a) => typeof a === 'string')) return c.join(' ');
+  if (Array.isArray(c) && c.every((a) => typeof a === 'string')) return c.map(quoteArg).join(' ');
   if (c !== undefined && c !== null) warn(`vs codex-hook: tool_input.command is ${Array.isArray(c) ? 'an array with non-strings' : typeof c}, not judged; command allowed`);
   return null;
 }
@@ -68,7 +71,6 @@ export function codexHookDecision(input, { env = process.env, now = Date.now(), 
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
 }
 
-const sq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 /** The hook command codex runs (through a POSIX shell, like agy's hooks.json): the node applyShellGate recorded, else PATH node. */
 export function codexHookCommand(hook = CODEX_HOOK) {
   return `NODE_OPTIONS= "\${VS_SHELL_GATE_NODE:-node}" ${sq(hook)}`;
