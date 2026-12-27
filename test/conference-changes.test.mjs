@@ -1309,3 +1309,97 @@ test("Conf37 M2: disabling a doc mid-extraction changes roomSourceRevision and d
   assert.doesNotMatch(JSON.stringify(afterGet.changes), /DISABLED_DOC_TEXT/);
   assert.equal(stored()[0].changes, undefined);
 });
+
+test("Conf41 M1: todayQuote must match on complete statement boundaries (no mid-sentence slicing)", () => {
+  const room = {
+    title: "Fast Travel & Hunter",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "camp-rules.md",
+        enabled: true,
+        text: [
+          "No fast travel is available until chapter ten.",
+          "- There is no hunter. No trader leads trapping, fishing or cooking.",
+          "1. Camp fires burn for six hours.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  assert.ok(packetText.includes("No fast travel is available until chapter ten."));
+  assert.ok(packetText.includes("There is no hunter. No trader leads trapping, fishing or cooking."));
+  assert.ok(packetText.includes("Camp fires burn for six hours."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Mid-sentence negation stripped",
+        today: "fast travel is available",
+        todayQuote: "fast travel is available",
+        change: "Enable fast travel earlier.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "fast travel is available", after: "Chapter 2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-sentence qualifier truncated",
+        today: "No fast travel is available",
+        todayQuote: "No fast travel is available",
+        change: "Unlock fast travel in chapter 3.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Complete sentence preserved",
+        today: "No fast travel is available until chapter ten.",
+        todayQuote: "No fast travel is available until chapter ten.",
+        change: "Unlock fast travel in chapter 3.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Chapter 10", after: "Chapter 3" },
+      },
+      {
+        section: "Camp",
+        title: "Complete bullet preserved",
+        today: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add a hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Complete numbered item preserved",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend camp fire burn time to twelve hours.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetText);
+
+  // Mid-sentence negation strip -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  // Mid-sentence qualifier truncation -> Not stated.
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[1].todayQuote, undefined);
+
+  // Complete sentence -> preserved intact (both today and swap.before).
+  assert.equal(parsed.cards[2].today, "No fast travel is available until chapter ten.");
+  assert.equal(parsed.cards[2].todayQuote, "No fast travel is available until chapter ten.");
+  assert.equal(parsed.cards[2].picture.before, "No fast travel is available until chapter ten.");
+
+  // Complete bullet statement -> preserved intact.
+  assert.equal(parsed.cards[3].today, "There is no hunter. No trader leads trapping, fishing or cooking.");
+  assert.equal(parsed.cards[3].todayQuote, "There is no hunter. No trader leads trapping, fishing or cooking.");
+
+  // Complete numbered list statement -> preserved intact.
+  assert.equal(parsed.cards[4].today, "Camp fires burn for six hours.");
+  assert.equal(parsed.cards[4].todayQuote, "Camp fires burn for six hours.");
+});

@@ -475,6 +475,41 @@ function normQuote(value, maxLen = MAX_FIELD_LEN) {
     .trim();
 }
 
+function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
+  return plainText(String(value ?? ""), maxLen)
+    .toLowerCase()
+    .replace(/[“”„‟]/g, '"')
+    .replace(/[’‘]/g, "'")
+    .split("\n")
+    .map(line => line.replace(/[ \t]+/g, " ").trim())
+    .join("\n");
+}
+
+function hasCompleteStatementMatch(packetNorm, qNorm) {
+  if (!packetNorm || !qNorm) return false;
+  let from = 0;
+  while (from <= packetNorm.length - qNorm.length) {
+    const idx = packetNorm.indexOf(qNorm, from);
+    if (idx === -1) return false;
+    const beforeStart = idx === 0 ? 0 : packetNorm.lastIndexOf("\n", idx - 1) + 1;
+    const lineBefore = idx === 0 ? "" : packetNorm.slice(beforeStart, idx);
+    const validStart =
+      idx === 0
+      || packetNorm[idx - 1] === "\n"
+      || /[.!?:;][ \t]+$/.test(lineBefore)
+      || /^[ \t]*(?:[-*•]+|\d+[.)]|#+)[ \t]+$/.test(lineBefore);
+    const afterChar = idx + qNorm.length < packetNorm.length ? packetNorm[idx + qNorm.length] : "";
+    const validEnd =
+      /[.!?]$/.test(qNorm)
+      || afterChar === ""
+      || afterChar === "\n"
+      || /[.!?;]/.test(afterChar);
+    if (validStart && validEnd) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
 function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   const today = plainText(rawToday, MAX_FIELD_LEN);
   if (!today || /^not\s+stated\.?$/i.test(today)) return { today: "Not stated" };
@@ -483,7 +518,7 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   if (!qNorm || !packetNorm) return { today: "Not stated" };
   const wordCount = qNorm.split(/\s+/).filter(Boolean).length;
   if (qNorm.length < 12 && wordCount < 3) return { today: "Not stated" };
-  if (!packetNorm.includes(qNorm)) return { today: "Not stated" };
+  if (!hasCompleteStatementMatch(packetNorm, qNorm)) return { today: "Not stated" };
 
   // Ensure any currency or percentage literal in `today` is also backed by the packet.
   const literals = today.toLowerCase().match(/(?:[$€£]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*%)/g) ?? [];
@@ -523,7 +558,7 @@ export function validateChangesPayload(raw, room = {}, packetText = null) {
   }
 
   const validImageIds = collectRoomImageIds(room);
-  const packetNorm = normQuote(packetText ?? buildChangesPacket(room), MAX_EXTRACTOR_PACKET_CHARS);
+  const packetNorm = normPacketForQuotes(packetText ?? buildChangesPacket(room), MAX_EXTRACTOR_PACKET_CHARS);
   const usedCardIds = new Set();
   const rawIdToCardId = new Map();
   const cards = [];

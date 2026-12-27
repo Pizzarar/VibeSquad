@@ -1143,3 +1143,255 @@ test("Conf34 regressions: M3 retry after transient failure, L1 single Retry", { 
     await ctxL1.close();
   }
 });
+
+test("Conf41 H1: queued Keep PATCH is NOT dropped when switching to Room during in-flight note PATCH", { timeout: 60_000 }, async () => {
+  let releaseNote;
+  const noteStarted = new Promise(resolve => { releaseNote = resolve; });
+  let finishNote;
+  const noteGate = new Promise(resolve => { finishNote = resolve; });
+  const patchLog = [];
+  let serverMarks = { cards: {}, questions: {} };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(serverMarks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchLog.push(body);
+        if ("note" in body) {
+          releaseNote();
+          await noteGate;
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    const noteInput = campCard.getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    // Start slow note PATCH (blur triggers immediate PATCH).
+    await noteInput.fill("Keep this note too");
+    await noteInput.blur();
+    await noteStarted;
+
+    // While note PATCH is still in flight, click Keep (queues behind note) and immediately switch to Room.
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-changes-view").waitFor({ state: "detached" });
+
+    // Now let the slow note PATCH finish while ConferenceChanges is unmounted.
+    finishNote();
+    const deadline = Date.now() + 4000;
+    while (patchLog.length < 2 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    assert.equal(patchLog.length, 2, `expected both note and Keep PATCHes, got ${JSON.stringify(patchLog)}`);
+    assert.equal(serverMarks.cards["card-camp"]?.note, "Keep this note too");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+
+    // Return to What's changing and verify both persisted.
+    await page.getByTestId("conf-view-changes").click();
+    const returnedCard = page.locator('[data-card-id="card-camp"]');
+    await returnedCard.waitFor();
+    assert.equal(await returnedCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(await returnedCard.getByTestId("conf-card-note").inputValue(), "Keep this note too");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf41 H2: delayed 409 does not erase newer local edit (same rev retries, new rev preserves draft)", { timeout: 60_000 }, async () => {
+  // Part A: delayed 409 with the SAME cardsRevision + fingerprints -> stale 409 ignored, edit 2 PATCH succeeds.
+  let releaseEdit1A;
+  const edit1AStarted = new Promise(resolve => { releaseEdit1A = resolve; });
+  let finishEdit1A;
+  const edit1AGate = new Promise(resolve => { finishEdit1A = resolve; });
+  const notesA = [];
+  let marksA = { cards: {}, questions: {} };
+
+  const ctxA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxA.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxA.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marksA) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if ("note" in body) {
+          notesA.push(body.note);
+          if (body.note === "edit 1 same rev 409") {
+            releaseEdit1A();
+            await edit1AGate;
+            return route.fulfill({
+              status: 409,
+              json: {
+                ok: false,
+                error: "Cards changed after you loaded them.",
+                changes: makeModelChanges(marksA),
+              },
+            });
+          }
+        }
+        marksA = applyServerPatch(marksA, body);
+        return route.fulfill({ json: { ok: true, marks: marksA } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const noteInput = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    await noteInput.fill("edit 1 same rev 409");
+    await noteInput.blur();
+    await edit1AStarted;
+
+    // Type edit 2 while edit 1 is in flight (leaves it debounced or blurred — test blur path).
+    await noteInput.fill("edit 2 wins");
+    await noteInput.blur();
+    finishEdit1A();
+
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.deepEqual(notesA, ["edit 1 same rev 409", "edit 2 wins"]);
+    assert.equal(marksA.cards["card-camp"].note, "edit 2 wins");
+    assert.equal(await noteInput.inputValue(), "edit 2 wins");
+  } finally {
+    await ctxA.close();
+  }
+
+  // Part B: delayed 409 with a NEW cardsRevision + fingerprint -> edit 2 draft stays visible with review notice, not auto-sent.
+  let releaseEdit1B;
+  const edit1BStarted = new Promise(resolve => { releaseEdit1B = resolve; });
+  let finishEdit1B;
+  const edit1BGate = new Promise(resolve => { finishEdit1B = resolve; });
+  const patchesB = [];
+  let marksB = { cards: {}, questions: {} };
+
+  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxB.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxB.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marksB) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchesB.push(body);
+        if (body.note === "edit 1 old rev") {
+          releaseEdit1B();
+          await edit1BGate;
+          const updated = makeModelChanges(marksB);
+          updated.generatedAt = "2026-12-26T22:99:00.000Z";
+          updated.cards[0].change = "Regenerated camp proposal v2.";
+          updated.cards[0].fingerprint = "fp-card-camp-v2";
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards changed after you loaded them.",
+              changes: updated,
+            },
+          });
+        }
+        marksB = applyServerPatch(marksB, body);
+        return route.fulfill({ json: { ok: true, marks: marksB } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const noteInput = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    await noteInput.fill("edit 1 old rev");
+    await noteInput.blur();
+    await edit1BStarted;
+
+    // Type edit 2 (leave debounced without blurring) while edit 1 is still in flight.
+    await noteInput.fill("edit 2 precious draft");
+    finishEdit1B();
+
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Regenerated camp proposal v2."));
+    assert.equal(await noteInput.inputValue(), "edit 2 precious draft", "newer draft must NOT be blanked by delayed 409");
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards updated — review and save your draft/);
+
+    // Wait past debounce window to prove draft was NOT auto-sent against the changed card fingerprint.
+    await page.waitForTimeout(550);
+    assert.equal(patchesB.length, 1, "draft must wait for review before saving against new fingerprint");
+
+    // Once user reviews and blurs again, the preserved draft saves cleanly against the new revision & fingerprint.
+    await noteInput.focus();
+    await noteInput.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(patchesB.length, 2);
+    assert.equal(patchesB[1].note, "edit 2 precious draft");
+    assert.equal(patchesB[1].fingerprint, "fp-card-camp-v2");
+    assert.equal(marksB.cards["card-camp"].note, "edit 2 precious draft");
+  } finally {
+    await ctxB.close();
+  }
+});

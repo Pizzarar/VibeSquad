@@ -294,7 +294,8 @@ export function ConferenceChanges({
   const [pageIndex, setPageIndex] = useState(0);
 
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const debouncedPatchesRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
+  const debouncedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
+  const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const fieldSeqRef = useRef<Map<string, number>>(new Map());
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
   const changesRef = useRef<RoomChangesState | null>(null);
@@ -334,41 +335,89 @@ export function ConferenceChanges({
     return seq;
   };
 
-  const applyServerState = (nextChanges: RoomChangesState, conflictMsg?: string) => {
+  const canApplyDraftToState = (nextChanges: RoomChangesState, patch: SaveChangeMarksInput): boolean => {
+    if (patch.cardId !== undefined) return nextChanges.cards.some(c => c.id === patch.cardId);
+    if (patch.questionId !== undefined) return nextChanges.questions.some(q => q.id === patch.questionId);
+    return "roomNote" in patch;
+  };
+
+  const isSameCardsRevisionAndFingerprints = (a: RoomChangesState | null, b: RoomChangesState | null): boolean => {
+    if (!a || !b) return false;
+    const revA = cardsRevisionOf(a);
+    const revB = cardsRevisionOf(b);
+    if (!revA || revA !== revB) return false;
+    const cardsA = a.cards ?? [];
+    const cardsB = b.cards ?? [];
+    if (cardsA.length !== cardsB.length) return false;
+    return cardsA.every((card, idx) => {
+      const other = cardsB[idx];
+      return other && card.id === other.id && (card.fingerprint ?? "") === (other.fingerprint ?? "");
+    });
+  };
+
+  const applyServerState = (
+    nextChanges: RoomChangesState,
+    conflict?: { message: string; fieldKey: string; seq: number },
+  ) => {
+    const preservedDrafts: Array<[string, SaveChangeMarksInput]> = [];
+    if (conflict) {
+      for (const [key, entry] of dirtyPatchesRef.current.entries()) {
+        const isNewerSameField = key === conflict.fieldKey && entry.seq > conflict.seq;
+        const isOtherDirtyField = key !== conflict.fieldKey;
+        const isPendingDebounced = debouncedPatchesRef.current.has(key);
+        if ((isNewerSameField || isOtherDirtyField || isPendingDebounced) && canApplyDraftToState(nextChanges, entry.patch)) {
+          preservedDrafts.push([key, entry.patch]);
+        }
+      }
+    }
+
     for (const timer of timersRef.current.values()) clearTimeout(timer);
     timersRef.current.clear();
     debouncedPatchesRef.current.clear();
+    dirtyPatchesRef.current.clear();
     for (const [key, seq] of fieldSeqRef.current.entries()) {
       fieldSeqRef.current.set(key, seq + 1);
     }
-    if (conflictMsg) failedKeysRef.current.clear();
+    if (conflict) failedKeysRef.current.clear();
     const serverMarks = normalizeServerMarks(nextChanges.marks);
+    let mergedMarks = serverMarks;
+    for (const [key, patch] of preservedDrafts) {
+      mergedMarks = applyMarkPatch(mergedMarks, patch);
+      const bumpedSeq = fieldSeqRef.current.get(key) ?? 1;
+      dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
+    }
     setChangesSynced(nextChanges);
-    setMarksSynced(serverMarks);
+    setMarksSynced(mergedMarks);
     seedSentValues(serverMarks);
-    if (conflictMsg) {
+    if (conflict) {
       setSaveState("error");
-      setSaveError(conflictMsg);
+      setSaveError(
+        preservedDrafts.length > 0
+          ? "Cards updated — review and save your draft"
+          : conflict.message,
+      );
     }
   };
 
   useEffect(() => {
     mountedRef.current = true;
     const activeRoomId = room.id;
+    const seqMap = new Map<string, number>();
+    fieldSeqRef.current = seqMap;
     saveQueueRef.current = Promise.resolve();
     failedKeysRef.current.clear();
-    fieldSeqRef.current.clear();
+    dirtyPatchesRef.current.clear();
     inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
       for (const timer of timersRef.current.values()) clearTimeout(timer);
       timersRef.current.clear();
-      const pending = Array.from(debouncedPatchesRef.current.values());
+      const pending = Array.from(debouncedPatchesRef.current.entries());
       debouncedPatchesRef.current.clear();
       const snapshotChanges = changesRef.current;
       if (snapshotChanges?.final !== false) {
         const rev = snapshotChanges ? cardsRevisionOf(snapshotChanges) : "";
-        for (const patch of pending) {
+        for (const [fieldKey, { patch, seq }] of pending) {
           const card = patch.cardId ? snapshotChanges?.cards.find(c => c.id === patch.cardId) : undefined;
           const payload: SaveChangeMarksInput = {
             ...patch,
@@ -376,7 +425,10 @@ export function ConferenceChanges({
             ...(rev ? { cardsRevision: rev } : {}),
           };
           saveQueueRef.current = saveQueueRef.current
-            .then(() => conference.saveChangeMarks(activeRoomId, payload).then(() => undefined))
+            .then(async () => {
+              if (seqMap.get(fieldKey) !== seq) return;
+              await conference.saveChangeMarks(activeRoomId, payload);
+            })
             .catch(() => {});
         }
       }
@@ -390,10 +442,12 @@ export function ConferenceChanges({
       timersRef.current.delete(fieldKey);
     }
     debouncedPatchesRef.current.delete(fieldKey);
+    dirtyPatchesRef.current.set(fieldKey, { patch, seq });
     inFlightSaveCountRef.current += 1;
     setSaveState("saving");
     setSaveError("");
     const activeRoomId = roomIdRef.current;
+    const seqMap = fieldSeqRef.current;
     const card = patch.cardId ? changesRef.current?.cards.find(c => c.id === patch.cardId) : undefined;
     const payload: SaveChangeMarksInput = {
       ...patch,
@@ -401,8 +455,9 @@ export function ConferenceChanges({
       ...(changesRef.current ? { cardsRevision: cardsRevisionOf(changesRef.current) } : {}),
     };
     const task = saveQueueRef.current.then(async () => {
-      // Skip superseded stale patches before firing the HTTP request.
-      if (!mountedRef.current || roomIdRef.current !== activeRoomId || fieldSeqRef.current.get(fieldKey) !== seq) {
+      // Skip truly superseded edits to the same field, but do not drop queued
+      // edits just because the view unmounted while they waited in saveQueueRef.
+      if (seqMap.get(fieldKey) !== seq) {
         if (mountedRef.current && roomIdRef.current === activeRoomId) {
           inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         }
@@ -413,7 +468,8 @@ export function ConferenceChanges({
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         // Ignore stale outcomes so an older save can never clobber a newer edit.
-        if (fieldSeqRef.current.get(fieldKey) !== seq) return;
+        if (seqMap.get(fieldKey) !== seq) return;
+        dirtyPatchesRef.current.delete(fieldKey);
         const sentText = "note" in patch && typeof patch.note === "string"
           ? patch.note
           : "answer" in patch && typeof patch.answer === "string"
@@ -436,10 +492,15 @@ export function ConferenceChanges({
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         if (err instanceof ConferenceRequestError && err.status === 409 && err.data?.changes && typeof err.data.changes === "object") {
-          applyServerState(err.data.changes as RoomChangesState, msg);
+          const serverChanges = err.data.changes as RoomChangesState;
+          const isStaleEdit = seqMap.get(fieldKey) !== seq;
+          if (isStaleEdit && isSameCardsRevisionAndFingerprints(serverChanges, changesRef.current)) {
+            return;
+          }
+          applyServerState(serverChanges, { message: msg, fieldKey, seq });
           return;
         }
-        if (fieldSeqRef.current.get(fieldKey) !== seq) return;
+        if (seqMap.get(fieldKey) !== seq) return;
         failedKeysRef.current.set(fieldKey, msg);
         setSaveState("error");
         setSaveError(msg);
@@ -457,7 +518,8 @@ export function ConferenceChanges({
     if (locked || !editsAllowed) return;
     const seq = nextFieldSeq(fieldKey);
     setMarksSynced(prev => applyMarkPatch(prev, patch));
-    debouncedPatchesRef.current.set(fieldKey, patch);
+    debouncedPatchesRef.current.set(fieldKey, { patch, seq });
+    dirtyPatchesRef.current.set(fieldKey, { patch, seq });
     const prevTimer = timersRef.current.get(fieldKey);
     if (prevTimer) clearTimeout(prevTimer);
     setSaveState("saving");
