@@ -1539,8 +1539,8 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
   else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs before drain/classification");
-  if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
-  if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
+  if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.pending ? " (launch pending: waiting for helper result)" : req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
+  if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : req.launch?.pending ? "  vs restart progress: launch pending (pre-stop guard outcome not logged yet)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}${req.result.mode ? ` (mode ${req.result.mode})` : ""}`);
   if (req.wake) {
     const reasons = formatSkippedReasons(req.wake.skipped);
@@ -1870,6 +1870,9 @@ export function notUpdatedNeedsYouText(req, note) {
 
 const VS_CLI = path.resolve(import.meta.dirname, "..", "cli", "vs.mjs");
 const AGENT_ENV_KEYS = ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VS_ROLE", "VS_LANE", "VS_TEAM", "VS_ORD", "VS_PROFILE"];
+/** Distinct exit code from `vs restart` when the helper started but pre-stop guard outcome is still pending (idea-4011 M1). */
+export const RESTART_PENDING_EXIT_CODE = 75;
+const RESTART_PENDING_RE = /^vs restart: still pending:/m;
 
 /**
  * One `vs` call as the owner's shell (agent identity stripped, as restart-runtime's runVs), async: the server loop never blocks.
@@ -1885,6 +1888,7 @@ export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec =
     .then(() => exec(process.execPath, [VS_CLI, ...args], { cwd: path.dirname(path.dirname(VS_CLI)), env: e, timeoutMs, maxBuffer: 8 * 1024 * 1024 }))
     .then((r) => {
       const text = `${r?.out ?? ""}${r?.err ?? ""}`.trim().slice(-300);
+      if (r?.code === RESTART_PENDING_EXIT_CODE) return { ok: false, pending: true, code: RESTART_PENDING_EXIT_CODE, out: text, error: text || "restart still pending" };
       if (r?.ok) return { ok: true, out: text };
       return { ok: false, error: text || (typeof r?.code === "number" ? `exit ${r.code}` : String(r?.msg || "failed").slice(0, 300)) };
     })
@@ -2710,10 +2714,16 @@ export function createRestartRequestLoop({
         }
         let r;
         try { r = await fire(req); } catch (e) { r = { ok: false, error: String(e?.message ?? e) }; }
+        const isPending = Boolean(r?.pending || r?.code === RESTART_PENDING_EXIT_CODE || RESTART_PENDING_RE.test(String(r?.out ?? "")));
         await mutateAsync(home, (doc) => {
-          if (doc.current?.id === req.id) doc.current.launch = { ok: Boolean(r?.ok), at: iso(now()), ...(r?.ok ? { out: clean(r.out, 300) } : { error: clean(r?.error ?? "unknown", 300) }) };
+          if (doc.current?.id !== req.id) return;
+          if (isPending) {
+            doc.current.launch = { pending: true, at: iso(now()), out: clean(r?.out ?? r?.error ?? "", 300) };
+          } else {
+            doc.current.launch = { ok: Boolean(r?.ok), at: iso(now()), ...(r?.ok ? { out: clean(r.out, 300) } : { error: clean(r?.error ?? "unknown", 300) }) };
+          }
         });
-        log(`restart-request ${req.id}: vs restart ${r?.ok ? "launched" : `failed: ${r?.error}`}`);
+        log(`restart-request ${req.id}: vs restart ${isPending ? "launch pending (waiting for helper result)" : r?.ok ? "launched" : `failed: ${r?.error}`}`);
         continue;
       }
       // idea-871: a done/aborted notice goes to the lane's CURRENT lead; an asked lead that handed off since gets nothing.

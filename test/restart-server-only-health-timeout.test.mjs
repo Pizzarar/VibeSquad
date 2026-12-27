@@ -1638,7 +1638,66 @@ test("idea-4011 (c): helper emits lock-wait on contended sync.lock and CLI exten
     process.stdout.write = origWrite;
   }
   const stdout = out.join("");
-  assert.equal(rc, 0);
+  assert.equal(rc, 75);
   assert.match(stdout, /still pending: rr-4011, check vs restart status/);
   assert.doesNotMatch(stdout, /restart launched/);
+});
+
+test("idea-4011 M1: coordinator records pending launch without claiming ok:true and keeps watching for helper result", async () => {
+  const { runVsAsync, RESTART_PENDING_EXIT_CODE, formatRequestStatus } = await import("../server/restart-request.mjs");
+  const pendingRes = await runVsAsync(["restart"], {
+    exec: async () => ({ ok: false, code: RESTART_PENDING_EXIT_CODE, out: "vs restart: still pending: rr-m1, check vs restart status\n", err: "" }),
+  });
+  assert.equal(pendingRes.ok, false);
+  assert.equal(pendingRes.pending, true);
+  assert.equal(pendingRes.code, RESTART_PENDING_EXIT_CODE);
+
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const logs = [];
+  const req = readRestartRequest(w.home);
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: false, reason: "server-only" }),
+    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, built: false, pending: { "runner-restart": [] } }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => pendingRes,
+    log: (m) => logs.push(m),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop.tick();
+  const cur = readRestartRequest(w.home);
+  assert.equal(cur.state, "firing");
+  assert.equal(cur.launch?.pending, true);
+  assert.equal(cur.launch?.ok, undefined);
+  assert.ok(logs.some((m) => /launch pending/.test(m)), JSON.stringify(logs));
+  assert.ok(!logs.some((m) => /vs restart launched/.test(m)), JSON.stringify(logs));
+  const status = formatRequestStatus(cur, w.nowMs);
+  assert.match(status, /launch pending: waiting for helper result/);
+  assert.doesNotMatch(status, /vs restart launched/);
+  // Request remains firing until helper result lands, then transitions to done.
+  w.nowMs += 5000;
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing");
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-00-000Z.json"),
+    JSON.stringify({ ok: true, mode: "server-only", serverRestarted: true, runnerRestarted: false, requestId: req.id, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  w.nowMs += 5000;
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "done");
 });

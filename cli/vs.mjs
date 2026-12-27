@@ -4573,6 +4573,8 @@ export const RESTART_STARTED_LINE = "restart-runtime started";
 export const RESTART_GUARD_PREFIX = "restart-runtime guard: ";
 /** Machine-readable lock-wait marker emitted by scripts/restart-runtime.mjs when waiting on sync.lock (mirrors LOCK_WAIT_PREFIX, idea-4011). */
 export const RESTART_LOCK_WAIT_PREFIX = "restart-runtime lock-wait: ";
+/** Distinct exit code when vs restart started the helper but the pre-stop guard outcome is still pending (idea-4011 M1). */
+export const RESTART_PENDING_EXIT_CODE = 75;
 
 function parseRestartGuardOutcome(text) {
   for (const line of String(text ?? "").split(/\r?\n/)) {
@@ -4888,7 +4890,7 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
     if (st === "guard_pending") {
       const ref = requestId ?? `pid ${pid}`;
       process.stdout.write(`vs restart: still pending: ${ref}, check vs restart status (pid ${pid} started, pre-stop guard outcome has not been logged yet).\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
-      return 0;
+      return RESTART_PENDING_EXIT_CODE;
     }
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);
   }
