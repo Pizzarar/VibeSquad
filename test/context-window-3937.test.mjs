@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Runner } from "../runner/runner.mjs";
@@ -216,7 +216,7 @@ test("Bug882 M1: same-model session change never keys on sessionId and replaces 
   assert.equal(agent.lastUsage.contextWindowMaxTokens, undefined);
 });
 
-test("Bug885 M1: ACP alias resolution gemini-helium-medium -> gemini-helium keeps reported 500000 window", async () => {
+test("Bug885 M1: base ACP readings arrive untagged and keep reported max on usage_update without fallback on end_turn", async () => {
   const spawnImpl = () => {
     const child = makeChild();
     child.stdin.on("data", (buf) => {
@@ -254,21 +254,32 @@ test("Bug885 M1: ACP alias resolution gemini-helium-medium -> gemini-helium keep
   runner.send(id, "hello");
   await tick(80);
 
+  const logEvents = readFileSync(path.join(home, "agents", `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const usages = logEvents.filter((e) => e.type === "usage");
+  assert.equal(usages.length, 2, "live usage_update + end_turn usage");
+  assert.equal(usages[0].model, undefined);
+  assert.equal(usages[0].contextTokens, 12_000);
+  assert.equal(usages[0].contextMax, 500_000);
+  assert.equal(usages[1].model, undefined);
+  assert.equal(usages[1].contextTokens, 12_000);
+  assert.equal(usages[1].contextMax, undefined);
+
+  // Latest reading (untagged, no contextMax) does not inherit 500k and does not fall back to registry.
   const stRunner = runner.status(id);
-  assert.equal(stRunner.usage.model, "gemini-helium");
+  assert.equal(stRunner.usage.model, undefined);
   assert.equal(stRunner.usage.contextTokens, 12_000);
-  assert.equal(stRunner.usage.contextMax, 500_000);
+  assert.equal(stRunner.usage.contextMax, undefined);
 
   const stRoster = replayRosterLog(path.join(home, "agents", `${id}.jsonl`));
-  assert.equal(stRoster.usage.model, "gemini-helium");
-  assert.equal(stRoster.usage.contextMax, 500_000);
+  assert.equal(stRoster.usage.model, undefined);
+  assert.equal(stRoster.usage.contextMax, undefined);
   const agent = rosterAgent(id, stRoster.meta.model ?? stRoster.created.model, stRoster, "antigravity-cli");
-  assert.equal(agent.lastUsage.model, "gemini-helium");
-  assert.equal(agent.lastUsage.contextWindowMaxTokens, 500_000);
+  assert.equal(agent.lastUsage.model, undefined);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, undefined);
   runner.shutdown?.();
 });
 
-test("Bug882 M2: Gemini Neon usage event without contextMax projects registry default 1048576 in toAgent", () => {
+test("Bug882 M2: Gemini Neon usage event without contextMax projects registry default 1048576 only when tagged", () => {
   const st = newFoldState();
   feedFoldLine(st, JSON.stringify({ type: "created", provider: "antigravity-cli", model: "gemini-4-neon", cwd: ".", ts: 1 }));
   feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, inputTokens: 49_000, outputTokens: 1_000, ts: 2 }));
@@ -281,6 +292,13 @@ test("Bug882 M2: Gemini Neon usage event without contextMax projects registry de
   feedFoldLine(st, JSON.stringify({ type: "usage", model: "gemini-4-neon", contextTokens: 50_000, contextMax: 0, ts: 3 }));
   const suppressed = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
   assert.equal(suppressed.lastUsage.contextWindowMaxTokens, undefined);
+
+  // Untagged ACP reading on a Gemini Neon agent does NOT fall back to the registry (matches master).
+  feedFoldLine(st, JSON.stringify({ type: "usage", contextTokens: 50_000, inputTokens: 49_000, outputTokens: 1_000, ts: 4 }));
+  const untagged = rosterAgent("rn-neon", st.created.model, st, "antigravity-cli");
+  assert.equal(untagged.lastUsage.model, undefined);
+  assert.equal(untagged.lastUsage.contextWindowUsedTokens, 50_000);
+  assert.equal(untagged.lastUsage.contextWindowMaxTokens, undefined);
 });
 
 test("Bug887 H1: runner and roster folds share resolveUsageContextMax for Gemini Neon without contextMax and when suppressed", () => {
@@ -308,10 +326,19 @@ test("Bug887 H1: runner and roster folds share resolveUsageContextMax for Gemini
   assert.equal(supRunner.usage.contextMax, 0);
   assert.equal(toAgent(supRunner).lastUsage.contextWindowMaxTokens, undefined);
   assert.equal(rosterAgent(id, supRoster.created.model, supRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
+
+  // Untagged reading on a Gemini Neon agent matches master: no model tag, no registry fallback.
+  runner.store.append(id, "usage", { contextTokens: 50_000, inputTokens: 49_000, outputTokens: 1_000 });
+  const untagRunner = runner.status(id, { scan: true });
+  const untagRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(untagRunner.usage.model, undefined);
+  assert.equal(untagRunner.usage.contextMax, undefined);
+  assert.equal(toAgent(untagRunner).lastUsage.contextWindowMaxTokens, undefined);
+  assert.equal(rosterAgent(id, untagRoster.created.model, untagRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
   runner.shutdown?.();
 });
 
-test("Bug882 M3: ACP busy model change keeps live used token readings", async () => {
+test("Bug882 M3: base ACP busy model change keeps untagged live used token readings", async () => {
   let releasePrompt = null;
   let promptChild = null;
   const spawnImpl = () => {
@@ -357,14 +384,22 @@ test("Bug882 M3: ACP busy model change keeps live used token readings", async ()
   releasePrompt();
   await tick(40);
 
+  const logEvents = readFileSync(path.join(home, "agents", `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const usages = logEvents.filter((e) => e.type === "usage");
+  assert.ok(usages.length >= 2, "live usage_update(s) plus end_turn estimated usage");
+  const live60k = usages.find((e) => e.contextTokens === 60_000 && e.contextMax === 200_000);
+  assert.ok(live60k, "live usage_update preserves 60k used and 200k max");
+  assert.equal(live60k.model, undefined);
+
+  // On base ACP, the end_turn delta estimate omits model and contextMax and replaces wholesale.
   assert.equal(runner.status(id).usage.contextTokens, 60_000);
-  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
-  assert.equal(runner.status(id).usage.contextMax, 200_000);
+  assert.equal(runner.status(id).usage.model, undefined);
+  assert.equal(runner.status(id).usage.contextMax, undefined);
 
   const stRoster = replayRosterLog(path.join(home, "agents", `${id}.jsonl`));
   assert.equal(stRoster.usage.contextTokens, 60_000);
-  assert.equal(stRoster.usage.model, "gemini-4-neon");
-  assert.equal(stRoster.usage.contextMax, 200_000);
+  assert.equal(stRoster.usage.model, undefined);
+  assert.equal(stRoster.usage.contextMax, undefined);
   runner.shutdown?.();
 });
 
@@ -585,152 +620,7 @@ test("Bug890 H1: native Claude never relabels previous turn tokens on a later er
   await tick(20);
 });
 
-test("Bug890 M1: ACP clears ctxNow across an in-place effort change and at turn start", async () => {
-  // Case 1: session/set_model variant effort switch (gemini-4-neon[medium] -> gemini-4-neon[high]).
-  {
-    let promptTurn = 0;
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-effort-m1",
-                models: {
-                  currentModelId: "gemini-4-neon[medium]",
-                  availableModels: [
-                    { modelId: "gemini-4-neon[medium]" },
-                    { modelId: "gemini-4-neon[high]" },
-                  ],
-                },
-              },
-            });
-          } else if (m.method === "session/set_model") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-effort-m1", update: { sessionUpdate: "usage_update", used: 125_000, size: 1_048_576 } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 100_000, outputTokens: 25_000 } } });
-            } else {
-              // No usage_update on the new effort route; only prompt-response tokens (11,000).
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 10_000, outputTokens: 1_000 } } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon[medium]", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "turn 1");
-    await tick(80);
-    assert.equal(runner.status(id).usage.contextTokens, 125_000);
-    assert.equal(runner.status(id).usage.model, "gemini-4-neon[medium]");
-    assert.equal(runner.status(id).usage.contextMax, 1_048_576);
-
-    runner.setConfig(id, { thinkingOptionId: "high" });
-    await tick(30);
-    runner.send(id, "turn 2");
-    await tick(80);
-
-    const stRunner = runner.status(id);
-    const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
-    assert.equal(stRunner.usage.model, "gemini-4-neon[high]");
-    assert.equal(stRunner.usage.contextTokens, 11_000);
-    assert.equal(stRunner.usage.contextMax, 1_048_576);
-    assert.equal(stRoster.usage.model, "gemini-4-neon[high]");
-    assert.equal(stRoster.usage.contextTokens, 11_000);
-    const agent = rosterAgent(id, stRoster.created.model, stRoster, "antigravity-cli");
-    assert.equal(agent.lastUsage.model, "gemini-4-neon[high]");
-    assert.equal(agent.lastUsage.contextWindowUsedTokens, 11_000);
-    assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_048_576);
-    runner.shutdown?.();
-    await tick(20);
-  }
-
-  // Case 2: session/set_config_option effort change clears ctxNow/ctxMax even when model id string is unchanged.
-  {
-    let promptTurn = 0;
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-effort-cfg",
-                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
-                configOptions: [{ id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "high" }] }],
-              },
-            });
-          } else if (m.method === "session/set_config_option") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                configOptions: [{ id: "reasoning_effort", category: "thought_level", currentValue: m.params.value, options: [{ value: "medium" }, { value: "high" }] }],
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-effort-cfg", update: { sessionUpdate: "usage_update", used: 90_000, size: 200_000 } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 80_000, outputTokens: 10_000 } } });
-            } else {
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 7_000, outputTokens: 500 } } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "turn 1");
-    await tick(80);
-    assert.equal(runner.status(id).usage.contextTokens, 90_000);
-    assert.equal(runner.status(id).usage.contextMax, 200_000);
-
-    runner.setConfig(id, { thinkingOptionId: "high" });
-    await tick(30);
-    runner.send(id, "turn 2");
-    await tick(80);
-
-    const stRunner = runner.status(id);
-    assert.equal(stRunner.usage.contextTokens, 7_500);
-    assert.equal(stRunner.usage.contextMax, undefined);
-    runner.shutdown?.();
-    await tick(20);
-  }
-});
-
-test("Bug890 M2: ACP passes explicit size:0 through to suppress previous and registry max", async () => {
+test("Bug890 M2: base ACP passes explicit untagged size:0 through to suppress registry max in toAgent", async () => {
   const spawnImpl = () => {
     const child = makeChild();
     child.stdin.on("data", (buf) => {
@@ -768,12 +658,22 @@ test("Bug890 M2: ACP passes explicit size:0 through to suppress previous and reg
   runner.send(id, "check size zero");
   await tick(80);
 
+  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const usages = logEvents.filter((e) => e.type === "usage");
+  const zeroMax = usages.find((e) => e.contextTokens === 125_000 && e.contextMax === 0);
+  assert.ok(zeroMax, "base ACP emits untagged usage_update with contextMax: 0");
+  assert.equal(zeroMax.model, undefined);
+
+  // On base ACP, end_turn replaces wholesale with an untagged reading lacking contextMax,
+  // and untagged Gemini Neon readings never fall back to the registry.
   const stRunner = runner.status(id);
   const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(stRunner.usage.model, undefined);
   assert.equal(stRunner.usage.contextTokens, 125_000);
-  assert.equal(stRunner.usage.contextMax, 0);
+  assert.equal(stRunner.usage.contextMax, undefined);
+  assert.equal(stRoster.usage.model, undefined);
   assert.equal(stRoster.usage.contextTokens, 125_000);
-  assert.equal(stRoster.usage.contextMax, 0);
+  assert.equal(stRoster.usage.contextMax, undefined);
   assert.equal(toAgent(stRunner).lastUsage.contextWindowMaxTokens, undefined);
   assert.equal(rosterAgent(id, stRoster.created.model, stRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
 
@@ -837,569 +737,6 @@ test("Bug894 H1: Claude tags assistant usage with message.model and matches resu
   assert.equal(t2Usages[1].model, "claude-sonnet-5-5");
   assert.equal(t2Usages[1].contextMax, 1_000_000);
   assert.equal(t2Usages[1].windowOnly, true);
-
-  runner.shutdown?.();
-  await tick(20);
-});
-
-test("Bug894 H2: Antigravity transcript fallback ignores prior turn entries after effort change", async () => {
-  const home = tmp();
-  const agyHome = tmp();
-  const sessionId = "acp-h2-transcript";
-  const trDir = path.join(agyHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
-  mkdirSync(trDir, { recursive: true });
-  const trFile = path.join(trDir, "transcript.jsonl");
-  const prevAgyHome = process.env.VS_AGY_HOME;
-  process.env.VS_AGY_HOME = agyHome;
-  let promptTurn = 0;
-  try {
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId,
-                models: {
-                  currentModelId: "gemini-4-neon[medium]",
-                  availableModels: [
-                    { modelId: "gemini-4-neon[medium]" },
-                    { modelId: "gemini-4-neon[high]" },
-                  ],
-                },
-              },
-            });
-          } else if (m.method === "session/set_model") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              writeFileSync(trFile, JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 100_000, cache_read_tokens: 20_000, output_tokens: 5_000 }) + "\n");
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 120_000, outputTokens: 5_000 } } });
-            } else {
-              // No new transcript entry written on Neon high; must not reuse Neon medium's 125,000 entry.
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 10_000, outputTokens: 1_000 } } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon[medium]", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "turn 1");
-    await tick(80);
-    assert.equal(runner.status(id).usage.model, "gemini-4-neon[medium]");
-    assert.equal(runner.status(id).usage.contextTokens, 125_000);
-
-    runner.setConfig(id, { thinkingOptionId: "high" });
-    await tick(30);
-    runner.send(id, "turn 2");
-    await tick(80);
-
-    const stRunner = runner.status(id);
-    const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
-    assert.equal(stRunner.usage.model, "gemini-4-neon[high]");
-    assert.equal(stRunner.usage.contextTokens, 11_000, "must use turn 2 response usage, not stale 125k transcript entry");
-    assert.equal(stRoster.usage.model, "gemini-4-neon[high]");
-    assert.equal(stRoster.usage.contextTokens, 11_000);
-
-    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(logEvents.filter((e) => e.type === "usage" && e.model === "gemini-4-neon[high]" && e.contextTokens === 125_000).length, 0);
-
-    runner.shutdown?.();
-    await tick(20);
-  } finally {
-    if (prevAgyHome === undefined) delete process.env.VS_AGY_HOME;
-    else process.env.VS_AGY_HOME = prevAgyHome;
-  }
-});
-
-test("Bug894 M1: ACP config_option_update model switch updates activeModel for live and final usage events", async () => {
-  let promptChild = null;
-  let promptTurn = 0;
-  const spawnImpl = () => {
-    const child = makeChild();
-    promptChild = child;
-    child.stdin.on("data", (buf) => {
-      for (const line of String(buf).split("\n").filter(Boolean)) {
-        const m = JSON.parse(line);
-        if (m.method === "initialize") {
-          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-        } else if (m.method === "session/new") {
-          child.push({
-            jsonrpc: "2.0",
-            id: m.id,
-            result: {
-              sessionId: "acp-m1-cfg",
-              configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-            },
-          });
-        } else if (m.method === "session/prompt") {
-          promptTurn += 1;
-          if (promptTurn === 1) {
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m1-cfg", update: { sessionUpdate: "usage_update", used: 50_000, size: 1_048_576 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 45_000, outputTokens: 5_000 } } });
-          } else {
-            // Provider notifies switch from Neon to Carbon via config_option_update, then reports Carbon usage.
-            promptChild.push({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: "acp-m1-cfg",
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-                },
-              },
-            });
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m1-cfg", update: { sessionUpdate: "usage_update", used: 33_000, size: 500_000 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 30_000, outputTokens: 3_000 } } });
-          }
-        }
-      }
-    });
-    return child;
-  };
-  const home = tmp();
-  const dir = path.join(home, "agents");
-  const runner = new Runner({
-    dir,
-    adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
-    parkGraceMs: 60_000,
-  });
-  const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
-
-  runner.send(id, "turn 1");
-  await tick(80);
-  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
-  assert.equal(runner.status(id).usage.contextTokens, 50_000);
-  assert.equal(runner.status(id).usage.contextMax, 1_048_576);
-
-  runner.send(id, "turn 2");
-  await tick(80);
-
-  const stRunner = runner.status(id);
-  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
-  assert.equal(stRunner.usage.model, "gemini-4-carbon");
-  assert.equal(stRunner.usage.contextTokens, 33_000);
-  assert.equal(stRunner.usage.contextMax, 500_000);
-  assert.equal(stRoster.usage.model, "gemini-4-carbon");
-  assert.equal(stRoster.usage.contextTokens, 33_000);
-  assert.equal(stRoster.usage.contextMax, 500_000);
-
-  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const carbonUsages = logEvents.filter((e) => e.type === "usage" && e.contextTokens === 33_000);
-  assert.equal(carbonUsages.length, 2, "live usage_update + final turn usage");
-  assert.ok(carbonUsages.every((e) => e.model === "gemini-4-carbon" && e.contextMax === 500_000));
-
-  runner.shutdown?.();
-  await tick(20);
-});
-
-test("Bug894 M2: ACP unmeasured turn leaves ctxPrev baseline untouched for delta estimate and /compact before", async () => {
-  // Case 1: unmeasured turn followed by 126,000 usage_update (no PromptResponse.usage) must not compute outputTokens: 125999.
-  {
-    let promptTurn = 0;
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-m2-delta",
-                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-delta", update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            } else if (promptTurn === 2) {
-              // Unmeasured turn: no usage_update, no PromptResponse.usage.
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            } else {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-delta", update: { sessionUpdate: "usage_update", used: 126_000, size: 200_000 } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "turn 1");
-    await tick(80);
-    assert.equal(runner.status(id).usage.contextTokens, 125_000);
-
-    const logCountBefore = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").filter((l) => JSON.parse(l).type === "usage").length;
-    runner.send(id, "turn 2");
-    await tick(80);
-    const logCountAfter = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").filter((l) => JSON.parse(l).type === "usage").length;
-    assert.equal(logCountAfter, logCountBefore, "unmeasured turn emits no usage event");
-    assert.equal(runner.status(id).usage.contextTokens, 125_000);
-
-    runner.send(id, "hi"); // promptTokens = ceil(2/4) = 1
-    await tick(80);
-    const st = runner.status(id);
-    assert.equal(st.usage.contextTokens, 126_000);
-    assert.equal(st.usage.outputTokens, 999, "delta from preserved 125k baseline, not 125999 from reset 0");
-    const usageEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "usage");
-    assert.equal(usageEvents.at(-1).estimated, true);
-    assert.equal(usageEvents.at(-1).outputTokens, 999);
-    runner.shutdown?.();
-    await tick(20);
-  }
-
-  // Case 2: unmeasured turn followed by /compact keeps before: 125000.
-  {
-    let promptTurn = 0;
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-m2-compact",
-                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            } else if (promptTurn === 2) {
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            } else {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } } } });
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "turn 1");
-    await tick(80);
-    runner.send(id, "turn 2");
-    await tick(80);
-    runner.send(id, "/compact");
-    await tick(80);
-
-    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const compacted = logEvents.find((e) => e.type === "compacted");
-    assert.ok(compacted, "compacted event emitted");
-    assert.equal(compacted.before, 125_000, "/compact before preserves last measured 125k across unmeasured turn");
-    runner.shutdown?.();
-    await tick(20);
-  }
-});
-
-test("Bug898 H1: ACP model switch drops buffered usage instead of relabeling it with the new model", async () => {
-  // Case 1: compactHeld buffered under Neon (90,000 / 100,000), switched mid-turn to Carbon, turn ends without compacting.
-  {
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-h1-compact-held",
-                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
-            child.push({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: "acp-h1-compact-held",
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-                },
-              },
-            });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "/compact");
-    await tick(80);
-
-    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const usages = logEvents.filter((e) => e.type === "usage");
-    assert.equal(usages.length, 0, "pre-switch Neon compactHeld reading must be dropped on switch to Carbon");
-    assert.equal(runner.status(id).usage?.contextTokens ?? undefined, undefined);
-    runner.shutdown?.();
-    await tick(20);
-  }
-
-  // Case 2: compactHeld buffered under Neon, switched mid-turn to Carbon, then Carbon reports its own reading.
-  {
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-h1-compact-held-replace",
-                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held-replace", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
-            child.push({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: "acp-h1-compact-held-replace",
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-                },
-              },
-            });
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held-replace", update: { sessionUpdate: "usage_update", used: 20_000, size: 200_000 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "/compact");
-    await tick(80);
-
-    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const usages = logEvents.filter((e) => e.type === "usage");
-    assert.equal(usages.length, 1, "only Carbon compactHeld reading is emitted; no pre-switch delta estimate");
-    assert.equal(usages[0].model, "gemini-4-carbon");
-    assert.equal(usages[0].contextTokens, 20_000);
-    assert.equal(usages[0].contextMax, 200_000);
-    runner.shutdown?.();
-    await tick(20);
-  }
-
-  // Case 3: postCompactHeld buffered under Neon (90,000 / 100,000), switched mid-turn to Carbon, followed by tool_call and end_turn.
-  {
-    let promptTurn = 0;
-    const spawnImpl = () => {
-      const child = makeChild();
-      child.stdin.on("data", (buf) => {
-        for (const line of String(buf).split("\n").filter(Boolean)) {
-          const m = JSON.parse(line);
-          if (m.method === "initialize") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-          } else if (m.method === "session/new") {
-            child.push({
-              jsonrpc: "2.0",
-              id: m.id,
-              result: {
-                sessionId: "acp-h1-post-compact-held",
-                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-              },
-            });
-          } else if (m.method === "session/prompt") {
-            promptTurn += 1;
-            if (promptTurn === 1) {
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 1_000, outputTokens: 200 } } });
-            } else {
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-post-compact-held", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
-              child.push({
-                jsonrpc: "2.0",
-                method: "session/update",
-                params: {
-                  sessionId: "acp-h1-post-compact-held",
-                  update: {
-                    sessionUpdate: "config_option_update",
-                    configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-                  },
-                },
-              });
-              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-post-compact-held", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", kind: "read", title: "read" } } });
-              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-            }
-          }
-        }
-      });
-      return child;
-    };
-    const home = tmp();
-    const dir = path.join(home, "agents");
-    const runner = new Runner({
-      dir,
-      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
-      parkGraceMs: 60_000,
-    });
-    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
-
-    runner.send(id, "/compact");
-    await tick(80);
-    runner.send(id, "after compact");
-    await tick(80);
-
-    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(logEvents.filter((e) => e.type === "usage" && e.model === "gemini-4-carbon" && e.contextTokens === 90_000).length, 0);
-    assert.equal(logEvents.filter((e) => e.type === "usage" && e.contextMax === 100_000).length, 0);
-    runner.shutdown?.();
-    await tick(20);
-  }
-});
-
-test("Bug898 L1: mid-turn ACP model switch resets delta baseline instead of reusing prior model context", async () => {
-  let promptTurn = 0;
-  const spawnImpl = () => {
-    const child = makeChild();
-    child.stdin.on("data", (buf) => {
-      for (const line of String(buf).split("\n").filter(Boolean)) {
-        const m = JSON.parse(line);
-        if (m.method === "initialize") {
-          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-        } else if (m.method === "session/new") {
-          child.push({
-            jsonrpc: "2.0",
-            id: m.id,
-            result: {
-              sessionId: "acp-l1-baseline",
-              configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-            },
-          });
-        } else if (m.method === "session/prompt") {
-          promptTurn += 1;
-          if (promptTurn === 1) {
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-          } else if (promptTurn === 2) {
-            child.push({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: "acp-l1-baseline",
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
-                },
-              },
-            });
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 15_000, size: 500_000 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-          } else {
-            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 16_000, size: 500_000 } } });
-            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-          }
-        }
-      }
-    });
-    return child;
-  };
-  const home = tmp();
-  const dir = path.join(home, "agents");
-  const runner = new Runner({
-    dir,
-    adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
-    parkGraceMs: 60_000,
-  });
-  const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
-
-  runner.send(id, "turn 1");
-  await tick(80);
-  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
-  assert.equal(runner.status(id).usage.contextTokens, 90_000);
-
-  runner.send(id, "hi"); // promptTokens = 1
-  await tick(80);
-  const logAfterTurn2 = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const carbonTurn2 = logAfterTurn2.filter((e) => e.type === "usage" && e.model === "gemini-4-carbon");
-  assert.equal(carbonTurn2.length, 1, "only live Carbon 15k reading, no estimated delta using Neon 90k baseline");
-  assert.equal(carbonTurn2[0].contextTokens, 15_000);
-  assert.equal(carbonTurn2[0].contextMax, 500_000);
-  assert.equal(carbonTurn2[0].inputTokens, undefined);
-
-  runner.send(id, "hi"); // promptTokens = 1
-  await tick(80);
-  const logAfterTurn3 = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const lastUsage = logAfterTurn3.filter((e) => e.type === "usage").at(-1);
-  assert.equal(lastUsage.model, "gemini-4-carbon");
-  assert.equal(lastUsage.estimated, true);
-  assert.equal(lastUsage.inputTokens, 15_001, "uses Carbon's own 15k baseline on turn 3");
-  assert.equal(lastUsage.outputTokens, 999);
 
   runner.shutdown?.();
   await tick(20);

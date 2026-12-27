@@ -34,31 +34,26 @@ const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null &
 export function agyTranscriptPath(sessionId, home = process.env.VS_AGY_HOME || os.homedir()) {
   return path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 }
-// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). When `since` is
-// supplied (the transcript byte size at turn start), only entries appended at or after `since` are accepted so a stale
-// reading from an earlier turn is never reused. Returns undefined if the file is missing/unreadable or has no matching
-// PLANNER_RESPONSE written at or after `since`.
-export function lastPlannerContext(file, since = 0) {
-  if (!Number.isFinite(since) || since < 0) return undefined;
+// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). Returns undefined if
+// the file is missing/unreadable or has no PLANNER_RESPONSE yet.
+export function lastPlannerContext(file) {
   let fd;
   try {
     fd = openSync(file, 'r');
     const size = fstatSync(fd).size;
-    if (size <= since) return undefined;
     for (let win = 64 * 1024; ; win *= 4) {
-      const start = Math.max(since, size - win);
-      const n = size - start;
+      const n = Math.min(size, win);
       const buf = Buffer.alloc(n);
-      readSync(fd, buf, 0, n, start);
+      readSync(fd, buf, 0, n, size - n);
       const lines = buf.toString('utf8').split('\n');
-      if (start > since) lines.shift(); // first line is cut mid-way
+      if (n < size) lines.shift(); // first line is cut mid-way
       for (let i = lines.length - 1; i >= 0; i--) {
         if (!lines[i].includes('"PLANNER_RESPONSE"')) continue;
         let m; try { m = JSON.parse(lines[i]); } catch { continue; }
         if (m.type !== 'PLANNER_RESPONSE' || !Number.isFinite(m.input_tokens)) continue;
         return m.input_tokens + (num(m.cache_read_tokens) ?? 0) + (num(m.output_tokens) ?? 0);
       }
-      if (start <= since || win >= 4 * 1024 * 1024) return undefined;
+      if (n >= size || win >= 4 * 1024 * 1024) return undefined;
     }
   } catch { return undefined; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
 }
@@ -476,46 +471,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (!levels.length) throw new Error(`${name}: thinking level is not supported by this session`);
         throw new Error(`${name}: reasoning effort "${effort}" is not offered (one of ${levels.join(', ')})`);
       }
-      const normModel = (m) => { const s = typeof m === 'string' ? m.trim().toLowerCase() : ''; return s || null; };
-      const servingModel = () => (typeof activeModel === 'string' && activeModel.trim() ? activeModel.trim() : null);
-      const sameModelAsActive = (m) => normModel(m) === normModel(servingModel());
-      const holdUsage = (u) => ({ used: u.used, size: u.size, model: servingModel() });
-      let ctxNow = 0; // latest usage_update.used in the current turn (context size)
+      let ctxNow = 0; // latest usage_update.used (context size)
       let ctxPrev = resume ? null : 0; // context size at the end of the previous turn; null = unknown (resumed session restored an unseen history)
-      let ctxPrevModel = resume ? null : normModel(model); // normalized model ctxPrev was measured under
-      let ctxStart = null; // { model: string | null, tokens: number } — delta baseline captured at turn start
-      let ctxMax = null; // { model: string | null, max: number } — live window reported for activeModel in this session
-      const activeCtxPrev = () => (ctxPrev !== null && ctxPrevModel === normModel(servingModel()) ? ctxPrev : null);
-      const resetCtxState = () => {
-        ctxMax = null;
-        ctxNow = 0;
-        compactHeld = null;
-        postCompactHeld = null;
-        ctxStart = null;
-        if (sessionReady) {
-          ctxPrev = null;
-          ctxPrevModel = null;
-        }
-      };
-      const setActiveModel = (next) => {
-        const nextNorm = normModel(next);
-        if (nextNorm !== normModel(activeModel)) {
-          resetCtxState();
-          if (!sessionReady && ctxPrev !== null) ctxPrevModel = nextNorm;
-        }
-        activeModel = next;
-      };
-      const readingFields = (used, size, extra) => {
-        const m = servingModel();
-        if (Number.isFinite(size)) ctxMax = { model: m, max: size };
-        const max = ctxMax && normModel(ctxMax.model) === normModel(m) ? ctxMax.max : undefined;
-        return {
-          contextTokens: used,
-          ...(m ? { model: m } : {}),
-          ...(max !== undefined ? { contextMax: max } : {}),
-          ...extra,
-        };
-      };
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
@@ -600,16 +557,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'config_option_update':
               if (sessionId && m.params.sessionId !== sessionId) break;
               if (Array.isArray(u.configOptions)) {
-                const prevEffort = effortOption(configOptions)?.currentValue;
-                const prevModel = configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
                 configOptions = u.configOptions;
-                const nextEffort = effortOption(configOptions)?.currentValue;
-                const nextModel = configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-                if (sessionReady) {
-                  const nextModelNorm = normModel(nextModel);
-                  if (nextModelNorm && nextModelNorm !== normModel(activeModel)) setActiveModel(nextModel);
-                  else if (nextEffort !== prevEffort || (nextModelNorm !== null && nextModelNorm !== normModel(prevModel))) resetCtxState();
-                }
                 publishEffortUpdate();
               }
               break;
@@ -631,11 +579,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   // agy emits the LLM call's real usage_update right before tool_call (0-25ms) when there is no preceding thought/output.
                   const held = postCompactHeld;
                   postCompactHeld = null;
-                  if (sameModelAsActive(held.model)) {
-                    postCompact = false;
-                    ctxNow = held.used;
-                    emit('usage', readingFields(held.used, held.size));
-                  }
+                  postCompact = false;
+                  ctxNow = held.used;
+                  emit('usage', { contextTokens: held.used, contextMax: held.size });
                 }
               }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
@@ -647,7 +593,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'usage_update': {
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
               let heldUsage = false;
-              if (Number.isFinite(u.used) && compacting) { compactHeld = holdUsage(u); heldUsage = true; }
+              if (Number.isFinite(u.used) && compacting) { compactHeld = u; heldUsage = true; }
               else if (Number.isFinite(u.used) && postCompact && !turnHasModelOutput) {
                 if (postCompactHeld) {
                   // Second usage_update in the same post-compact turn (stale pre-call reading followed by real LLM-call reading
@@ -655,9 +601,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompactHeld = null;
                   postCompact = false;
                   ctxNow = u.used;
-                  emit('usage', readingFields(u.used, u.size));
+                  emit('usage', { contextTokens: u.used, contextMax: u.size });
                 } else {
-                  postCompactHeld = holdUsage(u);
+                  postCompactHeld = u;
                   heldUsage = true;
                 }
               } else if (Number.isFinite(u.used)) {
@@ -666,7 +612,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompactHeld = null;
                 }
                 ctxNow = u.used;
-                emit('usage', readingFields(u.used, u.size));
+                emit('usage', { contextTokens: u.used, contextMax: u.size });
               }
               // some agents report a cumulative session cost here; it beats our price-table estimate
               if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
@@ -689,7 +635,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactStarted = false;
                 compactReArmed = true;
                 if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
-                emit('compacted', { before: (ctxNow || activeCtxPrev()) || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
+                emit('compacted', { before: ctxNow || undefined, trigger: c.reason ?? (compacting ? 'manual' : 'auto') });
               }
               break;
             }
@@ -999,7 +945,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
-        setActiveModel(current ?? model);
+        activeModel = current ?? model;
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
@@ -1036,13 +982,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           while (effortChanges.length) {
             const { effort, resolve, reject } = effortChanges.shift();
             try {
-              const prevEffort = effortOption(configOptions)?.currentValue;
               const [method, params] = effortRequest(effort);
               const response = await request(method, params);
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
-              const nextEffort = effortOption(configOptions)?.currentValue;
-              if (params.modelId) setActiveModel(params.modelId);
-              else if (method === 'session/set_config_option' && (nextEffort !== prevEffort || effort !== prevEffort)) resetCtxState();
+              if (params.modelId) activeModel = params.modelId;
               resolve();
             } catch (error) { reject(error); }
           }
@@ -1083,15 +1026,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('stderr', { line: 'agent does not advertise promptCapabilities.image; images dropped' });
         }
         const prompt = [{ type: 'text', text }, ...(imageCapable ? images.map((i) => ({ type: 'image', data: i.data, mimeType: i.mimeType })) : [])];
-        ctxNow = 0;
         compacting = compactPrompt;
         compactSeen = false;
         compactHeld = null;
         turnHasModelOutput = false;
         postCompactHeld = null;
-        // K2b + idea-3937 H2: byte offset of the agy transcript when this turn starts so neither /compact `after`
-        // nor the context fallback ever reads a PLANNER_RESPONSE written by an earlier turn.
-        const transcriptStart = synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
+        // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
+        const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
         try {
           // Only here is the actual selection known and every queued turn
           // serialized behind the preceding turn_done, including on resume.
@@ -1101,7 +1042,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             allowance = await poolAllowance(pool, budgetHome, activeModel, { id: agentId, sessionId });
             const { warning } = allowance;
             estimatedInput = estimatedOutput = 0;
-            promptEstimate = (activeCtxPrev() ?? 0) + Math.ceil(text.length / 4);
+            promptEstimate = (ctxPrev ?? 0) + Math.ceil(text.length / 4);
             if (stopped || cancelling) throw new Error('prompt cancelled during budget check');
             if (warning) emit('stderr', { line: warning });
             // A previous cumulative total is not evidence of a zero-cost turn.
@@ -1114,8 +1055,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('meter_start', { meterId });
           }
           if (sentSystem) { pendingSystem = ''; primerPending = false; }
-          const startPrev = activeCtxPrev();
-          ctxStart = startPrev !== null ? { model: servingModel(), tokens: startPrev } : null;
+          const ctxStart = ctxPrev;
           turnRefusal = null;
           let r = await request('session/prompt', { sessionId, prompt });
           // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
@@ -1151,51 +1091,40 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               after = plannerOutputSince(agyTranscriptPath(sessionId), transcriptStart);
               if (after !== undefined) afterSource = 'transcript';
             }
-            if (!compactSeen) emit('compacted', { before: (ctxNow || activeCtxPrev()) || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
+            if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
             if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
             compactReArmed = true;
             compactStarted = false;
             ctxNow = 0;
             ctxPrev = null;
-            ctxPrevModel = null;
             if (after !== undefined) {
               usage = { contextTokens: after, estimated: true, compacted: true };
               if (synthCompact) postCompact = true;
             }
           } else {
             const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
-            const heldCompact = compactHeld;
-            compactHeld = null;
             const heldPostCompact = postCompactHeld;
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
-            if (heldCompact && sameModelAsActive(heldCompact.model)) { ctxNow = heldCompact.used; emit('usage', readingFields(heldCompact.used, heldCompact.size)); } // an ordinary turn after all
-            else if (heldPostCompact && sameModelAsActive(heldPostCompact.model) && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
+            if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
+            else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
               // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
               postCompact = false;
               ctxNow = heldPostCompact.used;
-              emit('usage', readingFields(heldPostCompact.used, heldPostCompact.size));
+              emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
             }
             let estimated = false;
-            const startTokens = ctxStart && sameModelAsActive(ctxStart.model) ? ctxStart.tokens : null;
-            ctxStart = null;
-            if (!tok && ctxNow > 0 && startTokens !== null) {
+            if (!tok && ctxNow > 0 && ctxStart !== null) {
               const promptTokens = Math.ceil(text.length / 4);
-              const grew = ctxNow - startTokens;
-              tok = { inputTokens: startTokens + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
+              const grew = ctxNow - ctxStart;
+              tok = { inputTokens: ctxStart + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
               estimated = true;
             }
-            if (ctxNow > 0) {
-              ctxPrev = ctxNow;
-              ctxPrevModel = normModel(servingModel());
-            } else if (postCompact) {
-              ctxPrev = null;
-              ctxPrevModel = null;
-            }
+            ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
             // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
             // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
-            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId), transcriptStart ?? 0);
+            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId));
             // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
             if (tok && !(turnCancelled && postCompact && !turnHasModelOutput)) {
               if (postCompact && !turnCancelled) postCompact = false;
@@ -1208,7 +1137,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let turnCost = null;
           // A compacted turn with no measure at all emits no usage: the meter keeps its pre-compact value (compact-step: still-over).
           // `compacted: true` marks the estimate: the server's crossing tracker never re-arms on it (compact-crossing isCompactEstimate).
-          if (usage) emit('usage', readingFields(usage.contextTokens, undefined, { ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) }));
+          if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
           // Plan usage draws on a subscription allowance, even when a list price exists.
           if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
           const done = { stopReason: r?.stopReason };
@@ -1233,7 +1162,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
-          ctxStart = null;
           promptInFlight = false;
           if (!stopped) {
             pump();

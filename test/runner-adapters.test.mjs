@@ -845,12 +845,9 @@ test('agy context meter = last PLANNER_RESPONSE in the session transcript (input
   process.env.VS_AGY_HOME = home;
   try {
     // turn 1: 3 parallel-ish tool calls in 2 model calls; the summed response usage is 3x the real context
+    writeFileSync(tr, [planner(1, 5000, 95000, 100), JSON.stringify({ type: 'TOOL_RESULT' }), planner(3, 2000, 120000, 200), JSON.stringify({ type: 'USER_INPUT' })].join('\n') + '\n');
     const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-argon-medium', [
-      (c, m) => {
-        writeFileSync(tr, [planner(1, 5000, 95000, 100), JSON.stringify({ type: 'TOOL_RESULT' }), planner(3, 2000, 120000, 200), JSON.stringify({ type: 'USER_INPUT' })].join('\n') + '\n');
-        for (const t of ['a', 'b', 'c']) upd(c, { sessionUpdate: 'tool_call', toolCallId: t, title: 'x', kind: 'read' });
-        c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 7000, cachedReadTokens: 215000, outputTokens: 300 } } });
-      },
+      (c, m) => { for (const t of ['a', 'b', 'c']) upd(c, { sessionUpdate: 'tool_call', toolCallId: t, title: 'x', kind: 'read' }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 7000, cachedReadTokens: 215000, outputTokens: 300 } } }); },
       (c, m) => { appendFileSync(tr, planner(9, 3000, 150000, 50) + '\n'); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 3000, cachedReadTokens: 150000, outputTokens: 50 } } }); },
     ]);
     await tick(); await tick(); await tick();
