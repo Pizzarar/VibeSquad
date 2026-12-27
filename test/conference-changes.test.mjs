@@ -33,10 +33,12 @@ import {
   MAX_EXTRACTOR_PACKET_CHARS,
   mergeChangeMarks,
   pickExtractorSeat,
+  replaceModelIds,
   replaceSeatRefs,
   stripSeatAttribution,
   validateChangesPayload,
 } from "../server/conference-changes.mjs";
+import { INLINE_MODEL_RULES, matchFriendlyModelName } from "../server/conference-model-names.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -6071,5 +6073,103 @@ test("Conf126 M3 (idea-3998): list() and get() skip packet hashing across 40 roo
   } finally {
     crypto.createHash = origCreateHash;
     syncBuiltinESMExports();
+  }
+});
+
+test("shared conference model name rules preserve exact display names for friendly and inline tables", () => {
+  const cases = [
+    // Empty / whitespace
+    ["", "", "Using  and ()."],
+    ["   ", "", "Using     and (   )."],
+    // GPT / Codex
+    ["gpt-6.2-sol", "Sol", "Using Sol and (Sol)."],
+    ["gpt-6.2-sol-low", "Sol", "Using Sol and (Sol)."],
+    ["gpt-6.2-sol-medium", "Sol", "Using Sol and (Sol)."],
+    ["gpt-6.2-sol-high", "Sol", "Using Sol and (Sol)."],
+    ["gpt-6.2-sol-xhigh", "Sol", "Using Sol and (Sol)."],
+    ["codex/gpt-6.2-sol", "Sol", "Using Sol and (Sol)."],
+    ["codex/gpt-6.2-sol-high", "Sol", "Using Sol and (Sol)."],
+    ["gpt-6.3-astra", "Astra", "Using Astra and (Astra)."],
+    ["codex/gpt-6.3-astra-medium", "Astra", "Using Astra and (Astra)."],
+    ["sol", "Sol", "Using sol and (sol)."],
+    ["Sol", "Sol", "Using Sol and (Sol)."],
+    ["astra", "Astra", "Using astra and (astra)."],
+    ["ASTRA", "Astra", "Using ASTRA and (ASTRA)."],
+    // Gemini
+    ["gemini-4-neon", "Neon", "Using Neon and (Neon)."],
+    ["gemini-4-neon-low", "Neon", "Using Neon and (Neon)."],
+    ["gemini-neon", "Neon", "Using Neon and (Neon)."],
+    ["google/gemini-4-neon-high", "Neon", "Using Neon and (Neon)."],
+    ["gemini-4-carbon", "Carbon", "Using Carbon and (Carbon)."],
+    ["gemini-4-carbon-xhigh", "Carbon", "Using Carbon and (Carbon)."],
+    ["gemini-4-hydrogen", "Hydrogen", "Using Hydrogen and (Hydrogen)."],
+    ["gemini-4-hydrogen-medium", "Hydrogen", "Using Hydrogen and (Hydrogen)."],
+    ["gemini-helium", "Helium", "Using Helium and (Helium)."],
+    ["google/gemini-helium", "Helium", "Using Helium and (Helium)."],
+    ["neon", "Neon", "Using neon and (neon)."],
+    ["carbon", "Carbon", "Using carbon and (carbon)."],
+    ["hydrogen", "Hydrogen", "Using hydrogen and (hydrogen)."],
+    ["helium", "Helium", "Using helium and (helium)."],
+    // Claude
+    ["claude-opus-5-5", "Opus", "Using Opus and (Opus)."],
+    ["claude-opus-5-5-high", "Opus", "Using Opus and (Opus)."],
+    ["anthropic/claude-opus-5-5", "Opus", "Using Opus and (Opus)."],
+    ["claude-sonnet-5-5", "Sonnet", "Using Sonnet and (Sonnet)."],
+    ["antigravity/claude-sonnet-5-5-medium", "Sonnet", "Using Sonnet and (Sonnet)."],
+    ["claude-haiku-5-5", "Haiku", "Using Haiku and (Haiku)."],
+    ["claude-fable-5-2", "Fable", "Using Fable and (Fable)."],
+    ["opus", "Opus", "Using opus and (opus)."],
+    ["Claude Opus 5.5", "Opus", "Using Opus and (Opus)."],
+    ["Opus 5.5", "Opus", "Using Opus and (Opus)."],
+    ["sonnet", "Sonnet", "Using sonnet and (sonnet)."],
+    ["Claude Sonnet 5.5", "Sonnet", "Using Sonnet and (Sonnet)."],
+    ["haiku", "Haiku", "Using haiku and (haiku)."],
+    ["Claude Haiku 5.5", "Haiku", "Using Haiku and (Haiku)."],
+    ["fable", "Fable", "Using fable and (fable)."],
+    ["Claude Fable 5.2", "Fable", "Using Fable and (Fable)."],
+    // Kimi (prefixed and bare)
+    ["kimi", "Kimi", "Using kimi and (kimi)."],
+    ["Kimi", "Kimi", "Using Kimi and (Kimi)."],
+    ["kimi2", "Kimi", "Using kimi2 and (kimi2)."],
+    ["kimi-k3.1-pro", "Kimi", "Using Kimi and (Kimi)."],
+    ["opencode-go/kimi-k3.1-pro", "Kimi", "Using Kimi and (Kimi)."],
+    ["vendor/kimi-k2", "Kimi", "Using Kimi and (Kimi)."],
+    ["vendor/kimi", "Kimi", "Using vendor/kimi and (vendor/kimi)."],
+    ["KIMI-K3.1-PRO", "Kimi", "Using Kimi and (Kimi)."],
+    // Grok (prefixed, bare, and grok-sub)
+    ["grok", "Grok", "Using grok and (grok)."],
+    ["Grok", "Grok", "Using Grok and (Grok)."],
+    ["grok2", "Grok", "Using grok2 and (grok2)."],
+    ["grok-4.7", "Grok", "Using grok-4.7 and (grok-4.7)."],
+    ["xai/grok-4.7", "Grok", "Using xai/grok-4.7 and (xai/grok-4.7)."],
+    ["grok-sub/grok-4.7", "Grok", "Using Grok and (Grok)."],
+    ["grok-sub/custom-build", "grok-sub/custom-build", "Using Grok and (Grok)."],
+    ["vendor/grok-4.5", "Grok", "Using vendor/grok-4.5 and (vendor/grok-4.5)."],
+    ["vendor/grok", "Grok", "Using vendor/grok and (vendor/grok)."],
+    ["GROK-4.7", "Grok", "Using GROK-4.7 and (GROK-4.7)."],
+    // Unknown / other families stay unchanged
+    ["deepseek-v4-pro", "deepseek-v4-pro", "Using deepseek-v4-pro and (deepseek-v4-pro)."],
+    ["opencode-go/deepseek-v4-pro", "opencode-go/deepseek-v4-pro", "Using opencode-go/deepseek-v4-pro and (opencode-go/deepseek-v4-pro)."],
+    ["qwen/qwen3-coder", "qwen/qwen3-coder", "Using qwen/qwen3-coder and (qwen/qwen3-coder)."],
+    ["meta-llama/llama-4-maverick", "meta-llama/llama-4-maverick", "Using meta-llama/llama-4-maverick and (meta-llama/llama-4-maverick)."],
+    ["ollama/qwen3-coder:30b", "ollama/qwen3-coder:30b", "Using ollama/qwen3-coder:30b and (ollama/qwen3-coder:30b)."],
+    ["glm-5.3", "glm-5.3", "Using glm-5.3 and (glm-5.3)."],
+    ["minimax-m3", "minimax-m3", "Using minimax-m3 and (minimax-m3)."],
+    ["unknown-model", "unknown-model", "Using unknown-model and (unknown-model)."],
+    ["acme/forge-one", "acme/forge-one", "Using acme/forge-one and (acme/forge-one)."],
+    ["gpt-5.4", "gpt-5.4", "Using gpt-5.4 and (gpt-5.4)."],
+    ["gemini-2.5-pro", "gemini-2.5-pro", "Using gemini-2.5-pro and (gemini-2.5-pro)."],
+  ];
+  const room = { lineup: [], rounds: [] };
+  for (const [id, expectedFriendly, expectedInline] of cases) {
+    assert.equal(friendlyModelName(id), expectedFriendly, `friendlyModelName(${JSON.stringify(id)})`);
+    assert.equal(matchFriendlyModelName(id), expectedFriendly, `matchFriendlyModelName(${JSON.stringify(id)})`);
+    const sample = `Using ${id} and (${id}).`;
+    assert.equal(replaceModelIds(sample, room), expectedInline, `replaceModelIds(${JSON.stringify(id)})`);
+    let clientInline = sample;
+    for (const [pattern, friendly] of INLINE_MODEL_RULES) {
+      clientInline = clientInline.replace(pattern, friendly);
+    }
+    assert.equal(clientInline, expectedInline, `INLINE_MODEL_RULES(${JSON.stringify(id)})`);
   }
 });
