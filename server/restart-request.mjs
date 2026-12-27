@@ -1281,7 +1281,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     if (r) {
       return finish({
         state: "aborted",
-        result: { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null },
+        result: { file: r.file ?? null, ok: false, ...(r.controlAbort ? { controlAbort: true } : {}), finishedAt: r.finishedAt ?? null },
         reason: r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
           : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`,
       });
@@ -1539,9 +1539,10 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
   else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs before drain/classification");
+  const helperAbortedInWait = req.state === "aborted" && Boolean(req.result?.controlAbort || (req.result && /^vs restart abort by .+ while the restart waited for runner idle/.test(String(req.abortReason ?? ""))));
   const launchNote = !req.launch ? ""
     : req.launch.pending
-      ? (req.state === "done" ? " (launch confirmed by helper result)" : TERMINAL.has(req.state) ? " (launch did not confirm before abort)" : " (launch pending: waiting for helper result)")
+      ? (req.state === "done" ? " (launch confirmed by helper result)" : helperAbortedInWait ? "" : TERMINAL.has(req.state) ? " (launch did not confirm before abort)" : " (launch pending: waiting for helper result)")
       : req.launch.ok ? " (vs restart launched)"
       : ` (launch failed: ${req.launch.error})`;
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${launchNote}`);
@@ -2143,18 +2144,35 @@ export function createRestartRequestLoop({
       if (!onlyId || drainGatePending?.id === onlyId) drainGatePending = null;
       return;
     }
+    const openLive = live && !TERMINAL.has(live.state) && requestHoldsDrain(live, now()) ? live : null;
     let id = drainHeld ?? null;
-    if (id === null) {
-      if (onlyId) {
-        id = onlyId;
-      } else if (live && !TERMINAL.has(live.state)) {
-        return;
+    let probed = false;
+    if (drainHeld === undefined) {
+      let h = tickHealth;
+      if (h === undefined) {
+        try { h = await runnerHealth(); } catch (e) {
+          if (!live || !TERMINAL.has(live.state)) { log(`restart-request: runner drain owner unreadable (${e?.message ?? e}); will retry`); return; }
+          h = null;
+        }
+      }
+      if (h && Object.hasOwn(h, "drain")) {
+        probed = true;
+        const holder = h.drain?.request;
+        if (!holder) { drainHeld = null; if (!onlyId || drainGatePending?.id === onlyId) drainGatePending = null; return; }
+        const owner = typeof holder.id === "string" && holder.id.trim() ? holder.id.trim() : null;
+        if (owner ? openLive?.id === owner : Boolean(openLive)) return;
+        id = owner;
       } else {
-        id = live?.id ?? null;
+        id = onlyId || (live && !TERMINAL.has(live.state) ? undefined : (live?.id ?? null));
+        if (id === undefined) return;
       }
     }
     if (id === null || !drainGatePending || drainGatePending.id === id) drainGatePending = null;
-    try { await drain.clear(id); drainHeld = null; } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
+    try {
+      const res = await drain.clear(id);
+      if (probed ? res?.cleared === true : (res?.cleared !== false && res?.ok !== false)) drainHeld = null;
+      else log(`restart-request ${id ?? "(earlier process)"}: runner drain clear not confirmed (cleared=${String(res?.cleared)}); will retry`);
+    } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
   }
   let scanned = null; // { id, at }: the last drained-log scan for this request (in memory: a restarted server rescans once)
   let timer = null;
@@ -2242,7 +2260,9 @@ export function createRestartRequestLoop({
     }
   }
 
+  let tickHealth;
   async function run() {
+    tickHealth = undefined;
     let cur;
     try { cur = readRestartRequest(home); } catch (e) {
       // Fail closed both ways (idea-476): an unreadable request file is no open request. Background starts are NOT refused
@@ -2303,7 +2323,7 @@ export function createRestartRequestLoop({
         else if (needsRunnerRestart(cur.needs)) preDisqualify = "request explicitly needs runner-restart";
         let health = null;
         if (!preDisqualify) {
-          try { health = await runnerHealth(); } catch { health = null; }
+          try { health = await runnerHealth(); tickHealth = health; } catch { health = null; }
           if (!health || (typeof health === "object" && !Object.keys(health).length)) {
             let rs = null;
             try { rs = await runnerState(); } catch { rs = null; }

@@ -2464,3 +2464,212 @@ test("idea-4011 r4 M1: queuing B while A's cancellation log is in flight still s
   const sendsForA = sends.filter((s) => s.to === "rn-other" && s.text.includes(reqA.id) && /lift your background-suite hold/i.test(s.text));
   assert.equal(sendsForA.length, 1, `expected sendsForA=1, got ${JSON.stringify(sends)}`);
 });
+
+test("idea-4011 r5 H1: fresh coordinator reads runner drain owner, clears A (not queued B), retries on cleared:false, prevents detached kill", async () => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { DETACHED_FILE } = await import("../runner/detached.mjs");
+  const runnerDir = tmp("vs-4011-r5-h1-runner-");
+  const fakeKills = [];
+  let foundEntries = [];
+  const ems = new Map();
+  let nextPid = 9200;
+  const runner = new Runner({
+    dir: runnerDir,
+    adapters: {
+      fake: {
+        canPark: true,
+        start({ id, emit }) {
+          const pid = nextPid++;
+          ems.set(id, emit);
+          return { pid, send() { emit("status", { status: "running" }); }, cancel() {}, kill() {} };
+        },
+      },
+    },
+    parkGraceMs: 0,
+    parkHoldPollMs: 20,
+    bgProbe: async () => [],
+    detachedScanMs: 60_000,
+    detachedFile: path.join(runnerDir, DETACHED_FILE),
+    detachedProbe: {
+      scan: async () => foundEntries.map((e) => ({ ...e })),
+      kill: async (entries) => { fakeKills.push(...entries.map((e) => e.root)); return { killed: entries, skipped: [] }; },
+      reapLedger: async () => ({ reaped: [], gone: [], skipped: [], left: [] }),
+    },
+  });
+  try {
+    const agentId = runner.create({ provider: "fake", cwd: os.tmpdir(), prompt: "go" });
+    ems.get(agentId)("session", { sessionId: `s-${agentId}` });
+
+    // A was cancelled after setting runner drain; B is now queued on disk.
+    const w = createCoordWorld({ deadlineMin: 15 });
+    const reqA = readRestartRequest(w.home);
+    const drainA = runner.setRequestDrain({ id: reqA.id, tip: TARGET_SHA.slice(0, 7), ttlMs: 300_000, reason: `restart ${reqA.id}` });
+    await runner._detachedScan;
+    abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs });
+    const reqB = createRestartRequest(w.home, {
+      tip: TARGET_SHA.slice(0, 7),
+      requestedBy: "owner",
+      team: "vibesquad",
+      lane: "bug-chaser",
+      window: true,
+      now: w.nowMs + 10,
+    });
+    assert.equal(reqB.state, "queued");
+    assert.notEqual(reqB.id, reqA.id);
+
+    // Fresh coordinator (drainHeld undefined): first clear returns cleared:false (must retry), second clears A.
+    const clearedIds = [];
+    let forceFalse = true;
+    let healthReads = 0;
+    const freshLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => { healthReads += 1; return { ok: true, pid: 5001, bootCommit: BOOT_SHA, drain: runner.drainState() }; },
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => {
+          clearedIds.push(id);
+          if (forceFalse) { forceFalse = false; return { ok: true, status: 200, cleared: false, drain: runner.drainState() }; }
+          const cleared = runner.clearRequestDrain({ id });
+          return { ok: true, status: 200, cleared, drain: runner.drainState() };
+        },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+
+    // Tick 1: reads drain owner (A), sends clear(A) — never B — gets cleared:false so does not mark cleanup done.
+    await freshLoop.tick();
+    assert.ok(healthReads >= 1, "fresh coordinator must read runner drain owner first");
+    assert.deepEqual(clearedIds, [reqA.id], "must clear A by its own id, never queued B");
+    assert.equal(runner.drainState()?.request?.id, reqA.id, "runner still holds A after cleared:false");
+
+    // Tick 2: retries, reads owner (A), clears A with cleared:true.
+    await freshLoop.tick();
+    assert.deepEqual(clearedIds, [reqA.id, reqA.id], "must retry on cleared:false");
+    assert.equal(runner.drainState(), null, "A's drain must be cleared on retry");
+    assert.equal(readRestartRequest(w.home).id, reqB.id, "B remains current");
+    assert.equal(readRestartRequest(w.home).state, "queued", "B remains queued and untouched");
+
+    // Tick 3: cleanup marked complete after cleared:true, no more DELETEs.
+    await freshLoop.tick();
+    assert.equal(clearedIds.length, 2, "no further DELETE once cleared:true");
+
+    // Detached scan kills nothing now that A is cleared.
+    foundEntries = [{ agentId, tokenSha: "x", root: 601, pgid: 601, createdMs: drainA.since + 5000, cmd: "npm test", pids: [{ pid: 601 }] }];
+    const scanRes = await runner.scanDetached({ why: "drain" });
+    assert.equal(scanRes.refused.length, 0);
+    assert.deepEqual(fakeKills, [], "no detached work killed after fresh coordinator clears A");
+
+    // Id-less legacy drain with no open drain-holding request (B queued) clears with null.
+    const legacyCleared = [];
+    let legacyHeld = { id: "", tip: "" };
+    const legacyLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, drain: legacyHeld ? { kind: "request", request: legacyHeld } : null }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => { legacyCleared.push(id); legacyHeld = null; return { ok: true, cleared: true, drain: null }; },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+    await legacyLoop.tick();
+    assert.deepEqual(legacyCleared, [null], "id-less legacy drain cleared with null when B is queued");
+
+    // Restart-only drain (no .request) sends no DELETE /drain/request and marks cleanup complete.
+    const restartOnlyCleared = [];
+    const restartOnlyLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, drain: { kind: "restart", since: w.nowMs - 1000, until: w.nowMs + 60_000, reason: "vs restart" } }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => { restartOnlyCleared.push(id); return { ok: true, cleared: false }; },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+    await restartOnlyLoop.tick();
+    await restartOnlyLoop.tick();
+    assert.deepEqual(restartOnlyCleared, [], "restart-only drain sends no /drain/request DELETE");
+  } finally {
+    runner.shutdown();
+  }
+});
+
+test("idea-4011 r5 L1: matching helper result abort during idle wait drops 'did not confirm' phrase", async () => {
+  const { stepRequest } = await import("../server/restart-request.mjs");
+  const w = createCoordWorld({ deadlineMin: 15 });
+  const req = readRestartRequest(w.home);
+  const firedAt = new Date(w.nowMs).toISOString();
+  const base = {
+    ...req,
+    state: "firing",
+    firedAt,
+    launch: { pending: true, at: firedAt },
+  };
+  const stepRes = stepRequest(base, {
+    now: w.nowMs + 5000,
+    leads: [],
+    drained: new Set(),
+    held: null,
+    results: [{
+      file: "restart-2026-12-27T18-00-00-000Z.json",
+      ok: false,
+      requestId: req.id,
+      controlAbort: { by: "owner", reason: "wrong tip" },
+      errors: ["aborted by owner while waiting for runner idle: wrong tip; nothing was stopped"],
+      startedAt: firedAt,
+      finishedAt: new Date(w.nowMs + 4000).toISOString(),
+    }],
+    asleep: new Set(),
+    verdicts: new Map(),
+    progress: null,
+    stamp: null,
+  });
+  assert.ok(stepRes !== null);
+  assert.equal(base.state, "aborted");
+  assert.equal(base.result?.controlAbort, true);
+  const status = formatRequestStatus(base, w.nowMs + 5000);
+  assert.doesNotMatch(status, /did not confirm/i);
+  assert.match(status, /vs restart abort by owner while the restart waited for runner idle: wrong tip; nothing was stopped/);
+
+  // Also works for persisted records without result.controlAbort (inferred from matching result + abortReason).
+  const legacyStatus = formatRequestStatus({
+    ...base,
+    result: { file: base.result.file, ok: false, finishedAt: base.result.finishedAt },
+  }, w.nowMs + 5000);
+  assert.doesNotMatch(legacyStatus, /did not confirm/i);
+});
