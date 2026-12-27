@@ -1707,8 +1707,8 @@ test("Floor parity: multi-ask rows never pick one silently and blocked rows offe
 
     const multiRow = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Multi ask feature" });
     await multiRow.waitFor({ state: "visible", timeout: 10_000 });
-    assert.equal(await multiRow.getByRole("button", { name: "Decide", exact: true }).count(), 0, "multi-ask row must never offer one silent Decide button");
-    await multiRow.getByRole("button", { name: "Choose ask" }).click();
+    assert.equal(await multiRow.getByRole("button", { name: "Decide", exact: true }).count(), 1, "UX 3: multi-ask button reads Decide");
+    await multiRow.getByRole("button", { name: "Decide", exact: true }).click();
     const insp = page.getByTestId("floor-inspector");
     await insp.waitFor({ state: "visible", timeout: 5_000 });
     assert.equal(await insp.getByRole("button", { name: /Go to Decide: First multi ask/ }).count(), 1);
@@ -2282,5 +2282,99 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       assert.equal(await page.getByTestId("floor-unblock-more").count(), 0, "L1: no +N more button should hide real owner questions");
       await context.close();
     }
+  });
+});
+
+test("round 11 section 4 (1920x1080): compact single-piece card shows full feature name, stalled compact card shows reason, and question follows its failure", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const bigDone = Array.from({ length: 73 }, (_, i) => ({
+      workId: `r11-big-${i}`, project: P, lane: "dock", state: "done", nextAction: `Full Harbor Rewrite piece ${i + 1}`,
+      publish: { state: "published", finishedAt: min(100 + i) },
+    }));
+    const r11Fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "r11-ag-big", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "tb", startedAt: min(40) }, lastActivityAt: min(2), updatedAt: min(2), labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Port the tide tables", unit: "r11-big-73", feature: "Full Harbor Rewrite" } },
+        { id: "r11-ag-stall-1", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "ts1", startedAt: min(95) }, lastActivityAt: min(95), updatedAt: min(95), labels: { team: P, lane: "dock", role: "worker", profile: "implement", unit: "r11-stall-1", feature: "Quiet Drift" } },
+        { id: "r11-ag-stall-2", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "ts2", startedAt: min(85) }, lastActivityAt: min(85), updatedAt: min(85), labels: { team: P, lane: "dock", role: "worker", profile: "implement", unit: "r11-stall-2", feature: "Second Drift" } },
+        { id: "r11-ag-active-3", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "ta3", startedAt: min(15) }, lastActivityAt: min(1), updatedAt: min(1), labels: { team: P, lane: "dock", role: "worker", profile: "implement", unit: "r11-act-3", feature: "Third Active" } },
+        { id: "r11-ag-active-4", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "ta4", startedAt: min(12) }, lastActivityAt: min(1), updatedAt: min(1), labels: { team: P, lane: "dock", role: "worker", profile: "implement", unit: "r11-act-4", feature: "Fourth Active" } },
+        { id: "r11-ag-active-5", provider: "claude", title: "Builder", status: "running", cwd: `/workspace/${P}`, activeTurn: { turnId: "ta5", startedAt: min(11) }, lastActivityAt: min(1), updatedAt: min(1), labels: { team: P, lane: "dock", role: "worker", profile: "implement", unit: "r11-act-5", feature: "Fifth Active" } },
+        { id: "r11-ag-both", provider: "gemini", title: "Worker", status: "error", errorTurnId: "t-both", lastError: "Disk full on ledger", updatedAt: min(10), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", unit: "r11-both", feature: "Toll Ledger", "needs-you": "pick", "needs-you-reason": "Choose retry target A or B" } },
+        { id: "r11-ag-q", provider: "codex", title: "Ask", status: "idle", updatedAt: min(5), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", unit: "r11-q-extra", feature: "Other Question", "needs-you": "pick", "needs-you-reason": "Pick color" } },
+        { id: "r11-ag-q2", provider: "codex", title: "Ask 2", status: "idle", updatedAt: min(6), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", unit: "r11-q-extra-2", feature: "Other Question 2", "needs-you": "pick", "needs-you-reason": "Pick size" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        ok: true,
+        projects: { [P]: { waveNumber: 4 } },
+        work: [
+          ...bigDone,
+          { workId: "r11-big-73", project: P, lane: "dock", state: "active", nextAction: "Port the tide tables", dispatch: { attempts: [{ agentId: "r11-ag-big", ts: min(40) }] } },
+          { workId: "r11-stall-1", project: P, lane: "dock", state: "active", nextAction: "Quiet Drift", dispatch: { attempts: [{ agentId: "r11-ag-stall-1", ts: min(95) }] } },
+          { workId: "r11-stall-2", project: P, lane: "dock", state: "active", nextAction: "Second Drift", dispatch: { attempts: [{ agentId: "r11-ag-stall-2", ts: min(85) }] } },
+          { workId: "r11-act-3", project: P, lane: "dock", state: "active", nextAction: "Third Active", dispatch: { attempts: [{ agentId: "r11-ag-active-3", ts: min(15) }] } },
+          { workId: "r11-act-4", project: P, lane: "dock", state: "active", nextAction: "Fourth Active", dispatch: { attempts: [{ agentId: "r11-ag-active-4", ts: min(12) }] } },
+          { workId: "r11-act-5", project: P, lane: "dock", state: "active", nextAction: "Fifth Active", dispatch: { attempts: [{ agentId: "r11-ag-active-5", ts: min(11) }] } },
+          { workId: "r11-both", project: P, lane: "dock", state: "held", heldAt: min(12), nextAction: "Toll Ledger", dispatch: { attempts: [{ id: "att-both", agentId: "r11-ag-both", ts: min(10), outcome: "failed" }] } },
+        ],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            ...Array.from({ length: 73 }, (_, i) => ({ id: `r11-big-${i}`, status: "done", goal: `Full Harbor Rewrite piece ${i + 1}`, feature: "Full Harbor Rewrite", inRunningVersion: true })),
+            { id: "r11-big-73", status: "running", goal: "Port the tide tables", feature: "Full Harbor Rewrite" },
+            ...Array.from({ length: 102 }, (_, i) => ({ id: `r11-big-${i + 74}`, status: "todo", goal: `Full Harbor Rewrite piece ${i + 75}`, feature: "Full Harbor Rewrite" })),
+            ...Array.from({ length: 30 }, (_, i) => ({ id: `r11-filler-${i}`, status: "todo", goal: `Harbor Filler ${i + 1}`, feature: `Harbor Filler ${i + 1}` })),
+          ],
+        },
+        laneBlocked: {},
+        history: {
+          generatedAt: now,
+          runningVersionState: "checked",
+          units: Array.from({ length: 73 }, (_, i) => ({ unit: `r11-big-${i}`, feature: "Full Harbor Rewrite", landedAt: now - (100 + i) * 60_000, inRunningVersion: true })),
+        },
+      },
+    };
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
+      initScript: makeInitScript(r11Fx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(r11Fx)),
+      url,
+    });
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    const bigCard = page.locator('.floor-station.is-compact').filter({ hasText: "Port the tide tables" }).first();
+    await bigCard.waitFor({ state: "visible", timeout: 10_000 });
+    const bigStep = bigCard.locator(".floor-st-compact-step");
+    const bigCheck = await bigStep.evaluate((el) => ({
+      text: el.textContent?.trim() ?? "",
+      title: el.getAttribute("title") ?? "",
+      scrollW: el.scrollWidth,
+      clientW: el.clientWidth,
+    }));
+    assert.match(bigCheck.text, /Full Harbor Rewrite/);
+    assert.match(bigCheck.title, /Full Harbor Rewrite/);
+    assert.ok(bigCheck.scrollW <= bigCheck.clientW + 1, `compact feature name clipped: ${JSON.stringify(bigCheck)}`);
+
+    const stallCard = page.locator('.floor-station.is-compact').filter({ hasText: "Second Drift" }).first();
+    await stallCard.waitFor({ state: "visible", timeout: 10_000 });
+    const stallReason = stallCard.getByTestId("floor-st-reason");
+    await stallReason.waitFor({ state: "visible", timeout: 5_000 });
+    assert.ok((await stallReason.textContent())?.trim().length > 0, "stalled compact card must show reason");
+    assert.ok((await stallReason.getAttribute("title"))?.trim().length > 0, "stalled compact card reason must have hover title");
+
+    const ubKeys = await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').evaluateAll((els) =>
+      els.map((el) => ({ id: el.getAttribute("data-testid") ?? "", text: el.textContent ?? "" })),
+    );
+    const failIdx = ubKeys.findIndex((u) => u.text.includes("Toll Ledger") && u.text.includes("FAILED"));
+    const askIdx = ubKeys.findIndex((u) => u.text.includes("Toll Ledger") && u.text.includes("NEEDS YOU"));
+    assert.ok(failIdx >= 0 && askIdx === failIdx + 1, `UX 1: expected Toll Ledger question right after failure, got ${JSON.stringify(ubKeys)}`);
+
+    await context.close();
   });
 });

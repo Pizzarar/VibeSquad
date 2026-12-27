@@ -1167,7 +1167,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-  flex: 0 1 42%;
+  flex: 0 1 auto;
+  max-width: 48%;
 }
 
 .floor-st-compact-step {
@@ -1178,7 +1179,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-  flex: 1 1 42%;
+  flex: 1 1 auto;
   text-align: right;
 }
 

@@ -1433,9 +1433,7 @@ export function FloorView({
                                       onOpenDecide(target ? decideTargetFor(target) : undefined);
                                     }}
                                   >
-                                    {(ub.actionableItems?.length ?? 0) > 1
-                                      ? "Choose ask"
-                                      : canEdit ? "Decide" : "View"}
+                                    {canEdit ? "Decide" : "View"}
                                   </button>
                                 ) : (
                                   <button
@@ -1515,9 +1513,12 @@ export function FloorView({
                               && card.featureTitle
                               && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
                             );
-                            const compactMeta = [card.checkLoopLabel, countText, showFeat ? card.featureTitle : null]
+                            const metaPrefix = [card.checkLoopLabel, countText, showFeat ? card.featureTitle : null]
                               .filter(Boolean)
                               .join(" · ");
+                            const compactMeta = card.stalled && card.reason
+                              ? (metaPrefix ? `${metaPrefix} · ${card.reason}` : card.reason)
+                              : metaPrefix;
                             return (
                               <div
                                 key={card.key}
@@ -1538,7 +1539,12 @@ export function FloorView({
                               >
                                 <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
                                 <span className="floor-st-compact-step" title={compactMeta}>
-                                  {compactMeta}
+                                  {metaPrefix}
+                                  {card.stalled && card.reason && (
+                                    <span data-testid="floor-st-reason" title={card.reason}>
+                                      {metaPrefix ? ` · ${card.reason}` : card.reason}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="floor-st-right">
                                   {lastActiveText && (

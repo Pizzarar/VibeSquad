@@ -29,13 +29,14 @@ const store = (): Storage | null => {
 };
 
 const MAX_ENTRIES = 200;
-const MAX_FLOOR_SIG_LEN = 128;
+const FLOOR_DISMISS_ID_RE = /^floor:ub:[^:\s]+:h:[0-9a-f]{16}$/;
+const FLOOR_DISMISS_SIG_RE = /^h:[0-9a-f]{16}$/;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Floor dismissals keep only a short event id token (never JSON arrays, whitespace, or raw failure text). */
+/** Floor dismissals keep only a hashed id and hashed event signature (never readable titles, row keys, or raw failure text). */
 const isLegacyFloorSignature = (k: string, v: string): boolean =>
-  k.startsWith("floor:") && (v.length === 0 || v.length > MAX_FLOOR_SIG_LEN || v.startsWith("[") || /\s/.test(v));
+  k.startsWith("floor:") && (!FLOOR_DISMISS_ID_RE.test(k) || !FLOOR_DISMISS_SIG_RE.test(v));
 
 function parseWithMeta(raw: string | null | undefined, now: number): { snapshot: Snapshot; droppedLegacy: boolean } {
   const out: Snapshot = { snoozed: {}, dismissed: {}, unread: [] };

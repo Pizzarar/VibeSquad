@@ -3475,12 +3475,12 @@ test("round 10 H2: table test proves synthetic bearer token never appears in any
         }),
         views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-rs", { status: "error", errorTurnId: "t-rs", lastError: `Bad auth ${bearer} denied`, labels: { role: "worker", lane: "core", team: P, unit: "u-rs", feature: "Reason Secret" } }), { attention: { tone: "error", reason: `Bad auth ${bearer} denied` } })] }])],
       }) },
-      { field: "title from failure / piece / goal / feature", apply: () => ({
+      { field: "title from failure / piece / goal / feature", storageOnly: true, apply: () => ({
         status: makeStatus({
-          work: [{ workId: "u-tt", project: P, lane: "core", state: "blocked", title: `Title ${bearer}`, nextAction: `Next ${bearer}`, dispatch: { attempts: [{ id: "att-tt", agentId: "ag-tt", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
-          laneNext: { [`${P}/core`]: [{ id: "u-tt", status: "blocked", goal: `Goal ${bearer}`, feature: `Feat ${bearer}` }] },
+          work: [{ workId: `u-tt-${token}`, project: P, lane: "core", state: "blocked", title: `Title ${bearer}`, nextAction: `Next ${bearer}`, blockReason: `Bad auth ${bearer}`, dispatch: { attempts: [{ id: `att-tt-${token}`, agentId: `ag-tt-${token}`, ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: `u-tt-${token}`, status: "blocked", goal: `Goal ${bearer}`, feature: `Feat ${bearer}` }] },
         }),
-        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-tt", { status: "error", errorTurnId: "t-tt", lastError: "Stopped", labels: { role: "worker", lane: "core", team: P, unit: "u-tt", feature: `Feat ${bearer}` } }))] }])],
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent(`ag-tt-${token}`, { status: "error", errorTurnId: `t-tt-${token}`, lastError: `Stopped ${bearer}`, labels: { role: "worker", lane: "core", team: P, unit: `u-tt-${token}`, feature: `Feat ${bearer}` } }))] }])],
       }) },
       { field: "owner ask / actionableItems", apply: () => ({
         status: makeStatus({
@@ -3516,7 +3516,13 @@ test("round 10 H2: table test proves synthetic bearer token never appears in any
         feed: m.feed,
         inspectors: m.inspectors,
       });
-      if (serializedModel.includes(token)) leaks.push(`${c.field} (model/inspect)`);
+      if (!c.storageOnly && serializedModel.includes(token)) leaks.push(`${c.field} (model/inspect)`);
+      if (c.storageOnly) {
+        for (const ub of m.unblock) {
+          if (ub.reason?.includes(token)) leaks.push(`${c.field} (reason)`);
+          if (m.inspectors[ub.key]?.lastLine?.includes(token)) leaks.push(`${c.field} (lastLine)`);
+        }
+      }
       for (const ub of m.unblock) {
         if (ub.dismissId && ub.dismissSignature) dismissLocal(ub.dismissId, ub.dismissSignature);
       }
@@ -3765,4 +3771,223 @@ test("round 10 L1, m1, m5, m6, m7: numeric Inspect order, feature title, stalled
   // m7: failed/stalled rows sort ahead of the 6th question so Dismiss stays inside top 5.
   const failIdx = m.unblock.findIndex((u) => u.title === "Urgent Fail");
   assert.ok(failIdx >= 0 && failIdx < 5, `m7: failed row must be in top 5 ahead of 6th question, got index ${failIdx} of ${JSON.stringify(m.unblock.map((u) => `${u.kind}:${u.title}`))}`);
+});
+
+test("round 11 H1: bearer token in title, row key, worker id, and work id stays absent from localStorage; legacy readable floor entries dropped on load", () => {
+  resetAttentionLocal();
+  try {
+    const token = "sk_live_R11SYNTH_99887766secret";
+    // Title-keyed row (no workId) so row.key itself contains the bearer token.
+    const titleKeyedAgent = makeAgent(`worker-${token}`, {
+      status: "error",
+      errorTurnId: `turn-${token}`,
+      lastError: `Auth failed Bearer ${token}`,
+      updatedAt: new Date(NOW - 20_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, feature: `Bearer ${token} Title` },
+    });
+    // Work-keyed row where workId also contains the bearer token.
+    const workKeyedAgent = makeAgent(`ag-wk-${token}`, {
+      status: "idle",
+      updatedAt: new Date(NOW - 15_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: `wrk-${token}`, feature: "Work Token Feature" },
+    });
+    const status = makeStatus({
+      work: [{
+        workId: `wrk-${token}`,
+        project: P,
+        lane: "core",
+        state: "blocked",
+        nextAction: `Work Token Feature ${token}`,
+        blockReason: `Failed Authorization: Bearer ${token}`,
+        dispatch: { attempts: [{ id: `att-${token}`, agentId: `ag-wk-${token}`, ts: new Date(NOW - 15_000).toISOString(), outcome: "failed" }] },
+      }],
+      laneNext: {
+        [`${P}/core`]: [{ id: `wrk-${token}`, status: "blocked", goal: `Work Token Feature ${token}`, feature: "Work Token Feature" }],
+      },
+    });
+    const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(titleKeyedAgent, { attention: { tone: "error", reason: `Auth failed Bearer ${token}` } }), makeMember(workKeyedAgent)] }])] });
+    assert.ok(m.unblock.length >= 2, `expected at least 2 unblock entries, got ${m.unblock.length}`);
+    assert.ok(m.unblock.some((u) => u.rowKey.toLowerCase().includes(token.toLowerCase())), "fixture must include a row whose rowKey carries the token");
+    assert.ok(m.unblock.some((u) => (u.workId ?? "").includes(token)), "fixture must include a row whose workId carries the token");
+    for (const ub of m.unblock) {
+      if (ub.dismissId && ub.dismissSignature) dismissLocal(ub.dismissId, ub.dismissSignature);
+    }
+    const stored = JSON.stringify(snapshotAttentionLocal(NOW));
+    assert.equal(stored.toLowerCase().includes(token.toLowerCase()), false, `localStorage must never contain synthetic bearer token, got: ${stored}`);
+
+    // Legacy readable floor entries (readable key or readable signature) must be dropped on load; other entries stay untouched.
+    const legacy = JSON.stringify({
+      snoozed: {},
+      dismissed: {
+        "floor:ub:vibesquad:readable-title-key": "h:0123456789abcdef",
+        "floor:ub:vibesquad:h:0123456789abcdef": "a:ag-1:t:turn-1",
+        "floor:ub:vibesquad:readable:fail": "a:ag-1:at:123",
+        "non-floor-id": "ok-sig",
+      },
+      unread: [],
+    });
+    const dropped = loadAttentionLocal(legacy, NOW);
+    assert.equal(dropped, true, "legacy readable Floor entries must be flagged as dropped");
+    const afterLoad = snapshotAttentionLocal(NOW);
+    assert.deepEqual(afterLoad.dismissed, { "non-floor-id": "ok-sig" }, "only non-Floor entry may survive load");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 11 M1: one dismissal identity per failure; answering ask, unparseable review, or rename stays hidden; new failed turn resurfaces", () => {
+  resetAttentionLocal();
+  try {
+    const mk = ({ hasAsk, attempts, turnId, title = "Stable Feature", workId = "u-r11-m1" }) => {
+      const labels = {
+        role: "worker",
+        lane: "core",
+        team: P,
+        unit: workId,
+        feature: title,
+        ...(hasAsk ? { "needs-you": "pick", "needs-you-reason": "Choose A or B" } : {}),
+      };
+      const a = makeAgent("ag-r11-m1", {
+        status: "error",
+        errorTurnId: turnId,
+        lastError: "Disk full while writing ledger",
+        updatedAt: new Date(NOW - 30_000).toISOString(),
+        labels,
+      });
+      return {
+        status: makeStatus({
+          work: [{
+            workId,
+            project: P,
+            lane: "core",
+            state: hasAsk ? "held" : "blocked",
+            nextAction: title,
+            dispatch: { attempts },
+          }],
+          laneNext: { [`${P}/core`]: [{ id: workId, status: "blocked", goal: title, feature: title }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(a, { attention: { tone: "error", reason: "Disk full while writing ledger" } })] }])],
+      };
+    };
+
+    const baseAttempt = { id: "att-base", agentId: "ag-r11-m1", ts: new Date(NOW - 30_000).toISOString(), outcome: "failed" };
+    const mAsk = build(mk({ hasAsk: true, attempts: [baseAttempt], turnId: "t-r11-1" }));
+    const failWithAsk = mAsk.unblock.find((u) => u.kind === "failed");
+    assert.ok(failWithAsk?.dismissId && failWithAsk?.dismissSignature);
+    dismissLocal(failWithAsk.dismissId, failWithAsk.dismissSignature);
+
+    // Same failure with question cleared has identical dismissId and stays hidden.
+    const mCleared = build({ ...mk({ hasAsk: false, attempts: [baseAttempt], turnId: "t-r11-1" }), isHidden: isLocallyHidden });
+    assert.equal(mCleared.unblock.some((u) => u.kind === "failed"), false, "answering question must keep dismissed failure hidden");
+    const dismCleared = mCleared.dismissedUnblock.find((u) => u.kind === "failed");
+    assert.equal(dismCleared?.dismissId, failWithAsk.dismissId, "dismissId must be identical with or without question");
+
+    // Unparseable review attempt does not enter signature or resurface dismissed worker failure.
+    const unparseableRev = { id: "rev-unp-1", agentId: "rev-x", profile: "review", ts: new Date(NOW - 5_000).toISOString(), outcome: "unparseable" };
+    const mUnp = build({ ...mk({ hasAsk: false, attempts: [baseAttempt, unparseableRev], turnId: "t-r11-1" }), isHidden: isLocallyHidden });
+    assert.equal(mUnp.unblock.some((u) => u.kind === "failed"), false, "unparseable review must not resurface dismissed failure");
+    assert.equal(mUnp.dismissedUnblock.find((u) => u.kind === "failed")?.dismissSignature, failWithAsk.dismissSignature, "unparseable review must not change signature");
+
+    // Renamed title on same work keeps dismissed failure hidden.
+    const mRenamed = build({ ...mk({ hasAsk: false, attempts: [baseAttempt], turnId: "t-r11-1", title: "Renamed Feature" }), isHidden: isLocallyHidden });
+    assert.equal(mRenamed.unblock.some((u) => u.kind === "failed"), false, "renaming title must keep dismissed failure hidden");
+
+    // New failed turn resurfaces the failure.
+    const mNewTurn = build({ ...mk({ hasAsk: false, attempts: [baseAttempt], turnId: "t-r11-2" }), isHidden: isLocallyHidden });
+    assert.equal(mNewTurn.unblock.some((u) => u.kind === "failed"), true, "new failed turn must resurface dismissed failure");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 11 M2: held row with ask and failed attempt (worker absent) shows both entries; older failed attempt then running is not a failure", () => {
+  resetAttentionLocal();
+  try {
+    // Worker ag-gone is NOT in the roster.
+    const askHolder = makeAgent("ag-ask-only", {
+      status: "idle",
+      updatedAt: new Date(NOW - 20_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: "u-r11-m2", feature: "Absent Worker Fail", "needs-you": "pick", "needs-you-reason": "Approve retry?" },
+    });
+    const status = makeStatus({
+      work: [{
+        workId: "u-r11-m2",
+        project: P,
+        lane: "core",
+        state: "held",
+        heldAt: new Date(NOW - 25_000).toISOString(),
+        nextAction: "Absent Worker Fail",
+        blockReason: "Previous worker crashed out",
+        dispatch: { attempts: [{ id: "att-gone", agentId: "ag-gone", ts: new Date(NOW - 20_000).toISOString(), outcome: "failed" }] },
+      }],
+      laneNext: { [`${P}/core`]: [{ id: "u-r11-m2", status: "blocked", goal: "Absent Worker Fail", feature: "Absent Worker Fail" }] },
+    });
+    const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(askHolder)] }])] });
+    const entries = m.unblock.filter((u) => u.title === "Absent Worker Fail");
+    assert.equal(entries.length, 2, `expected ask + failure entries, got ${JSON.stringify(entries.map((e) => `${e.kind}:${e.key}`))}`);
+    const fail = entries.find((e) => e.kind === "failed");
+    const ask = entries.find((e) => e.kind === "needs-you");
+    assert.ok(fail && ask);
+    assert.equal(fail.actionLabel, "Inspect");
+    assert.ok(fail.dismissId && fail.dismissSignature);
+    // UX 1: question sits directly after its failure.
+    assert.equal(m.unblock.indexOf(ask), m.unblock.indexOf(fail) + 1, "UX 1: question must follow its failure directly");
+
+    // Dismissing failure hides only failure; ask remains.
+    dismissLocal(fail.dismissId, fail.dismissSignature);
+    const after = build({ status, views: [makeView([{ id: "core", members: [makeMember(askHolder)] }])], isHidden: isLocallyHidden });
+    assert.equal(after.unblock.filter((u) => u.title === "Absent Worker Fail" && u.kind === "failed").length, 0);
+    assert.equal(after.unblock.filter((u) => u.title === "Absent Worker Fail" && u.kind === "needs-you").length, 1);
+
+    // Older failed attempt followed by a running attempt (no worker in error) -> NO failure entry.
+    const statusRecovered = makeStatus({
+      work: [{
+        workId: "u-r11-m2-ok",
+        project: P,
+        lane: "core",
+        state: "held",
+        heldAt: new Date(NOW - 5_000).toISOString(),
+        nextAction: "Recovered Attempt",
+        dispatch: {
+          attempts: [
+            { id: "att-old-fail", agentId: "ag-gone-1", ts: new Date(NOW - 60_000).toISOString(), outcome: "failed" },
+            { id: "att-now-run", agentId: "ag-gone-2", ts: new Date(NOW - 10_000).toISOString() },
+          ],
+        },
+      }],
+      laneNext: { [`${P}/core`]: [{ id: "u-r11-m2-ok", status: "blocked", goal: "Recovered Attempt", feature: "Recovered Attempt" }] },
+    });
+    const askHolder2 = makeAgent("ag-ask-only-2", {
+      status: "idle",
+      updatedAt: new Date(NOW - 5_000).toISOString(),
+      labels: { role: "worker", lane: "core", team: P, unit: "u-r11-m2-ok", feature: "Recovered Attempt", "needs-you": "pick", "needs-you-reason": "Approve launch?" },
+    });
+    const mRec = build({ status: statusRecovered, views: [makeView([{ id: "core", members: [makeMember(askHolder2)] }])] });
+    assert.equal(mRec.unblock.filter((u) => u.title === "Recovered Attempt" && u.kind === "failed").length, 0, "older failed attempt followed by running one must not create a failure entry");
+    assert.equal(mRec.unblock.filter((u) => u.title === "Recovered Attempt" && u.kind === "needs-you").length, 1);
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 11 M3: 'Basic Accessibility' stays whole in Map and Next up", () => {
+  const status = makeStatus({
+    work: [
+      { workId: "u-a11y-1", project: P, lane: "core", state: "queued", nextAction: "Basic Accessibility" },
+      { workId: "u-a11y-2", project: P, lane: "core", state: "queued", nextAction: "Basic Accessibility step 2" },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-a11y-1", status: "todo", goal: "Basic Accessibility", feature: "Basic Accessibility" },
+        { id: "u-a11y-2", status: "todo", goal: "Basic Accessibility step 2", feature: "Basic Accessibility" },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
+  const tile = m.mapTiles.find((t) => t.title === "Basic Accessibility");
+  const next = m.nextUp.find((n) => n.title === "Basic Accessibility");
+  assert.ok(tile, `expected Map tile titled "Basic Accessibility", got ${JSON.stringify(m.mapTiles.map((t) => t.title))}`);
+  assert.ok(next, `expected Next up item titled "Basic Accessibility", got ${JSON.stringify(m.nextUp.map((n) => n.title))}`);
+  assert.equal(JSON.stringify(tile).includes("[REDACTED]"), false);
+  assert.equal(JSON.stringify(next).includes("[REDACTED]"), false);
 });
