@@ -192,18 +192,25 @@ export function needsYouFor(c) {
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
-/** idea-4053 L1: ids (under `team`) of the model-drift needs-you cards in that Squad's log stamped at `at` whose default-Squad id is `savedId` (so a same-run sibling card stays open). Best effort: [] when unreadable. */
-function legacyCardIds(file, team, at, savedId) {
-  if (!at) return [];
+/** Reads the model-drift needs-you entries of a Squad's log once: { entries } or { error } (a missing log is cleanly empty, any other read error is transient). */
+function scanDriftLog(file, team) {
   try {
-    const out = [];
+    const entries = [];
     for (const line of fs.readFileSync(path.join(path.dirname(file), "teams", team, "log.jsonl"), "utf8").split("\n")) {
       if (!line.includes("model-drift")) continue;
       let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e?.type === "needs-you" && e.agent === "model-drift" && Date.parse(e.ts) === Date.parse(at) && logItemId("vibesquad", e) === savedId) out.push(logItemId(team, e));
+      if (e?.type === "needs-you" && e.agent === "model-drift") entries.push(e);
     }
-    return out;
-  } catch { return []; }
+    return { entries };
+  } catch (err) {
+    return err?.code === "ENOENT" ? { entries: [] } : { error: err };
+  }
+}
+
+/** idea-4053 L1: ids (under `team`) of the model-drift needs-you cards in the scanned Squad log stamped at `at` whose default-Squad id is `savedId` (so a same-run sibling card stays open). */
+function legacyCardIds(scan, team, at, savedId) {
+  if (!at || !scan.entries) return [];
+  return scan.entries.filter((e) => Date.parse(e.ts) === Date.parse(at) && logItemId("vibesquad", e) === savedId).map((e) => logItemId(team, e));
 }
 
 /** @param {{ probe?: () => Promise<any>, log?: (e: any) => string | void, team?: string, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
@@ -215,6 +222,7 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
   const changes = diffRegistry({ rows, lists, now });
   const live = new Map(changes.map((c) => [changeKey(c), c]));
   const aliases = new Map(); // alt id -> saved id: while the saved id's card is still raised by another key, the alt stays open too
+  let logScan; // idea-4079: the Squad log is scanned at most once per check, lazily
   const cleared = new Set(); // idea-3426: needs-you item ids whose condition cleared this run
   for (const k of Object.keys(st.raised)) {
     const [id, kind] = [k.slice(0, k.lastIndexOf("|")), k.slice(k.lastIndexOf("|") + 1)];
@@ -237,7 +245,12 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
         cleared.add(itemId);
         // idea-4053 L1: a pre-team-scoping card in a non-default Squad was logged to THIS Squad's log but its saved id was derived
         // under "vibesquad", so closing the saved id never matches the open card. Also close the id the card really has here.
-        if (!ent.team && team !== "vibesquad") for (const alt of legacyCardIds(file, team, ent.at, itemId)) { cleared.add(alt); aliases.set(alt, itemId); }
+        if (!ent.team && team !== "vibesquad" && ent.at) {
+          logScan ??= scanDriftLog(file, team);
+          // idea-4076: a transient log read error keeps the saved condition so a later check can still find the legacy card
+          if (logScan.error) { cleared.delete(itemId); continue; }
+          for (const alt of legacyCardIds(logScan, team, ent.at, itemId)) { cleared.add(alt); aliases.set(alt, itemId); }
+        }
       }
       delete st.raised[k];
     }
