@@ -354,9 +354,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
             delete b.owner;
           } else {
             b.serverPing = b.serverPing === true;
-            if (b.serverPing) delete b.owner;
-            else if (seat || b.owner === true) b.owner = true;
-            else delete b.owner;
+            delete b.owner;
           }
           const model = b.meta?.model ?? b.model;
           const pool = budgetPool(b.provider, model);

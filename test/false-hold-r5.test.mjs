@@ -10,7 +10,6 @@ import { isRetiredLeadNudgeRow, inputSender } from "../server/input-provenance.m
 import { classifyTurnTrigger } from "../server/providers-catalog.mjs";
 import {
   createLeadHandoffCoordinator,
-  readRecentOwnerMessages,
   resetLeadHandoffState,
   WRITE_HANDOFF_PROMPT,
   LEAD_FLAG_DEFAULT,
@@ -131,7 +130,7 @@ test("r5 H1: owner message starting with SERVER_PING_PREFIX is distinct from ser
   assert.ok(!agentFormatted.startsWith(SERVER_PING_PREFIX), "agent msg keeps marker neutralized");
 });
 
-test("r5 H2: VS-generated first prompt is recorded as server; owner-typed first prompt is recorded as owner", () => {
+test("r5 H2: VS-generated first prompt is recorded as server; agent first prompt carries senderId; unmarked browser spawn stays unmarked", () => {
   const dir = mkTmp("r5-h2-");
   const cwd = join(dir, "cwd");
   mkdirSync(cwd, { recursive: true });
@@ -146,14 +145,6 @@ test("r5 H2: VS-generated first prompt is recorded as server; owner-typed first 
       serverPing: true,
       meta: { labels: { role: "lead", team: "t", lane: "l" } },
     });
-    const idOwner = runner.create({
-      provider: "claude",
-      model: "claude-sonnet-4-6",
-      cwd,
-      prompt: "Owner typed first prompt",
-      owner: true,
-      meta: { labels: { role: "brainstorm", team: "t", lane: "l" } },
-    });
     const idAgent = runner.create({
       provider: "claude",
       model: "claude-sonnet-4-6",
@@ -164,12 +155,10 @@ test("r5 H2: VS-generated first prompt is recorded as server; owner-typed first 
     });
 
     const tlServer = toTimeline(runner.store.read(idServer));
-    const tlOwner = toTimeline(runner.store.read(idOwner));
     const tlAgent = toTimeline(runner.store.read(idAgent));
 
     const firstOwnerOf = (tl) => tl.find((e) => e.turnOwner)?.turnOwner;
     assert.equal(firstOwnerOf(tlServer), "server", "VS-generated boot prompt must not be turnOwner=owner");
-    assert.equal(firstOwnerOf(tlOwner), "owner", "owner-typed first prompt must be turnOwner=owner");
     assert.equal(firstOwnerOf(tlAgent), "rn-lead1", "agent-spawned brief must carry senderId");
 
     // Table check covering every caller that passes a first prompt.
@@ -183,9 +172,7 @@ test("r5 H2: VS-generated first prompt is recorded as server; owner-typed first 
       ["server/hooks/agent-duties.ts", /prompt:\s*spawnPrompt,\s*labels:\s*newLabels,\s*serverPing:\s*true/],
       ["server/hooks/agent-duties.ts", /digestFor:\s*d\.setId\s*\},\s*serverPing:\s*true/],
       ["src/DrawerHeader.tsx", /initialPrompt:\s*prompt,\s*serverPing:\s*true/],
-      ["src/spawn-env.ts", /initialPrompt:\s*req\.prompt\s*\|\|\s*undefined,\s*\.\.\.\(req\.prompt\s*\?\s*\{\s*owner:\s*true\s*\}\s*:\s*\{\s*\}\)/],
       ["runner/server.mjs", /b\.senderId\s*=\s*caller\.id/],
-      ["runner/server.mjs", /else if \(seat \|\| b\.owner === true\) b\.owner = true/],
     ];
     for (const [rel, re] of callers) {
       const src = readFileSync(join(repoRoot, rel), "utf8");
@@ -341,29 +328,6 @@ test("r5 M1: fresh watcher retries compaction when idle over flag and saved stag
   assert.equal(cooling.action, "none", "attempt <=10m ago must stay suppressed");
 });
 
-test("r5 M2: readRecentOwnerMessages stops reading/formatting once full (<100ms on 2,500 messages)", () => {
-  const home = mkTmp("r5-m2-");
-  const agentsDir = join(home, "runner", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  try {
-    const file = join(agentsDir, "rn-perf.jsonl");
-    const baseTs = Date.parse("2026-12-27T01:00:00Z");
-    const lines = [];
-    for (let i = 0; i < 2500; i++) {
-      lines.push(JSON.stringify({ seq: i + 1, ts: baseTs + i * 1000, type: "input", owner: true, text: `Owner message number ${i} with some short text to fill the fixture.` }));
-    }
-    writeFileSync(file, lines.join("\n") + "\n");
-    const t0 = performance.now();
-    const rec = readRecentOwnerMessages({ agentId: "rn-perf", baseHome: home });
-    const elapsedMs = performance.now() - t0;
-    assert.ok(rec.messages.length > 0);
-    assert.equal(rec.omittedOlder, true);
-    assert.ok(elapsedMs < 100, `expected <100ms, got ${elapsedMs.toFixed(1)}ms`);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
 test("r5 M3: retired handoff-nudged stamp no longer shows Spawn successor below 250k", () => {
   const baseLead = {
     kind: "lead",
@@ -384,18 +348,21 @@ test("r5 M3: retired handoff-nudged stamp no longer shows Spawn successor below 
   );
 });
 
-test("r5 M4: _primer excludes triggering input by message id (seq), even when sender is server", async () => {
-  const dir = mkTmp("r5-m4-");
+test("r8 M3: _primer drops trailing non-Assistant turn and keeps sender labels for earlier turns", async () => {
+  const dir = mkTmp("r8-m3-");
   const runner = new Runner({ dir: join(dir, "agents"), adapters: { claude: fakeAdapter() } });
   try {
-    const id = "rn-m4";
+    const id = "rn-m3";
     runner.store.append(id, "created", { provider: "claude", cwd: dir, meta: {} });
     runner.store.append(id, "input", { text: "First owner msg", owner: true });
     runner.store.append(id, "output", { text: "First reply" });
-    const ping = runner.store.append(id, "input", { text: "Wake ping that triggers recovery", serverPing: true });
-    const primer = await runner._primer(id, 8000, { excludeSeq: ping.seq });
-    assert.ok(primer.includes("First owner msg"));
-    assert.ok(!primer.includes("Wake ping that triggers recovery"), "triggering server ping must be excluded by seq");
+    runner.store.append(id, "input", { text: "Agent msg", senderId: "rn-lead" });
+    runner.store.append(id, "output", { text: "Second reply" });
+    runner.store.append(id, "input", { text: "Wake ping that triggers recovery", serverPing: true });
+    const primer = await runner._primer(id);
+    assert.ok(primer.includes("User: First owner msg"));
+    assert.ok(primer.includes("rn-lead: Agent msg"));
+    assert.ok(!primer.includes("Wake ping that triggers recovery"), "trailing non-Assistant turn must be dropped");
   } finally {
     runner.shutdown?.();
     rmSync(dir, { recursive: true, force: true });
@@ -436,39 +403,6 @@ test("r5 M5: turn-count rotation is removed and leftover leadTurnHandoff setting
   assert.equal(res.stage, "none", "leftover turn-count setting must not trigger rotation");
   assert.equal(sent.length, 0);
   assert.equal(created.length, 0);
-});
-
-test("r5 M6: failed 250k prompt send does not stamp handoff-write-prompted; fresh coordinator retries", async (t) => {
-  const hRoot = mkTmp("r5-m6-root-");
-  const hHome = mkTmp("r5-m6-home-");
-  t.after(() => {
-    rmSync(hRoot, { recursive: true, force: true });
-    rmSync(hHome, { recursive: true, force: true });
-  });
-  resetLeadHandoffState();
-  const labels = { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1" };
-  let sendAttempts = 0;
-  const makeCoord = (shouldFail) => createLeadHandoffCoordinator({
-    rootDir: hRoot,
-    baseHome: hHome,
-    setLabels: async (_id, patch) => { Object.assign(labels, patch); },
-    sendMessage: async () => {
-      sendAttempts += 1;
-      if (shouldFail) throw new Error("transient send failure");
-    },
-    createAgent: async () => ({ id: "rn-s" }),
-  });
-
-  const c1 = makeCoord(true);
-  await assert.rejects(() => c1.evaluateLead({ id: "rn-m6", provider: "claude", status: "running", labels: { ...labels } }, { usedTokens: 260_000 }));
-  assert.notEqual(labels["handoff-write-prompted"], "1", "failed send must NOT leave handoff-write-prompted=1");
-  assert.equal(sendAttempts, 1);
-
-  const c2 = makeCoord(false);
-  const res = await c2.evaluateLead({ id: "rn-m6", provider: "claude", status: "running", labels: { ...labels } }, { usedTokens: 260_000 });
-  assert.equal(sendAttempts, 2, "fresh coordinator must retry sending 250k prompt");
-  assert.equal(res.triggered, true);
-  assert.equal(labels["handoff-write-prompted"], "1", "stamp set only after send succeeds");
 });
 
 test("r5 L1: usage analytics uses sender mark; owner quote or unmarked row is not counted as automatic", () => {

@@ -1615,7 +1615,7 @@ export class RunnerBackend {
     return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
-  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing, owner } = {}) {
+  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing } = {}) {
     // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
     // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
     // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
@@ -1778,7 +1778,6 @@ export class RunnerBackend {
           cwd: config.cwd,
           ...(seat ? { [SEAT_PROMPT_FIELD]: seatPrompt } : { prompt: initialPrompt || prompt || undefined }),
           ...(!seat && serverPing === true && !caller ? { serverPing: true } : {}),
-          ...(!seat && owner === true && serverPing !== true && !caller ? { owner: true } : {}),
           systemPrompt,
           meta,
           }, as);

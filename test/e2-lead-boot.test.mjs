@@ -95,8 +95,7 @@ test("clipped arm: summary <= 6000 chars plus a path pointer; full arm and short
   assert.ok(inner(pick("clipped")).length <= LEAD_BOOT_CLIP_CHARS + 300);
   assert.ok(inner(pick("clipped")).includes("read /home/s.md"));
   assert.ok(inner(pick("full")).length > big.length);
-  const norm = (s) => s.replace(/(=== (?:BEGIN|END) SERVER RECORD \()[0-9a-f]+(\) ===)/g, "$1CODE$2");
-  assert.equal(norm(pick("")), norm(pick("full")));
+  assert.equal(pick(""), pick("full"));
 });
 
 test("arm is off by default, persists down the chain, and is explicit-only", () => {
@@ -148,9 +147,8 @@ const synth = (brief) => {
   writeFileSync(join(root, "docs", "brainstorm", "dlane.md"), brief);
   return synthesizeHandoffPacket({ lead: { id: "rn-x", title: "Lead" }, teamId: "t", teamName: "T", laneId: "dlane", laneName: "D", baseHome: mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-home-")), rootDir: root });
 };
-const normCode = (s) => s.replace(/(=== (?:BEGIN|END) SERVER RECORD \()[0-9a-f]+(\) ===)/g, "$1CODE$2");
 const render = (packetContent, leadBoot, summaryContent = "NEW-BRIEF-HEAD\n" + "n".repeat(100), summarySection = null) =>
-  normCode(buildSuccessorPrompt({ ...BASE, packetContent, summaryContent, leadBoot, summarySection }));
+  buildSuccessorPrompt({ ...BASE, packetContent, summaryContent, leadBoot, summarySection });
 
 const MARK = "<!-- vs:summary-begin id=aaaaaaaaaaaa -->\nX\n<!-- vs:summary-end id=aaaaaaaaaaaa -->";
 const FOOT = "Usage 4-week trend: /x/y/runner/usage-weekly/latest.md";

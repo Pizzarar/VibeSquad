@@ -1247,6 +1247,11 @@ export function TeamSettingsModal({
                           value={t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT}
                           onChange={(e) => patch(i, { brainstormRestartTokens: Number(e.target.value) || BRAINSTORM_RESTART_DEFAULT })}
                         />
+                        {(t.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT) === 150_000 && (
+                          <div className="muted small" data-testid="buddy-restart-legacy-note">
+                            150000 is the old default, so VibeSquad uses 250000.
+                          </div>
+                        )}
                       </Field>
                       <Field label="Lead (work coordinator): shorten chat at (tokens)">
                         <input

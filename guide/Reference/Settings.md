@@ -93,11 +93,10 @@ Crunch mode can also be toggled from the top bar in Normal mode, the Host drawer
 
 ## Token thresholds (squad editor)
 
-On the **Team** tab, each Squad has its own editor: ID, NAME, COLOR, then five token fields. They decide when VibeSquad warns you about a long chat and when it steps in. The defaults come from VibeSquad's source:
+On the **Team** tab, each Squad has its own editor: ID, NAME, COLOR, then four token fields. They decide when VibeSquad warns you about a long chat and when it steps in. The defaults come from VibeSquad's source:
 
 | Field | Default | What happens |
 | --- | --- | --- |
-| **BRAINSTORM WARN TOKENS (AMBER)** | 80000 | Display-only legacy setting (no 80k Buddy warning is sent). |
 | **BRAINSTORM AUTO-RESTART TOKENS (RED)** | 250000 | The Buddy compacts in place at 150k where supported and restarts from its summary only at 250k. |
 | **LEAD SOFT FLAG TOKENS (AMBER · COMPACT)** | 150000 | VibeSquad compacts the Lead in place where supported; if compaction fails or is unsupported, the Lead keeps working (no 150k wrap-up nudge). |
 | **LEAD AUTO-HANDOFF TOKENS (RED · VS AUTO)** | 250000 | VibeSquad starts the coordinator handoff by itself. |

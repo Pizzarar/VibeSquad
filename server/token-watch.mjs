@@ -115,7 +115,6 @@ export function startTokenWatcher({
           initialPrompt: p.initialPrompt || p.prompt,
           labels: p.labels,
           ...(p.serverPing === true ? { serverPing: true } : {}),
-          ...(p.serverPing !== true && p.owner === true ? { owner: true } : {}),
           ...(p.env ? { env: p.env } : {}),
         }),
       compactStep: runCompact,
@@ -139,10 +138,7 @@ export function startTokenWatcher({
   // G1: Buddies over the cap whose restart waits for the open turn to end (turn_ended re-evaluates them, even if the idle upsert
   // landed while an earlier evaluation of the same agent was still running and was skipped by `busy`).
   const restartWaiting = new Set();
-  const isMidTurn = (a) => {
-    const s = String(a?.status ?? "").toLowerCase();
-    return s === "running" || s === "initializing";
-  };
+  const isBusyForRestart = (a) => Boolean(a && ((!isDeadForCompact(a) && !isIdleForCompact(a)) || a.queued));
   const isLiveBuddy = (a) =>
     Boolean(a && !a.archivedAt && a.status !== "closed" && !a.labels?.["vs.restarted-into"] && effectiveAgentRole(a) === "brainstorm");
 
@@ -229,15 +225,15 @@ export function startTokenWatcher({
       return;
     }
 
-    // >= restartTokens (default 250k): automatic restart (never mid-turn).
-    const nowSnap = isMidTurn(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
+    // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
+    const nowSnap = isBusyForRestart(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
     if (nowSnap && !isLiveBuddy(nowSnap)) {
       clearCooldownTimer(agent.id);
       clearRetryTimer(agent.id);
       restartWaiting.delete(agent.id);
       return;
     }
-    if (isMidTurn(agent) || isMidTurn(nowSnap)) {
+    if (isBusyForRestart(agent) || isBusyForRestart(nowSnap)) {
       restartWaiting.add(agent.id);
       return;
     }

@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { Runner } from "../runner/runner.mjs";
 import { isRetiredLeadNudgeRow } from "../server/input-provenance.mjs";
-import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict, WRITE_HANDOFF_PROMPT } from "../server/lead-handoff.mjs";
+import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import * as leadHandoffMod from "../server/lead-handoff.mjs";
 import { loadBrainstormThresholds, startTokenWatcher } from "../server/token-watch.mjs";
 import { buildBrainstormInitialPrompt } from "../server/brainstorm.mjs";
@@ -165,49 +165,127 @@ test("r6 M2: successorDue ignores paired handoff-nudged + handoff-flagged below 
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1" }, 250_000)), true, "250k+ still due");
 });
 
-// M3 / r7 M4: two coordinators evaluating the same 250k handoff with stale and current compact counts
-// read the same handoff-write-prompted stamp value and MUST send the exact same clientMsgId.
-test("r7 M4: prompt-250 clientMsgId derives from lead id + handoff-write-prompted stamp, not compact count", async (t) => {
-  const hRoot = mkTmp("r6-m3-root-");
-  const hHome = mkTmp("r6-m3-home-");
+// r8 M1: prompt-250 claims label first, then sends with serverPing: true (no p250- clientMsgId).
+test("r8 M1: prompt-250 claims handoff-write-prompted before sending and passes serverPing without clientMsgId", async (t) => {
+  const hRoot = mkTmp("r8-m1-root-");
+  const hHome = mkTmp("r8-m1-home-");
   t.after(() => {
     rmSync(hRoot, { recursive: true, force: true });
     rmSync(hHome, { recursive: true, force: true });
   });
   resetLeadHandoffState();
-  const baseLabels = { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1", "vs.compact-count": "1" };
+  const order = [];
   const sent = [];
-  const seenKeys = new Set();
-  const makeCoord = () => createLeadHandoffCoordinator({
+  const coord = createLeadHandoffCoordinator({
     rootDir: hRoot,
     baseHome: hHome,
-    setLabels: async () => {},
-    sendMessage: async (id, text, opts = {}) => {
-      sent.push({ id, text, opts });
-      if (opts.clientMsgId) seenKeys.add(`${id}:${opts.clientMsgId}`);
+    setLabels: async (_id, patch) => {
+      order.push("label");
+      assert.equal(patch["handoff-write-prompted"], "1");
+    },
+    sendMessage: async (_id, _text, opts = {}) => {
+      order.push("send");
+      sent.push(opts);
     },
     createAgent: async () => ({ id: "rn-s" }),
   });
-  const c1 = makeCoord();
-  const c2 = makeCoord();
-  await Promise.all([
-    c1.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "vs.compact-count": "1" } }, { usedTokens: 260_000 }),
-    c2.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "vs.compact-count": "2" } }, { usedTokens: 260_000 }),
-  ]);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[0].text, WRITE_HANDOFF_PROMPT);
-  assert.match(String(sent[0].opts?.clientMsgId ?? ""), /^[\w-]{1,64}$/, "must pass valid clientMsgId");
-  assert.equal(sent[0].opts.clientMsgId, sent[1].opts.clientMsgId, "stale vs current compact count reading the same stamp must produce identical clientMsgId");
-  assert.equal(seenKeys.size, 1, "runner dedup collapses both sends into one");
-
-  // A different stamp value (e.g. after a future stamp change) gets a different id.
-  const c3 = makeCoord();
-  await c3.evaluateLead(
-    { id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "handoff-write-prompted": "0" } },
+  const res = await coord.evaluateLead(
+    { id: "rn-m1", provider: "claude", status: "running", labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1" } },
     { usedTokens: 260_000 },
   );
-  assert.equal(sent.length, 3);
-  assert.notEqual(sent[2].opts.clientMsgId, sent[0].opts.clientMsgId, "different stamp value must get a new clientMsgId");
+  assert.equal(res.triggered, true);
+  assert.deepEqual(order, ["label", "send"]);
+  assert.equal(sent[0].serverPing, true);
+  assert.equal(sent[0].clientMsgId, undefined);
+});
+
+// r8 H3: Buddy at >=250k defers when queued, starting, mid-turn, or snapshot has queued; restarts when idle or errored.
+test("r8 H3: Buddy at 260k defers while queued, starting, or mid-turn (event or fresh snap); restarts when idle or errored", async (t) => {
+  const rootDir = mkTmp("r8-h3-");
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const r = makeFakeRunner();
+  const restarts = [];
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    restartBuddy: async (b) => { restarts.push(b.agentId); },
+  });
+  t.after(() => w.stop());
+
+  // Queued status, starting status, running status, and idle+queued: none restart.
+  for (const [id, provider, status, extra] of [
+    ["rn-b-queued", "claude", "queued", {}],
+    ["rn-b-starting", "antigravity-cli", "starting", {}],
+    ["rn-b-running", "codex", "running", {}],
+    ["rn-b-hasq", "claude", "idle", { queued: true }],
+  ]) {
+    r.agents.set(id, { id, provider, status, ...extra, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+    r.usage(id, 260_000, status);
+    await tick();
+  }
+  assert.deepEqual(restarts, [], "queued, starting, mid-turn, or queued-flag Buddy must NOT restart at 260k");
+
+  // Once idle (no queued), the same queued Buddy restarts.
+  r.agents.get("rn-b-hasq").queued = false;
+  r.usage("rn-b-queued", 260_000, "idle");
+  await tick();
+  assert.deepEqual(restarts, ["rn-b-queued"], "previously deferred Buddy restarts once idle");
+
+  // Fresh fetchAgent showing queued also defers an idle event snapshot.
+  const origFetch = r.fetchAgent.bind(r);
+  r.fetchAgent = async (id) => {
+    if (id === "rn-b-freshq") return { agent: { ...r.agents.get(id), status: "idle", queued: true } };
+    return origFetch(id);
+  };
+  r.agents.set("rn-b-freshq", { id: "rn-b-freshq", provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+  r.usage("rn-b-freshq", 260_000, "idle");
+  await tick();
+  assert.ok(!restarts.includes("rn-b-freshq"), "fresh snapshot with queued must defer restart");
+
+  // Errored Buddy still restarts at 260k.
+  r.agents.set("rn-b-err", { id: "rn-b-err", provider: "claude", status: "error", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+  r.usage("rn-b-err", 260_000, "error");
+  await tick();
+  assert.ok(restarts.includes("rn-b-err"), "errored Buddy still restarts at 260k");
+});
+
+// r8 H4/M2: legacy context-resume-pending.json is logged once on startup and left untouched.
+test("r8 H4/M2: legacy context-resume-pending.json is logged once on startup and left untouched", async (t) => {
+  const rootDir = mkTmp("r8-h4-root-");
+  const homeDir = mkTmp("r8-h4-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const raw = JSON.stringify({ "rn-old-1": { deadId: "rn-old-1" }, "rn-old-2": { deadId: "rn-old-2" } });
+  writeFileSync(pendingFile, raw);
+  const logs = [];
+  const origConsoleLog = console.log;
+  console.log = (...args) => logs.push(args.map(String).join(" "));
+  t.after(() => { console.log = origConsoleLog; });
+  let listCalls = 0;
+  let sends = 0;
+  const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+  const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+  t.after(() => dispose());
+  dispose.setPaseo({
+    agents: {
+      list: async () => { listCalls += 1; return { entries: [] }; },
+      ref: () => ({ refresh: async () => ({ agent: null }), send: async () => { sends += 1; } }),
+    },
+  });
+  await tick(50);
+  assert.equal(listCalls, 0, "must not list agents");
+  assert.equal(sends, 0, "must not send any message");
+  assert.equal(readFileSync(pendingFile, "utf8"), raw, "file must be left untouched");
+  assert.ok(logs.some((l) => l.includes("context-resume-pending.json") && l.includes("2")), `expected startup log with filename and count, got: ${JSON.stringify(logs)}`);
 });
 
 // L1: turn rotation stamp removed from vsAsked and constant deleted.
@@ -241,136 +319,6 @@ test("r7 H5: isAgentNotFoundError rejects 503 even with discovery-file not-found
   assert.equal(isAgentNotFoundError(new Error("agent rn-1 not found")), true);
   assert.equal(isAgentNotFoundError(new Error("unknown agent")), true);
   assert.equal(isAgentNotFoundError(new Error("agent not found")), true);
-});
-
-// H4: recovered queued AND owed jobs carry inputSeqs from their turn group so primer excludes the triggering message.
-test("r6 H4: recoverQueued and _admitOwed populate inputSeqs so message appears once in prompt, not in primer", async (t) => {
-  const dir = mkTmp("r6-h4-");
-  const cwd = join(dir, "cwd");
-  mkdirSync(cwd, { recursive: true });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const adapter = fakeAdapter();
-  const agentsDir = join(dir, "agents");
-  const r1 = new Runner({ dir: agentsDir, adapters: { claude: adapter }, maxLive: 4, maxTurns: 4 });
-
-  // Case 1: queued recovery (recoverQueued).
-  const idQueued = "rn-h4-queued";
-  r1.store.append(idQueued, "created", { provider: "claude", model: "claude-sonnet-4-6", cwd, meta: { labels: { role: "worker", team: "t", lane: "l" } } });
-  const qMsg = "UNIQUE_QUEUED_OWNER_MSG_9481";
-  r1.store.append(idQueued, "input", { text: "boot prompt", serverPing: true });
-  r1.store.append(idQueued, "output", { text: "boot reply" });
-  r1.store.append(idQueued, "turn_done", { stopReason: "end_turn" });
-  r1.store.append(idQueued, "status", { status: "idle" });
-  r1.store.append(idQueued, "input", { text: qMsg, owner: true });
-  r1.store.append(idQueued, "status", { status: "queued" });
-
-  // Case 2: owed recovery (_admitOwed via resume).
-  const idOwed = "rn-h4-owed";
-  r1.store.append(idOwed, "created", { provider: "claude", model: "claude-sonnet-4-6", cwd, meta: { labels: { role: "worker", team: "t", lane: "l" } } });
-  r1.store.append(idOwed, "session", { sessionId: "sess-owed" });
-  const oMsg = "UNIQUE_OWED_OWNER_MSG_7319";
-  r1.store.append(idOwed, "input", { text: "boot prompt", serverPing: true });
-  r1.store.append(idOwed, "output", { text: "boot reply" });
-  r1.store.append(idOwed, "turn_done", { stopReason: "end_turn" });
-  r1.store.append(idOwed, "status", { status: "idle" });
-  r1.store.append(idOwed, "input", { text: oMsg, owner: true, ownTurn: true });
-  r1.store.append(idOwed, "status", { status: "lost" });
-  r1.shutdown?.();
-
-  const adapter2 = fakeAdapter();
-  const r2 = new Runner({ dir: agentsDir, adapters: { claude: adapter2 }, maxLive: 4, maxTurns: 4 });
-  t.after(() => r2.shutdown?.());
-  const recovered = r2.recoverQueued();
-  assert.ok(recovered.includes(idQueued), "recoverQueued must pick up idQueued");
-  const resumed = r2.resume(idOwed);
-  assert.equal(resumed, true, "resume must pick up idOwed");
-  await tick(120);
-
-  const qJob = adapter2.sent.get(idQueued) ?? [];
-  assert.ok(qJob.some((x) => x.text.includes(qMsg)), "queued owner message must be delivered");
-  const qRec = qJob.find((x) => x.text.includes(qMsg));
-  assert.ok(!String(qRec.primer ?? "").includes(qMsg), "queued message must NOT also appear in fresh-session primer");
-
-  const oJob = adapter2.sent.get(idOwed) ?? [];
-  assert.ok(oJob.some((x) => x.text.includes(oMsg)), "owed owner message must be delivered");
-  const oRec = oJob.find((x) => x.text.includes(oMsg));
-  assert.ok(!String(oRec.primer ?? "").includes(oMsg), "owed message must NOT also appear in fresh-session primer");
-});
-
-// H2: legacy recovery drops only on definite not-found; keeps on 503/timeout/throw; saves after each successful send; live worker keeps owed.
-test("r6 H2: legacy recovery retains on 503/throw, drops on 404, saves after each send, keeps live worker", async (t) => {
-  const rootDir = mkTmp("r6-h2-root-");
-  const homeDir = mkTmp("r6-h2-home-");
-  const prevHome = process.env.VIBESQUAD_HOME;
-  const prevRoot = process.env.VIBESQUAD_ROOT;
-  process.env.VIBESQUAD_HOME = homeDir;
-  process.env.VIBESQUAD_ROOT = rootDir;
-  t.after(() => {
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
-    rmSync(rootDir, { recursive: true, force: true });
-    rmSync(homeDir, { recursive: true, force: true });
-  });
-  const pendingFile = join(homeDir, "context-resume-pending.json");
-  const lead = { id: "rn-lead", title: "Lead", status: "idle", labels: { role: "lead", team: "t", lane: "l" } };
-  const arch1 = { id: "rn-arch-1", title: "W1", archivedAt: "2026-01-01T00:00:00Z", labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead" } };
-  const arch2 = { id: "rn-arch-2", title: "W2", archivedAt: "2026-01-01T00:00:00Z", labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead" } };
-  const liveW = { id: "rn-live", title: "WL", status: "idle", labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead" } };
-
-  writeFileSync(pendingFile, JSON.stringify({
-    "rn-503": { deadId: "rn-503", title: "W503", where: { team: "t", lane: "l" }, droppedInputs: ["msg503"] },
-    "rn-503-disc": { deadId: "rn-503-disc", title: "W503D", where: { team: "t", lane: "l" }, droppedInputs: ["msg503d"] },
-    "rn-404": { deadId: "rn-404", title: "W404", where: { team: "t", lane: "l" }, droppedInputs: ["msg404"] },
-    "rn-arch-1": { deadId: "rn-arch-1", title: "W1", where: { team: "t", lane: "l" }, droppedInputs: ["msg1"] },
-    "rn-arch-2": { deadId: "rn-arch-2", title: "W2", where: { team: "t", lane: "l" }, droppedInputs: ["msg2"] },
-    "rn-live": { deadId: "rn-live", title: "WL", where: { team: "t", lane: "l" }, droppedInputs: ["liveMsg"] },
-  }));
-
-  const sent = [];
-  let savedDuringSend2 = null;
-  const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
-  const dispose = plugin({
-    before: () => () => {},
-    on: () => () => {},
-    log: () => {},
-  });
-  t.after(() => dispose());
-
-  const paseo = {
-    agents: {
-      list: async () => ({ entries: [lead, arch1, arch2, liveW].map((agent) => ({ agent })) }),
-      ref: (id) => ({
-        refresh: async () => {
-          if (id === "rn-503") throw Object.assign(new Error("Service Unavailable"), { status: 503 });
-          if (id === "rn-503-disc") throw Object.assign(new Error("runner discovery file not found"), { status: 503 });
-          if (id === "rn-404") throw Object.assign(new Error("agent not found"), { status: 404 });
-          const hit = [lead, arch1, arch2, liveW].find((a) => a.id === id);
-          if (!hit) throw Object.assign(new Error("not found"), { status: 404 });
-          return { agent: hit };
-        },
-        send: async (text, opts) => {
-          sent.push({ id, text, opts });
-          if (text.includes("rn-arch-2")) {
-            savedDuringSend2 = JSON.parse(readFileSync(pendingFile, "utf8"));
-            throw new Error("lead send failed on second");
-          }
-        },
-      }),
-    },
-  };
-
-  dispose.setPaseo(paseo);
-  await tick(120);
-
-  const after = JSON.parse(readFileSync(pendingFile, "utf8"));
-  assert.ok("rn-503" in after, "503 lookup failure MUST retain pending record");
-  assert.ok("rn-503-disc" in after, "503 with 'runner discovery file not found' MUST retain pending record");
-  assert.equal("rn-404" in after, false, "definite 404 MUST drop pending record");
-  assert.equal("rn-arch-1" in after, false, "succeeded send MUST be removed");
-  assert.ok("rn-arch-2" in after, "failed send MUST remain");
-  assert.ok(savedDuringSend2 && !("rn-arch-1" in savedDuringSend2), "file must be saved immediately after first send succeeds");
-  assert.ok(!sent.some((s) => s.text.includes("rn-live")), "live worker must not receive archived recovery notice");
 });
 
 // L2: retired-notice filtering applies only to server rows, never agent rows.

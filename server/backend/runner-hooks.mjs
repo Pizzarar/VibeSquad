@@ -85,7 +85,7 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
         const archived = opts?.filter?.includeArchived === true ? { filter: { includeArchived: true } } : undefined;
         return { entries: (await backend.listAgents(archived)).map((agent) => ({ agent })) };
       },
-      async create({ config = {}, cwd, title, prompt, labels, env, autoArchive, serverPing, owner } = {}) {
+      async create({ config = {}, cwd, title, prompt, labels, env, autoArchive, serverPing } = {}) {
         const pm = plugin.splitProviderModel(config.provider, config.model);
         const { provider: _p, model: _m, ...rest } = config;
         const agent = await backend.createAgent({
@@ -94,7 +94,6 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
           labels,
           env,
           ...(serverPing === true ? { serverPing: true } : {}),
-          ...(serverPing !== true && owner === true ? { owner: true } : {}),
         });
         let floor = -1; // timeline seq of the last turn a wait already reported
         return {

@@ -64,15 +64,6 @@ export const LEAD_HARD_CAP_DEFAULT: number;
 export const LEAD_TURN_HANDOFF_DEFAULT: number;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
-export const HANDOFF_NO_HOLD_LINE: string;
-export const RECENT_OWNER_MESSAGES_HEADING: string;
-export const RECENT_OWNER_MAX_TOTAL_CHARS: number;
-export function readRecentOwnerMessages(opts?: {
-  agentId?: string;
-  baseHome?: string;
-  events?: any[];
-  maxTotalChars?: number;
-}): { readable: boolean; omittedOlder: boolean; omittedCount: number; scanTruncated: boolean; logPath: string; messages: Array<{ ts: unknown; text: string }> };
 export const WRITE_HANDOFF_PROMPT: string;
 export const TAKEOVER_CONFIRM_INSTRUCTION: string;
 /** idea-1077: the profile a failed-over agent was meant to run (lead successor or quota respawn). */
@@ -142,7 +133,6 @@ export function buildSuccessorPrompt(opts: {
   oldTitle: string;
   trigger: string;
   reason?: string;
-  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; omittedCount?: number; oversizedCount?: number; scanTruncated?: boolean; logPath?: string; messages: Array<{ ts?: unknown; text: string }> } | null;
   packetPath: string;
   packetContent: string;
   summaryPath: string;
