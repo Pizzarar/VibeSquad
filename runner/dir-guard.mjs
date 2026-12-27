@@ -12,7 +12,7 @@ import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync 
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
-import { toolPaths } from './source-guard.mjs';
+import { MOVE_PATH_FIELDS, isWriteToolName, toolPaths } from './source-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
@@ -25,8 +25,6 @@ const VALUE_OPTS = {
   clone: new Set(['-b', '--branch', '-o', '--origin', '-c', '--config', '-j', '--jobs', '-u', '--upload-pack', '--depth', '--reference', '--reference-if-able', '--separate-git-dir', '--filter', '--template', '--server-option', '--shallow-since', '--shallow-exclude']),
   cp: new Set(['-S', '--suffix']),
 };
-
-const WRITE_TOOLS = /^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/i;
 
 // idea-2949 M4: join WITHOUT collapsing `..`; `link/../x` must be resolved by real() through the symlink, not lexically first.
 const joinRaw = (base, p) => (path.isAbsolute(p) ? p : `${base ?? '/'}${path.sep}${p}`);
@@ -72,6 +70,7 @@ function stripRedirs(words) {
 
 const isWordDynamic = (w) => Boolean(!w || w.dynamic || w.rawExp || w.subs?.length);
 const isAbsoluteFixedWord = (w) => !isWordDynamic(w) && Boolean(w.text) && path.isAbsolute(msysToWin(w.text));
+const hasPathSeparator = (s) => s.includes('/') || (process.platform === 'win32' && s.includes('\\'));
 
 function rawWordHasExpansion(raw, { powershell = false } = {}) {
   const s = String(raw ?? '');
@@ -156,6 +155,7 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
   let tmpdirWord = null;
   let tmpdirDynamic = false;
   let suffix = '';
+  let suffixDynamic = false;
   let unsafeSuffixArg = false;
   let literal = false;
   const templates = [];
@@ -177,6 +177,7 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
     if (!literal && t === '--suffix') {
       const val = args[++i];
       suffix = val?.text ?? '';
+      suffixDynamic = isWordDynamic(w) || isWordDynamic(val);
       if (!isSafeMktempSuffixFlag(w) || (val && !isSafeMktempSuffixVal(val, { powershell }))) {
         unsafeSuffixArg = true;
         nonSuffixArgs.push(w);
@@ -186,6 +187,7 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
     }
     if (!literal && t.startsWith('--suffix=')) {
       suffix = t.slice('--suffix='.length);
+      suffixDynamic = isWordDynamic(w);
       if (!isSafeMktempSuffixEq(w, { powershell })) {
         unsafeSuffixArg = true;
         nonSuffixArgs.push(w);
@@ -220,7 +222,7 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
     }
     templates.push(w);
   }
-  return { args, nonSuffixArgs, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, unsafeSuffixArg, templates };
+  return { args, nonSuffixArgs, isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, suffixDynamic, unsafeSuffixArg, templates };
 }
 
 function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdirOverride = false, inlineTmpdirExp = false, overflow = null, powershell = false } = {}) {
@@ -228,8 +230,10 @@ function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdir
   if (!hasOverflow(ov)) return false;
   const parsed = parseMktempArgs(rawArgs, env, { powershell });
   if (parsed.skip || !parsed.isDir) return false;
-  if (ov.allEnv || ov.vars.has('VIBESQUAD_HOME')) return true;
   if (cmdHasExp) return true;
+  // GNU mktemp rejects a literal --suffix containing a path separator before creating anything.
+  if (!parsed.suffixDynamic && hasPathSeparator(parsed.suffix)) return false;
+  if (ov.allEnv || ov.vars.has('VIBESQUAD_HOME')) return true;
   if (parsed.nonSuffixArgs.some((w) => wordDependsOnOverflow(w, ov))) return true;
   const tmpBaseDepends = () => {
     if (inlineTmpdirOverride) {
@@ -271,7 +275,7 @@ function mktempTargets(rawArgs, dir, env, at) {
   const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, suffix, templates } = parseMktempArgs(rawArgs, env);
   if (skip || !isDir) return [];
   // GNU mktemp rejects any --suffix containing a path separator before creating anything.
-  if (suffix.includes('/') || (process.platform === 'win32' && suffix.includes('\\'))) return [];
+  if (hasPathSeparator(suffix)) return [];
   if (!templates.length) {
     if (tmpdirDynamic) return [];
     const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
@@ -565,12 +569,12 @@ function splitRawSegments(src, { powershell = false } = {}) {
 
 /**
  * Analyze dirs `command` would newly create, best effort, tracking `{ env, cwd }` per reachable branch.
- * `uncertain` is non-null when tracked state overflowed before a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`).
+ * `uncertain` is non-null when tracked state overflowed or nesting depth exceeded the analysis limit before checking a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`).
  * `mktemp`: 'include' (default), 'exclude', or 'only'.
  */
 export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
   const out = [];
-  if (depth > 3) return { dirs: out, uncertain: null };
+  if (depth > 3) return { dirs: out, uncertain: 'depth-limit' };
   const segs = splitRawSegments(command, { powershell });
   const expandWord = (raw, envObj) => {
     const rawExp = rawWordHasExpansion(raw, { powershell });
@@ -1031,16 +1035,31 @@ export function isVibesquadInternalPath(target, { env = process.env } = {}) {
   return vsHomes.some((vs) => within(at, vs));
 }
 
+function isMoveTool(tool) {
+  if (!tool || typeof tool !== 'object') return false;
+  if (Object.hasOwn(tool, 'kind') && tool.kind !== undefined) {
+    return typeof tool.kind === 'string' && tool.kind.trim().toLowerCase() === 'move';
+  }
+  return [tool.tool_name, tool.name, tool.title].some((n) => typeof n === 'string' && n.trim().toLowerCase() === 'move');
+}
+
 function writeToolPaths(tool) {
-  return toolPaths(tool).filter((p) => typeof p === 'string' && p.trim());
+  const paths = [...toolPaths(tool)];
+  if (isMoveTool(tool)) {
+    const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
+    if (input && typeof input === 'object' && !Array.isArray(input)) {
+      for (const field of MOVE_PATH_FIELDS) paths.push(input[field]);
+    }
+  }
+  return paths.filter((p) => typeof p === 'string' && p.trim());
 }
 
 function isWriteTool(tool) {
-  if (tool && typeof tool === 'object' && Object.hasOwn(tool, 'kind') && tool.kind !== undefined) {
-    return typeof tool.kind === 'string' && WRITE_TOOLS.test(tool.kind);
+  if (!tool || typeof tool !== 'object') return false;
+  if (Object.hasOwn(tool, 'kind') && tool.kind !== undefined) {
+    return isWriteToolName(tool.kind);
   }
-  const name = tool?.tool_name ?? tool?.name;
-  return typeof name === 'string' && WRITE_TOOLS.test(name);
+  return [tool.tool_name, tool.name, tool.title].some(isWriteToolName);
 }
 
 /**
@@ -1068,9 +1087,15 @@ export function dirGuardRefusal(dir, { reason } = {}) {
       'Use your linked worktree, the managed scratch root (`vs scratch create <unit>`), or ~/.cache/vs-test-tmp.';
   }
   if (reason === 'state-overflow') {
-    return `vs dir-guard: refused: ${dir} could not be checked safely because tracked environment/directory branches exceeded the state limit, so VibeSquad internal state safety cannot be verified ` +
+    const why = dir === 'depth-limit'
+      ? 'nested command/substitution depth exceeded the analysis limit'
+      : 'tracked environment/directory branches exceeded the state limit';
+    const hint = dir === 'depth-limit'
+      ? 'Split or flatten the nested shell commands.'
+      : 'Split the command or simplify conditional cd/env branches.';
+    return `vs dir-guard: refused: ${dir} could not be checked safely because ${why}, so VibeSquad internal state safety cannot be verified ` +
       '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
-      'Split the command or simplify conditional cd/env branches.';
+      hint;
   }
   return `vs dir-guard: refused: this creates ${dir} outside the managed roots. ` +
     'Scratch, clones and copies belong under the managed scratch root (`vs scratch create <unit>` prints a unit path; any new dir under the root is allowed too, team rule R19), where they are swept after the merge; ' +

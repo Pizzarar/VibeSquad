@@ -1122,3 +1122,123 @@ test("Solid635 M1: mktemp --suffix containing a path separator is rejected by mk
   );
   assert.match(check("mktemp -d ~/.vibesquad/x.XXXXXX --suffix=.log") ?? "", /VibeSquad internal state/);
 });
+
+test("Solid638 H1: analyzeDirsCreatedBy fails closed when recursion depth limit is exceeded", () => {
+  const sHome = join(root, "h638-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-638-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-638-h1", VS_ROLE: "worker" };
+  const checkMktemp = (command, cwd = repo) => mktempStateRefusal(command, { cwd, env: hEnv });
+  const checkHook = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: hEnv });
+  const checkAcp = (command, cwd = repo) => acpGateRefusal(command, { cwd, env: hEnv });
+
+  // Build 4-level nested bash -c (hits depth > 3 limit)
+  const nestBash = (inner, levels) => {
+    let cmd = inner;
+    for (let i = 0; i < levels; i++) {
+      cmd = `bash -c '${cmd.replace(/'/g, `'\\''`)}'`;
+    }
+    return cmd;
+  };
+  const deepMktemp = nestBash(`mktemp -d ${fw(vsDir)}/deep.XXXXXX`, 4);
+  const deepEcho = nestBash("echo ok", 4);
+  const shallowMktempOk = nestBash("mktemp -d /tmp/vs-guard-638-ok.XXXXXX", 3);
+  const shallowMktempBad = nestBash(`mktemp -d ${fw(vsDir)}/shallow.XXXXXX`, 3);
+  const deepSub = "echo $(echo $(echo $(echo $(echo ok))))";
+
+  // Beyond depth 3: analyzer returns uncertain, and guards fail closed
+  const deepRes = analyzeDirsCreatedBy(deepMktemp, { cwd: repo, env: hEnv, mktemp: "only" });
+  assert.ok(deepRes.uncertain, "depth > 3 must set uncertain");
+  assert.match(checkMktemp(deepMktemp) ?? "", /could not be checked safely/);
+  assert.match(checkHook(deepMktemp) ?? "", /could not be checked safely/);
+  assert.match(checkAcp(deepMktemp) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(deepEcho) ?? "", /could not be checked safely/);
+  assert.match(checkMktemp(deepSub) ?? "", /could not be checked safely/);
+  assert.match(checkHook(deepSub) ?? "", /could not be checked safely/);
+
+  // Depth 3 and ordinary non-nested commands remain analyzed normally
+  assert.equal(checkMktemp(shallowMktempOk), null);
+  assert.equal(checkHook(shallowMktempOk), null);
+  assert.match(checkMktemp(shallowMktempBad) ?? "", /VibeSquad internal state/);
+  assert.equal(checkMktemp("echo ok"), null);
+  assert.equal(checkMktemp("bash -c 'echo ok'"), null);
+});
+
+test("Solid638 H2: writeGuardRefusal shares source-guard write/edit tool aliases and path fields", () => {
+  const sHome = join(root, "h638-h2");
+  const vsDir = join(sHome, ".vibesquad");
+  const vsTarget = join(vsDir, "server.json");
+  const safeFile = join(repo, "safe.txt");
+  mkdirSync(vsDir, { recursive: true });
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-638-h2", VS_ROLE: "worker" };
+
+  // Recognized edit/delete/move aliases must be checked against internal state
+  for (const [label, tool] of [
+    ["search_replace path", { tool_name: "search_replace", tool_input: { path: vsTarget } }],
+    ["str_replace file_path", { tool_name: "str_replace", tool_input: { file_path: vsTarget } }],
+    ["create_file target_file", { tool_name: "create_file", tool_input: { target_file: vsTarget } }],
+    ["create_file filename", { tool_name: "create_file", tool_input: { filename: vsTarget } }],
+    ["create_file rawInput fileName", { name: "create_file", rawInput: { fileName: vsTarget } }],
+    ["title-only str_replace", { title: "str_replace", rawInput: { path: vsTarget } }],
+    ["delete_file path", { tool_name: "delete_file", tool_input: { path: vsTarget } }],
+    ["remove_file path", { tool_name: "remove_file", tool_input: { path: vsTarget } }],
+    ["move new_path into vs", { tool_name: "move", tool_input: { old_path: safeFile, new_path: vsTarget } }],
+    ["move source from vs", { tool_name: "move", tool_input: { source: vsTarget, destination: safeFile } }],
+    ["apply_patch with command patch text", { tool_name: "apply_patch", tool_input: { command: `*** Update File: ${vsTarget}\n` } }],
+    ["explicit kind search_replace", { kind: "search_replace", rawInput: { path: vsTarget } }],
+  ]) {
+    assert.match(writeGuardRefusal(tool, { cwd: repo, env: wEnv }) ?? "", /VibeSquad internal state/, label);
+  }
+
+  // Allowed: same aliases outside internal state, or explicit read kind
+  assert.equal(writeGuardRefusal({ tool_name: "search_replace", tool_input: { path: safeFile } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ tool_name: "str_replace", tool_input: { target_file: safeFile } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ tool_name: "create_file", tool_input: { filename: safeFile } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ tool_name: "move", tool_input: { old_path: safeFile, new_path: join(repo, "moved.txt") } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "read", name: "search_replace", rawInput: { path: vsTarget } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "read", name: "str_replace", rawInput: { path: vsTarget } }, { cwd: repo, env: wEnv }), null);
+});
+
+test("Solid638 M1: literal --suffix with path separator does not trigger state-overflow refusal", () => {
+  const sHome = join(root, "h638-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-638-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, BAD_SFX: "/a", VS_AGENT_ID: "rn-638-m1" };
+  const check = (command, envObj = hEnv) => mktempStateRefusal(command, { cwd: repo, env: envObj });
+  const tmpOverflow = Array.from({ length: 17 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ");
+  const cwdOverflow = Array.from({ length: 17 }, (_, i) => `false && cd /unused/${i}`).join("; ");
+  const vsHomeOverflow = Array.from({ length: 17 }, (_, i) => `false && export VIBESQUAD_HOME=/unused/${i}`).join("; ");
+
+  // Literal --suffix containing '/' is rejected by GNU mktemp before creating anything
+  for (const cmd of [
+    `${tmpOverflow}; mktemp -d --suffix=/a`,
+    `${tmpOverflow}; mktemp -d --suffix /a`,
+    `${tmpOverflow}; mktemp -d --suffix="a/b"`,
+    `${tmpOverflow}; mktemp -d --suffix='a/b'`,
+    `${cwdOverflow}; mktemp -d --suffix=/a rel.XXXXXX`,
+    `${vsHomeOverflow}; mktemp -d --suffix=/a`,
+    `${tmpOverflow}; mktemp -d --suffix="$BAD_SFX" --suffix=/a`,
+  ]) {
+    assert.equal(check(cmd), null, cmd);
+    assert.deepEqual(dirsCreatedBy(cmd, { cwd: repo, env: hEnv }), [], cmd);
+  }
+
+  // On win32, literal backslash is also a path separator
+  if (process.platform === "win32") {
+    assert.equal(check(`${tmpOverflow}; mktemp -d --suffix="a\\b"`), null);
+    assert.equal(check(`${tmpOverflow}; mktemp -d --suffix "a\\b"`), null);
+  }
+
+  // Dynamic --suffix (with expansion) or overridden valid last --suffix still refuses after overflow
+  for (const cmd of [
+    `${tmpOverflow}; mktemp -d --suffix="$BAD_SFX"`,
+    `${tmpOverflow}; mktemp -d --suffix="$BAD_SFX/x"`,
+    `${tmpOverflow}; mktemp -d --suffix=/a --suffix=.log`,
+  ]) {
+    assert.match(check(cmd) ?? "", /could not be checked safely/, cmd);
+  }
+});

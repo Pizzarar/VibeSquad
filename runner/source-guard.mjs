@@ -931,9 +931,15 @@ export function toolCommandText(tool) {
   return typeof raw === 'string' && raw.trim() ? raw : null;
 }
 
+export const MOVE_PATH_FIELDS = Object.freeze([
+  'source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
+  'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'target_path', 'targetPath',
+]);
+
 export function toolPaths(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
   return [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
+    input.target_file, input.targetFile, input.filename, input.fileName,
     ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
     ...(Array.isArray(tool?.locations) ? tool.locations.map(l => l?.path) : []),
     ...(Array.isArray(tool?.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])];
@@ -963,9 +969,7 @@ export function grokLeadToolRefusal(tool, cwd = process.cwd(), env = process.env
   }
   if (kind === 'move') {
     const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
-    const fields = ['source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
-      'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'target_path', 'targetPath'];
-    const paths = [...new Set([...toolPaths(tool), ...fields.map(field => input?.[field])]
+    const paths = [...new Set([...toolPaths(tool), ...MOVE_PATH_FIELDS.map(field => input?.[field])]
       .filter(p => typeof p === 'string' && p.trim()).map(p => p.trim()))];
     if (paths.length < 2) return 'Grok Lead refused a move request with no usable destination path (both endpoints required)';
     return check(cwd, paths);
@@ -996,17 +1000,28 @@ export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) 
   return sourceToolRefusal(tool, cwd, env, recordChecker(env));
 }
 
-const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_replace|str_replace|create_file|delete_file)$/i;
+export const EDIT_TOOL_NAMES = Object.freeze([
+  'edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'write_file', 'edit_file', 'write_to_file',
+  'replace_file_content', 'multi_replace_file_content', 'search_replace', 'str_replace', 'create_file',
+]);
+export const DELETE_TOOL_NAMES = Object.freeze(['delete', 'delete_file', 'remove_file']);
+export const MOVE_TOOL_NAMES = Object.freeze(['move']);
+export const WRITE_TOOL_NAMES = Object.freeze([...EDIT_TOOL_NAMES, ...DELETE_TOOL_NAMES, ...MOVE_TOOL_NAMES]);
+const WRITE_TOOL_SET = new Set(WRITE_TOOL_NAMES);
+
+/** True when `name` is a recognized write, edit, delete, or move tool name/alias (case-insensitive). */
+export function isWriteToolName(name) {
+  return typeof name === 'string' && WRITE_TOOL_SET.has(name.trim().toLowerCase());
+}
 
 const READ_ONLY_GATE_ENV = /VS_GIT_(READ_ONLY|GUARD_NODE)/i;
 
 // Tool names (Claude, Codex, agy, Grok/opencode ACP titles) -> the ACP kind the Review policy judges them as.
 const TOOL_KIND = new Map([
   ...['execute', 'bash', 'powershell', 'run_command', 'shell', 'shell_exec', 'run_terminal_command', 'exec_command', 'local_shell'].map(n => [n, 'execute']),
-  ...['edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
-    'multi_replace_file_content', 'search_replace', 'str_replace', 'create_file'].map(n => [n, 'edit']),
-  ...['delete', 'delete_file', 'remove_file'].map(n => [n, 'delete']),
-  ['move', 'move'],
+  ...EDIT_TOOL_NAMES.map(n => [n, 'edit']),
+  ...DELETE_TOOL_NAMES.map(n => [n, 'delete']),
+  ...MOVE_TOOL_NAMES.map(n => [n, 'move']),
   ...['read', 'read_file', 'view_file', 'notebookread', 'cat'].map(n => [n, 'read']),
   ...['search', 'grep', 'glob', 'grep_search', 'find_by_name', 'list_dir', 'ls', 'codebase_search'].map(n => [n, 'search']),
   ...['fetch', 'webfetch', 'read_url_content', 'web_fetch', 'websearch', 'web_search', 'search_web'].map(n => [n, 'fetch']),
@@ -1116,7 +1131,7 @@ export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env, 
   const records = workerToolRefusal(tool, cwd, env);
   if (records) return records;
   const title = typeof tool.title === 'string' ? tool.title : '';
-  if (REVIEW_WRITE_TOOL.test(title)) {
+  if (isWriteToolName(title)) {
     return 'vs review read-only: Review and Pre-check workers cannot edit files. Put the finding in your report instead.';
   }
   const inRecords = recordChecker(env);
