@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startTokenWatcher, WARN_LABEL } from "../server/token-watch.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
@@ -81,7 +81,7 @@ function setup(mode) {
   return { dir, r, compactor, restarts, watch, laneLog };
 }
 
-const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } });
+const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const lead = (id, provider = "claude") => ({ id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 
@@ -269,7 +269,6 @@ test("buddy mid-turn is not compacted; it waits for idle", async () => {
 test("buddy that jumped past 150k: compacts immediately without sending a warning nudge", async () => {
   const { r, restarts, watch } = setup("ok");
   const b = buddy("rn-b");
-  delete b.labels[WARN_LABEL];
   r.agents.set("rn-b", b);
   const w = watch();
   r.usage("rn-b", 160_000);

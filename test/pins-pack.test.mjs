@@ -27,7 +27,8 @@ test("(a) packs carry the new rules", () => {
     "vs:send-to <lane-id>",
     "I just thought of X",
     "overlap",
-    "hard limit VS retires you",
+    "compacts you in place",
+    "hard limit VS restarts you",
   ]) {
     assert.ok(BRAINSTORM_PACK.includes(needle), `BRAINSTORM_PACK missing: ${needle}`);
   }

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startTokenWatcher, WARN_LABEL } from "../server/token-watch.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import {
@@ -143,7 +143,7 @@ function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = fal
   return { r, w, restarts, laneLog, compactLogs: () => compactLogCount };
 }
 
-const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1", ...extra } });
+const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", ...extra } });
 const lead = (id, extra = {}) => ({ id, provider: "claude", title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1", ...extra } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 const texts = (r) => r.sent.map((s) => (s.text.startsWith("/compact") ? "/compact" : s.text === WRITE_HANDOFF_PROMPT ? "packet" : s.text));

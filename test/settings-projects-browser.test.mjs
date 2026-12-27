@@ -199,7 +199,7 @@ test("Settings Projects: search Open jumps reveal and focus all 5 project target
       { query: "Project folders", hitText: "Project folders", check: () => document.activeElement?.getAttribute("aria-label") === "Folder 1" },
       { query: "Crunch mode", hitText: "Crunch mode (per project)", check: () => document.activeElement?.getAttribute("aria-label") === "Crunch mode" },
       { query: "Storybook Studio", hitText: "Storybook Studio (per project)", check: () => document.activeElement?.getAttribute("aria-label")?.startsWith("Enable Storybook Studio for ") },
-      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy (planning chat): warn at (tokens)" },
+      { query: "Chat size limits", hitText: "Chat size limits (tokens)", check: () => document.activeElement?.getAttribute("aria-label") === "Buddy (planning chat): restart at (tokens)" },
     ];
     for (const c of cases) {
       const { page } = await openPage({

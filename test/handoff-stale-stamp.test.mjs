@@ -8,7 +8,6 @@ import {
   AUTO_250_AT_LABEL,
   HARD_300_AT_LABEL,
   TURN_ROTATION_AT_LABEL,
-  TURN_ROTATION_LABEL,
   createLeadHandoffCoordinator,
   getHandoffPacketPath,
   resetLeadHandoffState,

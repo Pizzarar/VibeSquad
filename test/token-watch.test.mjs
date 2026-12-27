@@ -5,8 +5,8 @@ import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
-import { startTokenWatcher, WARN_LABEL } from "../server/token-watch.mjs";
-import { WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT, TURN_ROTATION_LABEL, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
+import { WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
@@ -278,7 +278,6 @@ test("buddy: the default performBrainstormRestart wiring restarts once (reason a
   resetBrainstormRestartState();
   const r = makeRunner();
   r.agents.set("rn-bud", buddy("rn-bud"));
-  r.agents.get("rn-bud").labels[WARN_LABEL] = "1"; // warned at 80k: this test is the restart wiring
   const creates = [];
   const updates = [];
   const agentClient = {
@@ -341,7 +340,7 @@ function idleAwareRunner(r, state) {
 // G1 (unit-buddy-midturn-restart): Usage's agy Buddy went 21k->158k in ONE turn and was restarted mid-reply 3x in 26 min.
 // Warned at 80k already (the usual path); the jump-past-the-warn case is its own test below.
 // K2b: agy compacts now (compact-step COMPACT_PROVIDERS), so the no-compaction G1 path is pinned on codex; the errored case stays agy.
-const agyBuddy = (id, status = "running", provider = "codex") => { const b = { ...buddy(id), provider, status }; b.labels = { ...b.labels, [WARN_LABEL]: "1" }; return b; };
+const agyBuddy = (id, status = "running", provider = "codex") => ({ ...buddy(id), provider, status });
 
 test("G1: a non-Claude Buddy over the cap mid-turn is NOT restarted until its turn ends, then exactly once", async () => {
   const rootDir = makeRoot();
@@ -472,7 +471,7 @@ test("G1: a Claude Buddy already compacted once and still over the cap waits for
   const rootDir = makeRoot();
   const r = makeRunner();
   const b = { ...buddy("rn-cl"), provider: "claude", status: "running" };
-  b.labels = { ...b.labels, [WARN_LABEL]: "1", "vs.compacted-at": "2026-11-19T00:00:00Z" };
+  b.labels = { ...b.labels, "vs.compacted-at": "2026-11-19T00:00:00Z" };
   r.agents.set("rn-cl", b);
   const restarts = [];
   const w = startTokenWatcher({ runner: r, rootDir, restartBuddy: async (x) => { restarts.push(x); } });
@@ -811,7 +810,7 @@ test("w21-restart-retry: cooldown-active clears restarted mark, does not loop du
   });
   t.after(() => w.stop());
 
-  const b = { ...buddy("rn-buddy-cd"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+  const b = { ...buddy("rn-buddy-cd"), labels: { role: "brainstorm", team: "t", lane: "l" } };
   r.agents.set(b.id, b);
 
   // Over cap during cooldown -> skipped, mark cleared, timer armed.
@@ -853,7 +852,7 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-arch"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-arch"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -878,7 +877,7 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-repl"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-repl"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -906,7 +905,7 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-sleep"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-sleep"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -932,7 +931,7 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-mt"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-mt"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -961,7 +960,7 @@ test("w21-restart-retry: cooldown retry timer does not restart archived, replace
         return { ok: true, skipped: true, reason: "cooldown-active", retryAfterMs: 40 };
       },
     });
-    const b = { ...buddy("rn-b-stop"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-stop"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -991,7 +990,7 @@ test("w21-restart-lows (1): restartBuddy throw or ok:false retries once after ba
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-throw-ok"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-throw-ok"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -1022,7 +1021,7 @@ test("w21-restart-lows (1): restartBuddy throw or ok:false retries once after ba
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-fail2"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-fail2"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
@@ -1055,7 +1054,7 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-partial"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-partial"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await new Promise((res) => setTimeout(res, 120));
@@ -1077,7 +1076,7 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
       },
     });
     t.after(() => w.stop());
-    const b = { ...buddy("rn-b-dup1"), labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1" } };
+    const b = { ...buddy("rn-b-dup1"), labels: { role: "brainstorm", team: "t", lane: "l" } };
     r.agents.set(b.id, b);
     r.usage(b.id, 260_000);
     await tick();
