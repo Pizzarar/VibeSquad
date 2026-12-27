@@ -21,7 +21,6 @@ import {
   mergedStatus,
   normPath,
   removeSweptWorktree,
-  cleanStaleTrash,
   sweepAllRepos,
   sweepMergedWorktrees,
   throttledLiveCwds,
@@ -1123,60 +1122,4 @@ test("idea-2661: CLI vs worktree sweep --apply distinguishes lock contention (bu
     const doneJson = JSON.parse(done.stdout);
     assert.equal(doneJson.busy, undefined);
     assert.doesNotMatch(done.stderr, /holds the sanctuary lock/);
-  }));
-
-test("idea-4019: a crashed sweep's .vs-trash-<unit>-<pid>-<ts> folder is cleaned only on apply, for a dead pid, a real directory, an exact name, inside a repo folder of the root", () =>
-  withTmp((root) => {
-    const sanct = join(root, "sanct");
-    const group = join(sanct, "repo");
-    mkdirSync(group, { recursive: true });
-    const mk = (name, file = "junk/a.txt") => {
-      const p = join(group, name);
-      mkdirSync(dirname(join(p, file)), { recursive: true });
-      writeFileSync(join(p, file), "x");
-      return p;
-    };
-    const dead = mk(".vs-trash-my-unit-4242-1700000000000");
-    const live = mk(".vs-trash-other-1111-1700000000000");
-    const badName = mk(".vs-trash-nopid");
-    const notTrash = mk("real-unit");
-    // a trash folder whose worktree entry is still registered (.git file -> existing gitdir) is the normal sweep's job
-    const gitdir = join(root, "gd");
-    mkdirSync(gitdir);
-    const registered = mk(".vs-trash-reg-4242-1700000000001", ".git");
-    writeFileSync(join(registered, ".git"), `gitdir: ${gitdir}\n`);
-    // a link named like trash, and a trash folder directly in the root (not inside a repo folder)
-    const outside = join(root, "outside");
-    mkdirSync(outside);
-    writeFileSync(join(outside, "keep.txt"), "k");
-    symlinkSync(outside, join(group, ".vs-trash-link-4242-1700000000002"), "junction");
-    const rootLevel = join(sanct, ".vs-trash-rootlevel-4242-1700000000003");
-    mkdirSync(rootLevel);
-    const alive = (pid) => pid === 1111;
-
-    assert.deepEqual(cleanStaleTrash(sanct, { apply: false, alive }), [], "dry run touches nothing");
-    assert.ok(existsSync(dead));
-
-    const out = cleanStaleTrash(sanct, { apply: true, alive });
-    const by = Object.fromEntries(out.map((x) => [x.path, x]));
-    assert.equal(by[dead].action, "removed");
-    assert.equal(existsSync(dead), false);
-    assert.equal(by[live].reason, "trash-pid-alive");
-    assert.equal(by[registered].reason, "trash-registered");
-    for (const p of [live, badName, notTrash, registered, rootLevel]) assert.ok(existsSync(p), p);
-    assert.ok(existsSync(join(outside, "keep.txt")), "a link is never followed or removed");
-    assert.ok(existsSync(join(group, ".vs-trash-link-4242-1700000000002")));
-  }));
-
-test("idea-4019: sweepAllRepos --apply reports and removes stale trash of a dead pid; a dry run leaves it", () =>
-  withTmp((root) => {
-    const sanct = join(root, "sanct");
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid; // exited: its pid is dead
-    const trash = join(sanct, "repo", `.vs-trash-u-${dead}-1700000000000`);
-    mkdirSync(join(trash, "node_modules"), { recursive: true });
-    assert.equal(sweepAllRepos({ root: sanct, ...OPTS }).trash, undefined);
-    assert.ok(existsSync(trash));
-    const res = sweepAllRepos({ root: sanct, apply: true, liveCwds: [] });
-    assert.deepEqual(res.trash?.map((x) => x.action), ["removed"]);
-    assert.equal(existsSync(trash), false);
   }));

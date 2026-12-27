@@ -3415,67 +3415,7 @@ export function scratchSummary(scratch, { apply = false } = {}) {
   return s;
 }
 
-const TRASH_NAME = /^\.vs-trash-.+-(\d+)-(\d+)$/;
-
-/**
- * idea-4019: a sweep that crashed after `removeSweptWorktree` moved a checkout to `<group>/.vs-trash-<unit>-<pid>-<ts>` can
- * leave that folder behind once git has dropped the worktree entry. Apply only: remove such a folder when it sits directly in a
- * repo folder of the managed root, matches the name exactly, is a real directory (never a link), its pid is dead and it is not
- * a registered worktree any more (a registered one is judged by the normal sweep, which never loses unmerged work).
- */
-export function cleanStaleTrash(root, { apply = false, alive = pidAlive, onBeat = null } = {}) {
-  const out = [];
-  if (!apply) return out;
-  const rootAbs = resolve(root);
-  const dirs = (dir) => {
-    try {
-      return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name);
-    } catch {
-      return [];
-    }
-  };
-  for (const g of dirs(rootAbs)) {
-    const groupDir = join(rootAbs, g);
-    for (const name of dirs(groupDir)) {
-      const m = TRASH_NAME.exec(name);
-      if (!m) continue;
-      const path = join(groupDir, name);
-      const pid = Number(m[1]);
-      let st;
-      try {
-        st = lstatSync(path);
-      } catch {
-        continue;
-      }
-      if (!st.isDirectory() || st.isSymbolicLink()) continue;
-      if (alive(pid)) {
-        out.push({ path, action: "kept", reason: "trash-pid-alive" });
-        continue;
-      }
-      let dotGit = null;
-      try {
-        dotGit = lstatSync(join(path, ".git"));
-      } catch {}
-      if (dotGit?.isFile()) {
-        const gd = worktreeGitDir(path);
-        if (gd && existsSync(gd)) {
-          out.push({ path, action: "kept", reason: "trash-registered" });
-          continue;
-        }
-      }
-      try {
-        removeTreeNoFollow(path, rootAbs, undefined, Infinity, onBeat);
-        out.push({ path, action: "removed", reason: "stale-trash" });
-      } catch (e) {
-        out.push({ path, action: "kept", reason: `trash-remove-failed (${e?.code ?? "error"})` });
-      }
-    }
-  }
-  return out;
-}
-
 function sweepAllReposUnlocked({ root = resolveManagedWorktreeRoot(), apply = false, liveCwds, git = defaultGit, sizes = false, repoFilter = null, ...rest } = {}) {
-  const trash = cleanStaleTrash(root, { apply, onBeat: rest.heartbeat });
   const d = discoverSanctuaryRepos(root);
   const repos = [];
   for (const repo of d.repos) {
@@ -3502,7 +3442,7 @@ function sweepAllReposUnlocked({ root = resolveManagedWorktreeRoot(), apply = fa
     s.orphanFolders++;
     s.bytes += o.bytes ?? 0;
   }
-  return { root: d.root, apply, repos, orphans, dangling: d.dangling, ...(trash.length ? { trash } : {}), summary };
+  return { root: d.root, apply, repos, orphans, dangling: d.dangling, summary };
 }
 
 /**
