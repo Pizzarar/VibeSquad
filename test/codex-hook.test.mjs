@@ -66,7 +66,8 @@ test("pure: a worker's sleep 45 / poll loop is denied with the R6 text; echo, ot
   assert.match(d.hookSpecificOutput.permissionDecisionReason, /R6.*limit 30s/);
   assert.match(codexHookDecision(payload("while true; do sleep 5; done"), { env: w }).hookSpecificOutput.permissionDecisionReason, /poll loop/);
   assert.equal(codexHookDecision(payload("echo ok"), { env: w }), null);
-  assert.equal(codexHookDecision(payload("sleep 45", "apply_patch"), { env: w }), null);
+  assert.equal(codexHookDecision(payload("*** Begin Patch\n*** Update File: /tmp/codex-note.txt\n+sleep 45\n*** End Patch", "apply_patch"), { env: w }), null);
+  assert.match(codexHookDecision(payload("sleep 45", "apply_patch"), { env: w })?.hookSpecificOutput?.permissionDecisionReason ?? "", /no target path could be verified/);
   assert.equal(codexHookDecision(payload("sleep 45"), { env: { VS_ROLE: "lead" } }), null);
   assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: {} }, { env: w }), null);
 });

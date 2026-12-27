@@ -989,3 +989,80 @@ test('Solid641 H2: guarded worker edit/delete/move/execute permission requests g
   assert.equal(byId.get(108)?.outcome?.optionId, 'ao', 'guarded execute must select allow_once');
   assert.equal(byId.get(109)?.outcome?.optionId, 'aa', 'unguarded read may select allow_always');
 });
+
+test('Solid644 H2: ACP refuses empty-target guarded writes and empty-command guarded executes', async (t) => {
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      // 100-104: guarded writes with no usable target path -> refused
+      { toolCall: { toolCallId: 'ew0', kind: 'edit' } },
+      { toolCall: { toolCallId: 'ew1', kind: 'write', rawInput: { content: 'hello' } } },
+      { toolCall: { toolCallId: 'ew2', kind: 'delete', rawInput: { path: '   ' } } },
+      { toolCall: { toolCallId: 'ew3', kind: 'move', rawInput: {} } },
+      { toolCall: { toolCallId: 'ew4', name: 'edit_file', rawInput: {} } },
+      // 105-110: guarded executes with no readable command -> refused
+      { toolCall: { toolCallId: 'ee0', kind: 'execute' } },
+      { toolCall: { toolCallId: 'ee1', kind: 'execute', rawInput: {} } },
+      { toolCall: { toolCallId: 'ee2', kind: 'execute', rawInput: { command: '' } } },
+      { toolCall: { toolCallId: 'ee3', kind: 'execute', rawInput: { command: '   ' } } },
+      { toolCall: { toolCallId: 'ee4', kind: 'execute', rawInput: { command: [] } } },
+      { toolCall: { toolCallId: 'ee5', tool_name: 'Bash', tool_input: {} } },
+      // 111-112: valid ordinary target/command -> allowed (allow_once)
+      { toolCall: { toolCallId: 'ok0', kind: 'edit', rawInput: { path: '/tmp/ok-644.txt' } } },
+      { toolCall: { toolCallId: 'ok1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `empty-target write ${id} must refuse`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /no target path could be verified/, `request ${id}`);
+    assert.match(reason, /R0 hard gates/, `request ${id}`);
+    assert.match(reason, /secrets/, `request ${id}`);
+    assert.match(reason, /Tier A security review independence/, `request ${id}`);
+  }
+  for (const id of [105, 106, 107, 108, 109, 110]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `empty-command execute ${id} must refuse`);
+    const reason = byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '';
+    assert.match(reason, /no readable command/, `request ${id}`);
+    assert.match(reason, /R0 hard gates/, `request ${id}`);
+    assert.match(reason, /secrets/, `request ${id}`);
+    assert.match(reason, /Tier A security review independence/, `request ${id}`);
+  }
+  assert.equal(byId.get(111)?.outcome?.optionId, 'ao', 'valid write must allow_once');
+  assert.equal(byId.get(112)?.outcome?.optionId, 'ao', 'valid execute must allow_once');
+
+  // Non-readOnly reviewPolicy (opencode Review) also refuses empty-target write and empty-command execute
+  const reviewRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Review' },
+    env: { TMPDIR: '/tmp' },
+    requests: [
+      { toolCall: { toolCallId: 'rw0', kind: 'edit', rawInput: {} } },
+      { toolCall: { toolCallId: 're0', kind: 'execute', rawInput: { command: '' } } },
+    ],
+  });
+  assert.equal(reviewRes.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(reviewRes.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no target path could be verified/);
+  assert.equal(reviewRes.byId.get(101)?.outcome?.optionId, 'ro');
+  assert.match(reviewRes.byId.get(101)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+
+  // Non-worker session with shell gate (lead with active drain) also refuses empty-command execute
+  const dir = makeTempDir(t, 'vs-acp-empty-exec-gate-');
+  const drainFile = path.join(dir, 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ state: 'draining', until: Date.now() + 60_000 }));
+  const gateRes = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'lead' },
+    env: { TMPDIR: '/tmp', VS_SHELL_GATE_DRAIN: drainFile },
+    requests: [
+      { toolCall: { toolCallId: 'ge0', kind: 'execute', rawInput: { command: '' } } },
+      { toolCall: { toolCallId: 'ge1', kind: 'execute', rawInput: { command: 'echo ok' } } },
+    ],
+  });
+  assert.equal(gateRes.byId.get(100)?.outcome?.optionId, 'ro');
+  assert.match(gateRes.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+  assert.equal(gateRes.byId.get(101)?.outcome?.optionId, 'ao');
+});

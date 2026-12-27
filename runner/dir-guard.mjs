@@ -249,6 +249,9 @@ function parseMktempArgs(rawArgs, env, { powershell = false } = {}) {
             const rawV = t.slice(j + 1);
             const v = w.quoted ? rawV : expandHome(rawV, env);
             if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
+          } else if (w.dynamic) {
+            tmpdirDynamic = true;
+            tmpdirWord = null;
           } else {
             const val = args[++i];
             if (val) nonSuffixArgs.push(val);
@@ -311,51 +314,72 @@ function defaultTmpBase(env, dir, at) {
   return '/tmp';
 }
 
-/** Absolute dir(s) `mktemp -d` / `--directory` would create, best effort. Non-`-d` temp files, dry-runs, help/version, and dynamic dirs return []. */
-function mktempTargets(rawArgs, dir, env, at) {
-  const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, tmpdirAltWord, tmpdirAltDynamic, tmpdirAltTpl, suffix, templates } = parseMktempArgs(rawArgs, env);
-  if (skip || !isDir) return [];
+/** Resolve `mktemp -d` / `--directory` target dir(s) against `dir`/`env`. Reports `unresolved: true` when a recognized `mktemp -d` destination cannot be resolved. */
+function analyzeMktempTargets(rawArgs, dir, env, at, { powershell = false } = {}) {
+  const { isDir, skip, useTmpFlag, hasTmpdirOpt, tmpdirWord, tmpdirDynamic, tmpdirAltWord, tmpdirAltDynamic, tmpdirAltTpl, suffix, templates } = parseMktempArgs(rawArgs, env, { powershell });
+  if (skip || !isDir) return { targets: [], unresolved: false };
   // GNU mktemp rejects any --suffix containing a path separator before creating anything.
-  if (hasPathSeparator(suffix)) return [];
+  if (hasPathSeparator(suffix)) return { targets: [], unresolved: false };
   const targets = [];
+  let unresolved = tmpdirDynamic && !(useTmpFlag && env.TMPDIR);
   if (!templates.length) {
-    if (!tmpdirDynamic) {
+    if (tmpdirDynamic) {
+      unresolved = true;
+    } else {
       const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
       if (base) targets.push(joinRaw(base, `tmp.XXXXXX${suffix}`));
+      else unresolved = true;
     }
   } else {
     const tpl = templates[0];
-    if (!tpl.dynamic) {
+    if (tpl.dynamic) {
+      unresolved = true;
+    } else {
       const tplText = msysToWin(tpl.text);
       if (path.isAbsolute(tplText)) {
         targets.push(`${tplText}${suffix}`);
       } else if (useTmpFlag) {
         // GNU mktemp -t: $TMPDIR (non-empty) > -p DIR > /tmp.
-        if (env.TMPDIR !== null) {
+        if (env.TMPDIR === null) {
+          unresolved = true;
+        } else {
           const base = env.TMPDIR ? at(dir, { text: env.TMPDIR }) : tmpdirDynamic ? null : tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
           if (base) targets.push(joinRaw(base, `${tplText}${suffix}`));
+          else unresolved = true;
         }
       } else if (hasTmpdirOpt) {
-        if (!tmpdirDynamic) {
+        if (tmpdirDynamic) {
+          unresolved = true;
+        } else {
           const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
           if (base) targets.push(joinRaw(base, `${tplText}${suffix}`));
+          else unresolved = true;
         }
       } else {
         const p = at(dir, tpl);
         if (p) targets.push(`${p}${suffix}`);
+        else unresolved = true;
       }
     }
   }
   // Conservative check when bare --tmpdir is followed by a space-separated DIR (e.g. `mktemp -d --tmp "$HOME/.vibesquad"`).
-  if (tmpdirAltWord && !tmpdirAltDynamic) {
-    const altBase = at(dir, tmpdirAltWord);
-    if (altBase) {
-      const altName = tmpdirAltTpl && !tmpdirAltTpl.dynamic ? msysToWin(tmpdirAltTpl.text) : 'tmp.XXXXXX';
-      const altTarget = path.isAbsolute(altName) ? `${altName}${suffix}` : joinRaw(altBase, `${altName}${suffix}`);
-      if (!targets.includes(altTarget)) targets.push(altTarget);
+  if (tmpdirAltDynamic) {
+    unresolved = true;
+  } else if (tmpdirAltWord) {
+    if (tmpdirAltTpl?.dynamic) {
+      unresolved = true;
+    } else {
+      const altBase = at(dir, tmpdirAltWord);
+      if (altBase) {
+        const altName = tmpdirAltTpl ? msysToWin(tmpdirAltTpl.text) : 'tmp.XXXXXX';
+        const altTarget = path.isAbsolute(altName) ? `${altName}${suffix}` : joinRaw(altBase, `${altName}${suffix}`);
+        if (!targets.includes(altTarget)) targets.push(altTarget);
+      } else {
+        unresolved = true;
+      }
     }
   }
-  return targets;
+  return { targets, unresolved };
 }
 
 function operands(rawWords, valueOpts = new Set()) {
@@ -714,7 +738,7 @@ function isBenignDepthSnippet(command, { powershell = false } = {}) {
 
 /**
  * Analyze dirs `command` would newly create, best effort, tracking `{ env, cwd }` per reachable branch.
- * `uncertain` is non-null when tracked state overflowed or nesting depth exceeded the analysis limit before checking a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`).
+ * `uncertain` is non-null when tracked state overflowed, nesting depth exceeded the analysis limit before checking a dir-creating command (`mktemp -d`, `mkdir`, `git clone`, `cp -r`, `new-item`), or a `mktemp -d` destination could not be resolved against `curEnv` (`unresolved-target`).
  * `mktemp`: 'include' (default), 'exclude', or 'only'.
  */
 export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
@@ -929,7 +953,9 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
         if (mktemp !== 'exclude') {
           if (inOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: inOv, powershell })) markUncertain('mktemp -d');
-          for (const p of mktempTargets(args, curDir, segEnv, at)) if (p) emit(p);
+          const { targets, unresolved } = analyzeMktempTargets(args, curDir, segEnv, at, { powershell });
+          if (unresolved) markUncertain('unresolved-target');
+          for (const p of targets) if (p) emit(p);
         }
       } else if (SHELLS.has(name)) {
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
@@ -1218,8 +1244,10 @@ function isWriteTool(tool) {
  */
 export function writeGuardRefusal(tool, { cwd = tool?.cwd || process.cwd(), env = process.env } = {}) {
   if (!isWriteTool(tool)) return null;
+  const paths = writeToolPaths(tool);
+  if (!paths.length) return dirGuardRefusal('write target', { reason: 'missing-target' });
   const base = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
-  for (const raw of writeToolPaths(tool)) {
+  for (const raw of paths) {
     const expanded = msysToWin(expandHome(raw.trim(), env));
     const target = joinRaw(base, expanded);
     if (isVibesquadInternalPath(target, { env })) return dirGuardRefusal(target, { reason: 'vibesquad-state' });
@@ -1233,6 +1261,16 @@ export function dirGuardRefusal(dir, { reason } = {}) {
     return `vs dir-guard: refused: ${dir} is under VibeSquad internal state outside the managed worktree/scratch/cache roots ` +
       '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
       'Use your linked worktree, the managed scratch root (`vs scratch create <unit>`), or ~/.cache/vs-test-tmp.';
+  }
+  if (reason === 'missing-target') {
+    return 'vs dir-guard: refused: no target path could be verified for this write/edit/delete/move operation, so VibeSquad internal state safety cannot be verified ' +
+      '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
+      'Provide an explicit target path outside VibeSquad internal state (or under a managed worktree/scratch/cache root).';
+  }
+  if (reason === 'unresolved-target') {
+    return `vs dir-guard: refused: ${dir} could not be checked safely because the mktemp -d destination could not be resolved against the known environment, so VibeSquad internal state safety cannot be verified ` +
+      '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
+      'Use a literal or already-set path for the mktemp -d template, -p/--tmpdir, or TMPDIR.';
   }
   if (reason === 'state-overflow') {
     const why = dir === 'depth-limit'

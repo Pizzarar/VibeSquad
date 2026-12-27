@@ -256,8 +256,6 @@ test("idea-2049: mktemp -d refuses only ~/.vibesquad internal state (R0); ordina
     "mktemp -d rel.XXXXXX",
     "echo 'mktemp -d ~/.vibesquad/no'",
     "cat <<EOF\nmktemp -d ~/.vibesquad/no\nEOF",
-    'TMPDIR="$(other)" mktemp -d',
-    'mktemp -d "$(other)/x"',
   ]) {
     assert.equal(check(cmd, { TMPDIR: vsDir }), null, cmd);
   }
@@ -1338,4 +1336,103 @@ test("Solid641 M1: harmless nested echo/true substitutions past depth 3 pass whi
     assert.match(checkMktemp(cmd) ?? "", /could not be checked safely/, `mktempStateRefusal: ${cmd}`);
     assert.match(checkHook(cmd) ?? "", /could not be checked safely/, `hookRuleRefusal: ${cmd}`);
   }
+});
+
+test("Solid644 H1: mktemp -d fails closed when destination cannot be resolved against curEnv", () => {
+  const sHome = join(root, "h644-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-644-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, SFX: ".log", VS_AGENT_ID: "rn-644-h1", VS_ROLE: "worker" };
+  const checkMktemp = (command, envObj = hEnv, cwd = repo) => mktempStateRefusal(command, { cwd, env: envObj });
+  const checkHook = (command, envObj = hEnv, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: envObj });
+  const checkAcp = (command, envObj = hEnv, cwd = repo) => acpGateRefusal(command, { cwd, env: envObj });
+
+  // Unresolved mktemp -d destinations must fail closed with uncertain: 'unresolved-target'
+  for (const cmd of [
+    'mktemp -d "$UNKNOWN_VAR/x.XXXXXX"',
+    'mktemp -d "$(other)/x"',
+    'mktemp -d "$(echo /tmp)/x.XXXXXX"',
+    'mktemp -d -p "$UNKNOWN_VAR"',
+    'mktemp -d -p "$UNKNOWN_VAR" foo.XXXXXX',
+    'mktemp -d -p"$UNKNOWN_VAR" foo.XXXXXX',
+    'mktemp -d --tmpdir="$UNKNOWN_VAR"',
+    'mktemp -d --tmpdir="$UNKNOWN_VAR" foo.XXXXXX',
+    'mktemp -d --tmpdir "$UNKNOWN_VAR"',
+    'mktemp -d -p "$UNKNOWN_VAR" /tmp/foo.XXXXXX',
+    'TMPDIR="$UNKNOWN_VAR" mktemp -d',
+    'TMPDIR="$(other)" mktemp -d',
+    'export TMPDIR="$UNKNOWN_VAR"; mktemp -d',
+    'TMPDIR="$UNKNOWN_VAR" mktemp -d -t foo.XXXXXX',
+    'cd "$UNKNOWN_VAR" && mktemp -d foo.XXXXXX',
+    `bash -c 'mktemp -d "$UNKNOWN_VAR/x.XXXXXX"'`,
+    'echo $(mktemp -d "$UNKNOWN_VAR/x.XXXXXX")',
+    'mktemp -d /tmp/ok-644.XXXXXX; mktemp -d "$UNKNOWN_VAR/x.XXXXXX"',
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: hEnv, mktemp: "only" });
+    assert.equal(res.uncertain, "unresolved-target", `expected unresolved-target for: ${cmd}`);
+    const refusal = checkMktemp(cmd) ?? "";
+    assert.match(refusal, /could not be checked safely/, `mktempStateRefusal: ${cmd}`);
+    assert.match(refusal, /R0 hard gates/, `mktempStateRefusal R0: ${cmd}`);
+    assert.match(refusal, /secrets/, `mktempStateRefusal secrets: ${cmd}`);
+    assert.match(refusal, /Tier A security review independence/, `mktempStateRefusal Tier A: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /could not be checked safely/, `hookRuleRefusal: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /could not be checked safely/, `acpGateRefusal: ${cmd}`);
+  }
+
+  // $HOME/work/foo.XXXXXX is refused when HOME is unset, allowed when HOME is set in curEnv
+  const noHomeEnv = { TMPDIR: safeTmp, VS_AGENT_ID: "rn-644-h1", VS_ROLE: "worker" };
+  assert.equal(analyzeDirsCreatedBy('mktemp -d "$HOME/work/foo.XXXXXX"', { cwd: repo, env: noHomeEnv, mktemp: "only" }).uncertain, "unresolved-target");
+  assert.match(checkMktemp('mktemp -d "$HOME/work/foo.XXXXXX"', noHomeEnv) ?? "", /could not be checked safely/);
+  assert.equal(checkMktemp('mktemp -d "$HOME/work/foo.XXXXXX"', hEnv), null);
+
+  // Ordinary resolved mktemp -d calls, dry-run/help/version, and rejected literal --suffix=/a remain allowed
+  const unsetSfxEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-644-h1", VS_ROLE: "worker" };
+  for (const cmd of [
+    "mktemp -d",
+    "mktemp -d /tmp/foo.XXXXXX",
+    "mktemp -d -p /tmp",
+    'mktemp -d "$HOME/work/foo.XXXXXX"',
+    'mktemp -d --suffix="$SFX" /tmp/foo.XXXXXX',
+    'mktemp -d --suffix="$UNKNOWN_SFX" /tmp/foo.XXXXXX',
+    'export TMPDIR="$HOME/tmp"; mktemp -d',
+    'export TMPDIR="$UNKNOWN_VAR"; export TMPDIR=/tmp; mktemp -d',
+    'TMPDIR="$UNKNOWN_VAR" mktemp -d /tmp/foo.XXXXXX',
+    'TMPDIR="$UNKNOWN_VAR" echo ok',
+    'mktemp -d -u "$UNKNOWN_VAR/x.XXXXXX"',
+    'mktemp -d --dry-run "$UNKNOWN_VAR/x.XXXXXX"',
+    "mktemp -d --help",
+    "mktemp -d --version",
+    'mktemp -d --suffix=/a "$UNKNOWN_VAR/x.XXXXXX"',
+  ]) {
+    assert.equal(checkMktemp(cmd, unsetSfxEnv), null, `mktempStateRefusal: ${cmd}`);
+    assert.equal(checkHook(cmd, unsetSfxEnv), null, `hookRuleRefusal: ${cmd}`);
+    assert.equal(checkAcp(cmd, unsetSfxEnv), null, `acpGateRefusal: ${cmd}`);
+  }
+  assert.equal(checkMktemp('mktemp -d --suffix="$SFX" /tmp/foo.XXXXXX', hEnv), null);
+});
+
+test("Solid644 H2: writeGuardRefusal fails closed when write/edit/delete/move tool has no usable target path", () => {
+  const sHome = join(root, "h644-h2");
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-644-h2", VS_ROLE: "worker" };
+  for (const [label, tool] of [
+    ["kind edit no rawInput", { kind: "edit" }],
+    ["kind write content only", { kind: "write", rawInput: { content: "hello" } }],
+    ["kind delete blank path", { kind: "delete", rawInput: { path: "   " } }],
+    ["kind move empty", { kind: "move", rawInput: {} }],
+    ["name edit_file empty", { name: "edit_file", rawInput: {} }],
+    ["tool_name Write empty file_path", { tool_name: "Write", tool_input: { file_path: "" } }],
+    ["tool_name apply_patch no headers", { tool_name: "apply_patch", tool_input: { patch: "not a patch" } }],
+    ["tool_name search_replace empty", { tool_name: "search_replace", tool_input: {} }],
+  ]) {
+    const refusal = writeGuardRefusal(tool, { cwd: repo, env: wEnv }) ?? "";
+    assert.match(refusal, /no target path could be verified/, label);
+    assert.match(refusal, /R0 hard gates/, label);
+    assert.match(refusal, /secrets/, label);
+    assert.match(refusal, /Tier A security review independence/, label);
+  }
+  // Non-write tools and writes with a valid ordinary path remain allowed
+  assert.equal(writeGuardRefusal({ kind: "read", rawInput: {} }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "edit", rawInput: { path: join(repo, "ok.txt") } }, { cwd: repo, env: wEnv }), null);
 });

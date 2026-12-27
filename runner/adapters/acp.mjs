@@ -740,12 +740,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const editGuarded = Boolean(worker || reviewPolicy || sourceGuard) && ['edit', 'delete', 'move'].includes(toolKind);
             const execGuarded = Boolean(worker || reviewPolicy || sourceGuard || commandHook === 'permission' || gate) && toolKind === 'execute';
             const onceOnly = sessionBound || editGuarded || execGuarded;
+            const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
+            const emptyExecRefusal = execGuarded && !execCmd
+              ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+                '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
+              : null;
             const execMktempRefusal = () => (toolKind === 'execute'
-              ? mktempStateRefusal(toolCommandText(m.params?.toolCall) ?? '', {
+              ? (emptyExecRefusal ?? mktempStateRefusal(execCmd ?? '', {
                 cwd,
                 env,
                 powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
-              })
+              }))
               : null);
             const why = isExplicitLead && !sessionReady
               ? 'Grok Lead refused a permission request before the session was ready'
@@ -758,7 +763,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
                 ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
                 ?? execMktempRefusal())
-              : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+              : sourceGuard ? (emptyExecRefusal ?? sourceToolRefusal(m.params?.toolCall, cwd, env))
+              : emptyExecRefusal;
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly, why });
             const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
