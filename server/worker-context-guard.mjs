@@ -1,12 +1,9 @@
 // Worker context metric watcher (hub-worker-no-wrap):
 // VS never messages a worker about its context size (no WIP/wrap-up/CONTINUE/handoff nudge on any provider),
-// never pings the worker's lead about size/wrapping/respawn, and never compacts at the end of a turn.
+// never pings the worker's lead about size/wrapping/respawn, and never compacts workers.
 // This module records once-per-life size marks in <VIBESQUAD_HOME>/worker-context-guard.json (temp+rename)
-// and emits metric lines to the team log only.
-//
-// `hasWorkerContextMark`, `isWorkerAutoResumeEnabled`, and `parseContinueSignal` remain exported for the
-// legacy CONTINUE: handler in server/hooks/agent-duties.ts (workers already nudged by the prior live version)
-// and so old worker-context-guard.json rows continue to load.
+// and emits metric lines to the team log only. Old worker-context-guard.json rows and teams.json
+// workerAutoResume settings load without error and do nothing.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -14,8 +11,6 @@ import { appendVsLogEntry } from "./brainstorm.mjs";
 import { effectiveAgentRole } from "./identity.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
-import { parseContinueSignal } from "./verdict.mjs";
-export { parseContinueSignal };
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
@@ -42,37 +37,8 @@ export function loadWorkerThresholds(agent, rootDir = REPO_ROOT) {
   };
 }
 
-function parseAutoResumeFlag(v) {
-  if (typeof v === "boolean") return v;
-  if (typeof v === "string") {
-    const s = v.trim().toLowerCase();
-    if (s === "false") return false;
-    if (s === "true") return true;
-  }
-  return undefined;
-}
-
-/** Team overrides top level overrides default (true). Kept for legacy CONTINUE: handler on already-nudged workers. */
-export function isWorkerAutoResumeEnabled(agent, rootDir = REPO_ROOT) {
-  const cfg = loadTeamsConfig(rootDir);
-  const team = resolveTeamAndLane(agent, rootDir).teamDef;
-  const teamFlag = parseAutoResumeFlag(team?.workerAutoResume);
-  if (teamFlag !== undefined) return teamFlag;
-  const cfgFlag = parseAutoResumeFlag(cfg.workerAutoResume);
-  if (cfgFlag !== undefined) return cfgFlag;
-  return true;
-}
-
 export function workerGuardMarksPath(baseHome) {
   return join(resolve(baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad")), WORKER_GUARD_FILE);
-}
-
-/** True when worker-context-guard.json recorded a soft or hard mark for `agentId` (keeps old rows loading). */
-export function hasWorkerContextMark(agentId, baseHome) {
-  const id = String(agentId ?? "").trim();
-  if (!id) return false;
-  const mark = readMarks(workerGuardMarksPath(baseHome))[id];
-  return Boolean(mark?.soft || mark?.hard);
 }
 
 function readMarks(file) {
@@ -98,7 +64,7 @@ const kTokens = (n) => `${Math.round(n / 1000)}k`;
 /**
  * Metric-only worker context observer.
  * deps: rootDir, baseHome, log({teamId, laneId, agent, text}), getThresholds(agent).
- * Returns { observeWorker, evaluateWorker, endEpisode, marks }.
+ * Returns { observeWorker, evaluateWorker, marks }.
  * Never sends any message to the worker or its lead, on any provider, at any threshold.
  */
 export function createWorkerContextGuard(deps = {}) {
@@ -148,9 +114,6 @@ export function createWorkerContextGuard(deps = {}) {
     return { stage: "observed", usedTokens: used };
   }
 
-  /** No-op: retained for token-watch lifecycle compatibility. */
-  function endEpisode() {}
-
   async function evaluateWorker(worker, options = {}) {
     if (isOut(worker)) return { stage: "skip" };
     const used = readUsed(worker, options.usedTokens);
@@ -190,5 +153,5 @@ export function createWorkerContextGuard(deps = {}) {
     return { stage, triggered: fired.length > 0, fired, usedTokens: used, leadId: null };
   }
 
-  return { observeWorker, evaluateWorker, endEpisode, marks };
+  return { observeWorker, evaluateWorker, marks };
 }

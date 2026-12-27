@@ -665,7 +665,6 @@ export function startTokenWatcher({
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
-      workers.endEpisode(ev.agentId); // not gated by `busy`: a dropped idle upsert must not carry the soft rung into the next turn
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead

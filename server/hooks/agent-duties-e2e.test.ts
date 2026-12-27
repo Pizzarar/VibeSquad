@@ -5055,7 +5055,6 @@ test(
       ["w-int-perm", mk("w-int-perm", at49h, { pendingPermissions: [{ id: "p1", toolName: "bash" }] })],
       ["w-int-watch", mk("w-int-watch", at49h)],
       ["w-int-queued", mk("w-int-queued", at49h, { queued: { ahead: 1 } })],
-      ["w-int-cont", mk("w-int-cont", at49h)],
     ]);
     const timelineByAgent = new Map<string, any[]>([
       ["w-47-empty", []],
@@ -5069,7 +5068,6 @@ test(
       ["w-int-perm", []],
       ["w-int-watch", []],
       ["w-int-queued", []],
-      ["w-int-cont", []],
     ]);
     const logDir = join(vsHome, "teams", "vibesquad");
     mkdirSync(logDir, { recursive: true });
@@ -5106,7 +5104,7 @@ test(
       await h.onTurnEnded(agents.get("lead-1"));
       const rep = await h.sweepDoneWorkersReport({ apply: true, now });
       assert.deepEqual(rep.archive.map((x: any) => x.id).sort(), ["w-49-empty", "w-49-progress", "w-49-stopped"]);
-      for (const id of ["w-47-empty", "w-47-stopped", "w-47-progress", "w-int-dirty", "w-int-ask", "w-int-perm", "w-int-watch", "w-int-queued", "w-int-cont"]) {
+      for (const id of ["w-47-empty", "w-47-stopped", "w-47-progress", "w-int-dirty", "w-int-ask", "w-int-perm", "w-int-watch", "w-int-queued"]) {
         assert.equal(agents.get(id).archivedAt, undefined, `${id} must stay live`);
       }
       assert.equal(existsSync(join(wtKeep, "file.txt")), true, "archiving must never delete worktree files");
@@ -5116,7 +5114,6 @@ test(
       assert.ok(rep.kept["needs-attention"].some((x: any) => x.id === "w-int-perm"));
       assert.ok(rep.kept.watched.some((x: any) => x.id === "w-int-watch"));
       assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-queued"));
-      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-int-cont"));
     } finally {
       h.stop?.();
     }
@@ -5252,14 +5249,13 @@ test(
       assert.equal(h.sent.length, 0);
       assert.ok(dry.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"), "unreadable timeline fails closed");
 
-      // 2. Corrupt context-resume-pending.json + no live lead for recent report: everything kept safely.
+      // 2. Corrupt context-resume-pending.json is ignored (CONTINUE: handler removed); no live lead keeps recent report; unreadable timeline fails closed.
       writeFileSync(join(vsHome, "context-resume-pending.json"), "{not-json");
       const applied = await h.sweepDoneWorkersReport({ apply: true, now });
       await wait(100);
-      assert.equal(applied.archive.length, 0, "nothing archived when guards fail closed or lead missing");
+      assert.deepEqual(applied.archive.map((x: any) => x.id), ["w-49-corrupt-cont"], "stale context-resume-pending.json does nothing");
       assert.ok(applied.kept["no-done-report"].some((x: any) => x.id === "w-recent-nolead"));
       assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-unknown-tl"));
-      assert.ok(applied.kept["unverified-snapshot"].some((x: any) => x.id === "w-49-corrupt-cont"));
       assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 0);
       assert.equal(h.sent.length, 0);
     } finally {
@@ -5671,9 +5667,8 @@ test(
       assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done" && e.refs?.includes("w-own-send")).length, 1);
       assert.equal(h.sent.filter((s) => s.text.includes("PASS: already sent myself")).length, 0);
 
-      // M2: CONTINUE + worker context mark keeps 49h interrupted worker in not-idle.
-      assert.equal(agents.get("w-cont-mark").archivedAt, undefined);
-      assert.ok(rep.kept["not-idle"].some((x: any) => x.id === "w-cont-mark"));
+      // hub-worker-no-wrap: old CONTINUE + worker context mark does nothing; 49h interrupted worker is swept normally.
+      assert.ok(rep.archive.some((x: any) => x.id === "w-cont-mark"));
 
       // M2: corrupt watches.json during Rule A fails closed (unverified-snapshot, 0 [done], 0 wakes).
       agents.set("w-bad-watch", {

@@ -97,7 +97,7 @@ If a Lead or worker goes off track mid-turn in Normal mode, you can stop the tur
 
 ## Watch the Lead's context
 
-A Lead that runs long gets slow and costly. When it is heavy, it should write a handoff and a fresh Lead takes over. Once the Lead passes about 150k tokens VibeSquad puts a **NEEDS YOU** bar on it (with **Clear** and **Snooze** choices) telling it to wrap up and hand off. To start the handoff yourself, open the **⋯** (More actions) menu on the Lead and pick **Spawn successor**, or in FULL view press **Initiate Handoff / Spawn Successor**. See [Handoff](../Concepts/Handoff.md).
+A Lead that runs long gets slow and costly. Agents compact in place and carry on, with no hand-off at about 150k. If a Lead gets stuck or you want a fresh Lead anyway, open the **⋯** (More actions) menu on the Lead and pick **Spawn successor**, or in FULL view press **Initiate Handoff / Spawn Successor**. See [Handoff](../Concepts/Handoff.md).
 
 ![The Lead's chat: its header (Main Game · Lead 75) with a NEEDS YOU bar asking for the owner's OK, above its timeline](../assets/screenshots/05-lead-handoff.png)
 

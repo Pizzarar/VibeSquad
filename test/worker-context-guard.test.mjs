@@ -13,7 +13,6 @@ import {
   WORKER_SOFT_DEFAULT,
   WORKER_WIP_DEFAULT,
   createWorkerContextGuard,
-  hasWorkerContextMark,
   loadWorkerThresholds,
   workerGuardMarksPath,
 } from "../server/worker-context-guard.mjs";
@@ -188,14 +187,15 @@ test("leads and Buddies keep their own token-watch paths unchanged", async () =>
   assert.ok(r.sent.some((s) => s.id === "rn-bud" && s.text === BRAINSTORM_WARN_NUDGE), "buddy keeps warn nudge");
 });
 
-test("old worker-context-guard.json rows still load via hasWorkerContextMark", () => {
-  const { home } = makeEnv();
+test("old worker-context-guard.json rows and old teams.json workerAutoResume load without error and do nothing", async () => {
+  const { rootDir, home } = makeEnv({ workerAutoResume: true });
   const f = workerGuardMarksPath(home);
   writeFileSync(f, JSON.stringify({ "rn-old-soft": { soft: "2026-12-27T00:00:00.000Z" }, "rn-old-hard": { hard: "2026-12-27T00:00:00.000Z" }, "rn-old-wip": { wip: "2026-12-27T00:00:00.000Z" } }));
-  assert.equal(hasWorkerContextMark("rn-old-soft", home), true);
-  assert.equal(hasWorkerContextMark("rn-old-hard", home), true);
-  assert.equal(hasWorkerContextMark("rn-old-wip", home), false);
-  assert.equal(hasWorkerContextMark("rn-missing", home), false);
-  const g = createWorkerContextGuard({ baseHome: home, log: () => {} });
+  const g = createWorkerContextGuard({ rootDir, baseHome: home, log: () => {} });
   assert.ok(g.marks["rn-old-soft"]?.soft);
+  assert.equal(g.marks["rn-missing"], undefined);
+  assert.equal((await g.evaluateWorker(worker("rn-old-soft", {}, { lastUsage: { contextWindowUsedTokens: 160_000 } }))).triggered, false);
+  assert.equal((await g.evaluateWorker(worker("rn-old-hard", {}, { lastUsage: { contextWindowUsedTokens: 300_000 } }))).triggered, true); // soft mark absent -> records soft once, not hard
+  assert.equal(g.marks["rn-old-hard"]?.hard, "2026-12-27T00:00:00.000Z");
+  assert.deepEqual(loadWorkerThresholds(worker("w"), rootDir), { wipTokens: WORKER_WIP_DEFAULT, softTokens: WORKER_SOFT_DEFAULT, hardTokens: WORKER_HARD_DEFAULT });
 });

@@ -1,6 +1,6 @@
-// Rework hub-worker-no-wrap: workers compact in place on demand, never wrapped up or messaged about size.
-// Drives the real Runner + HTTP server + RunnerClient + RunnerBackend + startRunnerLifecycle + startTokenWatcher
-// with a controllable fake adapter (no direct hook calls).
+// Rework hub-worker-no-wrap: VS never messages workers about context size, never compacts workers,
+// and has no CONTINUE: auto-resume handler. Drives the real Runner + HTTP server + RunnerClient +
+// RunnerBackend + startRunnerLifecycle + startTokenWatcher with a controllable fake adapter.
 import "./setup/hermetic.mjs";
 import "./helpers/clean-env.mjs";
 import test from "node:test";
@@ -44,7 +44,7 @@ const { RunnerClient } = await import("../server/backend/runner-client.mjs");
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
 const { startRunnerLifecycle, stopRunnerLifecycle } = await import("../server/backend/runner-lifecycle.mjs");
 const { startTokenWatcher } = await import("../server/token-watch.mjs");
-const { hasWorkerContextMark, workerGuardMarksPath } = await import("../server/worker-context-guard.mjs");
+const { createWorkerContextGuard, workerGuardMarksPath } = await import("../server/worker-context-guard.mjs");
 
 test.after(() => {
   for (const s of servers) { try { s.close(); s.closeAllConnections?.(); } catch {} }
@@ -140,6 +140,16 @@ async function bootHarness({ onSend } = {}) {
       baseHome: VS_HOME,
       isAsleep: () => false,
     });
+    // Wait for the initial SSE stream + roster seed before tests create workers,
+    // so a late seedRoster cannot observe a mid-test usage count as a pre-existing baseline.
+    await new Promise((resolve) => {
+      const unsub = backend.subscribeEvents((ev) => {
+        if (ev.kind === "connected") {
+          unsub();
+          resolve();
+        }
+      });
+    });
     return {
       backend,
       lifecycle,
@@ -204,22 +214,41 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
     },
   });
   try {
+    const runningSeen = new Set();
+    const unsubRunning = h.side.backend.subscribeEvents((ev) => {
+      if (ev.kind === "agent" && ev.agent?.status === "running") runningSeen.add(ev.agent.id);
+    });
     const leadId = mkLead(h.runner);
     const gemId = mkWorker(h.runner, leadId, "antigravity-cli", "gemini-4-neon", "W-gem");
     const codexId = mkWorker(h.runner, leadId, "codex", "gpt-5.4", "W-codex");
     const grokId = mkWorker(h.runner, leadId, "grok", "grok-4", "W-grok");
     const ocId = mkWorker(h.runner, leadId, "opencode", "opencode/qwen", "W-oc");
 
-    await until(() => held[gemId] && held[codexId] && held[grokId] && held[ocId], 6000, "workers running");
-    await settle(100);
+    await until(() => held[gemId] && held[codexId] && held[grokId] && held[ocId], 6000, "workers running in adapter");
+    await until(() => [gemId, codexId, grokId, ocId].every((id) => runningSeen.has(id)), 6000, "workers seen running by backend");
+    unsubRunning();
+    await settle(50);
 
     // Cross WIP (120k), soft (150k), hard (250k), and beyond mid-turn while foreground tool is open.
-    for (const tokens of [125_000, 160_000, 260_000, 410_000]) {
+    // Wait for each threshold's metric line so consecutive emissions are not coalesced while busy.
+    const stages = [
+      [125_000, "wip"],
+      [160_000, "soft"],
+      [260_000, "hard"],
+    ];
+    for (const [tokens, stage] of stages) {
       for (const id of [gemId, codexId, grokId, ocId]) {
         held[id].emit("usage", { contextTokens: tokens });
       }
-      await settle(80);
+      await until(() => {
+        const metrics = readTeamLog().filter((e) => e.type === "metric" && String(e.text ?? "").startsWith(`worker-context ${stage} `));
+        return [gemId, codexId, grokId, ocId].every((id) => metrics.some((m) => m.agent === id));
+      }, 6000, `all workers logged ${stage} metric`);
     }
+    for (const id of [gemId, codexId, grokId, ocId]) {
+      held[id].emit("usage", { contextTokens: 410_000 });
+    }
+    await settle(80);
 
     // End turns cleanly (tool finishes, turn_done, idle).
     for (const id of [gemId, codexId, grokId, ocId]) {
@@ -253,170 +282,7 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
   }
 });
 
-test("item 4: idle compactable worker above soft compacts first then delivers message; second crossing compacts again; non-compactable skips", async () => {
-  const h = await bootHarness({
-    onSend({ text, emit, provider }) {
-      if (text === "/compact") {
-        emit("compacted", { before: 165_000, after: 40_000, trigger: "manual" });
-        emit("usage", { contextTokens: 40_000, ...(provider === "antigravity-cli" ? { estimated: true, compacted: true } : {}) });
-        emit("turn_done", {});
-        emit("status", { status: "idle" });
-        return;
-      }
-      if (text === "grow1" || text === "grow2" || text === "msg1") {
-        emit("usage", { contextTokens: 165_000 });
-      }
-      emit("output", { text: `done:${text}` });
-      emit("turn_done", {});
-      emit("status", { status: "idle" });
-    },
-  });
-  try {
-    const leadId = mkLead(h.runner, "★ Hub4");
-    const claudeId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-c4", "grow1");
-    const gemId = mkWorker(h.runner, leadId, "antigravity-cli", "gemini-4-neon", "W-g4", "grow1");
-    const codexId = mkWorker(h.runner, leadId, "codex", "gpt-5.4", "W-x4", "grow1");
-    await until(
-      () => h.runner.status(claudeId).status === "idle" && h.runner.status(gemId).status === "idle" && h.runner.status(codexId).status === "idle",
-      6000,
-      "workers idle at 165k",
-    );
-
-    // First follow-up message above soft (165k).
-    await h.side.backend.sendAgentPrompt(claudeId, "msg1");
-    await h.side.backend.sendAgentPrompt(gemId, "msg1");
-    await h.side.backend.sendAgentPrompt(codexId, "msg1");
-    await until(
-      () => h.adapters.claude.textsOf(claudeId).length === 3 && h.adapters["antigravity-cli"].textsOf(gemId).length === 3 && h.adapters.codex.textsOf(codexId).length === 2,
-      6000,
-      "first follow-up delivered",
-    );
-    await until(
-      () => h.runner.status(claudeId).status === "idle" && h.runner.status(gemId).status === "idle" && h.runner.status(codexId).status === "idle",
-      6000,
-      "workers idle after msg1",
-    );
-
-    assert.deepEqual(h.adapters.claude.textsOf(claudeId), ["grow1", "/compact", "msg1"]);
-    assert.deepEqual(h.adapters["antigravity-cli"].textsOf(gemId), ["grow1", "/compact", "msg1"]);
-    assert.deepEqual(h.adapters.codex.textsOf(codexId), ["grow1", "msg1"]);
-
-    // Second crossing: msg1 grew context back to 165k (real reading, not compacted estimate).
-    await h.side.backend.sendAgentPrompt(claudeId, "msg2");
-    await h.side.backend.sendAgentPrompt(gemId, "msg2");
-    await until(
-      () => h.adapters.claude.textsOf(claudeId).length === 5 && h.adapters["antigravity-cli"].textsOf(gemId).length === 5,
-      6000,
-      "second crossing compacted and delivered",
-    );
-    assert.deepEqual(h.adapters.claude.textsOf(claudeId), ["grow1", "/compact", "msg1", "/compact", "msg2"]);
-    assert.deepEqual(h.adapters["antigravity-cli"].textsOf(gemId), ["grow1", "/compact", "msg1", "/compact", "msg2"]);
-  } finally {
-    await h.close();
-  }
-});
-
-test("item 4: server restart between compaction and delivery gives exactly one delivery", async () => {
-  let heldCompact = null;
-  const h = await bootHarness({
-    onSend({ text, emit }) {
-      if (text === "grow") {
-        emit("usage", { contextTokens: 170_000 });
-        emit("output", { text: "grown" });
-        emit("turn_done", {});
-        emit("status", { status: "idle" });
-        return;
-      }
-      if (text === "/compact") {
-        heldCompact = emit;
-        return;
-      }
-      emit("output", { text: `ok:${text}` });
-      emit("turn_done", {});
-      emit("status", { status: "idle" });
-    },
-  });
-  let side2 = null;
-  try {
-    const leadId = mkLead(h.runner, "★ HubR");
-    const wId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-restart", "grow");
-    await until(() => h.runner.status(wId).status === "idle", 6000, "worker idle at 170k");
-
-    await h.side.backend.sendAgentPrompt(wId, "deliver-once");
-    await until(() => Boolean(heldCompact), 6000, "compact started and held");
-
-    // Restart the server side while /compact is running and "deliver-once" sits in the runner's queue.
-    await h.side.stop();
-    side2 = await h.startServerSide();
-    await settle(100);
-
-    // Finish /compact.
-    heldCompact("compacted", { before: 170_000, after: 35_000, trigger: "manual" });
-    heldCompact("usage", { contextTokens: 35_000 });
-    heldCompact("turn_done", {});
-    heldCompact("status", { status: "idle" });
-
-    await until(() => h.adapters.claude.textsOf(wId).filter((t) => t === "deliver-once").length === 1 && h.runner.status(wId).status === "idle", 6000, "message delivered once");
-    await settle(150);
-    assert.deepEqual(h.adapters.claude.textsOf(wId), ["grow", "/compact", "deliver-once"]);
-  } finally {
-    if (side2) await side2.stop().catch(() => {});
-    await h.close();
-  }
-});
-
-test("item 4: compaction failure and compaction timeout each still deliver the message exactly once", async () => {
-  const h = await bootHarness({
-    onSend({ id, text, emit }) {
-      if (text === "grow") {
-        emit("usage", { contextTokens: 170_000 });
-        emit("output", { text: "grown" });
-        emit("turn_done", {});
-        emit("status", { status: "idle" });
-        return;
-      }
-      if (text === "/compact") {
-        if (id.endsWith("-fail") || modeById.get(id) === "fail") {
-          emit("error", { message: "compaction failed" });
-          emit("turn_done", {});
-          emit("status", { status: "idle" });
-        } else {
-          emit("turn_done", { stopReason: "compact_timeout" });
-          emit("status", { status: "idle" });
-        }
-        return;
-      }
-      emit("output", { text: `ok:${text}` });
-      emit("turn_done", {});
-      emit("status", { status: "idle" });
-    },
-  });
-  const modeById = new Map();
-  try {
-    const leadId = mkLead(h.runner, "★ HubF");
-    const wFail = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-cfail", "grow");
-    const wTimeout = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-ctimeout", "grow");
-    modeById.set(wFail, "fail");
-    modeById.set(wTimeout, "timeout");
-    await until(() => h.runner.status(wFail).status === "idle" && h.runner.status(wTimeout).status === "idle", 6000, "workers idle");
-
-    await h.side.backend.sendAgentPrompt(wFail, "after-fail");
-    await h.side.backend.sendAgentPrompt(wTimeout, "after-timeout");
-
-    await until(
-      () => h.adapters.claude.textsOf(wFail).includes("after-fail") && h.adapters.claude.textsOf(wTimeout).includes("after-timeout"),
-      6000,
-      "both messages delivered",
-    );
-    await settle(150);
-    assert.deepEqual(h.adapters.claude.textsOf(wFail), ["grow", "/compact", "after-fail"]);
-    assert.deepEqual(h.adapters.claude.textsOf(wTimeout), ["grow", "/compact", "after-timeout"]);
-  } finally {
-    await h.close();
-  }
-});
-
-test("item 5: context-full error reaches lead recovery exactly once across all providers", async () => {
+test("context-full error reaches lead recovery exactly once across all providers", async () => {
   const cases = [
     ["claude", "claude-sonnet-5-5", "Prompt is too long", "error_during_execution"],
     ["codex", "gpt-5.4", "Your input exceeds the context window of this model", undefined],
@@ -468,9 +334,37 @@ test("item 5: context-full error reaches lead recovery exactly once across all p
   }
 });
 
-test("item 6: legacy worker-context-guard.json rows still load via hasWorkerContextMark", () => {
+test("old worker-context-guard.json rows, old resume labels, and CONTINUE: message do nothing", async () => {
   const f = workerGuardMarksPath(VS_HOME);
   writeFileSync(f, JSON.stringify({ "rn-old-nudged": { soft: new Date().toISOString() } }));
-  assert.equal(hasWorkerContextMark("rn-old-nudged", VS_HOME), true);
-  assert.equal(hasWorkerContextMark("rn-never-marked", VS_HOME), false);
+  const g = createWorkerContextGuard({ baseHome: VS_HOME, log: () => {} });
+  assert.ok(g.marks["rn-old-nudged"]?.soft);
+
+  const h = await bootHarness({
+    onSend({ text, emit }) {
+      if (text === "finish-continue") {
+        emit("output", { text: "Done step 1.\nCONTINUE: finish step 2" });
+        emit("turn_done", {});
+        emit("status", { status: "idle" });
+        return;
+      }
+      emit("output", { text: "ready" });
+      emit("turn_done", {});
+      emit("status", { status: "idle" });
+    },
+  });
+  try {
+    const leadId = mkLead(h.runner, "★ HubLegacy");
+    const wId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-legacy", "finish-continue", {
+      labels: { "vs.resume": "context", "vs.resume-depth": "1" },
+    });
+    await until(() => h.runner.status(wId).status === "idle", 6000, "worker finished");
+    await settle(200);
+    // Worker is NOT respawned or sent any message; its last message stays readable on its timeline.
+    const allAgents = (await h.side.backend.listAgents()).filter((a) => a.id !== leadId && a.labels?.role === "worker");
+    assert.equal(allAgents.filter((a) => a.labels?.respawnOf === wId).length, 0, "no successor spawned for CONTINUE:");
+    assert.deepEqual(h.adapters.claude.textsOf(wId), ["finish-continue"]);
+  } finally {
+    await h.close();
+  }
 });

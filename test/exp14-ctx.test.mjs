@@ -160,7 +160,7 @@ test("token-watch: leads and Buddies never read vs.ctx; workers never reach the 
     isAsleep: () => false,
     compactor: { run: async (a) => { compacts.push(a.id); return { outcome: "ok" }; } },
     coordinator: { evaluateLead: async (a) => { evaluated.push(["lead", a.id, a.labels[CTX_LABEL]]); return null; } },
-    workerGuard: { evaluateWorker: async (a) => { evaluated.push(["worker", a.id, ctxOfAgent(a)]); return null; }, observeWorker: () => null, endEpisode: () => {} },
+    workerGuard: { evaluateWorker: async (a) => { evaluated.push(["worker", a.id, ctxOfAgent(a)]); return null; }, observeWorker: () => null },
     getBuddyThresholds: () => ({ warnTokens: 900_000, restartTokens: 990_000 }),
   });
   await tw.evaluate(usageAt(w("rn-l", { role: "lead", lead: "feat", [CTX_LABEL]: "160" }), 170_000));
