@@ -588,3 +588,126 @@ test("From Home (?team=), tapping Needs you then Back restores Home (idea-3749b 
     await page.getByTestId("phone-home").waitFor();
   } finally { await context.close(); }
 });
+
+test("Home -> Needs you -> Timeline -> Needs you restores Timeline then Home on Back (idea-3808 M2)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await setupMenuPage(browser, { theme: "dark", width: 360, height: 640, withStrip: false });
+  try {
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "true");
+
+    // 1. Home -> Needs you.
+    await page.locator("#shell-v2-phone-tab-needs").tap();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+
+    // 2. Needs you -> Timeline.
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-timeline")?.getAttribute("aria-selected") === "true");
+    await page.waitForFunction(() => !new URLSearchParams(location.search).has("view"));
+
+    // 3. Timeline -> Needs you.
+    await page.locator("#shell-v2-phone-tab-needs").tap();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+
+    // 4. Back -> Timeline (entry 2), Back -> Needs you (entry 1), Back -> Home (entry 0).
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-timeline")?.getAttribute("aria-selected") === "true");
+    assert.equal(await page.locator("#shell-v2-phone-tab-home").getAttribute("aria-selected"), "false");
+
+    await page.goBack();
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("view") === "decisions");
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-cockpit"]')?.getAttribute("data-surface") === "decide");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "true");
+
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-home")?.getAttribute("aria-selected") === "true");
+    await page.getByTestId("phone-home").waitFor();
+    assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false");
+    assert.equal(await page.locator("#shell-v2-phone-tab-needs").getAttribute("aria-selected"), "false");
+
+    // 5. Forward replays Needs you -> Timeline -> Needs you cleanly.
+    await page.goForward();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs")?.getAttribute("aria-selected") === "true");
+    await page.goForward();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-timeline")?.getAttribute("aria-selected") === "true");
+    await page.goForward();
+    await page.waitForFunction(() => document.querySelector("#shell-v2-phone-tab-needs")?.getAttribute("aria-selected") === "true");
+  } finally { await context.close(); }
+});
+
+test("CouncilAskModal late prefill does not overwrite a cleared question field (idea-3808 L1)", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark", hasTouch: true, isMobile: true });
+  await context.addInitScript(`try{
+    localStorage.setItem("vs.skin", "final-mock");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.firstRunDone", "1");
+    const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "dark", "app.vibe": "boring" }));
+    window.EventSource = class {
+      constructor() {
+        setTimeout(() => {
+          this.onopen?.();
+          this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [{ id: "rn-riff-l1", title: "RiffBot", lane: "riffbot", role: "brainstorm", status: "idle", cwd: "/workspace/VibeSquad", provider: "claude", model: "claude-sonnet-5-5", labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" } }] }) });
+        }, 15);
+      }
+      close() {}
+    };
+  }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  let releaseTimeline;
+  let markRequested;
+  const timelineGate = new Promise((r) => { releaseTimeline = r; });
+  const timelineRequested = new Promise((r) => { markRequested = r; });
+  await page.route("**/api/teams*", (r) => r.fulfill({ json: { revision: "l1", teams: [{ id: "vibesquad", name: "VibeSquad", color: "#b07cf5", lanes: [{ id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] } }));
+  await page.route("**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, localAccess: "owner", role: "owner", lanEnabled: false, exposedIps: [] } }));
+  await page.route("**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: true } }));
+  await page.route("**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } }));
+  await page.route("**/__vibesquad/profiles", (r) => r.fulfill({ json: { profiles: [], providers: [] } }));
+  await page.route("**/__vibesquad/decisions", (r) => r.fulfill({ json: { ok: true, items: [], count: 0, agentsOk: true, generatedAt: new Date().toISOString() } }));
+  await page.route("**/__vibesquad/proposals/find*", (r) => r.fulfill({ json: { ok: true, items: [] } }));
+  await page.route("**/__vibesquad/proposals/stages", (r) => r.fulfill({ json: { ok: true, stages: {} } }));
+  await page.route("**/__vibesquad/providers/quota-alerts", (r) => r.fulfill({ json: { quotaAlerts: [], tripwireAlerts: [] } }));
+  await page.route("**/__vibesquad/council/seats*", (r) => r.fulfill({
+    json: {
+      ok: true,
+      preamble: "You are a guest reviewer.",
+      limits: { maxPacketChars: 16000, maxOutputChars: 2500, maxQuestionChars: 2000 },
+      seats: [{ provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", available: true, toolsAllowed: [] }],
+    },
+  }));
+  await page.route("**/__vibesquad/council/asks*", (r) => r.fulfill({ json: { ok: true, asks: [] } }));
+  await page.route("**/__vibesquad/runner/agents/rn-riff-l1/timeline*", async (r) => {
+    markRequested();
+    await timelineGate;
+    await r.fulfill({ json: { entries: [{ seqStart: 1, timestamp: new Date().toISOString(), item: { type: "user_message", text: "Late prefill message from owner" } }], hasOlder: false } });
+  });
+  try {
+    await page.goto(`${baseUrl}/?team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("phone-cockpit").waitFor();
+    await page.getByTestId("phone-more").tap();
+    const askBtn = page.getByTestId("phone-ask-second-model-btn");
+    await askBtn.scrollIntoViewIfNeeded();
+    await askBtn.tap();
+    const modal = page.getByTestId("council-ask-modal");
+    await modal.waitFor();
+    await timelineRequested;
+    const q = modal.getByTestId("council-question");
+    await q.waitFor();
+    // Owner types and then deliberately clears the question while RiffBot messages are still loading.
+    await q.fill("draft");
+    await q.fill("");
+    assert.equal(await q.inputValue(), "");
+    // Messages finish loading now; the cleared question must stay empty.
+    releaseTimeline();
+    await modal.getByTestId("council-msg-check").first().waitFor();
+    assert.equal(await q.inputValue(), "", "late prefill must not overwrite a cleared question field");
+  } finally {
+    releaseTimeline?.();
+    await context.close();
+  }
+});

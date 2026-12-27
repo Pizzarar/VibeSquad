@@ -217,3 +217,71 @@ test("the docked pin reopens a Not-now Apply slot after its host unmounts and re
     await bundle.close();
   }
 });
+
+test("sticky phone inline proposal keeps its reopen target for View after Not now (idea-3808 M1)", { timeout: 45_000 + BROWSER_SLOT_WAIT_MS }, async t => {
+  const entry = fileURLToPath(new URL("./decision-phone-reopen-harness.jsx", import.meta.url));
+  const stubs = {
+    "./paseo": 'export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {}; export const clearNeedsYou = async () => {};',
+    "./pinActions": 'export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const subscribeDismissed = () => () => {};',
+    "./ContextChip": "export const AgentContextChip = () => null;",
+    "./ui": "export const cleanTitle = s => s;",
+    "./decideLink": "export const openDecideAt = () => {};",
+    "./chatContext": "export const openContextAnswer = () => {};",
+    "./phoneCockpitLogic": "export const openBuddy = () => {};",
+    "./PinIdeas": 'export const findPinForAgent = () => ({ squad: { id: "fixture" } });',
+    "./shellV2CockpitNeeds": "export const openRailNeed = () => {};",
+    "./userName": 'export const getDeviceRole = () => "owner"; export const useDeviceRole = getDeviceRole; export const getLocalReadOnly = () => false; export const useLocalReadOnly = getLocalReadOnly;',
+    "./ProposalApplyCard": `import { createElement as h } from "react";
+      export const ProposalApplyCard = ({ proposalId, onDismiss }) => h("div", { "data-testid": "proposal-apply-card", "data-proposal-id": proposalId },
+        h("button", { "data-testid": "proposal-apply-btn" }, "Apply"), h("button", { "data-testid": "not-now", onClick: onDismiss }, "Not now"));`,
+  };
+  const bundle = await rolldown({
+    input: entry,
+    platform: "browser",
+    transform: { define: { "process.env.NODE_ENV": '"development"' } },
+    plugins: [{
+      name: "decision-phone-reopen-fixture",
+      resolveId(source) {
+        if (source === entry) return entry;
+        if (Object.hasOwn(stubs, source)) return `\0stub:${source}`;
+      },
+      load(id) {
+        if (id.startsWith("\0stub:")) return stubs[id.slice(6)];
+        if (id !== entry) return;
+        return `
+          import { createRoot } from "react-dom/client";
+          import { flushSync } from "react-dom";
+          import { ChatDecisionContext, DecisionCard } from "../src/DecisionCard.tsx";
+          import { focusApplyControl } from "../src/ChatProposalApplyCard.tsx";
+          const root = createRoot(document.body.appendChild(document.createElement("div")));
+          const offer = { id: "d1", summary: "Apply it?", action: "Apply prop-a3000001", alternatives: [] };
+          const context = { hasHeader: true, sticky: true, decisionStates: new Map([["d1", false]]), stickyOfferKeys: new Set() };
+          globalThis.reopenFromView = id => Boolean(focusApplyControl(id));
+          flushSync(() => root.render(<ChatDecisionContext.Provider value={context}>
+            <DecisionCard agentId="a1" offer={offer} variant="inline" />
+          </ChatDecisionContext.Provider>));
+        `;
+      },
+    }],
+  });
+  try {
+    const { output } = await bundle.generate({ format: "iife" });
+    const { chromium } = resolvePlaywright({ npx: false });
+    await withBrowserSession({ chromium, exe: findBrowser(), signal: t.signal, workTimeoutMs: 45_000, ensure: null, serve: null }, async ({ openPage }) => {
+      const { page } = await openPage({ routes: null });
+      await page.addScriptTag({ content: output[0].code });
+      const inline = page.getByTestId("decision-card-inline");
+      const card = inline.getByTestId("proposal-apply-card");
+      await card.waitFor();
+      await inline.getByTestId("not-now").click();
+      assert.equal(await card.count(), 0, "Not now hides the inline Apply card");
+      assert.equal(await inline.locator('[data-reopen-apply][data-proposal-id="prop-a3000001"]').count(), 1, "inline card keeps reopen target");
+      const found = await page.evaluate(() => globalThis.reopenFromView("prop-a3000001"));
+      assert.equal(found, true, "Timeline View focusApplyControl finds the reopen target without chipScope");
+      await card.waitFor({ timeout: 3_000 }).catch(() => assert.fail("View button did not reopen inline proposal card"));
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "proposal-apply-btn", "reopened Apply button receives focus");
+    });
+  } finally {
+    await bundle.close();
+  }
+});

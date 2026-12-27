@@ -48,12 +48,13 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
   const [seatSel, setSeatSel] = useState<string | null>(null);
   const [question, setQuestion] = useState(() => asked ?? lastOwnerMessage(messages));
   const [picked, setPicked] = useState<Set<string>>(() => lastExchange(messages));
+  const questionEdited = useRef(false);
   const wasLoading = useRef(loading);
   useLayoutEffect(() => {
     if (!wasLoading.current || loading) return;
     wasLoading.current = false;
     setPicked(lastExchange(messages));
-    if (asked === undefined) setQuestion((cur) => cur || lastOwnerMessage(messages));
+    if (asked === undefined && !questionEdited.current) setQuestion((cur) => cur || lastOwnerMessage(messages));
   }, [loading, messages, asked]);
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { if (asked !== undefined) dialog.current?.focus({ preventScroll: true }); }, [asked]);
@@ -167,7 +168,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages: loadedMessages, 
               rows={3}
               value={question}
               disabled={busy}
-              onChange={(e) => setQuestion(e.target.value)}
+              onChange={(e) => { questionEdited.current = true; setQuestion(e.target.value); }}
             />
             <div className={`council-count${question.length > limits.maxQuestionChars ? " over" : ""}`}>{question.length.toLocaleString()} / {limits.maxQuestionChars.toLocaleString()} chars</div>
           </section>}

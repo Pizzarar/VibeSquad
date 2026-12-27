@@ -310,6 +310,33 @@ function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" 
   return { utility: "Home", decide: false };
 }
 
+type PhoneDecideReturn = { utility: "Home" | "Timeline" | "Try" | null; surface: Exclude<PhoneSurface, "decide"> };
+
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isPhoneUtilityTab = (v: unknown): v is "Home" | "Timeline" | "Try" => v === "Home" || v === "Timeline" || v === "Try";
+const isPhoneReturnSurface = (v: unknown): v is Exclude<PhoneSurface, "decide"> => v === "overlord" || v === "riffbot" || v === "bugs";
+
+function isDecideSearch(search: string): boolean {
+  const params = new URLSearchParams(search);
+  return params.get("view") === "decisions" || params.get("focus") === "needs-you";
+}
+
+function readPhoneDecideReturn(state: unknown): PhoneDecideReturn {
+  const raw = isRecord(state) ? state.phoneDecideReturn : null;
+  if (!isRecord(raw)) return { utility: null, surface: "overlord" };
+  return {
+    utility: isPhoneUtilityTab(raw.utility) ? raw.utility : null,
+    surface: isPhoneReturnSurface(raw.surface) ? raw.surface : "overlord",
+  };
+}
+
+function stampPhoneDecideReturn(prev: PhoneDecideReturn): void {
+  if (typeof history === "undefined" || typeof location === "undefined") return;
+  if (isDecideSearch(location.search)) return;
+  const base = isRecord(history.state) ? history.state : {};
+  history.replaceState({ ...base, phoneDecideReturn: prev }, "", location.href);
+}
+
 export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, teamsError = false, onRetryTeams, rosterLoaded = true, view, onSquad, ownerCanFlip, runnerConn, navGen = 0, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, overlordError, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
@@ -327,16 +354,15 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const utilityTabRef = useRef<"Home" | "Timeline" | "Try" | null>(utilityTab);
   utilityTabRef.current = utilityTab;
   const surfaceRef = useRef<PhoneSurface>("overlord");
-  const prevBeforeDecideRef = useRef<{ utility: "Home" | "Timeline" | "Try" | null; surface: Exclude<PhoneSurface, "decide"> }>({ utility: null, surface: "overlord" });
   const [pendingTryItem, setPendingTryItem] = useState<{ projectId: string; key: string } | null>(null);
   const attention = useCockpitAttention(views, shellV2, folders);
   const decideScope = useDecisionScope(views, folders, null);
   const pick = useCallback((s: PhoneSurface) => {
-    if (s === "decide" && (utilityTabRef.current !== null || surfaceRef.current !== "decide")) {
-      prevBeforeDecideRef.current = {
+    if (shellV2 && s === "decide" && (utilityTabRef.current !== null || surfaceRef.current !== "decide")) {
+      stampPhoneDecideReturn({
         utility: utilityTabRef.current,
         surface: surfaceRef.current === "decide" ? "overlord" : surfaceRef.current,
-      };
+      });
     }
     setUtilityTab(null);
     setPendingTryItem(null);
@@ -718,10 +744,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setPopFocusSeq((n) => n + 1);
       } else if (urlDecide) {
         if (utilityTabRef.current !== null || surfaceRef.current !== "decide") {
-          prevBeforeDecideRef.current = {
-            utility: utilityTabRef.current,
-            surface: surfaceRef.current === "decide" ? "overlord" : surfaceRef.current,
-          };
           setUtilityTab(null);
           setSurface("decide");
           writeSavedPhoneTab("Needs");
@@ -729,7 +751,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           setPopFocusSeq((n) => n + 1);
         }
       } else if (utilityTabRef.current === null && surfaceRef.current === "decide") {
-        const prev = prevBeforeDecideRef.current;
+        const prev = readPhoneDecideReturn(e.state ?? history.state);
         if (prev.utility) {
           setUtilityTab(prev.utility);
           setSurface(prev.surface);
