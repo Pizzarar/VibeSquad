@@ -2036,6 +2036,20 @@ export function modelContextWindow(id) {
   const cw = row.contextWindow;
   return Number.isSafeInteger(cw) && cw > 0 ? cw : null;
 }
+/**
+ * Shared context-window max resolver for both runner and roster usage projections.
+ * Explicit max (including non-positive values, which suppress fallback) wins;
+ * omitted/null max falls back to the registry default for the reading's model only.
+ */
+export function resolveUsageContextMax(u) {
+  if (!u || typeof u !== "object") return null;
+  const hasExplicitMax = u.contextMax !== undefined && u.contextMax !== null;
+  if (hasExplicitMax) {
+    return Number.isFinite(u.contextMax) && u.contextMax > 0 ? u.contextMax : null;
+  }
+  const model = typeof u.model === "string" && u.model.trim() ? u.model.trim() : null;
+  return model ? modelContextWindow(model) : null;
+}
 /** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
 export function modelRowByKey(key) {
   const r = modelRows().find((x) => x.key === key);

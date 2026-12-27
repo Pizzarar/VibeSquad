@@ -24,7 +24,7 @@ import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
 import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, modelContextWindow, quotaMatcherFamilies } from "../provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies, resolveUsageContextMax } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
@@ -206,11 +206,7 @@ const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 function usageFields(u) {
   if (!u || !Number.isFinite(u.contextTokens)) return {};
   const model = typeof u.model === "string" && u.model.trim() ? u.model.trim() : null;
-  const hasExplicitMax = u.contextMax !== undefined && u.contextMax !== null;
-  // Explicit max (including untagged legacy log events) wins; omitted max falls back to the registry default for this reading's model only.
-  const contextMax = hasExplicitMax
-    ? (Number.isFinite(u.contextMax) && u.contextMax > 0 ? u.contextMax : null)
-    : (model ? modelContextWindow(model) : null);
+  const contextMax = resolveUsageContextMax(u);
   const lastUsage = {
     contextWindowUsedTokens: u.contextTokens,
     ...(contextMax !== null ? { contextWindowMaxTokens: contextMax } : {}),

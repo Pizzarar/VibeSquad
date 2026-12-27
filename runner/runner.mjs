@@ -27,7 +27,7 @@ import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { liveQuotaUsage } from '../server/limits-read.mjs';
 import { normalizeProviderFamily, quotaWindowCaps } from '../server/provider-failover.mjs';
-import { customProviders, poolOfKey, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, splitThinkingSuffix } from '../server/provider-registry.mjs';
+import { customProviders, poolOfKey, PROVIDERS, providerOfRouteName, providerUsesThinkingSuffixes, resolveUsageContextMax, splitThinkingSuffix } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -783,9 +783,18 @@ export function providerFamily(provider) {
   return PROVIDERS[providerOfRouteName(String(id))]?.family ?? 'other';
 }
 
+// Project raw folded usage through the shared context-window resolver so runner and roster agree without baking registry defaults into fold-index.json.
+function projectUsage(u) {
+  if (!u || typeof u !== 'object') return u;
+  const contextMax = resolveUsageContextMax(u);
+  if (contextMax !== null) return u.contextMax === contextMax ? u : { ...u, contextMax };
+  // Preserve explicit non-positive contextMax (e.g. 0) so HTTP toAgent() stays suppressed instead of falling back.
+  return u;
+}
+
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: st.usage, lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.

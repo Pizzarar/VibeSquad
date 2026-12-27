@@ -283,6 +283,34 @@ test("Bug882 M2: Gemini Neon usage event without contextMax projects registry de
   assert.equal(suppressed.lastUsage.contextWindowMaxTokens, undefined);
 });
 
+test("Bug887 H1: runner and roster folds share resolveUsageContextMax for Gemini Neon without contextMax and when suppressed", () => {
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({ dir, adapters: { "antigravity-cli": {} }, parkGraceMs: 60_000 });
+  const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+  runner.store.append(id, "usage", { model: "gemini-4-neon", contextTokens: 50_000, inputTokens: 49_000, outputTokens: 1_000 });
+  const stRunner = runner.status(id, { scan: true });
+  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  const fromRoster = rosterAgent(id, stRoster.created.model, stRoster, "antigravity-cli");
+  const fromRunnerHttp = toAgent(stRunner);
+
+  assert.equal(stRunner.usage.model, "gemini-4-neon");
+  assert.equal(stRunner.usage.contextTokens, 50_000);
+  assert.equal(stRunner.usage.contextMax, 1_048_576);
+  assert.equal(fromRoster.lastUsage.contextWindowMaxTokens, 1_048_576);
+  assert.equal(fromRunnerHttp.lastUsage.contextWindowMaxTokens, 1_048_576);
+
+  // Explicit non-positive max suppresses registry fallback across runner HTTP and roster projections alike.
+  runner.store.append(id, "usage", { model: "gemini-4-neon", contextTokens: 50_000, contextMax: 0 });
+  const supRunner = runner.status(id, { scan: true });
+  const supRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(supRunner.usage.contextMax, 0);
+  assert.equal(toAgent(supRunner).lastUsage.contextWindowMaxTokens, undefined);
+  assert.equal(rosterAgent(id, supRoster.created.model, supRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
+  runner.shutdown?.();
+});
+
 test("Bug882 M3: ACP busy model change keeps live used token readings", async () => {
   let releasePrompt = null;
   let promptChild = null;
