@@ -4,8 +4,8 @@ import { getDeviceRole, getLocalReadOnly, useDeviceRole, useLocalReadOnly } from
 import { useSkin } from "./useSkin";
 import { openBriefEditor } from "./pinActions";
 import {
-  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, plainCapLabel, plainPromiseTerms, plainStateLabel, promiseDirection, promiseTerms, revisionDiff, APPLY_DELAY_MS,
-  type ApplyItem, type ApplyProposal,
+  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, plainCapLabel, plainPromiseTerms, plainStateLabel, promiseDirection, promiseTerms, readOnlyCancelReason, revisionDiff, APPLY_DELAY_MS,
+  type ApplyItem, type ApplyProposal, type ApplyState,
 } from "./proposalApplyLogic";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -19,13 +19,24 @@ const post = <T,>(path: string, body: object) =>
 
 export type ApplyPhase = "idle" | "waiting" | "sending" | "done" | "error";
 
+export type PhoneApprovalActivity = {
+  key: string;
+  label: string;
+  state: ApplyState;
+  phase: "sliding" | "waiting";
+  revision?: number;
+  authorizedRevision?: number;
+};
+
 type PhoneApproval = {
   undoHost: HTMLElement | null;
-  renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => ReactNode;
+  renderConfirm: (label: string, onApply: () => void, onCancel: () => void, onSlideActiveChange?: (active: boolean) => void) => ReactNode;
   /** Optional lifecycle signal so a phone host can keep the card mounted while its Undo countdown or request is active. */
   onBusyChange?: (active: boolean) => void;
   /** Optional error notice when a backgrounded approval fails while the card is hidden. */
   onSendError?: (label: string, error: string) => void;
+  /** Optional pre-send activity signal (slide-to-confirm or Undo countdown) so a phone host can explain read-only cancellation if the card unmounts. */
+  onActivityChange?: (activity: PhoneApprovalActivity | null, key: string) => void;
 };
 
 export const PhoneProposalApprovalContext = createContext<PhoneApproval | null>(null);
@@ -48,6 +59,8 @@ function ApplyError({ plain, failure, error }: { plain: boolean; failure: ApplyF
 export type ProposalApplyViewProps = {
   item: ApplyItem;
   owner: boolean;
+  /** True when the viewer's device is read-only (as opposed to a non-owner role such as bug-tester). */
+  readOnly?: boolean;
   phase?: ApplyPhase;
   remainingSec?: number;
   error?: string;
@@ -66,6 +79,7 @@ export type ProposalApplyViewProps = {
   onReview?: () => void;
   onOpen?: () => void;
   onNotNow?: () => void;
+  onSlideActiveChange?: (active: boolean) => void;
 };
 
 const FIELD_LABEL: Record<string, string> = {
@@ -87,12 +101,12 @@ const shortSha = (value: string) => (/^[0-9a-f]{10,64}$/i.test(value.trim()) ? v
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
-  const { item, owner, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false, cancelledByReadOnly = false } = props;
+  const { item, owner, readOnly = false, phase = "idle", remainingSec = 0, error, failure = "apply", reviewed, phoneApproval, plain = false, cancelledByReadOnly = false } = props;
   const { proposal, authorizationState: state } = item;
   const laneNote = plain ? "" : laneMismatchNote(props.callerLane, item);
   const stale = isStaleReview(reviewed, proposal);
   const controls = applyControls({
-    owner, status: proposal.status, state, hasPromise: !!proposal.promise, needsReview: stale, plain,
+    owner, status: proposal.status, state, hasPromise: !!proposal.promise, needsReview: stale, readOnly, plain,
   });
   const caps = capsText(proposal.promise, plain);
   const direction = promiseDirection(proposal.promise);
@@ -172,21 +186,11 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       )}
       {cancelledByReadOnly
         ? <p role="status" className="proposal-apply-reason" data-testid="proposal-apply-reason">{
-            state === "authorized"
-              ? plainWords
-                ? "Read-only turned on. This change was already approved."
-                : "Read-only turned on. This revision was already authorized."
-              : state === "stale"
-                ? plainWords
-                  ? "Read-only turned on. This change was not approved; the earlier approval covers only the previous version."
-                  : proposal.buildAuthorization?.revision !== undefined && proposal.buildAuthorization.revision !== proposal.revision
-                    ? `Read-only turned on. This revision was not approved; r${proposal.buildAuthorization.revision} is still authorized.`
-                    : "Read-only turned on. This revision was not approved; an earlier version is still authorized."
-                : state === "revoked"
-                  ? plainWords
-                    ? "Read-only turned on. The earlier approval was taken back; this change was not approved."
-                    : "Read-only turned on. Authorization was revoked; nothing is authorized."
-                  : "Read-only turned on. Nothing was approved."
+            readOnlyCancelReason(state, {
+              plainWords,
+              revision: proposal.revision,
+              authorizedRevision: proposal.buildAuthorization?.revision,
+            })
           }</p>
         : controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
       {owner && waiting && !toastHost && undoStatus}
@@ -204,7 +208,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
               {phoneConfirm && props.onApply && props.onNotNow && (
                 <div key={`${proposal.id}:${proposal.revision}:${proposal.targetSha ?? ""}`} tabIndex={-1} data-testid="proposal-apply-btn"
                   className="shell-v2-phone-approval" title={`${proposal.id} r${proposal.revision}`}>
-                  {phoneApproval.renderConfirm(phoneTitle, props.onApply, props.onNotNow)}
+                  {phoneApproval.renderConfirm(phoneTitle, props.onApply, props.onNotNow, props.onSlideActiveChange)}
                 </div>
               )}
               {!phoneApproval && controls.apply && <button type="button" className={main} data-testid="proposal-apply-btn" disabled={busy || cut}
@@ -230,7 +234,8 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 }) {
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
-  const owner = role === "owner" && !readOnly;
+  const isReadOnly = readOnly || role === "read-only";
+  const owner = role === "owner" && !isReadOnly;
   const canAuthorizeNow = () => getDeviceRole() === "owner" && !getLocalReadOnly();
   const phoneApproval = useContext(PhoneProposalApprovalContext);
   const plain = useSkin();
@@ -244,6 +249,11 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   const [cancelledByReadOnly, setCancelledByReadOnly] = useState(false);
   const win = useRef<ReturnType<typeof createApplyWindow>>(undefined);
   const latest = useRef(createLatest());
+  const slidingRef = useRef(false);
+  const activityKey = `${teamId}:${proposalId}`;
+  const onActivityChange = phoneApproval?.onActivityChange;
+  const onActivityChangeRef = useRef(onActivityChange);
+  onActivityChangeRef.current = onActivityChange;
 
   /** Latest-wins: a response from an older request or a previous proposal never touches the card. */
   const load = useCallback(async (): Promise<ApplyItem | undefined> => {
@@ -259,21 +269,23 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
 
   useEffect(() => {
     let live = true;
+    slidingRef.current = false;
     setError(""); setItem(undefined); setReviewed(undefined); setPhase("idle"); setDismissed(false); setCancelledByReadOnly(false);
     load().then((v) => { if (live && v) setReviewed(v.proposal); },
       (e: Error) => { if (live) { setPhase("error"); setError(e.message); } });
-    return () => { live = false; latest.current.invalidate(); win.current?.dispose(); };
-  }, [load]);
+    return () => { live = false; slidingRef.current = false; latest.current.invalidate(); win.current?.dispose(); onActivityChangeRef.current?.(null, activityKey); };
+  }, [load, activityKey]);
 
   useEffect(() => {
-    if (!owner && win.current?.active) {
-      win.current.dispose();
+    if (!owner && (win.current?.active || slidingRef.current)) {
+      slidingRef.current = false;
+      win.current?.dispose();
       setPhase("idle");
-      if (readOnly || role === "read-only") setCancelledByReadOnly(true);
+      if (isReadOnly) setCancelledByReadOnly(true);
     } else if (owner) {
       setCancelledByReadOnly(false);
     }
-  }, [owner, readOnly, role]);
+  }, [owner, isReadOnly]);
 
   const busy = phase === "waiting" || phase === "sending";
   const onBusyChange = phoneApproval?.onBusyChange;
@@ -282,6 +294,37 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     onBusyChange(true);
     return () => onBusyChange(false);
   }, [onBusyChange, busy]);
+
+  const activityFor = useCallback((activityPhase: PhoneApprovalActivity["phase"], target: ApplyItem): PhoneApprovalActivity => {
+    const title = target.proposal.title?.trim();
+    return {
+      key: activityKey,
+      label: title ? `“${title}”` : "this proposal",
+      state: target.authorizationState,
+      phase: activityPhase,
+      revision: target.proposal.revision,
+      authorizedRevision: target.proposal.buildAuthorization?.revision,
+    };
+  }, [activityKey]);
+
+  useEffect(() => {
+    if (!onActivityChangeRef.current || phase !== "waiting" || !item) return;
+    onActivityChangeRef.current(activityFor("waiting", item), activityKey);
+    return () => {
+      if (!slidingRef.current) onActivityChangeRef.current?.(null, activityKey);
+    };
+  }, [activityKey, activityFor, phase, item]);
+
+  const onSlideActiveChange = useCallback((active: boolean) => {
+    if (active) {
+      slidingRef.current = true;
+      if (item) onActivityChangeRef.current?.(activityFor("sliding", item), activityKey);
+      return;
+    }
+    if (getLocalReadOnly() || getDeviceRole() === "read-only") return;
+    slidingRef.current = false;
+    if (phase !== "waiting") onActivityChangeRef.current?.(null, activityKey);
+  }, [item, activityFor, activityKey, phase]);
 
   const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
   useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
@@ -292,7 +335,14 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   </section>;
 
   const apply = () => {
-    if (!canAuthorizeNow() || phase === "sending" || win.current?.active) return;
+    if (!canAuthorizeNow()) {
+      if (getLocalReadOnly() || getDeviceRole() === "read-only") {
+        slidingRef.current = false;
+        setCancelledByReadOnly(true);
+      }
+      return;
+    }
+    if (phase === "sending" || win.current?.active) return;
     setFailure("apply");
     setCancelledByReadOnly(false);
     const req = buildAuthorizeRequest(item, reviewed, teamId);
@@ -308,6 +358,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
           blockedByReadOnly = getLocalReadOnly() || getDeviceRole() === "read-only";
           return;
         }
+        onActivityChangeRef.current?.(null, activityKey);
         setPhase("sending");
         // Bound to the revision the owner reviewed; the server rejects it if the file moved on.
         await post(req.path, req.body);
@@ -325,7 +376,10 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
       },
     });
     setError("");
-    if (win.current.start()) setPhase("waiting");
+    if (win.current.start()) {
+      setPhase("waiting");
+      onActivityChangeRef.current?.(activityFor("waiting", item), activityKey);
+    }
   };
   const revoke = async () => {
     if (!canAuthorizeNow() || phase === "sending") return;
@@ -339,12 +393,13 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     try { await load(); } catch { /* revoked; the view refreshes on next load */ }
   };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} failure={failure} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain} cancelledByReadOnly={cancelledByReadOnly}
+    <ProposalApplyView item={item} owner={owner} readOnly={isReadOnly} phase={phase} remainingSec={remaining} error={error} failure={failure} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval} plain={plain} cancelledByReadOnly={cancelledByReadOnly}
       onApply={apply}
       onUndo={() => { if (win.current?.undo()) { setPhase("idle"); setCancelledByReadOnly(false); } }}
       onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); setCancelledByReadOnly(false); }}
       onRevoke={revoke}
       onOpen={() => openBriefEditor({ squadId: teamId, laneId: item.laneId, initialView: "all" })}
-      onNotNow={() => { setDismissed(true); onDismiss?.(); }} />
+      onNotNow={() => { setDismissed(true); onDismiss?.(); }}
+      onSlideActiveChange={onSlideActiveChange} />
   );
 }
