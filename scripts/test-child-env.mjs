@@ -127,6 +127,7 @@ export function checkTestTmp(dir = os.tmpdir(), { minFreeBytes = TEST_TMP_MIN_FR
  * Returns null if a caller already supplied a valid NODE_COMPILE_CACHE outside ~/.vibesquad.
  */
 export function sharedCompileCacheDir(env = process.env, { platform = process.platform, home = realHomeDir(), current = tmpdirOf(env, platform) } = {}) {
+  if (env.NODE_DISABLE_COMPILE_CACHE) return null; // caller turned the cache off: leave it off
   const existing = env.NODE_COMPILE_CACHE && String(env.NODE_COMPILE_CACHE).trim();
   if (existing && !insideRealVibesquad(existing, home)) return null;
   const ov = testTmpdirOverride(env, { home });
