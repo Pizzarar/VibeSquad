@@ -15,6 +15,7 @@ import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH
 import {
   buildChangesPacketWithBaseline,
   buildFallbackChanges,
+  buildPriorV2PacketVariants,
   cardProposalFingerprint,
   ChangesError,
   effectiveRoomImagesKey,
@@ -534,9 +535,8 @@ export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
-  const roomSourceRevision = room => {
+  const hashV2Revision = (room, packetText, baselineParts) => {
     const latest = latestCompletedRound(room);
-    const { packetText, baselineParts } = buildChangesPacketWithBaseline(room);
     const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
       .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
       .map(d => [d.id ?? "", d.name ?? "", d.text]);
@@ -558,6 +558,13 @@ export function createConferenceRoom(opts = {}) {
     ]);
     return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
   };
+  const roomSourceRevision = room => {
+    const { packetText, baselineParts } = buildChangesPacketWithBaseline(room);
+    return hashV2Revision(room, packetText, baselineParts);
+  };
+  const priorV2RoomSourceRevisions = room => (
+    buildPriorV2PacketVariants(room).map(({ packetText, baselineParts }) => hashV2Revision(room, packetText, baselineParts))
+  );
   const legacyRoomSourceRevisions = room => {
     const latest = latestCompletedRound(room);
     const slateHash = hashSlate(room?.slate ?? "").slice(0, 12);
@@ -603,23 +610,30 @@ export function createConferenceRoom(opts = {}) {
   const matchesRoomSourceRevision = (savedRevision, room, currentRev = roomSourceRevision(room)) => {
     if (typeof savedRevision !== "string" || !savedRevision) return false;
     if (savedRevision === currentRev) return true;
-    if (savedRevision.startsWith("v2:")) return false;
+    if (savedRevision.startsWith("v2:stale-legacy:")) return false;
+    if (savedRevision.startsWith("v2:")) return priorV2RoomSourceRevisions(room).includes(savedRevision);
     return legacyRoomSourceRevisions(room).includes(savedRevision);
   };
   const savedSourceRoundId = changes => (
     changes?.sourceRoundId !== undefined ? changes.sourceRoundId : (changes?.roundId ?? null)
   );
-  // Pin a valid legacy 5-part or 6-part sourceRevision to the exact pre-edit v2 hash so
-  // subsequent mutations that only affect v2 fields (title, Slate indentation, doc delimiters,
-  // image names, seat legend) cannot continue matching the lossy legacy key. Retire any
-  // already-stale legacy revision to a permanent non-matching v2 sentinel while keeping
-  // room.changes (cards, marks, notes) intact for history so a later edit matching the old
-  // trimmed legacy key can never resurrect stale cards.
+  // Pin a valid legacy 5-part, 6-part, or exact prior v2 sourceRevision (pre-3090de571 / pre-M2)
+  // to the current v2 hash so unchanged rooms preserve their marks and notes while subsequent
+  // mutations invalidate strictly. Retire any already-stale non-v2 legacy revision to a permanent
+  // non-matching v2 sentinel while keeping room.changes intact for history.
   const upgradeLegacyChangesRevision = room => {
     const saved = room?.changes?.sourceRevision;
-    if (typeof saved !== "string" || !saved || saved.startsWith("v2:")) return false;
+    if (typeof saved !== "string" || !saved || saved.startsWith("v2:stale-legacy:")) return false;
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     const currentRev = roomSourceRevision(room);
+    if (saved.startsWith("v2:")) {
+      if (saved === currentRev) return false;
+      if (savedSourceRoundId(room.changes) === currentRoundId && priorV2RoomSourceRevisions(room).includes(saved)) {
+        room.changes.sourceRevision = currentRev;
+        return true;
+      }
+      return false;
+    }
     if (savedSourceRoundId(room.changes) === currentRoundId && legacyRoomSourceRevisions(room).includes(saved)) {
       room.changes.sourceRevision = currentRev;
       return true;
@@ -726,8 +740,9 @@ export function createConferenceRoom(opts = {}) {
       rooms.push(room);
       return room;
     });
-    // Eviction is the only way a room leaves, so its files go with it.
+    // Eviction is the only way a room leaves, so its files and in-flight jobs go with it.
     if (evicted) {
+      abortInFlightChanges(evicted.id);
       try { attachments.removeRoom(evicted.id); }
       catch (e) { console.warn("conference attachment cleanup failed", e); }
     }
@@ -745,9 +760,7 @@ export function createConferenceRoom(opts = {}) {
       edit(room, input, capOpts);
       return room;
     });
-    if (input.lineup !== undefined) {
-      abortInFlightChanges(id, roomSourceRevision(updated));
-    }
+    abortInFlightChanges(id, roomSourceRevision(updated));
     return updated;
   }
   async function changeDoc(id, { docId, input, remove = false }) {
@@ -773,6 +786,7 @@ export function createConferenceRoom(opts = {}) {
       checkDocsTotal(docs.reduce((sum, d) => sum + d.chars, 0));
       return current;
     });
+    abortInFlightChanges(id, roomSourceRevision(room));
     return remove ? { room } : { room, doc };
   }
 
@@ -933,8 +947,8 @@ export function createConferenceRoom(opts = {}) {
       if (roundId) controllers.delete(roundId);
       throw error;
     }
-    const done = relayFinalizer(room, seatIndex, controller);
     abortInFlightChanges(id);
+    const done = relayFinalizer(room, seatIndex, controller);
     done.catch(error => console.warn("conference retry finalizer cleanup failed", error));
     return { room, round: room.rounds.at(-1), roundId, done };
   }
@@ -1123,6 +1137,7 @@ export function createConferenceRoom(opts = {}) {
       attachments.remove(id, [image]);
       throw error;
     }
+    abortInFlightChanges(id, roomSourceRevision(room));
     // Orphan sweep. Skip it unless the fresh list is a well-formed room array holding the room just written:
     // never sweep from a missing, truncated or malformed read.
     try {
@@ -1148,6 +1163,7 @@ export function createConferenceRoom(opts = {}) {
       [image] = current.pendingImages.splice(index, 1);
       return current;
     });
+    abortInFlightChanges(id, roomSourceRevision(room));
     attachments.remove(id, [image]);
     return { room };
   }

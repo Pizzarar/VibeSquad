@@ -1416,9 +1416,49 @@ const BASELINE_HEADING_RE = /existing material|today'?s game|current state|as-is
 
 /**
  * Split markdown text into priority baseline sections (matching BASELINE_HEADING_RE)
- * and the remaining head content so baseline facts at the tail of long Slate/docs aren't clipped.
+ * and the remaining content while preserving original heading ancestry so nested
+ * subheadings under a baseline section stay grouped with it instead of being
+ * re-parented under a preceding proposal heading.
  */
 function splitBaselineSections(rawText) {
+  const sections = scanMarkdownSections(rawText);
+  if (!sections.length) return { priority: [], rest: "" };
+  const priority = [];
+  const restParts = [];
+  const stack = [];
+  for (const sec of sections) {
+    const body = trimMarkdownEdges(sec.lines.join("\n"));
+    if (!body.trim()) continue;
+    if (sec.level > 0) {
+      while (stack.length && stack.at(-1).level >= sec.level) stack.pop();
+      const parentKind = stack.at(-1)?.kind ?? "neutral";
+      let kind;
+      if (PROPOSAL_HEADING_RE.test(sec.title)) {
+        kind = "proposal";
+      } else if (BASELINE_HEADING_RE.test(sec.title) && parentKind !== "proposal") {
+        kind = "baseline";
+      } else {
+        kind = parentKind;
+      }
+      stack.push({ level: sec.level, kind });
+      if (kind === "baseline") {
+        if (parentKind === "baseline" && priority.length) {
+          priority[priority.length - 1] += `\n\n${body}`;
+        } else {
+          priority.push(body);
+        }
+      } else {
+        restParts.push(body);
+      }
+      continue;
+    }
+    restParts.push(body);
+  }
+  return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
+}
+
+/** Legacy pre-M2 heading splitter kept strictly for exact v2 sourceRevision migration. */
+function splitBaselineSectionsLegacy(rawText) {
   const sections = scanMarkdownSections(rawText);
   if (!sections.length) return { priority: [], rest: "" };
   const priority = [];
@@ -1448,11 +1488,8 @@ function splitBaselineSections(rawText) {
   return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
 }
 
-/**
- * Build both the bounded `<packet>` body (<= MAX_EXTRACTOR_PACKET_CHARS) and
- * the structured baseline-only corpus emitted into it (before flattening).
- */
-export function buildChangesPacketWithBaseline(room) {
+function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, omitSlateWhenPriorityOrDocs = false } = {}) {
+  const splitFn = legacyHeadingSplit ? splitBaselineSectionsLegacy : splitBaselineSections;
   const blocks = [];
   const priorityBaselineParts = [];
   const docBaselineParts = [];
@@ -1497,10 +1534,10 @@ export function buildChangesPacketWithBaseline(room) {
     : [];
   const docs = (room?.docs ?? []).filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim());
 
-  const slateSplit = splitBaselineSections(slate);
+  const slateSplit = splitFn(slate);
   const docSplits = docs.map(d => ({
     name: plainLine(d.name, 120) || "doc",
-    ...splitBaselineSections(d.text),
+    ...splitFn(d.text),
   }));
 
   // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
@@ -1638,16 +1675,37 @@ export function buildChangesPacketWithBaseline(room) {
   if (packetText.length > MAX_EXTRACTOR_PACKET_CHARS) {
     packetText = clipSurrogateSafe(packetText, MAX_EXTRACTOR_PACKET_CHARS);
   }
-  const baselineParts = [
-    ...priorityBaselineParts,
-    ...(emittedSlateBaseline ? [emittedSlateBaseline] : []),
-    ...docBaselineParts,
-  ];
+  const baselineParts = omitSlateWhenPriorityOrDocs && (priorityPieces.length > 0 || docs.length > 0)
+    ? [...priorityBaselineParts, ...docBaselineParts]
+    : [
+      ...priorityBaselineParts,
+      ...(emittedSlateBaseline ? [emittedSlateBaseline] : []),
+      ...docBaselineParts,
+    ];
   return {
     packetText,
     baselineParts,
     baselineCorpus: baselineParts.join("\n\n"),
   };
+}
+
+/**
+ * Build both the bounded `<packet>` body (<= MAX_EXTRACTOR_PACKET_CHARS) and
+ * the structured baseline-only corpus emitted into it (before flattening).
+ */
+export function buildChangesPacketWithBaseline(room) {
+  return buildChangesPacketWithBaselineInternal(room);
+}
+
+/**
+ * Compute exact prior v2 packet/baseline inputs (pre-3090de571 and pre-M2 heading-split)
+ * so unchanged rooms saved with those exact non-lossy v2 revisions keep their marks and notes.
+ */
+export function buildPriorV2PacketVariants(room) {
+  return [
+    buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: true }),
+    buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: false }),
+  ].map(({ packetText, baselineParts }) => ({ packetText, baselineParts }));
 }
 
 /** Build the bounded `<packet>` body strictly <= MAX_EXTRACTOR_PACKET_CHARS. */
@@ -1842,10 +1900,40 @@ export async function extractRoomChanges(room, opts = {}) {
         return buildFallbackChanges(liveRoom, "no available model for card extraction");
       }
       const localRoutes = capOpts?.localRoutes && typeof capOpts.localRoutes === "object" ? capOpts.localRoutes : LOCAL_MODEL_ROUTES;
-      const authorizedNow = authorizedBackendsForRoom(liveRoom, localRoutes);
       const seatBackend = seatAuthBackend(seat, localRoutes);
-      if (!seatBackend || !authorizedNow.has(seatBackend)) {
-        return buildFallbackChanges(liveRoom, "no available model for card extraction");
+      const beforeSend = () => {
+        if (signal.aborted) {
+          return {
+            ok: false,
+            error: timer.signal.aborted
+              ? `card extraction timed out after ${Math.round(timeoutMs / 1000)}s`
+              : "card extraction cancelled",
+          };
+        }
+        const currentLive = typeof opts.getLiveRoom === "function" ? opts.getLiveRoom() : room;
+        if (!currentLive) {
+          return { ok: false, error: "room no longer exists for card extraction" };
+        }
+        if (typeof opts.getLiveRoom === "function") {
+          const liveHasRunningRound = Array.isArray(currentLive.rounds) && currentLive.rounds.some(r => r?.status === "running");
+          if (liveHasRunningRound) {
+            return { ok: false, error: "round in progress" };
+          }
+          if (typeof opts.getSourceRevision === "function" && typeof opts.expectedRevision === "string") {
+            if (opts.getSourceRevision(currentLive) !== opts.expectedRevision) {
+              return { ok: false, error: "room changed before card extraction" };
+            }
+          }
+        }
+        const liveAuthorized = authorizedBackendsForRoom(currentLive, localRoutes);
+        if (!seatBackend || !liveAuthorized.has(seatBackend)) {
+          return { ok: false, error: "no available model for card extraction" };
+        }
+        return { ok: true };
+      };
+      const initialCheck = beforeSend();
+      if (!initialCheck.ok) {
+        return buildFallbackChanges(liveRoom, initialCheck.error);
       }
       const run = typeof opts.guestRunFor === "function" ? opts.guestRunFor(seat) : council.guestRunFor?.(seat);
       if (typeof run !== "function") {
@@ -1858,6 +1946,7 @@ export async function extractRoomChanges(room, opts = {}) {
           seat,
           timeoutMs,
           signal,
+          beforeSend,
           baseHome: opts.baseHome,
           capOpts,
           teamId: liveRoom?.squad,

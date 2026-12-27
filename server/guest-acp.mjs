@@ -80,8 +80,30 @@ function acpGuestEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+export function checkBeforeSend(beforeSend, signal) {
+  if (signal?.aborted) return { ok: false, error: "aborted" };
+  if (typeof beforeSend !== "function") return { ok: true };
+  const verdict = beforeSend();
+  if (verdict === true || verdict === undefined) return { ok: true };
+  if (verdict === false) return { ok: false, error: "aborted" };
+  if (verdict && typeof verdict === "object") {
+    if (verdict.ok === false) {
+      return { ok: false, error: typeof verdict.error === "string" && verdict.error.trim() ? verdict.error : "aborted" };
+    }
+    return { ok: true };
+  }
+  return { ok: Boolean(verdict), error: "aborted" };
+}
+
+export function beforeSendAbortError(error) {
+  const err = new Error(error || "aborted");
+  err.beforeSendAborted = true;
+  err.cancelled = true;
+  return err;
+}
+
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES, loginCheck = requireGrokLogin, classifyError } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, beforeSend, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES, loginCheck = requireGrokLogin, classifyError } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
@@ -94,6 +116,8 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
   const teardown = () => (reaping ??= reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS, treeOpts }));
   try {
     mkdirSync(cwd);
+    const preSpawn = checkBeforeSend(beforeSend, signal);
+    if (!preSpawn.ok) throw beforeSendAbortError(preSpawn.error);
     child = spawnNoShell(spec.cli ?? entry.cli, spec.args, {
       cwd, env: acpGuestEnv(env),
       ...(spawnImpl ? { resolved: { file: spec.cli ?? entry.cli, args: [] } } : {}),
@@ -235,9 +259,12 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
           await request("session/set_model", { sessionId, modelId });
         }
-        // Last step before the prompt: the latest mode known for our session (any update or reply) must still be `mode`.
+        // Last step before the prompt: the latest mode known for our session (any update or reply) must still be `mode`,
+        // and the caller's synchronous pre-send guard must still authorize dispatch.
         if (done) return;
         if (latestMode !== mode) throw new Error(`guest ACP mode is ${latestMode ?? "unknown"} before prompt, not ${mode}; prompt refused`);
+        const prePrompt = checkBeforeSend(beforeSend, signal);
+        if (!prePrompt.ok) throw beforeSendAbortError(prePrompt.error);
         // The prompt is the only open-ended wait: the hard timeout (abort) is its bound.
         const r = await request("session/prompt", { sessionId, prompt: [{ type: "text", text: String(prompt ?? "") }] }, 2_147_000_000);
         if (r?.stopReason === "cancelled") throw new Error("guest turn cancelled");

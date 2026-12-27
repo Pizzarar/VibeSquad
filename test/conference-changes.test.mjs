@@ -6,13 +6,17 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guestSeats } from "../server/council-ask.mjs";
-import { createConferenceRoom } from "../server/conference-room.mjs";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
+import { runGuestAcp } from "../server/guest-acp.mjs";
+import { CONFERENCE_ROOMS_KEEP, createConferenceRoom } from "../server/conference-room.mjs";
 import {
   buildChangesPacket,
   buildChangesPacketWithBaseline,
   buildChangesPrompt,
   buildFallbackChanges,
+  buildPriorV2PacketVariants,
   buildTodayBaselineCorpus,
   cardProposalFingerprint,
   effectiveRoomImagesKey,
@@ -5273,4 +5277,536 @@ test("Conf122 M2: adding unrelated enabled context docs keeps valid Slate quotes
     assert.equal(parsed.cards[0].todayQuote, quote, `${tc.name}: todayQuote must be preserved`);
     assert.equal(parsed.cards[1].today, "Not stated", `${tc.name}: proposal text must stay rejected`);
   }
+});
+
+test("Conf124 H1: abort in-flight extraction on doc/image/title/slate/eviction and enforce beforeSend across CLI, HTTP, and ACP", async () => {
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const makeHttpCaps = () => ({
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+      },
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+      },
+    },
+  });
+  const makeBaseRoom = () => ({
+    id: "room-conf124-h1",
+    squad: "efi",
+    title: "BeforeSend Room",
+    lineup: [
+      { provider: "claude", model: "claude-sonnet-5-5" },
+      { provider: "opencode", model: "ollama/qwen3-coder:30b" },
+    ],
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [{ id: "doc-1", name: "rules.md", enabled: true, text: "Lanterns stay lit until dawn." }],
+    rounds: [],
+  });
+  const fakeRev = r => JSON.stringify({ title: r?.title, slate: r?.slate, lineup: r?.lineup, docs: r?.docs });
+
+  // 1. HTTP transport: pause inside guest runner setup (after extractRoomChanges calls run),
+  //    then mutate room (disable doc, remove doc, evict room, remove hosted backend).
+  //    fetchImpl must NEVER be called.
+  const httpCases = [
+    { name: "disable doc", mutate: r => ({ ...r, docs: r.docs.map(d => ({ ...d, enabled: false })) }) },
+    { name: "remove doc", mutate: r => ({ ...r, docs: [] }) },
+    { name: "evict room", mutate: () => null },
+    { name: "remove hosted backend", mutate: r => ({ ...r, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] }) },
+  ];
+  for (const tc of httpCases) {
+    const initial = makeBaseRoom();
+    let liveRoom = structuredClone(initial);
+    let fetchCalls = 0;
+    let enteredRun;
+    let releaseRun;
+    const runStarted = new Promise(resolve => { enteredRun = resolve; });
+    const runPromise = extractRoomChanges(initial, {
+      capOpts: makeHttpCaps(),
+      warmGuestSeats: async () => {},
+      guestRunFor: seat => async runOpts => {
+        enteredRun();
+        await new Promise(resolve => { releaseRun = resolve; });
+        return runGuestSeat(seat, {
+          ...runOpts,
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return { ok: true, body: null };
+          },
+        });
+      },
+      getLiveRoom: () => liveRoom,
+      expectedRevision: fakeRev(initial),
+      getSourceRevision: fakeRev,
+    });
+    await runStarted;
+    liveRoom = tc.mutate(liveRoom);
+    releaseRun();
+    const res = await runPromise;
+    assert.equal(fetchCalls, 0, `HTTP fetch must never fire after: ${tc.name}`);
+    assert.equal(res.source, "fallback", `expected fallback after: ${tc.name}`);
+  }
+
+  // 2. CLI transport: mutate room inside runGuestCli's async setup (after warmGuestSeat & pre-meter check,
+  //    right before spawnNoShell). spawnImpl must NEVER be called.
+  const cliCases = [
+    { name: "disable doc", mutate: r => ({ ...r, docs: r.docs.map(d => ({ ...d, enabled: false })) }) },
+    { name: "evict room", mutate: () => null },
+    { name: "remove hosted backend", mutate: r => ({ ...r, lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }] }) },
+  ];
+  for (const tc of cliCases) {
+    const initial = makeBaseRoom();
+    let liveRoom = structuredClone(initial);
+    let spawnCalls = 0;
+    let versionCalls = 0;
+    let mutated = false;
+    const cliCaps = {
+      disabledProviders: [],
+      cappedProviders: [],
+      ignoreDiskCaps: true,
+      guestCliVersion: () => {
+        versionCalls += 1;
+        // Call 1: pickExtractorSeat/guestSeats; Call 2: runGuestSeat warmGuestSeat;
+        // Call 3: findSeat; Call 4: runGuestCli guestCliVerdictAsync (inside CLI setup).
+        if (versionCalls >= 4 && !mutated) {
+          mutated = true;
+          liveRoom = tc.mutate(structuredClone(liveRoom));
+        }
+        return "claude 1.0.0";
+      },
+      providers: {
+        claude: {
+          cli: "claude",
+          models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+          oneShotToolsOff: { ...mockToolsOff, cliVersions: ["claude 1.0.0"] },
+          oneShotGuest: { kind: "cli", args: ["--print", "{model}"], parserKind: "plain-text" },
+        },
+        opencode: {
+          models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+          oneShotToolsOff: mockToolsOff,
+          oneShotGuest: { kind: "http", path: "/api/chat", parserKind: "plain-text" },
+        },
+      },
+    };
+    const res = await extractRoomChanges(initial, {
+      capOpts: cliCaps,
+      warmGuestSeats: async () => {},
+      guestRunFor: seat => runOpts => runGuestSeat(seat, {
+        ...runOpts,
+        spawnImpl: () => {
+          spawnCalls += 1;
+          throw new Error("spawn must never be called");
+        },
+      }),
+      getLiveRoom: () => liveRoom,
+      expectedRevision: fakeRev(initial),
+      getSourceRevision: fakeRev,
+    });
+    assert.ok(versionCalls >= 4, `expected CLI setup probe to run for: ${tc.name} (got ${versionCalls})`);
+    assert.equal(spawnCalls, 0, `CLI spawn must never fire after: ${tc.name}`);
+    assert.equal(res.source, "fallback", `expected fallback after: ${tc.name}`);
+  }
+
+  // 3. ACP transport: (a) pre-spawn beforeSend blocks spawnImpl entirely;
+  //    (b) post-handshake beforeSend blocks session/prompt from ever being written to stdin.
+  const acpEntry = { cli: "grok", oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask" } };
+  let acpSpawnCalls = 0;
+  await assert.rejects(
+    () => runGuestAcp(acpEntry, "grok-sub/grok-4.7", {
+      prompt: "secret prompt",
+      loginCheck: () => {},
+      beforeSend: () => ({ ok: false, error: "room evicted" }),
+      spawnImpl: () => {
+        acpSpawnCalls += 1;
+        throw new Error("must not spawn");
+      },
+    }),
+    err => err?.beforeSendAborted === true && /room evicted/.test(err.message),
+  );
+  assert.equal(acpSpawnCalls, 0, "ACP pre-spawn beforeSend must prevent spawn");
+
+  let allowSend = true;
+  const sentMethods = [];
+  const acpPromptErr = await runGuestAcp(acpEntry, "grok-sub/grok-4.7", {
+    prompt: "must never reach provider",
+    loginCheck: () => {},
+    beforeSend: () => (allowSend ? { ok: true } : { ok: false, error: "doc disabled" }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new PassThrough();
+      child.exitCode = null;
+      child.kill = () => {
+        child.exitCode = 0;
+        child.emit("exit", 0);
+        return true;
+      };
+      let buf = "";
+      child.stdin.setEncoding("utf8");
+      child.stdin.on("data", chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          sentMethods.push(msg.method);
+          if (msg.method === "initialize") {
+            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\n");
+          } else if (msg.method === "session/new") {
+            child.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                sessionId: "sess-1",
+                modes: { availableModes: [{ id: "ask" }] },
+                models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] },
+              },
+            }) + "\n");
+          } else if (msg.method === "session/set_mode") {
+            // Mutate authorization right before session/prompt would be sent.
+            allowSend = false;
+            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { currentModeId: "ask" } }) + "\n");
+          }
+        }
+      });
+      return child;
+    },
+  }).then(() => null, err => err);
+  assert.equal(acpPromptErr?.beforeSendAborted, true, `expected beforeSendAborted error, got: ${acpPromptErr}`);
+  assert.match(acpPromptErr?.message ?? "", /doc disabled/);
+  assert.equal(sentMethods.includes("session/prompt"), false, "session/prompt must never be sent after beforeSend fails");
+
+  // 4. Conference room service: changeDoc (disable/remove), patch (title/slate),
+  //    addImage/removeImage, and room eviction abort in-flight generateChanges immediately.
+  const startPausedExtraction = async roomId => {
+    let signal = null;
+    let entered;
+    let release;
+    const started = new Promise(resolve => { entered = resolve; });
+    opts.runExtractor = async ctx => {
+      signal = ctx.signal;
+      entered();
+      await new Promise(resolve => {
+        release = resolve;
+        ctx.signal.addEventListener("abort", resolve, { once: true });
+      });
+      return JSON.stringify({ cards: [{ section: "S", title: "Stale", change: "Must not save", modelsFor: [seatA.label] }] });
+    };
+    const promise = service.generateChanges(roomId);
+    await started;
+    return { promise, getSignal: () => signal, release: () => release?.() };
+  };
+
+  const room = await service.create({
+    title: "Abort Mutations",
+    squad: "efi",
+    lineup,
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+    docs: [{ name: "notes.md", text: "Lanterns stay lit until dawn." }],
+  });
+  const docId = room.docs[0].id;
+
+  // Disable doc
+  const runDisable = await startPausedExtraction(room.id);
+  await service.changeDoc(room.id, { docId, input: { enabled: false } });
+  assert.equal(runDisable.getSignal()?.aborted, true, "disabling doc must abort in-flight extraction");
+  runDisable.release();
+  await runDisable.promise;
+
+  // Re-enable & remove doc
+  await service.changeDoc(room.id, { docId, input: { enabled: true } });
+  const runRemove = await startPausedExtraction(room.id);
+  await service.changeDoc(room.id, { docId, remove: true });
+  assert.equal(runRemove.getSignal()?.aborted, true, "removing doc must abort in-flight extraction");
+  runRemove.release();
+  await runRemove.promise;
+
+  // Patch title
+  const runTitle = await startPausedExtraction(room.id);
+  await service.patch(room.id, { title: "Renamed Room" });
+  assert.equal(runTitle.getSignal()?.aborted, true, "title patch must abort in-flight extraction");
+  runTitle.release();
+  await runTitle.promise;
+
+  // Patch slate
+  const runSlate = await startPausedExtraction(room.id);
+  await service.patch(room.id, { slate: "## Existing material\n- Camp fires burn for seven hours." });
+  assert.equal(runSlate.getSignal()?.aborted, true, "slate patch must abort in-flight extraction");
+  runSlate.release();
+  await runSlate.promise;
+
+  // Add & remove image
+  const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+  const runAddImg = await startPausedExtraction(room.id);
+  const { image } = await service.addImage(room.id, { mime: "image/png", name: "map.png", bytes: pngBytes });
+  assert.equal(runAddImg.getSignal()?.aborted, true, "addImage must abort in-flight extraction");
+  runAddImg.release();
+  await runAddImg.promise;
+
+  const runRmImg = await startPausedExtraction(room.id);
+  await service.removeImage(room.id, image.id);
+  assert.equal(runRmImg.getSignal()?.aborted, true, "removeImage must abort in-flight extraction");
+  runRmImg.release();
+  await runRmImg.promise;
+
+  assert.equal(stored().find(r => r.id === room.id).changes, undefined, "none of the aborted extractions may persist");
+
+  // Room eviction at CONFERENCE_ROOMS_KEEP aborts the evicted room's in-flight extraction.
+  const runEvict = await startPausedExtraction(room.id);
+  for (let i = 1; i < CONFERENCE_ROOMS_KEEP; i++) {
+    await service.create({ title: `Filler ${i}`, squad: "efi", lineup, slate: "" });
+  }
+  await service.create({ title: "Evictor", squad: "efi", lineup, slate: "" });
+  assert.equal(runEvict.getSignal()?.aborted, true, "evicting room must abort its in-flight extraction");
+  runEvict.release();
+  await runEvict.promise;
+  assert.equal(stored().some(r => r.id === room.id), false, "evicted room must stay gone");
+});
+
+test("Conf124 M1: preserve marks and notes for unchanged rooms saved with prior v2 revisions while invalidating on real edits", async () => {
+  const hashV2 = (room, packetText, baselineParts) => {
+    const latest = latestCompletedRound(room);
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => [d.id ?? "", d.name ?? "", d.text]);
+    const contributingReplies = latest && Array.isArray(latest.replies)
+      ? latest.replies
+        .filter(isContributingReply)
+        .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text])
+      : [];
+    const payload = JSON.stringify([
+      latest?.roundId ?? null,
+      packetText,
+      baselineParts,
+      effectiveRoomTitle(room),
+      effectiveSeatLegendKey(room),
+      effectiveRoomImagesKey(room),
+      typeof room?.slate === "string" ? room.slate : "",
+      activeDocs,
+      contributingReplies,
+    ]);
+    return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
+  };
+
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const cases = [
+    {
+      name: "slate + enabled doc (pre-3090de571 omitted slate from baselineParts)",
+      slate: "## Camp rules\n- Camp fires burn for six hours.\n\n## Proposed changes\n- Extend to eight hours.",
+      docs: [{ name: "unrelated.md", text: "Trading posts open at sunrise." }],
+    },
+    {
+      name: "proposals before existing material with subsection (pre-3090de571 and pre-M2)",
+      slate: [
+        "## Proposals",
+        "- Extend camp fires to eight hours.",
+        "",
+        "## Existing material",
+        "- Camp fires burn for six hours.",
+        "",
+        "### Sub-section",
+        "- Lanterns need oil every evening.",
+      ].join("\n"),
+      docs: [],
+    },
+  ];
+
+  for (const tc of cases) {
+    const room = await service.create({
+      title: `Migrate ${tc.name}`,
+      squad: "efi",
+      lineup,
+      slate: tc.slate,
+      docs: tc.docs,
+    });
+    const current = buildChangesPacketWithBaseline(room);
+    const currentRev = hashV2(room, current.packetText, current.baselineParts);
+    const [pre3090, preM2] = buildPriorV2PacketVariants(room);
+    const priorRevs = [
+      hashV2(room, pre3090.packetText, pre3090.baselineParts),
+      hashV2(room, preM2.packetText, preM2.baselineParts),
+    ];
+    assert.ok(priorRevs.some(r => r !== currentRev), `${tc.name}: expected at least one distinct prior v2 revision`);
+
+    for (const savedRev of new Set(priorRevs)) {
+      const card = {
+        id: "camp-fire-001",
+        section: "Camp",
+        title: "Fire duration",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend to eight hours.",
+        why: "Longer night coverage",
+        size: "S",
+        modelsFor: [seatA.label],
+        modelsAgainst: [],
+        split: false,
+        picture: { kind: "swap", before: "Camp fires burn for six hours.", after: "Eight hours" },
+      };
+      card.fingerprint = cardProposalFingerprint(card);
+
+      const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+      const target = disk.rooms.find(r => r.id === room.id);
+      target.changes = {
+        roundId: null,
+        sourceRoundId: null,
+        sourceRevision: savedRev,
+        generatedAt: "2026-12-27T11:00:00.000Z",
+        source: "model",
+        final: true,
+        cards: [card],
+        questions: [],
+        marks: {
+          cards: { [card.id]: { mark: "keep", note: "Saved card note", fingerprint: card.fingerprint } },
+          questions: {},
+          roomNote: "Saved owner room note",
+        },
+      };
+      writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+      const fetched = await call("GET", `rooms/${room.id}/changes`);
+      assert.equal(fetched.status, 200);
+      assert.equal(fetched.changes.final, true, `${tc.name} (${savedRev}): must remain final`);
+      assert.equal(Boolean(fetched.needsGenerate), false, `${tc.name} (${savedRev}): must not require regenerate`);
+      assert.equal(fetched.changes.sourceRevision, currentRev, `${tc.name} (${savedRev}): must upgrade to current v2 revision`);
+      assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+      assert.equal(fetched.changes.marks.cards[card.id]?.note, "Saved card note");
+      assert.equal(fetched.changes.marks.roomNote, "Saved owner room note");
+    }
+
+    // Real source edit still invalidates immediately.
+    await service.patch(room.id, { slate: `${tc.slate}\n- Extra line edited.` });
+    const afterEdit = await call("GET", `rooms/${room.id}/changes`);
+    assert.equal(afterEdit.changes.final, false, `${tc.name}: real edit must invalidate migrated revision`);
+    assert.equal(afterEdit.needsGenerate, true, `${tc.name}: real edit must set needsGenerate=true`);
+  }
+});
+
+test("Conf124 M2: preserve heading ancestry so nested baseline subsections stay valid and proposal subsections stay rejected", () => {
+  const room = {
+    title: "Heading Ancestry Preservation",
+    lineup,
+    slate: [
+      "## Proposals",
+      "- Move camp lantern duty to dawn.",
+      "",
+      "### Proposal details",
+      "- Reduce lantern oil ration by half.",
+      "",
+      "## Existing material",
+      "- Camp fires burn for six hours.",
+      "",
+      "### Sub-section",
+      "- Lanterns require oil refills every evening.",
+      "",
+      "#### Deeper nested note",
+      "- Backup wick kits are stored under the bunk.",
+      "",
+      "### Proposed tweaks inside baseline",
+      "- Double the wick kit allocation.",
+      "",
+      "### Tent lighting",
+      "- One lantern hangs beside each tent door.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  for (const validQuote of [
+    "Camp fires burn for six hours.",
+    "Lanterns require oil refills every evening.",
+    "Backup wick kits are stored under the bunk.",
+    "One lantern hangs beside each tent door.",
+  ]) {
+    assert.ok(packetWithBaseline.packetText.includes(validQuote), `packet must include: ${validQuote}`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(validQuote), `baselineCorpus must include: ${validQuote}`);
+  }
+  for (const proposalQuote of [
+    "Move camp lantern duty to dawn.",
+    "Reduce lantern oil ration by half.",
+    "Double the wick kit allocation.",
+  ]) {
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalQuote), `baselineCorpus must exclude: ${proposalQuote}`);
+  }
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Top baseline",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Extend to eight hours.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Nested subsection under Existing material",
+        today: "Lanterns require oil refills every evening.",
+        todayQuote: "Lanterns require oil refills every evening.",
+        change: "Switch to solar lanterns.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Deeper nested note under Existing material",
+        today: "Backup wick kits are stored under the bunk.",
+        todayQuote: "Backup wick kits are stored under the bunk.",
+        change: "Move kits to supply crate.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Sibling baseline after nested proposal",
+        today: "One lantern hangs beside each tent door.",
+        todayQuote: "One lantern hangs beside each tent door.",
+        change: "Add a second lantern per tent.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Preceding proposal rejected",
+        today: "Move camp lantern duty to dawn.",
+        todayQuote: "Move camp lantern duty to dawn.",
+        change: "Move duty to dawn.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Subheading under preceding proposal rejected",
+        today: "Reduce lantern oil ration by half.",
+        todayQuote: "Reduce lantern oil ration by half.",
+        change: "Cut oil ration.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Nested proposal inside Existing material rejected",
+        today: "Double the wick kit allocation.",
+        todayQuote: "Double the wick kit allocation.",
+        change: "Double wick kits.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, "Camp fires burn for six hours.");
+  assert.equal(parsed.cards[1].today, "Lanterns require oil refills every evening.");
+  assert.equal(parsed.cards[2].today, "Backup wick kits are stored under the bunk.");
+  assert.equal(parsed.cards[3].today, "One lantern hangs beside each tent door.");
+  assert.equal(parsed.cards[4].today, "Not stated");
+  assert.equal(parsed.cards[5].today, "Not stated");
+  assert.equal(parsed.cards[6].today, "Not stated");
 });
