@@ -537,45 +537,6 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
 
 const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions|recommendations|plan|next steps/i;
 
-function parsePacketBlocks(packetText) {
-  const text = String(packetText ?? "").replace(/\r\n?/g, "\n");
-  const lines = text.split("\n");
-  const baseline = [];
-  const docs = [];
-  const slate = [];
-  let bucket = null;
-  let sawHeader = false;
-  for (const line of lines) {
-    if (/^Room title:/i.test(line) || /^Lineup legend\b/i.test(line) || /^Room images\b/i.test(line) || /^Completed round replies\b/i.test(line)) {
-      bucket = null;
-      sawHeader = true;
-      continue;
-    }
-    if (/^Baseline context\b/i.test(line)) {
-      bucket = baseline;
-      sawHeader = true;
-      continue;
-    }
-    if (/^Attached docs\b/i.test(line)) {
-      bucket = docs;
-      sawHeader = true;
-      continue;
-    }
-    if (/^Slate:\s*$/i.test(line)) {
-      bucket = slate;
-      sawHeader = true;
-      continue;
-    }
-    if (bucket) bucket.push(line);
-  }
-  return {
-    sawHeader,
-    baseline: baseline.join("\n").trim(),
-    docs: docs.join("\n").trim(),
-    slate: slate.join("\n").trim(),
-  };
-}
-
 function stripProposalSlateSections(rawSlate) {
   const cleaned = council.stripFrameTags(String(rawSlate ?? "")).replace(/\r\n?/g, "\n").trim();
   if (!cleaned) return "";
@@ -603,62 +564,39 @@ function stripProposalSlateSections(rawSlate) {
   return kept.join("\n").trim();
 }
 
-function stripProposalDocSections(rawDocs) {
-  const text = String(rawDocs ?? "").replace(/\r\n?/g, "\n").trim();
-  if (!text) return "";
-  const lines = text.split("\n");
-  const docs = [];
-  let current = { label: "", lines: [] };
-  for (const line of lines) {
-    if (/^\[Doc:[^\]]*\]\s*$/i.test(line)) {
-      if (current.label || current.lines.length) docs.push(current);
-      current = { label: line, lines: [] };
-    } else {
-      current.lines.push(line);
-    }
+function hasStructuredSourceContent(room) {
+  if (!room || typeof room !== "object") return false;
+  if (typeof room.slate === "string" && room.slate.trim()) return true;
+  if (Array.isArray(room.docs) && room.docs.some(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())) {
+    return true;
   }
-  if (current.label || current.lines.length) docs.push(current);
-  const kept = [];
-  for (const doc of docs) {
-    const cleaned = stripProposalSlateSections(doc.lines.join("\n"));
-    if (!cleaned) continue;
-    kept.push(doc.label ? `${doc.label}\n${cleaned}` : cleaned);
-  }
-  return kept.join("\n\n").trim();
+  const completed = latestCompletedRound(room);
+  return Boolean(completed && completed.replies.some(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim()));
 }
 
 /**
  * Build the baseline-only corpus eligible to ground `Today` quotes.
- * Uses only Baseline context sections and enabled Attached docs (with proposal
- * sections stripped per doc) from the packet; if neither is present, falls back
- * to non-proposal Slate text only.
+ * Always derives from structured source blocks via `buildChangesPacketWithBaseline(room)`
+ * so flattened packet markers inside replies or proposal sections can never spoof baseline text.
  */
-export function buildTodayBaselineCorpus(room = {}, packetText = null) {
-  const sourcePacket = packetText ?? buildChangesPacket(room);
-  const parsed = parsePacketBlocks(sourcePacket);
-  if (!parsed.sawHeader) {
-    return stripProposalSlateSections(sourcePacket);
+export function buildTodayBaselineCorpus(room = {}, packetOrBaseline = null) {
+  if (packetOrBaseline && typeof packetOrBaseline === "object" && typeof packetOrBaseline.baselineCorpus === "string") {
+    return packetOrBaseline.baselineCorpus;
   }
-  const parts = [];
-  if (parsed.baseline) parts.push(parsed.baseline);
-  if (parsed.docs) {
-    const filteredDocs = stripProposalDocSections(parsed.docs);
-    if (filteredDocs) parts.push(filteredDocs);
+  if (hasStructuredSourceContent(room)) {
+    return buildChangesPacketWithBaseline(room).baselineCorpus;
   }
-  if (parts.length > 0) {
-    return parts.join("\n\n");
+  if (typeof packetOrBaseline === "string") {
+    return stripProposalSlateSections(packetOrBaseline);
   }
-  if (parsed.slate) {
-    return stripProposalSlateSections(parsed.slate);
-  }
-  return "";
+  return buildChangesPacketWithBaseline(room).baselineCorpus;
 }
 
 /**
  * Strictly parse and validate a model-returned JSON payload for conference change cards.
  * Throws an Error when JSON is invalid, not an object, missing `cards`, or yields zero valid cards.
  */
-export function validateChangesPayload(raw, room = {}, packetText = null) {
+export function validateChangesPayload(raw, room = {}, packetOrBaseline = null) {
   let parsed;
   if (typeof raw === "string") {
     const body = stripOptionalJsonFence(raw);
@@ -680,7 +618,7 @@ export function validateChangesPayload(raw, room = {}, packetText = null) {
   }
 
   const validImageIds = collectRoomImageIds(room);
-  const baselineNorm = normPacketForQuotes(buildTodayBaselineCorpus(room, packetText), MAX_EXTRACTOR_PACKET_CHARS);
+  const baselineNorm = normPacketForQuotes(buildTodayBaselineCorpus(room, packetOrBaseline), MAX_EXTRACTOR_PACKET_CHARS);
   const usedCardIds = new Set();
   const rawIdToCardId = new Map();
   const cards = [];
@@ -1216,9 +1154,15 @@ function splitBaselineSections(rawText) {
   return { priority, rest: restParts.join("\n\n").trim() };
 }
 
-/** Build the bounded `<packet>` body strictly <= MAX_EXTRACTOR_PACKET_CHARS. */
-export function buildChangesPacket(room) {
+/**
+ * Build both the bounded `<packet>` body (<= MAX_EXTRACTOR_PACKET_CHARS) and
+ * the structured baseline-only corpus emitted into it (before flattening).
+ */
+export function buildChangesPacketWithBaseline(room) {
   const blocks = [];
+  const priorityBaselineParts = [];
+  const docBaselineParts = [];
+  let emittedSlateBaseline = "";
   let remaining = MAX_EXTRACTOR_PACKET_CHARS;
   const pushBlock = (text, priority = false) => {
     const clean = String(text ?? "").trim();
@@ -1278,6 +1222,7 @@ export function buildChangesPacket(room) {
     const availForPriority = Math.max(0, remaining - 2 - header.length);
     const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
     const kept = [];
+    const keptBodies = [];
     let usedInPriority = 0;
     for (const piece of priorityPieces) {
       const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
@@ -1286,10 +1231,11 @@ export function buildChangesPacket(room) {
       if (!body) continue;
       const entry = `${piece.label}\n${body}`;
       kept.push(entry);
+      keptBodies.push(body);
       usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
     }
-    if (kept.length) {
-      pushBlock(header + kept.join("\n\n"), true);
+    if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
+      priorityBaselineParts.push(...keptBodies);
     }
   }
 
@@ -1338,7 +1284,9 @@ export function buildChangesPacket(room) {
   const slateBudget = allocated.get("slate") ?? 0;
   if (slateRest && slateBudget > slateHeader.length) {
     const body = clipForPrompt(slateRest, slateBudget - slateHeader.length);
-    if (body) pushBlock(slateHeader + body);
+    if (body && pushBlock(slateHeader + body)) {
+      emittedSlateBaseline = stripProposalSlateSections(body);
+    }
   }
 
   const docsBudget = allocated.get("docs") ?? 0;
@@ -1346,6 +1294,7 @@ export function buildChangesPacket(room) {
     const header = "Attached docs (excerpts):\n";
     let docRem = docsBudget - header.length;
     const docLines = [];
+    const docBaselineBodies = [];
     for (let i = 0; i < docRests.length; i++) {
       const d = docRests[i];
       const left = docRests.length - i;
@@ -1358,9 +1307,13 @@ export function buildChangesPacket(room) {
       if (!body) continue;
       const entry = label + body;
       docLines.push(entry);
+      const cleanedDoc = stripProposalSlateSections(body);
+      if (cleanedDoc) docBaselineBodies.push(cleanedDoc);
       docRem -= entry.length + sepLen;
     }
-    if (docLines.length) pushBlock(header + docLines.join("\n\n"));
+    if (docLines.length && pushBlock(header + docLines.join("\n\n"))) {
+      docBaselineParts.push(...docBaselineBodies);
+    }
   }
 
   const replyBudget = allocated.get("replies") ?? 0;
@@ -1385,11 +1338,23 @@ export function buildChangesPacket(room) {
     if (lines.length) pushBlock(header + lines.join("\n"));
   }
 
-  let packetBody = blocks.map(b => b.text).join("\n\n");
-  if (packetBody.length > MAX_EXTRACTOR_PACKET_CHARS) {
-    packetBody = clipSurrogateSafe(packetBody, MAX_EXTRACTOR_PACKET_CHARS);
+  let packetText = blocks.map(b => b.text).join("\n\n");
+  if (packetText.length > MAX_EXTRACTOR_PACKET_CHARS) {
+    packetText = clipSurrogateSafe(packetText, MAX_EXTRACTOR_PACKET_CHARS);
   }
-  return packetBody;
+  const baselineParts = (priorityPieces.length === 0 && docs.length === 0)
+    ? (emittedSlateBaseline ? [emittedSlateBaseline] : [])
+    : [...priorityBaselineParts, ...docBaselineParts];
+  return {
+    packetText,
+    baselineParts,
+    baselineCorpus: baselineParts.join("\n\n"),
+  };
+}
+
+/** Build the bounded `<packet>` body strictly <= MAX_EXTRACTOR_PACKET_CHARS. */
+export function buildChangesPacket(room) {
+  return buildChangesPacketWithBaseline(room).packetText;
 }
 
 /** Build the short extraction prompt reading Slate, completed replies (by model name), docs, and image IDs. */
@@ -1471,7 +1436,7 @@ export function pickExtractorSeat(room, capOpts = {}) {
  */
 export async function extractRoomChanges(room, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? EXTRACTOR_TIMEOUT_MS;
-  const packetText = buildChangesPacket(room);
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
   const prompt = buildChangesPrompt(room);
   const timer = new AbortController();
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
@@ -1544,7 +1509,7 @@ export async function extractRoomChanges(room, opts = {}) {
       return buildFallbackChanges(room, "card extraction returned empty output");
     }
 
-    const { cards, questions } = validateChangesPayload(rawText, room, packetText);
+    const { cards, questions } = validateChangesPayload(rawText, room, packetWithBaseline);
     const out = {
       roundId: latestRoundId(room),
       generatedAt: timestamp(),

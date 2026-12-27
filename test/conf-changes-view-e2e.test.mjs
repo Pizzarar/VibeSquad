@@ -2233,3 +2233,190 @@ test("Conf51 M2: terminal 500 during polling shows error banner and Retry even w
     await ctx.close();
   }
 });
+
+test("Conf53 H1: unresolved conflict draft and banner survive Room -> What's changing switch (mounted and unmounted 409)", { timeout: 60_000 }, async () => {
+  // Part A: 409 final:false arrives while mounted, user switches to Room and back, final:true restores draft + banner.
+  let getCount = 0;
+  let serverMarks = { cards: {}, questions: {} };
+  const savedCardNotes = [];
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (getCount === 1) {
+          return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+        }
+        const done = makeModelChanges({ cards: {}, questions: {} });
+        done.generatedAt = "2026-12-27T06:40:00.000Z";
+        done.cards[0].change = "Restored camp proposal after Room switch.";
+        done.cards[0].fingerprint = "fp-card-camp-room-switch";
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...done, final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (body.cardId === "card-camp" && body.note === "preserved across room switch" && getCount === 1) {
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards are still being made. Wait until they finish before marking.",
+              changes: { ...makeFallbackChanges({ cards: {}, questions: {} }), final: false },
+            },
+          });
+        }
+        if (body.cardId === "card-camp" && "note" in body) {
+          savedCardNotes.push(body.note);
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    await campNote.fill("preserved across room switch");
+    await campNote.blur();
+    await page.getByTestId("conf-changes-conflict-banner").waitFor();
+
+    // Switch to Room (unmounts ConferenceChanges) and then switch back to What's changing.
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 0);
+
+    await page.getByTestId("conf-view-changes").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Restored camp proposal after Room switch."));
+
+    const restoredCampNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    assert.equal(await restoredCampNote.inputValue(), "preserved across room switch");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+    assert.match(await page.getByTestId("conf-changes-save-status").textContent(), /Cards updated — review and save your draft/);
+
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.deepEqual(savedCardNotes, ["preserved across room switch"]);
+    assert.equal(serverMarks.cards["card-camp"].note, "preserved across room switch");
+  } finally {
+    await ctx.close();
+  }
+
+  // Part B: 409 final:false arrives AFTER user already switched to Room (component unmounted).
+  let getCountB = 0;
+  let serverMarksB = { cards: {}, questions: {} };
+  const savedCardNotesB = [];
+  let releasePatchB;
+  const patchStartedB = new Promise(resolve => { releasePatchB = resolve; });
+  let finishPatchB;
+  const patchGateB = new Promise(resolve => { finishPatchB = resolve; });
+
+  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxB.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxB.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCountB += 1;
+        if (getCountB === 1) {
+          return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarksB), final: true } } });
+        }
+        const done = makeModelChanges({ cards: {}, questions: {} });
+        done.generatedAt = "2026-12-27T06:45:00.000Z";
+        done.cards[0].change = "Restored camp proposal after unmounted 409.";
+        done.cards[0].fingerprint = "fp-card-camp-unmounted-409";
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...done, final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        if (body.cardId === "card-camp" && body.note === "preserved from unmounted 409" && getCountB === 1) {
+          releasePatchB();
+          await patchGateB;
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards are still being made. Wait until they finish before marking.",
+              changes: { ...makeFallbackChanges({ cards: {}, questions: {} }), final: false },
+            },
+          });
+        }
+        if (body.cardId === "card-camp" && "note" in body) {
+          savedCardNotesB.push(body.note);
+        }
+        serverMarksB = applyServerPatch(serverMarksB, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarksB } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    await campNote.fill("preserved from unmounted 409");
+    await campNote.blur();
+    await patchStartedB;
+
+    // Switch to Room BEFORE the 409 response arrives.
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 0);
+
+    // Let the 409 arrive while ConferenceChanges is unmounted.
+    finishPatchB();
+    await page.getByTestId("conf-view-changes").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Restored camp proposal after unmounted 409."));
+
+    const restoredCampNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    assert.equal(await restoredCampNote.inputValue(), "preserved from unmounted 409");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /1 pending change/);
+
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.deepEqual(savedCardNotesB, ["preserved from unmounted 409"]);
+    assert.equal(serverMarksB.cards["card-camp"].note, "preserved from unmounted 409");
+  } finally {
+    await ctxB.close();
+  }
+});
