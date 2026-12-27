@@ -433,13 +433,25 @@ test("U1: missing/null bootCommit, changed runner closure, non-empty pending['ru
         { VIBESQUAD_HOME: w.outDir },
         () => {},
       );
-      assert.equal(res.ok, false, `${tc.name}: must refuse via D2 drainGuard after promotion`);
-      assert.equal(res.mode, "full", `${tc.name}: promoted to full`);
-      assert.equal(res.promotedFrom, "server-only", `${tc.name}: records promotedFrom`);
-      assert.ok(res.drainGuardRefused, `${tc.name}: hit D2 drainGuard after promotion`);
-      assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
-      assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
-      assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released before D2 drainGuard`);
+      if (tc.opts.runnerHealthy === false) {
+        // idea-4004: live runner whose /health fails must refuse without promoting to full.
+        assert.equal(res.ok, false, `${tc.name}: must refuse`);
+        assert.equal(res.mode, "server-only", `${tc.name}: must not promote to full`);
+        assert.equal(res.promotedFrom, undefined, `${tc.name}: must not record promotedFrom`);
+        assert.ok(res.runnerHealthTimeout, `${tc.name}: records runnerHealthTimeout`);
+        assert.equal(res.runnerHealthTimeout.pid, w.runnerPid, `${tc.name}: names live runner pid`);
+        assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
+        assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
+        assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released on refusal`);
+      } else {
+        assert.equal(res.ok, false, `${tc.name}: must refuse via D2 drainGuard after promotion`);
+        assert.equal(res.mode, "full", `${tc.name}: promoted to full`);
+        assert.equal(res.promotedFrom, "server-only", `${tc.name}: records promotedFrom`);
+        assert.ok(res.drainGuardRefused, `${tc.name}: hit D2 drainGuard after promotion`);
+        assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
+        assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
+        assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released before D2 drainGuard`);
+      }
     } finally {
       await closeAll();
     }

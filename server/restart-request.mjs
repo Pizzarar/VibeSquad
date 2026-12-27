@@ -49,7 +49,7 @@ import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, projectPause, wakeState } from "./studio-scheduler.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 export { reconcileRestartWithWork, reconcileRestartWithCommitments, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
-import { admitRunnerDrain, buildHolderIndex, conferenceDescription, coversFull, coversServer, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
+import { admitRunnerDrain, buildHolderIndex, conferenceDescription, coversFull, coversServer, detectRunnerState, DRAIN_ADMIT_INTERVAL_MS, DRAIN_GATE_MAX_REDISCOVERY_ATTEMPTS, DRAIN_GATE_REDISCOVERY_MAX_MS, handleDrainAdmission, matchesProgressForRequest, matchesWorkScope, matchRestartResult, ownerGone, planUnattendedLeadReconstruction, readRestartResults, reconcileRestartWithCommitments, reconcileRestartWithWork, REQUEST_ID_RE, RESTART_GATE_DEFAULT_TTL_MS, RESTART_GATE_MAX_TTL_MS, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders, liveConferenceRounds } from "./restart-coord.mjs";
 import { runnerRestartNeeded } from "./runner-closure.mjs";
 import { commitmentLedgerPath } from "./commitments.mjs";
 import { readPreview } from "./branch-preview.mjs";
@@ -177,6 +177,7 @@ export const TIP_RE = /^[A-Za-z0-9][\w./-]{0,63}$/;
 const DRAINED_RE = /^restart-feedback:\s*drained restart\b\s*([^\s,;'"]*)/i;
 
 const vsHomeOf = (home) => path.resolve(home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"));
+const runnerHomeOf = (home) => path.join(vsHomeOf(home), "runner");
 export const requestPath = (home) => path.join(vsHomeOf(home), REQUEST_FILE);
 const iso = (ms) => new Date(ms).toISOString();
 const clean = (t, cap = 80) => String(t ?? "").replace(/[^\w .,:;=/@%+~#()[\]{}<>|&*?!$-]+/g, " ").replace(/\s+/g, " ").trim().slice(-cap);
@@ -1492,6 +1493,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.reason || req.urgentReason) lines.push(`  reason: ${req.reason || req.urgentReason}`);
   if (req.mode === "server-only") lines.push("  mode: server-only (zero-drain fast path; runner stays live, no lead drain asks)");
   else if (req.mode === "full" && req.modeReason) lines.push(`  mode: full (${req.modeReason})`);
+  else if (!req.mode && req.modeReason) lines.push(`  mode: pending (${req.modeReason})`);
   else if (!req.mode && req.forceFull) lines.push("  mode: full (--force-full)");
   if (req.next) lines.push(`  next: ${req.next.id} (${req.next.state}, tip ${req.next.tip}, needs ${req.next.needs || "none"})`);
   if (req.promotedAt) lines.push(`  promoted from ${req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `the ${req.windowAt} window`} at ${req.promotedAt}`);
@@ -1559,6 +1561,8 @@ export function resultCoversRequest(r, req) {
 
 /** Solid465 U1 L3: detect transient `sync.lock` contention so a chained successor defers/retries instead of aborting. */
 export const MAX_SYNC_LOCK_DEFERS = 8;
+/** idea-4004: bounded retries when a live/present runner's /health times out during server-only mode classification. */
+export const MAX_HEALTH_TIMEOUT_DEFERS = 4;
 export function isSyncLockContention(reason) {
   const s = String(reason ?? "");
   if (/another sync holds the runtime lock/i.test(s)) return true;
@@ -1574,6 +1578,7 @@ export function evaluateServerOnlyEligibility({
   req,
   syncResult = null,
   runnerHealth = null,
+  runnerState = null,
   stamp = null,
   runtimeDir = null,
   platform = process.platform,
@@ -1583,6 +1588,9 @@ export function evaluateServerOnlyEligibility({
   if (req?.forceFull === true) return { eligible: false, reason: "force-full requested" };
   if (platform === "win32") return { eligible: false, reason: "win32 platform requires full restart" };
   if (needsRunnerRestart(req?.needs)) return { eligible: false, reason: "request explicitly needs runner-restart" };
+  if (!runnerHealth && (runnerState?.alive || runnerState?.present)) {
+    return { eligible: false, defer: true, reason: "live runner /health timed out" };
+  }
   const bootCommit = typeof runnerHealth?.bootCommit === "string" ? runnerHealth.bootCommit.trim() : "";
   if (!bootCommit || !HEX_SHA_RE.test(bootCommit)) {
     return { eligible: false, reason: "runner /health missing valid bootCommit" };
@@ -1941,6 +1949,7 @@ export function createRestartRequestLoop({
   slotPressure, warmSessionMinIdleMs,
   heldList = async () => null,
   runnerHealth = async () => null,
+  runnerState = () => detectRunnerState(runnerHomeOf(home), { alive: pidAlive, now: now() }),
   runnerCheck = runnerRestartNeeded,
   platform = process.platform,
   runVs = (args) => runVsAsync(args),
@@ -2119,6 +2128,58 @@ export function createRestartRequestLoop({
     await releaseDrain();
   }
 
+  /** idea-4004: abort a request when a live/present runner keeps failing /health during server-only mode classification (never promote to full). */
+  async function abortOnHealthTimeout(req, rs, defers, asleep, leads) {
+    const pid = Number.isInteger(rs?.pid) && rs.pid > 0
+      ? rs.pid
+      : (Number.isInteger(rs?.lockPid) && rs.lockPid > 0 ? rs.lockPid : null);
+    const state = rs?.state ?? "unknown";
+    const abortReason = `server-only mode check refused: live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`;
+    const ny = fitLog(`restart-request ${req.id} refused (runner /health timeout): live runner (pid ${pid ?? "?"}, state ${state}) did not answer /health after ${defers} retries; runner left running (not promoted to full)`, LOG_MAX);
+    let aborted = false;
+    let closeActions = [];
+    let reqRequesters = [];
+    await mutateAsync(home, (doc) => {
+      if (doc.current?.id !== req.id || TERMINAL.has(doc.current.state)) return;
+      aborted = true;
+      const nowMs = now();
+      const at = iso(nowMs);
+      reqRequesters = [doc.current.requestedBy, ...(Array.isArray(doc.current.requesters) ? doc.current.requesters : [])];
+      const fin = finishRequest(doc, doc.current, {
+        state: "aborted",
+        reason: abortReason,
+        result: { file: null, ok: false, refused: true, finishedAt: at },
+      }, { now: nowMs, actions: [], asleep, leads, requester: false }); // requesters get the needs-you below
+      closeActions = fin.actions;
+    });
+    if (!aborted) return;
+    log(`restart-request ${req.id}: ${abortReason}`);
+    const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
+    const closeSent = new Set();
+    for (const whoRaw of reqRequesters) {
+      const who = String(whoRaw ?? "");
+      if (!who || who === "owner" || closeSent.has(who)) continue;
+      closeSent.add(who);
+      const sr = await runVs(["send", who, ny, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      if (!sr?.ok) log(`restart-request ${req.id}: send to ${who} failed: ${sr?.error}`);
+    }
+    for (const ca of closeActions) {
+      if (ca.kind === "send") {
+        if (!ca.resolved) {
+          const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
+          if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
+          ca.leadId = to;
+        }
+        if (closeSent.has(ca.leadId)) continue;
+        closeSent.add(ca.leadId);
+      }
+      const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text, "--server-ping"]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+      if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
+    }
+    await releaseDrain();
+  }
+
   /** idea-871: the id a notice for asked lead `id` goes to: itself while it is a current lead; else its lane's current lead; else itself (no lead at all: today's behaviour). */
   async function currentLeadFor(id, asked) {
     try {
@@ -2194,8 +2255,51 @@ export function createRestartRequestLoop({
         let health = null;
         if (!preDisqualify) {
           try { health = await runnerHealth(); } catch { health = null; }
-          const bc = typeof health?.bootCommit === "string" ? health.bootCommit.trim() : "";
-          if (!bc || !HEX_SHA_RE.test(bc)) preDisqualify = "runner /health missing valid bootCommit";
+          if (!health) {
+            let rs = null;
+            try { rs = await runnerState(); } catch { rs = null; }
+            if (rs && !rs.present && rs.state === "absent") {
+              preDisqualify = "runner is not running (absent)";
+            } else {
+              const defers = Number(cur.healthTimeoutDefers) || 0;
+              const deadlineMs = Date.parse(cur.deadline ?? "");
+              const canDefer = defers < MAX_HEALTH_TIMEOUT_DEFERS
+                && (!Number.isFinite(deadlineMs) || now() < deadlineMs);
+              const pid = Number.isInteger(rs?.pid) && rs.pid > 0
+                ? rs.pid
+                : (Number.isInteger(rs?.lockPid) && rs.lockPid > 0 ? rs.lockPid : null);
+              const state = rs?.state ?? "unknown";
+              if (canDefer) {
+                const nextDefers = defers + 1;
+                let didDefer = false;
+                await mutateAsync(home, (doc) => {
+                  if (!doc.current || doc.current.id !== cur.id || doc.current.mode || TERMINAL.has(doc.current.state)) return;
+                  didDefer = true;
+                  doc.current.healthTimeoutDefers = nextDefers;
+                  doc.current.modeReason = "deferred: live runner /health timed out";
+                  event(doc.current, iso(now()), `mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${nextDefers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
+                });
+                if (didDefer) {
+                  log(`restart-request ${cur.id}: mode check deferred: live runner (pid ${pid ?? "?"}, state ${state}) /health timed out (${nextDefers}/${MAX_HEALTH_TIMEOUT_DEFERS})`);
+                  return { state: cur.state, actions: [], deferred: "runner-health-timeout" };
+                }
+                return { state: cur.state, actions: [] };
+              }
+              await abortOnHealthTimeout(cur, rs, defers, asleep, null);
+              return { state: "aborted", actions: [] };
+            }
+          } else {
+            if (cur.healthTimeoutDefers !== undefined || cur.modeReason === "deferred: live runner /health timed out") {
+              await mutateAsync(home, (doc) => {
+                if (!doc.current || doc.current.id !== cur.id || doc.current.mode) return;
+                delete doc.current.healthTimeoutDefers;
+                if (doc.current.modeReason === "deferred: live runner /health timed out") delete doc.current.modeReason;
+                cur = doc.current;
+              });
+            }
+            const bc = typeof health?.bootCommit === "string" ? health.bootCommit.trim() : "";
+            if (!bc || !HEX_SHA_RE.test(bc)) preDisqualify = "runner /health missing valid bootCommit";
+          }
         }
         if (preDisqualify) {
           await mutateAsync(home, (doc) => {
