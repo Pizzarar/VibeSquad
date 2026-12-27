@@ -5161,3 +5161,61 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
   assert.equal(warmTruth.state, "review-failed");
   assert.equal(warmTruth.isReady, false);
 });
+
+test("round 18 follow-up: buildFloorModel reads reviewVerdicts once per model (not units x records) and keeps branchless attempt fallback", () => {
+  const UNITS = 20;
+  const RECORDS = 50;
+  const laneNext = [];
+  const works = [];
+  const histUnits = [];
+  for (let i = 0; i < UNITS; i++) {
+    const id = `perf-u-${i}`;
+    const br = `feat/perf-${i % 10}`;
+    const tip = (i + 1).toString(16).padStart(40, "a");
+    laneNext.push({ id, status: "done", goal: `Perf ${i}`, feature: `PerfFeat ${i}`, branch: br, inRunningVersion: false });
+    works.push({
+      workId: id, project: P, lane: "core", state: "done",
+      writerProvenance: [{ sha: tip }],
+      dispatch: { branch: br, attempts: [] },
+    });
+    histUnits.push({ unit: id, feature: `PerfFeat ${i}`, builtAt: NOW - 60_000, landedAt: null, inRunningVersion: false });
+  }
+  // One unit whose managed attempt and work both lack a branch: must fall back to planUnit.branch.
+  const noBrTip = "9999aaaa8888bbbb7777cccc6666dddd5555eeee";
+  laneNext.unshift({ id: "perf-nobr", status: "done", goal: "NoBranch", feature: "PerfNoBr", branch: "feat/perf-nobr", inRunningVersion: false });
+  works.push({
+    workId: "perf-nobr", project: P, lane: "core", state: "done",
+    writerProvenance: [{ sha: noBrTip }],
+    dispatch: { attempts: [{ id: "att-nobr", profile: "Review", tip: noBrTip, outcome: "failed", ts: new Date(NOW - 10_000).toISOString() }] },
+  });
+  histUnits.push({ unit: "perf-nobr", feature: "PerfNoBr", builtAt: NOW - 60_000, landedAt: null, inRunningVersion: false });
+
+  const rawVerdicts = {};
+  for (let i = 0; i < RECORDS; i++) {
+    const uIdx = i % UNITS;
+    const tip = (uIdx + 1).toString(16).padStart(40, "a");
+    rawVerdicts[`perf-rv-${i}`] = {
+      line: `PASS 0/0/0 ${tip}`, at: NOW - 30_000, branch: `feat/perf-${uIdx % 10}`, unit: `perf-u-${uIdx}`, assignedTip: tip, profile: "Review",
+    };
+  }
+  let ownKeyCalls = 0;
+  let recordGets = 0;
+  const reviewVerdicts = new Proxy(rawVerdicts, {
+    ownKeys(t) { ownKeyCalls++; return Reflect.ownKeys(t); },
+    get(t, k, r) { if (typeof k === "string" && Object.hasOwn(t, k)) recordGets++; return Reflect.get(t, k, r); },
+  });
+  const m = build({
+    status: makeStatus({
+      work: works,
+      laneNext: { [`${P}/core`]: laneNext },
+      reviewVerdicts,
+      history: { generatedAt: NOW, runningVersionState: "checked", units: histUnits },
+    }),
+    views: [makeView([{ id: "core", members: [] }])],
+  });
+  assert.equal(ownKeyCalls, 1, `expected reviewVerdicts to be walked once, got ${ownKeyCalls}`);
+  assert.equal(recordGets, RECORDS, `expected ${RECORDS} record reads, got ${recordGets}`);
+  const noBrTile = m.mapTiles.find((t) => t.title.toLowerCase() === "perfnobr");
+  assert.ok(noBrTile, `missing PerfNoBr tile in ${m.mapTiles.map((t) => t.title).join(", ")}`);
+  assert.equal(noBrTile.statusText, "Review failed", "branchless attempt must fall back to unit branch");
+});

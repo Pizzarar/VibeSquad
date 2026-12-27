@@ -617,10 +617,14 @@ export type ReviewEvidenceEntry = {
   note?: string;
 };
 
+export type ReviewEvidenceIndex = {
+  byBranch: Map<string, ReviewEvidenceEntry[]>;
+  byUnitNoBranch: Map<string, ReviewEvidenceEntry[]>;
+};
+
 type Draft = ReviewEvidenceEntry & { hasVerdict: boolean; fromAtt: boolean; hasRecAt: boolean; conflict: boolean };
 
-/** One evidence entry per review (keyed by attempt id, else reviewer id). Verdict: settled attempt > recorded verdict > listed reviewer. */
-export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; allMembers: readonly Member[]; reviewVerdicts?: SchedulerStatus["reviewVerdicts"]; unitBranch?: string }): ReviewEvidenceEntry[] {
+function collectReviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; allMembers: readonly Member[]; reviewVerdicts?: SchedulerStatus["reviewVerdicts"]; unitBranch?: string }): { entries: ReviewEvidenceEntry[]; noBranchAttempts: Map<string, ReviewEvidenceEntry[]> } {
   const { matchedWorks, allMembers, reviewVerdicts, unitBranch } = input;
   const byKey = new Map<string, Draft>();
   const memberById = new Map(allMembers.map(m => [m.agent.id, m]));
@@ -636,6 +640,7 @@ export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; 
     const st = e.startedAt === undefined ? parseMsOrNull(m.agent.createdAt) : null;
     if (st !== null && st >= 0) e.startedAt = st;
   };
+  const attemptKeys = new Set<string>();
   for (const w of matchedWorks) {
     const wId = low(w.workId), wBr = low((w.dispatch as { branch?: string } | undefined)?.branch) || low(unitBranch);
     for (const [i, raw] of (w.dispatch?.attempts ?? []).entries()) {
@@ -643,7 +648,9 @@ export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; 
       if (!att || low(att.profile) !== "review") continue;
       const attId = clean(att.id), aid = clean(att.agentId);
       if (aid && attId) attemptByAgent.set(aid, attemptByAgent.has(aid) ? null : attId);
-      const e = get(attId || aid || `attempt:${wId}:${i}`);
+      const key = attId || aid || `attempt:${wId}:${i}`;
+      attemptKeys.add(key);
+      const e = get(key);
       e.branch ||= low(att.branch) || wBr;
       if (!e.unit) e.unit = low(att.unit) || wId;
       e.tip ||= low(att.tip);
@@ -688,8 +695,38 @@ export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; 
       e.note = e.verdict === "unknown" ? "Latest review verdict is unknown — still in review" : undefined;
     }
   }
-  return [...byKey.values()].filter(e => !e.conflict).map(({ hasVerdict, fromAtt: _, hasRecAt: __, conflict: ___, ...rest }) =>
-    hasVerdict ? rest : { ...rest, verdict: "unknown" as const, note: "Latest review verdict is unknown — still in review" });
+  const entries: ReviewEvidenceEntry[] = [];
+  const noBranchAttempts = new Map<string, ReviewEvidenceEntry[]>();
+  for (const e of byKey.values()) {
+    if (e.conflict) continue;
+    const { hasVerdict, fromAtt: _, hasRecAt: __, conflict: ___, ...rest } = e;
+    const entry = hasVerdict ? rest : { ...rest, verdict: "unknown" as const, note: "Latest review verdict is unknown — still in review" };
+    entries.push(entry);
+    if (!entry.branch && attemptKeys.has(entry.key) && entry.unit) {
+      let list = noBranchAttempts.get(entry.unit);
+      if (!list) { list = []; noBranchAttempts.set(entry.unit, list); }
+      list.push(entry);
+    }
+  }
+  return { entries, noBranchAttempts };
+}
+
+/** One evidence entry per review (keyed by attempt id, else reviewer id). Verdict: settled attempt > recorded verdict > listed reviewer. */
+export function reviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; allMembers: readonly Member[]; reviewVerdicts?: SchedulerStatus["reviewVerdicts"]; unitBranch?: string }): ReviewEvidenceEntry[] {
+  return collectReviewEvidence(input).entries;
+}
+
+/** Build the single evidence list once per model and index it by branch (plus branchless attempts by unit). */
+function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWork[]; allMembers: readonly Member[]; reviewVerdicts?: SchedulerStatus["reviewVerdicts"] }): ReviewEvidenceIndex {
+  const { entries, noBranchAttempts } = collectReviewEvidence(input);
+  const byBranch = new Map<string, ReviewEvidenceEntry[]>();
+  for (const entry of entries) {
+    if (!entry.branch) continue;
+    let list = byBranch.get(entry.branch);
+    if (!list) { list = []; byBranch.set(entry.branch, list); }
+    list.push(entry);
+  }
+  return { byBranch, byUnitNoBranch: noBranchAttempts };
 }
 
 function memberFailedReview(m: Member, reviewVerdicts?: SchedulerStatus["reviewVerdicts"]): boolean {
@@ -1178,6 +1215,7 @@ export type UnitTruthInput = {
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"];
+  evidenceIndex?: ReviewEvidenceIndex;
 };
 
 export function extractUnitKey(pieceKey: string): string {
@@ -1214,7 +1252,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts, evidenceIndex } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1290,8 +1328,13 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
   let hasSharedBranchFail = false;
   if (unitKey && unitBranch) {
-    for (const entry of reviewEvidence({ matchedWorks, allMembers, reviewVerdicts, unitBranch })) {
-      if (!entry.branch || entry.branch !== unitBranch) continue;
+    const noBr = evidenceIndex?.byUnitNoBranch.get(unitKey);
+    const branchEntries = evidenceIndex
+      ? (noBr ? [...(evidenceIndex.byBranch.get(unitBranch) ?? []), ...noBr] : (evidenceIndex.byBranch.get(unitBranch) ?? []))
+      : reviewEvidence({ matchedWorks, allMembers, reviewVerdicts, unitBranch });
+    for (const entry of branchEntries) {
+      const entryBranch = entry.branch || (noBr?.includes(entry) ? unitBranch : "");
+      if (!entryBranch || entryBranch !== unitBranch) continue;
       if (entry.unit && entry.unit !== unitKey) continue;
       if (!entry.tip || (entry.assignedTip && !tipsMatch(entry.assignedTip, entry.tip))) continue;
       if (writerTip && !tipsMatch(entry.tip, writerTip)) continue;
@@ -1882,6 +1925,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
   }
+  const evidenceIndex = indexReviewEvidence({ matchedWorks: [...worksById.values()], allMembers, reviewVerdicts: status?.reviewVerdicts });
   const planUnitsById = new Map<string, { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" }>();
   const goalByUnitId = new Map<string, string>();
   for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
@@ -2124,6 +2168,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
       reviewVerdicts: status?.reviewVerdicts,
+      evidenceIndex,
     });
   };
 
@@ -3191,6 +3236,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
         reviewVerdicts: status?.reviewVerdicts,
+        evidenceIndex,
       });
     });
   };
