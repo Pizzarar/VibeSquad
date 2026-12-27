@@ -1402,13 +1402,13 @@ function trimMarkdownEdges(text) {
   return String(text ?? "").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
 }
 
-function clipForPrompt(text, limit, preserveLeadingIndent = false) {
+function clipForPrompt(text, limit, preserveLeadingIndent = false, { allowUnmarkedShortClip = false } = {}) {
   if (limit <= 0) return "";
   const stripped = council.stripFrameTags(String(text ?? "")).replace(/\r\n?/g, "\n");
   const s = preserveLeadingIndent ? trimMarkdownEdges(stripped) : stripped.trim();
   if (!s.trim()) return "";
   if (s.length <= limit) return s;
-  if (limit <= 10) return "";
+  if (limit <= 10) return allowUnmarkedShortClip ? clipSurrogateSafe(s, limit) : "";
   return clipSurrogateSafe(s, limit - 8) + " …(cut)";
 }
 
@@ -1527,17 +1527,17 @@ function minUsablePieceShare(piece) {
   return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
 }
 
-function formatBaselinePiece(piece, share) {
+function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
   if (piece.text.length <= share) return piece.text;
   const headingNeed = Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
   const headingCap = Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
-  const hPart = clipForPrompt(piece.heading, hLimit, true);
+  const hPart = clipFn(piece.heading, hLimit, true);
   if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
-  let bPart = clipForPrompt(piece.body, bodyBudget, true);
-  if (!bPart || !bPart.replace(/ …\(cut\)$/, "").trim()) bPart = clipForPrompt(piece.body, bodyBudget, false);
+  let bPart = clipFn(piece.body, bodyBudget, true);
+  if (!bPart || !bPart.replace(/ …\(cut\)$/, "").trim()) bPart = clipFn(piece.body, bodyBudget, false);
   return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
 }
 
@@ -1546,6 +1546,8 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
     ? splitBaselineSectionsLegacy
     : (text) => splitBaselineSections(text, { groupNested: groupNestedBaseline });
   const useLegacyPriorityBudget = legacyHeadingSplit || groupNestedBaseline;
+  const clip = (text, limit, preserveLeadingIndent = false) =>
+    clipForPrompt(text, limit, preserveLeadingIndent, { allowUnmarkedShortClip: useLegacyPriorityBudget });
   const blocks = [];
   const priorityBaselineParts = [];
   const docBaselineParts = [];
@@ -1563,7 +1565,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
 
   // Header metadata (Room title, lineup legend, room images)
   const titleLine = `Room title: ${effectiveRoomTitle(room)}`;
-  pushBlock(clipForPrompt(titleLine, Math.min(titleLine.length, remaining)), true);
+  pushBlock(clip(titleLine, Math.min(titleLine.length, remaining)), true);
 
   const seats = seatNameMap(room);
   if (seats.size && remaining > 40) {
@@ -1572,13 +1574,13 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
         .sort((a, b) => a[0] - b[0])
         .map(([num, name]) => `- Seat ${num} = ${name}`)
         .join("\n");
-    pushBlock(clipForPrompt(legend, Math.min(legend.length, Math.max(0, remaining - 2))), true);
+    pushBlock(clip(legend, Math.min(legend.length, Math.max(0, remaining - 2))), true);
   }
 
   const images = collectRoomImages(room);
   if (images.length && remaining > 40) {
     const imgBlock = "Room images (only valid imageId values):\n" + images.map(img => `- ${img.id}: ${img.name}`).join("\n");
-    pushBlock(clipForPrompt(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
+    pushBlock(clip(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
   }
 
   const slate = typeof room?.slate === "string" && room.slate.trim()
@@ -1637,7 +1639,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       for (const piece of priorityPieces) {
         const pieceAvail = maxAvailForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
         if (pieceAvail < 60) break;
-        const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
+        const body = clip(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
         if (!body) continue;
         const entry = `${piece.label}\n${body}`;
         kept.push(entry);
@@ -1688,7 +1690,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
           p => p.text.length,
           p => (p.hasBody ? 0 : 1e9) + p.minShare,
         );
-        const formatted = allocatedPieces.map(({ item, share }) => formatBaselinePiece(item, share)).filter(Boolean);
+        const formatted = allocatedPieces.map(({ item, share }) => formatBaselinePiece(item, share, clip)).filter(Boolean);
         if (!formatted.length) continue;
         kept.push(`${g.label}\n${formatted.join("\n\n")}`);
         keptBodies.push(...formatted);
@@ -1726,7 +1728,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
 
   const slateBudget = allocated.get("slate") ?? 0;
   if (slateRest && slateBudget > slateHeader.length) {
-    const body = clipForPrompt(slateRest, slateBudget - slateHeader.length, true);
+    const body = clip(slateRest, slateBudget - slateHeader.length, true);
     if (body && pushBlock(slateHeader + body)) {
       emittedSlateBaseline = stripProposalSlateSections(body);
     }
@@ -1746,7 +1748,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       const slot = Math.floor((docRem - sepLen) / left);
       const bodyBudget = slot - label.length;
       if (bodyBudget < 10) continue;
-      const body = clipForPrompt(d.rest, bodyBudget, true);
+      const body = clip(d.rest, bodyBudget, true);
       if (!body) continue;
       const entry = label + body;
       docLines.push(entry);
@@ -1772,7 +1774,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       const slot = Math.floor((repRem - sepLen) / left);
       const bodyBudget = slot - label.length;
       if (bodyBudget < 10) continue;
-      const body = clipForPrompt(r.text, bodyBudget);
+      const body = clip(r.text, bodyBudget);
       if (!body) continue;
       const entry = label + body;
       lines.push(entry);

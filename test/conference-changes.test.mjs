@@ -7130,3 +7130,115 @@ test("Conf138: clipForPrompt drops text with <=10 chars of room instead of emitt
     }
   }
 });
+
+test("Conf141: prior v2 variants rebuild pre-2294496dc packets byte-for-byte so saved reviews keep marks and notes", async () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const slate = "Depot operates daily. ".repeat(500);
+  const makeDocs = (n, width, withId = false) => Array.from({ length: n }, (_, i) => ({
+    ...(withId ? { id: `doc-${i}`, enabled: true } : {}),
+    name: `d${i}-`.padEnd(width, "x"),
+    text: "Dose is 100000 mg per load. " + "Extra. ".repeat(20),
+  }));
+
+  // 1. Failing case from Conf140 review: 23 attachments with 111-char names.
+  // Fixed expected values computed directly from base commit 5d5cf3e36 (no git call at test time).
+  const expectedBaseRev = "v2:24afcff77487e8267a1a1276";
+  const expectedBasePacketSha = "dc61c80d9c53f39e42921d113f063a9aa479bcde52bc5b4c0a5f6147b78656ff";
+  const expectedBasePartsSha = "d62f107ce570ba61cb1aca7ea0331b3c20a75c97ce21abde3656bdd5f4b3f0a4";
+  const docs = makeDocs(23, 111, true);
+
+  const created = await service.create({
+    title: "Depot",
+    squad: "efi",
+    lineup: [seatA],
+    slate,
+    docs: [],
+  });
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const target = disk.rooms.find(r => r.id === created.id);
+  target.lineup = [seat];
+  target.docs = docs;
+
+  const current = buildChangesPacketWithBaseline(target);
+  const priorVariants = buildPriorV2PacketVariants(target);
+  assert.equal(
+    createHash("sha256").update(priorVariants[2].packetText).digest("hex"),
+    expectedBasePacketSha,
+    "variant 3 packetText must equal 5d5cf3e36 byte-for-byte",
+  );
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(priorVariants[2].baselineParts)).digest("hex"),
+    expectedBasePartsSha,
+    "variant 3 baselineParts must equal 5d5cf3e36 byte-for-byte",
+  );
+  assert.equal(priorVariants[2].baselineParts.includes("Dose is 10"), true, "prior variant rebuilds original 10-char cut");
+  assert.equal(current.baselineParts.includes("Dose is 10"), false, "current packet must still drop unmarked 10-char cut");
+
+  const card = {
+    id: "dose-001",
+    section: "Loads",
+    title: "Load limit",
+    today: "Depot operates daily.",
+    todayQuote: "Depot operates daily.",
+    change: "Keep daily schedule.",
+    why: "Saved review before 2294496dc",
+    size: "S",
+    modelsFor: [seat.label],
+    modelsAgainst: [],
+    split: false,
+    picture: { kind: "swap", before: "Depot operates daily.", after: "Depot operates daily." },
+  };
+  card.fingerprint = cardProposalFingerprint(card);
+
+  target.changes = {
+    roundId: null,
+    sourceRoundId: null,
+    sourceRevision: expectedBaseRev,
+    generatedAt: "2026-12-27T12:40:00.000Z",
+    source: "model",
+    final: true,
+    cards: [card],
+    questions: [],
+    marks: {
+      cards: { [card.id]: { mark: "keep", note: "Keep dose review note", fingerprint: card.fingerprint } },
+      questions: {},
+      roomNote: "Saved room note stays intact",
+    },
+  };
+  writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+  const fetched = await call("GET", `rooms/${created.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.changes.final, true, "room saved with 5d5cf3e36 revision must stay final");
+  assert.equal(Boolean(fetched.needsGenerate), false, "room saved with 5d5cf3e36 revision must not need regenerate");
+  assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card.id]?.note, "Keep dose review note");
+  assert.equal(fetched.changes.marks.roomNote, "Saved room note stays intact");
+
+  // Safety: newly generated cards are validated against the current packet, so "Dose is 10" stays refused.
+  const { cards: [validated] } = validateChangesPayload(
+    JSON.stringify({
+      cards: [{ section: "Loads", title: "Bad cut", today: "Dose is 10", todayQuote: "Dose is 10", change: "Plan." }],
+    }),
+    target,
+    current,
+  );
+  assert.equal(validated.today, "Not stated");
+  assert.equal(validated.todayQuote, undefined);
+
+  // 2. Sweep name widths 105-125 and 18-26 attachments (189 cases) against fixed 5d5cf3e36 SHA-256.
+  const sweepHash = createHash("sha256");
+  for (let n = 18; n <= 26; n++) {
+    for (let width = 105; width <= 125; width++) {
+      const room = { title: "Depot", lineup: [seat], rounds: [], slate, docs: makeDocs(n, width) };
+      const v3 = buildPriorV2PacketVariants(room)[2];
+      sweepHash.update(JSON.stringify([n, width, v3.packetText, v3.baselineParts]));
+    }
+  }
+  assert.equal(
+    sweepHash.digest("hex"),
+    "5565a81157a9ce75936833b8edd80c8117c668a842bef714b30c240870eaa22e",
+    "sweep of widths 105-125 x 18-26 attachments must match 5d5cf3e36 byte-for-byte",
+  );
+});
