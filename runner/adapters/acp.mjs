@@ -487,7 +487,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       };
       const readingFields = (used, size, extra) => {
         const m = servingModel();
-        if (Number.isFinite(size) && size > 0) ctxMax = { model: m, max: size };
+        if (Number.isFinite(size)) ctxMax = { model: m, max: size };
         const max = ctxMax && normModel(ctxMax.model) === normModel(m) ? ctxMax.max : undefined;
         return {
           contextTokens: used,

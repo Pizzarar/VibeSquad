@@ -729,3 +729,54 @@ test("Bug890 M1: ACP clears ctxNow across an in-place effort change and at turn 
     await tick(20);
   }
 });
+
+test("Bug890 M2: ACP passes explicit size:0 through to suppress previous and registry max", async () => {
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", (buf) => {
+      for (const line of String(buf).split("\n").filter(Boolean)) {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "acp-size-zero",
+              models: { currentModelId: "gemini-4-neon", availableModels: [{ modelId: "gemini-4-neon" }] },
+            },
+          });
+        } else if (m.method === "session/prompt") {
+          child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-size-zero", update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
+          child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-size-zero", update: { sessionUpdate: "usage_update", used: 125_000, size: 0 } } });
+          child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "check size zero");
+  await tick(80);
+
+  const stRunner = runner.status(id);
+  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(stRunner.usage.contextTokens, 125_000);
+  assert.equal(stRunner.usage.contextMax, 0);
+  assert.equal(stRoster.usage.contextTokens, 125_000);
+  assert.equal(stRoster.usage.contextMax, 0);
+  assert.equal(toAgent(stRunner).lastUsage.contextWindowMaxTokens, undefined);
+  assert.equal(rosterAgent(id, stRoster.created.model, stRoster, "antigravity-cli").lastUsage.contextWindowMaxTokens, undefined);
+
+  runner.shutdown?.();
+  await tick(20);
+});
