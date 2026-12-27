@@ -357,6 +357,26 @@ test("idea-4053 L1: a pre-team-scoping card in a non-default Squad closes by the
   assert.ok(closed.includes(logItemId("squad-z", entry)), "also closes the id the card has in squad-z");
 });
 
+test("idea-4053 L1: two same-timestamp drift cards: clearing one closes only that card and its legacy id", async () => {
+  const c = cases.new;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drift-l1b-"));
+  const file = path.join(dir, "d.json");
+  const at = "2026-12-01T00:00:00.000Z";
+  const mk = (text) => ({ ts: at, agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text });
+  const a = mk("new: a/fresh (2026-12-01)"), b = mk("new: b/other (2026-12-01)");
+  fs.mkdirSync(path.join(dir, "teams", "squad-z"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "teams", "squad-z", "log.jsonl"), JSON.stringify(a) + "\n" + JSON.stringify(b) + "\n");
+  const idA = logItemId("vibesquad", a), idB = logItemId("vibesquad", b);
+  fs.writeFileSync(file, JSON.stringify({ raised: {
+    "a/fresh|new": { at, provider: "opencode", itemId: idA },
+    "b/other|new": { at, provider: "opencode", itemId: idB },
+  }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const ok = await runClose(c.rows, lists(["a/x", "b/other"]), file, { team: "squad-z" });
+  const closed = ok.closes.flatMap((e) => e.closes);
+  assert.ok(closed.includes(idA) && closed.includes(logItemId("squad-z", a)), "cleared card closes under both ids");
+  assert.ok(!closed.includes(idB) && !closed.includes(logItemId("squad-z", b)), "still-active sibling stays open");
+});
+
 test("idea-4053 L2: a close whose append throws is kept in the state and retried on the next run", async () => {
   const file = tmp();
   const c = cases.new;

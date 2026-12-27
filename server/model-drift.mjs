@@ -192,15 +192,15 @@ export function needsYouFor(c) {
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
-/** idea-4053 L1: ids (under `team`) of the model-drift needs-you cards in that Squad's log stamped at `at`. Best effort: [] when unreadable. */
-function legacyCardIds(file, team, at) {
+/** idea-4053 L1: ids (under `team`) of the model-drift needs-you cards in that Squad's log stamped at `at` whose default-Squad id is `savedId` (so a same-run sibling card stays open). Best effort: [] when unreadable. */
+function legacyCardIds(file, team, at, savedId) {
   if (!at) return [];
   try {
     const out = [];
     for (const line of fs.readFileSync(path.join(path.dirname(file), "teams", team, "log.jsonl"), "utf8").split("\n")) {
       if (!line.includes("model-drift")) continue;
       let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e?.type === "needs-you" && e.agent === "model-drift" && Date.parse(e.ts) === Date.parse(at)) out.push(logItemId(team, e));
+      if (e?.type === "needs-you" && e.agent === "model-drift" && Date.parse(e.ts) === Date.parse(at) && logItemId("vibesquad", e) === savedId) out.push(logItemId(team, e));
     }
     return out;
   } catch { return []; }
@@ -237,7 +237,7 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
         cleared.add(itemId);
         // idea-4053 L1: a pre-team-scoping card in a non-default Squad was logged to THIS Squad's log but its saved id was derived
         // under "vibesquad", so closing the saved id never matches the open card. Also close the id the card really has here.
-        if (!ent.team && team !== "vibesquad") for (const alt of legacyCardIds(file, team, ent.at)) { cleared.add(alt); aliases.set(alt, itemId); }
+        if (!ent.team && team !== "vibesquad") for (const alt of legacyCardIds(file, team, ent.at, itemId)) { cleared.add(alt); aliases.set(alt, itemId); }
       }
       delete st.raised[k];
     }
