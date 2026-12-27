@@ -36,6 +36,7 @@ const WRAPPER_SPECS = {
     noValShort: 'AbEHikKnPSVv',
     noValLong: ['askpass', 'background', 'preserve-env', 'set-home', 'non-interactive', 'reset-timestamp', 'remove-timestamp', 'login', 'preserve-groups', 'shell', 'validate', 'version', 'help'],
     chdir: ['-D', '--chdir'],
+    unknownRoot: ['-R', '--chroot'],
     unknownCwd: ['-i', '--login'],
     unknownEnv: ['-i', '--login', '-s', '--shell', '-H', '--set-home', '-u', '--user'],
     acceptsAssign: true,
@@ -372,7 +373,7 @@ function mktempDependsOnOverflow(rawArgs, { env, cmdHasExp = false, inlineTmpdir
   if (cmdHasExp) return true;
   // GNU mktemp rejects a literal --suffix containing a path separator before creating anything.
   if (!parsed.suffixDynamic && hasPathSeparator(parsed.suffix)) return false;
-  if (ov.allEnv || ov.vars.has('VIBESQUAD_HOME')) return true;
+  if (ov.allEnv || ov.root || ov.vars.has('VIBESQUAD_HOME')) return true;
   if (parsed.nonSuffixArgs.some((w) => wordDependsOnOverflow(w, ov))) return true;
   const tmpBaseDepends = () => {
     if (inlineTmpdirOverride) {
@@ -518,20 +519,22 @@ const stateKey = (st) => JSON.stringify([
   st.pwd ?? null,
   ...TRACKED_ENV_KEYS.map((k) => (st.env[k] === undefined ? ['U'] : st.env[k] === null ? ['D'] : ['S', st.env[k]])),
 ]);
-const emptyOverflow = () => ({ vars: new Set(), cwd: false, allEnv: false });
-const hasOverflow = (ov) => Boolean(ov && (ov === true || ov.cwd || ov.allEnv || ov.vars?.size > 0));
+const emptyOverflow = () => ({ vars: new Set(), cwd: false, root: false, allEnv: false, stateOverflow: false });
+const hasOverflow = (ov) => Boolean(ov && (ov === true || ov.cwd || ov.root || ov.allEnv || ov.stateOverflow || ov.vars?.size > 0));
 const cloneOverflow = (ov) => {
   if (!ov) return emptyOverflow();
-  if (ov === true) return { vars: new Set(), cwd: true, allEnv: true };
-  return { vars: new Set(ov.vars), cwd: Boolean(ov.cwd), allEnv: Boolean(ov.allEnv) };
+  if (ov === true) return { vars: new Set(), cwd: true, root: false, allEnv: true, stateOverflow: true };
+  return { vars: new Set(ov.vars), cwd: Boolean(ov.cwd), root: Boolean(ov.root), allEnv: Boolean(ov.allEnv), stateOverflow: Boolean(ov.stateOverflow) };
 };
 const mergeOverflow = (...ovs) => {
   const out = emptyOverflow();
   for (const ov of ovs) {
     if (!ov) continue;
-    if (ov === true) { out.cwd = true; out.allEnv = true; continue; }
+    if (ov === true) { out.cwd = true; out.allEnv = true; out.stateOverflow = true; continue; }
     if (ov.cwd) out.cwd = true;
+    if (ov.root) out.root = true;
     if (ov.allEnv) out.allEnv = true;
+    if (ov.stateOverflow) out.stateOverflow = true;
     if (ov.vars) for (const k of ov.vars) out.vars.add(k);
   }
   return out;
@@ -569,9 +572,10 @@ function mergeStateSets(...sets) {
       if (seen.has(k)) continue;
       seen.add(k);
       if (states.length >= MAX_TRACKED_ENVS) {
+        overflow.stateOverflow = true;
         const ref = states[0];
         if (!ref) {
-          overflow = { vars: new Set(), cwd: true, allEnv: true };
+          overflow = { vars: new Set(), cwd: true, root: false, allEnv: true, stateOverflow: true };
         } else {
           if (st.cwd !== ref.cwd || st.pwd !== ref.pwd) overflow.cwd = true;
           for (const key of TRACKED_ENV_KEYS) {
@@ -753,13 +757,142 @@ const BENIGN_DEPTH_CMDS = new Set(['echo', 'true', 'false', 'printf', ':']);
 const DIR_CREATING_CMDS = new Set(['mktemp', 'mkdir', 'md', 'git', 'cp', 'copy-item', 'new-item']);
 const MAX_BENIGN_DEPTH_STEPS = 64;
 
-function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { powershell = false } = {}) {
+const MAX_WRAPPER_STATES = 64;
+
+function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec = null, skipPositional = false, unknownTakesVal = true, powershell = false } = {}) {
   const tokEnv = tokenizeEnv(envObj);
-  for (let k = startIdx; k < rawWords.length; k++) {
-    const raw = rawWords[k];
-    if (rawWordHasExpansion(raw, { powershell })) return true;
-    const res = tokenize(raw, { env: tokEnv, powershell, strict: true });
-    if (res.unterminated || res.heredocOpen || res.heredocExpands || res.heredocOdd || res.comment) return true;
+  const nextNonRedir = (from) => {
+    let k = from;
+    while (k < rawWords.length) {
+      const raw = rawWords[k];
+      const res = tokenize(raw, { env: tokEnv, powershell, strict: true });
+      if (res.unterminated || res.heredocOpen || res.heredocExpands || res.heredocOdd || res.comment) return { bad: true, k };
+      const first = res.tokens.find((t) => t.type === 'word');
+      if (!first) { k++; continue; }
+      if (isRedirToken(first)) {
+        k += REDIR_STANDALONE.test(redirText(first)) ? 2 : 1;
+        continue;
+      }
+      return { bad: false, done: false, k, raw, res, first };
+    }
+    return { bad: false, done: true, k: rawWords.length };
+  };
+  const skipValueToken = (from) => {
+    const nr = nextNonRedir(from);
+    if (nr.bad) return null;
+    return nr.done ? rawWords.length : nr.k + 1;
+  };
+  const initPos = !skipPositional && spec?.positional ? spec.positional : 0;
+  const visited = new Set();
+  const worklist = [];
+  const push = (k, posLeft, endOfOpts) => {
+    const key = `${k}:${posLeft}:${endOfOpts ? 1 : 0}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    worklist.push({ k, posLeft, endOfOpts });
+  };
+  // Unknown option without '=' may consume either 0 or 1 following token.
+  push(startIdx, initPos, false);
+  if (unknownTakesVal && startIdx < rawWords.length) {
+    const after = skipValueToken(startIdx);
+    if (after === null) return true;
+    push(after, initPos, false);
+  }
+  let steps = 0;
+  while (worklist.length > 0) {
+    if (++steps > MAX_WRAPPER_STATES) return true;
+    const { k: curK, posLeft, endOfOpts } = worklist.pop();
+    const nr = nextNonRedir(curK);
+    if (nr.bad) return true;
+    if (nr.done) continue;
+    const { k, raw, res, first } = nr;
+    const ft = first.text;
+    const hasExp = rawWordHasExpansion(raw, { powershell }) || Boolean(first.dynamic || first.arith || first.paramOp || first.subs?.length);
+    if (spec && !endOfOpts) {
+      if (ft === '--') {
+        push(k + 1, posLeft, true);
+        continue;
+      }
+      if (spec.dashNumber && /^[-+]\d+$/.test(ft)) {
+        push(k + 1, posLeft, false);
+        continue;
+      }
+      if (hasExp && (!spec.acceptsAssign || !/^[A-Za-z_]\w*=/.test(ft))) return true;
+      if (ft.startsWith('-') && ft !== '-') {
+        if (ft.startsWith('--')) {
+          const eq = ft.indexOf('=');
+          const flagName = eq >= 0 ? ft.slice(2, eq) : ft.slice(2);
+          const fullFlag = `--${flagName}`;
+          if (spec.split?.includes(fullFlag)) return true;
+          if (eq < 0 && (spec.clear?.includes(fullFlag) || spec.noValLong?.includes(flagName))) {
+            push(k + 1, posLeft, false);
+            continue;
+          }
+          if (spec.optValLong?.includes(flagName)) {
+            push(k + 1, posLeft, false);
+            continue;
+          }
+          if (spec.long?.includes(flagName)) {
+            if (eq >= 0) {
+              push(k + 1, posLeft, false);
+            } else {
+              const after = skipValueToken(k + 1);
+              if (after === null) return true;
+              push(after, posLeft, false);
+            }
+            continue;
+          }
+          push(k + 1, posLeft, false);
+          if (eq < 0) {
+            const after = skipValueToken(k + 1);
+            if (after === null) return true;
+            push(after, posLeft, false);
+          }
+          continue;
+        }
+        let posLeftNext = posLeft;
+        let extra = 0;
+        let hitSplit = false;
+        let hitUnknown = false;
+        for (let j = 1; j < ft.length; j++) {
+          const ch = ft[j];
+          const sf = `-${ch}`;
+          if (spec.split?.includes(sf)) { hitSplit = true; break; }
+          if (spec.clear?.includes(sf) || spec.noValShort?.includes(ch)) continue;
+          if (spec.short?.includes(ch)) {
+            if ((wname === 'chrt' || wname === 'taskset' || wname === 'ionice') && ch === 'p') posLeftNext = 0;
+            if (j + 1 === ft.length) extra = 1;
+            break;
+          }
+          hitUnknown = true;
+          break;
+        }
+        if (hitSplit) return true;
+        if (hitUnknown) {
+          push(k + 1, posLeftNext, false);
+          const after = skipValueToken(k + 1);
+          if (after === null) return true;
+          push(after, posLeftNext, false);
+        } else if (extra) {
+          const after = skipValueToken(k + 1);
+          if (after === null) return true;
+          push(after, posLeftNext, false);
+        } else {
+          push(k + 1, posLeftNext, false);
+        }
+        continue;
+      }
+    }
+    if (spec?.acceptsAssign && /^[A-Za-z_]\w*=/.test(ft)) {
+      push(k + 1, posLeft, endOfOpts);
+      continue;
+    }
+    if (posLeft > 0) {
+      if (hasExp) return true;
+      push(k + 1, posLeft - 1, true);
+      continue;
+    }
+    if (hasExp) return true;
     for (const t of res.tokens) {
       if (t.type !== 'word') continue;
       if (t.dynamic || t.arith || t.paramOp || t.subs?.length) return true;
@@ -863,7 +996,8 @@ function isBenignDepthSnippet(command, { powershell = false } = {}) {
 export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = process.env, powershell = false, depth = 0, mktemp = 'include', overflow = false } = {}) {
   const out = [];
   if (depth > 3) {
-    return { dirs: out, uncertain: isBenignDepthSnippet(command, { powershell }) ? null : 'depth-limit' };
+    const benign = isBenignDepthSnippet(command, { powershell });
+    return benign ? { dirs: out, uncertain: null } : { dirs: out, uncertain: 'depth-limit', uncertainReason: 'state-overflow' };
   }
   const segs = splitRawSegments(command, { powershell });
   const expandWord = (raw, envObj) => {
@@ -880,7 +1014,8 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
   let fail = { states: [], overflow: emptyOverflow() };
   let prevOp = null;
   let uncertain = null;
-  const markUncertain = (label) => { if (!uncertain) uncertain = label; };
+  let uncertainReason = null;
+  const markUncertain = (label, reason = 'state-overflow') => { if (!uncertain) { uncertain = label; uncertainReason = reason; } };
   const stack = [];
   const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
   const pushSubshell = () => {
@@ -938,7 +1073,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       for (const sub of word.subs) {
         const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, pwd: subPwd, env: subEnv, depth: depth + 1, mktemp, overflow: subOv });
         for (const p of subRes.dirs) emit(p);
-        if (subRes.uncertain) markUncertain(subRes.uncertain);
+        if (subRes.uncertain) markUncertain(subRes.uncertain, subRes.uncertainReason);
       }
       return true;
     };
@@ -957,6 +1092,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       let sawWrapper = false;
       let queryOnly = false;
       let handledBySplit = false;
+      let wrapperUnknownRoot = false;
       let wrapperUnknownCwd = false;
       let wrapperUnknownEnv = false;
       const prefixWords = [];
@@ -973,6 +1109,14 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         }
       };
       const applyWrapperContextFlags = (spec, flag) => {
+        if (spec.unknownRoot?.includes(flag)) {
+          wrapperUnknownRoot = true;
+          wrapperUnknownCwd = true;
+          segDir = null;
+          segPwd = null;
+          segOv.cwd = true;
+          segOv.root = true;
+        }
         if (spec.unknownCwd?.includes(flag)) {
           wrapperUnknownCwd = true;
           segDir = null;
@@ -1005,7 +1149,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       };
       const applyWrapperUnset = (valWord) => {
         if (!valWord || valWord.dynamic || !valWord.text) {
-          markUncertain('env -u');
+          markUncertain('env -u', 'unresolved-context');
           return;
         }
         if (TRACKED_ENV_VARS.has(valWord.text)) {
@@ -1027,13 +1171,13 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       };
       const applyWrapperSplit = (valWord) => {
         if (!valWord || valWord.dynamic || !valWord.text) {
-          markUncertain('env -S');
+          markUncertain('env -S', 'unresolved-context');
           handledBySplit = true;
           return;
         }
         // Reject GNU env -S backslash escapes beyond literal quote/backslash escapes (e.g. \s, \t, \c, \_).
         if (/\\[^\\'"]/.test(valWord.text) || depth >= 3) {
-          markUncertain('env -S');
+          markUncertain('env -S', depth >= 3 && !/\\[^\\'"]/.test(valWord.text) ? 'state-overflow' : 'unresolved-context');
           handledBySplit = true;
           return;
         }
@@ -1045,7 +1189,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             if (exp.length === 1 && !exp[0].dynamic) {
               trailing.push(`'${exp[0].text.replace(/'/g, `'\\''`)}'`);
             } else {
-              markUncertain('env -S');
+              markUncertain('env -S', 'unresolved-context');
               handledBySplit = true;
               return;
             }
@@ -1057,7 +1201,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         const subOv = segDir === null ? mergeOverflow(segOv, { cwd: true }) : segOv;
         const subRes = analyzeDirsCreatedBy(splitCmd, { cwd: segDir, pwd: segPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
         for (const p of subRes.dirs) emit(p);
-        if (subRes.uncertain) markUncertain(subRes.uncertain);
+        if (subRes.uncertain) markUncertain(subRes.uncertain, subRes.uncertainReason);
         handledBySplit = true;
       };
       const applyWrapperValFlag = (wname, spec, flag, valWord) => {
@@ -1131,7 +1275,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             continue;
           }
           if (ow.dynamic && (!spec.acceptsAssign || !/^[A-Za-z_]\w*=/.test(ot))) {
-            markUncertain(wname);
+            markUncertain(wname, 'unresolved-context');
             handledBySplit = true;
             break;
           }
@@ -1182,7 +1326,14 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperValFlag(wname, spec, fullFlag, valWord);
               continue;
             }
-            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { powershell })) markUncertain(wname);
+            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { wname, spec, skipPositional: skipPidOnly, unknownTakesVal: eq < 0, powershell })) {
+              markUncertain(wname, 'unresolved-context');
+            }
+            for (let k = idx; k < rawWords.length; k++) {
+              for (const rw of expandWord(rawWords[k], curEnv)) {
+                if (scanSubs(rw, segDir, segPwd, curEnv)) hasSubs = true;
+              }
+            }
             handledBySplit = true;
             break;
           }
@@ -1219,7 +1370,14 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
               applyWrapperValFlag(wname, spec, sf, valWord);
               break;
             }
-            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { powershell })) markUncertain(wname);
+            if (wrapperRestCanCreateDirs(rawWords, idx, curEnv, { wname, spec, skipPositional: skipPidOnly, unknownTakesVal: true, powershell })) {
+              markUncertain(wname, 'unresolved-context');
+            }
+            for (let k = idx; k < rawWords.length; k++) {
+              for (const rw of expandWord(rawWords[k], curEnv)) {
+                if (scanSubs(rw, segDir, segPwd, curEnv)) hasSubs = true;
+              }
+            }
             handledBySplit = true;
             break;
           }
@@ -1275,6 +1433,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       let failOv = cloneOverflow(inOv);
       const effOv = segOv;
       const effOvAny = hasOverflow(effOv);
+      const effOvReason = effOv.stateOverflow ? 'state-overflow' : 'unresolved-context';
       const effAllOrVsHome = effOv.allEnv || effOv.vars.has('VIBESQUAD_HOME');
       const effAnyDynamicUncertain = (words) => words.some((w) => wordDependsOnOverflow(w, effOv));
       if (!name) {
@@ -1353,27 +1512,27 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       } else if (name === 'mktemp') {
         // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
         if (mktemp !== 'exclude') {
-          if (effOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: effOv, powershell })) markUncertain('mktemp -d');
+          if (effOvAny && mktempDependsOnOverflow(args, { env: segEnv, cmdHasExp, inlineTmpdirOverride, inlineTmpdirExp, overflow: effOv, powershell })) markUncertain('mktemp -d', effOvReason);
           const { targets, unresolved } = analyzeMktempTargets(args, segDir, segEnv, at, { powershell });
-          if (unresolved) markUncertain('unresolved-target');
+          if (unresolved) markUncertain('unresolved-target', 'unresolved-target');
           for (const p of targets) if (p) emit(p);
         }
       } else if (SHELLS.has(name)) {
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
         if (i >= 0 && args[i + 1]) {
-          if ((effOvAny || segDir === null) && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
-          else if (depth >= 3) markUncertain('depth-limit');
+          if ((effOvAny || segDir === null) && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name, effOvReason);
+          else if (depth >= 3) markUncertain('depth-limit', 'state-overflow');
           else {
             const subOv = segDir === null ? mergeOverflow(effOv, { cwd: true }) : effOv;
             const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: segDir, pwd: segPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
             for (const p of subRes.dirs) emit(p);
-            if (subRes.uncertain) markUncertain(subRes.uncertain);
+            if (subRes.uncertain) markUncertain(subRes.uncertain, subRes.uncertainReason);
           }
         }
       } else if (mktemp !== 'only') {
         if (name === 'mkdir' || name === 'md') {
           const ops = operands(args, VALUE_OPTS.mkdir).filter((w) => !/^-/.test(w.text));
-          if (effOvAny && ops.length && (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && ops.some((w) => !isAbsoluteFixedWord(w))))) markUncertain(name);
+          if (effOvAny && ops.length && (effAllOrVsHome || effOv.root || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && ops.some((w) => !isAbsoluteFixedWord(w))))) markUncertain(name, effOvReason);
           for (const w of ops) add(at(segDir, w));
         } else if (name === 'git') {
           let base = segDir;
@@ -1399,7 +1558,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             const [url, dest] = operands(cloneArgs, VALUE_OPTS.clone);
             if (effOvAny) {
               const destFixed = dest ? isAbsoluteFixedWord(dest) || (baseIsFixed && !isWordDynamic(dest)) : (baseIsFixed && Boolean(url) && !isWordDynamic(url));
-              if (effAllOrVsHome || cmdHasExp || gitFlagDynamic || effAnyDynamicUncertain(cloneArgs) || (effOv.cwd && !destFixed)) markUncertain('git clone');
+              if (effAllOrVsHome || effOv.root || cmdHasExp || gitFlagDynamic || effAnyDynamicUncertain(cloneArgs) || (effOv.cwd && !destFixed)) markUncertain('git clone', effOvReason);
             }
             const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
             add(at(base, dest ?? (derived ? { text: derived } : null)));
@@ -1417,7 +1576,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
             if (effOvAny) {
               const destFixed = isAbsoluteFixedWord(dest);
               const srcFixed = !to || !exists(to) || ops.every(isAbsoluteFixedWord);
-              if (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && (!destFixed || !srcFixed))) markUncertain(name);
+              if (effAllOrVsHome || effOv.root || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && (!destFixed || !srcFixed))) markUncertain(name, effOvReason);
             }
             if (to && !exists(to)) add(to);
             else if (to) for (const src of ops) {
@@ -1428,7 +1587,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
         } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
           const i = args.findIndex((w) => /^-path$/i.test(w.text));
           const target = i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0];
-          if (effOvAny && (effAllOrVsHome || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && !isAbsoluteFixedWord(target)))) markUncertain(name);
+          if (effOvAny && (effAllOrVsHome || effOv.root || cmdHasExp || effAnyDynamicUncertain(origArgs) || (effOv.cwd && !isAbsoluteFixedWord(target)))) markUncertain(name, effOvReason);
           add(at(segDir, target));
         }
       }
@@ -1467,7 +1626,7 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       prevOp = op;
     }
   }
-  return { dirs: out, uncertain };
+  return uncertain ? { dirs: out, uncertain, uncertainReason } : { dirs: out, uncertain: null };
 }
 
 /** Absolute dirs `command` would newly create, best effort. `mktemp`: 'include' (default), 'exclude', or 'only'. */
@@ -1713,6 +1872,11 @@ export function dirGuardRefusal(dir, { reason } = {}) {
     return `vs dir-guard: refused: ${dir} could not be checked safely because the mktemp -d destination could not be resolved against the known environment, so VibeSquad internal state safety cannot be verified ` +
       '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
       'Use a literal or already-set path for the mktemp -d template, -p/--tmpdir, or TMPDIR.';
+  }
+  if (reason === 'unresolved-context') {
+    return `vs dir-guard: refused: ${dir} could not be checked safely because the execution context (root, working directory, environment, or wrapper options) could not be resolved, so VibeSquad internal state safety cannot be verified ` +
+      '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
+      'Remove ambiguous wrapper options or context flags, or use a literal path outside VibeSquad internal state.';
   }
   if (reason === 'state-overflow') {
     const why = dir === 'depth-limit'

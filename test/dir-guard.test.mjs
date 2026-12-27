@@ -1864,3 +1864,120 @@ test("Solid659 H1/M1: sudo context-changing flags fail closed and benign unknown
   assert.match(check('env --default-signal=PIPE mktemp -d "$HOME/.vibesquad/x.XXXXXX"') ?? "", /VibeSquad internal state/, "M1 signal opt + protected mktemp");
   assert.match(check('env --default-signal mktemp -d "$HOME/.vibesquad/x.XXXXXX"') ?? "", /VibeSquad internal state/, "M1 bare signal opt + protected mktemp");
 });
+
+test("Solid662 H1: sudo -R / --chroot treats filesystem root as unresolved for dir creation", () => {
+  const sHome = join(root, "h662-h1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(sHome, ".cache", "vs-test-tmp", "safe-662-h1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-662-h1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+
+  // Literal absolute paths under sudo -R / --chroot do NOT resolve against the host root.
+  for (const cmd of [
+    "sudo -R /some/root mktemp -d /tmp/foo.XXXXXX",
+    "sudo --chroot=/some/root mktemp -d /tmp/foo.XXXXXX",
+    "sudo --chroot /some/root mktemp -d /tmp/foo.XXXXXX",
+    "sudo -R/some/root mktemp -d /tmp/foo.XXXXXX",
+    "sudo -R /some/root -D /tmp mktemp -d /tmp/foo.XXXXXX",
+    "sudo -D /tmp -R /some/root mktemp -d /tmp/foo.XXXXXX",
+    "sudo -R /some/root env -C /tmp mktemp -d /tmp/foo.XXXXXX",
+    `sudo -R /some/root mktemp -d "${safeTmp}/foo.XXXXXX"`,
+    "sudo -R /some/root sh -c 'mktemp -d /tmp/foo.XXXXXX'",
+    "sudo -R /some/root env -S 'mktemp -d /tmp/foo.XXXXXX'",
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: hEnv, mktemp: "only" });
+    assert.ok(res.uncertain, `H1 uncertain expected: ${cmd}`);
+    const refusal = checkMktemp(cmd) ?? "";
+    assert.match(refusal, /could not be checked safely/, `H1 refuse: ${cmd}`);
+    assert.doesNotMatch(refusal, /exceeded the state limit/, `H1 must not report state limit: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "sudo -R /some/root mkdir /tmp/foo",
+    "sudo --chroot=/some/root mkdir /tmp/foo",
+    `sudo -R /some/root mkdir "${safeTmp}/foo"`,
+    "sudo -R /some/root sh -c 'mkdir /tmp/foo'",
+    `sudo -R /some/root git clone https://example.com/repo.git "${safeTmp}/repo"`,
+    `sudo -R /some/root cp -r /a "${safeTmp}/b"`,
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: hEnv });
+    assert.ok(res.uncertain, `H1 dir-create uncertain expected: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /vs dir-guard: refused:/, `H1 hook refuse: ${cmd}`);
+  }
+
+  assert.match(checkHook(`sudo -R /some/root mkdir "${safeTmp}/foo"`) ?? "", /could not be checked safely/, "H1 host-managed mkdir still refused under chroot");
+  // Non-dir-creating commands under sudo -R / --chroot still pass, and chroot does not leak to later commands.
+  for (const cmd of [
+    "sudo -R /some/root true",
+    "sudo --chroot=/some/root true",
+    "sudo -R /some/root echo hi",
+    "sudo -R /some/root mktemp /tmp/foo.XXXXXX",
+    "sudo -R /some/root mktemp -u -d /tmp/foo.XXXXXX",
+    "sudo -R /some/root sh -c 'true'",
+    "sudo -R /some/root true; mktemp -d /tmp/foo.XXXXXX",
+    `sudo -R /some/root true; mkdir "${safeTmp}/after-chroot"`,
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `H1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `H1 hook allow: ${cmd}`);
+  }
+});
+
+test("Solid662 M1: unknown wrapper option only checks candidate command positions and avoids bogus state-limit refusals", () => {
+  const sHome = join(root, "h662-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-662-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-662-m1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+
+  // Plain data arguments naming dir-creating commands must NOT trigger false refusals.
+  for (const cmd of [
+    "timeout --verb 1 printf '%s' git",
+    "timeout --verb=1 printf '%s' git",
+    "timeout --verb --signal KILL 1 printf '%s' git",
+    "timeout --verb 1 >/dev/null printf '%s' git",
+    "env --unknown-opt printf '%s' mktemp",
+    "env --unknown-opt=val printf '%s' mktemp",
+    "env --unknown-opt=val echo mkdir",
+    "env --unknown-opt FOO=bar printf '%s' mktemp",
+    "env -Z printf '%s' mktemp",
+    "env --unknown-opt -- printf '%s' mktemp",
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `M1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `M1 hook allow: ${cmd}`);
+  }
+
+  // Real candidate dir-creating / shell / wrapper commands after an unknown option MUST fail closed
+  // with an accurate context refusal (NOT a state-limit refusal).
+  for (const cmd of [
+    "timeout --verb 1 mktemp -d",
+    "timeout --verb 1 sh -c 'mktemp -d'",
+    "timeout --verb 1 env mktemp -d",
+    "timeout --verb=1 1 mktemp -d",
+    "timeout --verb --signal=KILL 1 mktemp -d",
+    "env --unknown-opt -S 'mktemp -d'",
+    "env --unknown-opt --split-string='mktemp -d'",
+    "env --unknown-opt -- mktemp -d",
+    "env --unknown-opt FOO=bar mktemp -d",
+    "env --unknown-opt sh -c 'mktemp -d'",
+    "env --unknown-opt echo mkdir",
+    "sudo -i mktemp -d",
+    "env --future-opt mktemp -d foo.XXXXXX",
+  ]) {
+    const refusal = checkMktemp(cmd) ?? "";
+    assert.match(refusal, /could not be checked safely/, `M1 refuse: ${cmd}`);
+    assert.doesNotMatch(refusal, /exceeded the state limit/, `M1 must not report state limit: ${cmd}`);
+  }
+
+  // Command substitution in a trailing arg after an unknown option is still scanned for internal state.
+  assert.match(
+    checkMktemp('timeout --verb 1 printf "%s" "$(mktemp -d "$HOME/.vibesquad/x.XXXXXX")"') ?? "",
+    /VibeSquad internal state/,
+    "M1 trailing subshell targeting protected dir"
+  );
+});
