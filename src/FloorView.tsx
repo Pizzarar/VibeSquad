@@ -14,6 +14,7 @@ import {
   type FloorInspectorTarget,
   type FloorStripChip,
 } from "./floorLogic";
+import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
 import { formatDurationShort, type FeatureTimelineTiming } from "./featureTimelineTiming";
@@ -116,22 +117,29 @@ function useElementSize<T extends HTMLElement>() {
   return [ref, size] as const;
 }
 
+function decideTargetForItem(insp: FloorInspectorTarget, item: ActionableItem): TimelineDecideTarget {
+  if (item.kind === "held-work") {
+    return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: insp.rowKey ?? item.id };
+  }
+  if (item.kind === "blocked-unit") {
+    return { kind: "blocked-work", workId: item.id, askId: `blocked:${item.id}`, key: insp.rowKey ?? item.id };
+  }
+  return { askId: item.id, key: insp.rowKey ?? item.id };
+}
+
 function decideTargetFor(insp: FloorInspectorTarget): TimelineDecideTarget | undefined {
   if (insp.decideKind === "proposal" && insp.rowKey) {
     return { kind: "proposal", askId: insp.rowKey, key: insp.rowKey };
   }
-  const item = insp.actionableItem;
-  if (item?.kind === "held-work") {
-    return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: insp.rowKey ?? item.id };
-  }
-  if (item?.kind === "blocked-unit") {
-    return { kind: "blocked-work", workId: item.id, askId: `blocked:${item.id}`, key: insp.rowKey ?? item.id };
-  }
-  if (item?.kind === "ask-agent") {
-    return { askId: item.id, key: insp.rowKey ?? item.id };
-  }
+  if (insp.actionableItem) return decideTargetForItem(insp, insp.actionableItem);
   if (insp.workId) return { workId: insp.workId, key: insp.rowKey ?? insp.workId };
   return undefined;
+}
+
+function shortChoiceLabel(item: ActionableItem): string {
+  const raw = item.text.trim().replace(/\s+/g, " ");
+  const label = raw || item.id;
+  return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
 }
 
 function ChunkStrip({ chunks }: { chunks: readonly FloorChunk[] }) {
@@ -1112,11 +1120,17 @@ export function FloorView({
                                     className="floor-btn floor-btn-primary"
                                     onClick={e => {
                                       e.stopPropagation();
+                                      if ((ub.actionableItems?.length ?? 0) > 1) {
+                                        openInspector(ub.key);
+                                        return;
+                                      }
                                       const target = model.inspectors[ub.key];
                                       onOpenDecide(target ? decideTargetFor(target) : undefined);
                                     }}
                                   >
-                                    {canEdit ? "Decide" : "View"}
+                                    {(ub.actionableItems?.length ?? 0) > 1
+                                      ? "Choose ask"
+                                      : canEdit ? "Decide" : "View"}
                                   </button>
                                 ) : (
                                   <button
@@ -1361,7 +1375,7 @@ export function FloorView({
                   {oneMovingFillLeft && (
                     <section
                       ref={belowNextRef}
-                      className="floor-next is-under-solo"
+                      className="floor-next"
                       aria-label="Next up"
                       data-testid="floor-next"
                     >
@@ -1761,14 +1775,30 @@ export function FloorView({
 
             <div className="floor-insp-actions">
               {inspector.canDecide && onOpenDecide && (
-                <button
-                  type="button"
-                  className="floor-btn floor-btn-primary"
-                  data-testid="floor-insp-decide"
-                  onClick={() => onOpenDecide(decideTargetFor(inspector))}
-                >
-                  {canEdit ? "Decide" : "View decision"}
-                </button>
+                (inspector.actionableItems?.length ?? 0) > 1 ? (
+                  inspector.actionableItems!.map(item => (
+                    <button
+                      key={`${item.kind}:${item.id}`}
+                      type="button"
+                      className="floor-btn floor-btn-primary"
+                      data-actionable-kind={item.kind}
+                      data-actionable-id={item.id}
+                      title={item.text}
+                      onClick={() => onOpenDecide(decideTargetForItem(inspector, item))}
+                    >
+                      {`Go to Decide: ${shortChoiceLabel(item)}`}
+                    </button>
+                  ))
+                ) : (
+                  <button
+                    type="button"
+                    className="floor-btn floor-btn-primary"
+                    data-testid="floor-insp-decide"
+                    onClick={() => onOpenDecide(decideTargetFor(inspector))}
+                  >
+                    {canEdit ? "Decide" : "View decision"}
+                  </button>
+                )
               )}
               {inspector.featureKey && onOpenFeature && (
                 <button
@@ -1797,18 +1827,22 @@ export function FloorView({
                   data-testid="floor-insp-ask"
                   onClick={() =>
                     onAskOverlord(
-                      [
-                        `Floor item: ${inspector.title} (${projectName || projectId})`,
-                        `Status: ${inspector.badge}`,
-                        inspector.reason ? `Reason: ${inspector.reason}` : "",
-                        inspector.lastLine ? `Last: ${inspector.lastLine}` : "",
-                      ]
-                        .filter(Boolean)
-                        .join("\n"),
+                      !inspector.canDecide && (inspector.tone === "blocked" || inspector.badge === "Failed" || inspector.badge === "Paused" || inspector.badge === "Stalled")
+                        ? `What happened with "${inspector.title}"? ${inspector.reason ?? ""}`.trim()
+                        : [
+                            `Floor item: ${inspector.title} (${projectName || projectId})`,
+                            `Status: ${inspector.badge}`,
+                            inspector.reason ? `Reason: ${inspector.reason}` : "",
+                            inspector.lastLine ? `Last: ${inspector.lastLine}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join("\n"),
                     )
                   }
                 >
-                  Ask Overlord
+                  {!inspector.canDecide && (inspector.tone === "blocked" || inspector.badge === "Failed" || inspector.badge === "Paused" || inspector.badge === "Stalled")
+                    ? "Ask what happened"
+                    : "Ask Overlord"}
                 </button>
               )}
             </div>

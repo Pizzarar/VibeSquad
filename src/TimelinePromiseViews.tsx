@@ -202,7 +202,7 @@ export function PromiseViewSwitch({
   return (
     <div
       ref={wrapRef}
-      className="pv-switch pv-switch-floor-first"
+      className="pv-switch"
       role="group"
       aria-label="Timeline view mode"
       data-testid="pv-switch"

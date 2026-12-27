@@ -98,7 +98,7 @@ test("B1 frame with skin OFF is unchanged (no mock ramp/vbar/Full size)", { skip
       routeHandlers: makeRoutes({ scheduler: SCHEDULER_FIXTURE }),
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline"); localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
       defaultTimeout: 10_000,
     });
 
@@ -140,7 +140,7 @@ test("B1 frame with skin ON: rail, .win/.ramp, .vbar + Full size, splitter resiz
       routeHandlers: makeRoutes({ scheduler: SCHEDULER_FIXTURE }),
       url: baseUrl + "/?demo=1&riff=1",
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.skin", "final-mock"); localStorage.removeItem("vs.plain"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
+      initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline"); localStorage.setItem("vs.skin", "final-mock"); localStorage.removeItem("vs.plain"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}));`,
       defaultTimeout: 10_000,
     });
     page.on("request", req => {

@@ -328,6 +328,7 @@ test("M1 desktop: Resume reuses HoldControls confirm dialog (cancel, success, 40
   await openMockPage(t, {
     items: [],
     agents,
+    initExtra: `localStorage.setItem("vs.timeline.promiseView.v2","timeline");`,
     getWork: () => currentWork,
     onUnhold: async (r, payload) => {
       calls.push({ mode, payload });
@@ -376,6 +377,7 @@ test("M1 desktop: Go to Decide on a held row that disappears before Decide refre
   await openMockPage(t, {
     items: [ask("b1", "beta")],
     agents,
+    initExtra: `localStorage.setItem("vs.timeline.promiseView.v2","timeline");`,
     getWork: () => currentWork,
     path: "/?riff=1&calm=1&team=alpha",
   }, async (page) => {
@@ -404,6 +406,7 @@ test("M1 phone: On hold section shows row outside Needs you count and Resume wor
   await openMockPage(t, {
     items: [ask("a1", "alpha")],
     agents,
+    initExtra: `localStorage.setItem("vs.timeline.promiseView.v2","timeline");`,
     getWork: () => currentWork,
     onUnhold: async (r, payload) => {
       unholdCalls.push(payload);
@@ -636,6 +639,7 @@ test("F2 desktop: successful Resume does not steal focus from a text box focused
   await openMockPage(t, {
     items: [ask("a1", "alpha")],
     agents,
+    initExtra: `localStorage.setItem("vs.timeline.promiseView.v2","timeline");`,
     getWork: () => currentWork,
     onUnhold: async (r, payload) => {
       await new Promise((resolve) => setTimeout(resolve, 600));

@@ -97,6 +97,7 @@ export type FloorUnblockItem = {
   actionKind: "decide" | "inspect";
   actionLabel: "Decide" | "Inspect";
   actionableItem: ActionableItem | null;
+  actionableItems?: ActionableItem[];
 };
 
 export type FloorMovingCard = {
@@ -222,6 +223,7 @@ export type FloorInspectorTarget = {
   agentId: string | null;
   workId: string | null;
   actionableItem: ActionableItem | null;
+  actionableItems?: ActionableItem[];
   rowKey: string | null;
   canDecide: boolean;
   decideKind: "proposal" | "actionable" | null;
@@ -1336,6 +1338,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       agentId: primaryAgent?.agent.id ?? null,
       workId: workIds[0] ?? null,
       actionableItem: actionableItems[0] ?? null,
+      actionableItems,
       rowKey: firstRowKey,
       canDecide: actionableItems.length > 0 || !!firstRow?.ask,
       decideKind: actionableItems.length > 0 || firstRow?.ask ? "actionable" : null,
@@ -1376,6 +1379,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           actionKind: "decide",
           actionLabel: "Decide",
           actionableItem: firstAction,
+          actionableItems: items,
         };
         unblock.push(item);
         stateSignatures[key] = "needs-you";
@@ -1399,6 +1403,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           agentId: item.agentId,
           workId: item.workId,
           actionableItem: firstAction,
+          actionableItems: items,
           rowKey: row.key,
           canDecide: true,
           decideKind: "actionable",
@@ -1661,6 +1666,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       agentId: primaryAgent?.agent.id ?? row.agentIds[0] ?? null,
       workId: workIds[0] ?? null,
       actionableItem: row.actionableItems?.[0] ?? null,
+      actionableItems: row.actionableItems ?? [],
       rowKey: row.key,
       canDecide: (row.actionableItems?.length ?? 0) > 0 || !!row.ask,
       decideKind: (row.actionableItems?.length ?? 0) > 0 || row.ask ? "actionable" : null,

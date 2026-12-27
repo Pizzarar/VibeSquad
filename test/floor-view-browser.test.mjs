@@ -1656,3 +1656,65 @@ test("What finished shows all 5 real finished items when there is room at 1920x1
     await tight.context.close();
   });
 });
+
+test("Floor parity: multi-ask rows never pick one silently and blocked rows offer Ask what happened (not Decide)", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "rn-multi-a", provider: "codex", title: "Worker A", status: "idle", updatedAt: min(4), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", "needs-you": "pick", "needs-you-reason": "First multi ask", feature: "Multi ask feature" } },
+        { id: "rn-multi-b", provider: "codex", title: "Worker B", status: "idle", updatedAt: min(3), cwd: `/workspace/${P}`, labels: { team: P, lane: "dock", role: "worker", "needs-you": "pick", "needs-you-reason": "Second multi ask", feature: "Multi ask feature" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        projects: {},
+        work: [
+          {
+            workId: "w-blocked-only",
+            project: P,
+            lane: "dock",
+            state: "blocked",
+            nextAction: "Wait on upstream API",
+            blockReason: "Upstream down",
+            updatedAt: min(20),
+          },
+        ],
+        promises: [],
+        laneNext: {},
+        laneBlocked: {},
+      },
+    };
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url,
+    });
+    await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+
+    const multiRow = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Multi ask feature" });
+    await multiRow.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await multiRow.getByRole("button", { name: "Decide", exact: true }).count(), 0, "multi-ask row must never offer one silent Decide button");
+    await multiRow.getByRole("button", { name: "Choose ask" }).click();
+    const insp = page.getByTestId("floor-inspector");
+    await insp.waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await insp.getByRole("button", { name: /Go to Decide: First multi ask/ }).count(), 1);
+    assert.equal(await insp.getByRole("button", { name: /Go to Decide: Second multi ask/ }).count(), 1);
+
+    const blockedRow = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Wait on upstream API" });
+    await blockedRow.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await blockedRow.getByRole("button", { name: "Decide" }).count(), 0, "blocked row must not offer Decide");
+    await blockedRow.getByRole("button", { name: "Inspect" }).click();
+    await insp.waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await insp.getByTestId("floor-insp-decide").count(), 0);
+    assert.equal(await insp.getByRole("button", { name: "Ask what happened" }).count(), 1);
+
+    await context.close();
+  });
+});
