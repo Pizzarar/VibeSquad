@@ -33,6 +33,7 @@ import {
   FAILOVER_FROM_LABEL,
   createLeadHandoffCoordinator,
   currentLeadModel,
+  isAgentNotFoundError,
 } from "../lead-handoff.mjs";
 import {
   UNASSIGNED_TEAM_ID,
@@ -10720,8 +10721,102 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).confirmTakeover = handoffCoordinator.confirmTakeover;
     (dispose as any).sendAgentPrompt = (req: any, ctx?: any) =>
       handleSendAgentPrompt(req, ctx ?? { paseo: paseoApi });
+    let legacyPendingChecked = false;
+    async function releaseLegacyPendingContextResumes(paseo: Paseo): Promise<void> {
+      if (legacyPendingChecked) return;
+      legacyPendingChecked = true;
+      const file = path.join(baseDir(), "context-resume-pending.json");
+      let parsed: Record<string, any>;
+      try {
+        if (!fs.existsSync(file)) return;
+        const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+        parsed = raw;
+      } catch (err) {
+        log(`legacy context-resume-pending read failed: ${err}`);
+        return;
+      }
+      const entries = Object.entries(parsed);
+      if (!entries.length) {
+        try { fs.unlinkSync(file); } catch {}
+        return;
+      }
+      let all: any[];
+      try {
+        const res = await paseo.agents.list({ filter: { includeArchived: true } });
+        all = (res?.entries ?? []).map((e: any) => e?.agent ?? e).filter(Boolean);
+      } catch (err) {
+        log(`legacy context-resume-pending list failed: ${err}`);
+        return;
+      }
+      const remaining: Record<string, any> = {};
+      for (const [key, entry] of entries) {
+        const deadId = String(entry?.deadId ?? key).trim();
+        if (!deadId) continue;
+        const a = all.find((x: any) => x?.id === deadId) ?? await snap(paseo, deadId).catch(() => null);
+        const archived = Boolean(a?.archivedAt || a?.archived);
+        const hasSuccessor =
+          Boolean(String(a?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim()) ||
+          all.some((x: any) => x?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        if (!a || !archived || hasSuccessor) continue;
+        if (a.labels?.[AUTO_ARCHIVED_LABEL] !== "1") {
+          try {
+            await deps.setLabels(deadId, { [AUTO_ARCHIVED_LABEL]: "1" });
+          } catch (err) {
+            if (!isAgentNotFoundError(err)) {
+              log(`legacy context-resume-pending mark failed for ${deadId}: ${err}`);
+              remaining[key] = entry;
+              continue;
+            }
+          }
+        }
+        const labels: Labels = { ...(a.labels ?? {}), ...(entry?.labels ?? {}) };
+        const where = entry?.where?.team && entry?.where?.lane ? entry.where : teamOf(labels, a.cwd || entry?.cwd);
+        const title = String(entry?.title || a.title || deadId).trim();
+        const followUps = Array.isArray(entry?.droppedInputs) ? entry.droppedInputs.map((s: any) => String(s ?? "").trim()).filter(Boolean) : [];
+        const nextStep = String(entry?.nextStep ?? "").trim();
+        const details = [
+          followUps.length ? `Follow-up: ${followUps.join(" | ").slice(0, 1500)}` : "",
+          nextStep ? `Next step: ${nextStep.slice(0, 400)}` : "",
+        ].filter(Boolean).join("\n");
+        const notice =
+          `Legacy context-size handoff recovery (automatic VibeSquad notice, not from the owner): ` +
+          `${title} (${deadId}) was archived before a successor was spawned and has been marked wakeable — ` +
+          `a normal send can wake it.${details ? `\n${details}` : ""}`;
+        if (where?.team && where?.lane) {
+          try {
+            appendLog(where.team, { agent: deadId, lane: where.lane, type: "blocker", text: notice, refs: [deadId] });
+          } catch (err) {
+            log(`legacy context-resume-pending log failed for ${deadId}: ${err}`);
+          }
+        }
+        let lead: AgentSnap | null = null;
+        const pid = parentOf({ labels });
+        if (pid) {
+          const p = await snap(paseo, pid).catch(() => null);
+          if (p && effectiveAgentRole(p) === "lead" && !isRetiredAgent(p)) lead = p;
+        }
+        if (!lead && where?.team && where?.lane) {
+          lead = await findLead(paseo, teamIdOf(where.team, currentTeams()), where.lane).catch(() => null);
+        }
+        if (lead && lead.id !== deadId && typeof paseo?.agents?.ref === "function") {
+          await paseo.agents.ref(lead.id).send(notice, { serverPing: true }).catch((err: unknown) => {
+            log(`legacy context-resume-pending lead ping failed for ${deadId}: ${err}`);
+          });
+        }
+      }
+      if (Object.keys(remaining).length === 0) {
+        try { fs.unlinkSync(file); } catch {}
+      } else {
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(remaining), "utf8");
+        fs.renameSync(tmp, file);
+      }
+    }
+
     (dispose as any).setPaseo = (p: Paseo) => {
       paseoApi = p;
+      void releaseLegacyPendingContextResumes(p).catch((err) => log(`legacy context-resume-pending recovery failed: ${err}`));
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {
           if (lifetime.signal.aborted) return;

@@ -467,3 +467,80 @@ test("H1: runner recovery drops legacy queued/owed worker size notices (never dr
   assert.equal(owedOwner.items.length, 1, "owed owner row quoting 151k notice must survive");
   assert.equal(owedOwner.deliverable, true, "owed owner row must stay deliverable");
 });
+
+test("H2: startup releases archived stranded worker from legacy context-resume-pending.json so normal send wakes it", async () => {
+  const h = await bootHarness();
+  try {
+    const leadId = mkLead(h.runner, "★ HubH2");
+    const strandedId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-stranded", "work");
+    const replacedId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-replaced", "work");
+    const successorId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-successor", "work");
+    await until(
+      () => [leadId, strandedId, replacedId, successorId].every((id) => h.runner.status(id).status === "idle"),
+      6000,
+      "agents idle",
+    );
+    // Stamp respawnOf on successorId so replacedId has a successor.
+    await h.side.backend.updateAgent(successorId, { labels: { respawnOf: replacedId } });
+    // Archive both workers WITHOUT vs.auto-archived (simulating crash between archive and successor spawn).
+    await h.side.backend.archiveAgent(strandedId);
+    await h.side.backend.archiveAgent(replacedId);
+    await h.side.stop();
+
+    const pendingFile = path.join(VS_HOME, "context-resume-pending.json");
+    writeFileSync(
+      pendingFile,
+      JSON.stringify({
+        [strandedId]: {
+          deadId: strandedId,
+          where: { team: "vibesquad", lane: "hub" },
+          title: "W-stranded",
+          cwd: CWD,
+          labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId },
+          nextStep: "finish step 2",
+          droppedInputs: ["accepted follow-up message"],
+          createdAt: Date.now(),
+        },
+        [replacedId]: {
+          deadId: replacedId,
+          where: { team: "vibesquad", lane: "hub" },
+          title: "W-replaced",
+          cwd: CWD,
+          labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId },
+          nextStep: "already replaced",
+          createdAt: Date.now(),
+        },
+      }),
+    );
+
+    // Real restart: starts lifecycle + plugin -> setPaseo runs startup recovery once.
+    const restarted = await h.startServerSide();
+    h.side = restarted;
+
+    await until(() => !existsSync(pendingFile), 6000, "context-resume-pending.json cleared");
+    const stranded = (await restarted.backend.fetchAgent(strandedId)).agent;
+    assert.equal(stranded.labels?.["vs.auto-archived"], "1", "stranded worker marked wakeable");
+    const replaced = (await restarted.backend.fetchAgent(replacedId)).agent;
+    assert.notEqual(replaced.labels?.["vs.auto-archived"], "1", "replaced worker must not be marked wakeable");
+
+    // Coordinator told once with the follow-up intact.
+    await until(
+      () => h.adapters.claude.textsOf(leadId).some((t) => typeof t === "string" && t.includes(strandedId)),
+      6000,
+      "coordinator notified about stranded worker",
+    );
+    const leadMsgs = h.adapters.claude.textsOf(leadId).filter((t) => typeof t === "string" && t.includes(strandedId));
+    assert.equal(leadMsgs.length, 1, "coordinator told exactly once");
+    assert.ok(leadMsgs[0].includes("accepted follow-up message"), "follow-up preserved in notice");
+
+    // Normal send wakes the stranded worker!
+    await restarted.backend.sendAgentPrompt(strandedId, "resume with follow-up");
+    await until(
+      () => h.adapters.claude.textsOf(strandedId).some((t) => t === "resume with follow-up"),
+      6000,
+      "stranded worker revived by normal send",
+    );
+  } finally {
+    await h.close();
+  }
+});
