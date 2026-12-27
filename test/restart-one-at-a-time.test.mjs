@@ -1,0 +1,485 @@
+// OS-owned mutex for scripts/restart-runtime.mjs (idea-4002).
+// Uses real child processes, stubbed deps, and temp dirs only (never ~/.vibesquad, never systemctl, never real restarts).
+import "./setup/hermetic.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { EventEmitter } from "node:events";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SCRIPT_URL = new URL("../scripts/restart-runtime.mjs", import.meta.url).href;
+
+const tmpDirs = [];
+const spawnedPids = new Set();
+test.after(() => {
+  for (const pid of spawnedPids) {
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+  for (const d of tmpDirs) {
+    try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
+  }
+});
+
+function makeDir(prefix = "vs-rmx-") {
+  const d = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+
+function makeWorldDirs() {
+  const root = makeDir();
+  const outDir = path.join(root, "out");
+  const home = path.join(root, "home");
+  const configDir = path.join(root, "cfg");
+  mkdirSync(outDir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  return { root, outDir, home, configDir, lockFile: path.join(outDir, "restart-runtime.lock") };
+}
+
+function waitForFile(file, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (existsSync(file)) return resolve();
+      if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${file}`));
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+function runChild(modeConfig) {
+  const workerSource = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { spawn } from 'node:child_process';
+    import { setTimeout as delay } from 'node:timers/promises';
+
+    const cfg = JSON.parse(process.env.RMX_CFG);
+
+    // Optional pause right before writing restart-runtime.lock (between taking OS name and writing lock file).
+    if (cfg.pauseBeforeLockFile) {
+      const origWrite = fs.writeFileSync;
+      let pausedOnce = false;
+      fs.writeFileSync = function patchedWrite(file, data, opts) {
+        if (!pausedOnce && String(file) === cfg.lockFile && opts && opts.flag === 'wx') {
+          pausedOnce = true;
+          origWrite(cfg.pausedSignal, String(process.pid));
+          const sab = new Int32Array(new SharedArrayBuffer(4));
+          const end = Date.now() + 5000;
+          while (!fs.existsSync(cfg.releaseSignal) && Date.now() < end) {
+            Atomics.wait(sab, 0, 0, 15);
+          }
+        }
+        return origWrite.apply(this, arguments);
+      };
+      syncBuiltinESMExports();
+    }
+
+    const { restartRuntime } = await import(${JSON.stringify(SCRIPT_URL)});
+
+    // Optional barrier so all children reach restartRuntime at nearly the same instant.
+    if (cfg.startGateFile) {
+      if (cfg.readyFile) fs.writeFileSync(cfg.readyFile, String(process.pid));
+      const end = Date.now() + 5000;
+      while (!fs.existsSync(cfg.startGateFile) && Date.now() < end) {
+        await delay(2);
+      }
+    }
+
+    const sleepMs = cfg.sleepInBodyMs ?? 0;
+    const nowOffsetMs = cfg.nowOffsetMs ?? 0;
+    const logs = [];
+    const env = {
+      ...process.env,
+      VIBESQUAD_HOME: cfg.outDir,
+      VIBESQUAD_SYSTEMD_UNIT: 'off',
+    };
+    const deps = {
+      systemd: null,
+      now: () => Date.now() + nowOffsetMs,
+      sleep: (ms) => delay(Math.min(ms, 20)),
+      coord: async () => ({}),
+      listenerPid: () => {
+        if (cfg.entriesFile) {
+          fs.appendFileSync(cfg.entriesFile, process.pid + '\\n');
+        }
+        if (cfg.enteredSignal) {
+          fs.writeFileSync(cfg.enteredSignal, String(process.pid));
+        }
+        if (cfg.spawnGrandchildFile) {
+          const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          gc.unref();
+          fs.writeFileSync(cfg.spawnGrandchildFile, String(gc.pid));
+        }
+        if (cfg.holdInBodySignal) {
+          const sab = new Int32Array(new SharedArrayBuffer(4));
+          const end = Date.now() + (cfg.holdMaxMs ?? 10000);
+          while (!fs.existsSync(cfg.holdInBodySignal) && Date.now() < end) {
+            Atomics.wait(sab, 0, 0, 15);
+          }
+        }
+        if (sleepMs > 0) {
+          const sab = new Int32Array(new SharedArrayBuffer(4));
+          Atomics.wait(sab, 0, 0, sleepMs);
+        }
+        // Return a non-serve pid so restart stops cleanly without touching any server or spawning anything.
+        return 999999;
+      },
+      procInfo: (pid) => pid === 999999 ? { pid, ppid: 1, cmd: 'not-serve-stub' } : null,
+      spawnDetached: () => { throw new Error('stub spawnDetached should never be called'); },
+      killHard: () => {},
+      termGracefully: () => {},
+    };
+
+    const r = await restartRuntime(
+      { home: cfg.home, outDir: cfg.outDir, configDir: cfg.configDir, wait: false, resume: false, port: 49999, stopTimeoutSec: 1, bootTimeoutSec: 1 },
+      deps,
+      env,
+      (line) => logs.push(line)
+    );
+    const out = {
+      pid: process.pid,
+      ok: r.ok,
+      alreadyRunning: !!r.alreadyRunning,
+      errors: r.errors,
+      steps: r.steps.map((s) => s.step),
+      logs,
+    };
+    process.stdout.write(JSON.stringify(out) + '\\n');
+  `;
+
+  const child = spawn(process.execPath, ["--input-type=module", "-e", workerSource], {
+    env: {
+      ...process.env,
+      VIBESQUAD_SYSTEMD_UNIT: "off",
+      RMX_CFG: JSON.stringify(modeConfig),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  spawnedPids.add(child.pid);
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (c) => { stdout += c; });
+  child.stderr.on("data", (c) => { stderr += c; });
+  const done = new Promise((resolve) => {
+    child.once("exit", (code, signal) => {
+      spawnedPids.delete(child.pid);
+      let parsed = null;
+      const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+      if (lines.length) {
+        try { parsed = JSON.parse(lines.at(-1)); } catch {}
+      }
+      resolve({ pid: child.pid, code, signal, stdout, stderr, result: parsed });
+    });
+  });
+  return { child, done };
+}
+
+function readEntries(entriesFile) {
+  if (!existsSync(entriesFile)) return [];
+  return readFileSync(entriesFile, "utf8").split(/\r?\n/).filter(Boolean);
+}
+
+function stubDeps({ onEnter, nowOffsetMs = 0, listen } = {}) {
+  return {
+    systemd: null,
+    now: () => Date.now() + nowOffsetMs,
+    sleep: () => Promise.resolve(),
+    coord: async () => ({}),
+    listenerPid: () => {
+      if (onEnter) onEnter();
+      return 999999;
+    },
+    procInfo: (pid) => (pid === 999999 ? { pid, ppid: 1, cmd: "not-serve-stub" } : null),
+    spawnDetached: () => { throw new Error("stub spawnDetached should never be called"); },
+    killHard: () => {},
+    termGracefully: () => {},
+  };
+}
+
+function osSocketPath(outDir) {
+  const name = "vs-restart-" + createHash("sha256").update(realpathSync(outDir)).digest("hex").slice(0, 32);
+  return process.platform === "linux" ? "\0" + name : "\\\\.\\pipe\\" + name;
+}
+
+function tryBindSocket(outDir) {
+  return new Promise((resolve) => {
+    const srv = net.createServer((s) => s.destroy());
+    srv.once("error", (e) => resolve({ ok: false, code: e.code }));
+    srv.listen({ path: osSocketPath(outDir), exclusive: true }, () => {
+      srv.close(() => resolve({ ok: true }));
+    });
+  });
+}
+
+test("dead holder lock file + 8 children together: exactly one enters, 7 say already-running (x10)", async () => {
+  for (let round = 1; round <= 10; round++) {
+    const dirs = makeWorldDirs();
+    const entriesFile = path.join(dirs.root, "entries.log");
+    const gateFile = path.join(dirs.root, "go");
+    writeFileSync(dirs.lockFile, JSON.stringify({ pid: 4999999, at: Date.now() }));
+
+    const readyFiles = Array.from({ length: 8 }, (_, i) => path.join(dirs.root, `ready-${i}`));
+    const children = readyFiles.map((readyFile) =>
+      runChild({ ...dirs, entriesFile, startGateFile: gateFile, readyFile, sleepInBodyMs: 120 })
+    );
+    await Promise.all(readyFiles.map((f) => waitForFile(f)));
+    writeFileSync(gateFile, "go");
+
+    const outcomes = await Promise.all(children.map((c) => c.done));
+    const entries = readEntries(entriesFile);
+    const refused = outcomes.filter((o) => o.result?.alreadyRunning === true);
+    assert.equal(entries.length, 1, `round ${round}: expected 1 entry, got ${entries.length} (${entries.join(",")}); stderr=${outcomes.map((o) => o.stderr).filter(Boolean).join(" | ")}`);
+    assert.equal(refused.length, 7, `round ${round}: expected 7 already-running, got ${refused.length}; results=${JSON.stringify(outcomes.map((o) => o.result?.errors))}`);
+    assert.ok(refused.every((o) => o.result.logs.some((l) => l.includes('"reason":"already-running"'))), `round ${round}: guard outcome must be already-running`);
+    assert.equal(existsSync(dirs.lockFile), false, `round ${round}: lock file cleaned up`);
+  }
+});
+
+test("no lock file + 8 children together, one paused between taking OS name and writing lock file: still exactly one", async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const pausedSignal = path.join(dirs.root, "paused");
+  const releaseSignal = path.join(dirs.root, "release");
+
+  const holder = runChild({
+    ...dirs,
+    entriesFile,
+    pauseBeforeLockFile: true,
+    pausedSignal,
+    releaseSignal,
+  });
+  await waitForFile(pausedSignal);
+  assert.equal(existsSync(dirs.lockFile), false, "holder has the OS name but has not written lock file yet");
+
+  const contenders = Array.from({ length: 7 }, () => runChild({ ...dirs, entriesFile }));
+  const contenderOutcomes = await Promise.all(contenders.map((c) => c.done));
+  assert.equal(contenderOutcomes.filter((o) => o.result?.alreadyRunning).length, 7, "all 7 contenders must be refused");
+  assert.ok(contenderOutcomes.every((o) => o.result.logs.some((l) => l.includes('"reason":"already-running"'))));
+  assert.equal(existsSync(dirs.lockFile), false, "still no lock file while holder is paused");
+  assert.equal(readEntries(entriesFile).length, 0, "no contender entered restart body");
+
+  writeFileSync(releaseSignal, "go");
+  const holderOut = await holder.done;
+  assert.equal(holderOut.result?.alreadyRunning, false, `holder stderr=${holderOut.stderr}`);
+  assert.deepEqual(readEntries(entriesFile), [String(holder.child.pid)], "only holder entered restart body");
+  assert.equal(existsSync(dirs.lockFile), false, "lock file cleaned up");
+});
+
+test("holder killed with SIGKILL: next run enters at once even with stale lock file left behind", async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const enteredSignal = path.join(dirs.root, "entered");
+  const holdInBodySignal = path.join(dirs.root, "release");
+
+  const holder = runChild({ ...dirs, entriesFile, enteredSignal, holdInBodySignal });
+  await waitForFile(enteredSignal);
+  assert.equal(existsSync(dirs.lockFile), true, "holder wrote lock file");
+  const holderPid = holder.child.pid;
+
+  holder.child.kill("SIGKILL");
+  const killed = await holder.done;
+  assert.equal(killed.signal, "SIGKILL");
+  assert.equal(JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid, holderPid, "dead holder lock file remains");
+
+  const next = await runChild({ ...dirs, entriesFile }).done;
+  assert.equal(next.result?.alreadyRunning, false, `next run should enter; stderr=${next.stderr}`);
+  assert.equal(readEntries(entriesFile).length, 2, "both holder and next run entered");
+  assert.equal(existsSync(dirs.lockFile), false, "next run released lock file");
+});
+
+test("holder finishes quickly while contender already refused: contender does not run a second restart", async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const enteredSignal = path.join(dirs.root, "entered");
+  const holdInBodySignal = path.join(dirs.root, "release");
+
+  const holder = runChild({ ...dirs, entriesFile, enteredSignal, holdInBodySignal });
+  await waitForFile(enteredSignal);
+
+  const contender = await runChild({ ...dirs, entriesFile }).done;
+  assert.equal(contender.result?.alreadyRunning, true);
+
+  writeFileSync(holdInBodySignal, "go");
+  await holder.done;
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.deepEqual(readEntries(entriesFile), [String(holder.child.pid)], "only one restart entered");
+});
+
+test("holder alive with lock `at` 44 minutes old is refused; 46 minutes old does base takeover", async () => {
+  for (const [ageMin, expectRefused] of [[44, true], [46, false]]) {
+    const dirs = makeWorldDirs();
+    const entriesFile = path.join(dirs.root, "entries.log");
+    const enteredSignal = path.join(dirs.root, "entered");
+    const holdInBodySignal = path.join(dirs.root, "release");
+
+    const holder = runChild({
+      ...dirs,
+      entriesFile,
+      enteredSignal,
+      holdInBodySignal,
+      nowOffsetMs: -ageMin * 60000,
+    });
+    await waitForFile(enteredSignal);
+    const holderPid = holder.child.pid;
+
+    const contender = await runChild({ ...dirs, entriesFile }).done;
+    if (expectRefused) {
+      assert.equal(contender.result?.alreadyRunning, true, `${ageMin}m old lock should be refused`);
+      assert.ok(contender.result.logs.some((l) => l.includes(`pid ${holderPid}`)), `should name holder pid ${holderPid}`);
+      assert.deepEqual(readEntries(entriesFile), [String(holderPid)], "contender must not enter");
+    } else {
+      assert.equal(contender.result?.alreadyRunning, false, `${ageMin}m old lock should take over; stderr=${contender.stderr}`);
+      assert.equal(readEntries(entriesFile).length, 2, "contender entered via base takeover");
+    }
+
+    writeFileSync(holdInBodySignal, "go");
+    await holder.done;
+  }
+});
+
+test("listen fails with non-EADDRINUSE error: logs one step and runs base path", async () => {
+  const dirs = makeWorldDirs();
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const origCreateServer = net.createServer;
+  let entered = 0;
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = () => {
+      setImmediate(() => ee.emit("error", Object.assign(new Error("permission denied"), { code: "EACCES" })));
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+  try {
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const r = await restartRuntime(
+      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
+      stubDeps({ onEnter: () => { entered += 1; } }),
+      env,
+      () => {}
+    );
+    assert.equal(r.alreadyRunning, undefined);
+    assert.equal(entered, 1, "base path ran");
+    assert.equal(r.steps.filter((s) => s.step === "restart mutex unavailable").length, 1, "logged one step");
+    assert.equal(r.steps.find((s) => s.step === "restart mutex unavailable").code, "EACCES");
+  } finally {
+    net.createServer = origCreateServer;
+  }
+});
+
+test("in-process sequential runs: name is free after success, exception under lock, already-running, and lock-failed", async () => {
+  const { restartRuntime } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+
+  // 1. Success -> second run works immediately
+  {
+    const dirs = makeWorldDirs();
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    let entered = 0;
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after first run");
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+    assert.equal(entered, 2, "both sequential runs entered");
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after second run");
+  }
+
+  // 2. Exception under lock -> name freed and lock file removed
+  {
+    const dirs = makeWorldDirs();
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    const r1 = await restartRuntime(opts, stubDeps({ onEnter: () => { throw new Error("boom under lock"); } }), env, () => {});
+    assert.equal(r1.ok, false);
+    assert.equal(existsSync(dirs.lockFile), false, "lock file removed after exception");
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after exception");
+    let entered = 0;
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+    assert.equal(entered, 1, "run after exception entered");
+  }
+
+  // 3. Base already-running early return -> name freed
+  {
+    const dirs = makeWorldDirs();
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: Date.now() }));
+    const r1 = await restartRuntime(opts, { ...stubDeps(), pidAlive: (p) => p === 555555 }, env, () => {});
+    assert.equal(r1.alreadyRunning, true);
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after already-running early return");
+    rmSync(dirs.lockFile, { force: true });
+    let entered = 0;
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+    assert.equal(entered, 1);
+  }
+
+  // 4. Base lock-failed early return -> name freed
+  {
+    const dirs = makeWorldDirs();
+    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+    const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+    const origWrite = fs.default.writeFileSync;
+    fs.default.writeFileSync = function patched(file, data, o) {
+      if (String(file) === dirs.lockFile && o && o.flag === "wx") {
+        throw Object.assign(new Error("cannot create lock"), { code: "EACCES" });
+      }
+      return origWrite.apply(this, arguments);
+    };
+    syncBuiltinESMExports();
+    let r1;
+    try {
+      r1 = await restartRuntime(opts, stubDeps(), env, () => {});
+    } finally {
+      fs.default.writeFileSync = origWrite;
+      syncBuiltinESMExports();
+    }
+    assert.equal(r1.ok, false);
+    assert.ok(r1.errors.includes("could not take restart lock"));
+    assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "name free after lock-failed early return");
+    let entered = 0;
+    await restartRuntime(opts, stubDeps({ onEnter: () => { entered += 1; } }), env, () => {});
+    assert.equal(entered, 1);
+  }
+});
+
+test("grandchild process started by holder does not keep the name after holder exits", async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const gcFile = path.join(dirs.root, "grandchild.pid");
+
+  const holder = await runChild({ ...dirs, entriesFile, spawnGrandchildFile: gcFile }).done;
+  assert.equal(holder.result?.alreadyRunning, false, `holder stderr=${holder.stderr}`);
+  const gcPid = Number(readFileSync(gcFile, "utf8").trim());
+  assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+  spawnedPids.add(gcPid);
+  try {
+    // Confirm grandchild is still alive
+    assert.doesNotThrow(() => process.kill(gcPid, 0), "grandchild must still be alive");
+    // Next run must enter immediately
+    const next = await runChild({ ...dirs, entriesFile }).done;
+    assert.equal(next.result?.alreadyRunning, false, `next run should not be blocked by grandchild; stderr=${next.stderr}`);
+    assert.equal(readEntries(entriesFile).length, 2);
+  } finally {
+    try { process.kill(gcPid, "SIGKILL"); } catch {}
+    spawnedPids.delete(gcPid);
+  }
+});

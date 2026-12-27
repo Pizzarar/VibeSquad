@@ -35,6 +35,7 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -1106,6 +1107,23 @@ export function applyLaunchEnv(opts, env = process.env) {
   return env;
 }
 
+// idea-4002: OS-owned mutex name in front of restart-runtime.lock so one restart runs at a time and the OS frees it on exit.
+export function takeRestartName(outDir, platform = process.platform, onError = null) {
+  if (platform !== 'linux' && platform !== 'win32') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    try {
+      const name = 'vs-restart-' + createHash('sha256').update(realpathSync(outDir)).digest('hex').slice(0, 32);
+      const sockPath = platform === 'linux' ? '\0' + name : '\\\\.\\pipe\\' + name;
+      const srv = net.createServer((sock) => sock.destroy());
+      srv.once('error', (e) => { if (e?.code === 'EADDRINUSE') return done('busy'); onError?.(e); done(null); });
+      srv.listen({ path: sockPath, exclusive: true }, () => { srv.removeAllListeners('error'); srv.on('error', () => {}); srv.unref(); done(srv); });
+    } catch (e) { onError?.(e); done(null); }
+  });
+}
+const releaseRestartName = (srv) => srv ? new Promise((r) => { try { srv.close(() => r()); } catch { r(); } }) : Promise.resolve();
+
 // ---- the run -------------------------------------------------------------------------------------------------------
 export async function restartRuntime(opts, deps = {}, env = process.env, log = (line) => console.log(line)) {
   // R2 L2: D3's vs log/send run with restartRuntime's env (the WMI child's restored VIBESQUAD_HOME/PORT), not a bare process.env.
@@ -1195,6 +1213,19 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     log(`[${new Date(d.now()).toISOString()}] ${GUARD_OUTCOME_PREFIX}${JSON.stringify(payload)}`);
   };
 
+  const restartName = await takeRestartName(outDir, d.platform, (e) => step('restart mutex unavailable', { code: e?.code ?? null, error: e?.message ?? String(e) }));
+  const nameServer = restartName && restartName !== 'busy' ? restartName : null;
+  if (restartName === 'busy') {
+    const holder = readJson(lockFile);
+    if (!(typeof holder?.at === 'number' && Number.isFinite(holder.at) && d.now() - holder.at >= 45 * 60000)) {
+      const who = holder?.pid ? ` (pid ${holder.pid})` : '';
+      step('abort', { reason: `another restart is running${who}` });
+      emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
+      result.errors.push('already running');
+      result.alreadyRunning = true;
+      return result;
+    }
+  }
   if (!takeLock()) {
     const holder = readJson(lockFile);
     if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < 45 * 60000) {
@@ -1202,12 +1233,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running (pid ${holder.pid})` });
       result.errors.push('already running');
       result.alreadyRunning = true;
+      await releaseRestartName(nameServer);
       return result;
     }
     rmSync(lockFile, { force: true });
     if (!takeLock()) {
       emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' });
       result.errors.push('could not take restart lock');
+      await releaseRestartName(nameServer);
       return result;
     }
   }
@@ -2371,6 +2404,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     progress('finished', { ok: result.ok, resultFile: result.resultFile ?? null, ...(lastControl ? { control: lastControl } : {}) });
     const holder = readJson(lockFile);
     if (holder?.pid === process.pid) rmSync(lockFile, { force: true });
+    await releaseRestartName(nameServer);
   }
   return result;
 }
