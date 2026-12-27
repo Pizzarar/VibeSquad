@@ -2665,3 +2665,100 @@ test("Conf55 M2: POST /changes/generate returning 200 final:false automatically 
     await ctx.close();
   }
 });
+
+test("Conf58 H1: orphaned rejected note stays recoverable in conflict banner when regeneration removes its card", { timeout: 60_000 }, async () => {
+  let getCount = 0;
+  let patchCount = 0;
+  const serverMarks = { cards: {}, questions: {} };
+
+  const withoutCamp = () => {
+    const next = makeModelChanges({ cards: {}, questions: {} });
+    next.generatedAt = "2026-12-27T07:05:00.000Z";
+    next.cards = next.cards.filter(c => c.id !== "card-camp");
+    return { ...next, final: true };
+  };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (getCount === 1) {
+          return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+        }
+        return route.fulfill({ json: { ok: true, generating: false, changes: withoutCamp() } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        patchCount += 1;
+        const body = JSON.parse(req.postData() || "{}");
+        if (patchCount === 1 && body.cardId === "card-camp" && body.note === "keep this orphaned camp note") {
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards changed after you loaded them.",
+              changes: withoutCamp(),
+            },
+          });
+        }
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    // Type note without blurring, then switch to Room so unmount drains the debounced PATCH into a 409.
+    await campNote.fill("keep this orphaned camp note");
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 0);
+
+    // Reopen What's changing where regeneration removed card-camp.
+    await page.getByTestId("conf-view-changes").click();
+    await page.getByTestId("conf-changes-view").waitFor();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 3);
+    assert.equal(patchCount, 1, "expected unmount cleanup to drain the debounced PATCH");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').count(), 0, "card-camp should be removed after regeneration");
+
+    // Conflict banner and orphaned note text must remain visible and recoverable; Save preserved changes hidden.
+    const banner = page.getByTestId("conf-changes-conflict-banner");
+    await banner.waitFor();
+    assert.ok(await banner.isVisible());
+    assert.match(await banner.textContent(), /1 pending change/);
+    const orphanedList = page.getByTestId("conf-changes-orphaned-drafts");
+    assert.ok(await orphanedList.isVisible());
+    assert.match(await orphanedList.textContent(), /keep this orphaned camp note/);
+    assert.equal(await page.getByTestId("conf-changes-save-preserved").count(), 0, "hide Save preserved changes when 0 applicable drafts");
+    assert.ok(await page.getByTestId("conf-changes-discard-preserved").isVisible());
+
+    // Clicking Discard clears the orphaned draft and banner.
+    await page.getByTestId("conf-changes-discard-preserved").click();
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-orphaned-drafts").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-save-status").count(), 0);
+  } finally {
+    await ctx.close();
+  }
+});

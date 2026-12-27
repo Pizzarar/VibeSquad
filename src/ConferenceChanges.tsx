@@ -403,6 +403,40 @@ function canApplyFieldKeyToState(nextChanges: RoomChangesState, fieldKey: string
   return false;
 }
 
+function hasDraftContent(patch: SaveChangeMarksInput): boolean {
+  if (typeof patch.note === "string" && patch.note.trim().length > 0) return true;
+  if (typeof patch.answer === "string" && patch.answer.trim().length > 0) return true;
+  if (typeof patch.roomNote === "string" && patch.roomNote.trim().length > 0) return true;
+  if (patch.mark === "keep" || patch.mark === "talk" || patch.mark === "cut") return true;
+  if (typeof patch.choice === "string" && patch.choice.trim().length > 0) return true;
+  return false;
+}
+
+function describeOrphanedDraft(
+  fieldKey: string,
+  patch: SaveChangeMarksInput,
+  isIntermediate: boolean,
+): { label: string; value: string } {
+  const cardSuffix = isIntermediate ? " (updating)" : " (card removed)";
+  const qSuffix = isIntermediate ? " (updating)" : " (question removed)";
+  if (fieldKey.startsWith("card-note:") && typeof patch.note === "string") {
+    return { label: `Note${cardSuffix}`, value: patch.note };
+  }
+  if (fieldKey.startsWith("card-mark:") && patch.mark) {
+    return { label: `Mark${cardSuffix}`, value: patch.mark.charAt(0).toUpperCase() + patch.mark.slice(1) };
+  }
+  if (fieldKey.startsWith("q-answer:") && typeof patch.answer === "string") {
+    return { label: `Answer${qSuffix}`, value: patch.answer };
+  }
+  if (fieldKey.startsWith("q-choice:") && typeof patch.choice === "string") {
+    return { label: `Choice${qSuffix}`, value: patch.choice };
+  }
+  if (fieldKey === "room-note" && typeof patch.roomNote === "string") {
+    return { label: "Conference note", value: patch.roomNote };
+  }
+  return { label: isIntermediate ? "Draft (updating)" : "Removed item draft", value: "" };
+}
+
 function isRecoverableGenerateError(err: unknown): boolean {
   if (err instanceof ConferenceRequestError) {
     return err.status === 504 || err.status === 502 || err.status === 408 || err.status === 503;
@@ -437,7 +471,9 @@ export function ConferenceChanges({
   const [loadError, setLoadError] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState("");
-  const [conflictDraftCount, setConflictDraftCount] = useState(() => roomConflictDrafts.get(room.id)?.size ?? 0);
+  const [conflictDrafts, setConflictDrafts] = useState<Array<[string, SaveChangeMarksInput]>>(() =>
+    Array.from(roomConflictDrafts.get(room.id)?.entries() ?? []),
+  );
   const [filter, setFilter] = useState<string>(ALL_FILTER);
   const [pageIndex, setPageIndex] = useState(0);
 
@@ -456,9 +492,9 @@ export function ConferenceChanges({
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
 
-  const syncConflictDraftCount = (roomId = roomIdRef.current) => {
+  const syncConflictDrafts = (roomId = roomIdRef.current) => {
     if (mountedRef.current && roomIdRef.current === roomId) {
-      setConflictDraftCount(roomConflictDrafts.get(roomId)?.size ?? 0);
+      setConflictDrafts(Array.from(roomConflictDrafts.get(roomId)?.entries() ?? []));
     }
   };
 
@@ -557,14 +593,15 @@ export function ConferenceChanges({
         const bumpedSeq = seqMap.get(key) ?? 1;
         dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
         nextPreservedPatches.set(key, patch);
-      } else if (isIntermediate) {
-        // Keep unresolved drafts parked through intermediate final:false polls
-        // so they can be restored once final:true brings the target card back.
+      } else if (isIntermediate || hasDraftContent(patch)) {
+        // Keep unresolved drafts parked through intermediate final:false polls,
+        // and keep orphaned drafts with user content recoverable in the conflict
+        // banner until the owner explicitly discards them.
         nextPreservedPatches.set(key, patch);
       }
     }
     replaceRoomConflictDrafts(activeRoomId, nextPreservedPatches);
-    setConflictDraftCount(nextPreservedPatches.size);
+    setConflictDrafts(Array.from(nextPreservedPatches.entries()));
     setChangesSynced(nextChanges);
     setMarksSynced(mergedMarks);
     seedSentValues(serverMarks);
@@ -593,7 +630,7 @@ export function ConferenceChanges({
     failedKeysRef.current.clear();
     dirtyPatchesRef.current.clear();
     recoveryPollRef.current = false;
-    setConflictDraftCount(roomConflictDrafts.get(activeRoomId)?.size ?? 0);
+    setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
     inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
@@ -679,7 +716,7 @@ export function ConferenceChanges({
         // Ignore stale outcomes so an older save can never clobber a newer edit.
         if (seqMap.get(fieldKey) !== seq) return;
         dirtyPatchesRef.current.delete(fieldKey);
-        syncConflictDraftCount(activeRoomId);
+        syncConflictDrafts(activeRoomId);
         if (changesRef.current) {
           changesRef.current = {
             ...changesRef.current,
@@ -812,7 +849,7 @@ export function ConferenceChanges({
     debouncedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
     clearRoomConflictDrafts(activeRoomId);
-    setConflictDraftCount(0);
+    setConflictDrafts([]);
     failedKeysRef.current.clear();
     const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
@@ -1106,6 +1143,20 @@ export function ConferenceChanges({
     return { keep, talk, cut };
   }, [cards, marks]);
 
+  const { applicableDrafts, orphanedDrafts } = useMemo(() => {
+    const applicable: Array<{ fieldKey: string; patch: SaveChangeMarksInput }> = [];
+    const orphaned: Array<{ fieldKey: string; patch: SaveChangeMarksInput }> = [];
+    for (const [fieldKey, patch] of conflictDrafts) {
+      if (!changes || canApplyFieldKeyToState(changes, fieldKey)) {
+        applicable.push({ fieldKey, patch });
+      } else if (hasDraftContent(patch)) {
+        orphaned.push({ fieldKey, patch });
+      }
+    }
+    return { applicableDrafts: applicable, orphanedDrafts: orphaned };
+  }, [conflictDrafts, changes]);
+  const totalBannerDraftCount = applicableDrafts.length + orphanedDrafts.length;
+
   const secondaryBtn = mock ? "mock-b2" : "cc-btn-secondary";
 
   return (
@@ -1151,21 +1202,36 @@ export function ConferenceChanges({
         </div>
       </div>
 
-      {conflictDraftCount > 0 && (
+      {totalBannerDraftCount > 0 && (
         <div className="cc-banner is-error" role="alert" data-testid="conf-changes-conflict-banner">
           <span className="cc-banner-text">
-            {CONFLICT_DRAFT_MESSAGE} ({conflictDraftCount} pending {conflictDraftCount === 1 ? "change" : "changes"}).
+            {CONFLICT_DRAFT_MESSAGE} ({totalBannerDraftCount} pending {totalBannerDraftCount === 1 ? "change" : "changes"}).
           </span>
+          {orphanedDrafts.length > 0 && (
+            <ul className="cc-orphaned-drafts" data-testid="conf-changes-orphaned-drafts">
+              {orphanedDrafts.map(({ fieldKey, patch }) => {
+                const desc = describeOrphanedDraft(fieldKey, patch, changes?.final === false);
+                return (
+                  <li key={fieldKey} className="cc-orphaned-draft-item">
+                    <span className="cc-orphaned-draft-label">{desc.label}:</span>{" "}
+                    <span className="cc-orphaned-draft-value">{desc.value}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           <div className="cc-banner-actions">
-            <button
-              type="button"
-              className={secondaryBtn}
-              data-testid="conf-changes-save-preserved"
-              disabled={editsLocked}
-              onClick={savePreservedChanges}
-            >
-              Save preserved changes
-            </button>
+            {applicableDrafts.length > 0 && (
+              <button
+                type="button"
+                className={secondaryBtn}
+                data-testid="conf-changes-save-preserved"
+                disabled={editsLocked}
+                onClick={savePreservedChanges}
+              >
+                Save preserved changes
+              </button>
+            )}
             <button
               type="button"
               className={secondaryBtn}

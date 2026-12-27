@@ -214,6 +214,38 @@ html[data-skin="final-mock"] .cc-banner {
   overflow-wrap: anywhere;
 }
 
+.cc-orphaned-drafts {
+  flex: 1 0 100%;
+  margin: 0;
+  padding: 6px 10px 6px 24px;
+  border: 1px solid var(--cc-cut-line);
+  border-radius: 6px;
+  background: var(--cc-card);
+  color: var(--cc-ink);
+  font-size: 12.5px;
+  line-height: 1.4;
+  list-style: disc;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  box-sizing: border-box;
+  user-select: text;
+}
+
+html[data-skin="final-mock"] .cc-orphaned-drafts {
+  border-radius: 0;
+}
+
+.cc-orphaned-draft-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cc-orphaned-draft-label {
+  font-weight: 700;
+  color: var(--cc-cut-ink);
+}
+
 .cc-banner-actions {
   display: flex;
   flex-wrap: wrap;

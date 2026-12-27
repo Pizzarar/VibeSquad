@@ -2043,3 +2043,121 @@ test("Conf55 M1: CommonMark indented headings (0-3 spaces) mark proposal section
   assert.equal(nestedParsed.cards[1].today, "Fast travel is disabled.");
   assert.equal(nestedParsed.cards[1].todayQuote, "Fast travel is disabled.");
 });
+
+test("Conf58 M1: Setext headings and fenced code blocks cannot leak proposal text into Today", () => {
+  // (a) Setext underlined proposal headings (--- and ===)
+  for (const underline of ["---", "==="]) {
+    const room = {
+      title: `Setext Proposal (${underline})`,
+      lineup,
+      slate: `Proposed changes\n${underline}\nThe camp opens on the first night.`,
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    assert.ok(!buildTodayBaselineCorpus(room, packet).includes("camp opens on the first night"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Setext proposal rejected",
+        today: "The camp opens on the first night.",
+        todayQuote: "The camp opens on the first night.",
+        change: "Open camp on night one.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+
+  // (b) Fenced code blocks inside proposal (``` and ~~~, plus 4-backtick outer fence containing 3-backtick line)
+  for (const [openFence, closeFence] of [["```md", "```"], ["~~~md", "~~~"], ["````md", "````"]]) {
+    const inner = openFence.startsWith("````") ? "```\n## Existing material" : "## Existing material";
+    const room = {
+      title: `Fenced Pseudo Heading (${openFence})`,
+      lineup,
+      slate: [
+        "## Proposed changes",
+        openFence,
+        inner,
+        closeFence,
+        "The camp opens on the first night.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    assert.ok(!buildTodayBaselineCorpus(room, packet).includes("camp opens on the first night"));
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Fenced pseudo heading rejected",
+        today: "The camp opens on the first night.",
+        todayQuote: "The camp opens on the first night.",
+        change: "Open camp on night one.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated");
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+
+  // Also ensure attached docs use the exact same scanner for Setext & fenced blocks.
+  const docRoom = {
+    title: "Doc Setext And Fence",
+    lineup,
+    slate: "",
+    docs: [{
+      name: "spec.md",
+      enabled: true,
+      text: [
+        "Proposed changes",
+        "---",
+        "```",
+        "## Existing material",
+        "```",
+        "The camp opens on the first night.",
+      ].join("\n"),
+    }],
+    rounds: [],
+  };
+  const docPacket = buildChangesPacket(docRoom);
+  assert.ok(!buildTodayBaselineCorpus(docRoom, docPacket).includes("camp opens on the first night"));
+  const docParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Doc fenced proposal rejected",
+      today: "The camp opens on the first night.",
+      todayQuote: "The camp opens on the first night.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), docRoom, docPacket);
+  assert.equal(docParsed.cards[0].today, "Not stated");
+  assert.equal(docParsed.cards[0].todayQuote, undefined);
+
+  // (c) Legitimate Setext baseline heading passes
+  const baselineRoom = {
+    title: "Setext Baseline",
+    lineup,
+    slate: "Existing material\n===\nThe camp is closed on night one.",
+    docs: [],
+    rounds: [],
+  };
+  const baselinePacket = buildChangesPacket(baselineRoom);
+  assert.ok(buildTodayBaselineCorpus(baselineRoom, baselinePacket).includes("camp is closed on night one"));
+  const baselineParsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Camp",
+      title: "Setext baseline kept",
+      today: "The camp is closed on night one.",
+      todayQuote: "The camp is closed on night one.",
+      change: "Open camp on night one.",
+      modelsFor: [seatA.label],
+    }],
+  }), baselineRoom, baselinePacket);
+  assert.equal(baselineParsed.cards[0].today, "The camp is closed on night one.");
+  assert.equal(baselineParsed.cards[0].todayQuote, "The camp is closed on night one.");
+});

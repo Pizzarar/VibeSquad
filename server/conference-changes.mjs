@@ -537,30 +537,106 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
 }
 
 const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions|recommendations|plan|next steps/i;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
+const NON_PARAGRAPH_START_RE = /^(?:[ ]{4}|\t|[ ]{0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$))/;
 
-function stripProposalSlateSections(rawSlate) {
-  const cleaned = council.stripFrameTags(String(rawSlate ?? "")).replace(/\r\n?/g, "\n").trim();
-  if (!cleaned) return "";
+function parseAtxHeading(line) {
+  const m = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+  if (!m) return null;
+  const title = (m[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").replace(/^#+[ \t]*$/, "").trim();
+  return { level: m[1].length, title };
+}
+
+function isFenceClose(line, fence) {
+  const m = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len);
+}
+
+/**
+ * Scan Markdown into sections tracking fenced code blocks (` ``` ` / `~~~`),
+ * CommonMark ATX headings (`#`–`######`), and Setext headings (`===` / `---`).
+ * Lines inside fenced code blocks are never treated as headings.
+ */
+function scanMarkdownSections(rawText) {
+  const cleaned = council.stripFrameTags(String(rawText ?? "")).replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) return [];
   const lines = cleaned.split("\n");
-  const kept = [];
-  let skipLevel = 0;
+  const sections = [];
+  let current = { level: 0, title: "", lines: [] };
+  let fence = null;
+  let canBeSetext = false;
+
+  const flush = () => {
+    if (current.level > 0 || current.lines.length > 0) {
+      sections.push(current);
+    }
+  };
+
   for (const line of lines) {
-    const headingMatch = /^[ ]{0,3}(#{1,6})\s+/.exec(line);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      if (skipLevel > 0 && level > skipLevel) {
+    if (fence) {
+      current.lines.push(line);
+      if (isFenceClose(line, fence)) fence = null;
+      canBeSetext = false;
+      continue;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch && !(fenceMatch[1][0] === "`" && fenceMatch[2].includes("`"))) {
+      fence = { char: fenceMatch[1][0], len: fenceMatch[1].length };
+      current.lines.push(line);
+      canBeSetext = false;
+      continue;
+    }
+
+    const atx = parseAtxHeading(line);
+    if (atx) {
+      flush();
+      current = { level: atx.level, title: atx.title, lines: [line] };
+      canBeSetext = false;
+      continue;
+    }
+
+    if (canBeSetext) {
+      const setextMatch = SETEXT_UNDERLINE_RE.exec(line);
+      if (setextMatch) {
+        const titleLine = current.lines.pop();
+        flush();
+        const level = setextMatch[1][0] === "=" ? 1 : 2;
+        current = { level, title: titleLine.trim(), lines: [titleLine, line] };
+        canBeSetext = false;
         continue;
       }
-      if (PROPOSAL_HEADING_RE.test(line)) {
-        skipLevel = level;
+    }
+
+    current.lines.push(line);
+    canBeSetext = Boolean(line.trim()) && !NON_PARAGRAPH_START_RE.test(line);
+  }
+
+  flush();
+  return sections;
+}
+
+function stripProposalSlateSections(rawSlate) {
+  const sections = scanMarkdownSections(rawSlate);
+  if (!sections.length) return "";
+  const kept = [];
+  let skipLevel = 0;
+  for (const sec of sections) {
+    if (sec.level > 0) {
+      if (skipLevel > 0 && sec.level > skipLevel) {
+        continue;
+      }
+      if (PROPOSAL_HEADING_RE.test(sec.title)) {
+        skipLevel = sec.level;
         continue;
       }
       skipLevel = 0;
-      kept.push(line);
+      kept.push(sec.lines.join("\n"));
       continue;
     }
     if (skipLevel > 0) continue;
-    kept.push(line);
+    kept.push(sec.lines.join("\n"));
   }
   return kept.join("\n").trim();
 }
@@ -1111,41 +1187,26 @@ const BASELINE_HEADING_RE = /existing material|today'?s game|current state|as-is
  * and the remaining head content so baseline facts at the tail of long Slate/docs aren't clipped.
  */
 function splitBaselineSections(rawText) {
-  const cleaned = council.stripFrameTags(String(rawText ?? "")).replace(/\r\n?/g, "\n").trim();
-  if (!cleaned) return { priority: [], rest: "" };
-  const lines = cleaned.split("\n");
-  const sections = [];
-  let current = { heading: "", lines: [] };
-  for (const line of lines) {
-    if (/^[ ]{0,3}(#{1,6})\s+/.test(line)) {
-      if (current.heading || current.lines.length) sections.push(current);
-      current = { heading: line, lines: [line] };
-    } else {
-      current.lines.push(line);
-    }
-  }
-  if (current.heading || current.lines.length) sections.push(current);
-
+  const sections = scanMarkdownSections(rawText);
+  if (!sections.length) return { priority: [], rest: "" };
   const priority = [];
   const restParts = [];
   let proposalDepth = null;
   for (const sec of sections) {
     const body = sec.lines.join("\n").trim();
     if (!body) continue;
-    const headingMatch = sec.heading ? /^[ ]{0,3}(#{1,6})\s+/.exec(sec.heading) : null;
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      if (proposalDepth !== null && level > proposalDepth) {
+    if (sec.level > 0) {
+      if (proposalDepth !== null && sec.level > proposalDepth) {
         restParts.push(body);
         continue;
       }
       proposalDepth = null;
-      if (PROPOSAL_HEADING_RE.test(sec.heading)) {
-        proposalDepth = level;
+      if (PROPOSAL_HEADING_RE.test(sec.title)) {
+        proposalDepth = sec.level;
         restParts.push(body);
         continue;
       }
-      if (BASELINE_HEADING_RE.test(sec.heading)) {
+      if (BASELINE_HEADING_RE.test(sec.title)) {
         priority.push(body);
         continue;
       }
