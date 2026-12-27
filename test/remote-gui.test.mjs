@@ -21,6 +21,7 @@ import {
   parseQueryUser,
   quoteWinArg,
 } from "../cli/remote-gui.mjs";
+import { commandRemote } from "../cli/vs.mjs";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "vs-remote-gui-test-"));
 after(() => rmSync(tmpRoot, { recursive: true, force: true }));
@@ -702,6 +703,22 @@ describe("remote --gui flow", () => {
     hNoApi.deps.guiDeps.guiApi = undefined;
     assert.equal(await runRemote(gui("--", "notepad.exe"), hNoApi.deps), 1);
     assert.deepEqual(hNoApi.metrics, ["remote: host=winbox mode=gui outcome=invalid-request"]);
+  });
+
+  test("idea-4050 L1: commandRemote emits invalid-request (host=unknown) when parseRemoteArgs rejects a missing --gui program", async () => {
+    for (const [argv, wantMode] of [
+      [["winbox", "--gui", "--"], "gui"],
+      [["winbox", "--gui"], "gui"],
+      [["winbox", "--gui-dry-run", "--"], "gui-dry"],
+    ]) {
+      const metrics = [];
+      await assert.rejects(() => commandRemote(argv, { logMetric: async (m) => metrics.push(m) }), /missing <program>/);
+      assert.deepEqual(metrics, [`remote: host=unknown mode=${wantMode} outcome=invalid-request`], argv.join(" "));
+    }
+
+    const otherMetrics = [];
+    await assert.rejects(() => commandRemote(["winbox", "--bogus"], { logMetric: async (m) => otherMetrics.push(m) }), /unknown option/);
+    assert.deepEqual(otherMetrics, []);
   });
 
   test("approval comes before the host lock; a busy host after approval cancels the approval and removes staged folder (exit 75)", async () => {

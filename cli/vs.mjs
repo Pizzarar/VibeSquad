@@ -6450,11 +6450,8 @@ function remoteScratchKey(opts) {
   return key;
 }
 
-async function commandRemote(argv) {
-  const opts = remoteExec.parseRemoteArgs(argv);
-  const scratchKey = remoteScratchKey(opts);
-  if (scratchKey) opts.scratchKey = scratchKey;
-  const logMetric = async (text) => {
+export async function commandRemote(argv, { logMetric: logMetricOpt } = {}) {
+  const logMetric = logMetricOpt ?? (async (text) => {
     try {
       const identity = resolveIdentity({ _: [] });
       const who = clientLogFields(identity, { type: "metric", refs: [] });
@@ -6463,7 +6460,26 @@ async function commandRemote(argv) {
     } catch {
       // Best-effort telemetry: never fail a remote command if the VS server/log is unavailable.
     }
-  };
+  });
+  let opts;
+  try {
+    opts = remoteExec.parseRemoteArgs(argv);
+  } catch (err) {
+    if (String(err?.message ?? "").startsWith("missing <program> after --")) {
+      const dd = argv.indexOf("--");
+      const before = dd >= 0 ? argv.slice(0, dd) : argv;
+      const mode = before.includes("--gui-dry-run") ? "gui-dry" : "gui";
+      try {
+        const { formatGuiMetricLine } = await import("./remote-gui.mjs");
+        await logMetric(formatGuiMetricLine({ host: "unknown", mode, outcome: "invalid-request" }));
+      } catch {
+        // Best-effort telemetry: never mask the parse error.
+      }
+    }
+    throw err;
+  }
+  const scratchKey = remoteScratchKey(opts);
+  if (scratchKey) opts.scratchKey = scratchKey;
   // idea-1395 B4: --gui asks the owner through the VS server as this agent (server/remote-gui-approvals.mjs).
   const guiApi = {
     post: (action, body) => {
