@@ -20,7 +20,7 @@ import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolv
 import { isHubLane } from "./lane-pure.mjs";
 import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 import { watchesPath } from "./watch-sets.mjs";
-import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
+import { CAPPED_HANDOFF_LABEL, findOpenWorkersForLead, laneChipsContext, safeSegment } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { capKin, normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
@@ -101,18 +101,19 @@ export function openPlanBlocks(briefText) {
   return out;
 }
 
-/** idea-2871: agents still turning that this lane's lead owns: spawned by the target (any role but lead/Buddy, internal ones too) or
- * carrying this lane's labels. Status decides, so an errored or finished one never hides an idle lane. */
-export function runningLaneWorkers(agents, target, teamId, laneId, laneCode = "") {
-  const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
+/** idea-2871: agents still turning that this lane's lead owns: spawned by the target (any worker role; digest agents are filtered out
+ * earlier) or labelled with this lane's team and lane, whoever the parent is. Team and lane compare as findOpenWorkersForLead does
+ * (safeSegment, lower case). A worker with no team label counts only through its parent: the same lane name can exist in another
+ * squad. Status decides, so an errored or finished one never hides an idle lane. */
+export function runningLaneWorkers(agents, target, teamId, laneId) {
+  const norm = (x) => safeSegment(x).toLowerCase();
   return (agents ?? []).filter((a) => {
     if (!a || a.id === target.id || a.archivedAt || isDigestAgent(a)) return false;
     if (effectiveAgentRole(a) !== "worker" || !BUSY.has(String(a.status ?? "").toLowerCase())) return false;
     const l = a.labels ?? {};
     if ((l["vs.parent"] || a.parentAgentId) === target.id) return true;
     const aLane = l.lane || l.lead;
-    // A worker with no team label counts only through its parent: the same lane name can exist in another squad.
-    return !!aLane && !!l.team && same(l.team, teamId) && (same(aLane, laneId) || (!!laneCode && same(aLane, laneCode)));
+    return !!aLane && !!l.team && norm(l.team) === norm(teamId) && norm(aLane) === norm(laneId);
   });
 }
 
@@ -749,7 +750,7 @@ export function createIdleLaneKick({
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
       episode.set(k, ep);
       // A Reject restores context only. It can coexist with running WF1 workers.
-      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId, (team?.lanes ?? []).find((x) => sameId(x.id, lane.laneId))?.code).length > 0;
+      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId).length > 0;
       if (busyWorkers || (target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS)) {
         laneWorkAt.set(k, t0);
         endRun(k);

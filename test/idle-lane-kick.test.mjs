@@ -615,9 +615,19 @@ for (const [name, worker] of [
   });
 }
 
-test("idea-2871: a worker tagged with the lane's code (not its id) keeps the lane from going idle", async () => {
+test("idea-2871: a worker labelled with a lane's code does not hold the lane", async () => {
   const teams = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug-chaser", code: "bug" }] }];
   const worker = { id: "W", labels: { role: "worker", team: "vs", lane: "bug" }, status: "running" };
+  const s = setup({ deps: { teams: () => teams }, agents: [ag("L", "lead", "bug-chaser"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});
+
+test("idea-2871: team and lane labels with stray whitespace still hold their lane", async () => {
+  const teams = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug-chaser" }] }];
+  const worker = { id: "W", labels: { role: "worker", team: " vs ", lane: " bug-chaser " }, status: "running" };
   const s = setup({ deps: { teams: () => teams }, agents: [ag("L", "lead", "bug-chaser"), worker] });
   await s.kick.tick();
   s.advance(30 * MIN);

@@ -210,7 +210,7 @@ export const WRITE_HANDOFF_PROMPT =
 export const TAKEOVER_CONFIRM_INSTRUCTION =
   "Reply confirming takeover so the previous lead can be retired.";
 
-function safeSegment(value) {
+export function safeSegment(value) {
   if (/^[A-Za-z0-9_-]+$/.test(String(value ?? "").trim())) return String(value).trim();
   return (
     String(value ?? "")
