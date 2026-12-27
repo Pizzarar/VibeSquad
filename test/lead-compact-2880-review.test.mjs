@@ -19,7 +19,7 @@ test("L1: no successor at the compact flag; due after the nudge, handoff-ready, 
   assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5)), false, "at the flag VS compacts first");
   assert.equal(successorDue(lead(LEAD_AUTO_HANDOFF_DEFAULT - 1)), false);
   assert.equal(successorDue(lead(LEAD_AUTO_HANDOFF_DEFAULT)), true, "250k auto-handoff line");
-  assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-nudged": "1" })), true, "fallback nudge went out");
+  assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-nudged": "1" })), false, "r5 M3: retired handoff-nudged stamp never shows Spawn successor");
   assert.equal(successorDue(lead(LEAD_FLAG_DEFAULT + 5, { "handoff-flagged": "1" })), true);
   assert.equal(successorDue(lead(10_000, { "handoff-ready": "1" })), true);
   assert.equal(successorDue(lead(200_000, {}, { id: "sq", leadAutoHandoffTokens: 180_000 })), true, "team auto line");

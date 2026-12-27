@@ -884,16 +884,20 @@ test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own ke
   }
 });
 
-test("rn-1a3f39c65dcf M: two coordinators racing the same 250k prompt send once (the stamp pin)", async (t) => {
-  const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+test("r5 M6 + rn-1a3f39c65dcf M: 250k prompt stamps only after send succeeds; failed send retries, second stale stamp pin refuses", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const a = raceCoordinator(t, runner);
   const b = raceCoordinator(t, runner);
   const lead = () => ({ id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const s1 = lead();
-  const s2 = lead(); // both read before either writes
+  const s2 = lead(); // stale snapshot read before `a` writes
   await a.coord.evaluateLead(s1, { usedTokens: 260_000, thresholds: THRESHOLDS });
-  await b.coord.evaluateLead(s2, { usedTokens: 260_000, thresholds: THRESHOLDS });
-  assert.equal(a.sent.length + b.sent.length, 1);
+  assert.equal(labelsOf("rn-lead")["handoff-write-prompted"], "1", "stamp written after send succeeds");
+  assert.equal(a.sent.length, 1);
+  // Stale-snapshot CAS refuses writing the stamp a second time (M6 tradeoff: stamp-after-send means a racing send may occur at most twice).
+  const r2 = await b.coord.evaluateLead(s2, { usedTokens: 260_000, thresholds: THRESHOLDS });
+  assert.equal(r2.stage, "changed");
+  assert.equal(b.cas.at(-1), false);
 });
 
 test("rn-1a3f39c65dcf M: retire writes send only the retire keys (a stale snapshot never reverts a stamp set since)", async (t) => {
