@@ -115,7 +115,7 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** R19 for worker shell gates: mktemp -d targeting ~/.vibesquad / $VIBESQUAD_HOME internal state (R0). */
+/** R0 hard gate for worker shell gates: mktemp -d targeting ~/.vibesquad / $VIBESQUAD_HOME internal state protects secrets (auth tokens/credentials) and Tier A security review independence (agent/review/verdict state). */
 export function mktempStateRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   const src = String(command ?? '');
   if (!/\bmktemp\b/i.test(src)) return null;
@@ -123,7 +123,7 @@ export function mktempStateRefusal(command, { cwd = process.cwd(), env = process
   return badState ? dirGuardRefusal(badState, { reason: 'vibesquad-state' }) : null;
 }
 
-/** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and mktemp -d targeting ~/.vibesquad internal state (R0). */
+/** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and R0 hard gate for mktemp -d targeting ~/.vibesquad internal state (protects secrets and Tier A security review independence). */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   const badState = mktempStateRefusal(command, { cwd, env, powershell });
   if (badState) return badState;

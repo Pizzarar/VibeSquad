@@ -294,7 +294,11 @@ test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp a
   writeFileSync(vsServerJson, "{}");
 
   // Refused: ~/.vibesquad internal state (outside worktrees/, scratch/, cache/)
-  assert.match(hookWrite("Write", { file_path: vsServerJson, content: "{}" }) ?? "", /VibeSquad internal state/);
+  const stateRefusal = hookWrite("Write", { file_path: vsServerJson, content: "{}" }) ?? "";
+  assert.match(stateRefusal, /VibeSquad internal state/);
+  assert.match(stateRefusal, /R0 hard gates/);
+  assert.match(stateRefusal, /secrets/);
+  assert.match(stateRefusal, /Tier A security review independence/);
   assert.match(hookWrite("Edit", { file_path: "~/.vibesquad/server.json", old_string: "{", new_string: "{" }) ?? "", /VibeSquad internal state/);
   assert.match(hookWrite("MultiEdit", { file_path: join(vsDir, "runner", "runner.json"), edits: [] }) ?? "", /VibeSquad internal state/);
   assert.match(hookWrite("NotebookEdit", { notebook_path: join(vsDir, "state.ipynb") }) ?? "", /VibeSquad internal state/);

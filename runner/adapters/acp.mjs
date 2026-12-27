@@ -19,8 +19,9 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
+import { mktempStateRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -234,6 +235,41 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
   return files.some((f) => key.test(readText(f)));
 }
 
+// Given a normalized glob pattern (* = any chars, ? = any single char) and a directory prefix ending in '/',
+// return the simplest glob pattern(s) matching `<prefix><rest>` whenever `pattern` matches `<prefix><rest>`.
+function scopeGlobToPrefix(pattern, prefix) {
+  if (pattern.startsWith(prefix)) return [pattern];
+  let states = new Set([0]);
+  const expand = (s) => {
+    const out = new Set(s);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const i of [...out]) {
+        if (pattern[i] === '*' && !out.has(i + 1)) { out.add(i + 1); changed = true; }
+      }
+    }
+    return out;
+  };
+  for (const ch of prefix) {
+    states = expand(states);
+    const next = new Set();
+    for (const i of states) {
+      if (pattern[i] === '*') next.add(i);
+      else if (pattern[i] === '?' || pattern[i] === ch) next.add(i + 1);
+    }
+    states = next;
+    if (!states.size) return [];
+  }
+  states = expand(states);
+  const tails = new Set();
+  for (const i of states) {
+    const tail = pattern.slice(i);
+    if (tail) tails.add(tail.replace(/^\*+/, '*'));
+  }
+  if (tails.has('*')) return [`${prefix}*`];
+  return [...tails].map((t) => `${prefix}${t}`);
+}
+
 // Native edits can run without a shell or ACP permission request. Add
 // role-specific deny patterns to the provider's existing inline rules.
 function guardEditPermissions(env, key, cwd, worker) {
@@ -259,6 +295,8 @@ function guardEditPermissions(env, key, cwd, worker) {
     const priorRules = Object.entries(edit);
     const { deniedVs, allowedSubroots } = vibesquadBoundaryRoots(env);
     const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+    const homeRaw = env.HOME || env.USERPROFILE || os.homedir();
+    const homes = [...new Set([path.resolve(homeRaw), physical(path.resolve(homeRaw))].map((h) => h.replaceAll('\\', '/').replace(/\/+$/, '')))];
     for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
     for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
     if (deniedVs.length && allowedSubroots.length) {
@@ -268,6 +306,19 @@ function guardEditPermissions(env, key, cwd, worker) {
         if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
           delete edit[pattern];
           edit[pattern] = action;
+        } else if (action === 'ask' || action === 'deny') {
+          // Scope prior ask/deny rules that start above a managed root onto each managed root so
+          // they are never weakened to allow without weakening deniedVs/* from deny to ask.
+          const variants = normPattern.startsWith('~/')
+            ? homes.map((h) => `${h}/${normPattern.slice(2)}`)
+            : [normPattern];
+          for (const variant of variants) {
+            for (const m of allowedSubroots) {
+              for (const scoped of scopeGlobToPrefix(variant, normPrefix(m))) {
+                setRule(scoped, action);
+              }
+            }
+          }
         }
       }
     }
@@ -684,7 +735,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
               : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
-                ?? writeGuardRefusal(m.params?.toolCall, { cwd, env }))
+                ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
+                ?? (reviewToolKind(m.params?.toolCall) === 'execute'
+                  ? mktempStateRefusal(toolCommandText(m.params?.toolCall) ?? '', {
+                    cwd,
+                    env,
+                    powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
+                  })
+                  : null))
               : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });

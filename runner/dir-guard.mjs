@@ -4,7 +4,8 @@
 // Claude PreToolUse hook (runner/drain-hook.mjs, workers only), by agy's PreToolUse hook (runner/agy-hook.mjs) and codex-hook for
 // native Write/Edit, and, for every other provider's mkdir, by the PATH shim (runner/git-shim/mkdir).
 // Under R0, ordinary mktemp (with or without `-d`) and Write/Edit paths outside ~/.vibesquad internal state are NOT hard-refused;
-// dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
+// the internal-state refusal protects R0's hard gates for secrets (auth tokens/credentials) and Tier A security review independence
+// (agent/review/verdict state). Dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
 // (and a $TMPDIR/$VS_TEST_TMPDIR that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git
 // checkout not under the temp dir.
 import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
@@ -377,9 +378,10 @@ function isWriteTool(tool) {
 }
 
 /**
- * R19/harness boundary for non-Bash Write/Edit PreToolUse and ACP tool payloads (idea-2049): refuses only writes into
- * ~/.vibesquad (or VIBESQUAD_HOME) internal state outside worktrees/, scratch/, cache/. Under R0, ordinary paths outside
- * ~/.vibesquad are not hard-refused.
+ * R0 hard gate for non-Bash Write/Edit PreToolUse and ACP tool payloads (idea-2049): refuses only writes into
+ * ~/.vibesquad (or VIBESQUAD_HOME) internal state outside worktrees/, scratch/, cache/, protecting secrets (auth
+ * tokens/credentials stored under ~/.vibesquad) and Tier A security review independence (agent/review/verdict state
+ * under ~/.vibesquad). Ordinary paths outside ~/.vibesquad are not hard-refused.
  */
 export function writeGuardRefusal(tool, { cwd = tool?.cwd || process.cwd(), env = process.env } = {}) {
   if (!isWriteTool(tool)) return null;
@@ -392,10 +394,11 @@ export function writeGuardRefusal(tool, { cwd = tool?.cwd || process.cwd(), env 
   return null;
 }
 
-/** The refusal text for a command/write that targets `dir` outside the managed roots (R19). */
+/** The refusal text for a command/write that targets `dir` outside the managed roots (R19), or inside VibeSquad internal state (R0). */
 export function dirGuardRefusal(dir, { reason } = {}) {
   if (reason === 'vibesquad-state') {
-    return `vs dir-guard: refused: ${dir} is under VibeSquad internal state outside the managed worktree/scratch/cache roots. ` +
+    return `vs dir-guard: refused: ${dir} is under VibeSquad internal state outside the managed worktree/scratch/cache roots ` +
+      '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad). ' +
       'Use your linked worktree, the managed scratch root (`vs scratch create <unit>`), or ~/.cache/vs-test-tmp.';
   }
   return `vs dir-guard: refused: this creates ${dir} outside the managed roots. ` +
