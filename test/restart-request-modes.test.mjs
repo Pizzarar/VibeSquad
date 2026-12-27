@@ -509,7 +509,7 @@ test("U3: pre-upgrade request (no mode field) defaults to full and does NOT comp
   assert.match(readRestartRequest(w.home).abortReason, /does not cover full restart/);
 });
 
-test("U3: server-only request completes if U1 promoted it to full (coversServer === true)", async () => {
+test("U3: server-only request completes on a full restart record (coversServer === true)", async () => {
   const w = makeWorld();
   const req = createRestartRequest(w.home, { tip: TARGET_SHA, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: w.now, env: w.env, stamp: w.stamp });
   await w.loop.tick();
@@ -520,7 +520,6 @@ test("U3: server-only request completes if U1 promoted it to full (coversServer 
     ok: true,
     requestId: req.id,
     mode: "full",
-    promotedFrom: "server-only",
     serverRestarted: true,
     runnerRestarted: true,
     startedAt: new Date(T0 + 500).toISOString(),
