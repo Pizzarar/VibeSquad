@@ -2917,3 +2917,241 @@ test("Conf80 M1: preserve indented code blocks and GFM pipe tables without leadi
   assert.equal(parsed.cards[7].today, "The camp is open only during drills.");
   assert.equal(parsed.cards[8].today, "Not stated");
 });
+
+test("Conf85 H1: failed Retry for same sourceRevision preserves active card set, marks, and notes", async () => {
+  const room = await service.create({
+    title: "Preserve Fallback Marks",
+    squad: "efi",
+    lineup,
+    slate: "## Decisions\n- Shorten the intro chapter for faster pacing",
+  });
+
+  opts.runExtractor = async () => { throw new Error("extractor offline first"); };
+  const firstFallback = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(firstFallback.status, 200);
+  assert.equal(firstFallback.changes.source, "fallback");
+  assert.equal(firstFallback.changes.final, true);
+  assert.match(firstFallback.changes.error, /extractor offline first/);
+
+  const card0 = firstFallback.changes.cards[0];
+  const rev0 = revOf(firstFallback.changes);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card0.id,
+    fingerprint: card0.fingerprint,
+    cardsRevision: rev0,
+    mark: "keep",
+    note: "Keep this fallback note",
+  })).status, 200);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev0,
+    roomNote: "Room note survives retry",
+  })).status, 200);
+
+  // Retry while extractor is still unavailable (same sourceRevision): preserve cards, marks, and notes.
+  opts.runExtractor = async () => { throw new Error("extractor offline second"); };
+  const retryFallback = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(retryFallback.status, 200);
+  assert.equal(retryFallback.changes.source, "fallback");
+  assert.equal(retryFallback.changes.final, true);
+  assert.equal(retryFallback.changes.generatedAt, firstFallback.changes.generatedAt);
+  assert.equal(revOf(retryFallback.changes), rev0);
+  assert.match(retryFallback.changes.error, /extractor offline second/);
+  assert.deepEqual(retryFallback.changes.cards, firstFallback.changes.cards);
+  assert.deepEqual(retryFallback.changes.questions, firstFallback.changes.questions);
+  assert.equal(retryFallback.changes.marks.cards[card0.id].mark, "keep");
+  assert.equal(retryFallback.changes.marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(retryFallback.changes.marks.roomNote, "Room note survives retry");
+
+  const fetched = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(revOf(fetched.changes), rev0);
+  assert.match(fetched.changes.error, /extractor offline second/);
+  assert.equal(fetched.changes.marks.cards[card0.id].mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(fetched.changes.marks.roomNote, "Room note survives retry");
+  assert.equal(stored()[0].changesHistory ?? undefined, undefined);
+
+  // Once extraction succeeds, the old fallback set with its marks is archived and replaced.
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Not stated",
+      change: "Shorten the intro chapter for faster pacing",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const succeeded = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(succeeded.status, 200);
+  assert.equal(succeeded.changes.source, "model");
+  assert.deepEqual(succeeded.changes.marks.cards, {});
+  assert.equal(succeeded.changes.marks.roomNote, undefined);
+  assert.equal(stored()[0].changesHistory.length, 1);
+  assert.equal(stored()[0].changesHistory[0].marks.cards[card0.id].mark, "keep");
+  assert.equal(stored()[0].changesHistory[0].marks.cards[card0.id].note, "Keep this fallback note");
+  assert.equal(stored()[0].changesHistory[0].marks.roomNote, "Room note survives retry");
+
+  // Failed Retry on top of a model set also preserves the model cards and their marks.
+  const modelCard = succeeded.changes.cards[0];
+  const modelRev = revOf(succeeded.changes);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: modelCard.id,
+    fingerprint: modelCard.fingerprint,
+    cardsRevision: modelRev,
+    mark: "cut",
+    note: "Model note preserved",
+  })).status, 200);
+  opts.runExtractor = async () => { throw new Error("extractor flaky"); };
+  const modelRetryFail = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(modelRetryFail.status, 200);
+  assert.equal(modelRetryFail.changes.source, "model");
+  assert.equal(revOf(modelRetryFail.changes), modelRev);
+  assert.match(modelRetryFail.changes.error, /extractor flaky/);
+  assert.equal(modelRetryFail.changes.marks.cards[modelCard.id].mark, "cut");
+  assert.equal(modelRetryFail.changes.marks.cards[modelCard.id].note, "Model note preserved");
+  assert.equal(stored()[0].changesHistory.length, 1);
+});
+
+test("Conf85 M1: table-cell boundaries apply only at unescaped | in confirmed GFM table rows", () => {
+  const proseRoom = {
+    title: "Prose Pipe Not A Table",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-prose",
+        name: "prose.md",
+        enabled: true,
+        text: "The vault stays open | only on Tuesdays.",
+      },
+    ],
+    rounds: [],
+  };
+  const proseParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Prose",
+        title: "Prose prefix before pipe rejected",
+        today: "The vault stays open",
+        todayQuote: "The vault stays open",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Prose",
+        title: "Prose suffix after pipe rejected",
+        today: "only on Tuesdays.",
+        todayQuote: "only on Tuesdays.",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Prose",
+        title: "Full prose line with pipe accepted",
+        today: "The vault stays open | only on Tuesdays.",
+        todayQuote: "The vault stays open | only on Tuesdays.",
+        change: "Change schedule.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), proseRoom, buildChangesPacket(proseRoom));
+  assert.equal(proseParsed.cards[0].today, "Not stated");
+  assert.equal(proseParsed.cards[1].today, "Not stated");
+  assert.equal(proseParsed.cards[2].today, "The vault stays open | only on Tuesdays.");
+
+  const tableRoom = {
+    title: "Confirmed GFM Table Pipe Boundaries",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-table",
+        name: "rules.md",
+        enabled: true,
+        text: [
+          "Area|Today",
+          "---|---",
+          "Vault|The vault stays open.|",
+          "",
+          "Zone | Schedule",
+          "--- | ---",
+          "Vault | Open \\| only on Tuesdays.",
+          "",
+          "| Wing | Status |",
+          "| --- | --- |",
+          "| North | North wing closes at dusk. |",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const tableParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "CompactTable",
+        title: "Compact table punctuated cell accepted",
+        today: "The vault stays open.",
+        todayQuote: "The vault stays open.",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "CompactTable",
+        title: "Compact table mid-cell quote rejected",
+        today: "The vault stays",
+        todayQuote: "The vault stays",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe left half rejected",
+        today: "Open",
+        todayQuote: "Open",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe right half rejected",
+        today: "only on Tuesdays.",
+        todayQuote: "only on Tuesdays.",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EscapedPipe",
+        title: "Escaped pipe full cell accepted",
+        today: "Open \\| only on Tuesdays.",
+        todayQuote: "Open \\| only on Tuesdays.",
+        change: "Stay closed.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "LeadingPipe",
+        title: "Leading-pipe table cell accepted",
+        today: "North wing closes at dusk.",
+        todayQuote: "North wing closes at dusk.",
+        change: "Keep open later.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "LeadingPipe",
+        title: "Leading-pipe table mid-cell rejected",
+        today: "North wing closes",
+        todayQuote: "North wing closes",
+        change: "Keep open later.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), tableRoom, buildChangesPacket(tableRoom));
+  assert.equal(tableParsed.cards[0].today, "The vault stays open.");
+  assert.equal(tableParsed.cards[1].today, "Not stated");
+  assert.equal(tableParsed.cards[2].today, "Not stated");
+  assert.equal(tableParsed.cards[3].today, "Not stated");
+  assert.equal(tableParsed.cards[4].today, "Open \\| only on Tuesdays.");
+  assert.equal(tableParsed.cards[5].today, "North wing closes at dusk.");
+  assert.equal(tableParsed.cards[6].today, "Not stated");
+});

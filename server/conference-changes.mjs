@@ -475,11 +475,45 @@ function normQuote(value, maxLen = MAX_FIELD_LEN) {
     .trim();
 }
 
-const BLOCK_LINE_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*•](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|\|)/;
 const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const NON_TABLE_BLOCK_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*•](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$))/;
 const TABLE_ROW_START_RE = /^[ ]{0,3}\|/;
 const GFM_TABLE_DELIMITER_RE = /^[ ]{0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$/;
 const HARD_BREAK_END_RE = /(?:[ ]{2,}|(?<!\\)(?:\\\\)*\\)$/;
+
+function hasUnescapedPipe(line) {
+  let backslashes = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\\") {
+      backslashes++;
+      continue;
+    }
+    if (ch === "|" && backslashes % 2 === 0) return true;
+    backslashes = 0;
+  }
+  return false;
+}
+
+function splitUnescapedTableRow(line) {
+  const cells = [];
+  let start = 0;
+  let backslashes = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\\") {
+      backslashes++;
+      continue;
+    }
+    if (ch === "|" && backslashes % 2 === 0) {
+      cells.push(line.slice(start, i).trim());
+      start = i + 1;
+    }
+    backslashes = 0;
+  }
+  cells.push(line.slice(start).trim());
+  return cells.filter(Boolean);
+}
 
 function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
   const sanitized = String(value ?? "")
@@ -542,22 +576,29 @@ function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
     }
     inIndentedCode = false;
 
-    const isOtherBlockStart =
+    const isNonTableBlockStart =
       Boolean(parseAtxHeading(rawLine))
       || SETEXT_UNDERLINE_RE.test(rawLine)
       || THEMATIC_BREAK_RE.test(rawLine)
-      || BLOCK_LINE_START_RE.test(rawLine);
+      || NON_TABLE_BLOCK_START_RE.test(rawLine);
+    const isOtherBlockStart = isNonTableBlockStart || TABLE_ROW_START_RE.test(rawLine);
 
     const isTableDelimiter = GFM_TABLE_DELIMITER_RE.test(rawLine);
-    const isTableHeader = !inTable && !isOtherBlockStart && rawLine.includes("|") && GFM_TABLE_DELIMITER_RE.test(nextLine);
+    const isTableHeader = !inTable && !isNonTableBlockStart && hasUnescapedPipe(rawLine) && GFM_TABLE_DELIMITER_RE.test(nextLine);
+    const isTableBody = inTable && !isNonTableBlockStart && hasUnescapedPipe(rawLine);
+    const isConfirmedTableRow = !isTableDelimiter && (isTableHeader || isTableBody);
     const isTableLine =
       TABLE_ROW_START_RE.test(rawLine)
       || isTableDelimiter
-      || isTableHeader
-      || (inTable && !isOtherBlockStart && rawLine.includes("|"));
+      || isConfirmedTableRow;
 
     if (isTableLine) {
       out.push(trimmed);
+      if (isConfirmedTableRow) {
+        for (const cell of splitUnescapedTableRow(trimmed)) {
+          if (cell !== trimmed) out.push(cell);
+        }
+      }
       inTable = inTable || isTableHeader || isTableDelimiter;
       prevRaw = rawLine;
       prevCanContinue = false;
@@ -599,18 +640,16 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
       || packetNorm[idx - 1] === "\n"
       || /[.!?][ \t]+$/.test(lineBefore)
       || /^[ \t]*(?:[-*•]+|\d+[.)])[ \t]+$/.test(lineBefore)
-      || /^[ ]{0,3}(#{1,6})[ \t]+$/.test(lineBefore)
-      || /\|[ \t]*$/.test(lineBefore);
+      || /^[ ]{0,3}(#{1,6})[ \t]+$/.test(lineBefore);
     const endIdx = idx + qNorm.length;
     const afterChar = endIdx < packetNorm.length ? packetNorm[endIdx] : "";
     const afterNextChar = endIdx + 1 < packetNorm.length ? packetNorm[endIdx + 1] : "";
     const isSentenceEndBoundary =
       /[.!?]/.test(afterChar)
       && (afterNextChar === "" || afterNextChar === "\n" || /[ \t]/.test(afterNextChar));
-    const isPipeBoundary = /^[ \t]*\|/.test(packetNorm.slice(endIdx));
     const validEnd = /[.!?]$/.test(qNorm)
       ? (afterChar === "" || afterChar === "\n" || /[ \t]/.test(afterChar))
-      : (afterChar === "" || afterChar === "\n" || isSentenceEndBoundary || isPipeBoundary);
+      : (afterChar === "" || afterChar === "\n" || isSentenceEndBoundary);
     if (validStart && validEnd) return true;
     from = idx + 1;
   }

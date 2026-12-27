@@ -1087,10 +1087,30 @@ export function createConferenceRoom(opts = {}) {
               : { ...buildFallbackChanges(current), sourceRevision: currentRev, sourceRoundId: currentRoundId, final: false };
             throw noWrite;
           }
+          const existing = current.changes;
+          const existingRoundId = existing?.sourceRoundId ?? existing?.roundId ?? null;
+          const existingIsSameRevision = Boolean(
+            existing
+            && existing.sourceRevision === targetRevision
+            && existingRoundId === targetRoundId
+            && existing.final === true,
+          );
+          if (existingIsSameRevision && extracted.source === "fallback") {
+            const nextError = extracted.error || existing.error;
+            const preserved = withCardFingerprints({
+              ...existing,
+              final: true,
+              ...(nextError ? { error: nextError } : {}),
+            });
+            if (!nextError) delete preserved.error;
+            current.changes = preserved;
+            result = current.changes;
+            return current;
+          }
           // Archive any previous card set (with its own marks) instead of carrying marks silently onto a new set.
-          if (current.changes && (current.changes.sourceRevision !== targetRevision || hasAnyMarks(current.changes.marks))) {
+          if (existing && (existing.sourceRevision !== targetRevision || hasAnyMarks(existing.marks))) {
             const history = Array.isArray(current.changesHistory) ? current.changesHistory : [];
-            current.changesHistory = [...history, current.changes].slice(-10);
+            current.changesHistory = [...history, existing].slice(-10);
           }
           extracted.marks = { cards: {}, questions: {} };
           current.changes = withCardFingerprints(extracted);
