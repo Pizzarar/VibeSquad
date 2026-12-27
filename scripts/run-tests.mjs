@@ -6,8 +6,6 @@
 //   Small lane:      <lockdir>/vibesquad-npm-test-small-<i>.lock {pid, agentId, startedAt, full:false, lane:"small", slotIndex, files}
 // A dead owner or a lock older than 2h is stale and taken over (a dead full-slot run gets a {died:true} record). On exit a
 // full/large run writes <lockdir>/vibesquad-npm-test-last.json with the counts and failing files; small-lane runs never touch it.
-// idea-3088: a completed full run also copies its record to <lockdir>/vibesquad-npm-test-last-full.json, which partial runs never
-// overwrite, so the last full-suite result stays queryable (scripts/suite-lock.mjs finishSlot / recordDied, written before the lock is released).
 // Files and fields: scripts/suite-lock.mjs.
 //   npm test                     refuse (exit 1) if another full/large suite holds the slot
 //   npm test -- --queue [files]  wait FIFO for the full or small-lane slot, printing the queue position

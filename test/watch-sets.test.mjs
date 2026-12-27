@@ -5,9 +5,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { finishSlot, recordDied, suitePaths } from "../scripts/suite-lock.mjs";
+import { finishSlot, readLast, recordDied, suitePaths } from "../scripts/suite-lock.mjs";
 import { RunnerBackend, toTimeline } from "../server/backend/runner-backend.mjs";
-import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, SUITE_FULL_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
+import { addWatch, cancelWatch, createWatchEngine, listWatches, reownWatches, reownWatchesAsync, watchesPath, DIGEST_MERGE_MAX, SUITE_LOCK_FILE, SUITE_RESULT_FILE, FINAL_TOTAL_CAP, completedTurnText, finalsBlock, finalsTextFor, itemVerdict, verdictBlock, maskVerdictWords, agentVerdictRole, stepSet } from "../server/watch-sets.mjs";
 
 const T0 = Date.parse("2026-11-10T12:00:00.000Z");
 const MIN = 60_000;
@@ -773,10 +773,10 @@ test("suite item: only a full run started after registration counts; a queued 17
     assert.equal(engine.get(a.id).items[0].phase, "queued");
     rmSync(lockFile);
 
-    // (b) A full run that started BEFORE registration (and was not live at arm time) does not count, even if it passes after it.
-    writeFileSync(resultFile, JSON.stringify(full(T0 - MIN)));
+    // (b) A full run that finished BEFORE registration does not count.
+    writeFileSync(resultFile, JSON.stringify(full(T0 - 20 * MIN)));
     await engine.tick();
-    assert.equal(delivered.length, 0, "a full run older than the watch is not ours");
+    assert.equal(delivered.length, 0, "a full run that finished before the watch is not ours");
 
     // (c) The full run FAILs, then a queued 17-test run PASSes and overwrites the record: the FAIL stands, no green.
     const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }, { kind: "agent", ref: "w-1" }] }, { home: sb.home, now: clock.t });
@@ -838,132 +838,178 @@ test("suite item: only a full run started after registration counts; a queued 17
   }
 });
 
-// idea-1402 / H1: `npm test -- --queue` took the slot before `vs watch add --suite` was armed (seconds or minutes): the live lock at
-// arm time is bound (boundStartedAt), so that run is the watched one (running, then done), not STALLED (not-started).
-const boundOf = (sb, id) => listWatches({ all: true }, { home: sb.home }).find((s) => s.id === id).items[0].boundStartedAt;
-test("idea-1402: a full run holding the slot when the watch is armed is bound (lock = running, result = done), however long ago it started", async () => {
+// idea-1402 / idea-2662 / idea-3088 (round 3): a result counts when it finished or died after arming (whenever it started); the
+// newest full record in either folder is judged, and a partial record's `lastFull` keeps the previous full result.
+const NOW = Date.now();
+const FULL = (pid, extra = {}) => ({ pid, agentId: "rn-a", startedAt: NOW - 5 * MIN, full: true, files: [], ...extra });
+const PART = (pid) => ({ pid, agentId: "rn-p", startedAt: NOW + 1000, full: false, files: ["a", "b", "c", "d", "e"] });
+async function suiteWatch(sb, armAt) {
+  const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: armAt, tmpdir: sb.tmp, alive: (pid) => pid === 111 || pid === 222 });
+  const ctl = engineFor(sb, { clock: { t: armAt + MIN }, alive: (pid) => pid === 111 || pid === 222 });
+  await ctl.engine.tick();
+  return { ...ctl, item: () => ctl.engine.get(a.id).items[0] };
+}
+
+test("idea-1402: armed mid-run (run started long before arming) the live lock reads running, then its result is done", async () => {
   const sb = sandbox();
   try {
     const paths = suitePaths(sb.tmp);
-    const alive = (pid) => pid === 111;
-    const startedAt = T0 - 5 * MIN; // armed 5 min after the start: older than any blanket grace window
-    const slot = { pid: 111, agentId: "rn-merge", startedAt, full: true, files: [] };
-    writeFileSync(paths.lock, JSON.stringify(slot));
-    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0, tmpdir: sb.tmp, alive });
-    assert.equal(boundOf(sb, a.id), startedAt);
-    const { engine, delivered, clock } = engineFor(sb);
-    clock.t = T0 + 20 * MIN; // past the 15-min stall clock: a missed run would read STALLED (not-started) here
-    await engine.tick();
-    assert.equal(engine.get(a.id).items[0].phase, "running");
-    assert.equal(engine.get(a.id).items[0].state, "waiting");
-    assert.equal(delivered.length, 0, "no not-started stall while the bound run holds the slot");
-    finishSlot(paths, slot, { tests: 9, pass: 9, fail: 0, failingFiles: [] });
-    // a partial 5+ file run overwrites the shared record right after: the watch still ends on the bound full run
-    writeFileSync(paths.last, JSON.stringify({ agentId: "rn-x", pid: 7, startedAt: clock.t, finishedAt: clock.t, full: false, files: ["a", "b", "c", "d", "e"], tests: 5, pass: 5, fail: 0, failingFiles: [] }));
-    clock.t += MIN;
-    await engine.tick();
-    assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /complete: all 1 item done/);
-    assert.match(delivered[0].text, /PASS 9\/9/);
-
-    // Boundary: no live full lock at arm time (a dead pid, or a partial run) binds nothing; an old run is not this watch's run.
-    writeFileSync(paths.lock, JSON.stringify({ pid: 111, agentId: "rn-old", startedAt: clock.t - 10 * MIN, full: true, files: [] }));
-    const dead = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: clock.t, tmpdir: sb.tmp, alive: () => false });
-    assert.equal(boundOf(sb, dead.id), undefined, "a dead holder is not bound");
-    writeFileSync(paths.lock, JSON.stringify({ pid: 111, agentId: "rn-part", startedAt: clock.t - MIN, full: false, files: ["x"] }));
-    const part = addWatch({ owner: "lead-c", items: [{ kind: "suite" }] }, { home: sb.home, now: clock.t, tmpdir: sb.tmp, alive });
-    assert.equal(boundOf(sb, part.id), undefined, "a partial run is not bound");
-    await engine.tick();
-    assert.equal(engine.get(part.id).items[0].phase, "queued");
-    clock.t += 16 * MIN;
-    await engine.tick();
-    assert.equal(engine.get(part.id).items[0].reason, "not-started");
+    const run = FULL(111);
+    writeFileSync(paths.lock, JSON.stringify(run));
+    const w = await suiteWatch(sb, NOW);
+    assert.equal(w.item().phase, "running");
+    assert.equal(w.delivered.length, 0);
+    w.clock.t = NOW + 20 * MIN; // past the stall clock: a missed run would be not-started
+    await w.engine.tick();
+    assert.equal(w.item().phase, "running");
+    finishSlot(paths, run, { tests: 9, pass: 9, fail: 0, failingFiles: [] });
+    w.clock.t = Date.now() + 1000;
+    await w.engine.tick();
+    assert.match(w.delivered[0].text, /PASS 9\/9/);
   } finally {
     sb.cleanup();
   }
 });
 
-// H1 back-to-back: full run #1 finished before the watch was armed; run #2 holds the slot. Run #1's record must not fire.
-test("H1: back-to-back full runs: the finished run #1 never fires a watch armed while run #2 holds the slot", async () => {
+test("H1: a full run that finished before arming never matches, bound or not (published, lock still held, or gone)", async () => {
   const sb = sandbox();
   try {
     const paths = suitePaths(sb.tmp);
-    const alive = (pid) => pid === 111 || pid === 222;
-    const run1 = { pid: 111, agentId: "rn-a", startedAt: T0 - 130_000, full: true, files: [] };
-    writeFileSync(paths.lock, JSON.stringify(run1));
-    finishSlot(paths, run1, { tests: 5, pass: 4, fail: 1, failingFiles: ["old.test.mjs"] });
-    const run2 = { pid: 222, agentId: "rn-a", startedAt: T0 + 1000, full: true, files: [] };
-    writeFileSync(paths.lock, JSON.stringify(run2));
-    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0 + 2000, tmpdir: sb.tmp, alive });
-    const { engine, delivered, clock } = engineFor(sb, { alive });
-    clock.t = T0 + 3000;
-    await engine.tick();
-    assert.equal(delivered.length, 0, "run #1's old record fired nothing");
-    assert.equal(engine.get(a.id).items[0].phase, "running");
-    assert.equal(engine.get(a.id).items[0].state, "waiting");
-    clock.t += MIN;
-    finishSlot(paths, run2, { tests: 9, pass: 9, fail: 0, failingFiles: [] });
-    await engine.tick();
-    assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /PASS 9\/9/);
-    assert.doesNotMatch(delivered[0].text, /old\.test/);
-  } finally {
-    sb.cleanup();
-  }
-});
-
-test("H1: a pre-arm full run that already finished never matches, even with no live lock", async () => {
-  const sb = sandbox();
-  try {
-    const paths = suitePaths(sb.tmp);
-    const run = { pid: 111, agentId: "rn-a", startedAt: T0 - 60_000, full: true, files: [] };
+    const run = FULL(111);
     writeFileSync(paths.lock, JSON.stringify(run));
     finishSlot(paths, run, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
-    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0, tmpdir: sb.tmp, alive: () => false });
-    const { engine, delivered, clock } = engineFor(sb);
-    await engine.tick();
-    assert.equal(delivered.length, 0);
-    assert.equal(engine.get(a.id).items[0].phase, "queued");
-    clock.t = T0 + 16 * MIN;
-    await engine.tick();
-    assert.equal(engine.get(a.id).items[0].reason, "not-started");
+    writeFileSync(paths.lock, JSON.stringify(run)); // the holder is alive but already published
+    const w = await suiteWatch(sb, Date.now() + 1000);
+    assert.equal(w.delivered.length, 0);
+    assert.equal(w.item().phase, "queued");
+    rmSync(paths.lock);
+    await w.engine.tick();
+    assert.equal(w.item().phase, "queued");
+    w.clock.t += 16 * MIN;
+    await w.engine.tick();
+    assert.equal(w.item().reason, "not-started");
   } finally {
     sb.cleanup();
   }
 });
 
-// M1 end-to-end: a crashed full run is stolen (recordDied), then a partial run overwrites the shared record. The died record
-// in the kept full-run file still tells the watch the run died (never an older PASS, never not-started).
-test("M1: a crashed full run stays died when a partial run overwrites the shared record (an older PASS in last-full is not used)", async () => {
+test("H1: back-to-back full runs: run #1's old record never fires a watch armed while run #2 holds the slot", async () => {
   const sb = sandbox();
   try {
     const paths = suitePaths(sb.tmp);
-    const alive = (pid) => pid === 111;
-    const old = { pid: 50, agentId: "rn-a", startedAt: T0 - 20 * MIN, full: true, files: [] };
-    writeFileSync(paths.lock, JSON.stringify(old));
-    finishSlot(paths, old, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
-    const run = { pid: 111, agentId: "rn-a", startedAt: T0 - MIN, full: true, files: [] };
-    writeFileSync(paths.lock, JSON.stringify(run));
-    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0, tmpdir: sb.tmp, alive });
-    // the holder crashes; a queued partial run steals the lock (died record), finishes and overwrites last.json
-    recordDied(paths, run);
-    writeFileSync(paths.last, JSON.stringify({ agentId: "rn-p", pid: 9, startedAt: T0 + 1000, finishedAt: T0 + 2000, full: false, files: ["a", "b", "c", "d", "e"], tests: 5, pass: 5, fail: 0, failingFiles: [] }));
-    rmSync(paths.lock, { force: true });
-    const died = JSON.parse(readFileSync(paths.lastFull, "utf8"));
-    assert.equal(died.died, true);
-    assert.equal(typeof died.diedAt, "number");
-    const { engine, delivered, clock } = engineFor(sb);
-    clock.t = T0 + 5 * MIN;
-    await engine.tick();
-    assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /died/);
-    assert.doesNotMatch(delivered[0].text, /PASS|not-started/);
-    assert.equal(engine.get(a.id).items[0].state, "stalled");
+    const run1 = FULL(111);
+    writeFileSync(paths.lock, JSON.stringify(run1));
+    finishSlot(paths, run1, { tests: 5, pass: 4, fail: 1, failingFiles: ["old.test.mjs"] });
+    const run2 = FULL(222, { startedAt: Date.now() });
+    writeFileSync(paths.lock, JSON.stringify(run2));
+    const w = await suiteWatch(sb, Date.now() + 1000);
+    assert.equal(w.delivered.length, 0);
+    assert.equal(w.item().phase, "running");
+    await wait(1100); // run #2 finishes after the watch was armed
+    finishSlot(paths, run2, { tests: 9, pass: 9, fail: 0, failingFiles: [] });
+    w.clock.t = Date.now() + 5000;
+    await w.engine.tick();
+    assert.match(w.delivered[0].text, /PASS 9\/9/);
+    assert.doesNotMatch(w.delivered[0].text, /old\.test/);
   } finally {
     sb.cleanup();
   }
 });
 
+test("H2: the newest full record across both folders is judged, whatever its outcome (a primary partial hides nothing)", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const a = FULL(50, { startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...a, finishedAt: NOW - 2 * MIN, tests: 3, pass: 3, fail: 0, failingFiles: [] })); // primary: full PASS
+    // legacy: a later full FAIL, from an old script copy (only last.json, as on the base)
+    writeFileSync(old.last, JSON.stringify(FULL(51, { startedAt: NOW - 2 * MIN, finishedAt: NOW - MIN + 5000, tests: 3, pass: 1, fail: 2, failingFiles: ["x.test.mjs"] })));
+    const p = PART(52);
+    writeFileSync(mine.lock, JSON.stringify(p));
+    finishSlot(mine, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] }); // primary now a partial carrying the older PASS
+    const arm = NOW - 10 * MIN; // armed before all of them finished
+    const a1 = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: arm });
+    const { engine, delivered } = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    await engine.tick();
+    assert.equal(engine.get(a1.id).items[0].state, "fail");
+    assert.match(delivered[0].text, /FAIL 1\/3/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H3: full then partial then partial keeps the full result; one write, an I/O error on it leaves the previous file whole", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const f = FULL(111);
+    writeFileSync(paths.lock, JSON.stringify(f));
+    finishSlot(paths, f, { tests: 3, pass: 3, fail: 0, failingFiles: [] });
+    const full = readLast(paths);
+    assert.equal(full.lastFull, undefined, "a full record carries nothing extra");
+    for (const pid of [61, 62]) {
+      const p = PART(pid);
+      writeFileSync(paths.lock, JSON.stringify(p));
+      finishSlot(paths, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
+    }
+    const last = readLast(paths);
+    assert.equal(last.full, false);
+    assert.deepEqual(last.lastFull, full, "the full record is carried, not nested");
+    assert.equal(last.lastFull.lastFull, undefined);
+    // I/O error on the one write: the rename onto a directory fails; the previous record is untouched.
+    const before = readFileSync(paths.last, "utf8");
+    const p = PART(63);
+    writeFileSync(paths.lock, JSON.stringify(p));
+    rmSync(paths.last);
+    mkdirSync(paths.last);
+    assert.throws(() => finishSlot(paths, p, { tests: 1, pass: 1, fail: 0, failingFiles: [] }));
+    rmSync(paths.last, { recursive: true });
+    writeFileSync(paths.last, before);
+    assert.equal(readFileSync(paths.last, "utf8"), before);
+    // the reader: armed before the full run finished, the carried full PASS is still read
+    const w = await suiteWatch(sb, NOW - 10 * MIN);
+    assert.match(w.delivered[0].text, /PASS 3\/3/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H3: a dead full run, then a partial run: the died record is carried; an unreadable previous file adds no lastFull; no lastFull = base behaviour", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const old = FULL(50);
+    writeFileSync(paths.lock, JSON.stringify(old));
+    finishSlot(paths, old, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
+    const dead = FULL(333, { startedAt: NOW - MIN });
+    recordDied(paths, dead); // dies after the older PASS
+    const p = PART(70);
+    writeFileSync(paths.lock, JSON.stringify(p));
+    finishSlot(paths, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
+    const last = readLast(paths);
+    assert.equal(last.lastFull.died, true);
+    assert.equal(last.lastFull.lastFull, undefined);
+    const w = await suiteWatch(sb, NOW - 10 * MIN);
+    assert.match(w.delivered[0].text, /died/);
+    assert.doesNotMatch(w.delivered[0].text, /PASS/);
+    // unreadable previous file: no lastFull
+    writeFileSync(paths.last, "{not json");
+    const p2 = PART(71);
+    writeFileSync(paths.lock, JSON.stringify(p2));
+    finishSlot(paths, p2, { tests: 1, pass: 1, fail: 0, failingFiles: [] });
+    assert.equal(readLast(paths).lastFull, undefined);
+    // an older script copy's partial record (no lastFull) is ignored: the watch stays queued
+    writeFileSync(paths.last, JSON.stringify({ ...PART(72), finishedAt: Date.now(), tests: 5, pass: 5, fail: 0 }));
+    const w2 = await suiteWatch(sb, NOW - 10 * MIN);
+    assert.equal(w2.delivered.length, 0);
+    assert.equal(w2.item().phase, "queued");
+  } finally {
+    sb.cleanup();
+  }
+});
 
 test("restart item: restart-<ts>.json ok:true = done, ok:false = stall, none after stallMin = stall; dry runs and older records ignored", async () => {
   const sb = sandbox();

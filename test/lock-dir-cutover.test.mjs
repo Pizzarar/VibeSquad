@@ -348,13 +348,12 @@ test("cutover L1: slotHolder does not read a legacy lock from an unsafe dir", po
 test("cutover watcher: newerSuite takes the later record per field; the primary wins a tie", () => {
   const a = { agentId: "rn-a", startedAt: 1000 };
   const b = { agentId: "rn-b", startedAt: "1970-01-01T00:00:02.000Z" };
-  assert.deepEqual(newerSuite({ result: a, lock: null }, { result: b, lock: a }), { result: b, full: null, lock: a });
-  assert.deepEqual(newerSuite({ result: b }, { result: a }), { result: b, full: null, lock: null });
-  assert.deepEqual(newerSuite({ result: a }, {}), { result: a, full: null, lock: null });
-  assert.deepEqual(newerSuite({}, { lock: { ...a } }), { result: null, full: null, lock: { ...a } });
+  assert.deepEqual(newerSuite({ result: a, lock: null }, { result: b, lock: a }), { result: b, lock: a });
+  assert.deepEqual(newerSuite({ result: b }, { result: a }), { result: b, lock: null });
+  assert.deepEqual(newerSuite({ result: a }, {}), { result: a, lock: null });
+  assert.deepEqual(newerSuite({}, { lock: { ...a } }), { result: null, lock: { ...a } });
   const tie = { agentId: "rn-mirror", startedAt: 1000 };
   assert.equal(newerSuite({ lock: a }, { lock: tie }).lock, a, "a mirror with the same startedAt reads as the primary");
-  assert.equal(newerSuite({ full: a }, { full: b }).full, b, "idea-3088: the kept full-suite record is picked per field too");
 });
 
 test("cutover watcher: a suite result only in the legacy dir (old-code run) satisfies a suite item; an unsafe legacy dir does not", posixOnly, async (t) => {

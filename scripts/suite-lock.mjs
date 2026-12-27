@@ -2,7 +2,8 @@
 // The watcher (server/watch-sets.mjs) reads these file names and fields, so keep them stable.
 //   <dir>/vibesquad-npm-test.lock       {pid, agentId, startedAt, full, files}  O_EXCL, held for the run (runner/lock.mjs)
 //   <dir>/vibesquad-npm-test-last.json  {agentId, pid, startedAt, finishedAt, full, files, tests, pass, fail, failingFiles} on exit,
-//                                       or {agentId, pid, startedAt, full, files, died:true} written by whoever steals a dead holder's lock
+//                                       or {agentId, pid, startedAt, full, files, died:true, diedAt} written by whoever steals a dead holder's lock
+//                                       a non-full record also carries lastFull: the previous full run's record (idea-3088)
 // full: true only for a whole-suite run (no file args); files: the file args. A watch set's suite item accepts only full runs.
 //   <dir>/vibesquad-npm-test.queue      append-only JSON lines: join / beat / done, see readQueue
 // idea-3534: small targeted runs (1..SMALL_MAX_FILES explicit test files, no globs/dirs/flags) use their own bounded lane
@@ -99,15 +100,25 @@ export function readLast(paths) {
 
 const sameRun = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
 
+/**
+ * idea-3088: a record that is not itself a full run carries the previous full run's record as `lastFull`, so one atomic write of
+ * last.json keeps the last full result readable after partial runs overwrite the file. Never nested; an unreadable `prev` adds none.
+ */
+function withLastFull(rec, prev) {
+  if (rec.full || !prev || typeof prev !== "object") return rec;
+  const { lastFull, ...bare } = prev;
+  const full = prev.full === true ? bare : lastFull && typeof lastFull === "object" ? lastFull : null;
+  return full ? { ...rec, lastFull: full } : rec;
+}
+
 /** The old holder's lock is being stolen: record that its run died, unless it already wrote its own result. */
 export function recordDied(paths, old, reason = "dead") {
   if (!Number.isInteger(old?.pid)) return;
-  if (sameRun(readLast(paths), old)) return;
+  const prev = readLast(paths);
+  if (sameRun(prev, old)) return;
   const rec = { agentId: old.agentId ?? null, pid: old.pid, startedAt: old.startedAt ?? null, diedAt: Date.now(), full: old.full === true, files: Array.isArray(old.files) ? old.files : [], died: true };
   if (reason !== "dead") rec.reason = reason; // "stale": alive but past SUITE_STALE_MS
-  writeJsonAtomic(paths.last, rec);
-  // idea-3088: a dead FULL run is also the last full result, so a partial run overwriting `last` cannot hide the death.
-  if (rec.full && paths.lastFull) writeJsonAtomic(paths.lastFull, rec);
+  writeJsonAtomic(paths.last, withLastFull(rec, prev));
 }
 
 /**
@@ -188,7 +199,7 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
   // Small-lane runs never touch the shared last-run record (vibesquad-npm-test-last.json), so a small run
   // finishing right after a full suite cannot overwrite the full result before watch-sets reads it.
   if (!isSmall && (ours || !cur)) {
-    const rec = {
+    writeJsonAtomic(paths.last, withLastFull({
       agentId: slot.agentId ?? null,
       pid: slot.pid,
       startedAt: slot.startedAt,
@@ -200,10 +211,7 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
       fail,
       failingFiles,
       ...extra,
-    };
-    writeJsonAtomic(paths.last, rec);
-    // idea-3088: a full run's record is also kept apart (partial runs never overwrite it), written before the lock is released.
-    if (rec.full && paths.lastFull) writeJsonAtomic(paths.lastFull, rec);
+    }, readLast(paths)));
   }
   if (ours) rmSync(lockFile, { force: true });
   if (!isSmall) releaseMirror(slot.legacyLock, slot);
