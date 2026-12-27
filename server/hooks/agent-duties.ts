@@ -1228,7 +1228,7 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
     const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
     return head + `NO-VERDICT: ${first}`;
   }
-  const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
+  const first = (snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message").trim();
   // rn-50c9aed38f39 M1: a non-reviewer's unparsed FAIL attempt is never logged under a passing first line.
   return head + (failLine && !reportsFailure(first) ? failureDigestLabel(failLine) : first);
 }
@@ -7964,7 +7964,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     // strict (watch sets): a user_message after the last assistant message means a newer turn began, so that text is stale -> "".
-    async function lastAssistantText(paseo: Paseo, id: string, strict = false, completedOnly = false): Promise<string> {
+    // finalOnly (idea-3643, done digests): the latest turn's final assistant message only; a blank final fails closed ("") instead of
+    // quoting an earlier mid-turn message. An error-only turn (no reply) still reports the failure.
+    async function lastAssistantText(paseo: Paseo, id: string, strict = false, completedOnly = false, finalOnly = false): Promise<string> {
       try {
         const page = await paseo.agents.ref(id).timeline.refetch({ direction: "tail", limit: 20 });
         if (completedOnly) return completedTurnText(page.entries as any[]); // archived worker: only a turn_done-closed reply (idea-942)
@@ -7977,6 +7979,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           else if (item.type === "user_message") { failure = ""; replied = false; if (strict) last = ""; }
         }
         // a failed newer turn beats an older turn's reply; a reply in the failing turn itself still wins
+        if (finalOnly) {
+          const fin = lastTurnAssistantText(page as any);
+          return fin || (failure && !replied ? failure : "");
+        }
         return failure && !replied ? failure : last; // an agent that died with a reason is never a silent empty message (idea-442)
       } catch {
         return "";
@@ -8068,7 +8074,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         const isRev = isReviewerAgent(workerDesc);
         const parts = isRev ? await lastReviewTurnParts(paseo, workerId) : null;
-        const last = parts ? parts.full : await lastAssistantText(paseo, workerId);
+        const last = parts ? parts.full : await lastAssistantText(paseo, workerId, false, false, true);
         const text = formatInlineDigest(last, workerDesc, {
           ...(parts ? { finalMessage: parts.final } : {}),
           ...(isRev ? { includeFindings: true } : {}),
@@ -10284,6 +10290,8 @@ ${detail}` : text, refs: [d.setId] };
               }
               return { kind: "interrupted", raw: lastMsg };
             }
+            // idea-3643: a blank final message fails closed here too (no PASS digest quoted from earlier mid-turn text).
+            if (!lastTurnAssistantText(page as any)) return { kind: "interrupted", raw: "" };
             if (isInterruptedMessage(completed)) return { kind: "interrupted", raw: completed };
             const digest = formatInlineDigest(completed, worker);
             if (!digest) return { kind: "no-work", raw: completed };
@@ -10977,7 +10985,7 @@ ${detail}` : text, refs: [d.setId] };
           const where = teamOf(worker.labels, worker.cwd);
           if (!where || doneLoggedSince(teamIdOf(where.team, currentTeams()), workerId, born)) continue;
           const parts = isReviewerAgent(worker) ? await lastReviewTurnParts(paseo, workerId) : null;
-          const last = parts ? parts.full : await lastAssistantText(paseo, workerId);
+          const last = parts ? parts.full : await lastAssistantText(paseo, workerId, false, false, true);
           const text = unverifiedDigestText("orphaned", last, worker, parts ? { finalMessage: parts.final } : undefined);
           if (!text) continue;
           // idea-524: the lane's live lead already received this exact final: a late orphaned UNVERIFIED is a duplicate, skip it.
@@ -11010,6 +11018,7 @@ ${detail}` : text, refs: [d.setId] };
       try {
         const team = teamIdOf(driftCfg.team || "vibesquad", currentTeams());
         await runDriftCheck({
+          team, // the stored card ids derive under this Squad (idea-3461)
           file: driftCfg.file,
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),

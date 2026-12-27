@@ -1671,7 +1671,14 @@ test("idea-3584: non-reviewer digests ignore only bare unadorned typed FAIL H/M/
   const bodyZeroCountsSingle = "FAIL 0/0/0 deadbeef";
   const bodyZeroCountsHead = "FAIL 0/0/0 deadbeef\nDetails\nDone.";
   const bodyZeroCountsTail = "PASS: tried fix\nNotes\nFAIL 0/0/0 deadbeef";
+  // idea-3643: CRLF line endings and trailing spaces/tabs change nothing: audit rows stay ignored, real FAILs still win.
+  const passWithAuditRowCrlf = passWithAuditRow.replaceAll("\n", "\r\n");
+  const passWithAuditRowTrailing = passWithAuditRow.split("\n").map((l, i) => l + (i % 2 ? " \t " : "  ")).join("\n");
+  const crlfFails = [bodyProseFail, bodyTiplessThenFail, bodyAuditThenFail, bodyBoldWrapped, bodySuffixedOutcome, bodyZeroCountsTail].map((t) => t.replaceAll("\n", "\r\n"));
+  const trailingFails = [bodyProseFail, bodyTiplessThenFail, bodyAuditThenFail, bodyBoldWrapped, bodySuffixedOutcome, bodyZeroCountsTail].map((t) => t.split("\n").map((l) => l + " \t").join("\n"));
   const mustFail = [
+    ...crlfFails,
+    ...trailingFails,
     bodyProseFail,
     bodyTiplessThenFail,
     bodyTiplessThenProse,
@@ -1692,6 +1699,11 @@ test("idea-3584: non-reviewer digests ignore only bare unadorned typed FAIL H/M/
   const dPass = digestVerdictText({ workerText: passWithAuditRow, digestText: "PASS: committed fix", reviewer: false });
   assert.equal(dPass.text, "PASS: committed fix");
   assert.equal(dPass.mismatch, false);
+  for (const text of [passWithAuditRowCrlf, passWithAuditRowTrailing]) {
+    const d = digestVerdictText({ workerText: text, digestText: "PASS: committed fix", reviewer: false });
+    assert.equal(d.text, "PASS: committed fix", JSON.stringify(text));
+    assert.equal(d.mismatch, false, JSON.stringify(text));
+  }
   for (const workerText of mustFail) {
     const d = digestVerdictText({ workerText, digestText: "PASS: ok", reviewer: false });
     assert.equal(reportsFailure(d.text), true, workerText);
@@ -1711,12 +1723,18 @@ test("idea-3584: non-reviewer digests ignore only bare unadorned typed FAIL H/M/
   if (unverifiedDigestText && formatInlineDigest) {
     // unverifiedDigestText
     assert.equal(unverifiedDigestText("orphaned", passWithAuditRow, NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): PASS: committed fix abc1234");
+    for (const text of [passWithAuditRowCrlf, passWithAuditRowTrailing]) {
+      assert.equal(unverifiedDigestText("orphaned", text, NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): PASS: committed fix abc1234", JSON.stringify(text));
+    }
     for (const workerText of mustFail) {
       assert.equal(reportsFailure(unverifiedDigestText("orphaned", workerText, NON_REVIEWERS.worker)), true, workerText);
     }
     assert.equal(unverifiedDigestText("orphaned", "FAIL 1/0/0 deadbeef\nDetails\nDone.", NON_REVIEWERS.worker), "UNVERIFIED (digest orphaned): FAIL 1/0/0 deadbeef");
     // formatInlineDigest
     assert.equal(formatInlineDigest(passWithAuditRow, NON_REVIEWERS.worker), "PASS: committed fix abc1234");
+    for (const text of [passWithAuditRowCrlf, passWithAuditRowTrailing]) {
+      assert.equal(formatInlineDigest(text, NON_REVIEWERS.worker), "PASS: committed fix abc1234", JSON.stringify(text));
+    }
     for (const workerText of mustFail) {
       assert.equal(reportsFailure(formatInlineDigest(workerText, NON_REVIEWERS.worker)), true, workerText);
     }

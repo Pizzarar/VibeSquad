@@ -848,7 +848,7 @@ export function toTimeline(events, opts = {}) {
       case "output": {
         // The log is walked in order and input / tool / error / turn_done are the separators, so no seq arithmetic:
         // stderr / raw / meta lines mid-reply must not split it. Text after a thought rejoins the message before it.
-        const next = { ...base, item: { type: "assistant_message", text: e.text } };
+        const next = { ...base, item: { type: "assistant_message", text: e.text, ...(typeof e.messageId === "string" && e.messageId ? { messageId: e.messageId } : {}) } };
         const i = joinTarget(entries, next);
         if (i >= 0) entries[i] = joinInto(entries[i], next, { trailing: entries.slice(i + 1) });
         else entries.push(next);
