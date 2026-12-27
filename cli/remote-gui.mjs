@@ -27,7 +27,6 @@ import {
   EXIT_BUSY,
   EXIT_TIMEOUT,
   formatHolderLine,
-  formatMetricLine,
   MAX_WIN_CMD_LEN,
   maskedCmdHead,
   maskOutputSecrets,
@@ -81,6 +80,11 @@ export function buildGuiSpec({ argv, timeoutSec, screenshotSec = 0 }) {
 
 /** The full Windows command line of the program (what the 8100 cap applies to). */
 export const guiCmdLine = (argv) => argv.map(quoteWinArg).join(" ");
+
+/** Metric line for --gui / --gui-dry: host, mode and outcome only — never exit, secs, the command or any arg. */
+export function formatGuiMetricLine({ host, mode, outcome }) {
+  return `remote: host=${host} mode=${mode} outcome=${outcome}`;
+}
 
 const safeName = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "");
 const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
@@ -323,13 +327,37 @@ export async function runRemoteGui(
     exitFn = (code) => process.exit(code),
   } = {},
 ) {
+  const dryRun = Boolean(opts.guiDryRun);
+  const mode = dryRun ? "gui-dry" : "gui";
+  let metricHost = "unknown";
+  let metricPromise = null;
+  const emitMetricOnce = (outcome) => {
+    if (metricPromise) return metricPromise;
+    const line = formatGuiMetricLine({ host: metricHost, mode, outcome });
+    metricPromise = (async () => {
+      if (typeof logMetric !== "function") return;
+      try {
+        await logMetric(line);
+      } catch {
+        // best-effort telemetry
+      }
+    })();
+    return metricPromise;
+  };
   const argv = Array.isArray(opts.argv) ? opts.argv.map(String) : [];
   if (!argv.length || !argv[0].trim()) {
     stderr.write("vs remote --gui: missing <program> after --\n");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
-  const dryRun = Boolean(opts.guiDryRun);
-  const hostCfg = resolveHost(opts.host, { env, configPath });
+  let hostCfg;
+  try {
+    hostCfg = resolveHost(opts.host, { env, configPath });
+  } catch (e) {
+    await emitMetricOnce("invalid-request");
+    throw e;
+  }
+  metricHost = hostCfg.name;
   const agentId = String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
   const timeoutSec = Number(opts.timeoutSec);
   const screenshotSec = Number(opts.screenshotSec || 0);
@@ -340,19 +368,23 @@ export async function runRemoteGui(
 
   if (screenshotSec > timeoutSec) {
     say(`--screenshot ${screenshotSec} is after --timeout ${timeoutSec}`);
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   // The 8100 cap (Windows cmd.exe line limit, as for headless calls): the program line and every remote step.
   if (cmdLine.length > MAX_WIN_CMD_LEN) {
     say(`program command line is ${cmdLine.length} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   if (!dryRun && !agentId) {
     say("needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN): the owner's approval card is attributed to the calling agent");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
   if (!dryRun && !guiApi) {
     say("no VS server client for the approval card");
+    await emitMetricOnce("invalid-request");
     return 1;
   }
 
@@ -366,8 +398,7 @@ export async function runRemoteGui(
     return q.active ? { ok: true } : { ok: false, why: `owner not logged in on ${hostCfg.name} (no Active session for ${user}); the window would have nowhere to open` };
   };
 
-  const startedAt = now();
-  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, launched: false, taskMaybeCreated: false, aborted: false };
+  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, staged: false, launched: false, taskMaybeCreated: false, aborted: false, outcome: "failed" };
   const localId = randomBytes(8).toString("hex");
   let runId = localId;
   const scratchAgent = sanitizeScratchAgent(agentId);
@@ -482,6 +513,8 @@ export async function runRemoteGui(
   const disposeSignals = registerSignals((sig) => {
     if (state.aborted) return;
     state.aborted = true;
+    state.outcome = "interrupted";
+    const metricDone = emitMetricOnce("interrupted");
     const code = sig === "SIGINT" ? 130 : 143;
     (async () => {
       try {
@@ -490,6 +523,7 @@ export async function runRemoteGui(
         await removeStagedDir();
       } finally {
         releaseSlot();
+        await metricDone;
         exitFn(code);
       }
     })();
@@ -509,6 +543,7 @@ export async function runRemoteGui(
     ]) {
       const len = encodedPs(s).length;
       if (len > MAX_WIN_CMD_LEN) {
+        state.outcome = "preflight-failed";
         say(`a remote step is ${len} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
         return 1;
       }
@@ -519,6 +554,7 @@ export async function runRemoteGui(
     try {
       wrapperHash = hashFile(wrapperPath);
     } catch (e) {
+      state.outcome = "preflight-failed";
       say(`local wrapper missing or unreadable (${wrapperPath}: ${e?.code ?? e?.message ?? e}); nothing was posted or run`);
       return 1;
     }
@@ -526,6 +562,7 @@ export async function runRemoteGui(
     // 1b. the owner must be at the desktop before staging or posting a card.
     let sess = await checkSession();
     if (!sess.ok) {
+      state.outcome = "session-unavailable";
       say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
       return EXIT_GUI_NO_SESSION;
     }
@@ -535,12 +572,14 @@ export async function runRemoteGui(
     const setup = await trackStageOp(sshPs(guiScripts.setup(stageRel), 30_000));
     const setupOut = String(setup.stdout ?? "");
     if (!/^VSGUI_DIR_OK\s*$/m.test(setupOut)) {
+      state.outcome = "preflight-failed";
       say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
       return 1;
     }
     if (state.aborted) return 130;
     const preStage = await trackStageOp(runScp([wrapperPath, remoteDir], { spawnFn, env }));
     if (preStage.exitCode !== 0) {
+      state.outcome = "preflight-failed";
       say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${preStage.exitCode})${formatScpStderr(preStage.stderr)}`);
       return 1;
     }
@@ -553,6 +592,7 @@ export async function runRemoteGui(
       try {
         req = await guiApi.post("request", body);
       } catch (e) {
+        state.outcome = "refused";
         say(`could not post the approval card (${e?.message ?? e}); not approved (exit ${EXIT_GUI_NOT_APPROVED})`);
         return EXIT_GUI_NOT_APPROVED;
       }
@@ -572,7 +612,9 @@ export async function runRemoteGui(
         }
         if (CLOSED.has(status)) break;
       }
+      if (state.aborted) return 130;
       if (status !== "approved") {
+        state.outcome = "refused";
         await cancelCard();
         say(`not approved (${status === "pending" ? `no answer within ${Math.round(approveWaitSec)}s` : status}); nothing was run (exit ${EXIT_GUI_NOT_APPROVED})`);
         return EXIT_GUI_NOT_APPROVED;
@@ -597,6 +639,7 @@ export async function runRemoteGui(
       },
     });
     if (!state.slot) {
+      state.outcome = "busy";
       await cancelCard();
       say(`${hostCfg.name} still busy after ${waitSec}s; the approval was cancelled (exit ${EXIT_BUSY})`);
       return EXIT_BUSY;
@@ -613,6 +656,7 @@ export async function runRemoteGui(
           await guiApi.post("consume", { id: state.rid, host: hostCfg.name, argv, timeoutSec, screenshotSec });
           state.consumed = true;
         } catch (e) {
+          state.outcome = "refused";
           say(`approval could not be used (${e?.message ?? e}); nothing was run (exit ${EXIT_GUI_NOT_APPROVED})`);
           return EXIT_GUI_NOT_APPROVED;
         }
@@ -620,6 +664,7 @@ export async function runRemoteGui(
       if (state.aborted) return 130;
       sess = await checkSession();
       if (!sess.ok) {
+        state.outcome = "session-unavailable";
         say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
         return EXIT_GUI_NO_SESSION;
       }
@@ -636,11 +681,13 @@ export async function runRemoteGui(
         try {
           wrapperHash = hashFile(wrapperPath);
         } catch (e) {
+          state.outcome = "preflight-failed";
           say(`local wrapper missing or unreadable (${wrapperPath}: ${e?.code ?? e?.message ?? e}); nothing was run`);
           return 1;
         }
         const up = await trackStageOp(runScp([wrapperPath, specPath, remoteDir], { spawnFn, env }));
         if (up.exitCode !== 0) {
+          state.outcome = "preflight-failed";
           say(`could not copy the wrapper and spec to ${hostCfg.name} (scp exit ${up.exitCode})${formatScpStderr(up.stderr)}`);
           return 1;
         }
@@ -651,6 +698,7 @@ export async function runRemoteGui(
       if (state.aborted) return 130;
       const lout = String(launch.stdout ?? "");
       if (/^VSGUI_HASH_MISMATCH\b/m.test(lout)) {
+        state.outcome = "integrity-failed";
         say(`staged file hash mismatch on ${hostCfg.name} before launch (refusing to run): ${capTail(maskOutputSecrets(lout), 500).text.trim()}`);
         return 1;
       }
@@ -661,6 +709,7 @@ export async function runRemoteGui(
       if (dryRun) {
         state.launched = true;
         const q = lineVal(lout, "VSGUI_QUERY");
+        state.outcome = q === "0" ? "ok" : "failed";
         stdout.write(`dry run: created ${task()} (/it /rl LIMITED), schtasks /query exit ${q}; not run\n`);
         stdout.write(capTail(lout.replace(/^VSGUI_\w+.*$/gm, "").trim(), 2000).text + "\n");
         return q === "0" ? 0 : 1;
@@ -687,6 +736,7 @@ export async function runRemoteGui(
         if (d.error) say(`wrapper error: ${maskOutputSecrets(String(d.error)).slice(0, 300)}`);
         if (d.timedOut) say(`closed after the ${timeoutSec}s timeout (${d.killed ?? 0} process(es) killed; exit ${EXIT_TIMEOUT})`);
         code = d.error ? 1 : d.timedOut ? EXIT_TIMEOUT : Number.isInteger(d.exitCode) ? d.exitCode : 1;
+        state.outcome = d.error ? "failed" : d.timedOut ? "timeout" : code === 0 ? "ok" : "failed";
         // 7. the screenshot comes back to forge.
         if (screenshotSec > 0) {
           if (d.shot) {
@@ -709,20 +759,24 @@ export async function runRemoteGui(
 
   let code = 1;
   let unstageOk = true;
+  let threw = false;
   try {
     code = await body();
+  } catch (e) {
+    threw = true;
+    throw e;
   } finally {
-    disposeSignals();
-    await cancelCard();
-    unstageOk = await removeStagedDir();
-    releaseSlot();
-  }
-  if (!cleanupOk || !unstageOk) code = EXIT_GUI_CLEANUP;
-  if (typeof logMetric === "function") {
     try {
-      await logMetric(formatMetricLine({ host: hostCfg.name, agentId, mode: dryRun ? "gui-dry" : "gui", exitCode: code, secs: Math.max(0, (now() - startedAt) / 1000), cmd: cmdLine }));
-    } catch {
-      // best-effort telemetry
+      await cancelCard();
+      unstageOk = await removeStagedDir();
+      releaseSlot();
+      if (!cleanupOk || !unstageOk) {
+        if (!threw) code = EXIT_GUI_CLEANUP;
+        if (!state.aborted && state.outcome === "ok") state.outcome = "cleanup-failed";
+      }
+      await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
+    } finally {
+      disposeSignals();
     }
   }
   return code;

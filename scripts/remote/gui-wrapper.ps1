@@ -64,7 +64,8 @@ function Save-Shot([string]$png) {
 }
 
 try {
-  $spec = Get-Content -LiteralPath (Join-Path $dir 'spec.json') -Raw | ConvertFrom-Json
+  $specJson = [System.IO.File]::ReadAllText((Join-Path $dir 'spec.json'), [System.Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF)
+  $spec = $specJson | ConvertFrom-Json
   $timeoutMs = [int]([double]$spec.timeoutSec * 1000)
   $shotMs = [int]([double]$spec.screenshotSec * 1000)
   if ($timeoutMs -le 0) { throw 'timeoutSec must be > 0' }
