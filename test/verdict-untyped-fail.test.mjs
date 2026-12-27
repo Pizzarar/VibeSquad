@@ -63,7 +63,33 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "**FAIL**-closed",
     "***FAIL***-closed",
     "***Fail***-closed",
+    "_FAIL_-closed",
+    "__FAIL__-closed",
+    "___FAIL___-closed",
+    "### Verdict: ***FAIL***-closed",
+    "### Verdict: ___FAIL___-closed",
+    "### **Verdict**: ***FAIL***-closed",
+    "### **Verdict:** ___FAIL___-closed",
+    "### **Verdict:**FAIL_CODE",
+    "### **Verdict:** FAIL_CODE",
+    "### **Verdict: ** FAIL_CODE",
+    "*** FAIL_CODE ***",
+    "### Verdict: *** fail_1",
+    "*** fail-closed",
+    "### Verdict: *** fail-closed",
+    "**Verdict:**FAIL_CODE",
+    "### __Verdict:__FAIL_CODE",
+    "### *Verdict:*FAIL_CODE",
+    "### FAIL_CODE",
+    "### FAIL_1/0/0",
+    "### FAIL_1/0/0 abc1234",
+    "> _FAIL_1/0/0 abc1234",
     "### Verdict: Fail-closed checks",
+    "### **Verdict**: Fail-closed checks",
+    "FAIL_CODE stays defined",
+    "TEST_FAIL_1 passed after retry",
+    "FAIL_ON_ERROR=1 stays set in CI",
+    "__failsafe__ mode is untouched",
     "- **Verdict:** Fail-closed check",
     "**Fail-safe check:**",
     "fail-safe fallback",
@@ -109,13 +135,164 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "FAIL-Closed: missing check",
     "### Verdict: FAIL-high: auth bypass",
     "### Verdict: FAIL-Closed: missing check",
+    // idea-3906 (Solid506 M1): emphasis markers followed by non-compound chars or >3/mixed markers still block.
+    "FAIL*1",
+    "**FAIL**1",
+    "**FAIL**_x",
+    "FAIL****:",
+    "Verdict: FAIL*x",
+    "_**FAIL**_",
+    "__**FAIL**__",
+    "****FAIL****",
+    "FAIL****-closed",
+    // Solid692 H1/M1: malformed underscore emphasis and >3-char emphasis behind Markdown leads still block.
+    "__FAIL__1",
+    "FAIL____:",
+    "____FAIL____",
+    "____FAIL____-closed",
+    "FAIL____-closed",
+    "FAIL__1",
+    "FAIL__x",
+    "**__FAIL__**",
+    "*_FAIL_*",
+    "_*FAIL*_",
+    "### Verdict: ****FAIL****",
+    "### Verdict: ____FAIL____",
+    "### Verdict: __FAIL__1",
+    "### Verdict: FAIL____:",
+    "### Verdict: ****FAIL****-closed",
+    "### Verdict: ____FAIL____-closed",
+    "### ****FAIL****",
+    "### ____FAIL____",
+    "- ****FAIL**** 0/1/0",
+    "- ____FAIL____ 0/1/0",
+    "### ****Verdict:**** FAIL",
+    // Solid696 H1: opening-underscore emphasis before FAIL closes on `_` even when followed by alnum.
+    "_FAIL_1",
+    "_FAIL_x",
+    "__FAIL_1__",
+    "Verdict: _FAIL_1",
+    "**Verdict:** _FAIL_1",
+    "### Verdict: _FAIL_1",
+    "### **Verdict:** _FAIL_1",
+    "### **Verdict**: _FAIL_1",
+    // Solid696 H2: emphasis-wrapped Verdict labels with >3 or separate emphasis on FAIL still block.
+    "### **Verdict**: ****FAIL****",
+    "### Verdict ****FAIL****",
+    "### **Verdict:** ****FAIL****",
+    "### **Verdict:** **FAIL**",
+    "### **Verdict**: ____FAIL____",
+    "### Verdict ____FAIL____",
+    "### **Verdict:** ____FAIL____",
+    "**Verdict**: ****FAIL****",
+    "**Verdict:** **FAIL**",
+    "Verdict ****FAIL****",
+    "Verdict ____FAIL____",
+    "### ****Verdict****: ****FAIL****",
+    "### ****Verdict**** ****FAIL****",
+    "### **Verdict**: ****FAIL****-closed",
+    "### **Verdict:** ____FAIL____-closed",
+    // Solid700 H1: colonless Verdict with emphasized FAIL running into counts still blocks.
+    "### Verdict _FAIL_1/0/0 abc1234",
+    "Verdict _FAIL_1/0/0 abc1234",
+    "### Verdict __FAIL__1/0/0 abc1234",
+    "### Verdict **FAIL**1/0/0 abc1234",
+    // Solid700 M1: bold Verdict label closing `**` directly before FAIL / _FAIL_1 / **FAIL** still blocks.
+    "### **Verdict:**FAIL",
+    "**Verdict:**FAIL",
+    "### **Verdict:**_FAIL_1",
+    "### **Verdict:****FAIL**",
+    "### **Verdict:** **FAIL_1**",
+    // Solid703 H1: markdown heading/list leads with emphasized FAIL running straight into counts/tail still block.
+    "### _FAIL_1/0/0 abc1234",
+    "### **FAIL**1/0/0 abc1234",
+    "### __FAIL__1/0/0 abc1234",
+    "### *FAIL*1/0/0 abc1234",
+    "- _FAIL_1/0/0 abc1234",
+    "- **FAIL**1/0/0 abc1234",
+    "1. _FAIL_1/0/0 abc1234",
+    "### _FAIL_crit=1 abc1234",
+    "### _FAIL_H abc1234",
+    "### _FAIL_abc1234",
+    "### FAIL**1/0/0 abc1234",
+    "### FAIL__1/0/0 abc1234",
+    // Solid705 H1: optional horizontal whitespace after opening emphasis marker still blocks.
+    "### Verdict: *** fail 1/0/0 abc1234 ***",
+    "*** fail 1/0/0 abc1234 ***",
+    "### *** fail 1/0/0 abc1234 ***",
+    "Verdict *** fail 1/0/0 abc1234 ***",
+    "### Verdict *** fail 1/0/0 abc1234 ***",
+    "### Verdict: ___ fail ___",
+    "### **Verdict:** *** fail 1/0/0 abc1234 ***",
+    "### **Verdict**: *** fail 1/0/0 abc1234 ***",
+    "### Verdict: ***\tfail 1/0/0 abc1234 ***",
+    "Verdict: *** fail 1/0/0 abc1234 ***",
+    "*** **FAIL** ***",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
     assert.equal(untypedFailLine(mixed), line, line);
-    assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line}`, line);
+    assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line.replace(/\t/g, " ")}`, line);
     assert.equal(reportsFailure(mixed), true, line);
+    assert.equal(reportsFailure(line), true, line);
   }
+});
+
+test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no ReDoS)", () => {
+  const starRun = "*".repeat(50_000);
+  const underRun = "_".repeat(50_000);
+  const spaceRun = " ".repeat(40_000);
+  const inputs = [
+    `FAIL${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `${starRun}FAIL${starRun}-closed\nPASS 0/1/3 ${TIP}`,
+    `${underRun}FAIL${underRun}x\nPASS 0/1/3 ${TIP}`,
+    `${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict: ${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `VERDICT: ${"*_".repeat(25_000)}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${underRun}FAIL${underRun}-closed\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}FAIL${starRun}x\nPASS 0/1/3 ${TIP}`,
+    `- ${"_*".repeat(25_000)}FAIL${"*_".repeat(25_000)} 0/1/0\nPASS 0/1/3 ${TIP}`,
+    // Solid696 M1: long emphasis + long whitespace near-missing FAIL ending in unexpected text.
+    `- FAIL${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `- FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}FAIL${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict**: ${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}Verdict:${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict ${underRun}FAIL${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict ${starRun}FAIL${starRun}1/0/0 abc1234\nPASS 0/1/3 ${TIP}`,
+    `${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    // Solid703 M1: emphasized colonless Verdict label followed by long whitespace + nonmatch (no adjacent [ \t]*[ \t]+).
+    `### **Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict**${"\t".repeat(40_000)}x\nPASS 0/1/3 ${TIP}`,
+    `**Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `- **Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### __Verdict__${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### *Verdict*${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}Verdict${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${underRun}Verdict${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    // Solid705 H1: whitespace after opening emphasis marker stays strictly linear.
+    `### Verdict: ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ***${"\t".repeat(40_000)}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `***${spaceRun}***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:** ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${spaceRun}***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+  ];
+  const t0 = performance.now();
+  for (const s of inputs) {
+    reviewVerdict(s);
+    reportsFailure(s);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `expected linear runtime (<500ms), got ${elapsedMs.toFixed(1)}ms`);
 });
 
 test("no-verdict-label: authoritative item.final or empty item.verdictLine ignores a digest-synthesized FAIL in item.report", () => {

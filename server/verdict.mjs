@@ -105,18 +105,40 @@ const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t
 // `-over`, `-back`) exempt a hyphenated Fail-* prose/heading from being a FAIL attempt, so `FAIL-high: ...`, `FAIL-H/M/L`,
 // and `FAIL-Closed: ...` still block. Consume 1–3 emphasis chars atomically (`{1,3}(?!...)`) so `**FAIL**-closed` and
 // `***FAIL***-closed` cannot backtrack and leave a trailing `*` as the word boundary.
+// idea-3906 (Solid506 M1, Solid692 H1/M1, Solid696 H1/H2/M1): the fallback only refuses an emphasis marker when a valid 1–3 char
+// identical run is immediately followed by an exempt lowercase compound (`***FAIL***-closed`, `___FAIL___-closed`). Malformed/mixed
+// runs (`FAIL*1`, `**FAIL**_x`, `FAIL****:`, `_**FAIL**_`, `__FAIL__1`, `FAIL____:`, `____FAIL____`) still block, while single-
+// underscore snake_case identifiers (`FAIL_CODE`, `FAIL_ON_ERROR=1`, `TEST_FAIL_1`) stay prose unless an opening emphasis marker
+// sits directly before `FAIL` (`_FAIL_1`, `### Verdict: _FAIL_1`, `__FAIL_1__`).
+// Solid705 H1: an opening emphasis marker separated from `FAIL` by horizontal whitespace (`*** fail 1/0/0`, `___ fail ___`)
+// still blocks via `FAIL_END` (keeping spaced identifiers like `*** FAIL_CODE ***` and `### **Verdict: ** FAIL_CODE` prose).
+const EMPH_RUN = `[${EMPHASIS_CHARS.map(reEsc).join("")}]+`;
 const EMPH_MARK_ATOMIC = `(?:${EMPHASIS_CHARS.map((c) => { const e = reEsc(c); return `${e}{1,3}(?!${e})`; }).join("|")})`;
 const FAIL_COMPOUND_RE = "-(?:closed|safe|open|fast|soft|over|back)(?![A-Za-z0-9_])";
 const NOT_WORD_OR_HYPHEN_COMPOUND = `(?![A-Za-z0-9_]|${FAIL_COMPOUND_RE})`;
-const FAIL_END = `(?:${EMPH_MARK_ATOMIC}${NOT_WORD_OR_HYPHEN_COMPOUND}|(?!${EMPH_MARK})${NOT_WORD_OR_HYPHEN_COMPOUND})`;
-const verdictPrefixCi = (mark) => `(?:${mark}[ \\t]*)?(?:${ci("verdict")}[ \\t]*:[ \\t]*(?:${mark}[ \\t]*)?)?`;
-const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + verdictPrefixCi(EMPH_MARK) + ci("fail") + FAIL_END);
+const FAIL_END = `(?!${EMPH_MARK_ATOMIC}${FAIL_COMPOUND_RE})(?:_(?![A-Za-z0-9])|${NOT_WORD_OR_HYPHEN_COMPOUND})`;
+const FAIL_END_EMPH = `(?!${EMPH_MARK_ATOMIC}${FAIL_COMPOUND_RE})(?:_|${NOT_WORD_OR_HYPHEN_COMPOUND})`;
+const FAIL_TOKEN = `(?:${EMPH_RUN}${ci("fail")}${FAIL_END_EMPH}|(?:${EMPH_RUN}[ \\t]+)?${ci("fail")}${FAIL_END})`;
+// Solid696 H2 / Solid700 M1: a `Verdict:` label may close emphasis before or after the colon (`**Verdict**:`, `**Verdict:**`).
+// When it opens with emphasis (`(${EMPH_RUN})`), match that same run after `:` (forbidding fallback when `\1` sits at `:`) so
+// `**Verdict:**FAIL_CODE` never misreads the label's closing `**` as opening emphasis on `FAIL_CODE`, while `**Verdict:**FAIL`,
+// `**Verdict:** **FAIL**`, `**Verdict:**_FAIL_1`, and `**Verdict:****FAIL**` still block. When unemphasized, keep `Verdict: **FAIL**`.
+// Note: each regex using `VERDICT_LABEL_COLON_SRC` / `KV_VERDICT_AFTER` must have `\1` as its sole capturing group.
+const VERDICT_LABEL_COLON_SRC = `(?:(${EMPH_RUN})[ \\t]*${ci("verdict")}(?:${EMPH_RUN}[ \\t]*:[ \\t]*|[ \\t]*:(?:\\1[ \\t]*|(?!\\1)[ \\t]*))|${ci("verdict")}(?:${EMPH_RUN})?[ \\t]*:[ \\t]*)`;
+const FAIL_ATTEMPT_RE = new RegExp(`^[ \\t]*(?:${VERDICT_LABEL_COLON_SRC}|(?:${EMPH_RUN}[ \\t]+)?)${FAIL_TOKEN}`);
 // idea-3627/3558: behind a markdown lead (LEAD_SRC, non-empty) a FAIL is an attempt when it is verdict-shaped: after a
 // `VERDICT:` label, or followed by counts, a key=value count, a letter severity and sha, a sha, or nothing. A findings
 // bullet such as `- fail-closed when ...` stays prose.
-const LEAD_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*(?=[-*+#\\d])" + LEAD_SRC + `(?:${EMPH_MARK}[ \\t]*)?` +
-  `(?:${ci("verdict")}[ \\t]*:[ \\t]*(?:${EMPH_MARK}[ \\t]*)?${ci("fail")}${FAIL_END}|${ci("fail")}(?:${EMPH_MARK})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)` +
-  `(?:\\d+\\/\\d|[A-Za-z]+=\\d|[HhMmLl][ \\t]+[0-9a-fA-F]{7}|[0-9a-fA-F]{7,}\\b)|${ci("fail")}(?:${EMPH_MARK})?[ \\t]*[.!]?[ \\t]*$)`);
+// Solid696 M1: use `[ \t]*(?:[.!][ \t]*)?$` (never `[ \t]*[.!]?[ \t]*$`) so trailing whitespace cannot split quadratically.
+// Solid703 H1: also match `FAIL_TOKEN` with optional trailing `EMPH_RUN` directly before `LEAD_FAIL_TAIL`, so emphasized
+// heading/list verdicts whose counts touch the closing marker (`### _FAIL_1/0/0 abc1234`, `- _FAIL_1/0/0 abc1234`,
+// `### **FAIL**1/0/0 abc1234`) block while unemphasized snake_case (`### FAIL_CODE`, `### FAIL_1/0/0`) stays prose.
+const LEAD_FAIL_TAIL = `(?:\\d+\\/\\d|[A-Za-z]+=\\d|[HhMmLl][ \\t]+[0-9a-fA-F]{7}|[0-9a-fA-F]{7,}\\b)`;
+const LEAD_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*(?=[-*+#\\d])" + LEAD_SRC +
+  `(?:${VERDICT_LABEL_COLON_SRC}${FAIL_TOKEN}` +
+  `|(?:${EMPH_RUN}[ \\t]*)?${ci("fail")}(?:${EMPH_RUN})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)${LEAD_FAIL_TAIL}` +
+  `|${FAIL_TOKEN}(?:${EMPH_RUN})?${LEAD_FAIL_TAIL}` +
+  `|(?:${EMPH_RUN}[ \\t]*)?${ci("fail")}(?:${EMPH_RUN})?[ \\t]*(?:[.!][ \\t]*)?$)`);
 // idea-3710: a leading PASS/FAIL word label before a nested verdict (`PASS: Verdict: FAIL 0/1/0 <sha>`).
 // Solid91/118 M1: closing emphasis may sit after the colon/dash (`**PASS:** Verdict: FAIL 0/1/0 <sha>`); match the opening marker
 // via `\1` so `PASS: **Verdict: FAIL 0/1/0 <sha>**` keeps its balanced inner bold.
@@ -130,12 +152,15 @@ const GLUED_FAIL_RE = /[.!?;:)\]]FAIL[ \t]+\d+\/\d+\/\d+/;
 // number (`minor 1`), a number, a letter severity before a sha, a sha, or nothing at all. The clause may follow bold, a comma,
 // colon, semicolon, en/em dash, ` - ` or `(`. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
 const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*\\d|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b`;
-// Solid62 M3: the `Verdict` word may close its own emphasis (`**Verdict** FAIL`), and a markdown lead (`- `, `## `, `1. `)
-// counts only with that word, so `- Verdict FAIL 0/1/0` blocks while a bare `- fail 3 times` bullet stays prose.
-const KV_FAIL_VERDICT_SRC = `${ci("verdict")}(?:${EMPH_MARK})?(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${EMPH_MARK}[ \\t]*)?`;
-const KV_FAIL_PREFIX_SRC = `(?:(?=[-*+#\\d])${LEAD_SRC}(?:${EMPH_MARK}[ \\t]*)?${KV_FAIL_VERDICT_SRC}|(?:${EMPH_MARK}[ \\t]*)?(?:${KV_FAIL_VERDICT_SRC})?)`;
-const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_FAIL_PREFIX_SRC + ci("fail") + `(?:${EMPH_MARK}|(?![A-Za-z0-9_-]))` +
-  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*\\([ \\t]*[^\\s)]|[ \\t]*(?:${EMPH_MARK}[ \\t]*)?(?:[.!][ \\t]*(?:${EMPH_MARK}[ \\t]*)?)?$)`);
+// Solid62 M3 / Solid696 H2 / Solid700 H1/M1: the `Verdict` word may close its own emphasis (`**Verdict** FAIL`, `**Verdict:**FAIL`),
+// shares the label-emphasis rule above (single capture group `\1`), and uses `FAIL_TOKEN` so colonless `### Verdict _FAIL_1/0/0 abc1234`
+// blocks consistently with the colon form while `### **Verdict:**FAIL_CODE` stays prose. A markdown lead counts only with `Verdict`.
+// Solid703 M1: put `[ \t]*` only on the colon branch (`(?:[ \t]*:[ \t]*|[ \t]+)`), never `[ \t]*(?::[ \t]*|[ \t]+)`, so
+// `### **Verdict**` + 40k spaces + `x` cannot backtrack quadratically across adjacent whitespace quantifiers.
+const KV_VERDICT_AFTER = `(?:[ \\t]*:(?:\\1[ \\t]*|(?!\\1)[ \\t]*)|[ \\t]+)`;
+const KV_FAIL_PREFIX_SRC = `(?:${LEAD_SRC}(?:(${EMPH_RUN})[ \\t]*${ci("verdict")}(?:${EMPH_RUN}(?:[ \\t]*:[ \\t]*|[ \\t]+)|${KV_VERDICT_AFTER})|${ci("verdict")}(?:${EMPH_RUN})?(?:[ \\t]*:[ \\t]*|[ \\t]+))|(?:${EMPH_RUN}[ \\t]+)?)`;
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_FAIL_PREFIX_SRC + FAIL_TOKEN + `(?:${EMPH_RUN})?` +
+  `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_RUN})?(?:${KV_FAIL_TAIL})|[ \\t]*\\([ \\t]*[^\\s)]|(?:[ \\t]+${EMPH_RUN})?[ \\t]*(?:[.!][ \\t]*(?:${EMPH_RUN}[ \\t]*)?)?$|${KV_FAIL_TAIL})`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** idea-2838: the head of a numeric PASS (3 or 4 counts), with or without a target, for contradictoryPass. */
 const NUMERIC_PASS_HEAD_RE = new RegExp("^[ \\t]*" + LINE_PREFIX_SRC + "PASS[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?)(?![\\d/])");
