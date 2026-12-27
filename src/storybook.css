@@ -235,7 +235,7 @@ html[data-theme="light"] .sb-readonly-tag {
   .sb-back { order: 0; flex: 0 0 auto; width: 44px; height: 44px; min-height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
   .sb-back-text { display: none; }
   .sb-title { order: 1; flex: 1 1 0; gap: 6px; }
-  .sb-head .project-tabs { order: 3; flex: 1 0 100%; flex-wrap: wrap; min-width: 0; gap: 6px; }
+  .sb-root .sb-head .project-tabs { order: 3; flex: 1 0 100%; flex-wrap: wrap; min-width: 0; gap: 6px; } /* (0,3,0) beats boring.css flex: 0 0 auto */
   .sb-root:has(.sb-tabs-folded) .sb-head .project-tabs { display: none; } /* keep folded focus review line inside the top third on phone */
   .sb-root .sb-head .project-tabs .boring-switch-pill { min-height: 44px; padding-left: 10px; padding-right: 10px; } /* (0,4,0) beats boring.css min-height 28 */
   .sb-word, .sb-sep { display: none; } /* UX R22 m2 / R23 m2: the pill already says Storybook; no orphan '·' before the name */

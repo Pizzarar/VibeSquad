@@ -1111,3 +1111,67 @@ test("sb-author-cast-more: Cast controls for character move/rename/remove and li
     await phone.ctx.close();
   }
 });
+
+test("phone 320px: header.sb-head wraps project-tabs without clipping the Storybook label", { ...T, skip: unavailable }, async () => {
+  const { ctx, page } = await openContext({ width: 320, height: 568, theme: "dark", mobile: true });
+  try {
+    await openStorybookQuests(page, true);
+    const metrics = await page.evaluate(() => {
+      const head = document.querySelector("header.sb-head");
+      const root = document.querySelector(".sb-root");
+      const tabs = head?.querySelector(".project-tabs");
+      if (!head || !root || !tabs) return null;
+      const hr = head.getBoundingClientRect();
+      const tr = tabs.getBoundingClientRect();
+      const ts = getComputedStyle(tabs);
+      const buttons = [...head.querySelectorAll("button")].filter((el) => {
+        const s = getComputedStyle(el);
+        return s.display !== "none" && s.visibility !== "hidden" && el.getBoundingClientRect().width > 0;
+      }).map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          cls: el.className,
+          text: el.textContent?.trim(),
+          left: r.left,
+          right: r.right,
+          w: r.width,
+          h: r.height,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        };
+      });
+      return {
+        vibe: document.documentElement.dataset.vibe,
+        innerWidth: window.innerWidth,
+        rootScrollWidth: root.scrollWidth,
+        rootClientWidth: root.clientWidth,
+        headScrollWidth: head.scrollWidth,
+        headClientWidth: head.clientWidth,
+        headRight: hr.right,
+        tabsFlex: ts.flex,
+        tabsScrollWidth: tabs.scrollWidth,
+        tabsClientWidth: tabs.clientWidth,
+        tabsRight: tr.right,
+        buttons,
+      };
+    });
+    assert.ok(metrics, "header.sb-head and .project-tabs should exist at 320px");
+    assert.equal(metrics.vibe, "boring", "reproduces Normal (boring) vibe where boring.css loads");
+    assert.equal(metrics.tabsFlex, "1 0 100%", `.project-tabs should span full header row at 320px, got ${metrics.tabsFlex}`);
+    assert.ok(metrics.headScrollWidth <= metrics.headClientWidth, `header.sb-head overflows at 320px: scrollWidth=${metrics.headScrollWidth} clientWidth=${metrics.headClientWidth}`);
+    assert.ok(metrics.headRight <= metrics.innerWidth + 0.5, `header.sb-head right=${metrics.headRight} > innerWidth=${metrics.innerWidth}`);
+    assert.ok(metrics.tabsScrollWidth <= metrics.tabsClientWidth, `.project-tabs overflows at 320px: scrollWidth=${metrics.tabsScrollWidth} clientWidth=${metrics.tabsClientWidth}`);
+    assert.ok(metrics.tabsRight <= metrics.headRight + 0.5, `.project-tabs right=${metrics.tabsRight} > header right=${metrics.headRight}`);
+    assert.ok(metrics.rootScrollWidth <= metrics.rootClientWidth, `.sb-root overflows at 320px: scrollWidth=${metrics.rootScrollWidth} clientWidth=${metrics.rootClientWidth}`);
+    const sbBtn = metrics.buttons.find((b) => b.text === "Storybook");
+    assert.ok(sbBtn, "Storybook pill should be visible in header.sb-head at 320px");
+    for (const b of metrics.buttons) {
+      assert.ok(b.left >= -0.5 && b.right <= metrics.innerWidth + 0.5, `header button "${b.text}" (${b.cls}) clipped at 320px: [${b.left}, ${b.right}]`);
+      assert.ok(b.right <= metrics.headRight + 0.5, `header button "${b.text}" (${b.cls}) overflows header at 320px: right=${b.right} > ${metrics.headRight}`);
+      assert.ok(b.scrollWidth <= b.clientWidth + 1, `header button "${b.text}" label clipped at 320px: scrollWidth=${b.scrollWidth} clientWidth=${b.clientWidth}`);
+      assert.ok(b.h >= 44, `header button "${b.text}" (${b.cls}) height >= 44 on phone, got ${b.h}`);
+    }
+  } finally {
+    await ctx.close();
+  }
+});
