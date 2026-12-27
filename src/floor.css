@@ -444,6 +444,7 @@ html[data-theme="light"] .floor-win .floor-st-pill.state-stalled {
   padding: var(--fl-gap);
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .floor-sec-head {
@@ -1147,7 +1148,6 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-done-box {
   overflow-y: auto;
   overflow-x: hidden;
-  overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--fl-line) transparent;
 }
@@ -1186,7 +1186,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 
 .floor-moving.is-solo-left-share {
   flex: 0 0 auto;
-  max-height: 50%;
+  max-height: max(50%, var(--fl-moving-min-h, 0px));
 }
 
 .floor-stations-box {
@@ -1580,7 +1580,7 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 .floor-chunk.state-now::after {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: 0 -28px 0 -28px;
   background: repeating-linear-gradient(
     -45deg,
     color-mix(in srgb, var(--fl-cyan) 85%, transparent),
@@ -2691,6 +2691,51 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   }
 }
 
+/* Short desktop window: release nested box scrollers so .floor-body is the only scroller. */
+/* Keep 520px height using nested scroll per floor-view-browser's 1280x520 contract. */
+@media (max-height: 519px) {
+  @container floor-win (min-width: 761px) {
+    .floor-work,
+    .floor-work.is-quiet,
+    .floor-work.is-solo-work {
+      flex: 0 0 auto;
+      height: auto;
+      overflow: visible;
+    }
+    .floor-work-col {
+      height: auto;
+      overflow: visible;
+    }
+    .floor-moving,
+    .floor-moving.is-solo-left-share,
+    .floor-next,
+    .floor-next.is-quiet-full,
+    .floor-done {
+      flex: 0 0 auto !important;
+      max-height: none !important;
+      overflow: visible;
+    }
+    .floor-scroll-box-wrap {
+      flex: 0 0 auto;
+    }
+    .floor-stations-box,
+    .floor-next-box,
+    .floor-done-box {
+      flex: 0 0 auto;
+      max-height: none;
+      overflow: visible;
+    }
+    .floor-scroll-box-wrap.has-more-cue > .floor-stations-box,
+    .floor-scroll-box-wrap.has-more-cue > .floor-next-box,
+    .floor-scroll-box-wrap.has-more-cue > .floor-done-box {
+      border-bottom: 2px solid var(--fl-line);
+    }
+    .floor-scroll-more-cue {
+      display: none;
+    }
+  }
+}
+
 /* =========================
    4K / LARGE DESKTOP POLISH
    ========================= */
@@ -2738,8 +2783,8 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
 }
 
 @keyframes floorActiveChunk {
-  from { background-position: 0 0; }
-  to { background-position: 28px 0; }
+  from { transform: translateX(0); }
+  to { transform: translateX(28px); }
 }
 
 @keyframes floorReworkScan {

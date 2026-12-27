@@ -1430,37 +1430,37 @@ function lastMeaningfulLineForRow(
   agentsById: ReadonlyMap<string, Member>,
   worksById: ReadonlyMap<string, SchedulerWork>,
 ): string | null {
-  // 1. Prefer the active worker's latest assistant message when available.
+  const avoidTitles = [row.name];
   const workers = row.agentIds
     .map(id => agentsById.get(id))
-    .filter((m): m is Member => !!m)
-    .sort((a, b) => Number(b.agent.status === "running") - Number(a.agent.status === "running"));
-  for (const m of workers) {
-    const msg = isHumanText(m.agent.lastMessage);
-    if (msg && low(msg) !== low(row.name)) return msg;
+    .filter((m): m is Member => !!m);
+  const newestRunning = workers
+    .filter(m => m.agent.status === "running")
+    .map((m, idx) => ({ m, idx, ts: workerRecencyMs(m) }))
+    .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx))[0]?.m;
+  if (newestRunning) {
+    return cleanDoingText(newestRunning.agent.lastMessage, avoidTitles);
   }
-  // 2. Otherwise latest recorded checkpoint summary on the work item.
   let bestAt = -Infinity;
-  let bestSummary: string | null = null;
+  let bestSummary: unknown = null;
   for (const wid of row.workIds ?? []) {
     const w = worksById.get(low(wid));
     for (const cp of w?.checkpoints ?? []) {
-      const text = isHumanText(cp?.summary);
-      if (!text || low(text) === low(row.name)) continue;
-      const at = Date.parse(clean(cp?.ts));
-      if (Number.isFinite(at) && at >= bestAt) {
+      if (!clean(cp?.summary)) continue;
+      const at = parseMsOrNull(cp?.ts);
+      if (at !== null && at >= bestAt) {
         bestAt = at;
-        bestSummary = text;
-      } else if (!Number.isFinite(at) && bestSummary === null) {
-        bestSummary = text;
+        bestSummary = cp?.summary;
+      } else if (at === null && bestSummary === null) {
+        bestSummary = cp?.summary;
       }
     }
   }
-  if (bestSummary) return bestSummary;
-  // 3. Otherwise the row's recorded `next` sentence if meaningful.
-  const next = isHumanText(row.next);
-  if (next && low(next) !== low(row.name)) return next;
-  return null;
+  if (bestSummary !== null) {
+    const cleaned = cleanDoingText(bestSummary, avoidTitles);
+    if (cleaned) return cleaned;
+  }
+  return cleanDoingText(row.next, avoidTitles);
 }
 
 const DOING_MAX_CHARS = 240;
@@ -1480,6 +1480,12 @@ function normalizeTitleCompare(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
+function stripDoingEmphasis(s: string): string {
+  return s
+    .replace(/(\*\*|__|~~)([\s\S]+?)\1/g, "$2")
+    .replace(/\*([^*]+)\*/g, "$1");
+}
+
 function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   const keptLines: string[] = [];
@@ -1494,19 +1500,20 @@ function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): stri
     const unprefixed = trimmed
       .replace(/^(?:#+\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "")
       .trim();
-    if (!unprefixed || /^[-=_*]{3,}$/.test(unprefixed)) continue;
-    if (VERDICT_LINE_RE.test(unprefixed) || SHORT_VERDICT_LINE_RE.test(unprefixed)) continue;
+    const plain = stripDoingEmphasis(unprefixed).trim();
+    if (!plain || /^[-=_*]{3,}$/.test(plain)) continue;
+    if (VERDICT_LINE_RE.test(plain) || SHORT_VERDICT_LINE_RE.test(plain)) continue;
     keptLines.push(unprefixed);
   }
   if (!keptLines.length) return null;
   const safe = cleanFailureText(keptLines.join(" "));
   if (!safe) return null;
-  let text = safe
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(DOING_HTML_TAG_RE, "")
-    .replace(/(\*\*|__|~~)([\s\S]+?)\1/g, "$2")
-    .replace(/\*([^*]+)\*/g, "$1");
+  let text = stripDoingEmphasis(
+    safe
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(DOING_HTML_TAG_RE, ""),
+  );
   text = text.replace(/\b(?:PASS|FAIL)\s+\d+\/\d+(?:\/\d+)?\b/gi, " ");
   const beforeStrip = text;
   text = text

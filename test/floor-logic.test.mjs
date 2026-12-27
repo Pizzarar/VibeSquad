@@ -5803,7 +5803,7 @@ test("Floor doing M4: judge only the newest running worker (doing label, then ow
   });
   assert.equal(m4Msg.moving.find(m => m.title === "M4 Message")?.doing, "Checking the new review findings.");
 
-  // M4: newest running worker has neither doing label nor lastMessage -> uses row fallback (checkpoint summary), never older worker's doing label.
+  // M4: newest running worker has neither doing label nor lastMessage -> shows nothing (no older worker label, no checkpoint).
   const m4Fallback = build({
     views: [makeView([{
       id: "dock",
@@ -5829,7 +5829,7 @@ test("Floor doing M4: judge only the newest running worker (doing label, then ow
       }],
     }),
   });
-  assert.equal(m4Fallback.moving.find(m => m.title === "M4 Fallback")?.doing, "Running targeted scroll checks.");
+  assert.equal(m4Fallback.moving.find(m => m.title === "M4 Fallback")?.doing, null);
 });
 
 test("Floor M5: week-numbered duplicate moving cards stay distinct without touching non-colliding cards", () => {
@@ -5881,5 +5881,220 @@ test("Floor M5: week-numbered duplicate moving cards stay distinct without touch
   assert.deepEqual(res.checkingStrip.map(c => c.title).sort(), titles);
   for (const m of res.moving) {
     assert.equal(res.inspectors[m.key]?.title, m.title);
+  }
+});
+
+test("Floor followup M1/M2: running worker uses only its own message; stopped row uses newest checkpoint or next; sanitize before flattening", () => {
+  const mkRunningRow = ({ id, oldMsg, newMsg, newDoing, createdMinsAgo = 2, turnMinsAgo = 2, checkpoints = [], nextAction = `Followup M2 ${id}` }) => {
+    const res = build({
+      views: [makeView([{
+        id: "dock",
+        name: "Dock",
+        members: [
+          makeMember(makeAgent(`w-${id}-old`, {
+            status: "idle",
+            createdAt: new Date(NOW - 40 * 60_000).toISOString(),
+            updatedAt: new Date(NOW - 30_000).toISOString(),
+            lastActivityAt: new Date(NOW - 10_000).toISOString(),
+            ...(oldMsg !== undefined ? { lastMessage: oldMsg } : {}),
+            labels: { team: P, lane: "dock", role: "worker", unit: `floor-f-m2-${id}`, feature: `Followup M2 ${id}` },
+          })),
+          makeMember(makeAgent(`w-${id}-new`, {
+            status: "running",
+            createdAt: new Date(NOW - createdMinsAgo * 60_000).toISOString(),
+            updatedAt: new Date(NOW - 30_000).toISOString(),
+            lastActivityAt: new Date(NOW - 30_000).toISOString(),
+            activeTurn: { turnId: `t-${id}`, startedAt: new Date(NOW - turnMinsAgo * 60_000).toISOString() },
+            ...(newMsg !== undefined ? { lastMessage: newMsg } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker", unit: `floor-f-m2-${id}`, feature: `Followup M2 ${id}`,
+              ...(newDoing !== undefined ? { doing: newDoing } : {}),
+            },
+          })),
+        ],
+      }])],
+      status: makeStatus({
+        work: [{
+          workId: `floor-f-m2-${id}`,
+          project: P,
+          lane: "dock",
+          state: "active",
+          nextAction,
+          checkpoints,
+          dispatch: {
+            attempts: [
+              { agentId: `w-${id}-old`, ts: new Date(NOW - 40 * 60_000).toISOString() },
+              { agentId: `w-${id}-new`, ts: new Date(NOW - createdMinsAgo * 60_000).toISOString() },
+            ],
+          },
+        }],
+      }),
+    });
+    const card = res.moving.find(m => m.title === `Followup M2 ${id}`);
+    return { doing: card?.doing ?? null, lastLine: card?.lastLine ?? null };
+  };
+
+  // Running worker with no doing and no own lastMessage: never shows checkpoints (old or new) or another worker's message.
+  const noOwn = mkRunningRow({
+    id: "no-own",
+    oldMsg: "Working on the earlier layout",
+    checkpoints: [{ ts: new Date(NOW - 60_000).toISOString(), summary: "Checking the current work." }],
+  });
+  assert.deepEqual(noOwn, { doing: null, lastLine: null });
+
+  // Reviewer M2 fixture: worker created 30 min ago, restarted 10 min ago, checkpoint 20 min old -> never shows.
+  const restarted = mkRunningRow({
+    id: "restarted",
+    createdMinsAgo: 30,
+    turnMinsAgo: 10,
+    checkpoints: [{ ts: new Date(NOW - 20 * 60_000).toISOString(), summary: "Old checkpoint from previous turn." }],
+  });
+  assert.deepEqual(restarted, { doing: null, lastLine: null });
+
+  // Running worker whose own lastMessage is unreadable (only code fence) shows nothing rather than old checkpoint.
+  const unreadableOwn = mkRunningRow({
+    id: "unreadable-own",
+    oldMsg: "Working on the earlier layout",
+    newMsg: "```js\nconst rawCode = buildFloorModel;\n```",
+    checkpoints: [{ ts: new Date(NOW - 60_000).toISOString(), summary: "Checking the current work." }],
+  });
+  assert.deepEqual(unreadableOwn, { doing: null, lastLine: null });
+
+  // Running worker with spawn doing sentence still wins over own lastMessage and checkpoint.
+  const doingWins = mkRunningRow({
+    id: "doing-wins",
+    newDoing: "Refining the short window scroll pass.",
+    newMsg: "Earlier assistant reply.",
+    checkpoints: [{ ts: new Date(NOW - 60_000).toISOString(), summary: "Checkpoint summary." }],
+  });
+  assert.deepEqual(doingWins, { doing: "Refining the short window scroll pass.", lastLine: "Earlier assistant reply." });
+
+  // Running worker with code fence / verdict hash in own lastMessage strips before flattening.
+  const fenceMsg = mkRunningRow({
+    id: "fence-msg",
+    newMsg: "Checking the layout.\n```js\nconst rawCode = buildFloorModel\n```",
+  });
+  assert.deepEqual(fenceMsg, { doing: "Checking the layout.", lastLine: "Checking the layout." });
+
+  // No running worker: inspect lastLine from checkpoints (newest by ts) or next; sanitize multi-line before flattening.
+  const runStoppedRow = ({ id, checkpoints = [], nextAction = `Stopped M1 ${id}` }) => {
+    const res = build({
+      views: [makeView([{
+        id: "dock",
+        name: "Dock",
+        members: [],
+      }])],
+      status: makeStatus({
+        work: [{
+          workId: `floor-f-m1-${id}`,
+          project: P,
+          lane: "dock",
+          state: "blocked",
+          blockReason: "DISPATCH_STALE",
+          nextAction,
+          checkpoints,
+          dispatch: { status: "blocked", reason: "DISPATCH_STALE", attempts: [{ ts: new Date(NOW - 30_000).toISOString(), outcome: "failed" }] },
+        }],
+      }),
+    });
+    const ub = res.unblock.find(u => u.workId === `floor-f-m1-${id}`);
+    assert.ok(ub, `expected unblock row for ${id}`);
+    return res.inspectors[ub.key]?.lastLine ?? null;
+  };
+
+  // Reviewer M1 fixtures: code fence and verdict hash stripped before line breaks are flattened.
+  assert.equal(
+    runStoppedRow({
+      id: "code-fence",
+      checkpoints: [
+        { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Testing the layout." },
+        { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "Checking the layout.\n```js\nconst rawCode = buildFloorModel\n```" },
+      ],
+    }),
+    "Checking the layout.",
+  );
+  assert.equal(
+    runStoppedRow({
+      id: "verdict-hash",
+      checkpoints: [
+        { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Testing the layout." },
+        { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "Checking the layout.\nPASS 0/0/0 deadbeef" },
+      ],
+    }),
+    "Checking the layout.",
+  );
+  // Newest checkpoint sanitizes to nothing -> falls through to row.next (never to an older checkpoint).
+  // (Two sentences ensure featureTimelineLogic puts nextAction into row.next rather than treating it as a short title.)
+  assert.equal(
+    runStoppedRow({
+      id: "newest-empty",
+      nextAction: "Older fallback next sentence. Then check the layout again.",
+      checkpoints: [
+        { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Older readable checkpoint." },
+        { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "```js\nconst rawCode = buildFloorModel\n```" },
+      ],
+    }),
+    "Older fallback next sentence. Then check the layout again.",
+  );
+  // Newest checkpoint is bare status word `idle` -> falls through to row.next (never to an older checkpoint).
+  assert.equal(
+    runStoppedRow({
+      id: "newest-idle",
+      nextAction: "Check the layout. Then retry the scroll test.",
+      checkpoints: [
+        { ts: new Date(NOW - 5 * 60_000).toISOString(), summary: "Older readable checkpoint." },
+        { ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "idle" },
+      ],
+    }),
+    "Check the layout. Then retry the scroll test.",
+  );
+  // No checkpoints -> falls back to sanitized row.next.
+  // (Note: featureTimelineLogic.ts:305 flattens raw work.nextAction before it reaches row.next;
+  // digits-bearing commit hashes and PASS/FAIL counters are still stripped by cleanDoingText.)
+  assert.equal(
+    runStoppedRow({
+      id: "next-fallback",
+      nextAction: "Checking the layout. PASS 0/0/0 8c81a5084",
+      checkpoints: [],
+    }),
+    "Checking the layout.",
+  );
+});
+
+test("Floor followup L1: bold/italic Markdown verdict line before sentence drops verdict and hash", () => {
+  const cases = [
+    ["**PASS 0/0/0 deadbeef**\nChecking the scroll position.", "Checking the scroll position."],
+    ["**PASS L deadbeef**\nChecking the scroll position.", "Checking the scroll position."],
+    ["*FAIL 1/0/0 deadbeef*\nFixing the scroll position.", "Fixing the scroll position."],
+    ["__PASS deadbeef__\nChecking the scroll position.", "Checking the scroll position."],
+    ["**PASS 0/0/0** deadbeef\nChecking the scroll position.", "Checking the scroll position."],
+  ];
+  for (const [i, [input, expected]] of cases.entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-l1-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: input } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-f-l1-${via}-${i}`, feature: `Followup L1 ${via} ${i}`,
+              ...(via === "label" ? { doing: input } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{
+            workId: `floor-f-l1-${via}-${i}`, project: P, lane: "dock", state: "active",
+            nextAction: `Followup L1 ${via} ${i}`,
+            dispatch: { attempts: [{ agentId: `w-l1-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] },
+          }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-l1-${via}-${i}`);
+      assert.equal(card?.doing, expected, `L1 ${via} ${JSON.stringify(input)}`);
+    }
   }
 });

@@ -3,7 +3,7 @@
 // Zero Try buttons, zero jump-button rows, zero per-feature spend.
 // One shared clock runs while mounted and visible; activity cues freeze when disconnected.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   buildFloorModel,
   diffStateSignatures,
@@ -504,6 +504,7 @@ export function FloorView({
   const [scrollHidden, setScrollHidden] = useState({ moving: 0, next: 0, done: 0 });
   const [rightSplit, setRightSplit] = useState<{ nextH: number | null; doneH: number | null }>({ nextH: null, doneH: null });
   const [workMinH, setWorkMinH] = useState<number | null>(null);
+  const [movingMinH, setMovingMinH] = useState<number | null>(null);
   const workScrollRef = useRef<HTMLDivElement | null>(null);
   const belowNextRef = useRef<HTMLElement | null>(null);
   const belowDoneRef = useRef<HTMLElement | null>(null);
@@ -914,7 +915,11 @@ export function FloorView({
 
   const measureScrollHidden = useCallback((el: HTMLElement | null, itemSel: string): number => {
     if (!el) return 0;
-    if (el.scrollHeight - el.clientHeight - el.scrollTop <= 2) return 0;
+    const cue = el.parentElement?.querySelector<HTMLElement>(".floor-scroll-more-cue");
+    const cueExtra = cue
+      ? Math.max(0, cue.getBoundingClientRect().height - (parseFloat(getComputedStyle(el).borderTopWidth) || 0))
+      : 0;
+    if (el.scrollHeight - (el.clientHeight + cueExtra) - el.scrollTop <= 2) return 0;
     const viewBottom = el.getBoundingClientRect().bottom;
     let hidden = 0;
     for (const child of el.querySelectorAll<HTMLElement>(itemSel)) {
@@ -952,6 +957,7 @@ export function FloorView({
     if (isStackedWork) {
       setRightSplit(prev => (prev.nextH === null && prev.doneH === null ? prev : { nextH: null, doneH: null }));
       setWorkMinH(prev => (prev === null ? prev : null));
+      setMovingMinH(prev => (prev === null ? prev : null));
       updateScrollCues();
       return;
     }
@@ -1025,6 +1031,10 @@ export function FloorView({
     const nextWorkMinH = Math.max(leftMinH, rightMinH);
     setWorkMinH(prev => {
       const v = nextWorkMinH > 0 ? nextWorkMinH : null;
+      return prev === v ? prev : v;
+    });
+    setMovingMinH(prev => {
+      const v = oneMovingFillLeft && mOne > 0 ? mOne : null;
       return prev === v ? prev : v;
     });
 
@@ -1113,11 +1123,14 @@ export function FloorView({
   useEffect(() => {
     const id = window.requestAnimationFrame(updateScrollCues);
     return () => window.cancelAnimationFrame(id);
-  }, [updateScrollCues, rightSplit.nextH, rightSplit.doneH, workMinH, model.moving.length, model.nextUp.length, model.finished.length, model.unblock.length, rootSize.w, rootSize.h]);
+  }, [updateScrollCues, rightSplit.nextH, rightSplit.doneH, workMinH, movingMinH, model.moving.length, model.nextUp.length, model.finished.length, model.unblock.length, rootSize.w, rootSize.h]);
 
   const rightNextStyle = shareRightCol && rightSplit.nextH !== null ? { maxHeight: `${rightSplit.nextH}px`, flexShrink: 1 } : undefined;
   const rightDoneStyle = shareRightCol && rightSplit.doneH !== null ? { maxHeight: `${rightSplit.doneH}px`, flexShrink: 1 } : undefined;
   const workMinHeightStyle = !isStackedWork && workMinH !== null ? { minHeight: `${workMinH}px` } : undefined;
+  const movingMinHeightStyle = !isStackedWork && oneMovingFillLeft && movingMinH !== null
+    ? ({ "--fl-moving-min-h": `${movingMinH}px` } as CSSProperties)
+    : undefined;
   const doneHeaderMeta = model.finished.length === 0
     ? "0 finished today"
     : model.finishedTodayCount === model.finished.length
@@ -1610,6 +1623,7 @@ export function FloorView({
                   {/* Moving now */}
                   <section
                     className={`floor-moving${soloCompactBox && oneMovingFillLeft ? " is-solo-tight" : ""}${oneMovingFillLeft ? " is-solo-left-share" : ""}`}
+                    style={movingMinHeightStyle}
                     aria-label="Moving now"
                     data-testid="floor-moving"
                   >
