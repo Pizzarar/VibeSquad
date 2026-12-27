@@ -865,6 +865,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
               const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
                 && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
+                && m.jsonrpc === '2.0'
+                && Array.isArray(m.params?.options) && m.params.options.length > 0
+                && m.params.options.every((o) => {
+                  const p = o !== null && typeof o === 'object' ? Object.getPrototypeOf(o) : false;
+                  return (p === Object.prototype || p === null)
+                    && typeof o.optionId === 'string' && o.optionId.trim().length > 0
+                    && typeof o.kind === 'string';
+                })
                 && typeof m.params?.toolCall?.toolCallId === 'string' && m.params.toolCall.toolCallId.trim().length > 0
                 && isVibesquadMcpToolCall(m.params?.toolCall)
                 && (() => {
@@ -911,8 +919,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
             } catch {
               result = { outcome: { outcome: 'cancelled' } };
-              emit('warning', { message: 'Permission request handler threw; failing closed (cancelled)' });
-              if (requestEmitted && !resolvedEmitted) emit('permission', { phase: 'resolved', id: permId, outcome: 'cancelled' });
+              try { emit('warning', { message: 'Permission request handler threw; failing closed (cancelled)' }); } catch {}
+              if (requestEmitted && !resolvedEmitted) {
+                try { emit('permission', { phase: 'resolved', id: permId, outcome: 'cancelled' }); } catch {}
+              }
             }
           }
           write({ id: m.id, result });

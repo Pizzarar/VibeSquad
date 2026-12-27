@@ -1555,9 +1555,12 @@ test('idea-4003: agy lead with MCP registered allows structured VibeSquad MCP ex
   assert.equal(leadDeny.byId.get(100)?.outcome?.optionId, 'ro', 'permissionMode=deny must still reject');
 
   // M1: refused on OpenCode / another provider even with MCP registered, and on antigravity-cli without MCP registered.
+  // L1: pass live lead currentMeta so only the tested restriction refuses them.
+  const opencodeLeadMeta = { role: 'lead', profile: 'Lead' };
+  const agyNoMcpMeta = { role: 'lead', profile: 'Lead - Gemini' };
   const wrongContext = [
-    ['opencode lead with mcp', { provider: 'opencode', mcp: true, meta: { role: 'lead', profile: 'Lead' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-opencode-lead-4003' } }],
-    ['antigravity-cli lead without mcp', { provider: 'antigravity-cli', mcp: false, meta: { role: 'lead', profile: 'Lead - Gemini' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-nomcp-4003' } }],
+    ['opencode lead with mcp', { provider: 'opencode', mcp: true, meta: opencodeLeadMeta, currentMeta: () => opencodeLeadMeta, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-opencode-lead-4003' } }],
+    ['antigravity-cli lead without mcp', { provider: 'antigravity-cli', mcp: false, meta: agyNoMcpMeta, currentMeta: () => agyNoMcpMeta, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-nomcp-4003' } }],
   ];
   for (const [label, opts] of wrongContext) {
     const res = await runAcpPermissions(t, { ...opts, requests: [{ toolCall: agyMcpToolCall('spawn_worker') }] });
@@ -2118,4 +2121,139 @@ test('idea-4003 r6: captured list frame without kind is rejected by isVibesquadM
   }
   assert.equal(res.responses.filter((r) => r.id === 103).length, 1, 'kind=execute: exactly one reply');
   assert.equal(res.byId.get(103)?.outcome?.optionId, 'ao', 'kind=execute: must allow_once');
+});
+
+test('idea-4003 r7: malformed jsonrpc/options on otherwise valid list never allow_once and match base 7cbae2e21 replies; valid allows once', async (t) => {
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const baseCancelled = { outcome: { outcome: 'cancelled' } };
+  const validOpts = [
+    { optionId: 'ao', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'ro', name: 'Deny', kind: 'reject_once' },
+  ];
+  const makeLine = (payload) => (id, sessionId) => JSON.stringify({
+    ...payload,
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: agyMcpToolCall('list', { toolCallId: `call_r7_${id}` }),
+      options: payload.options,
+    },
+  });
+  const cases = [
+    ['jsonrpc 1.0', { jsonrpc: '1.0', options: validOpts }, baseReject],
+    ['jsonrpc missing', { options: validOpts }, baseReject],
+    ['null in options', { jsonrpc: '2.0', options: [null, ...validOpts] }, baseReject],
+    ['option without optionId', { jsonrpc: '2.0', options: [{ kind: 'allow_once' }, ...validOpts] }, baseReject],
+    ['empty options', { jsonrpc: '2.0', options: [] }, baseCancelled],
+    ['options not an array', { jsonrpc: '2.0', options: { 0: validOpts[0] } }, baseCancelled],
+  ];
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r7-envelope' },
+    requests: [
+      ...cases.map(([, payload]) => ({ rawLine: makeLine(payload) })),
+      { rawLine: makeLine({ jsonrpc: '2.0', options: validOpts }) },
+    ],
+  });
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    const id = 100 + i;
+    assert.equal(res.responses.filter((r) => r.id === id).length, 1, `${label}: exactly one reply`);
+    assert.notEqual(res.byId.get(id)?.outcome?.optionId, 'ao', `${label}: must never allow_once`);
+    assert.deepEqual(res.byId.get(id), expected, `${label}: must match base 7cbae2e21 reply`);
+  }
+  const validId = 100 + cases.length;
+  assert.equal(res.responses.filter((r) => r.id === validId).length, 1, 'valid: exactly one reply');
+  assert.deepEqual(res.byId.get(validId), { outcome: { outcome: 'selected', optionId: 'ao' } }, 'valid: must allow_once');
+});
+
+test('idea-4003 r7: throwing event sink on permission and warning still writes exactly one cancelled reply', async (t) => {
+  const cases = [
+    ['throw on permission request and warning', (type, data) => {
+      if (type === 'permission' && data.phase === 'request') throw new Error('perm request sink boom');
+      if (type === 'warning') throw new Error('warning sink boom');
+    }],
+    ['throw on permission resolved and warning', (type, data) => {
+      if (type === 'permission' && data.phase === 'resolved') throw new Error('perm resolved sink boom');
+      if (type === 'warning') throw new Error('warning sink boom');
+    }],
+    ['throw on all permission and warning emits', (type) => {
+      if (type === 'permission' || type === 'warning') throw new Error(`${type} sink boom`);
+    }],
+  ];
+  for (const [label, throwFor] of cases) {
+    const dir = makeTempDir(t, 'vs-acp-r7-sink-');
+    const home = path.join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    const responses = [];
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit('exit', 0, null);
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+          const msg = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (msg.method === 'initialize') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+          } else if (msg.method === 'session/new') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-r7-sink' } }) + '\n');
+          } else if (msg.method === 'session/prompt') {
+            child.stdout.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 200,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'sess-r7-sink',
+                toolCall: agyMcpToolCall('list'),
+                options: [
+                  { optionId: 'ao', kind: 'allow_once' },
+                  { optionId: 'ro', kind: 'reject_once' },
+                ],
+              },
+            }) + '\n');
+            setTimeout(() => {
+              child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
+            }, 20);
+          } else if (!msg.method) {
+            responses.push(msg);
+          }
+        }
+      });
+      return child;
+    };
+    const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+    const adapter = createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: true, resolved: { file: '/bin/fake', args: [] } });
+    let done;
+    const finished = new Promise((r) => { done = r; });
+    const handle = adapter.start({
+      id: 'rn-agy-r7-sink',
+      cwd: dir,
+      meta: leadMeta,
+      currentMeta: () => leadMeta,
+      systemPrompt: '',
+      env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r7-sink' },
+      emit: (type, data) => {
+        throwFor(type, data);
+        if (type === 'turn_done') done();
+      },
+      onExit: () => {},
+    });
+    t.after(() => handle.kill());
+    handle.send('go');
+    await finished;
+    assert.equal(responses.filter((r) => r.id === 200).length, 1, `${label}: exactly one reply`);
+    assert.deepEqual(responses.find((r) => r.id === 200)?.result, { outcome: { outcome: 'cancelled' } }, `${label}: must reply cancelled`);
+  }
 });
