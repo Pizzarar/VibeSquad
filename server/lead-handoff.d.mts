@@ -66,6 +66,21 @@ export const TURN_ROTATION_LABEL: string;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
 export const SOFT_FLAG_NUDGE: string;
+export const LEGACY_SOFT_FLAG_NUDGE_PREFIX: string;
+export function isSoftFlagNudgeText(text: unknown): boolean;
+export const HANDOFF_NO_HOLD_LINE: string;
+export const RECENT_OWNER_MESSAGES_HEADING: string;
+export const RECENT_OWNER_MAX_COUNT: number;
+export const RECENT_OWNER_MAX_TOTAL_CHARS: number;
+export const RECENT_OWNER_MAX_MESSAGE_CHARS: number;
+export function readRecentOwnerMessages(opts?: {
+  agentId?: string;
+  baseHome?: string;
+  events?: any[];
+  maxCount?: number;
+  maxTotalChars?: number;
+  maxMessageChars?: number;
+}): { readable: boolean; omittedOlder: boolean; messages: Array<{ ts: unknown; text: string; clipped: boolean }> };
 export const WRITE_HANDOFF_PROMPT: string;
 export const TAKEOVER_CONFIRM_INSTRUCTION: string;
 /** idea-1077: the profile a failed-over agent was meant to run (lead successor or quota respawn). */
@@ -133,6 +148,8 @@ export function buildSuccessorPrompt(opts: {
   oldLead: any;
   oldTitle: string;
   trigger: string;
+  reason?: string;
+  recentOwnerMessages?: { readable: boolean; omittedOlder: boolean; messages: Array<{ ts?: unknown; text: string; clipped?: boolean }> } | null;
   packetPath: string;
   packetContent: string;
   summaryPath: string;

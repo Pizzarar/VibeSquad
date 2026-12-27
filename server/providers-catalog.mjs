@@ -47,7 +47,7 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
 import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
-import { SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
+import { LEGACY_SOFT_FLAG_NUDGE_PREFIX, SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
 import { BRAINSTORM_WARN_NUDGE } from "./token-watch.mjs";
 import { DONE_TEXT } from "./restart-coord.mjs";
 
@@ -427,8 +427,7 @@ const COMPACT_INPUT_RE = /^\s*\/compact\b/i;
 // usa-38 EXP3: predecessor wrap-up prompts (lead-handoff.mjs) mark the note/handoff-writing turn. Derived from the exported
 // prompt strings (case-insensitive, leading words) so a wording change can't silently desync the metric.
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const LEGACY_SOFT_FLAG_PREFIX = "Wrap up: stop dispatching";
-const WRAP_UP_NUDGE_RES = [SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, LEGACY_SOFT_FLAG_PREFIX].map(
+const WRAP_UP_NUDGE_RES = [SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, LEGACY_SOFT_FLAG_NUDGE_PREFIX].map(
   (prompt) => new RegExp(escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+"), "i"),
 );
 
@@ -441,7 +440,7 @@ const RESTART_DONE_RE = new RegExp(`^${escapeRe(DONE_TEXT)}:\\s+the\\s+VS\\s+res
 // "Restart request rr-<id> (tip ..." (drain ask) and "... was aborted" notices: server pings that drain leads before a restart.
 // Kept apart from restart-done (the lift-your-hold ping): they are the restart's cost on the way in, not on the way out.
 const RESTART_REQUEST_RE = /^Restart request rr-[0-9A-Za-z-]+ \(tip /;
-const WRAP_UP_TRIGGER_RES = [SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, BRAINSTORM_WARN_NUDGE, LEGACY_SOFT_FLAG_PREFIX].map(
+const WRAP_UP_TRIGGER_RES = [SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT, BRAINSTORM_WARN_NUDGE, LEGACY_SOFT_FLAG_NUDGE_PREFIX].map(
   (prompt) => new RegExp(`^${escapeRe(prompt.split(/\s+/).slice(0, 4).join(" ")).replace(/ /g, "\\s+")}`, "i"),
 );
 const IDLE_KICK_RE = /^(?:You are idle with open work: |Lane \S+ went idle again on ")/;

@@ -671,7 +671,11 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
 
 // idea-2911 (rn-e294498aae33): the 12-13 steer-only flag nudge was accepted, then dropped when the lead's turn ended
 // (steer_dropped reason=turn-ended), but handoff-nudged=1 stuck and suppressed the 12-19 crossing. A dropped nudge is not a nudge.
-for (const [what, droppedText, renudged] of [["the flag nudge", SOFT_FLAG_NUDGE, true], ["some other steer", "Report to ★ L2 (rn-x).", false]]) {
+for (const [what, droppedText, renudged] of [
+  ["the flag nudge", SOFT_FLAG_NUDGE, true],
+  ["the legacy flag nudge", "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.", true],
+  ["some other steer", "Report to ★ L2 (rn-x).", false],
+]) {
   test(`idea-2911: a steer_dropped of ${what} ${renudged ? "clears handoff-nudged and re-sends the nudge" : "leaves the nudge stamp"}`, async (t) => {
     const rootDir = makeRoot();
     const r = makeRunner();

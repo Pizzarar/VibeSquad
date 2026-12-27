@@ -1089,7 +1089,7 @@ export function agentTrafficSender({ item }: Entry): string | undefined {
   if (item?.type !== "user_message") return;
   const { owner, senderId, origin, resume, serverPing }: TimelineInputProvenance = item;
   if (typeof senderId === "string" && senderId) return senderId;
-  if (serverPing === true) return "server";
+  if (serverPing === true && owner !== true) return "server";
   if (typeof origin === "string" && origin) return origin;
   if (resume === true) return "Runner";
   if (owner === false) return "server";

@@ -72,10 +72,20 @@ export function droppedSteerSeqs(events) {
 const SLASH_RE = /^\s*\/[A-Za-z][\w:.-]*(?=\s|$)/;
 export const isSlashText = (text) => typeof text === 'string' && SLASH_RE.test(text);
 export const SERVER_PING_PREFIX = '[VibeSquad automatic message, not from the owner]';
+const SERVER_PING_PREFIX_RE = /\[VibeSquad automatic message, not from the owner\]/gi;
 export function formatServerPingForModel(text) {
   if (typeof text !== 'string' || !text.trim() || isSlashText(text)) return text;
   if (text.startsWith(SERVER_PING_PREFIX)) return text;
   return `${SERVER_PING_PREFIX} ${text}`;
+}
+export function neutralizeServerPingMarker(text) {
+  if (typeof text !== 'string' || !text) return text;
+  return text.replace(SERVER_PING_PREFIX_RE, '[quoted: VibeSquad automatic message, not from the owner]');
+}
+export function formatInputForModel(text, { serverPing = false, senderId = '' } = {}) {
+  if (serverPing === true) return formatServerPingForModel(text);
+  if (typeof senderId === 'string' && senderId) return neutralizeServerPingMarker(text);
+  return text;
 }
 
 // idea-869: texts (in order) grouped into turns: plain texts join with a blank line (one turn, as a coalesced queue job always
@@ -1857,7 +1867,15 @@ export class Runner {
     const dropped = droppedSteerSeqs(events);
     const turns = [];
     for (const e of events) {
-      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
+      if (e.type === 'input' && typeof e.text === 'string') {
+        if (!dropped.has(e.seq)) {
+          const isPing = e.serverPing === true;
+          turns.push({
+            who: isPing ? 'System' : 'User',
+            text: formatInputForModel(e.text, { serverPing: isPing, senderId: e.senderId }),
+          });
+        }
+      }
       else if (e.type === 'output' && typeof e.text === 'string') {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
@@ -2649,11 +2667,20 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}), ...(e.serverPing === true ? { serverPing: true } : {}) })) : [];
+    const items = Array.isArray(inputs)
+      ? inputs.map((e) => ({
+          text: e.text,
+          seq: e.seq,
+          own: e.own === true,
+          ...(e.resume === true ? { resume: true } : {}),
+          ...(e.serverPing === true ? { serverPing: true } : {}),
+          ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
+        }))
+      : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
     return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)].map((it) => ({
       ...it,
-      text: it.serverPing ? formatServerPingForModel(it.text) : it.text,
+      text: formatInputForModel(it.text, { serverPing: it.serverPing === true, senderId: it.senderId }),
     }));
   }
 
@@ -2691,9 +2718,13 @@ export class Runner {
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
     return {
-      items: own.map((p) => ({ text: p.serverPing === true ? formatServerPingForModel(p.text) : p.text, seq: p.seq, own: true })),
+      items: own.map((p) => ({
+        text: formatInputForModel(p.text, { serverPing: p.serverPing === true, senderId: p.senderId }),
+        seq: p.seq,
+        own: true,
+      })),
       upTo: Math.max(...own.map((p) => p.seq)),
-      owner: own.some((p) => p.owner === true),
+      owner: own.some((p) => p.owner === true && p.serverPing !== true),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
     };
   }
@@ -3323,15 +3354,16 @@ export class Runner {
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id);
-    const owner = opts.owner === true;
-    const modelText = provenance.serverPing === true ? formatServerPingForModel(text) : text;
+    const isServerPing = provenance.serverPing === true;
+    const owner = !isServerPing && opts.owner === true;
+    const modelText = formatInputForModel(text, { serverPing: isServerPing, senderId: provenance.senderId });
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
     if (queued) {
       // idea-869: a text joining a job that tracks its inputs (_turnJob) is owed to that job's turn: tagged, and the job's upTo moves.
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
-      const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(tracked ? { ownTurn: true } : {}), ...provenance }).seq;
+      const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${modelText}` : modelText;
       queued.needsTurn = true; // a create without a prompt now has one
@@ -3357,7 +3389,7 @@ export class Runner {
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
-    const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
+    const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -3385,6 +3417,20 @@ export class Runner {
   // 'idle' (no open turn), 'turn-ending' (the adapter has no turn left to join, e.g. after an interrupt). Joined -> { queued:
   // false, delivered: true, steer: true }. An ACP adapter cannot inject into a running prompt: the steer rides along with the
   // next real prompt if one is queued, else the adapter drops it when the turn ends (a `steer_dropped` event in the log).
+  // H3: single write rule for input rows — a row is either serverPing or owner, never both.
+  _appendInput(id, text, images, opts, provenance, extra = {}) {
+    const isServerPing = provenance.serverPing === true;
+    const isOwner = !isServerPing && opts.owner === true;
+    const ownerField = isOwner ? { owner: true } : !isServerPing && opts.owner === false ? { owner: false } : {};
+    return this.store.append(id, 'input', {
+      text,
+      ...(images.length ? { images: images.length } : {}),
+      ...ownerField,
+      ...extra,
+      ...provenance,
+    });
+  }
+
   _sendSteerOnly(id, text, opts, provenance) {
     const drop = (reason) => ({ queued: false, delivered: false, reason });
     const live = this.live.get(id);
@@ -3396,8 +3442,8 @@ export class Runner {
     if (typeof live.handle.steerable === 'function' && !live.handle.steerable()) return drop('turn-ending');
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
-    const input = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(opts.owner === false ? { owner: false } : {}), steerOnly: true, ...provenance }).seq;
-    const modelText = provenance.serverPing === true ? formatServerPingForModel(text) : text;
+    const input = this._appendInput(id, text, images, opts, provenance, { steerOnly: true }).seq;
+    const modelText = formatInputForModel(text, { serverPing: provenance.serverPing === true, senderId: provenance.senderId });
     let joined;
     try { joined = live.handle.send(modelText, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });

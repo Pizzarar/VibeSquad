@@ -11,6 +11,7 @@ import {
   SOFT_FLAG_NUDGE,
   createLeadHandoffCoordinator,
   isAgentNotFoundError,
+  isSoftFlagNudgeText,
   leadUsedTokens,
   loadTeamsConfig,
   resolveTeamAndLane,
@@ -421,13 +422,13 @@ export function startTokenWatcher({
       if (!Number.isInteger(dropSeq) || tries >= 1 || events.some((e) => e?.type === "steer_dropped" && e.seq === dropSeq)) break;
       await new Promise((r) => { const t = setTimeout(r, dropLogWaitMs); t.unref?.(); });
     }
-    const at = events.findLastIndex((e) => e?.type === "input" && String(e.text ?? "") === SOFT_FLAG_NUDGE);
+    const at = events.findLastIndex((e) => e?.type === "input" && isSoftFlagNudgeText(e.text));
     const drops = events.slice(at + 1).filter((e) => e?.type === "steer_dropped");
     if (!drops.length) return true;
     return drops.some((drop) => {
       if (!Number.isInteger(drop.input)) return true;
       const input = events.findLast((e) => e?.type === "input" && e.seq === drop.input);
-      return !input || String(input.text ?? "") === SOFT_FLAG_NUDGE;
+      return !input || isSoftFlagNudgeText(input.text);
     });
   }
   async function onSteerDropped(id, dropSeq) {

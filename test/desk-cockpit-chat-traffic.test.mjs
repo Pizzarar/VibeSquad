@@ -58,7 +58,7 @@ test("compact Overlord chat folds inputs by sender and structured runtime marker
     { type: "turn_done" },
     { type: "input", text: "Resume interrupted work", resume: true },
     { type: "input", text: "Background work completed", owner: true, origin: "bg-wake" },
-    { type: "input", text: "Watch w-abcdef12 complete", owner: true, serverPing: true },
+    { type: "input", text: "Watch w-abcdef12 complete", serverPing: true },
     { type: "input", text: "Watch w-abcdef12 complete", owner: true },
     { type: "output", text: "```vs:decision\nsummary: Review these changes?\ndo: Approve\n```" },
   ].map((event, seq) => ({ ...event, seq, ts: 1700000000000 + seq }));
