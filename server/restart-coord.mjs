@@ -1198,7 +1198,12 @@ export async function detectRunnerState(home, {
   }
 
   if (runner.alive && !runner.health && typeof probeHealth === "function") {
-    runner.health = (await probeHealth(runner))?.body ?? null;
+    const probe = await probeHealth(runner);
+    runner.health = probe?.body ?? null;
+    if (!runner.health) {
+      runner.portClosed = Boolean(probe?.refused);
+      runner.healthOutcomes = probe?.outcomes ?? [];
+    }
   }
 
   const lock = readRunnerLockState(home, {

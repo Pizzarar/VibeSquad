@@ -360,9 +360,9 @@ test("U1: --server-only bounces serve.mjs only: runner stays same PID, 0 drain/s
   }
 });
 
-// ---- 3. Win32 / tree-kill promotes to full BEFORE D2 drainGuard -----------------------------------------------------
+// ---- 3. Win32 / tree-kill refuses --server-only without touching anything --------------------------------------------
 
-test("U1: win32 / tree-kill unconditionally promotes --server-only to full and hits D2 drainGuard", async () => {
+test("U1: win32 / tree-kill unconditionally refuses --server-only without promoting or touching processes", async () => {
   for (const cfg of [
     { platform: "win32", serverStopMode: "tree-kill" },
     { platform: "linux", serverStopMode: "tree-kill" },
@@ -387,22 +387,24 @@ test("U1: win32 / tree-kill unconditionally promotes --server-only to full and h
         () => {},
       );
       assert.equal(res.ok, false);
-      assert.equal(res.mode, "full");
-      assert.equal(res.promotedFrom, "server-only");
-      assert.ok(res.drainGuardRefused, `expected D2 drainGuard refusal for ${JSON.stringify(cfg)}`);
+      assert.equal(res.mode, "server-only");
+      assert.equal(res.promotedFrom, undefined);
+      assert.equal(res.drainGuardRefused, undefined, `must refuse before D2 drainGuard for ${JSON.stringify(cfg)}`);
+      assert.ok(res.errors.some((e) => /server-only restart is not possible: platform .* requires full restart/.test(e)));
       assert.equal(w.termCalls.length, 0, "nothing stopped");
       assert.equal(w.killCalls.length, 0, "nothing killed");
       assert.equal(w.shutdownCalls.length, 0, "runner untouched");
-      assert.equal(w.syncLockEvents.length, 0, "promoted before sync.lock");
+      assert.equal(w.drainCalls.length, 0, "no drain");
+      assert.equal(w.syncLockEvents.length, 0, "refused before sync.lock");
     } finally {
       await closeAll();
     }
   }
 });
 
-// ---- 4. Fail-closed promotions before D2 drainGuard -----------------------------------------------------------------
+// ---- 4. Fail-closed refusals without promoting to full --------------------------------------------------------------
 
-test("U1: missing/null bootCommit, changed runner closure, non-empty pending['runner-restart'], corrupt live-needs, or unhealthy runner fail closed -> promote to full before D2 drainGuard", async () => {
+test("U1: missing/null bootCommit, changed runner closure, non-empty pending['runner-restart'], corrupt live-needs, or unhealthy runner fail closed -> refuse without promoting to full", async () => {
   const cases = [
     { name: "missing bootCommit", opts: { bootCommit: undefined } },
     { name: "null bootCommit", opts: { bootCommit: null } },
@@ -433,13 +435,28 @@ test("U1: missing/null bootCommit, changed runner closure, non-empty pending['ru
         { VIBESQUAD_HOME: w.outDir },
         () => {},
       );
-      assert.equal(res.ok, false, `${tc.name}: must refuse via D2 drainGuard after promotion`);
-      assert.equal(res.mode, "full", `${tc.name}: promoted to full`);
-      assert.equal(res.promotedFrom, "server-only", `${tc.name}: records promotedFrom`);
-      assert.ok(res.drainGuardRefused, `${tc.name}: hit D2 drainGuard after promotion`);
-      assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
-      assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
-      assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released before D2 drainGuard`);
+      if (tc.opts.runnerHealthy === false) {
+        // idea-4004: live runner whose /health fails must refuse with runner-health-timeout without promoting to full.
+        assert.equal(res.ok, false, `${tc.name}: must refuse`);
+        assert.equal(res.mode, "server-only", `${tc.name}: must not promote to full`);
+        assert.equal(res.promotedFrom, undefined, `${tc.name}: must not record promotedFrom`);
+        assert.ok(res.runnerHealthTimeout, `${tc.name}: records runnerHealthTimeout`);
+        assert.equal(res.runnerHealthTimeout.pid, w.runnerPid, `${tc.name}: names live runner pid`);
+        assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
+        assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
+        assert.equal(w.drainCalls.length, 0, `${tc.name}: no drain`);
+        assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released on refusal`);
+      } else {
+        assert.equal(res.ok, false, `${tc.name}: must refuse`);
+        assert.equal(res.mode, "server-only", `${tc.name}: must not promote to full`);
+        assert.equal(res.promotedFrom, undefined, `${tc.name}: must not record promotedFrom`);
+        assert.equal(res.drainGuardRefused, undefined, `${tc.name}: must refuse before D2 drainGuard`);
+        assert.ok(res.errors.some((e) => /^server-only: vs restart: refused: server-only restart is not possible: /.test(e)), `${tc.name}: records server-only refusal`);
+        assert.equal(w.termCalls.length, 0, `${tc.name}: nothing stopped`);
+        assert.equal(w.shutdownCalls.length, 0, `${tc.name}: runner untouched`);
+        assert.equal(w.drainCalls.length, 0, `${tc.name}: no drain`);
+        assert.deepEqual(w.syncLockEvents.map((e) => e.event), ["acquire", "release"], `${tc.name}: sync.lock released on refusal`);
+      }
     } finally {
       await closeAll();
     }

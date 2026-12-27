@@ -745,7 +745,7 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
 /** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
-export async function detectRunner(home, d = defaultDeps) {
+export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS } = {}) {
   let coord = null;
   try { coord = await d.coord(); } catch { coord = null; }
   const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
@@ -757,7 +757,7 @@ export async function detectRunner(home, d = defaultDeps) {
   return detectFn(home, {
     alive: d.pidAlive,
     procInfo: d.procInfo,
-    probeHealth: (r) => probeRunnerHealth(r, d),
+    probeHealth: (r) => probeRunnerHealth(r, d, healthTimeouts),
     now: d.now(),
     ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
   });
@@ -1162,8 +1162,8 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       steps: [
         ...(opts.serverOnly ? [
           (d.platform === 'win32' || d.serverStopMode === 'tree-kill')
-            ? `server-only requested: promoted to full on ${d.platform} (${d.serverStopMode}) before drain guard`
-            : 'server-only requested: under sync.lock verify build-stamp.json, runner bootCommit, empty pending["runner-restart"], and runnerRestartNeeded=false (else promote to full before drain guard)',
+            ? `server-only requested: refused on ${d.platform} (${d.serverStopMode}); run vs restart request for a full restart with a drain`
+            : 'server-only requested: under sync.lock verify build-stamp.json, runner bootCommit, empty pending["runner-restart"], and runnerRestartNeeded=false (else refuse; nothing is restarted)',
         ] : []),
         ...(opts.expectedCommit ? [`verify build-stamp.json matches --expected-commit ${opts.expectedCommit.slice(0, 7)}`] : []),
         `touch ${path.join(det.configDir, 'server.restarting')} (refreshed every 30s)`,
@@ -1610,25 +1610,23 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     };
 
     // Calm Restarts U1 (Phase 2): zero-drain --server-only mode.
-    // On win32 / tree-kill, unconditionally promote to full BEFORE D2 drainGuard.
+    // On win32 / tree-kill, refuse immediately before touching anything.
     // Otherwise, under sync.lock + restart-runtime.lock, verify build-stamp.json, live healthy runner,
     // valid bootCommit, empty pending["runner-restart"], and runnerRestartNeeded(bootCommit, targetCommit) === false.
-    // Fail closed: any check failure promotes to full BEFORE D2 drainGuard and releases sync.lock.
-    let effectiveMode = opts.serverOnly ? 'server-only' : 'full';
-    let stampVerified = false;
-    let serverOnlyDone = false;
-    const promoteToFull = (reason) => {
-      if (effectiveMode !== 'server-only') return;
-      effectiveMode = 'full';
-      result.mode = 'full';
-      result.promotedFrom = 'server-only';
-      result.promotionReason = reason;
-      step('server-only promoted to full', { reason });
+    // Fail closed: any check failure refuses with nothing restarted and releases sync.lock; never turns into a full restart.
+    const refuseServerOnly = (reason) => {
+      result.mode = 'server-only';
+      result.ok = false;
+      const msg = `vs restart: refused: server-only restart is not possible: ${reason}; nothing was restarted. Run vs restart request to get a full restart with a drain.`;
+      step('refused: server-only restart not possible', { reason });
+      fail('server-only', msg);
+      emitGuardOutcome({ ok: false, reason: 'server-only-refused', message: msg, resultFile });
+      throw new Error('abort');
     };
-    if (effectiveMode === 'server-only' && (d.platform === 'win32' || d.serverStopMode === 'tree-kill')) {
-      promoteToFull(`platform ${d.platform} / serverStopMode ${d.serverStopMode} requires full restart`);
-    }
-    if (effectiveMode === 'server-only') {
+    if (opts.serverOnly) {
+      if (d.platform === 'win32' || d.serverStopMode === 'tree-kill') {
+        refuseServerOnly(`platform ${d.platform} / serverStopMode ${d.serverStopMode} requires full restart`);
+      }
       const runUnderSyncLock = async (fn) => {
         if (!stampDir) throw new Error('no runtime dir for sync.lock');
         if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, fn);
@@ -1640,24 +1638,49 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       try {
         await runUnderSyncLock(async () => {
           const { stampObj, stampCommit } = verifyStampAndExpectedCommit();
-          stampVerified = true;
 
           // Re-detect runner under sync.lock + restart-runtime.lock so bootCommit/pid/health cannot be stale from lock wait.
-          det.runner = await detectRunner(det.home, d);
+          // idea-4004: if the first look already saw a present runner fail /health, re-check with one 3000ms probe so a
+          // runner that exited, recovered, or was replaced is handled accurately while staying inside the CLI's 30s guard wait.
+          const firstLookMissed = !det.runner.health && det.runner.present;
+          const firstOutcomes = firstLookMissed ? (det.runner.healthOutcomes ?? []) : [];
+          det.runner = firstLookMissed
+            ? await detectRunner(det.home, d, { healthTimeouts: [3000] })
+            : await detectRunner(det.home, d);
           if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
 
           // Fail-closed eligibility checks for staying in server-only:
-          if (!det.runner.alive || !det.runner.health || !Number.isInteger(det.runner.pid) || det.runner.pid <= 0) {
-            promoteToFull('runner is not live and healthy');
+          // idea-4004: never turn a server-only restart into a full restart; keep the distinct runner-health-timeout refusal.
+          if (!det.runner.health) {
+            if (!det.runner.present) {
+              refuseServerOnly('runner is not running (absent)');
+              return;
+            }
+            const pid = (det.runner.state === 'booting' || det.runner.state === 'wedged'
+              ? [det.runner.lockPid, det.runner.pid]
+              : [det.runner.pid, det.runner.lockPid]).find((p) => Number.isInteger(p) && p > 0) ?? null;
+            const outcomes = [...firstOutcomes, ...(det.runner.healthOutcomes ?? [])];
+            const attempts = outcomes.length;
+            result.mode = 'server-only';
+            result.ok = false;
+            result.runnerHealthTimeout = { pid, state: det.runner.state, attempts, outcomes };
+            const msg = `vs restart: refused: server-only restart aborted because live runner (pid ${pid ?? 'unknown'}, state ${det.runner.state}) did not answer /health after ${attempts} attempts; runner left running (not promoted to full)`;
+            step('refused: runner /health timed out (server-only)', result.runnerHealthTimeout);
+            fail('server-only-health', msg);
+            emitGuardOutcome({ ok: false, reason: 'runner-health-timeout', message: msg, resultFile });
+            throw new Error('abort');
+          }
+          if (!det.runner.alive || !Number.isInteger(det.runner.pid) || det.runner.pid <= 0) {
+            refuseServerOnly('runner is not live and healthy');
             return;
           }
           const rawBootCommit = typeof det.runner.health.bootCommit === 'string' ? det.runner.health.bootCommit.trim() : '';
           if (!rawBootCommit || !EXPECTED_COMMIT_RE.test(rawBootCommit)) {
-            promoteToFull('runner /health missing valid bootCommit');
+            refuseServerOnly('runner /health missing valid bootCommit');
             return;
           }
           if (!stampCommit || !EXPECTED_COMMIT_RE.test(stampCommit)) {
-            promoteToFull('runtime build-stamp.json missing valid commit');
+            refuseServerOnly('runtime build-stamp.json missing valid commit');
             return;
           }
           const liveNeedsFile = stampDir ? path.join(stampDir, 'live-needs.json') : null;
@@ -1665,19 +1688,19 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
             let liveNeeds = null;
             try { liveNeeds = JSON.parse(readFileSync(liveNeedsFile, 'utf8')); } catch { liveNeeds = 'corrupt'; }
             if (!liveNeeds || typeof liveNeeds !== 'object' || liveNeeds === 'corrupt') {
-              promoteToFull('live-needs.json is unreadable or malformed');
+              refuseServerOnly('live-needs.json is unreadable or malformed');
               return;
             }
             const pendingRunner = liveNeeds.pending?.['runner-restart'];
             if (pendingRunner !== undefined && (!Array.isArray(pendingRunner) || pendingRunner.length > 0)) {
-              promoteToFull(`pending["runner-restart"] is non-empty (${Array.isArray(pendingRunner) ? pendingRunner.length : 'invalid'})`);
+              refuseServerOnly(`pending["runner-restart"] is non-empty (${Array.isArray(pendingRunner) ? pendingRunner.length : 'invalid'})`);
               return;
             }
           }
           let checkFn = d.runnerRestartNeeded;
           if (typeof checkFn !== 'function') {
             try { checkFn = (await loadClosure()).runnerRestartNeeded; } catch (e) {
-              promoteToFull(`cannot load runner-closure: ${e?.message ?? e}`);
+              refuseServerOnly(`cannot load runner-closure: ${e?.message ?? e}`);
               return;
             }
           }
@@ -1691,7 +1714,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
             closureCheck = { needed: true, failClosed: true, reason: `runnerRestartNeeded threw: ${e?.message ?? e}` };
           }
           if (!closureCheck || closureCheck.needed !== false) {
-            promoteToFull(`runner restart needed: ${closureCheck?.reason ?? 'unknown'}`);
+            refuseServerOnly(`runner restart needed: ${closureCheck?.reason ?? 'unknown'}`);
             return;
           }
           step('server-only closure check passed', { bootCommit: rawBootCommit.slice(0, 7), targetCommit: stampCommit.slice(0, 7), closureSize: closureCheck.closureSize ?? null });
@@ -1736,17 +1759,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           step('verified (server-only)', { runnerPid: initialRunnerPid, runnerUnchanged: true, hash: result.newHash, serverHealthy: true });
           await reconcilePilotCommitments(det, d, result, step, [], { baseHome: vsHome(env) });
           result.ok = result.errors.length === 0;
-          serverOnlyDone = true;
         });
       } catch (e) {
         if (serverOnlyCommitted || SERVER_ONLY_FATAL.has(e?.message)) throw e;
-        promoteToFull(`sync.lock failed: ${e?.message ?? e}`);
+        refuseServerOnly(`sync.lock failed: ${e?.message ?? e}`);
       }
-    }
-
-    if (!serverOnlyDone) {
+    } else {
       // Calm Restarts S3 (RC1/RC4): verify build-stamp.json matches --expected-commit before touching the marker, drain, or processes.
-      if (!stampVerified) verifyStampAndExpectedCommit();
+      verifyStampAndExpectedCommit();
       // Calm Restarts S4 (RC5): single D2 retry guard enforced under restart-runtime.lock (deleted from cli/vs.mjs).
     // Within DRAIN_WINDOW_MS (30 min) of a deferral, every lead it named must have cleared (per live runner /health
     // heldAgents) or logged `restart-feedback: drained restart`. --kill-background (owner-only) overrides.
