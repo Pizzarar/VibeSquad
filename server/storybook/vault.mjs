@@ -1475,9 +1475,8 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
   const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
 
-  let nextState = { ...activeState, lastReadAt: nowIso };
+  let snapshotCommitted = false;
   if (reachable) {
-    nextState.lastReachableAt = nowIso;
     try {
       replaceCacheDir(cacheDir, readRes.files, skippedInfo, { preserveAllMissing: Boolean(truncatedReason) });
     } catch {
@@ -1492,15 +1491,46 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
           { preserveSkipped: skippedInfo, preserveAllMissing: Boolean(truncatedReason) },
         );
         if (snap.committed && !partialRead) {
-          nextState.lastSnapshotHash = contentHash;
-          nextState.lastSnapshotAt = nowIso;
+          snapshotCommitted = true;
         }
       } catch {
         warnings.push("Could not save vault history snapshot.");
       }
     }
   }
-  try { writeState(key, nextState, home); } catch { warnings.push("Could not update vault state."); }
+  const derivedChanged = seeded.changed || landed.changed;
+  let nextState = {
+    ...activeState,
+    lastReadAt: nowIso,
+    ...(reachable ? { lastReachableAt: nowIso } : {}),
+    ...(snapshotCommitted ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+  };
+  try {
+    // Re-read synchronously and merge only refresh-owned fields so an interleaved Apply/Undo/re-seed is never overwritten.
+    const latest = readState(key, home);
+    if (latest) {
+      const sameSeed = (latest.seededAt ?? null) === (state.seededAt ?? null);
+      const canPersistDerived = derivedChanged && sameSeed &&
+        hashJson(latest.lastApply ?? null) === hashJson(state.lastApply ?? null) &&
+        hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
+        (latest.legacyLastApplySeededFor ?? null) === (state.legacyLastApplySeededFor ?? null) &&
+        hashJson(latest.files ?? null) === hashJson(state.files ?? null);
+      nextState = {
+        ...latest,
+        ...(canPersistDerived ? {
+          files: activeState.files,
+          pendingApplied: activeState.pendingApplied,
+          ...(activeState.legacyLastApplySeededFor !== undefined
+            ? { legacyLastApplySeededFor: activeState.legacyLastApplySeededFor }
+            : {}),
+        } : {}),
+        lastReadAt: nowIso,
+        ...(reachable ? { lastReachableAt: nowIso } : {}),
+        ...(snapshotCommitted && sameSeed ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+      };
+      writeState(key, nextState, home);
+    }
+  } catch { warnings.push("Could not update vault state."); }
 
   const lastApply = nextState.lastApply
     ? { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) }
