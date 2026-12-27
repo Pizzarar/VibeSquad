@@ -496,6 +496,47 @@ function isRecoverableGenerateError(err: unknown): boolean {
   return err instanceof TypeError || err instanceof SyntaxError;
 }
 
+function latestCompletedRoundForChanges(roomRounds: Room["rounds"]) {
+  const rounds = Array.isArray(roomRounds) ? roomRounds : [];
+  for (let i = rounds.length - 1; i >= 0; i -= 1) {
+    const r = rounds[i];
+    if (
+      r?.status === "done"
+      || (Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim()))
+    ) {
+      return r;
+    }
+  }
+  return null;
+}
+
+function roomSourceInputsKey(
+  rounds: Room["rounds"],
+  slate: Room["slate"],
+  docs: Room["docs"],
+  pendingImages: Room["pendingImages"],
+): string {
+  const latest = latestCompletedRoundForChanges(rounds) as (Room["rounds"][number] & { completedAt?: string; updatedAt?: string }) | null;
+  const slateText = typeof slate === "string" ? slate : "";
+  const activeDocs = (Array.isArray(docs) ? docs : [])
+    .filter(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))
+    .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.chars ?? 0}:${typeof d.text === "string" ? d.text : ""}`)
+    .join("\0");
+  const pendingImageIds = (Array.isArray(pendingImages) ? pendingImages : [])
+    .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
+    .filter(Boolean)
+    .join(",");
+  const roundImageIds = (Array.isArray(rounds) ? rounds : [])
+    .flatMap(r => (Array.isArray(r?.images) ? r.images : []))
+    .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
+    .filter(Boolean)
+    .join(",");
+  const roundPart = latest
+    ? `${latest.roundId || "round"}:${latest.completedAt || latest.updatedAt || latest.ts || ""}:${Array.isArray(latest.replies) ? latest.replies.filter(rep => rep?.status === "ok").length : 0}`
+    : "none";
+  return JSON.stringify([roundPart, slateText, activeDocs, pendingImageIds, roundImageIds]);
+}
+
 function hasExtractableRoomContent(room: Room): boolean {
   if (typeof room.slate === "string" && room.slate.trim().length > 0) return true;
   if (Array.isArray(room.docs) && room.docs.some(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))) {
@@ -552,6 +593,13 @@ export function ConferenceChanges({
   const failedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
+  const sourceInputsKey = useMemo(
+    () => roomSourceInputsKey(room.rounds, room.slate, room.docs, room.pendingImages),
+    [room.rounds, room.slate, room.docs, room.pendingImages],
+  );
+  const prevRoomIdRef = useRef(room.id);
+  const prevSourceInputsKeyRef = useRef(sourceInputsKey);
+  const isSourceInputChange = prevRoomIdRef.current === room.id && prevSourceInputsKeyRef.current !== sourceInputsKey;
 
   const syncInFlightCount = (roomId = roomIdRef.current): number => {
     let total = 0;
@@ -923,9 +971,9 @@ export function ConferenceChanges({
   const questions = changes?.questions ?? [];
   const isFallback = changes?.source === "fallback";
   const hasRoomContent = hasExtractableRoomContent(room);
-  const isEmptyRoom = Boolean(changes && !generating && !loadError && !hasRoomContent && cards.length === 0 && questions.length === 0);
-  const isGenerating = generating || (changes?.final === false && !loadError);
-  const editsAllowed = Boolean(changes && !generating && changes.final !== false && !isEmptyRoom);
+  const isEmptyRoom = Boolean(changes && !loading && !generating && !isSourceInputChange && !loadError && !hasRoomContent && cards.length === 0 && questions.length === 0);
+  const isGenerating = generating || isSourceInputChange || (changes?.final === false && !loadError);
+  const editsAllowed = Boolean(changes && !loading && !generating && !isSourceInputChange && changes.final !== false && !isEmptyRoom);
   const editsLocked = locked || !editsAllowed;
 
   function scheduleTextPatch(fieldKey: string, _value: string, patch: SaveChangeMarksInput) {
@@ -1157,10 +1205,14 @@ export function ConferenceChanges({
   useEffect(() => {
     const abort = new AbortController();
     const activeRoomId = room.id;
+    const isSourceReload = prevRoomIdRef.current === activeRoomId && prevSourceInputsKeyRef.current !== sourceInputsKey;
+    prevRoomIdRef.current = activeRoomId;
+    prevSourceInputsKeyRef.current = sourceInputsKey;
 
+    recoveryPollRef.current = false;
     setLoading(true);
     setLoadError("");
-    setGenerating(false);
+    setGenerating(isSourceReload);
     setPollActive(false);
 
     const pendingSaves = (roomSaveQueue.get(activeRoomId) ?? Promise.resolve()).catch(() => {});
@@ -1201,12 +1253,16 @@ export function ConferenceChanges({
               }
               setGenerating(false);
             });
+        } else {
+          recoveryPollRef.current = false;
+          setGenerating(false);
         }
       })
       .catch(err => {
         if (abort.signal.aborted) return;
         setLoadError(err instanceof Error ? err.message : String(err));
         setLoading(false);
+        setGenerating(false);
       });
 
     return () => {
@@ -1214,7 +1270,7 @@ export function ConferenceChanges({
       retryAbortRef.current?.abort();
       retryAbortRef.current = null;
     };
-  }, [room.id, latestRoundId, latestRoundStatus]);
+  }, [room.id, latestRoundId, latestRoundStatus, sourceInputsKey]);
 
   function retryLoad() {
     if (loading || generating) return;

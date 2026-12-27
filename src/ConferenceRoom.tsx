@@ -1272,6 +1272,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   }
 
   function changeViewMode(next: ConferenceViewMode) {
+    if (next === "changes") setPinning(false);
     setViewMode(next);
     writeConferenceViewMode(next);
   }
@@ -1822,6 +1823,8 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
         </button>
         <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit" data-owns-escape={pinning || undefined}
+          disabled={viewMode === "changes"}
+          title={viewMode === "changes" ? "Switch to Room to pin a hit" : undefined}
           onClick={() => { setContextOpen(false); setPinning(p => !p); setActionNotice(null); }}>
           {pinning ? "Click what’s wrong" : "Pin a hit"}
         </button>

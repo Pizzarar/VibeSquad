@@ -3639,3 +3639,222 @@ test("Conf80 H1: Discard stays disabled while second preserved save is in flight
     await ctx.close();
   }
 });
+
+test("Conf92 M1: adding a doc from Context drawer refreshes What's changing, disables marking while reloading, and avoids stale 409", { timeout: 60_000 }, async () => {
+  let room = makeRoom();
+  let serverMarks = { cards: {}, questions: {} };
+  let docSaved = false;
+  let getCalls = 0;
+  let generateCalls = 0;
+  const patchStatuses = [];
+  const patchBodies = [];
+
+  let releaseRefreshGet;
+  const refreshGetGate = new Promise(resolve => { releaseRefreshGet = resolve; });
+  let markRefreshGetStarted;
+  const refreshGetStarted = new Promise(resolve => { markRefreshGetStarted = resolve; });
+
+  let releaseGenerate;
+  const generateGate = new Promise(resolve => { releaseGenerate = resolve; });
+  let markGenerateStarted;
+  const generateStarted = new Promise(resolve => { markGenerateStarted = resolve; });
+
+  const makeInitialChanges = () => ({
+    ...makeModelChanges(serverMarks),
+    sourceRevision: "rev-initial",
+    final: true,
+  });
+  const makeDocUpdatedChanges = () => {
+    const next = makeModelChanges(serverMarks);
+    next.generatedAt = "2026-12-26T22:20:00.000Z";
+    next.sourceRevision = "rev-with-doc";
+    next.cards[0].change = "Camp opens on night one with lantern blueprint from the new doc.";
+    next.cards[0].fingerprint = "fp-card-camp-doc-v2";
+    next.final = true;
+    return next;
+  };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+      const method = req.method();
+
+      if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+        const { rounds, ...rest } = room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+        return route.fulfill({ json: { ok: true, room } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/docs` && method === "POST") {
+        const body = JSON.parse(req.postData() || "{}");
+        const doc = {
+          id: "doc-lantern-1",
+          name: body.name,
+          text: body.text,
+          chars: String(body.text ?? "").length,
+          addedAt: "2026-12-26T22:18:00.000Z",
+          enabled: true,
+          pinned: false,
+          sentInRound: null,
+        };
+        room = { ...room, docs: [...room.docs, doc] };
+        docSaved = true;
+        return route.fulfill({ json: { ok: true, room, doc } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+        getCalls += 1;
+        if (!docSaved) {
+          return route.fulfill({ json: { ok: true, generating: false, needsGenerate: false, changes: makeInitialChanges() } });
+        }
+        markRefreshGetStarted();
+        await refreshGetGate;
+        return route.fulfill({
+          json: {
+            ok: true,
+            generating: false,
+            needsGenerate: true,
+            changes: { ...makeFallbackChanges(serverMarks), sourceRevision: "rev-with-doc", final: false },
+          },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+        generateCalls += 1;
+        markGenerateStarted();
+        await generateGate;
+        return route.fulfill({ json: { ok: true, changes: makeDocUpdatedChanges() } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchBodies.push(body);
+        if (!docSaved) {
+          patchStatuses.push(503);
+          return route.fulfill({ status: 503, json: { ok: false, error: "Temporary save failure" } });
+        }
+        if (body.fingerprint !== "fp-card-camp-doc-v2") {
+          patchStatuses.push(409);
+          return route.fulfill({ status: 409, json: { ok: false, error: "Cards changed after you loaded them.", changes: makeDocUpdatedChanges() } });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        patchStatuses.push(200);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.getByTestId("conf-mark-keep").waitFor();
+    assert.equal(getCalls, 1);
+    assert.equal(generateCalls, 0);
+
+    // Type an unsaved note draft; make its initial PATCH fail with 503 so it remains an unsaved draft when the doc is saved.
+    await campCard.getByTestId("conf-card-note").fill("unsaved draft before doc");
+
+    // Open Context drawer (blurs the note, firing the 503 PATCH) and save a new document while What's changing stays mounted.
+    await page.getByTestId("conf-context-toggle").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Save failed"));
+    await page.getByLabel("Document name").fill("Lantern Blueprint.md");
+    await page.getByLabel("Document text").fill("Night one camp includes the brass lantern blueprint.");
+    await page.getByRole("button", { name: "Add doc" }).click();
+
+    // Immediately refreshes GET /changes and locks marking while reloading.
+    await refreshGetStarted;
+    await page.getByTestId("conf-changes-updating").waitFor();
+    assert.equal(await campCard.getByTestId("conf-mark-keep").count(), 0, "Keep hidden/disabled while reloading after doc save");
+    assert.equal(await campCard.getByTestId("conf-mark-talk").count(), 0);
+    assert.equal(await campCard.getByTestId("conf-mark-cut").count(), 0);
+    assert.equal(await campCard.getByTestId("conf-card-note").count(), 0);
+    assert.equal(await page.getByTestId("conf-question-answer").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-room-note").count(), 0);
+
+    // Let GET /changes return needsGenerate: true; browser must auto-trigger POST /changes/generate.
+    releaseRefreshGet();
+    await generateStarted;
+    assert.equal(getCalls, 2);
+    assert.equal(generateCalls, 1);
+    assert.equal(await campCard.getByTestId("conf-mark-keep").count(), 0, "Keep stays read-only while regenerating");
+
+    // Complete regeneration and verify fresh cards appear, marking unlocks, and Keep succeeds with 200 (no 409).
+    releaseGenerate();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("lantern blueprint from the new doc"));
+    await campCard.getByTestId("conf-mark-keep").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    // Unsaved draft note entered before the doc save is preserved cleanly in the conflict banner.
+    assert.equal(await campCard.getByTestId("conf-card-note").inputValue(), "unsaved draft before doc");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 1);
+
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+    assert.deepEqual(patchStatuses, [503, 200]);
+    assert.equal(patchBodies.at(-1)?.fingerprint, "fp-card-camp-doc-v2");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf92 L1: Pin a hit is disabled in What's changing and clears pin mode on switch from Room", { timeout: 60_000 }, async () => {
+  const state = {
+    room: makeRoom(),
+    mode: "model",
+    marks: { cards: {}, questions: {} },
+    needsGenerateOnce: false,
+    generateDelayMs: 0,
+    getCalls: 0,
+    generateCalls: 0,
+    patchBodies: [],
+    graduateBodies: [],
+  };
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "classic");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await setupRoutes(page, state);
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+
+    const pinBtn = page.getByTestId("conf-pin-hit");
+    await pinBtn.waitFor();
+    assert.equal(await pinBtn.isDisabled(), false);
+
+    // Activate pin mode in Room view.
+    await pinBtn.click();
+    assert.equal(await pinBtn.getAttribute("aria-pressed"), "true");
+    await page.getByTestId("conf-pin-banner").waitFor();
+
+    // Switching to What's changing clears pin mode and disables the button.
+    await page.getByTestId("conf-view-changes").click();
+    await page.getByTestId("conf-changes-view").waitFor();
+    assert.equal(await pinBtn.isDisabled(), true);
+    assert.equal(await pinBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(await page.getByTestId("conf-pin-banner").count(), 0);
+
+    // Switching back to Room re-enables Pin a hit with pin mode cleared.
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    assert.equal(await pinBtn.isDisabled(), false);
+    assert.equal(await pinBtn.getAttribute("aria-pressed"), "false");
+  } finally {
+    await ctx.close();
+  }
+});
