@@ -4,20 +4,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ROLE_PROVIDER_CHAINS, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, SPATIAL_ROLE_MODELS, isUiPhaseLabel, modelIdByKey, registryRow, automaticRung } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { buildRolesFromProfiles } from "../server/profiles-v2.mjs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { LEAD_HARD_CAP_DEFAULT, createLeadHandoffCoordinator, performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
-import { createRunnerHookHost } from "../server/backend/runner-hooks.mjs";
-import { handleRunnerApi } from "../server/runner-api.mjs";
-import { RunnerBackend, spawnViaVsServer, toAgent } from "../server/backend/runner-backend.mjs";
-import { startTokenWatcher } from "../server/token-watch.mjs";
-import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
+import { performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, LEAD_MODEL_PICK_LABEL } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { modelProbeCache } from "../server/model-advertisements.mjs";
@@ -170,7 +166,7 @@ async function withHook(profiles, fn, { modelModes, stakesLadder, advertised, ca
     return (await routingFixture(before, caller)({ request: req })) ?? req;
   };
   try {
-    await fn({ spawn, profilesPath, vsHome, cappedProvidersPath: process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH });
+    await fn({ spawn, profilesPath });
   } finally {
     stop();
     clearModelProbeCache();
@@ -567,215 +563,10 @@ test("r3 M1: 5.6 off respects last reserved Claude slot (94% + 1 lease >= 95% ->
   }
 });
 
-// ---- idea-3947: handoffs start on Opus 5.6 even when the row/profile carries vs.profile-owner ----
-async function withHandoffHost(profiles, fn, hookOpts = {}) {
+// ---- idea-3947 round 9: stock Lead - Claude lifts to Opus 5.6 despite vs.profile-owner unless 5.5 was picked ----
+async function withRunnerHandoff({ profiles = USER_PROFILES, providers, cappedProviders = {}, oldLead = {}, onAdmission } = {}, fn) {
   resetLeadHandoffState();
-  await withHook(profiles, async ({ spawn, profilesPath, vsHome, cappedProvidersPath }) => {
-    const dir = join(vsHome, "..");
-    mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
-    const agents = new Map();
-    const mk = (id, role, over = {}) => {
-      const { labels: overLabels, ...rest } = over;
-      const a = {
-        id,
-        title: role === "lead" ? `★ ${id}` : id,
-        provider: "claude",
-        model: O55,
-        modeId: "auto",
-        cwd: HOOK_CWD,
-        status: "idle",
-        createdAt: "2026-12-22T00:00:00.000Z",
-        ...rest,
-        labels: { team: "vibesquad", lane: "vibesquad", role, ...(role === "lead" ? { ord: "3", profile: "Lead - Claude" } : {}), ...overLabels },
-      };
-      agents.set(id, a);
-      return a;
-    };
-    mk("buddy", "brainstorm");
-    let seq = 0;
-    const records = [];
-    const backend = {
-      async fetchAgents() { return { entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } }; },
-      async fetchAgent(id) { return { agent: agents.get(id) ?? null }; },
-      async updateAgent(id, { name, labels }) {
-        const a = agents.get(id);
-        if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
-      },
-      async sendAgentPrompt() {},
-      async deleteHeartbeat() {},
-      async createAgent(req) {
-        const { labels, prompt: _p, ...rest } = req;
-        // Real runner admission (runner-backend.mjs:1681) has no caller on performLeadHandoffHttp -> { kind: "owner" }.
-        const out = await spawn(rest.config, labels, req.env, CALLERS.owner);
-        const id = `succ-${++seq}`;
-        const a = {
-          id,
-          title: out.config.title ?? id,
-          provider: out.config.provider,
-          model: out.config.model,
-          modeId: out.config.modeId,
-          cwd: out.config.cwd ?? HOOK_CWD,
-          status: "running",
-          createdAt: new Date().toISOString(),
-          labels: { ...(out.labels ?? labels) },
-        };
-        agents.set(id, a);
-        records.push({ req, out, agent: a });
-        return a;
-      },
-    };
-    const handoff = (agentId, extra = {}) => performLeadHandoffHttp(
-      { agentId, trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true, ...extra },
-      dir,
-      { baseHome: vsHome },
-    );
-    await fn({ spawn, mk, agents, records, handoff, profilesPath, cappedProvidersPath });
-  }, hookOpts);
-}
-
-test("idea-3947 A: owner picked 5.6, capped handoff to GPT, handoff back -> 5.6", async () => {
-  const cappedProviders = {};
-  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff, cappedProvidersPath }) => {
-    mk("lead-1", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-owner": "1" } });
-    // Cap Claude -> handoff fails over to GPT (Codex), recording vs.failover-from: Lead - Claude.
-    cappedProviders.claude = { reason: "test cap" };
-    writeFileSync(cappedProvidersPath, JSON.stringify({ claude: { reason: "test cap" } }));
-    const toGpt = await handoff("lead-1");
-    const rec1 = records.at(-1);
-    assert.ok(toGpt.successorId, "toGpt.successorId");
-    assert.equal(rec1.req.config.provider, "codex", "capped handoff request provider");
-    assert.equal(rec1.out.config.provider, "codex", "capped handoff hook provider");
-    assert.equal(rec1.agent.labels["vs.failover-from"], "Lead - Claude");
-    // Lift cap -> handoff back returns to Lead - Claude on Opus 5.6.
-    delete cappedProviders.claude;
-    writeFileSync(cappedProvidersPath, JSON.stringify({}));
-    const back = await handoff(toGpt.successorId);
-    assert.equal(records.length, 2, "handoff back spawned a second successor");
-    assert.ok(back.successorId, "back.successorId");
-    const rec2 = records.at(-1);
-    assert.equal(`${rec2.req.config.provider}/${rec2.req.config.model}`, `claude/${O56}`, "handoff back request");
-    assert.equal(`${rec2.out.config.provider}/${rec2.out.config.model}`, `claude/${O56}`, "handoff back hook");
-  }, { cappedProviders });
-});
-
-test("idea-3947 B: automatic lead, then handoff naming 'lead' and one naming 'Lead - Claude' with owner mark -> 5.6", async () => {
-  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff }) => {
-    mk("lead-auto", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-auto": "1" } });
-    const rRole = await handoff("lead-auto", { profile: "lead" });
-    assert.ok(rRole.successorId, "rRole.successorId");
-    const recRole = records.at(-1);
-    assert.equal(`${recRole.req.config.provider}/${recRole.req.config.model}`, `claude/${O56}`, "handoff naming lead request");
-    assert.equal(`${recRole.out.config.provider}/${recRole.out.config.model}`, `claude/${O56}`, "handoff naming lead hook");
-    const rNamed = await handoff(rRole.successorId, { profile: "Lead - Claude" });
-    assert.equal(records.length, 2, "named handoff spawned a second successor");
-    assert.ok(rNamed.successorId, "rNamed.successorId");
-    const recNamed = records.at(-1);
-    assert.equal(recNamed.req.labels["vs.profile-owner"], "1", "named Lead - Claude carries owner mark");
-    assert.equal(`${recNamed.req.config.provider}/${recNamed.req.config.model}`, `claude/${O56}`, "handoff naming Lead - Claude request");
-    assert.equal(`${recNamed.out.config.provider}/${recNamed.out.config.model}`, `claude/${O56}`, "handoff naming Lead - Claude hook");
-  });
-});
-
-test("idea-3947 C: two handoffs in a row stay on 5.6", async () => {
-  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff }) => {
-    mk("lead-1", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-owner": "1" } });
-    const r1 = await handoff("lead-1");
-    assert.ok(r1.successorId, "r1.successorId");
-    const rec1 = records.at(-1);
-    assert.equal(`${rec1.req.config.provider}/${rec1.req.config.model}`, `claude/${O56}`, "first handoff request");
-    assert.equal(`${rec1.out.config.provider}/${rec1.out.config.model}`, `claude/${O56}`, "first handoff hook");
-    assert.equal(rec1.req.labels["vs.profile-owner"], "1");
-    const r2 = await handoff(r1.successorId);
-    assert.equal(records.length, 2, "second handoff spawned a second successor");
-    assert.ok(r2.successorId, "r2.successorId");
-    const rec2 = records.at(-1);
-    assert.equal(`${rec2.req.config.provider}/${rec2.req.config.model}`, `claude/${O56}`, "second handoff request");
-    assert.equal(`${rec2.out.config.provider}/${rec2.out.config.model}`, `claude/${O56}`, "second handoff hook");
-  });
-});
-
-test("idea-3947 D: owner launch with explicit Opus 5.5 model still launches on 5.5", async () => {
-  await withHook(USER_PROFILES, async ({ spawn }) => {
-    // Route override on Lead - Claude (normal and tierA-security) and role route 'lead'.
-    for (const profile of ["Lead - Claude", "lead"]) {
-      for (const stakes of ["normal", "tierA-security"]) {
-        const out = await spawn({}, { profile, role: "lead", stakes, "vs.route-override": `provider=claude model=${O55}` }, undefined, CALLERS.owner);
-        assert.equal(landedOn(out), `claude/${O55}`, `owner override ${profile} ${stakes}`);
-      }
-    }
-  });
-});
-
-test("idea-3947 E: owner-marked Lead - Sonnet, custom profile, and legacy Codex/Gemini rows resolve the same as on master", async () => {
-  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
-  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" };
-  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "high" };
-  const profiles = [
-    ...USER_PROFILES.filter((p) => !["Lead - Codex", "Lead - Gemini"].includes(p.name)),
-    SONNET_LEAD,
-    customClaude,
-    legacyCodex,
-    legacyGemini,
-  ];
-  await withHandoffHost(profiles, async ({ mk, records, handoff, spawn }) => {
-    const cases = [
-      // [profile, provider, handoffRequestModel, hookModel] — legacy Lead - Gemini stays hydrogen in handoff request,
-      // and matches master's leadHydrogenGuard -> neon through the hook.
-      ["Lead - Sonnet", "claude", "claude-sonnet-5-5", "claude-sonnet-5-5"],
-      ["Lead - Custom", "claude", O55, O55],
-      ["Lead - Codex", "codex", "gpt-6.3-astra", "gpt-6.3-astra"],
-      ["Lead - Gemini", "antigravity-cli", "gemini-4-hydrogen-medium", "gemini-4-neon"],
-    ];
-    for (const [profileName, provider, reqModel, hookModel] of cases) {
-      const id = `old-${profileName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-      mk(id, "lead", { provider, model: reqModel, labels: { profile: profileName, "vs.profile-owner": "1" } });
-      await handoff(id);
-      const rec = records.at(-1);
-      assert.equal(`${rec.req.config.provider}/${rec.req.config.model}`, `${provider}/${reqModel}`, `${profileName} handoff request`);
-      assert.equal(`${rec.out.config.provider}/${rec.out.config.model}`, `${provider}/${hookModel}`, `${profileName} handoff hook`);
-      const direct = await spawn({ provider }, { profile: profileName, role: "lead", "vs.profile-owner": "1" }, undefined, CALLERS.owner);
-      assert.equal(landedOn(direct), `${provider}/${hookModel}`, `${profileName} direct hook`);
-    }
-  });
-});
-
-test("idea-3947 M1: owner-marked Lead - Sonnet, custom Claude row, and Lead - Claude with customised mode stay on base at Tier A and normal", async () => {
-  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
-  const customModeStock = { name: "Lead - Claude", role: "lead", provider: "claude", model: O55, modeId: "plan", thinkingOptionId: "medium" };
-  const cases = [
-    ["Lead - Sonnet", [...USER_PROFILES, SONNET_LEAD], "claude-sonnet-5-5"],
-    ["Lead - Custom", [...USER_PROFILES, customClaude], O55],
-    ["Lead - Claude (custom mode)", [customModeStock, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], O55, "Lead - Claude"],
-  ];
-  for (const [label, profiles, normalModel, profileName = label] of cases) {
-    await withHook(profiles, async ({ spawn }) => {
-      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-        const want = stakes === "normal" ? normalModel : O55;
-        const out = await spawn({ provider: "claude" }, { profile: profileName, role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
-        assert.equal(landedOn(out), `claude/${want}`, `${label} ${stakes}`);
-      }
-    });
-  }
-  // Sanity: bare owner-marked stock Lead - Claude stays on 5.5 (same as 0dbdd0bab); coordinator handoff with
-  // vs.handoff-from + vs.profile-derived=model lifts to 5.6 at normal and both Tier A stakes.
-  await withHook(USER_PROFILES, async ({ spawn }) => {
-    for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-      const bare = await spawn({ provider: "claude" }, { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
-      assert.equal(landedOn(bare), `claude/${O55}`, `bare stock Lead - Claude ${stakes}`);
-      const handoff = await spawn(
-        { provider: "claude", model: O56 },
-        { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1", "vs.handoff-from": "lead-1", "vs.profile-derived": "model" },
-        undefined,
-        CALLERS.owner,
-      );
-      assert.equal(landedOn(handoff), `claude/${O56}`, `handoff-lifted stock Lead - Claude ${stakes}`);
-    }
-  });
-});
-
-async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {}, oldLead = {}, onAdmission } = {}, fn) {
-  resetLeadHandoffState();
-  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r3-"));
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r9-"));
   const vsHome = join(dir, ".vibesquad");
   mkdirSync(vsHome, { recursive: true });
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
@@ -783,7 +574,7 @@ async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
   const profilesPath = join(vsHome, "profiles.json");
   const cappedProvidersPath = join(vsHome, "capped-providers.json");
-  writeFileSync(profilesPath, JSON.stringify({ profiles }));
+  writeFileSync(profilesPath, JSON.stringify({ profiles, ...(providers ? { providers } : {}) }));
   writeFileSync(cappedProvidersPath, JSON.stringify(cappedProviders));
   const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
   Object.assign(process.env, {
@@ -800,7 +591,7 @@ async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {
     const { labels: oldLabels = {}, ...oldRest } = oldLead;
     const agents = new Map([
       ["lead-1", {
-        id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD,
+        id: "lead-1", title: "★ lead-1", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
         status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
         ...oldRest,
         labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1", ...oldLabels },
@@ -852,359 +643,20 @@ async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {
     backend.sendAgentPrompt = async () => {};
     backend.deleteHeartbeat = async () => {};
     backend.hookHost = async () => ({
-      async before(name, ctx) {
+      async before(_name, ctx) {
         now += 10;
         seenLabels.push({ ...(ctx.request?.labels ?? {}) });
-        if (onAdmission) onAdmission({ ctx, profilesPath, index: seenLabels.length - 1 });
+        if (onAdmission) onAdmission({ ctx, profilesPath, cappedProvidersPath, cappedProviders, index: seenLabels.length - 1 });
         return before(ctx);
       },
     });
-    const handoff = () => performLeadHandoffHttp(
-      { agentId: "lead-1", trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true },
-      dir,
-      { baseHome: vsHome },
-    );
-    const tokenWatchHandoff = async (agentId = "lead-1") => {
-      const listeners = new Set();
-      backend.subscribeEvents = (l) => { listeners.add(l); return () => listeners.delete(l); };
-      backend.listAgents = async () => [...agents.values()];
-      const watcher = startTokenWatcher({
-        runner: backend, rootDir: dir, baseHome: vsHome, profilesPath,
-        isAsleep: () => false,
-        hardCapCompactWaitMs: 0,
-      });
-      try {
-        const origEval = watcher.coordinator.evaluateLead.bind(watcher.coordinator);
-        let evalPromise;
-        watcher.coordinator.evaluateLead = (...args) => (evalPromise = origEval(...args));
-        const a = agents.get(agentId);
-        a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1, inputTokens: LEAD_HARD_CAP_DEFAULT + 1 };
-        const ev = { kind: "agent", agent: { ...a, labels: { ...a.labels } } };
-        for (const l of listeners) l(ev);
-        assert.ok(evalPromise, "token watcher invoked evaluateLead");
-        return await evalPromise;
-      } finally {
-        watcher.stop();
-      }
-    };
-    await fn({ handoff, tokenWatchHandoff, backend, posted, seenLabels, profilesPath, agents });
-  } finally {
-    stop();
-    clearModelProbeCache();
-    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-function runM2ModeChange(mode) {
-  let mutateOnAdmission = true;
-  return withRunnerHandoff({
-    onAdmission({ profilesPath }) {
-      if (mutateOnAdmission) {
-        mutateOnAdmission = false;
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-      }
-    },
-  }, async ({ handoff, backend, posted, seenLabels, profilesPath }) => {
-    const res = await handoff();
-    assert.ok(res.successorId, `${mode}: successor created`);
-    assert.equal(posted.length, 1, `${mode}: one runner POST /agents`);
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${mode}: mode change restores 5.5`);
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model", `${mode}: handoff marks generated model profile-derived`);
-
-    // Direct explicit 5.5 pick (even while 5.6 is active) stays unmarked and launches 5.5.
-    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
-    await backend.createAgent({
-      config: { provider: "claude", model: O55, cwd: HOOK_CWD, title: "★ explicit-55" },
-      initialPrompt: "hi",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", profile: "Lead - Claude", "vs.route-override": `provider=claude model=${O55}` },
-    });
-    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, `${mode}: explicit 5.5 pick launches 5.5`);
-    assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 pick is never marked profile-derived`);
-    assert.equal(posted[1].meta?.labels?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 POST never marked profile-derived`);
-  });
-}
-
-test("idea-3947 M2 (manual-only): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("manual-only"));
-test("idea-3947 M2 (off): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("off"));
-
-test("idea-3947 r3 M1 (codex failover): effort-edited legacy Lead - Codex is not marked profile-derived and launches Sol", async () => {
-  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "low" };
-  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Codex"), legacyCodex];
-  await withRunnerHandoff({
-    profiles,
-    cappedProviders: { claude: { reason: "test cap" } },
-  }, async ({ handoff, posted, seenLabels }) => {
-    const res = await handoff();
-    assert.ok(res.successorId, "successor created");
-    assert.equal(posted.length, 1, "one runner POST /agents");
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "codex failover must not mark model profile-derived");
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol", "codex failover launches Sol");
-  });
-});
-
-test("idea-3947 r3 M1 (gemini failover): effort-edited legacy Lead - Gemini is not marked profile-derived and launches Neon", async () => {
-  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "low" };
-  const profiles = [...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini"), legacyGemini];
-  await withRunnerHandoff({
-    profiles,
-    cappedProviders: { claude: { reason: "test cap" }, codex: { reason: "test cap" } },
-  }, async ({ handoff, posted, seenLabels }) => {
-    const res = await handoff();
-    assert.ok(res.successorId, "successor created");
-    assert.equal(posted.length, 1, "one runner POST /agents");
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "gemini failover must not mark model profile-derived");
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, "antigravity-cli/gemini-4-neon", "gemini failover launches Neon");
-  });
-});
-
-// ---- idea-3947 round 4 ----
-function runTokenWatchMode(mode) {
-  let mutateOnAdmission = mode !== "active";
-  return withRunnerHandoff({
-    onAdmission({ profilesPath }) {
-      if (mutateOnAdmission) {
-        mutateOnAdmission = false;
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-      }
-    },
-  }, async ({ tokenWatchHandoff, posted, seenLabels }) => {
-    await tokenWatchHandoff();
-    assert.equal(posted.length, 1, `${mode}: one runner POST /agents`);
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model", `${mode}: token-watch handoff marks lifted model profile-derived`);
-    const want = mode === "active" ? O56 : O55;
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${want}`, `${mode}: token-watch hard-cap handoff launches ${want}`);
-  });
-}
-
-test("idea-3947 r4 M1 (token-watch active): hard-cap handoff marks vs.profile-derived and launches 5.6", () => runTokenWatchMode("active"));
-test("idea-3947 r4 M1 (token-watch manual-only): mode change before admission launches 5.5", () => runTokenWatchMode("manual-only"));
-test("idea-3947 r4 M1 (token-watch off): mode change before admission launches 5.5", () => runTokenWatchMode("off"));
-
-test("idea-3947 r4 M2: owner-marked request with explicit config.model=claude-opus-5-5 keeps 5.5 (saved and pack, normal and Tier A)", async () => {
-  for (const [setTag, profiles] of Object.entries(PROFILE_SETS)) {
-    await withHook(profiles, async ({ spawn }) => {
-      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-        const out = await spawn(
-          { provider: "claude", model: O55 },
-          { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" },
-          undefined,
-          CALLERS.owner,
-        );
-        assert.equal(landedOn(out), `claude/${O55}`, `${setTag} ${stakes}`);
-      }
-    });
-  }
-});
-
-test("idea-3947 r4 M3: owner-marked Resume Overlord (skyZonesLogic shape) keeps 5.5 (same as 0dbdd0bab)", async () => {
-  for (const [setTag, profiles] of Object.entries(PROFILE_SETS)) {
-    await withHook(profiles, async ({ spawn }) => {
-      const resumeView = hubView([closedOverlord({
-        team: "vibesquad", lane: "vibesquad", lead: "vibesquad", role: "lead",
-        profile: "Lead - Claude", "vs.profile-owner": "1",
-      }, "claude")]);
-      const resumed = await overlordLaunch(spawn, resumeView, profiles);
-      assert.equal(resumed.labels?.["vs.profile-owner"], "1", `${setTag} keeps owner mark`);
-      assert.equal(resumed.labels?.["vs.profile-derived"], "model", `${setTag} skyZonesLogic derived label`);
-      assert.equal(resumed.labels?.["vs.handoff-from"], undefined, `${setTag} no handoff-from`);
-      assert.equal(landedOn(resumed), `claude/${O55}`, `${setTag} owner-marked Resume Overlord`);
-    });
-  }
-});
-
-test("idea-3947 r4: lifted lead handing off to Codex carries no vs.profile-derived marker (failover and explicit)", async () => {
-  // Via cap failover from a lifted lead carrying vs.profile-derived: model.
-  await withRunnerHandoff({
-    oldLead: { model: O56, labels: { "vs.profile-derived": "model" } },
-    cappedProviders: { claude: { reason: "test cap" } },
-  }, async ({ handoff, posted, seenLabels }) => {
-    const res = await handoff();
-    assert.ok(res.successorId, "failover successor created");
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "failover to Codex drops vs.profile-derived");
-    assert.equal(posted[0].meta?.labels?.["vs.profile-derived"], undefined, "failover POST has no vs.profile-derived");
-  });
-  // Via explicit profile: Lead - Codex from a lifted lead carrying vs.profile-derived: model.
-  await withRunnerHandoff({
-    oldLead: { model: O56, labels: { "vs.profile-derived": "model" } },
-  }, async ({ backend, profilesPath, cappedProvidersPath, posted, seenLabels }) => {
-    const vsHome = join(profilesPath, "..");
-    const dir = join(vsHome, "..");
-    const res = await performLeadHandoffHttp(
-      { agentId: "lead-1", trigger: "buddy", callerId: "buddy", profile: "Lead - Codex", agentClient: backend, profilesPath, cappedProvidersPath, force: true },
-      dir,
-      { baseHome: vsHome },
-    );
-    assert.ok(res.successorId, "explicit Codex successor created");
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "explicit Codex handoff drops vs.profile-derived");
-    assert.equal(posted[0].meta?.labels?.["vs.profile-derived"], undefined, "explicit Codex POST has no vs.profile-derived");
-  });
-});
-
-// ---- idea-3947 round 5 ----
-async function withRaceHandoff({ profiles = USER_PROFILES, profilesFile, stakesLadder, oldLead = {}, onReviewCaller, onRefusal } = {}, fn) {
-  resetLeadHandoffState();
-  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r5-"));
-  const vsHome = join(dir, ".vibesquad");
-  mkdirSync(vsHome, { recursive: true });
-  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
-  const teamsFile = join(vsHome, "teams.json");
-  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
-  const profilesPath = join(vsHome, "profiles.json");
-  const cappedProvidersPath = join(vsHome, "capped-providers.json");
-  writeFileSync(profilesPath, JSON.stringify(profilesFile ?? { profiles }));
-  writeFileSync(cappedProvidersPath, JSON.stringify({}));
-  if (stakesLadder) writeFileSync(join(vsHome, "stakes-ladder.json"), JSON.stringify(stakesLadder));
-  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, {
-    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
-    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: cappedProvidersPath,
-  });
-  let now = 0;
-  let reserveCalls = 0;
-  const rawSlots = createDispatchSlots({ clock: () => now, ttlMs: 1 });
-  const dispatchSlots = Object.assign(Object.create(rawSlots), rawSlots, {
-    reserve: async (...args) => { reserveCalls++; return rawSlots.reserve(...args); },
-  });
-  let before;
-  const stop = createPlugin({
-    dispatchSlots, startWatcher: false, cappedProviders: {},
-    setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
-  })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
-  let pluginHost = null;
-  try {
-    const { labels: oldLabels = {}, ...oldRest } = oldLead;
-    const agents = new Map([
-      ["lead-1", {
-        id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD,
-        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
-        ...oldRest,
-        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1", ...oldLabels },
-      }],
-      ["buddy", {
-        id: "buddy", title: "buddy", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
-        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
-        labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
-      }],
-    ]);
-    const posted = [];
-    const seenLabels = [];
-    const attempts = [];
-    const rc = {
-      vs: vsHome,
-      home: join(vsHome, "runner"),
-      requireRunning: async () => {},
-      async request(method, path, body) {
-        if (method === "POST" && path === "/agents") {
-          posted.push(body);
-          const a = {
-            ...toAgent({ id: `succ-${posted.length}`, provider: body.provider, model: body.model, cwd: body.cwd, status: "running", meta: body.meta }),
-            modeId: body.meta?.permissionMode ?? body.meta?.acpMode,
-            createdAt: new Date().toISOString(),
-          };
-          agents.set(a.id, a);
-          return { id: a.id, agent: a };
-        }
-        if (method === "POST" && /^\/agents\/[^/]+\/labels-if$/.test(path)) {
-          const id = path.split("/")[2];
-          const a = agents.get(id);
-          if (!a) return { applied: false };
-          for (const [k, allowed] of Object.entries(body.ifLabels ?? {})) {
-            if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
-          }
-          a.labels = { ...a.labels, ...(body.labels ?? {}) };
-          return { applied: true };
-        }
-        throw new Error(`unexpected runner request: ${method} ${path}`);
-      },
-      stream: () => ({ close() {} }),
-    };
-    const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "", whosHere: async () => {} });
-    backend.fetchAgents = async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } });
-    backend.listAgents = async () => [...agents.values()];
-    backend.fetchAgent = async (id) => ({ agent: agents.get(id) ?? null });
-    backend.getAgent = async (id) => agents.get(id) ?? null;
-    backend.updateAgent = async (id, { name, labels }) => {
-      const a = agents.get(id);
-      if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
-    };
-    backend.sendAgentPrompt = async () => {};
-    backend.deleteHeartbeat = async () => {};
-    backend.subscribeEvents = () => () => {};
-    let reviewCallerCalls = 0;
-    backend.hookHost = async () => ({
-      async before(name, ctx) {
-        now += 10;
-        const idx = attempts.length;
-        seenLabels.push({ ...(ctx.request?.labels ?? {}) });
-        const wrappedCtx = {
-          ...ctx,
-          reviewCaller: async () => {
-            reviewCallerCalls++;
-            if (onReviewCaller) onReviewCaller({ profilesPath, call: reviewCallerCalls, attempt: idx, ctx });
-            return ctx.reviewCaller ? ctx.reviewCaller() : { kind: "owner" };
-          },
-        };
-        try {
-          const out = await before(wrappedCtx);
-          attempts.push({ ok: true, model: out?.config?.model });
-          return out;
-        } catch (err) {
-          attempts.push({ ok: false, code: err?.code, spawnRefused: err?.spawnRefused, refusedTarget: err?.refusedTarget, message: err?.message });
-          if (onRefusal) onRefusal({ profilesPath, attempt: idx, err });
-          throw err;
-        }
-      },
-    });
-    const httpHandoff = (extra = {}) => performLeadHandoffHttp(
+    const handoff = (extra = {}) => performLeadHandoffHttp(
       { agentId: "lead-1", trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true, ...extra },
       dir,
       { baseHome: vsHome },
     );
-    const tokenWatchHandoff = async () => {
-      const listeners = new Set();
-      backend.subscribeEvents = (l) => { listeners.add(l); return () => listeners.delete(l); };
-      const watcher = startTokenWatcher({
-        runner: backend, rootDir: dir, baseHome: vsHome, profilesPath,
-        isAsleep: () => false, hardCapCompactWaitMs: 0,
-      });
-      try {
-        const origEval = watcher.coordinator.evaluateLead.bind(watcher.coordinator);
-        let evalPromise;
-        watcher.coordinator.evaluateLead = (...args) => (evalPromise = origEval(...args));
-        const a = agents.get("lead-1");
-        a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1, inputTokens: LEAD_HARD_CAP_DEFAULT + 1 };
-        for (const l of listeners) l({ kind: "agent", agent: { ...a, labels: { ...a.labels } } });
-        assert.ok(evalPromise, "token watcher invoked evaluateLead");
-        return await evalPromise;
-      } finally {
-        watcher.stop();
-      }
-    };
-    const pluginHostHandoff = async (opts = {}) => {
-      pluginHost = await createRunnerHookHost(backend, {
-        startWatcher: false,
-        deps: {
-          dispatchSlots, cappedProviders: {},
-          setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
-        },
-      });
-      const old = agents.get("lead-1");
-      return await pluginHost.dispose.handoffCoordinator.triggerSelfHandoff(old, {
-        trigger: "buddy", callerId: "buddy", force: true, ...opts,
-      });
-    };
-    const readMetricRows = () => {
-      const file = join(vsHome, "teams", "vibesquad", "log.jsonl");
-      if (!existsSync(file)) return [];
-      return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric");
-    };
-    await fn({
-      httpHandoff, tokenWatchHandoff, pluginHostHandoff, backend, posted, seenLabels, attempts,
-      profilesPath, agents, vsHome, dir, getReserveCalls: () => reserveCalls, dispatchSlots, readMetricRows,
-    });
+    await fn({ handoff, posted, seenLabels, profilesPath, cappedProvidersPath, cappedProviders, agents });
   } finally {
-    pluginHost?.dispose?.();
     stop();
     clearModelProbeCache();
     for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
@@ -1212,372 +664,215 @@ async function withRaceHandoff({ profiles = USER_PROFILES, profilesFile, stakesL
   }
 }
 
-for (const adapter of ["http", "token-watch", "plugin-host"]) {
-  for (const mode of ["manual-only", "off"]) {
-    test(`idea-3947 r5 M1 (${adapter}, ${mode}): race between admission and final mode check retries once and launches 5.5`, async () => {
-      let flipped = false;
-      await withRaceHandoff({
-        onReviewCaller({ profilesPath, call }) {
-          if (!flipped && call === 2) {
-            flipped = true;
-            writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-          }
-        },
-      }, async ({ httpHandoff, tokenWatchHandoff, pluginHostHandoff, posted, seenLabels, attempts, agents, getReserveCalls, readMetricRows }) => {
-        if (adapter === "http") {
-          const res = await httpHandoff();
-          assert.ok(res.successorId, `${adapter}/${mode}: successor created`);
-        } else if (adapter === "token-watch") {
-          await tokenWatchHandoff();
-        } else {
-          const res = await pluginHostHandoff();
-          assert.ok(res.successorId, `${adapter}/${mode}: successor created`);
-        }
-        assert.equal(attempts.length, 2, `${adapter}/${mode}: first attempt refused, second admitted`);
-        assert.equal(attempts[0].ok, false);
-        assert.equal(attempts[0].code, "MODEL_DISABLED");
-        assert.equal(attempts[0].spawnRefused, true);
-        assert.equal(attempts[0].refusedTarget, `claude/${O56}`);
-        assert.equal(attempts[1].ok, true);
-        assert.equal(posted.length, 1, `${adapter}/${mode}: exactly one runner POST /agents`);
-        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${adapter}/${mode}: successor runs 5.5`);
-        assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
-        assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined);
-        const succs = [...agents.values()].filter((a) => a.id.startsWith("succ-"));
-        assert.equal(succs.length, 1, `${adapter}/${mode}: exactly one successor agent`);
-        assert.equal(getReserveCalls(), 1, `${adapter}/${mode}: exactly one dispatch-slot lease reserved`);
-        const metrics = readMetricRows().map((m) => m.text);
-        const routeRows = metrics.filter((t) => t.startsWith("route: "));
-        const piRows = metrics.filter((t) => t.startsWith("prompt-injection "));
-        assert.ok(routeRows.length >= 1 && routeRows.length <= 2, `${adapter}/${mode}: expected 1-2 route metric rows (refused 5.6 + launched 5.5), got ${JSON.stringify(routeRows)}`);
-        assert.match(routeRows.at(-1), new RegExp(`\\bmodel=${O55}\\b`), `${adapter}/${mode}: final route metric records 5.5`);
-        if (routeRows.length === 2) assert.match(routeRows[0], new RegExp(`\\bmodel=${O56}\\b`), `${adapter}/${mode}: refused attempt route metric records 5.6`);
-        assert.ok(piRows.length >= 1 && piRows.length <= 2, `${adapter}/${mode}: expected 1-2 prompt-injection metric rows (refused + launched), got ${JSON.stringify(piRows)}`);
-      });
-    });
-  }
-}
-
-test("idea-3947 r8 M2 (HTTP spawnViaVsServer): MODEL_DISABLED refusal preserves code and refusedTarget across /__vibesquad/runner/spawn", async () => {
-  const err = Object.assign(new Error('refused lead spawn: "claude/claude-opus-5-6" is off'), {
-    spawnRefused: true, reason: "model-disabled", code: "MODEL_DISABLED", refusedTarget: `claude/${O56}`,
-  });
-  const backend = { createAgent: async () => { throw err; } };
-  await assert.rejects(
-    () => spawnViaVsServer(
-      { config: { provider: "claude", model: O56, cwd: HOOK_CWD }, labels: { role: "lead" } },
-      { id: "rn-a", token: "t" },
-      {
-        env: { VIBESQUAD_PORT: "4999" },
-        fetchImpl: async (_url, req) => {
-          let code = 200;
-          let json = null;
-          await handleRunnerApi(
-            { url: "/__vibesquad/runner/spawn", method: req.method, on() {} },
-            {},
-            { readBody: async () => JSON.parse(req.body), sendJson: (_r, c, j) => { code = c; json = j; }, backend },
-          );
-          return new Response(JSON.stringify(json), { status: code, headers: { "content-type": "application/json" } });
-        },
-      },
-    ),
-    (e) => e.code === "MODEL_DISABLED" && e.refusedTarget === `claude/${O56}` && e.spawnRefused === undefined,
-  );
-});
-
-for (const mode of ["manual-only", "off"]) {
-  test(`idea-3947 r5 M2 (lead alias, ${mode}, before admission): unmarked, returns MODEL_DISABLED, zero successors`, async () => {
-    let mutated = false;
-    await withRunnerHandoff({
-      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
-      onAdmission({ profilesPath }) {
-        if (!mutated) {
-          mutated = true;
-          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-        }
-      },
-    }, async ({ handoff, posted, seenLabels }) => {
-      await assert.rejects(() => handoff(), (e) => e.code === "MODEL_DISABLED");
-      assert.equal(seenLabels.length, 1, `lead alias ${mode} before admission: no retry`);
-      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, `lead alias ${mode} must stay unmarked`);
-      assert.equal(posted.length, 0, `lead alias ${mode} before admission: zero successors`);
-    });
-  });
-
-  test(`idea-3947 r5 M2 (lead alias, ${mode}, race before final check): unmarked, returns MODEL_DISABLED, zero successors`, async () => {
-    let flipped = false;
-    await withRaceHandoff({
-      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
-      onReviewCaller({ profilesPath, call }) {
-        if (!flipped && call === 2) {
-          flipped = true;
-          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-        }
-      },
-    }, async ({ httpHandoff, posted, seenLabels, attempts, agents }) => {
-      await assert.rejects(() => httpHandoff(), (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true);
-      assert.equal(seenLabels.length, 1, `lead alias ${mode} race: no retry`);
-      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, `lead alias ${mode} race: must stay unmarked`);
-      assert.equal(attempts.length, 1);
-      assert.equal(attempts[0].code, "MODEL_DISABLED");
-      assert.equal(posted.length, 0);
-      assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
-    });
-  });
-}
-
-test("idea-3947 r5 M1 (retry bounds): second refusal, other code, and unmarked handoffs are never retried", async () => {
-  const mkCoord = (vsHome, dir, profilesPath, createAgent, extraProfiles = []) => {
-    const oldLead = {
-      id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD, status: "idle",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1" },
-    };
-    const coord = createLeadHandoffCoordinator({
-      rootDir: dir, baseHome: vsHome, profilesPath, cappedProviders: {},
-      listAgents: async () => [oldLead], getAgent: async (id) => (id === "lead-1" ? oldLead : null),
-      setLabels: async () => {}, sendMessage: async () => {}, deleteHeartbeat: async () => {},
-      createAgent,
-    });
-    return { coord, oldLead };
-  };
-  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r5-bounds-"));
-  const vsHome = join(dir, ".vibesquad");
-  mkdirSync(vsHome, { recursive: true });
-  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
-  const teamsFile = join(vsHome, "teams.json");
-  const profilesPath = join(vsHome, "profiles.json");
-  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
-  writeFileSync(profilesPath, JSON.stringify({ profiles: [...USER_PROFILES, SONNET_LEAD] }));
-  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, {
-    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
-    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json"),
-  });
-  try {
-    // 1. Second MODEL_DISABLED refusal is NOT retried again (2 calls total).
-    let n1 = 0;
-    const c1 = mkCoord(vsHome, dir, profilesPath, async () => {
-      n1++;
-      throw Object.assign(new Error("disabled"), { spawnRefused: true, code: "MODEL_DISABLED", refusedTarget: `claude/${O56}` });
-    });
-    await assert.rejects(() => c1.coord.triggerSelfHandoff(c1.oldLead, { trigger: "buddy", force: true }), (e) => e.code === "MODEL_DISABLED");
-    assert.equal(n1, 2, "exactly one retry on repeated MODEL_DISABLED");
-
-    // 1b. MODEL_DISABLED for 5.5 or with no refusedTarget is NOT retried (1 call total).
-    for (const [label, extra] of [["5.5", { refusedTarget: `claude/${O55}` }], ["missing-target", {}]]) {
-      let n = 0;
-      const c = mkCoord(vsHome, dir, profilesPath, async () => {
-        n++;
-        throw Object.assign(new Error("disabled"), { spawnRefused: true, code: "MODEL_DISABLED", ...extra });
-      });
-      await assert.rejects(() => c.coord.triggerSelfHandoff(c.oldLead, { trigger: "buddy", force: true }), (e) => e.code === "MODEL_DISABLED");
-      assert.equal(n, 1, `${label}: MODEL_DISABLED must not retry`);
-    }
-
-    // 2. Refusal with another code is NOT retried (1 call total).
-    let n2 = 0;
-    const c2 = mkCoord(vsHome, dir, profilesPath, async () => {
-      n2++;
-      throw Object.assign(new Error("provider off"), { spawnRefused: true, code: "PROVIDER_DISABLED" });
-    });
-    await assert.rejects(() => c2.coord.triggerSelfHandoff(c2.oldLead, { trigger: "buddy", force: true }), (e) => e.code === "PROVIDER_DISABLED");
-    assert.equal(n2, 1, "no retry on non-MODEL_DISABLED code");
-
-    // 3. Unmarked handoffs (Codex, Gemini, explicit Lead - Sonnet / 5.5) are NOT retried (1 call each).
-    for (const [label, profileName] of [["Codex", "Lead - Codex"], ["Gemini", "Lead - Gemini"], ["Sonnet", "Lead - Sonnet"]]) {
-      let n = 0;
-      const c = mkCoord(vsHome, dir, profilesPath, async (payload) => {
-        n++;
-        assert.equal(payload.labels?.["vs.profile-derived"], undefined, `${label} must stay unmarked`);
-        throw Object.assign(new Error("disabled"), { spawnRefused: true, code: "MODEL_DISABLED" });
-      });
-      await assert.rejects(() => c.coord.triggerSelfHandoff(c.oldLead, { trigger: "buddy", force: true, profile: profileName }), (e) => e.code === "MODEL_DISABLED");
-      assert.equal(n, 1, `${label}: unmarked handoff must not retry`);
-    }
-  } finally {
-    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// ---- idea-3947 round 6 ----
-for (const mode of ["manual-only", "off"]) {
-  test(`idea-3947 r6 M1 (lead alias, custom v2 role in plan mode, ${mode}): unmarked, returns MODEL_DISABLED, zero successors`, async () => {
-    const baseRoles = buildRolesFromProfiles(USER_PROFILES).roles;
-    const customV2 = {
-      schemaVersion: 2,
-      profiles: USER_PROFILES,
-      roles: {
-        ...baseRoles,
-        lead: {
-          ...baseRoles.lead,
-          modes: {
-            ...baseRoles.lead.modes,
-            claude: { ...baseRoles.lead.modes.claude, modeId: "plan" },
-          },
-        },
-      },
-    };
-    let flipped = false;
-    await withRaceHandoff({
-      profilesFile: customV2,
-      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
-      onReviewCaller({ profilesPath, call }) {
-        if (!flipped && call === 2) {
-          flipped = true;
-          writeFileSync(profilesPath, JSON.stringify({ ...customV2, providers: { modelModes: { [O56]: mode } } }));
-        }
-      },
-    }, async ({ httpHandoff, posted, seenLabels, attempts, agents }) => {
-      await assert.rejects(() => httpHandoff(), (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true);
-      assert.equal(seenLabels.length, 1, "no retry for custom v2 role");
-      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "custom v2 role must not be marked profile-derived");
-      assert.equal(attempts.length, 1);
-      assert.equal(attempts[0].code, "MODEL_DISABLED");
-      assert.equal(posted.length, 0);
-      assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
-    });
-  });
-
-  test(`idea-3947 r6 M1 (lead alias, explicit 5.6 tier model, ${mode}): unmarked, returns MODEL_DISABLED, zero successors`, async () => {
-    const stakesLadder = { claude: { top: { model: O56 } } };
-    let flipped = false;
-    await withRaceHandoff({
-      stakesLadder,
-      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
-      onReviewCaller({ profilesPath, call }) {
-        if (!flipped && call === 2) {
-          flipped = true;
-          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
-        }
-      },
-    }, async ({ httpHandoff, posted, seenLabels, attempts, agents }) => {
-      await assert.rejects(() => httpHandoff(), (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true);
-      assert.equal(seenLabels.length, 1, "no retry for explicit 5.6 tier model");
-      assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "explicit 5.6 tier model must not be marked profile-derived");
-      assert.equal(attempts.length, 1);
-      assert.equal(attempts[0].code, "MODEL_DISABLED");
-      assert.equal(posted.length, 0);
-      assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
-    });
-  });
-}
-
-// ---- idea-3947 round 8 ----
-test("idea-3947 r8 M1: explicit vs.route-override for Opus 5.5 keeps 5.5 across two handoffs; without it both launch 5.6", async () => {
-  // With explicit 5.5 route-override label: both consecutive handoffs launch 5.5 and preserve the label.
-  await withRaceHandoff({
-    oldLead: { model: O55, labels: { "vs.route-override": `provider=claude model=${O55}` } },
-  }, async ({ httpHandoff, posted, seenLabels }) => {
-    const r1 = await httpHandoff({ agentId: "lead-1" });
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, "first handoff keeps picked 5.5");
-    assert.equal(seenLabels[0]?.["vs.route-override"], `provider=claude model=${O55}`);
+test("idea-3947 r9: bug-stuck stock Lead - Claude (vs.profile-owner=1, no pick) launches 5.6 across two handoffs", async () => {
+  await withRunnerHandoff({}, async ({ handoff, posted, seenLabels }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    assert.ok(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+    assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
+    assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(seenLabels[0]?.["vs.route-override"], undefined);
     assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined);
-    const r2 = await httpHandoff({ agentId: r1.successorId });
+    const r2 = await handoff({ agentId: r1.successorId });
     assert.ok(r2.successorId);
-    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, "second handoff keeps picked 5.5");
-    assert.equal(seenLabels[1]?.["vs.route-override"], `provider=claude model=${O55}`);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O56}`);
+    assert.equal(seenLabels[1]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[1]?.["vs.profile-owner"], undefined);
+    assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], undefined);
+    assert.equal(seenLabels[1]?.["vs.route-override"], undefined);
     assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined);
   });
+});
 
-  // Model-only vs.route-override also keeps 5.5 across two handoffs.
-  await withRaceHandoff({
-    oldLead: { model: O55, labels: { "vs.route-override": `model=${O55}` } },
-  }, async ({ httpHandoff, posted, seenLabels }) => {
-    const r1 = await httpHandoff({ agentId: "lead-1" });
-    const r2 = await httpHandoff({ agentId: r1.successorId });
-    assert.ok(r2.successorId);
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
-    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`);
-    assert.equal(seenLabels[1]?.["vs.route-override"], `model=${O55}`);
-  });
+test("idea-3947 r9: picked 5.5 launches 5.5 across two handoffs via vs.lead-model-pick without carrying vs.route-override", async () => {
+  for (const [tag, override] of [["provider+model", `provider=claude model=${O55}`], ["model-only", `model=${O55}`]]) {
+    await withRunnerHandoff({
+      oldLead: { model: O55, labels: { "vs.route-override": override } },
+    }, async ({ handoff, posted, seenLabels, agents }) => {
+      const r1 = await handoff({ agentId: "lead-1" });
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${tag}: first handoff`);
+      assert.equal(seenLabels[0]?.["vs.profile-owner"], "1", `${tag}: owner mark kept`);
+      assert.equal(seenLabels[0]?.["vs.profile-auto"], undefined, `${tag}: not auto`);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], O55, `${tag}: pick carried as note`);
+      assert.equal(seenLabels[0]?.["vs.route-override"], undefined, `${tag}: never carries vs.route-override`);
+      assert.equal(posted[0].meta?.labels?.[LEAD_MODEL_PICK_LABEL], O55, `${tag}: runner keeps pick label`);
+      assert.equal(agents.get(r1.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], O55, `${tag}: successor retains pick label`);
 
-  // Same lead without vs.route-override: both consecutive handoffs launch 5.6.
-  await withRaceHandoff({
-    oldLead: { model: O55 },
-  }, async ({ httpHandoff, posted, seenLabels }) => {
-    const r1 = await httpHandoff({ agentId: "lead-1" });
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`, "first handoff without override lifts to 5.6");
-    assert.equal(seenLabels[0]?.["vs.route-override"], undefined);
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
-    const r2 = await httpHandoff({ agentId: r1.successorId });
-    assert.ok(r2.successorId);
-    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O56}`, "second handoff without override launches 5.6");
-    assert.equal(seenLabels[1]?.["vs.route-override"], undefined);
-    assert.equal(seenLabels[1]?.["vs.profile-derived"], "model");
-  });
+      const r2 = await handoff({ agentId: r1.successorId });
+      assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, `${tag}: second handoff`);
+      assert.equal(seenLabels[1]?.["vs.profile-owner"], "1");
+      assert.equal(seenLabels[1]?.[LEAD_MODEL_PICK_LABEL], O55);
+      assert.equal(seenLabels[1]?.["vs.route-override"], undefined);
+      assert.equal(posted[1].meta?.labels?.["vs.route-override"], undefined);
+    });
+  }
 
-  // Non-carry cases: other model, foreign provider, requested profile, and failover drop vs.route-override.
-  for (const [label, oldLabels, extra] of [
-    ["other-model", { "vs.route-override": `provider=claude model=${O56}` }, {}],
-    ["foreign-provider", { "vs.route-override": `provider=codex model=${O55}` }, {}],
-    ["requested-profile", { "vs.route-override": `provider=claude model=${O55}` }, { profile: "Lead - Claude" }],
-    ["failover", { "vs.route-override": `provider=claude model=${O55}` }, { cappedProviders: { claude: { reason: "test cap" } } }],
-  ]) {
+  // Requesting Lead - Claude by name is not a model pick and ignores an older pick.
+  for (const oldLabels of [{ "vs.route-override": `provider=claude model=${O55}` }, { [LEAD_MODEL_PICK_LABEL]: O55 }]) {
     await withRunnerHandoff({
       oldLead: { model: O55, labels: oldLabels },
-      ...(extra.cappedProviders ? { cappedProviders: extra.cappedProviders } : {}),
-    }, async ({ handoff, backend, profilesPath, cappedProvidersPath, seenLabels }) => {
-      const vsHome = join(profilesPath, "..");
-      const dir = join(vsHome, "..");
-      const res = extra.profile
-        ? await performLeadHandoffHttp({ agentId: "lead-1", trigger: "buddy", callerId: "buddy", profile: extra.profile, agentClient: backend, profilesPath, cappedProvidersPath, force: true }, dir, { baseHome: vsHome })
-        : await handoff();
-      assert.ok(res.successorId, `${label}: successor created`);
-      assert.equal(seenLabels[0]?.["vs.route-override"], undefined, `${label}: must not carry vs.route-override`);
+    }, async ({ handoff, posted, seenLabels }) => {
+      const r = await handoff({ agentId: "lead-1", profile: "Lead - Claude" });
+      assert.ok(r.successorId);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`);
+      assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+      assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined);
+      assert.equal(seenLabels[0]?.["vs.route-override"], undefined);
+    });
+  }
+
+  // Foreign provider or non-5.5 override does not count as a 5.5 pick.
+  for (const override of [`provider=codex model=${O55}`, `provider=claude model=${O56}`]) {
+    await withRunnerHandoff({
+      oldLead: { model: O55, labels: { "vs.route-override": override } },
+    }, async ({ handoff, posted, seenLabels }) => {
+      await handoff({ agentId: "lead-1" });
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O56}`, override);
+      assert.equal(seenLabels[0]?.["vs.profile-auto"], "1", override);
+      assert.equal(seenLabels[0]?.[LEAD_MODEL_PICK_LABEL], undefined, override);
+      assert.equal(seenLabels[0]?.["vs.route-override"], undefined, override);
     });
   }
 });
 
-test("idea-3947 r8 M2: 5.6 off before admission and 5.5 off before final check returns MODEL_DISABLED with zero successors and one attempt", async () => {
-  await withRaceHandoff({
-    onReviewCaller({ profilesPath, call }) {
-      if (call === 1) {
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: "off" } } }));
-      } else if (call === 2) {
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: "off", [O55]: "off" } } }));
+for (const mode of ["off", "manual-only"]) {
+  test(`idea-3947 r9: picked 5.5 with 5.5 changed to ${mode} before admission matches base`, async () => {
+    const runCase = async (oldLabels) => {
+      let result;
+      await withRunnerHandoff({
+        oldLead: { model: O55, labels: oldLabels },
+        onAdmission({ profilesPath }) {
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O55]: mode } } }));
+        },
+      }, async ({ handoff, posted, agents }) => {
+        const r = await handoff({ agentId: "lead-1" });
+        const a = agents.get(r.successorId);
+        result = {
+          model: `${posted[0].provider}/${posted[0].model}`,
+          profile: a?.labels?.profile,
+          auto: a?.labels?.["vs.profile-auto"],
+          owner: a?.labels?.["vs.profile-owner"],
+          failoverFrom: a?.labels?.["vs.failover-from"],
+          override: a?.labels?.["vs.route-override"],
+          pick: a?.labels?.[LEAD_MODEL_PICK_LABEL],
+        };
+      });
+      return result;
+    };
+    const picked = await runCase({ "vs.route-override": `provider=claude model=${O55}` });
+    assert.equal(picked.model, "codex/gpt-6.2-sol");
+    assert.equal(picked.profile, "Lead - Codex");
+    assert.equal(picked.auto, "1");
+    assert.equal(picked.owner, undefined);
+    assert.equal(picked.failoverFrom, "Lead - Claude");
+    assert.equal(picked.override, undefined);
+    assert.equal(picked.pick, O55);
+    // Same admission payload as base (vs.profile-owner=1, model=5.5, no vs.route-override) gives identical admission result.
+    await withHook(USER_PROFILES, async ({ spawn }) => {
+      const baseOut = await spawn(
+        { provider: "claude", model: O55 },
+        { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "4", profile: "Lead - Claude", "vs.profile-owner": "1", "vs.handoff-from": "lead-1", "vs.handoff-trigger": "buddy" },
+        undefined,
+        CALLERS.owner,
+      );
+      assert.equal(landedOn(baseOut), picked.model);
+      assert.equal(baseOut.labels?.profile, picked.profile);
+      assert.equal(baseOut.labels?.["vs.profile-auto"], picked.auto);
+      assert.equal(baseOut.labels?.["vs.profile-owner"], picked.owner);
+      assert.equal(baseOut.labels?.["vs.failover-from"], picked.failoverFrom);
+      assert.equal(baseOut.labels?.["vs.route-override"], picked.override);
+    }, { modelModes: { [O55]: mode } });
+  });
+}
+
+test("idea-3947 r9: picked 5.5 with Claude capped after resolution lands on Codex without vs.route-override and restores 5.5 back on Claude", async () => {
+  await withRunnerHandoff({
+    oldLead: { model: O55, labels: { "vs.route-override": `provider=claude model=${O55}` } },
+    onAdmission({ cappedProvidersPath, cappedProviders, index }) {
+      if (index === 0) {
+        cappedProviders.claude = { reason: "test cap" };
+        writeFileSync(cappedProvidersPath, JSON.stringify({ claude: { reason: "test cap" } }));
       }
     },
-  }, async ({ httpHandoff, posted, attempts, agents }) => {
-    await assert.rejects(
-      () => httpHandoff(),
-      (e) => e.code === "MODEL_DISABLED" && e.refusedTarget === `claude/${O55}`,
-    );
-    assert.equal(attempts.length, 1, "refusal of 5.5 must not be retried");
-    assert.equal(attempts[0].code, "MODEL_DISABLED");
-    assert.equal(attempts[0].refusedTarget, `claude/${O55}`);
-    assert.equal(posted.length, 0, "zero runner POST /agents");
-    assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0, "zero successors");
+  }, async ({ handoff, posted, agents, cappedProvidersPath, cappedProviders }) => {
+    const r1 = await handoff({ agentId: "lead-1" });
+    const s1 = agents.get(r1.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, "codex/gpt-6.2-sol");
+    assert.equal(s1?.labels?.profile, "Lead - Codex");
+    assert.equal(s1?.labels?.["vs.route-override"], undefined);
+    assert.equal(s1?.labels?.["vs.failover-from"], "Lead - Claude");
+    assert.equal(s1?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+
+    delete cappedProviders.claude;
+    writeFileSync(cappedProvidersPath, JSON.stringify({}));
+    const r2 = await handoff({ agentId: r1.successorId });
+    const s2 = agents.get(r2.successorId);
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`);
+    assert.equal(s2?.labels?.profile, "Lead - Claude");
+    assert.equal(s2?.labels?.["vs.profile-owner"], "1");
+    assert.equal(s2?.labels?.[LEAD_MODEL_PICK_LABEL], O55);
+    assert.equal(s2?.labels?.["vs.route-override"], undefined);
   });
 });
 
-test("idea-3947 r8 M2: 5.6 refused then re-enabled before retry launches one 5.5 successor with one slot lease", async () => {
-  let flipped = false;
-  await withRaceHandoff({
-    onReviewCaller({ profilesPath, call }) {
-      if (!flipped && call === 2) {
-        flipped = true;
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: "off" } } }));
-      }
-    },
-    onRefusal({ profilesPath, attempt }) {
-      if (attempt === 0) {
-        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
-      }
-    },
-  }, async ({ httpHandoff, posted, seenLabels, attempts, agents, getReserveCalls }) => {
-    const res = await httpHandoff();
-    assert.ok(res.successorId, "successor created");
-    assert.equal(attempts.length, 2, "first attempt refused, second admitted");
-    assert.equal(attempts[0].ok, false);
-    assert.equal(attempts[0].code, "MODEL_DISABLED");
-    assert.equal(attempts[0].refusedTarget, `claude/${O56}`);
-    assert.equal(attempts[1].ok, true);
-    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
-    assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined, "retry payload drops vs.profile-derived");
-    assert.equal(posted.length, 1, "exactly one runner POST /agents");
-    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, "re-enabled 5.6 must not come back on retry");
-    assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 1, "exactly one successor");
-    assert.equal(getReserveCalls(), 1, "exactly one dispatch-slot lease reserved");
+test("idea-3947 r9: 5.6 off before coordinator resolves launches 5.5; switched off after returns MODEL_DISABLED with zero successors and one attempt", async () => {
+  await withRunnerHandoff({
+    providers: { modelModes: { [O56]: "off" } },
+  }, async ({ handoff, posted, seenLabels }) => {
+    const r = await handoff({ agentId: "lead-1" });
+    assert.ok(r.successorId);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+    assert.equal(seenLabels[0]?.["vs.profile-auto"], "1");
+    assert.equal(seenLabels[0]?.["vs.profile-owner"], undefined);
   });
+
+  await withRunnerHandoff({
+    onAdmission({ profilesPath }) {
+      writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: "off" } } }));
+    },
+  }, async ({ handoff, posted, seenLabels, agents }) => {
+    await assert.rejects(() => handoff({ agentId: "lead-1" }), (e) => e.code === "MODEL_DISABLED");
+    assert.equal(seenLabels.length, 1, "one attempt only (no retry)");
+    assert.equal(posted.length, 0, "zero successors created");
+    assert.equal([...agents.values()].filter((a) => a.id.startsWith("succ-")).length, 0);
+    assert.equal(agents.get("lead-1")?.labels?.role, "lead", "old lead keeps the lane");
+  });
+});
+
+test("idea-3947 r9: non-stock rows and non-head default chain keep base successor and labels", async () => {
+  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
+  const editedMode = { name: "Lead - Claude", role: "lead", provider: "claude", model: O55, modeId: "plan", thinkingOptionId: "high" };
+  const editedModel = { name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "high" };
+  const editedProvider = { name: "Lead - Claude", role: "lead", provider: "codex", model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high" };
+  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" };
+  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "high" };
+
+  const cases = [
+    { name: "Lead - Sonnet", profiles: [...USER_PROFILES, SONNET_LEAD], oldLead: { model: "claude-sonnet-5-5", labels: { profile: "Lead - Sonnet" } }, want: "claude/claude-sonnet-5-5", wantProfile: "Lead - Sonnet", wantOwner: "1" },
+    { name: "Lead - Custom", profiles: [...USER_PROFILES, customClaude], oldLead: { model: O55, labels: { profile: "Lead - Custom" } }, want: `claude/${O55}`, wantProfile: "Lead - Custom", wantOwner: "1" },
+    { name: "edited mode", profiles: [editedMode, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { model: O55, labels: { profile: "Lead - Claude" } }, want: `claude/${O55}`, wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "edited model", profiles: [editedModel, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { model: "claude-sonnet-5-5", labels: { profile: "Lead - Claude" } }, want: "claude/claude-sonnet-5-5", wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "edited provider", profiles: [editedProvider, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], oldLead: { provider: "codex", model: "gpt-6.2-sol", labels: { profile: "Lead - Claude" } }, want: "codex/gpt-6.2-sol", wantProfile: "Lead - Claude", wantOwner: "1" },
+    { name: "Lead - Codex (legacy)", profiles: [legacyCodex, ...USER_PROFILES.filter((p) => p.name !== "Lead - Codex")], oldLead: { provider: "codex", model: "gpt-6.3-astra", labels: { profile: "Lead - Codex" } }, want: "codex/gpt-6.3-astra", wantProfile: "Lead - Codex", wantOwner: "1" },
+    { name: "Lead - Gemini (legacy)", profiles: [legacyGemini, ...USER_PROFILES.filter((p) => p.name !== "Lead - Gemini")], oldLead: { provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", labels: { profile: "Lead - Gemini" } }, want: "antigravity-cli/gemini-4-neon", wantProfile: "Lead - Gemini", wantOwner: "1" },
+    // With 5.5 set to manual-only, defaultCoordinatorProfile("lead") heads on Lead - Codex (not Lead - Claude).
+    // On base, coordinator failover from an owner-marked Lead - Claude sets vs.failover-from and omits both profile-owner and profile-auto.
+    { name: "chain head not Lead - Claude", profiles: USER_PROFILES, providers: { modelModes: { [O55]: "manual-only" } }, oldLead: { model: O55, labels: { profile: "Lead - Claude" } }, want: "codex/gpt-6.2-sol", wantProfile: "Lead - Codex", wantOwner: undefined, wantAuto: undefined, wantFailoverFrom: "Lead - Claude" },
+  ];
+
+  for (const c of cases) {
+    await withRunnerHandoff({ profiles: c.profiles, providers: c.providers, oldLead: c.oldLead }, async ({ handoff, posted, agents }) => {
+      const r = await handoff({ agentId: "lead-1" });
+      const s = agents.get(r.successorId);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, c.want, `${c.name}: model`);
+      assert.equal(s?.labels?.profile, c.wantProfile, `${c.name}: profile`);
+      assert.equal(s?.labels?.["vs.profile-owner"], c.wantOwner, `${c.name}: vs.profile-owner`);
+      assert.equal(s?.labels?.["vs.profile-auto"], c.wantAuto, `${c.name}: vs.profile-auto`);
+      assert.equal(s?.labels?.["vs.failover-from"], c.wantFailoverFrom, `${c.name}: vs.failover-from`);
+      assert.equal(s?.labels?.[LEAD_MODEL_PICK_LABEL], undefined, `${c.name}: no vs.lead-model-pick`);
+      assert.equal(s?.labels?.["vs.route-override"], undefined, `${c.name}: no vs.route-override`);
+    });
+  }
 });

@@ -205,7 +205,6 @@ export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
 export function routingModeRefusal(role, target, reason, mode = "off") {
   return Object.assign(new Error(`refused ${role} spawn: "${target}" is ${mode}`), {
     spawnRefused: true, reason, code: reason === "provider-disabled" ? "PROVIDER_DISABLED" : "MODEL_DISABLED",
-    ...(target ? { refusedTarget: String(target) } : {}),
   });
 }
 

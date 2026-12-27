@@ -7,7 +7,7 @@ import { readPreview } from "./branch-preview.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { readBuildStamp } from "./stale-runtime.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
-import { COORDINATOR_PROFILES, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, defaultClaudeCoordinatorProfile, LEAD_PROFILE_OWNER_LABEL, currentShippedLeadModel, inheritedCoordinatorProfile, ownerCoordinatorChoice } from "./coordinator-profiles.mjs";
 import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { lstat as lstatAsync, open as openAsync } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -1925,10 +1925,26 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const ownerPick = ownerCoordinatorChoice(oldLabels);
   const inherited = ownerPick || fallbackProfileName;
   const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
-  const auto = !requested && !ownerPick;
+  let auto = !requested && !ownerPick;
 
   const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
   const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", profileOpts)];
+  // Stock Lead - Claude is the default chain head; vs.profile-owner remembers the profile name, not the model, so lift it
+  // like an automatic pick unless the row was edited or the outgoing lead carries an explicit pick of the saved model.
+  const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
+  const stockDef = !auto && !fallback?.custom && desiredKey.toLowerCase() === stockLeadName &&
+    String(fallbackProfileName).trim().toLowerCase() === stockLeadName
+    ? COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) : null;
+  const wantedRow = stockDef ? findProfile(desiredKey, profiles, lane) : null;
+  const isStockRow = Boolean(stockDef && wantedRow && wantedRow.provider === stockDef.provider &&
+    (!wantedRow.role || wantedRow.role === "lead") &&
+    String(wantedRow.model ?? "").trim().split("/").pop() === stockDef.model &&
+    (!wantedRow.modeId || !stockDef.modeId || wantedRow.modeId === stockDef.modeId));
+  const oldOverride = isStockRow && !requested ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
+  const leadModelPick = isStockRow && !requested && (
+    String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim().split("/").pop() === stockDef.model ||
+    Boolean(oldOverride?.model === stockDef.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)))
+  ) ? stockDef.model : "";
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -1988,17 +2004,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
-  // idea-3109 r5 H1: legacy shipped Lead models lift automatically; stock Lead - Claude lifts unless vs.route-override pins its saved model.
-  const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
-  const stockLeadDef = !auto && !requested && !failover && isLeadUpgradeProvider(profile?.provider) && String(profile?.name ?? "").trim().toLowerCase() === stockLeadName
-    ? COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) : null;
-  const oldOverride = stockLeadDef ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
-  const pinnedRouteOverride = stockLeadDef && oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) &&
-    oldOverride.model === stockLeadDef.model && String(profile?.model ?? "").trim().split("/").pop() === stockLeadDef.model &&
-    (!profile?.modeId || !stockLeadDef.modeId || profile.modeId === stockLeadDef.modeId) ? oldLabels[ROUTE_OVERRIDE_LABEL] : "";
-  const savedModel = profile.model;
-  const currentModel = auto || failover || (isLeadUpgradeProvider(profile?.provider) && !pinnedRouteOverride) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
-  const liftedFromModel = profile && isLeadUpgradeProvider(profile.provider) && !currentShippedLeadModel(profile) && currentModel && leadRequestOnlyModel(currentModel) ? savedModel : "";
+  if (isStockRow && !leadModelPick && !failover) auto = true;
+  // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
+  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -2008,15 +2016,14 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
-    liftedFromModel,
-    pinnedRouteOverride,
+    leadModelPick,
   };
 }
 
 /** 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): the model a Lead REQUEST runs for a shipped Lead profile,
  * else "". currentShippedLeadModel (legacy Codex / Gemini models), plus the stock Lead - Claude row (pack or saved, any effort)
  * still on the pack model (Opus 5.5): it runs the registry's Lead-only Opus (5.6) while that is active AND advertised,
- * else keeps its own model. Callers apply it to Lead requests only (including owner-marked profile names), never to a trusted explicit model pin.
+ * else keeps its own model. Callers apply it to Lead requests only, never to an owner pick / owner pin.
  * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string, thinkingOptionId?: string } | undefined} profile
  * @param {{ profilesPath?: string, caps?: string[], ignoreDiskCaps?: boolean, cappedProviders?: any, cappedProvidersPath?: string, usageList?: any[], usageProviders?: any[] }} [opts] */
 export function currentLeadModel(profile, opts = {}) {
@@ -2646,7 +2653,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
-    const { profileName, spawnCfg, failover, auto: autoProfile, liftedFromModel, pinnedRouteOverride } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const { profileName, spawnCfg, failover, auto: autoProfile, leadModelPick } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
       slots: dispatchSlots,
@@ -2752,18 +2759,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
       ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
       // idea-3109 r18 H2: the successor runs the owner's choice: mark it positively so the next successor keeps it.
       ...(!autoProfile && !(failover?.from && failover.from !== profileName) ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
-      // Mark only a stock Lead - Claude lift to Opus 5.6; keep an explicit saved-model pin across handoffs.
-      ...(liftedFromModel ? { "vs.profile-derived": "model" } : {}),
-      ...(pinnedRouteOverride ? { [ROUTE_OVERRIDE_LABEL]: pinnedRouteOverride } : {}),
+      ...(leadModelPick ? { [LEAD_MODEL_PICK_LABEL]: leadModelPick } : {}),
     };
 
     timer.mark("prep");
     let created = adoptable;
     if (!adoptable && typeof deps.createAgent === "function") {
-      const createPayload = (model = spawnCfg.model) => ({
+      created = await deps.createAgent({
         config: {
           provider: spawnCfg.provider,
-          model,
+          model: spawnCfg.model,
           cwd,
           title: newTitle,
           modeId: spawnCfg.modeId,
@@ -2775,22 +2780,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
         title: newTitle,
         prompt,
         initialPrompt: prompt,
-        labels: { ...newLabels },
+        labels: newLabels,
         // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
         env: { VS_ROLE: "lead", ...(profileName ? { VS_PROFILE: profileName } : {}), ...(failoverText ? { VS_FAILOVER: failoverText } : {}) },
       });
-      try {
-        created = await deps.createAgent(createPayload());
-      } catch (err) {
-        // Only retry once when the lifted 5.6 model itself was refused; submit the unlifted saved 5.5 model without the lift marker.
-        const refusedModel = String(err?.refusedTarget ?? "").trim().split("/").pop();
-        if (liftedFromModel && err?.code === "MODEL_DISABLED" && refusedModel === String(spawnCfg.model ?? "").trim().split("/").pop()) {
-          delete newLabels["vs.profile-derived"];
-          created = await deps.createAgent(createPayload(liftedFromModel));
-        } else {
-          throw err;
-        }
-      }
     }
 
     timer.mark("createAgent");

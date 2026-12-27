@@ -4712,11 +4712,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): a Lead REQUEST (role=lead, or a ★ title with no role)
         // on the stock Lead - Claude row (pack or saved, Opus 5.5) runs Opus 5.6 while 5.6 is active and advertised, decided here
         // at profile selection so failover / stakes judge the model that launches. Any caller (owner, Overlord, Buddy, Lead
-        // handoff) gets the default; only an owner marker (vs.profile-owner, except a coordinator handoff that lifted stock
-        // Lead - Claude: vs.handoff-from + vs.profile-derived=model) or a TRUSTED pin (route override / caller model, owner or
-        // Overlord caller) keeps the saved model. A worker / Buddy request naming the row resolves exactly as before.
-        const leadDefaultOn = leadRequest &&
-          (reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" || (Boolean(String(reqLabels["vs.handoff-from"] ?? "").trim()) && derivedFields.includes("model"))) &&
+        // handoff) gets the default; only an owner marker (vs.profile-owner) or a TRUSTED pin (route override / caller model,
+        // owner or Overlord caller) keeps the saved model. A worker / Buddy request naming the row resolves exactly as before.
+        const leadDefaultOn = leadRequest && reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" &&
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
         if (leadDefaultOn && matchedProfile) {
           const cur = currentLeadModel(matchedProfile, { caps: modelCaps });
