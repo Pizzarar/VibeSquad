@@ -228,6 +228,10 @@ test('runner HTTP POST /usage/refresh rejects missing/wrong bearer (401), agent 
     pollAgy: true,
     agyUsage: async () => { polls++; return agyTable({ gemini5hLeft: 100, geminiWeeklyLeft: 100, resetsAt: reset }); },
   });
+  // A VERIFIED non-admin agent: the caller passes auth as an agent, so the request reaches the route's own admin-only guard.
+  runner.verifyAgent = (id, token) => (id === 'rn-worker' && token === 'good-agent-token'
+    ? { id, role: 'worker', lane: 'x', team: 'y', profile: null, digest: false, digestFor: null, status: 'idle', overlord: false, schedule: null }
+    : null);
   const server = createServer(runner, { token: 'test-token' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => { server.close(); runner.shutdown(); });
@@ -239,6 +243,9 @@ test('runner HTTP POST /usage/refresh rejects missing/wrong bearer (401), agent 
   assert.equal((await post({})).status, 401, 'no bearer');
   assert.equal((await post({ authorization: 'Bearer wrong' })).status, 401, 'wrong bearer');
   assert.equal((await post({ authorization: 'Bearer test-token', 'x-vs-agent-id': 'rn-nope', 'x-vs-agent-token': 'bad' })).status, 403, 'unverified agent headers');
+  const verified = await post({ 'x-vs-agent-id': 'rn-worker', 'x-vs-agent-token': 'good-agent-token' });
+  assert.equal(verified.status, 403, 'a verified non-admin agent reaches the route guard');
+  assert.match((await verified.json()).error, /usage refresh is admin only/, 'rejected by the route guard, not by token verification');
   assert.equal(polls, before, 'no rejected call polled the provider');
   assert.equal(quotaWindowCaps(liveQuotaUsage({ home })).length, 1, 'the cap is still binding');
   const unknown = await post({ authorization: 'Bearer test-token' }, { pool: 'no-such-pool' });

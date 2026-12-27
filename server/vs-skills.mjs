@@ -136,3 +136,10 @@ export async function preflightSkill(skill, opts = {}) {
   }
   return checks;
 }
+
+/** The `vs skill show` preflight line for the preferred seat; a recipe with no `preferred:` says so instead of printing "null". */
+export function formatPreferredLine(check) {
+  if (check.selector == null) return "Preferred: none (no preference)";
+  const { preferred } = check;
+  return `Preferred ${preferred.model ?? check.selector}: ${preferred.available ? "available" : preferred.reason}`;
+}

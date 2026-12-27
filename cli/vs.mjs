@@ -6525,7 +6525,7 @@ export function suggestVerb(raw, verbs = KNOWN_VERBS) {
 
 async function commandSkill(flags) {
   const [action, name, ...extra] = flags._;
-  const { getSkill, listSkills, preflightSkill } = await import("../server/vs-skills.mjs");
+  const { formatPreferredLine, getSkill, listSkills, preflightSkill } = await import("../server/vs-skills.mjs");
   const opts = { vibesquadHome: BASE_DIR };
   if (action === "list" && !name) {
     const skills = listSkills(opts).map(({ body, ...skill }) => skill);
@@ -6548,7 +6548,7 @@ async function commandSkill(flags) {
     console.log(`\n${capability} preflight`);
     if (check.preferred) {
       const { preferred, recommendedSeats } = check;
-      console.log(`Preferred ${preferred.model ?? check.selector}: ${preferred.available ? "available" : preferred.reason}`);
+      console.log(formatPreferredLine(check));
       console.log(`Recommended models (critic first): ${recommendedSeats.map(seat => seat.model).join(", ") || "none available"}`);
     } else {
       console.log(check.reason);
