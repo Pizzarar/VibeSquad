@@ -41,8 +41,18 @@ const low = (v: unknown): string => clean(v).toLowerCase();
 const featureKey = (v: unknown): string => low(v).replace(/\s+/g, " ");
 const promiseKey = (v: unknown): string => low(v).replace(/^(?:proposal|promise):/, "").replace(/@(?:\d+|\?)$/, "");
 const uniq = (ids: readonly string[]): string[] => [...new Set(ids)];
-export const uniqItems = (items: readonly ActionableItem[]): ActionableItem[] =>
-  items.filter((a, i) => items.findIndex(b => b.kind === a.kind && b.id === a.id) === i);
+export const uniqItems = (items: readonly ActionableItem[]): ActionableItem[] => {
+  if (items.length <= 1) return items.length === 1 ? [items[0]] : [];
+  const seen = new Set<string>();
+  const out: ActionableItem[] = [];
+  for (const a of items) {
+    const k = `${a.kind}\0${a.id}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(a);
+  }
+  return out;
+};
 
 export const isCheckingWorkState = (raw: string | null | undefined): boolean => {
   const s = low(raw);
@@ -142,12 +152,34 @@ type Draft = FeaturePiece & { unit: string; promise: string; feature: string; fe
 export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroupsExtra = {}): FeatureGroups {
   const { timeline, rows } = timing;
   const project = low(extra.projectId);
-  const featKey = (v: unknown): string => {
-    const canon = resolveCanonicalFeature(project, v);
-    return canon ? normalizeFeatureText(canon) : featureKey(v);
+  const canonCache = new Map<string, string>();
+  const featKeyCache = new Map<string, string>();
+  const featTitleCache = new Map<string, string>();
+  const canonOf = (v: unknown): string => {
+    const s = clean(v);
+    if (!s) return "";
+    let hit = canonCache.get(s);
+    if (hit === undefined) { hit = resolveCanonicalFeature(project, s) ?? ""; canonCache.set(s, hit); }
+    return hit;
   };
-  const featTitle = (v: unknown): string => resolveCanonicalFeature(project, v) ?? featureName(v);
-  const canonOf = (v: unknown): string => resolveCanonicalFeature(project, v) ?? "";
+  const featKey = (v: unknown): string => {
+    const s = clean(v);
+    if (!s) return "";
+    let hit = featKeyCache.get(s);
+    if (hit === undefined) {
+      const canon = canonOf(s);
+      hit = canon ? normalizeFeatureText(canon) : featureKey(s);
+      featKeyCache.set(s, hit);
+    }
+    return hit;
+  };
+  const featTitle = (v: unknown): string => {
+    const s = clean(v);
+    if (!s) return "";
+    let hit = featTitleCache.get(s);
+    if (hit === undefined) { hit = canonOf(s) || featureName(s); featTitleCache.set(s, hit); }
+    return hit;
+  };
   const status = extra.status ?? null;
   const history = extra.history === undefined ? status?.history : extra.history;
   const historyUnits = (Array.isArray(history?.units) ? history.units : []).filter(u => low(u.unit) && u.nothingToLand !== true);
