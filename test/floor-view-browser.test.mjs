@@ -1399,6 +1399,7 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
             model: "gpt-6.2-sol",
             status: "idle",
             createdAt: min(20),
+            lastPromptAt: min(5),
             updatedAt: min(5),
             lastMessage: `PASS 0/0/0 aaa00${String(i).padStart(2, "0")}`,
             labels: {

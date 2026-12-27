@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,7 @@ import {
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
   buildFloorModel,
+  cleanFailureText,
   diffStateSignatures,
   evaluateUnitTruth,
   formatAccountFuelLine,
@@ -587,6 +589,7 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     provider: "codex",
     model: "gpt-6.2-sol",
     updatedAt: new Date(NOW - 4 * 60_000).toISOString(),
+    lastPromptAt: new Date(NOW - 4 * 60_000).toISOString(),
     lastMessage: "PASS 0/0/0 abc1234",
     labels: { profile: "Review", unit: "truly-ready", "vs.review-branch": "feat/truly-ready", "vs.review-tip": "abc1234", feature: "Harbor Bell Ready" },
   });
@@ -873,6 +876,7 @@ test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no m
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 2 * 60_000).toISOString(),
+    lastPromptAt: new Date(NOW - 2 * 60_000).toISOString(),
     lastMessage: "PASS 0/0/0 bbb2222",
     labels: { profile: "Review", unit: "u-pass", branch: "feat/u-pass", "vs.review-tip": "bbb2222", feature: "Twin Feature" },
   });
@@ -887,6 +891,7 @@ test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no m
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 8 * 60_000).toISOString(),
+    lastPromptAt: new Date(NOW - 8 * 60_000).toISOString(),
     lastMessage: "PASS 0/0/0 ccc3333",
     labels: { profile: "Review", unit: "o-pass", branch: "feat/o-pass", "vs.review-tip": "ccc3333", feature: "Other Twin" },
   });
@@ -1226,6 +1231,7 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         status: "idle",
         agentType: "review",
         updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+        lastPromptAt: new Date(NOW - ageMin * 60_000).toISOString(),
         lastMessage: msg,
         labels: { profile: "Review", ...labels },
       }),
@@ -2153,6 +2159,7 @@ test("round 7 H1: counts follow tileState, never visual tone (Landed/Waiting/Nee
     status: "idle",
     provider: "gemini",
     updatedAt: new Date(NOW - 1_000).toISOString(),
+    lastPromptAt: new Date(NOW - 1_000).toISOString(),
     labels: { role: "worker", profile: "Review", unit: "r7-ready", "vs.review-tip": sha, "vs.review-branch": "feat/r7-ready" },
     reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha, kind: "code", validForStamp: true },
   });
@@ -3021,6 +3028,35 @@ test("round 9 H2: failure text redacts secrets and caps size once; dismissal sto
     const afterLoad = snapshotAttentionLocal(NOW);
     assert.equal("floor:ub:vibesquad:old" in afterLoad.dismissed, false, "legacy Floor entry must not stay in storage");
     assert.equal(afterLoad.dismissed["non-floor-id"], "ok-sig", "non-Floor entries must be preserved");
+
+    // Round 10 M5: long failure reason with NO early sentence break must hit the 240-char cap.
+    const noBreakLong = `Error: Authorization: Bearer ${fakeToken} ` + "overflowword ".repeat(60);
+    assert.equal(/[.!?]/.test(noBreakLong.slice(0, 400)), false, "fixture must have no early sentence break");
+    const capped = cleanFailureText(noBreakLong);
+    assert.ok(capped.length <= 240, `cleanFailureText must cap at 240 chars, got ${capped.length}`);
+    assert.ok(capped.endsWith("…"), `capped text must end with ellipsis, got tail ${JSON.stringify(capped.slice(-20))}`);
+    assert.equal(capped.includes(fakeToken), false, "capped text must redact bearer token");
+    assert.match(capped, /\[REDACTED\]/);
+
+    // Round 10 M5: storage-backed migration writeback on module load (fresh process with mocked localStorage).
+    const writebackScript = `
+      const data = new Map([["vs.attention-local.v1", ${JSON.stringify(legacy)}]]);
+      const writes = [];
+      globalThis.localStorage = {
+        getItem: (k) => data.get(k) ?? null,
+        setItem: (k, v) => { writes.push([k, v]); data.set(k, v); },
+        removeItem: (k) => data.delete(k),
+      };
+      await import(${JSON.stringify(path.resolve("src/attentionLocal.ts"))});
+      console.log(JSON.stringify({ writes, stored: data.get("vs.attention-local.v1") ?? null }));
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", writebackScript], { encoding: "utf8" });
+    const parsed = JSON.parse(out.trim());
+    assert.ok(parsed.writes.length >= 1, "migration must write back cleaned snapshot to localStorage");
+    const stored = JSON.parse(parsed.stored);
+    assert.equal("floor:ub:vibesquad:old" in stored.dismissed, false, "persisted storage must drop legacy Floor entry");
+    assert.equal(parsed.stored.includes(fakeToken), false, "persisted storage must drop secret token");
+    assert.equal(stored.dismissed["non-floor-id"], "ok-sig", "persisted storage must preserve non-Floor entries");
   } finally {
     resetAttentionLocal();
   }
@@ -3182,22 +3218,48 @@ test("round 9 M4: failure wording never guesses causes from free-text keywords",
 });
 
 test("round 9 M5: last active picks newest of owner message, turn start, and agent update", () => {
-  const a = makeAgent("ag-m5-act", {
-    status: "running",
-    updatedAt: new Date(NOW - 10 * 60_000).toISOString(),
-    lastUserMessageAt: new Date(NOW - 10_000).toISOString(),
-    activeTurn: { turnId: "t-now", startedAt: new Date(NOW - 10_000).toISOString() },
-    labels: { role: "worker", lane: "core", team: P, unit: "u-m5-act", feature: "Recent Turn" },
-  });
-  const status = makeStatus({
-    work: [{ workId: "u-m5-act", project: P, lane: "core", state: "active", nextAction: "Recent Turn", dispatch: { attempts: [{ agentId: "ag-m5-act", ts: new Date(NOW - 10 * 60_000).toISOString() }] } }],
-    laneNext: { [`${P}/core`]: [{ id: "u-m5-act", status: "running", goal: "Recent Turn", feature: "Recent Turn" }] },
-  });
-  const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(a)] }])] });
-  const card = m.moving.find((c) => c.title === "Recent Turn");
-  assert.ok(card);
-  assert.equal(card.lastActiveAt, NOW - 10_000, "lastActiveAt must pick newest of owner message / turn start / update");
-  assert.equal(card.lastActiveText === "active now" || card.lastActiveText === "last active < 1 min ago", true);
+  const cases = [
+    {
+      label: "lastUserMessageAt newest",
+      updatedAt: NOW - 60_000,
+      lastUserMessageAt: NOW - 5_000,
+      turnStartedAt: NOW - 20_000,
+      expected: NOW - 5_000,
+    },
+    {
+      label: "activeTurn.startedAt newest",
+      updatedAt: NOW - 60_000,
+      lastUserMessageAt: NOW - 30_000,
+      turnStartedAt: NOW - 7_000,
+      expected: NOW - 7_000,
+    },
+    {
+      label: "updatedAt newest",
+      updatedAt: NOW - 9_000,
+      lastUserMessageAt: NOW - 40_000,
+      turnStartedAt: NOW - 50_000,
+      expected: NOW - 9_000,
+    },
+  ];
+  for (const c of cases) {
+    const a = makeAgent("ag-m5-act", {
+      status: "running",
+      updatedAt: new Date(c.updatedAt).toISOString(),
+      lastActivityAt: undefined,
+      lastUserMessageAt: new Date(c.lastUserMessageAt).toISOString(),
+      activeTurn: { turnId: "t-now", startedAt: new Date(c.turnStartedAt).toISOString() },
+      labels: { role: "worker", lane: "core", team: P, unit: "u-m5-act", feature: "Recent Turn" },
+    });
+    const status = makeStatus({
+      work: [{ workId: "u-m5-act", project: P, lane: "core", state: "active", nextAction: "Recent Turn", dispatch: { attempts: [{ agentId: "ag-m5-act", ts: new Date(NOW - 10 * 60_000).toISOString() }] } }],
+      laneNext: { [`${P}/core`]: [{ id: "u-m5-act", status: "running", goal: "Recent Turn", feature: "Recent Turn" }] },
+    });
+    const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(a)] }])] });
+    const card = m.moving.find((x) => x.title === "Recent Turn");
+    assert.ok(card, c.label);
+    assert.equal(card.lastActiveAt, c.expected, `${c.label}: lastActiveAt must pick newest distinct timestamp`);
+    assert.equal(card.lastActiveText === "active now" || card.lastActiveText === "last active < 1 min ago", true, c.label);
+  }
 });
 
 test("round 9 L1 & UX m4/m6: bar hover matches row count, Unblock times are labeled, Inspect pieces sort numerically", () => {
@@ -3312,4 +3374,395 @@ test("round 9 M6: prior M5 (real doneNoCode piece) and prior H1 (writerProvenanc
   });
   assert.equal(res.writerTip, "newtip1111");
   assert.equal(res.isReady, false, "PASS for old SHA must NOT satisfy newer writerProvenance tip");
+});
+
+test("round 10 H1: metadata update on older PASS never beats newer truncated review; scheduler unparseable is unknown", () => {
+  const tip = "bbb2222deadbeef";
+  const olderPassMetaBumped = makeAgent("rev-r10-old-pass", {
+    status: "idle",
+    agentType: "review",
+    createdAt: new Date(NOW - 180_000).toISOString(),
+    lastPromptAt: new Date(NOW - 170_000).toISOString(),
+    updatedAt: new Date(NOW - 5_000).toISOString(), // metadata bump AFTER newer truncated review
+    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: tip, kind: "code", validForStamp: true },
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r10-h1", branch: "feat/r10-h1", "vs.review-tip": tip, feature: "Meta Bumped Feature" },
+  });
+  const newerTrunc = makeAgent("rev-r10-new-trunc", {
+    status: "idle",
+    agentType: "review",
+    createdAt: new Date(NOW - 60_000).toISOString(),
+    lastPromptAt: new Date(NOW - 55_000).toISOString(),
+    updatedAt: new Date(NOW - 30_000).toISOString(),
+    reviewVerdictTruncated: true,
+    labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r10-h1", branch: "feat/r10-h1", "vs.review-tip": tip, feature: "Meta Bumped Feature" },
+  });
+  const status = makeStatus({
+    work: [{
+      workId: "u-r10-h1",
+      project: P,
+      lane: "core",
+      state: "done",
+      nextAction: "Meta Bumped Feature",
+      publish: { state: "unpublished", sha: tip },
+      writerProvenance: [{ sha: tip, family: "claude" }],
+      dispatch: { branch: "feat/r10-h1", attempts: [{ agentId: "w-r10-h1", profile: "implement", ts: new Date(NOW - 240_000).toISOString() }] },
+    }],
+    laneNext: { [`${P}/core`]: [{ id: "u-r10-h1", status: "done", branch: "feat/r10-h1", goal: "Meta Bumped Feature", feature: "Meta Bumped Feature" }] },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(olderPassMetaBumped, { agentType: "review" }), makeMember(newerTrunc, { agentType: "review" })] }])],
+  });
+  const tile = m.mapTiles.find((t) => t.title === "Meta Bumped Feature");
+  assert.ok(tile);
+  assert.equal(m.readyStrip.some((r) => r.title.includes("Meta Bumped Feature")), false, "metadata-bumped older PASS must NOT restore Ready");
+  assert.equal(tile.tileState, "needs-review");
+  assert.equal(tile.statusText, "In review");
+
+  // Scheduler unparseable outcome counts as unknown: not Ready, not fail, shown as still in review.
+  const unpTruth = evaluateUnitTruth({
+    pieceKey: "u-r10-unp",
+    pieceState: "built",
+    planUnit: { id: "u-r10-unp", status: "done", branch: "feat/r10-unp" },
+    matchedWorks: [{
+      workId: "u-r10-unp",
+      project: P,
+      lane: "core",
+      state: "done",
+      writerProvenance: [{ sha: tip, family: "claude" }],
+      dispatch: {
+        branch: "feat/r10-unp",
+        attempts: [
+          { agentId: "w-unp", profile: "implement", ts: new Date(NOW - 120_000).toISOString() },
+          { agentId: "rev-unp-pass", profile: "review", branch: "feat/r10-unp", tip, outcome: "passed", ts: new Date(NOW - 90_000).toISOString() },
+          { agentId: "rev-unp-bad", profile: "review", branch: "feat/r10-unp", tip, outcome: "unparseable", ts: new Date(NOW - 30_000).toISOString() },
+        ],
+      },
+    }],
+    historyUnits: [],
+    allMembers: [],
+  });
+  assert.equal(unpTruth.isReady, false, "unparseable outcome must NOT be Ready");
+  assert.equal(unpTruth.verdict, "none", "unparseable outcome must count as unknown (verdict none)");
+  assert.equal(unpTruth.state, "needs-review");
+  assert.match(unpTruth.reviewNote ?? "", /still in review/i);
+});
+
+test("round 10 H2: table test proves synthetic bearer token never appears in any Floor free-text field, Inspect view, or storage", () => {
+  resetAttentionLocal();
+  try {
+    const token = "sk_live_R10SYNTH_0011223344secret";
+    const bearer = `Authorization: Bearer ${token}`;
+    const cases = [
+      { field: "checkpoint summary", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-cp", project: P, lane: "core", state: "blocked", nextAction: "Checkpoint Secret", checkpoints: [{ ts: new Date(NOW - 10_000).toISOString(), summary: `Failed syncing ${bearer} right now` }], dispatch: { attempts: [{ id: "att-cp", agentId: "ag-cp", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-cp", status: "blocked", goal: "Checkpoint Secret", feature: "Checkpoint Secret" }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-cp", { status: "error", errorTurnId: "t-cp", lastError: "", lastMessage: "", labels: { role: "worker", lane: "core", team: P, unit: "u-cp", feature: "Checkpoint Secret" } }))] }])],
+      }) },
+      { field: "agent lastMessage", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-lm", project: P, lane: "core", state: "blocked", nextAction: "Message Secret", dispatch: { attempts: [{ id: "att-lm", agentId: "ag-lm", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-lm", status: "blocked", goal: "Message Secret", feature: "Message Secret" }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-lm", { status: "error", errorTurnId: "t-lm", lastError: "", lastMessage: `Retrying with ${bearer} failed`, labels: { role: "worker", lane: "core", team: P, unit: "u-lm", feature: "Message Secret" } }))] }])],
+      }) },
+      { field: "failure reason", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-rs", project: P, lane: "core", state: "blocked", nextAction: "Reason Secret", blockReason: `Bad auth ${bearer} denied`, dispatch: { attempts: [{ id: "att-rs", agentId: "ag-rs", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-rs", status: "blocked", goal: "Reason Secret", feature: "Reason Secret" }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-rs", { status: "error", errorTurnId: "t-rs", lastError: `Bad auth ${bearer} denied`, labels: { role: "worker", lane: "core", team: P, unit: "u-rs", feature: "Reason Secret" } }), { attention: { tone: "error", reason: `Bad auth ${bearer} denied` } })] }])],
+      }) },
+      { field: "title from failure / piece / goal / feature", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-tt", project: P, lane: "core", state: "blocked", title: `Title ${bearer}`, nextAction: `Next ${bearer}`, dispatch: { attempts: [{ id: "att-tt", agentId: "ag-tt", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-tt", status: "blocked", goal: `Goal ${bearer}`, feature: `Feat ${bearer}` }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-tt", { status: "error", errorTurnId: "t-tt", lastError: "Stopped", labels: { role: "worker", lane: "core", team: P, unit: "u-tt", feature: `Feat ${bearer}` } }))] }])],
+      }) },
+      { field: "owner ask / actionableItems", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-ak", project: P, lane: "core", state: "held", nextAction: "Ask Secret", dispatch: { attempts: [{ id: "att-ak", agentId: "ag-ak", ts: new Date(NOW - 10_000).toISOString() }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-ak", status: "blocked", goal: "Ask Secret", feature: "Ask Secret" }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-ak", { status: "idle", labels: { role: "worker", lane: "core", team: P, unit: "u-ak", feature: "Ask Secret", "needs-you": "pick", "needs-you-reason": `Approve ${bearer} now` } }), { attention: { tone: "needs-owner", reason: `Approve ${bearer} now` } })] }])],
+      }) },
+      { field: "hover step activity (tool name)", apply: () => ({
+        status: makeStatus({
+          work: [{ workId: "u-tl", project: P, lane: "core", state: "active", nextAction: "Tool Secret", dispatch: { attempts: [{ id: "att-tl", agentId: "ag-tl", ts: new Date(NOW - 10_000).toISOString() }] } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-tl", status: "running", goal: "Tool Secret", feature: "Tool Secret" }] },
+        }),
+        views: [makeView([{ id: "core", members: [makeMember(makeAgent("ag-tl", { status: "running", openToolName: `Checking ${bearer}`, openToolSince: NOW - 5_000, activeTurn: { turnId: "t-tl", startedAt: new Date(NOW - 10_000).toISOString() }, labels: { role: "worker", lane: "core", team: P, unit: "u-tl", feature: "Tool Secret" } }))] }])],
+      }) },
+    ];
+
+    const leaks = [];
+    for (const c of cases) {
+      resetAttentionLocal();
+      const m = build(c.apply());
+      const serializedModel = JSON.stringify({
+        mapTiles: m.mapTiles,
+        unblock: m.unblock,
+        dismissedUnblock: m.dismissedUnblock,
+        moving: m.moving,
+        approved: m.approved,
+        nextUp: m.nextUp,
+        finished: m.finished,
+        checkingStrip: m.checkingStrip,
+        readyStrip: m.readyStrip,
+        tickerText: m.tickerText,
+        feed: m.feed,
+        inspectors: m.inspectors,
+      });
+      if (serializedModel.includes(token)) leaks.push(`${c.field} (model/inspect)`);
+      for (const ub of m.unblock) {
+        if (ub.dismissId && ub.dismissSignature) dismissLocal(ub.dismissId, ub.dismissSignature);
+      }
+      const serializedStorage = JSON.stringify(snapshotAttentionLocal(NOW));
+      if (serializedStorage.includes(token)) leaks.push(`${c.field} (storage)`);
+    }
+    assert.deepEqual(leaks, [], `synthetic bearer token leaked in: ${leaks.join(", ")}`);
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 10 M1: unrelated pending dispatch never changes failure dismissal signature", () => {
+  resetAttentionLocal();
+  try {
+    const mk = (attempts, updatedAtIso) => {
+      const a = makeAgent("ag-r10-m1", {
+        status: "error",
+        errorTurnId: "turn-r10-m1",
+        lastError: "Worker crashed",
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+        labels: { role: "worker", lane: "core", team: P, unit: "u-r10-m1", feature: "Pending Ignore" },
+      });
+      return {
+        views: [makeView([{ id: "core", members: [makeMember(a, { attention: { tone: "error", reason: "Worker crashed" } })] }])],
+        status: makeStatus({
+          work: [{ workId: "u-r10-m1", project: P, lane: "core", state: "blocked", nextAction: "Pending Ignore", updatedAt: updatedAtIso, dispatch: { attempts } }],
+          laneNext: { [`${P}/core`]: [{ id: "u-r10-m1", status: "blocked", goal: "Pending Ignore", feature: "Pending Ignore" }] },
+        }),
+      };
+    };
+    // Worker failure with same errorTurnId and NO recorded failed work attempt yet:
+    // adding an unrelated pending dispatch attempt (and bumping work.updatedAt) must NOT resurface it.
+    const base = mk([{ id: "att-start-1", agentId: "ag-r10-m1", ts: new Date(NOW - 60_000).toISOString() }], new Date(NOW - 60_000).toISOString());
+    const m1 = build(base);
+    const ub1 = m1.unblock.find((u) => u.title === "Pending Ignore");
+    assert.ok(ub1?.dismissId && ub1?.dismissSignature);
+    dismissLocal(ub1.dismissId, ub1.dismissSignature);
+
+    // Add unrelated pending dispatch attempt (and bump work.updatedAt).
+    const withPending = mk([
+      { id: "att-start-1", agentId: "ag-r10-m1", ts: new Date(NOW - 60_000).toISOString() },
+      { id: "att-pending-2", agentId: "ag-other", ts: new Date(NOW - 10_000).toISOString(), outcome: "pending" },
+    ], new Date(NOW - 10_000).toISOString());
+    const m2 = build({ ...withPending, isHidden: isLocallyHidden });
+    assert.equal(m2.unblock.some((u) => u.title === "Pending Ignore"), false, "pending dispatch must NOT resurface dismissed failure");
+    const dism2 = m2.dismissedUnblock.find((u) => u.title === "Pending Ignore");
+    assert.equal(dism2?.dismissSignature, ub1.dismissSignature, "signature must exclude pending dispatch");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 10 M3: held row with owner ask and recorded failure emits two separately keyed entries", () => {
+  resetAttentionLocal();
+  try {
+    const a = makeAgent("ag-r10-m3", {
+      status: "error",
+      errorTurnId: "t-r10-m3",
+      lastError: "Disk full while saving",
+      updatedAt: new Date(NOW - 20_000).toISOString(),
+      labels: {
+        role: "worker",
+        lane: "core",
+        team: P,
+        unit: "u-r10-m3",
+        feature: "Ask And Fail",
+        "needs-you": "pick",
+        "needs-you-reason": "Choose retry target A or B",
+      },
+    });
+    const status = makeStatus({
+      work: [{
+        workId: "u-r10-m3",
+        project: P,
+        lane: "core",
+        state: "held",
+        heldAt: new Date(NOW - 30_000).toISOString(),
+        nextAction: "Ask And Fail",
+        dispatch: { attempts: [{ id: "att-m3", agentId: "ag-r10-m3", ts: new Date(NOW - 20_000).toISOString(), outcome: "failed" }] },
+      }],
+      laneNext: { [`${P}/core`]: [{ id: "u-r10-m3", status: "blocked", goal: "Ask And Fail", feature: "Ask And Fail" }] },
+    });
+    const m = build({
+      status,
+      views: [makeView([{ id: "core", members: [makeMember(a, { attention: { tone: "error", reason: "Disk full while saving" } })] }])],
+    });
+    const entries = m.unblock.filter((u) => u.title === "Ask And Fail");
+    assert.equal(entries.length, 2, `expected ask + failure entries, got ${JSON.stringify(entries.map((e) => ({ key: e.key, kind: e.kind })))}`);
+    const ask = entries.find((e) => e.kind === "needs-you");
+    const fail = entries.find((e) => e.kind === "failed");
+    assert.ok(ask && fail);
+    assert.notEqual(ask.key, fail.key, "ask and failure must have distinct keys");
+    assert.equal(ask.dismissId, undefined, "ask must not be dismissible");
+    assert.ok(fail.dismissId && fail.dismissSignature, "failure must have its own Dismiss");
+
+    dismissLocal(fail.dismissId, fail.dismissSignature);
+    const after = build({
+      status,
+      views: [makeView([{ id: "core", members: [makeMember(a, { attention: { tone: "error", reason: "Disk full while saving" } })] }])],
+      isHidden: isLocallyHidden,
+    });
+    assert.equal(after.unblock.filter((u) => u.title === "Ask And Fail" && u.kind === "needs-you").length, 1, "ask must remain visible after dismissing failure");
+    assert.equal(after.unblock.filter((u) => u.title === "Ask And Fail" && u.kind === "failed").length, 0, "failure must be hidden after dismissing");
+  } finally {
+    resetAttentionLocal();
+  }
+});
+
+test("round 10 M4: recorded code beats generic text and free text never creates Waiting or Decide", () => {
+  // Free text saying "needs a fresh OK" must NOT turn a recorded failure into Waiting / Decide.
+  const freeOk = makeAgent("ag-r10-m4-ok", {
+    status: "error",
+    errorTurnId: "t-m4-ok",
+    lastError: "Registry needs a fresh OK before retry",
+    updatedAt: new Date(NOW - 20_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m4-ok", feature: "Free Text OK" },
+  });
+  // Mixed running row with generic worker text AND recorded DISPATCH_STALE code.
+  const mixedRun = makeAgent("ag-r10-m4-run", {
+    status: "running",
+    activeTurn: { turnId: "t-run", startedAt: new Date(NOW - 20_000).toISOString() },
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m4-code", feature: "Code Wins" },
+  });
+  const mixedErr = makeAgent("ag-r10-m4-err", {
+    status: "error",
+    errorTurnId: "t-m4-err",
+    lastError: "Worker exited unexpectedly",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-m4-code", feature: "Code Wins" },
+  });
+  const status = makeStatus({
+    work: [
+      { workId: "u-m4-ok", project: P, lane: "core", state: "blocked", nextAction: "Free Text OK", blockReason: "Registry needs a fresh OK before retry", dispatch: { attempts: [{ id: "a1", agentId: "ag-r10-m4-ok", ts: new Date(NOW - 20_000).toISOString(), outcome: "failed" }] } },
+      { workId: "u-m4-code", project: P, lane: "core", state: "active", nextAction: "Code Wins", blockReason: "DISPATCH_STALE: snapshot moved", dispatch: { attempts: [{ id: "a2", agentId: "ag-r10-m4-run", ts: new Date(NOW - 20_000).toISOString() }, { id: "a3", agentId: "ag-r10-m4-err", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } },
+    ],
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "u-m4-ok", status: "blocked", goal: "Free Text OK", feature: "Free Text OK" },
+        { id: "u-m4-code", status: "running", goal: "Code Wins", feature: "Code Wins" },
+      ],
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [
+      makeMember(freeOk, { attention: { tone: "error", reason: "Registry needs a fresh OK before retry" } }),
+      makeMember(mixedRun),
+      makeMember(mixedErr, { attention: { tone: "error", reason: "Worker exited unexpectedly" } }),
+    ] }])],
+  });
+  const okUb = m.unblock.find((u) => u.title === "Free Text OK");
+  assert.ok(okUb);
+  assert.equal(okUb.kind, "failed", "free text must NOT turn recorded failure into waiting");
+  assert.equal(okUb.actionKind, "inspect", "free text must NOT grant a Decide action");
+  assert.equal(okUb.actionLabel, "Inspect");
+
+  const codeUb = m.unblock.find((u) => u.title === "Code Wins");
+  assert.ok(codeUb);
+  assert.equal(codeUb.reason, "The work changed before this run could start", "recorded DISPATCH_STALE code must beat generic worker error text");
+});
+
+test("round 10 L1, m1, m5, m6, m7: numeric Inspect order, feature title, stalled card reason, >4 piece list, urgent Unblock ahead of 6th question", () => {
+  const items = [];
+  const laneNext = [];
+  const hist = [];
+  for (let i = 0; i < 176; i++) {
+    const id = `bk-${i + 1}`;
+    const isLive = i < 73;
+    const isActive = i === 73;
+    items.push({
+      workId: id,
+      project: P,
+      lane: "core",
+      state: isLive ? "done" : isActive ? "active" : "queued",
+      nextAction: isActive ? "Port the tide tables" : `Full Harbor piece ${i + 1}`,
+      ...(isActive ? { dispatch: { attempts: [{ agentId: "ag-r10-176", ts: new Date(NOW - 15_000).toISOString() }] } } : {}),
+      ...(isLive ? { publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } } : {}),
+    });
+    laneNext.push({ id, status: isLive ? "done" : isActive ? "running" : "todo", goal: isActive ? "Port the tide tables" : `Full Harbor piece ${i + 1}`, feature: "Full Harbor" });
+    if (isLive) hist.push({ unit: id, landedAt: NOW - 5_000, inRunningVersion: true });
+  }
+  const w176 = makeAgent("ag-r10-176", {
+    status: "running",
+    activeTurn: { turnId: "t-176", startedAt: new Date(NOW - 15_000).toISOString() },
+    labels: { role: "worker", lane: "core", team: P, unit: "bk-74", feature: "Full Harbor" },
+  });
+  // m5: stalled feature with no pieces
+  const stalledA = makeAgent("ag-r10-stall", {
+    status: "running",
+    activeTurn: { turnId: "t-stall", startedAt: new Date(NOW - 90 * 60_000).toISOString() },
+    lastActivityAt: new Date(NOW - 90 * 60_000).toISOString(),
+    updatedAt: new Date(NOW - 90 * 60_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-stall-solo", feature: "Floor refinement" },
+  });
+  // m7: 6 questions + 1 failed row -> failed row must sort ahead of 6th question (visible in top 5)
+  const qMembers = Array.from({ length: 6 }, (_, i) => makeMember(makeAgent(`ag-q-${i}`, {
+    status: "idle",
+    updatedAt: new Date(NOW - (i + 1) * 60_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: `u-q-${i}`, feature: `Question ${i + 1}`, "needs-you": "pick", "needs-you-reason": `Pick option ${i + 1}` },
+  })));
+  const failM7 = makeMember(makeAgent("ag-fail-m7", {
+    status: "error",
+    errorTurnId: "t-fm7",
+    lastError: "Disk full",
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, unit: "u-fail-m7", feature: "Urgent Fail" },
+  }), { attention: { tone: "error", reason: "Disk full" } });
+  const status = makeStatus({
+    work: [
+      ...items,
+      { workId: "u-stall-solo", project: P, lane: "core", state: "active", nextAction: "Floor refinement", dispatch: { attempts: [{ agentId: "ag-r10-stall", ts: new Date(NOW - 90 * 60_000).toISOString() }] } },
+      { workId: "u-fail-m7", project: P, lane: "core", state: "blocked", nextAction: "Urgent Fail", dispatch: { attempts: [{ id: "afm7", agentId: "ag-fail-m7", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] } },
+    ],
+    laneNext: { [`${P}/core`]: [...laneNext, { id: "u-stall-solo", status: "running", goal: "Floor refinement", feature: "Floor refinement" }, { id: "u-fail-m7", status: "blocked", goal: "Urgent Fail", feature: "Urgent Fail" }] },
+    history: { generatedAt: NOW, runningVersionState: "checked", units: hist },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(w176), makeMember(stalledA), ...qMembers, failM7] }])] });
+  const tile = m.mapTiles.find((t) => t.title === "Full Harbor");
+  const card = m.moving.find((c) => c.workIds.includes("bk-74"));
+  assert.ok(tile && card);
+
+  // L1: Inspect lists numbered pieces by number always (piece 1 before piece 74 before piece 100).
+  const titles = (m.inspectors[tile.key]?.pieces ?? []).map((p) => p.displayTitle);
+  const idx1 = titles.findIndex((t) => /piece 1$/i.test(t));
+  const idx74 = titles.findIndex((t) => /tide tables/i.test(t));
+  const idx75 = titles.findIndex((t) => /piece 75$/i.test(t));
+  const idx100 = titles.findIndex((t) => /piece 100$/i.test(t));
+  assert.ok(idx1 >= 0 && idx74 >= 0 && idx75 >= 0 && idx100 >= 0, `expected all pieces in Inspect`);
+  assert.ok(idx1 < idx74 && idx74 < idx75 && idx75 < idx100, `L1: expected piece 1 < 74 < 75 < 100, got ${idx1}, ${idx74}, ${idx75}, ${idx100}`);
+
+  // m1: card exposes featureTitle when different from job title.
+  assert.equal(card.featureTitle, "Full Harbor");
+
+  // m6: >4 piece card lists current piece first, then next ones by number; finished pieces omitted.
+  assert.equal(card.pieces[0]?.state === "now" || card.pieces[0]?.state === "stalled", true, "m6: current piece must be first");
+  assert.match(card.pieces[0]?.title ?? "", /tide tables/i);
+  assert.match(card.pieces[1]?.title ?? "", /piece 75$/i);
+  assert.equal(card.pieces.some((p) => p.state === "done"), false, "m6: finished pieces must be omitted while others remain");
+
+  // m5: stalled feature with no pieces carries its reason on the moving card.
+  const stalledCard = m.moving.find((c) => c.title === "Floor refinement");
+  assert.ok(stalledCard?.stalled, "expected stalled Floor refinement card");
+  assert.ok(stalledCard?.reason, "m5: stalled card must expose shared reason");
+
+  // m7: failed/stalled rows sort ahead of the 6th question so Dismiss stays inside top 5.
+  const failIdx = m.unblock.findIndex((u) => u.title === "Urgent Fail");
+  assert.ok(failIdx >= 0 && failIdx < 5, `m7: failed row must be in top 5 ahead of 6th question, got index ${failIdx} of ${JSON.stringify(m.unblock.map((u) => `${u.kind}:${u.title}`))}`);
 });
