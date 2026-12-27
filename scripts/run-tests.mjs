@@ -226,9 +226,12 @@ function finish(exitCode, signal, extra = {}) {
   const failedRun = exitCode !== 0 || !!signal;
   const incomplete = failedRun && !(summary.fail > 0);
   const fail = incomplete ? Math.max(Number(summary.fail) || 0, 1) : summary.fail;
+  // idea-2657: say it on stderr too, so a printed "fail 0" is not the last word on a run that exited non-zero.
+  if (incomplete && !extra.orphaned) { try { console.error(`npm test: FAILED: ${signal ? `killed by ${signal}` : `exit code ${exitCode}`} with ${summary.fail ?? 0} counted test failures (the file list or run did not complete); recorded as fail ${fail}.`); } catch {} }
   finishSlot(paths, slot, { ...summary, fail, failingFiles, exitCode: exitCode ?? null, signal: signal ?? null, ...(incomplete ? { incomplete: true } : {}), ...extra });
   return exitCode;
 }
 child.on("exit", (code, sig) => { const eff = finish(code, sig); process.exit(eff ?? (sig ? 1 : 0)); });
 for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => { child.kill(s); });
-process.on("exit", (code) => finish(code, null));
+// idea-3469 L2: a drop-guard promotion made here (exit 0 -> 1) must reach the real exit code, not just the last-run record.
+process.on("exit", (code) => { const eff = finish(code, null); if (eff != null && eff !== code) process.exitCode = eff; });

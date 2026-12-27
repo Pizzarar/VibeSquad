@@ -34,7 +34,8 @@ export default async function* summaryReporter(source) {
     } else if ((type === "test:pass" || type === "test:fail") && data.file && !isFileLevel(data)) {
       slot(data.file).end++;
     }
-    if (type === "test:fail" && data.file) failing.add(data.file);
+    // A todo test is expected to fail; node counts it as passing, so it must not name its file as failing (idea-3469).
+    if (type === "test:fail" && data.file && !data.todo) failing.add(data.file);
   }
   out.failingFiles = [...failing];
   out.lateErrorFiles = [...late];
