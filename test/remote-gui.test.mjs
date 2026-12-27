@@ -532,6 +532,57 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
   });
 
+  test("idea-4050 M1: SIGTERM during mocked unstage keeps handlers installed until after cleanup and metric emit, emitting interrupted once", async () => {
+    const order = [];
+    let disposed = false;
+    let sigHandler = null;
+    let h;
+    h = harness({
+      pollStatuses: ["pending", "denied"],
+      onStep: (s) => {
+        if (s === "unstage") {
+          order.push("unstage-start");
+          assert.equal(disposed, false, "signal handlers must still be installed during unstage");
+          sigHandler?.("SIGTERM");
+        }
+      },
+    });
+    const spawn = h.deps.spawnFn;
+    h.deps.spawnFn = (bin, args, opts) => {
+      const c = spawn(bin, args, opts);
+      if (bin !== "scp" && decodeStep(args).step === "unstage") {
+        c.on("close", () => order.push("unstage-close"));
+      }
+      return c;
+    };
+    h.deps.logMetric = async (m) => {
+      await new Promise((r) => setTimeout(r, 10));
+      h.metrics.push(m);
+      order.push(`metric:${m}`);
+    };
+    h.deps.guiDeps.registerSignals = (fn) => {
+      sigHandler = fn;
+      return () => {
+        disposed = true;
+        sigHandler = null;
+        order.push("dispose");
+      };
+    };
+    h.deps.guiDeps.exitFn = (c) => {
+      order.push(`exit ${c}`);
+      h.exits.push(c);
+    };
+    await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(disposed, true);
+    assert.deepEqual(h.exits, [143]);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
+    assert.equal(h.names().filter((s) => s === "unstage").length, 1);
+    const disposeIdx = order.indexOf("dispose");
+    assert.ok(order.indexOf("unstage-close") < disposeIdx, `unstage must finish before dispose: ${order.join(", ")}`);
+    assert.ok(order.indexOf("metric:remote: host=winbox mode=gui outcome=interrupted") < disposeIdx, `metric emit must finish before dispose: ${order.join(", ")}`);
+  });
+
   test("8100 cap: an oversized program line is refused before ssh or a card and emits invalid-request without command text", async () => {
     const h = harness();
     const secretPayload = "secretcmdpayload";

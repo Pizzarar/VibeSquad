@@ -766,15 +766,18 @@ export async function runRemoteGui(
     threw = true;
     throw e;
   } finally {
-    disposeSignals();
-    await cancelCard();
-    unstageOk = await removeStagedDir();
-    releaseSlot();
-    if (!cleanupOk || !unstageOk) {
-      if (!threw) code = EXIT_GUI_CLEANUP;
-      if (!state.aborted) state.outcome = "cleanup-failed";
+    try {
+      await cancelCard();
+      unstageOk = await removeStagedDir();
+      releaseSlot();
+      if (!cleanupOk || !unstageOk) {
+        if (!threw) code = EXIT_GUI_CLEANUP;
+        if (!state.aborted) state.outcome = "cleanup-failed";
+      }
+      await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
+    } finally {
+      disposeSignals();
     }
-    await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
   }
   return code;
 }
