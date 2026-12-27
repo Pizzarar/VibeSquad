@@ -29,6 +29,7 @@ import {
   setThinkingHelper,
   splitThinkingSuffix,
   thinkingLevelsFor,
+  catalogEntryFor,
   type ProviderSwitchTarget,
 } from "./DrawerHeader";
 
@@ -82,26 +83,21 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const liveModels = liveModelsState.provider === effectiveProvider
     ? liveModelsState.models
     : (providerModelsCache.get(effectiveProvider) ?? []);
-  const thinkingLevelsLoaded = liveModels.length > 0;
   const submitModel = (next: string) => {
     modelSubmittedRef.current = next;
     setModelError("");
     if (staged) {
       // Staging: pick the model for the *target* provider without touching the old agent.
       setModelValue(next);
-      const nextLevels = thinkingLevelsFor(agent, !DEMO, effectiveProvider, next, liveModels);
-      const nextDefault = nextLevels.includes("medium") ? "medium" : (nextLevels[0] ?? "");
+      // Only an owner model pick may change the effort, and only when that model's own catalog entry lists options without it.
       const currentThinking = staged.thinkingOptionId ?? agent.thinkingOptionId ?? "";
-      const clampThinking = !providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) &&
-        thinkingLevelsLoaded &&
-        Boolean(currentThinking) &&
-        nextLevels.length > 0 &&
-        !nextLevels.includes(currentThinking);
+      const ownLevels = providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) ? undefined : catalogEntryFor(liveModels, next)?.thinkingOptions?.map((o) => o.id);
+      const clampThinking = Boolean(currentThinking) && !!ownLevels && !ownLevels.includes(currentThinking);
       stageSwitch({
         ...staged,
         model: next,
         modelPicked: true, // idea-3109 r17 H4: an owner pick, not the prefilled model
-        ...(clampThinking ? { thinkingOptionId: nextDefault || null } : {}),
+        ...(clampThinking ? { thinkingOptionId: ownLevels.includes("medium") ? "medium" : ownLevels[0] } : {}),
       });
       return;
     }
@@ -337,22 +333,11 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     : (staged?.model ?? (modelValue || modelOptions[0] || ""));
   const thinkingLevels = thinkingLevelsFor(agent, !DEMO && !!staged, effectiveProvider, selectedModelValue, liveModels);
   const defaultThinking = thinkingLevels.includes("medium") ? "medium" : (thinkingLevels[0] ?? "");
-  const rawStagedThinking = usesThinkingSuffixes
+  const stagedThinking = usesThinkingSuffixes
     ? (staged
       ? (staged.thinkingOptionId ?? parsedModel.effort ?? defaultThinking)
       : (parsedModel.effort ?? agent.thinkingOptionId ?? defaultThinking))
     : (staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "");
-  const stagedThinking = staged && !usesThinkingSuffixes && thinkingLevelsLoaded && rawStagedThinking && thinkingLevels.length > 0 && !thinkingLevels.includes(rawStagedThinking)
-    ? defaultThinking
-    : rawStagedThinking;
-  const thinkingLevelsKey = thinkingLevels.join(",");
-  useEffect(() => {
-    if (!staged || usesThinkingSuffixes || !thinkingLevelsLoaded) return;
-    const current = staged.thinkingOptionId;
-    if (!current || !thinkingLevels.length || thinkingLevels.includes(current)) return;
-    stageSwitch({ ...staged, thinkingOptionId: defaultThinking || null });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-clamp when staged target/effort or available levels change
-  }, [staged?.provider, staged?.model, staged?.thinkingOptionId, usesThinkingSuffixes, thinkingLevelsLoaded, thinkingLevelsKey, defaultThinking]);
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select
               data-testid="drawer-thinking-select"
