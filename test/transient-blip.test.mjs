@@ -116,6 +116,7 @@ test("idea-4073: permanent TLS errors are not transient even with googleapis/EOF
     "EOF: x509: unknown CA",
     "x509: unknown\tCA",
     "no such host; certificate verify failed",
+    "EOF: TLS handshake: cert verify failed",
     "ECONNRESET: wrong version number",
   ]) {
     const c = classifyTransientError({ status: "error", lastError: m });

@@ -146,7 +146,7 @@ export const TRANSIENT_RETRY_PROMPT = "Transient network/API error encountered; 
 const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown\s+(?:ca\b|authority)|cert(?:ificate)?\s+verify\s+failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
 
 // idea-4073: permanent TLS cert/authority errors are checked before every transient rule (googleapis/EOF/reset/no such host can co-occur).
-const PERMANENT_TLS_RE = /unknown\s+(?:ca\b|authority)|certificate\s+verify\s+failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number/i;
+const PERMANENT_TLS_RE = /unknown\s+(?:ca\b|authority)|cert(?:ificate)?\s+verify\s+failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong\s+version\s+number/i;
 
 export function classifyTransientError(agent: PaseoAgent): {
   retryable: boolean;

@@ -175,7 +175,7 @@ test('failover: a capped OpenCode Go routes Work Order - DSP to Implement - Sonn
 });
 
 test('idea-4073: permanent TLS errors are excluded from UPSTREAM_FAILURE_RE, unknown cause is not', () => {
-  for (const m of ['TLS handshake: unknown CA', 'TLS handshake: unknown\tCA', 'googleapis EOF TLS handshake: certificate verify failed', 'ECONNRESET TLS handshake wrong version number', 'no such host x509: certificate signed by unknown authority']) {
+  for (const m of ['TLS handshake: unknown CA', 'TLS handshake: unknown\tCA', 'googleapis EOF TLS handshake: certificate verify failed', 'EOF: TLS handshake: cert verify failed', 'ECONNRESET TLS handshake wrong version number', 'no such host x509: certificate signed by unknown authority']) {
     assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
   }
   for (const m of ['TLS handshake: unknown cause', 'TLS handshake timeout']) assert.match(m, UPSTREAM_FAILURE_RE, m);
