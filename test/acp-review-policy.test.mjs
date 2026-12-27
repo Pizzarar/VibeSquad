@@ -1838,3 +1838,74 @@ test('idea-4003 r4: ordinary allow, deny, and reject_once replies remain unchang
   assert.equal(ordinaryReject.byId.get(100)?.outcome?.optionId, 'ro');
   assert.match(ordinaryReject.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
 });
+
+test('idea-4003 r5: vsMcpCall allows lead and brainstorm (meta, meta.labels, VS_ROLE) and refuses no-role, worker, former-lead, and VS_ROLE=worker over meta lead', async (t) => {
+  const allowed = [
+    ['meta.role=lead', { meta: { role: 'lead' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-ml' } }],
+    ['meta.role=brainstorm', { meta: { role: 'brainstorm' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-mb' } }],
+    ['meta.labels.role=lead', { meta: { labels: { role: 'lead' } }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-ll' } }],
+    ['meta.labels.role=brainstorm', { meta: { labels: { role: 'brainstorm' } }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-lb' } }],
+    ['VS_ROLE=lead', { meta: {}, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-el', VS_ROLE: 'lead' } }],
+    ['VS_ROLE=brainstorm', { meta: {}, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-eb', VS_ROLE: 'brainstorm' } }],
+  ];
+  for (const [label, opts] of allowed) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('list') }],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ao', `${label}: must allow_once`);
+    assert.equal(res.warnings.length, 0, `${label}: unexpected warnings: ${res.warnings.join('; ')}`);
+  }
+
+  const refused = [
+    ['no role with VS_AGENT_ID', { meta: {}, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-norole' } }],
+    ['role worker', { meta: { role: 'worker' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-worker' } }],
+    ['role former-lead', { meta: { role: 'former-lead' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-former' } }],
+    ['VS_ROLE=worker over meta lead', { meta: { role: 'lead' }, env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-override', VS_ROLE: 'worker' } }],
+  ];
+  for (const [label, opts] of refused) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('list') }],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `${label}: must refuse`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+  }
+});
+
+test('idea-4003 r5: vsMcpCall requires a non-blank string toolCallId for a lead and allows the next valid frame once', async (t) => {
+  const missingToolCallId = agyMcpToolCall('list');
+  delete missingToolCallId.toolCallId;
+  const badCases = [
+    ['object {}', agyMcpToolCall('list', { toolCallId: {} })],
+    ['array []', agyMcpToolCall('list', { toolCallId: [] })],
+    ['number 1', agyMcpToolCall('list', { toolCallId: 1 })],
+    ['empty string', agyMcpToolCall('list', { toolCallId: '' })],
+    ['whitespace string', agyMcpToolCall('list', { toolCallId: '   ' })],
+    ['missing toolCallId', missingToolCallId],
+  ];
+  for (const [label, badToolCall] of badCases) {
+    const res = await runAcpPermissions(t, {
+      provider: 'antigravity-cli',
+      mcp: true,
+      meta: { role: 'lead', profile: 'Lead - Gemini' },
+      env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r5-tcid' },
+      requests: [
+        { toolCall: badToolCall },
+        { toolCall: agyMcpToolCall('list') },
+      ],
+    });
+    assert.equal(res.responses.filter((r) => r.id === 100).length, 1, `${label}: exactly one reply`);
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `${label}: must refuse`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/, `${label}: denyReason`);
+    assert.equal(res.responses.filter((r) => r.id === 101).length, 1, `${label}: next valid frame gets one reply`);
+    assert.equal(res.byId.get(101)?.outcome?.optionId, 'ao', `${label}: next valid frame must allow_once`);
+    assertNoPendingPermissions(res.permissions, label);
+  }
+});

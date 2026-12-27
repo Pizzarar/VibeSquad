@@ -22,7 +22,7 @@ import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeCo
 import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { mktempStateRefusal } from '../rule-gates.mjs';
-import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, isLeadAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -552,6 +552,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
       const sourceGuard = usesSourceGuard(meta, env);
       const worker = isWorkerAgent(meta, env);
+      const leadAgent = isLeadAgent(meta, env);
       const role = meta.role ?? meta.labels?.role;
       if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
       const reviewPolicy = Boolean(readOnly) || isReviewWorkerEnv(env) || (worker && isReviewProfile(meta.profile ?? meta.labels?.profile));
@@ -862,7 +863,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
               const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
               const vsMcpCall = agy && sessionMcpServers.some((s) => s?.name === MCP_SERVER_NAME)
-                && toolKind === 'execute' && !execCmd && !worker && !reviewPolicy && !readOnly && !strictMode
+                && toolKind === 'execute' && !execCmd && leadAgent && !reviewPolicy && !readOnly && !strictMode
+                && typeof m.params?.toolCall?.toolCallId === 'string' && m.params.toolCall.toolCallId.trim().length > 0
                 && isVibesquadMcpToolCall(m.params?.toolCall);
               const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
                 ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
