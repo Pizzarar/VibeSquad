@@ -15,6 +15,7 @@ import {
   GUI_WRAPPER_PATH,
   buildGuiSpec,
   encodedPs,
+  guiMetricCmd,
   guiScripts,
   parseGuiResult,
   parseQueryUser,
@@ -166,6 +167,14 @@ describe("remote --gui helpers", () => {
     assert.match(wrapper, /if\s*\(\[string\]\$spec\.args\)\s*\{\s*\$sp\.ArgumentList\s*=\s*\[string\]\$spec\.args\s*\}/);
   });
 
+  test("idea-4050: guiMetricCmd logs basename of argv[0] and arg count only, never raw args or queries", () => {
+    assert.equal(guiMetricCmd(["notepad.exe"]), "notepad.exe (0 args)");
+    assert.equal(guiMetricCmd(["C:\\Windows\\System32\\notepad.exe", "https://example.com/view?token=abc123"]), "notepad.exe (1 arg)");
+    assert.equal(guiMetricCmd(["/usr/bin/chrome", "--app=https://example.com?sig=xyz", "café.txt"]), "chrome (2 args)");
+    assert.equal(guiMetricCmd(["https://example.com/open?redirect=https://evil/secret"]), "open (0 args)");
+    assert.equal(guiMetricCmd(["?secret=1"]), "unknown (0 args)");
+  });
+
   test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
     assert.equal(parseQueryUser(QUERY_ACTIVE.replace(/^VSGUI_USER.*\n/, ""), "winuser").active, true);
     assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n>winuser     console      1  Active  none  x\n", "WinUser").active, true);
@@ -234,6 +243,21 @@ describe("remote --gui flow", () => {
     assert.ok(h.posts.filter((p) => p.action === "poll").length <= 6);
     assert.match(h.stderr.text, /no answer within 30s/);
     assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
+  });
+
+  test("idea-4050: preflight-fail and server-400 paths emit metrics with basename + arg count and no args or URL queries", async () => {
+    const urlArg = "https://example.com/launch?token=querysecret999&sig=abc";
+    const hPreflight = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
+    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt"), hPreflight.deps), EXIT_GUI_NO_SESSION);
+    assert.equal(hPreflight.metrics.length, 1);
+    assert.match(hPreflight.metrics[0], /^remote: host=winbox agent=rn-test1 mode=gui exit=78 secs=\d+\.\d{2} cmd="viewer\.exe \(2 args\)"$/);
+    assert.doesNotMatch(hPreflight.metrics[0], /querysecret999|example\.com|café|Program Files/);
+
+    const h400 = harness({ requestError: Object.assign(new Error("400: bad argv"), { status: 400 }) });
+    assert.equal(await runRemote(gui("--", "C:\\Tools\\app.exe", urlArg), h400.deps), EXIT_GUI_NOT_APPROVED);
+    assert.equal(h400.metrics.length, 1);
+    assert.match(h400.metrics[0], /^remote: host=winbox agent=rn-test1 mode=gui exit=77 secs=\d+\.\d{2} cmd="app\.exe \(1 arg\)"$/);
+    assert.doesNotMatch(h400.metrics[0], /querysecret999|example\.com|Tools/);
   });
 
   test("card cannot be posted (429 / server down): exit 77, nothing run, staged folder removed", async () => {

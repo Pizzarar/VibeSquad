@@ -82,6 +82,14 @@ export function buildGuiSpec({ argv, timeoutSec, screenshotSec = 0 }) {
 /** The full Windows command line of the program (what the 8100 cap applies to). */
 export const guiCmdLine = (argv) => argv.map(quoteWinArg).join(" ");
 
+/** Metric-safe program summary: basename of argv[0] (query/fragment stripped) plus arg count — never raw args. */
+export function guiMetricCmd(argv) {
+  const exe = String(argv?.[0] ?? "").trim().split(/[?#]/)[0];
+  const base = path.win32.basename(exe) || "unknown";
+  const argc = Math.max(0, (Array.isArray(argv) ? argv.length : 0) - 1);
+  return `${base} (${argc} arg${argc === 1 ? "" : "s"})`;
+}
+
 const safeName = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "");
 const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
 const runDirExpr = (rel) => `$d = Join-Path $env:USERPROFILE ${psq(rel)}`;
@@ -720,7 +728,7 @@ export async function runRemoteGui(
   if (!cleanupOk || !unstageOk) code = EXIT_GUI_CLEANUP;
   if (typeof logMetric === "function") {
     try {
-      await logMetric(formatMetricLine({ host: hostCfg.name, agentId, mode: dryRun ? "gui-dry" : "gui", exitCode: code, secs: Math.max(0, (now() - startedAt) / 1000), cmd: cmdLine }));
+      await logMetric(formatMetricLine({ host: hostCfg.name, agentId, mode: dryRun ? "gui-dry" : "gui", exitCode: code, secs: Math.max(0, (now() - startedAt) / 1000), cmd: guiMetricCmd(argv) }));
     } catch {
       // best-effort telemetry
     }
