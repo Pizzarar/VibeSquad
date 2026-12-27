@@ -298,8 +298,8 @@ test("r10 H1: dropped owner steerOnly input gives empty carry", async (t) => {
   assert.equal(unansweredOwnerMessages(events).text, "", "dropped owner steer must produce empty carry");
 });
 
-// r10 M1: idle 260k lookup released after newer idle 100k snapshot gives 0 restarts, then later 260k gives 1.
-test("r10 M1: newer idle below-cap snapshot cancels stale 260k Buddy restart and leaves state armed for later crossing", async (t) => {
+// r10 M1 (updated for r16 rule 2): runner read decides token count, not concurrent live snapshot.
+test("r10 M1: runner read of 260k decides over concurrent idle 100k snapshot; no-usage snapshot does not suppress restart", async (t) => {
   const rootDir = mkTmp("r10-m1-root-");
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const r = makeFakeRunner();
@@ -337,13 +337,13 @@ test("r10 M1: newer idle below-cap snapshot cancels stale 260k Buddy restart and
 
   releaseFetch();
   await tick(40);
-  assert.equal(restarts.length, 0, "stale 260k lookup must not restart after newer idle 100k snapshot");
+  assert.deepEqual(restarts, ["rn-b-shrink"], "r16: runner read of 260k decides restart despite concurrent 100k event");
 
-  // A later real crossing of 260k still restarts once.
+  // A later 260k crossing does not double-restart.
   r.fetchAgent = async (id) => ({ agent: { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } } });
   r.usage("rn-b-shrink", 260_000, "idle");
   await tick(40);
-  assert.deepEqual(restarts, ["rn-b-shrink"], "later real 260k crossing restarts once");
+  assert.deepEqual(restarts, ["rn-b-shrink"], "already restarted Buddy does not double-restart");
 
   // A snapshot with no usage number does not count as small.
   r.agents.set("rn-b-nousage", {
@@ -359,17 +359,21 @@ test("r10 M1: newer idle below-cap snapshot cancels stale 260k Buddy restart and
   assert.deepEqual(restarts, ["rn-b-shrink", "rn-b-nousage"], "no-usage snapshot must not suppress restart");
 });
 
-// r11 M1: fetched 100k resolving after newer 265k upsert gives exactly 1 restart.
-test("r11 M1: fetched 100k resolving after newer 265k upsert still restarts once", async (t) => {
+// r11 M1 (updated for r16 rule 2 + rule 4): runner reads always return 100k -> 0 restarts, recheck triggers at most one more read (2 total).
+test("r11 M1: fetched 100k resolving after newer 265k upsert triggers one recheck read and does not restart when read stays 100k", async (t) => {
   const rootDir = mkTmp("r11-m1-root-");
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const r = makeFakeRunner();
   let releaseFetch = null;
+  let fetchCount = 0;
   const fetchStarted = new Promise((resolve) => {
     r.fetchAgent = async (id) => {
+      fetchCount += 1;
       const snap = { ...r.agents.get(id), status: "idle", queued: false, lastUsage: { contextWindowUsedTokens: 100_000 }, labels: { ...(r.agents.get(id)?.labels ?? {}) } };
-      resolve();
-      await new Promise((res) => { releaseFetch = res; });
+      if (fetchCount === 1) {
+        resolve();
+        await new Promise((res) => { releaseFetch = res; });
+      }
       return { agent: snap };
     };
   });
@@ -398,7 +402,8 @@ test("r11 M1: fetched 100k resolving after newer 265k upsert still restarts once
 
   releaseFetch();
   await tick(40);
-  assert.deepEqual(restarts, ["rn-b-grow"], "stale 100k fetch must not suppress newer 265k upsert");
+  assert.deepEqual(restarts, [], "r16: runner reads stayed 100k so no restart");
+  assert.equal(fetchCount, 2, "r16: queued 265k triggers one recheck read then stops");
 });
 
 // r11 M2: pending entry with live or archived respawnOf agent gives 0 blockers and empty file; list failure logs 1 blocker.
@@ -679,11 +684,15 @@ test("r9 H3: newer queued event wins over older idle fetchAgent snapshot; restar
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const r = makeFakeRunner();
   let releaseFetch = null;
+  let fetchCount = 0;
   const fetchStarted = new Promise((resolve) => {
     r.fetchAgent = async (id) => {
+      fetchCount += 1;
       const snap = { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } };
-      resolve();
-      await new Promise((res) => { releaseFetch = res; });
+      if (fetchCount === 1) {
+        resolve();
+        await new Promise((res) => { releaseFetch = res; });
+      }
       return { agent: snap };
     };
   });
@@ -973,7 +982,7 @@ test("r14 M1: ok compaction measured below restartTokens drops queued rechecks u
           return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 255_000 } } };
         }
         if (refreshMode === "throw") throw new Error("refresh down");
-        if (emitSecondHighDuringRefresh) {
+        if (emitSecondHighDuringRefresh && refreshCalls === 1) {
           refreshInFlight = true;
           await new Promise((r) => { releaseRefresh = r; });
           refreshInFlight = false;
@@ -1404,7 +1413,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     }
   });
 
-  await t.test("fresh read 255k then evaluateBuddy's fetch says 80k: does not fall back to older 255k", async () => {
+  await t.test("recheck replays with ONE fresh read while holding busy: read 1 says 255k restarts once without a second fetch", async () => {
     const c = await runControlled({
       fetchImpl: async ({ n, buddy }) => ({
         agent: {
@@ -1414,8 +1423,8 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
         },
       }),
     });
-    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "must not fall back to older 255k when newer read is 80k");
-    assert.equal(c.fetchCount, 2);
+    assert.deepEqual(c.afterSettle, [["manual", 150_000], ["restart", 255_000]], "r16: single fresh read of 255k decides restart");
+    assert.equal(c.fetchCount, 1);
   });
 
   await t.test("fresh read 255k then evaluateBuddy's fetch throws: restarts once using verified 255k", async () => {
@@ -1461,5 +1470,255 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
       fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, labels: { ...buddy.labels, "vs.restarted-into": "rn-new" }, lastUsage: { contextWindowUsedTokens: 255_000 } } }),
     });
     assert.deepEqual(cRetired.afterSettle, [["manual", 150_000]]);
+  });
+});
+
+test("r16: event only says look; runner read inside evaluation decides", async (t) => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const makeHarness = ({ fetchImpl, initialTokens = 155_000 } = {}) => {
+    const rootDir = mkTmp("r16-root-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    const calls = [];
+    const compactDone = deferred();
+    let fetchCount = 0;
+    const buddy = {
+      id: "rn-buddy-r16",
+      provider: "claude",
+      status: "idle",
+      queued: false,
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: initialTokens },
+    };
+    const emit = (tok, status = "idle") => {
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      buddy.status = status;
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+    };
+    const remove = () => {
+      for (const fn of listeners) fn({ kind: "remove", agentId: buddy.id });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      fetchAgent: async (id) => {
+        fetchCount += 1;
+        return fetchImpl({ n: fetchCount, id, buddy: { ...buddy, labels: { ...buddy.labels } } });
+      },
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = {
+      run: async (_a, opts) => {
+        calls.push(["manual", opts.cap]);
+        if (opts.labels) buddy.labels = { ...buddy.labels, ...opts.labels };
+        await compactDone.promise;
+        return { outcome: "ok", after: 80_000 };
+      },
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartBuddy: async (body) => { calls.push(["restart", body.usedTokens]); return { ok: true }; },
+    });
+    t.after(() => w.stop());
+    const restarts = () => calls.filter(([k]) => k === "restart");
+    return { w, emit, remove, releaseCompact: () => compactDone.resolve(), restarts, fetchCount: () => fetchCount };
+  };
+
+  await t.test("delayed 140k row replaces queued 255k; reads say 255k: exactly one restart, no further event", async () => {
+    const h = makeHarness({
+      fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 255_000 } } }),
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.emit(140_000);
+    h.releaseCompact();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [["restart", 255_000]]);
+    assert.equal(h.fetchCount(), 1);
+  });
+
+  await t.test("delayed 255k upsert during read; read 1 says 80k and read 2 says 80k: no restart, reads stop at 2", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const h = makeHarness({
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+        }
+        return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 80_000 } } };
+      },
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    await read1Started.promise;
+    h.emit(255_000);
+    read1Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), []);
+    assert.equal(h.fetchCount(), 2);
+  });
+
+  await t.test("delayed 255k upsert during normal fetch that returns 80k, next read also 80k: no restart, reads stop at 2", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const h = makeHarness({
+      initialTokens: 255_000,
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+        }
+        return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 80_000 } } };
+      },
+    });
+    h.emit(255_000);
+    await read1Started.promise;
+    h.emit(255_000);
+    read1Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), []);
+    assert.equal(h.fetchCount(), 2);
+  });
+
+  await t.test("255k upsert during read that said 80k, next read says 255k: exactly one restart", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const h = makeHarness({
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+          return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 80_000 } } };
+        }
+        return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 255_000 } } };
+      },
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    await read1Started.promise;
+    h.emit(255_000);
+    read1Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), [["restart", 255_000]]);
+    assert.equal(h.fetchCount(), 2);
+  });
+
+  await t.test("stop during the first read: no restart, no further reads", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const h = makeHarness({
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+        }
+        return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 255_000 } } };
+      },
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    await read1Started.promise;
+    h.w.stop();
+    read1Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), []);
+    assert.equal(h.fetchCount(), 1);
+  });
+
+  await t.test("stop during the second read: no restart, no further reads", async () => {
+    const read1Started = deferred();
+    const read1Release = deferred();
+    const read2Started = deferred();
+    const read2Release = deferred();
+    const h = makeHarness({
+      fetchImpl: async ({ n, buddy }) => {
+        if (n === 1) {
+          read1Started.resolve();
+          await read1Release.promise;
+          return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 80_000 } } };
+        }
+        if (n === 2) {
+          read2Started.resolve();
+          await read2Release.promise;
+        }
+        return { agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 255_000 } } };
+      },
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    await read1Started.promise;
+    h.emit(255_000);
+    read1Release.resolve();
+    await read2Started.promise;
+    h.w.stop();
+    read2Release.resolve();
+    await tick(60);
+    assert.deepEqual(h.restarts(), []);
+    assert.equal(h.fetchCount(), 2);
+  });
+
+  await t.test("stop between compaction and replay: no restart, no reads", async () => {
+    const h = makeHarness({
+      fetchImpl: async ({ buddy }) => ({ agent: { ...buddy, lastUsage: { contextWindowUsedTokens: 255_000 } } }),
+    });
+    h.emit(155_000);
+    await tick(20);
+    h.emit(255_000);
+    h.releaseCompact();
+    h.w.stop();
+    await tick(60);
+    assert.deepEqual(h.restarts(), []);
+    assert.equal(h.fetchCount(), 0);
+  });
+
+  await t.test("agent removed during a read: no restart", async () => {
+    for (const [label, initialTokens, fetchBody] of [
+      ["recheck read returns 255k", 155_000, (b) => ({ agent: { ...b, lastUsage: { contextWindowUsedTokens: 255_000 } } })],
+      ["normal read returns empty", 255_000, () => ({})],
+      ["normal read returns 255k", 255_000, (b) => ({ agent: { ...b, lastUsage: { contextWindowUsedTokens: 255_000 } } })],
+    ]) {
+      const readStarted = deferred();
+      const readRelease = deferred();
+      const h = makeHarness({
+        initialTokens,
+        fetchImpl: async ({ buddy }) => {
+          readStarted.resolve();
+          await readRelease.promise;
+          return fetchBody(buddy);
+        },
+      });
+      if (initialTokens < 250_000) {
+        h.emit(initialTokens);
+        await tick(20);
+        h.emit(255_000);
+        h.releaseCompact();
+      } else {
+        h.emit(initialTokens);
+      }
+      await readStarted.promise;
+      h.remove();
+      readRelease.resolve();
+      await tick(60);
+      assert.deepEqual(h.restarts(), [], label);
+    }
   });
 });

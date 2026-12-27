@@ -85,6 +85,15 @@ export function startTokenWatcher({
   const busy = new Set();
   const restarted = new Set();
   const restartRetried = new Set();
+  let stopped = false;
+
+  async function readFreshAgent(id) {
+    if (typeof runner.fetchAgent !== "function") return null;
+    try {
+      const a = (await runner.fetchAgent(id))?.agent ?? null;
+      return a && (!a.id || a.id === id) ? a : null;
+    } catch { return null; }
+  }
 
   // Compaction logs to the agent's own lane. Buddies use it by default.
   const compact =
@@ -162,9 +171,21 @@ export function startTokenWatcher({
     return false;
   }
 
-  async function evaluateBuddy(agent) {
+  async function evaluateBuddy(agent, { recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
     let labels = agent.labels ?? {};
     if (labels["vs.restarted-into"] || restarted.has(agent.id) || cooldownTimers.has(agent.id) || retryTimers.has(agent.id)) return;
+    const wasLive = live.has(agent.id);
+    const goneOrStopped = () => stopped || (wasLive && !live.has(agent.id));
+    const liveStop = () => { clearCooldownTimer(agent.id); clearRetryTimer(agent.id); restartWaiting.delete(agent.id); };
+    const prefetched = isRecheck ? await readFreshAgent(agent.id) : null;
+    if (isRecheck) {
+      if (goneOrStopped()) return;
+      if (prefetched && !isLiveBuddy(prefetched)) { liveStop(); return; }
+      if (!prefetched && afterCompactBelowCap) return { compactedBelowCap: true };
+      agent = prefetched ?? live.get(agent.id) ?? agent;
+      if (!prefetched && !isLiveBuddy(agent)) return;
+      labels = agent.labels ?? {};
+    }
     const used = leadUsedTokens(agent);
     const { compactTokens = BRAINSTORM_COMPACT_DEFAULT, restartTokens } = getBuddyThresholds(agent);
     // H3: Buddies follow the coordinator's rules: no 80k warning, compact in place at 150k, automatic restart only at 250k.
@@ -202,6 +223,7 @@ export function startTokenWatcher({
         armed: true,
         labels: { ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt },
       }).catch(() => null);
+      if (goneOrStopped()) return;
       if (compactBusy(res)) {
         restartWaiting.add(agent.id);
         return;
@@ -226,25 +248,17 @@ export function startTokenWatcher({
     }
 
     // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
-    const nowSnap = isBusyForRestart(agent) || typeof runner.fetchAgent !== "function" ? null : (await runner.fetchAgent(agent.id).catch(() => null))?.agent;
-    if (nowSnap && !isLiveBuddy(nowSnap)) {
-      clearCooldownTimer(agent.id);
-      clearRetryTimer(agent.id);
-      restartWaiting.delete(agent.id);
-      return;
-    }
-    const belowRestartCap = (a) => { const u = a ? leadUsedTokens(a) : 0; return u > 0 && u < restartTokens; };
+    const nowSnap = isRecheck ? prefetched : (isBusyForRestart(agent) ? null : await readFreshAgent(agent.id));
+    if (goneOrStopped()) return;
+    if (nowSnap && !isLiveBuddy(nowSnap)) { liveStop(); return; }
     if (isBusyForRestart(agent) || isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) {
       restartWaiting.add(agent.id);
       return;
     }
-    const latestSnap = () => { const cur = live.get(agent.id); return cur && cur !== agent ? cur : (nowSnap ?? agent); };
-    if (belowRestartCap(latestSnap())) { restartWaiting.delete(agent.id); return; }
+    const freshUsed = nowSnap ? leadUsedTokens(nowSnap) : 0;
+    if (freshUsed > 0 && freshUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
     if (restartRetried.has(agent.id)) {
-      if (typeof runner.fetchAgent === "function" && !nowSnap) {
-        restartWaiting.delete(agent.id);
-        return;
-      }
+      if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
       let otherLive = false;
       try {
         otherLive = await hasOtherLiveBuddy(nowSnap ?? agent);
@@ -253,23 +267,17 @@ export function startTokenWatcher({
         console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
         return;
       }
-      if (otherLive) {
-        restarted.add(agent.id);
-        restartWaiting.delete(agent.id);
-        return;
-      }
-      if (isBusyForRestart(live.get(agent.id))) {
-        restartWaiting.add(agent.id);
-        return;
-      }
-      if (belowRestartCap(latestSnap())) { restartWaiting.delete(agent.id); return; }
+      if (goneOrStopped() || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { restartWaiting.delete(agent.id); return; }
+      if (otherLive) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
+      if (isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     }
     restartWaiting.delete(agent.id);
+    if (goneOrStopped() || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) return;
     restarted.add(agent.id);
     let res;
     let err = null;
     try {
-      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: used, oldAgent: agent });
+      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: freshUsed > 0 ? freshUsed : used, oldAgent: agent });
     } catch (e) {
       err = e;
     }
@@ -300,7 +308,7 @@ export function startTokenWatcher({
   }
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
-  async function evaluate(agent, { source = "agent" } = {}) {
+  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
     if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
@@ -316,53 +324,33 @@ export function startTokenWatcher({
       else clearHardCapTimer(agent.id);
       return { role, result };
     }
-    if (role === "brainstorm") return { role, result: await evaluateBuddy(agent) };
+    if (role === "brainstorm") return { role, result: await evaluateBuddy(agent, { recheck: isRecheck, afterCompactBelowCap }) };
     if (role === "worker" || role === "digest") {
       return { role, result: source === "roster" ? workers.observeWorker(agent) : await workers.evaluateWorker(agent) };
     }
     return { role };
   }
 
-  const isOverBuddyCap = (a) => Boolean(
-    a && isLiveBuddy(a) && !restarted.has(a.id) &&
-    !cooldownTimers.has(a.id) && !retryTimers.has(a.id) &&
-    leadUsedTokens(a) >= getBuddyThresholds(a).restartTokens,
-  );
-  // r15 M1: a queued >= restartTokens reading during an ok(<restartTokens) compaction may be newer than the sample.
-  // Decide with one fresh runner read without holding `busy`; if another evaluation starts meanwhile, queue the recheck.
-  function recheckCompactedBuddy(id, cur) {
-    if (typeof runner.fetchAgent !== "function") return;
-    Promise.resolve()
-      .then(() => runner.fetchAgent(id))
-      .then((res) => {
-        const fresh = res?.agent;
-        if (!fresh || fresh.id !== id || !isOverBuddyCap(fresh) || !live.has(id)) return;
-        if (busy.has(id)) { recheck.add(id); return; }
-        if (live.get(id) === cur) live.set(id, fresh);
-        runEvaluate(fresh, "agent");
-      })
-      .catch(() => {});
-  }
-  const recheck = new Set(); // waiting Buddies (or Buddies at/over restartTokens) whose event landed while their evaluation was busy: re-run on the latest snapshot
+  // r16: runner read inside evaluateBuddy decides; live is only for busy state and presence.
+  const recheck = new Set();
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
-  function runEvaluate(agent, source) {
+  function runEvaluate(agent, source, opts) {
+    if (stopped) return;
     busy.add(agent.id);
-    let dropRecheck = false;
-    evaluate(agent, { source })
-      .then((out) => { dropRecheck = out?.result?.compactedBelowCap === true; })
+    let compactedBelowCap = false;
+    evaluate(agent, { source, ...opts })
+      .then((out) => { compactedBelowCap = out?.result?.compactedBelowCap === true; })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
         busy.delete(agent.id);
+        if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (dropRecheck && !retry) {
-          if (isOverBuddyCap(cur)) recheckCompactedBuddy(agent.id, cur);
-          return;
+        if (!cur) return;
+        if (retry) { runEvaluate(cur, "agent"); return; }
+        if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
+          runEvaluate(cur, "agent", { recheck: true, afterCompactBelowCap: compactedBelowCap });
         }
-        const waiting = restartWaiting.has(agent.id);
-        const overRestartCap = Boolean(cur && !waiting && !retry && isOverBuddyCap(cur));
-        const next = cur && (waiting || retry || overRestartCap) ? cur : null;
-        if (next) runEvaluate(next, "agent");
       });
   }
 
@@ -595,6 +583,9 @@ export function startTokenWatcher({
     }
   });
   const stopAll = () => {
+    stopped = true;
+    recheck.clear();
+    leadRecheck.clear();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
     for (const t of hardCapTimers.values()) clearTimeout(t);
