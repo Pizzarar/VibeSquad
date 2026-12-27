@@ -21,7 +21,7 @@ import {
 } from "../server/lead-handoff.mjs";
 import { inputSender } from "../server/input-provenance.mjs";
 import { BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
-import { WORKER_REVIEWER_WRAP_NUDGE, WORKER_WRAP_NUDGE_NO_RESUME } from "../server/worker-context-guard.mjs";
+import * as workerContextGuard from "../server/worker-context-guard.mjs";
 import { unansweredOwnerMessages } from "../server/brainstorm.mjs";
 import { openCommitmentLedger } from "../server/commitments.mjs";
 import { BRAINSTORM_PACK, LEAD_FALLBACK_PACK, rolePack } from "../server/hooks/agent-duties.ts";
@@ -63,9 +63,10 @@ test("part 1 + Hub80: 150k lead wrap-up nudge is removed; remaining automatic no
   assert.match(BRAINSTORM_WARN_NUDGE, /not from the owner/i);
   assert.match(BRAINSTORM_WARN_NUDGE, /not a hold/i);
 
-  for (const w of [WORKER_WRAP_NUDGE_NO_RESUME, WORKER_REVIEWER_WRAP_NUDGE]) {
-    assert.match(w, /automatic VibeSquad notice, not from the owner/i);
-  }
+  assert.equal(workerContextGuard.WORKER_WIP_NUDGE, undefined);
+  assert.equal(workerContextGuard.WORKER_WRAP_NUDGE_NO_RESUME, undefined);
+  assert.equal(workerContextGuard.WORKER_REVIEWER_WRAP_NUDGE, undefined);
+  assert.equal(workerContextGuard.WORKER_WRAP_NUDGE, undefined);
 });
 
 test("Hub80: no 150k nudge on any provider; failed compaction retries on a later idle; 250k prompt fires at most once", async () => {
