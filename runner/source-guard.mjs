@@ -65,7 +65,7 @@ function scriptTargets(text) {
 }
 
 function patchPaths(text) {
-  return Array.from(String(text ?? '').matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm), m => m[1].trim());
+  return Array.from(String(text ?? '').matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm), m => m[1].replace(/\r$/, ''));
 }
 
 // Only allow a file-backed git apply in main when its standard patch headers
@@ -973,7 +973,7 @@ export function grokLeadToolRefusal(tool, cwd = process.cwd(), env = process.env
   if (kind === 'move') {
     const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
     const paths = [...new Set([...toolPaths(tool), ...MOVE_PATH_FIELDS.map(field => input?.[field])]
-      .filter(p => typeof p === 'string' && p.trim()).map(p => p.trim()))];
+      .filter(p => typeof p === 'string' && p.trim().length > 0))];
     if (paths.length < 2) return 'Grok Lead refused a move request with no usable destination path (both endpoints required)';
     return check(cwd, paths);
   }

@@ -1218,7 +1218,7 @@ function isMoveTool(tool) {
   return [tool.tool_name, tool.name, tool.title].some((n) => typeof n === 'string' && n.trim().toLowerCase() === 'move');
 }
 
-const nonEmptyStrings = (arr) => arr.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim());
+const nonEmptyStrings = (arr) => arr.filter((p) => typeof p === 'string' && p.trim().length > 0);
 
 function moveToolPaths(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;

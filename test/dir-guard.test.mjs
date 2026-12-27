@@ -1490,19 +1490,20 @@ test("Solid647 H1: unknown cwd after cd does not skip command substitutions or n
   }
 
   // Fixed literal safe absolute mktemp -d and harmless commands under unknown cwd remain allowed
+  const safeDir = fw(join(repo, "foo"));
   for (const cmd of [
     'cd "$UNKNOWN"; $(mktemp -d /tmp/foo.XXXXXX)',
     'cd "$UNKNOWN"; bash -c \'mktemp -d /tmp/foo.XXXXXX\'',
     'cd "$UNKNOWN"; $(echo hi)',
     'cd "$UNKNOWN"; bash -c \'echo hi\'',
     'cd "$UNKNOWN"; bash -c \'cd /tmp && mktemp -d foo.XXXXXX\'',
-    'cd "$UNKNOWN"; $(mkdir /tmp/foo)',
+    `cd "$UNKNOWN"; $(mkdir ${safeDir})`,
   ]) {
     assert.equal(checkMktemp(cmd), null, `mktempStateRefusal should allow: ${cmd}`);
     assert.equal(checkHook(cmd), null, `hookRuleRefusal should allow: ${cmd}`);
     assert.equal(checkAcp(cmd), null, `acpGateRefusal should allow: ${cmd}`);
   }
-  assert.equal(analyzeDirsCreatedBy('cd "$UNKNOWN"; $(mkdir /tmp/foo)', { cwd: repo, env: wEnv }).uncertain, null);
+  assert.equal(analyzeDirsCreatedBy(`cd "$UNKNOWN"; $(mkdir ${safeDir})`, { cwd: repo, env: wEnv }).uncertain, null);
 });
 
 test("Solid647 H2: writeGuardRefusal requires both usable source and destination endpoints for move tools", () => {
@@ -1562,4 +1563,48 @@ test("Solid647 H2: writeGuardRefusal requires both usable source and destination
     const refusal = writeGuardRefusal(tool, { cwd: repo, env: wEnv }) ?? "";
     assert.match(refusal, /internal state/, label);
   }
+});
+
+test("Solid649 H1: writeGuardRefusal preserves leading and trailing whitespace in path names", () => {
+  if (process.platform === "win32") return;
+  const sHome = join(root, "h649-h1");
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-649-h1", VS_ROLE: "worker" };
+  const wt = join(sHome, ".vibesquad", "worktrees", "wt");
+  const vsSecret = join(sHome, ".vibesquad", "profiles.json");
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(vsSecret, "{}");
+  const safeFile = join(wt, "note.txt");
+  const trickyTrailingLink = join(wt, "note.txt ");
+  const leadSafe = join(wt, "lead.txt");
+  const trickyLeadingLink = join(wt, " lead.txt");
+  writeFileSync(safeFile, "ok");
+  writeFileSync(leadSafe, "ok");
+  symlinkSync(vsSecret, trickyTrailingLink);
+  symlinkSync(vsSecret, trickyLeadingLink);
+
+  const worktreesTrailingSpace = join(sHome, ".vibesquad", "worktrees ");
+  const safeA = join(repo, "a.txt");
+
+  // Exact untrimmed paths that resolve into ~/.vibesquad internal state MUST be refused,
+  // even when their trimmed forms point to a managed root or harmless file.
+  for (const [label, tool, cwd] of [
+    ["write trailing space on managed worktrees root", { kind: "write", rawInput: { path: worktreesTrailingSpace } }, repo],
+    ["edit trailing space symlink to internal state", { kind: "edit", rawInput: { path: trickyTrailingLink } }, repo],
+    ["delete leading space relative symlink to internal state", { kind: "delete", rawInput: { path: " lead.txt" } }, wt],
+    ["move dest trailing space on managed worktrees root", { kind: "move", rawInput: { source: safeA, destination: worktreesTrailingSpace } }, repo],
+    ["move source trailing space symlink to internal state", { kind: "move", rawInput: { source: trickyTrailingLink, destination: safeA } }, repo],
+    ["move location trailing space on managed worktrees root", { kind: "move", rawInput: {}, locations: [{ path: safeA }, { path: worktreesTrailingSpace }] }, repo],
+    ["apply_patch trailing space on managed worktrees root", { tool_name: "apply_patch", tool_input: { patch: `*** Begin Patch\n*** Update File: ${worktreesTrailingSpace}\n*** End Patch` } }, repo],
+    ["apply_patch trailing space symlink to internal state", { tool_name: "apply_patch", tool_input: { patch: `*** Begin Patch\n*** Update File: ${trickyTrailingLink}\n*** End Patch` } }, repo],
+    ["apply_patch leading space relative symlink", { tool_name: "apply_patch", tool_input: { patch: "*** Begin Patch\n*** Update File:  lead.txt\n*** End Patch" } }, wt],
+  ]) {
+    const refusal = writeGuardRefusal(tool, { cwd, env: wEnv }) ?? "";
+    assert.match(refusal, /internal state/, label);
+  }
+
+  // Ordinary trimmed counterparts remain allowed.
+  assert.equal(writeGuardRefusal({ kind: "write", rawInput: { path: safeFile } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "delete", rawInput: { path: "lead.txt" } }, { cwd: wt, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ kind: "write", rawInput: { path: join(sHome, ".vibesquad", "worktrees", "wt", "ok.txt") } }, { cwd: repo, env: wEnv }), null);
+  assert.equal(writeGuardRefusal({ tool_name: "apply_patch", tool_input: { patch: `*** Begin Patch\n*** Update File: ${safeFile}\n*** End Patch` } }, { cwd: repo, env: wEnv }), null);
 });
