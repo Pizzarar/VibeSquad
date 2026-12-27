@@ -21,7 +21,6 @@ import {
   hasKeptChangeCards,
   mergeChangeMarks,
   normalizeMarks,
-  reconcileMarks,
   withCardFingerprints,
 } from "./conference-changes.mjs";
 import {
@@ -548,6 +547,13 @@ export function createConferenceRoom(opts = {}) {
     return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}`;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
+  const hasAnyMarks = marks => Boolean(
+    marks && (
+      Object.keys(marks.cards ?? {}).length > 0
+      || Object.keys(marks.questions ?? {}).length > 0
+      || (typeof marks.roomNote === "string" && marks.roomNote.trim())
+    ),
+  );
   const currentCardsRevision = changes => {
     const ids = Array.isArray(changes?.cards) ? changes.cards.map(c => c?.id ?? "").join(",") : "";
     return `${changes?.generatedAt ?? ""}|${changes?.source ?? ""}|${ids}`;
@@ -1007,12 +1013,18 @@ export function createConferenceRoom(opts = {}) {
     const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
     if (room.changes) {
-      const changes = withCardFingerprints(room.changes);
-      const savedRoundId = changes.sourceRoundId ?? changes.roundId ?? null;
-      const revMatches = changes.sourceRevision === currentRevision && savedRoundId === currentRoundId;
-      return revMatches ? { changes, generating } : { changes, generating, needsGenerate: true };
+      const savedRoundId = room.changes.sourceRoundId ?? room.changes.roundId ?? null;
+      if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) {
+        return { changes: { ...withCardFingerprints(room.changes), final: !generating }, generating };
+      }
     }
-    return { changes: buildFallbackChanges(room), generating, needsGenerate: true };
+    const plain = {
+      ...buildFallbackChanges(room),
+      sourceRevision: currentRevision,
+      sourceRoundId: currentRoundId,
+      final: false,
+    };
+    return { changes: plain, generating, needsGenerate: !generating };
   }
 
   function generateChanges(id) {
@@ -1037,6 +1049,7 @@ export function createConferenceRoom(opts = {}) {
       });
       extracted.sourceRevision = targetRevision;
       extracted.sourceRoundId = targetRoundId;
+      extracted.final = true;
 
       const noWrite = Symbol("superseded-changes");
       let result = null;
@@ -1044,13 +1057,23 @@ export function createConferenceRoom(opts = {}) {
         await write(rooms => {
           const current = roomById(rooms, id);
           if (roomSourceRevision(current) !== targetRevision) {
-            result = current.changes ? withCardFingerprints(current.changes) : buildFallbackChanges(current);
+            const currentRev = roomSourceRevision(current);
+            const currentRoundId = latestCompletedRoundForChanges(current)?.roundId ?? null;
+            const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
+            const isCurrentFinal = Boolean(current.changes && current.changes.sourceRevision === currentRev && savedRoundId === currentRoundId);
+            result = isCurrentFinal
+              ? { ...withCardFingerprints(current.changes), final: true }
+              : { ...buildFallbackChanges(current), sourceRevision: currentRev, sourceRoundId: currentRoundId, final: false };
             throw noWrite;
           }
-          // Preserve marks saved before or while extraction was in flight, matching fallback -> model cards safely.
-          const prevCards = current.changes?.cards ?? snapshot.changes?.cards ?? [];
-          extracted.marks = reconcileMarks(prevCards, extracted.cards, current.changes?.marks);
+          // Archive any previous card set (with its own marks) instead of carrying marks silently onto a new set.
+          if (current.changes && (current.changes.sourceRevision !== targetRevision || hasAnyMarks(current.changes.marks))) {
+            const history = Array.isArray(current.changesHistory) ? current.changesHistory : [];
+            current.changesHistory = [...history, current.changes].slice(-10);
+          }
+          extracted.marks = { cards: {}, questions: {} };
           current.changes = withCardFingerprints(extracted);
+          current.changes.final = true;
           result = current.changes;
           return current;
         });
@@ -1070,9 +1093,19 @@ export function createConferenceRoom(opts = {}) {
   async function updateChangesMarks(id, input) {
     const saved = await write(rooms => {
       const current = roomById(rooms, id);
-      if (!current.changes) current.changes = withCardFingerprints(buildFallbackChanges(current));
-      const activeChanges = withCardFingerprints(current.changes);
-      const validCardIds = new Set((activeChanges.cards ?? []).map(c => c?.id).filter(Boolean));
+      const currentRevision = roomSourceRevision(current);
+      const savedRoundId = current.changes?.sourceRoundId ?? current.changes?.roundId ?? null;
+      const currentRoundId = latestCompletedRoundForChanges(current)?.roundId ?? null;
+      const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
+      const isFinal = Boolean(current.changes && current.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);
+      if (!isFinal || generating) {
+        throw new ChangesError(409, "Cards are still being made. Wait until they finish before marking.", {
+          changes: { ...(isFinal ? withCardFingerprints(current.changes) : buildFallbackChanges(current)), sourceRevision: currentRevision, sourceRoundId: currentRoundId, final: false },
+          marks: { cards: {}, questions: {} },
+        });
+      }
+      const activeChanges = { ...withCardFingerprints(current.changes), final: true };
+      const cardById = new Map((activeChanges.cards ?? []).map(c => [c.id, c]));
       const conflict = () => {
         throw new ChangesError(409, "Cards changed after you loaded them. Review the updated cards and try again.", {
           changes: activeChanges,
@@ -1085,43 +1118,58 @@ export function createConferenceRoom(opts = {}) {
         }
         if (typeof input.cardId === "string") {
           const trimmed = input.cardId.trim();
-          if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed) && !validCardIds.has(trimmed)) {
-            conflict();
+          const card = cardById.get(trimmed);
+          if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed)) {
+            if (!card) conflict();
+            if (typeof input.fingerprint === "string" && input.fingerprint && input.fingerprint !== cardProposalFingerprint(card)) {
+              conflict();
+            }
           }
         }
         if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
           && input.marks.cards && typeof input.marks.cards === "object" && !Array.isArray(input.marks.cards)) {
-          for (const cardId of Object.keys(input.marks.cards)) {
-            if (!["__proto__", "constructor", "prototype"].includes(cardId) && !validCardIds.has(cardId)) {
+          for (const [cardId, patch] of Object.entries(input.marks.cards)) {
+            if (["__proto__", "constructor", "prototype"].includes(cardId)) continue;
+            const card = cardById.get(cardId);
+            if (!card) conflict();
+            if (patch && typeof patch === "object" && typeof patch.fingerprint === "string" && patch.fingerprint && patch.fingerprint !== cardProposalFingerprint(card)) {
               conflict();
             }
           }
         }
       }
-      current.changes.marks = mergeChangeMarks(current.changes.marks, input);
+      current.changes.marks = mergeChangeMarks(current.changes.marks, input, activeChanges.cards);
       return current;
     });
-    return { marks: saved.changes.marks };
+    return { marks: saved.changes.marks, changes: { ...withCardFingerprints(saved.changes), final: true } };
   }
 
   function graduationRoom(id, { fromChanges = false, expectedKept } = {}) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
     if (fromChanges) {
-      if (!hasKeptChangeCards(room)) {
-        throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
+      const currentRevision = roomSourceRevision(room);
+      const savedRoundId = room.changes?.sourceRoundId ?? room.changes?.roundId ?? null;
+      const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
+      const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
+      const isFinal = Boolean(room.changes && room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId);
+      if (!isFinal || generating) {
+        throw new ChangesError(409, "Cards are still being made for this round. Wait until they finish before building.", {
+          changes: { ...(isFinal ? withCardFingerprints(room.changes) : buildFallbackChanges(room)), sourceRevision: currentRevision, sourceRoundId: currentRoundId, final: false },
+          marks: { cards: {}, questions: {} },
+        });
       }
+      const activeChanges = { ...withCardFingerprints(room.changes), final: true };
+      const cardById = new Map((activeChanges.cards ?? []).map(c => [c.id, c]));
+      const cardMarks = activeChanges.marks?.cards ?? {};
+      const currentKeptIds = new Set(
+        (activeChanges.cards ?? []).filter(c => cardMarks[c.id]?.mark === "keep").map(c => c.id),
+      );
       if (expectedKept !== undefined) {
-        const activeChanges = withCardFingerprints(room.changes);
-        const cardById = new Map((activeChanges?.cards ?? []).map(c => [c.id, c]));
-        const cardMarks = activeChanges?.marks?.cards ?? {};
-        const currentKeptIds = new Set(
-          (activeChanges?.cards ?? []).filter(c => cardMarks[c.id]?.mark === "keep").map(c => c.id),
-        );
         const conflict = () => {
           throw new ChangesError(409, "Some kept cards changed after regeneration. Review them and click Build it again.", {
             changes: activeChanges,
-            marks: normalizeMarks(activeChanges?.marks),
+            marks: normalizeMarks(activeChanges.marks),
           });
         };
         if (!Array.isArray(expectedKept) || !expectedKept.length) conflict();
@@ -1133,11 +1181,16 @@ export function createConferenceRoom(opts = {}) {
           if (seen.has(item.cardId)) conflict();
           seen.add(item.cardId);
           const card = cardById.get(item.cardId);
-          if (!card || cardMarks[item.cardId]?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
+          const entry = cardMarks[item.cardId];
+          if (!card || entry?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
             conflict();
           }
+          if (entry.fingerprint && entry.fingerprint !== item.fingerprint) conflict();
         }
         if (seen.size !== currentKeptIds.size) conflict();
+      }
+      if (!hasKeptChangeCards(room)) {
+        throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
       }
       return room;
     }
@@ -1252,7 +1305,7 @@ export function createConferenceRoom(opts = {}) {
 
   function list({ squad, includeArchived } = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
-      .map(({ rounds, docs = [], changes: _changes, ...room }) => ({
+      .map(({ rounds, docs = [], changes: _changes, changesHistory: _changesHistory, ...room }) => ({
         ...room, docs: docs.map(({ text, ...metadata }) => metadata),
         roundCount: rounds.length,
         roundTimes: rounds.map(r => r.ts).filter(Boolean),

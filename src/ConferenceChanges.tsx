@@ -349,21 +349,6 @@ function cardsRevisionOf(state: RoomChangesState | null): string {
   return `${state.generatedAt ?? ""}|${state.source ?? ""}|${ids}`;
 }
 
-function fieldKeyTarget(fieldKey: string): { kind: "card" | "question" | "room"; id?: string } {
-  if (fieldKey.startsWith("card-mark:")) return { kind: "card", id: fieldKey.slice("card-mark:".length) };
-  if (fieldKey.startsWith("card-note:")) return { kind: "card", id: fieldKey.slice("card-note:".length) };
-  if (fieldKey.startsWith("q-choice:")) return { kind: "question", id: fieldKey.slice("q-choice:".length) };
-  if (fieldKey.startsWith("q-answer:")) return { kind: "question", id: fieldKey.slice("q-answer:".length) };
-  return { kind: "room" };
-}
-
-function isFieldKeyInState(fieldKey: string, cardIds: Set<string>, questionIds: Set<string>): boolean {
-  const target = fieldKeyTarget(fieldKey);
-  if (target.kind === "card") return Boolean(target.id && cardIds.has(target.id));
-  if (target.kind === "question") return Boolean(target.id && questionIds.has(target.id));
-  return true;
-}
-
 function normalizeServerMarks(raw?: OwnerChangeMarks): OwnerChangeMarks {
   if (!raw) return EMPTY_MARKS;
   return {
@@ -372,56 +357,6 @@ function normalizeServerMarks(raw?: OwnerChangeMarks): OwnerChangeMarks {
     ...(raw.roomNote ? { roomNote: raw.roomNote } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
-}
-
-function mergeLocalIntoServerMarks(
-  serverMarks: OwnerChangeMarks,
-  localMarks: OwnerChangeMarks,
-  dirtyKeys: Set<string>,
-  cardIds: Set<string>,
-  questionIds: Set<string>,
-): OwnerChangeMarks {
-  const merged: OwnerChangeMarks = {
-    ...serverMarks,
-    cards: { ...serverMarks.cards },
-    questions: { ...serverMarks.questions },
-  };
-  for (const fieldKey of dirtyKeys) {
-    if (!isFieldKeyInState(fieldKey, cardIds, questionIds)) continue;
-    if (fieldKey.startsWith("card-mark:")) {
-      const id = fieldKey.slice("card-mark:".length);
-      const next = { ...(merged.cards[id] ?? {}) };
-      if (localMarks.cards[id]?.mark) next.mark = localMarks.cards[id].mark;
-      else delete next.mark;
-      if (next.mark || next.note) merged.cards[id] = next;
-      else delete merged.cards[id];
-    } else if (fieldKey.startsWith("card-note:")) {
-      const id = fieldKey.slice("card-note:".length);
-      const next = { ...(merged.cards[id] ?? {}) };
-      if (localMarks.cards[id]?.note) next.note = localMarks.cards[id].note;
-      else delete next.note;
-      if (next.mark || next.note) merged.cards[id] = next;
-      else delete merged.cards[id];
-    } else if (fieldKey.startsWith("q-choice:")) {
-      const id = fieldKey.slice("q-choice:".length);
-      const next = { ...(merged.questions[id] ?? {}) };
-      if (localMarks.questions[id]?.choice) next.choice = localMarks.questions[id].choice;
-      else delete next.choice;
-      if (next.choice || next.answer) merged.questions[id] = next;
-      else delete merged.questions[id];
-    } else if (fieldKey.startsWith("q-answer:")) {
-      const id = fieldKey.slice("q-answer:".length);
-      const next = { ...(merged.questions[id] ?? {}) };
-      if (localMarks.questions[id]?.answer) next.answer = localMarks.questions[id].answer;
-      else delete next.answer;
-      if (next.choice || next.answer) merged.questions[id] = next;
-      else delete merged.questions[id];
-    } else if (fieldKey === "room-note") {
-      if (localMarks.roomNote) merged.roomNote = localMarks.roomNote;
-      else delete merged.roomNote;
-    }
-  }
-  return merged;
 }
 
 export function ConferenceChanges({
@@ -449,8 +384,6 @@ export function ConferenceChanges({
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingPatchesRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
-  const dirtyKeysRef = useRef<Set<string>>(new Set());
-  const inFlightKeysRef = useRef<Map<string, number>>(new Map());
   const changesRef = useRef<RoomChangesState | null>(null);
   const marksRef = useRef<OwnerChangeMarks>(EMPTY_MARKS);
   const flushingRef = useRef(false);
@@ -473,62 +406,29 @@ export function ConferenceChanges({
     setMarks(next);
   };
 
-  const seedSentValues = (loadedMarks: OwnerChangeMarks, preserveDirty = false) => {
-    if (!preserveDirty) lastSentValuesRef.current.clear();
+  const seedSentValues = (loadedMarks: OwnerChangeMarks) => {
+    lastSentValuesRef.current.clear();
     for (const [cardId, entry] of Object.entries(loadedMarks.cards ?? {})) {
-      const k = `card-note:${cardId}`;
-      if (!preserveDirty || !dirtyKeysRef.current.has(k)) lastSentValuesRef.current.set(k, entry.note ?? "");
+      lastSentValuesRef.current.set(`card-note:${cardId}`, entry.note ?? "");
     }
     for (const [qId, entry] of Object.entries(loadedMarks.questions ?? {})) {
-      const k = `q-answer:${qId}`;
-      if (!preserveDirty || !dirtyKeysRef.current.has(k)) lastSentValuesRef.current.set(k, entry.answer ?? "");
+      lastSentValuesRef.current.set(`q-answer:${qId}`, entry.answer ?? "");
     }
-    if (!preserveDirty || !dirtyKeysRef.current.has("room-note")) {
-      lastSentValuesRef.current.set("room-note", loadedMarks.roomNote ?? "");
-    }
+    lastSentValuesRef.current.set("room-note", loadedMarks.roomNote ?? "");
   };
 
-  const hydrateFromServer = (nextChanges: RoomChangesState, opts?: { clearAllDirty?: boolean; conflictMsg?: string }) => {
-    const cardIds = new Set((nextChanges.cards ?? []).map(c => c.id));
-    const questionIds = new Set((nextChanges.questions ?? []).map(q => q.id));
-
-    if (opts?.clearAllDirty) {
-      for (const timer of timersRef.current.values()) clearTimeout(timer);
-      timersRef.current.clear();
-      pendingPatchesRef.current.clear();
-      dirtyKeysRef.current.clear();
-      failedKeysRef.current.clear();
-    } else {
-      // Drop any pending/dirty/error state for card/question IDs retired by a swap.
-      for (const fieldKey of Array.from(dirtyKeysRef.current)) {
-        if (!isFieldKeyInState(fieldKey, cardIds, questionIds)) {
-          dirtyKeysRef.current.delete(fieldKey);
-          pendingPatchesRef.current.delete(fieldKey);
-          failedKeysRef.current.delete(fieldKey);
-          const t = timersRef.current.get(fieldKey);
-          if (t) {
-            clearTimeout(t);
-            timersRef.current.delete(fieldKey);
-          }
-        }
-      }
-    }
-
+  const applyServerState = (nextChanges: RoomChangesState, conflictMsg?: string) => {
+    for (const timer of timersRef.current.values()) clearTimeout(timer);
+    timersRef.current.clear();
+    pendingPatchesRef.current.clear();
+    if (conflictMsg) failedKeysRef.current.clear();
     const serverMarks = normalizeServerMarks(nextChanges.marks);
-    const activeDirty = new Set<string>(dirtyKeysRef.current);
-    for (const key of inFlightKeysRef.current.keys()) {
-      if (isFieldKeyInState(key, cardIds, questionIds)) activeDirty.add(key);
-    }
-    const nextMarks = activeDirty.size > 0
-      ? mergeLocalIntoServerMarks(serverMarks, marksRef.current, activeDirty, cardIds, questionIds)
-      : serverMarks;
-
     setChangesSynced(nextChanges);
-    setMarksSynced(nextMarks);
-    seedSentValues(nextMarks, activeDirty.size > 0);
-    if (opts?.conflictMsg) {
+    setMarksSynced(serverMarks);
+    seedSentValues(serverMarks);
+    if (conflictMsg) {
       setSaveState("error");
-      setSaveError(opts.conflictMsg);
+      setSaveError(conflictMsg);
     }
   };
 
@@ -537,8 +437,7 @@ export function ConferenceChanges({
     const activeRoomId = room.id;
     saveQueueRef.current = Promise.resolve();
     failedKeysRef.current.clear();
-    inFlightKeysRef.current.clear();
-    dirtyKeysRef.current.clear();
+    conflictRef.current = "";
     inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
@@ -546,10 +445,20 @@ export function ConferenceChanges({
       timersRef.current.clear();
       const pending = Array.from(pendingPatchesRef.current.values());
       pendingPatchesRef.current.clear();
-      for (const patch of pending) {
-        saveQueueRef.current = saveQueueRef.current
-          .then(() => conference.saveChangeMarks(activeRoomId, patch).then(() => undefined))
-          .catch(() => {});
+      const snapshotChanges = changesRef.current;
+      if (snapshotChanges?.final !== false) {
+        const rev = snapshotChanges ? cardsRevisionOf(snapshotChanges) : "";
+        for (const patch of pending) {
+          const card = patch.cardId ? snapshotChanges?.cards.find(c => c.id === patch.cardId) : undefined;
+          const payload: SaveChangeMarksInput = {
+            ...patch,
+            ...(card?.fingerprint ? { fingerprint: card.fingerprint } : {}),
+            ...(rev ? { cardsRevision: rev } : {}),
+          };
+          saveQueueRef.current = saveQueueRef.current
+            .then(() => conference.saveChangeMarks(activeRoomId, payload).then(() => undefined))
+            .catch(() => {});
+        }
       }
     };
   }, [room.id]);
@@ -561,26 +470,20 @@ export function ConferenceChanges({
       timersRef.current.delete(fieldKey);
     }
     pendingPatchesRef.current.delete(fieldKey);
-    dirtyKeysRef.current.add(fieldKey);
-    inFlightKeysRef.current.set(fieldKey, (inFlightKeysRef.current.get(fieldKey) ?? 0) + 1);
     inFlightSaveCountRef.current += 1;
     setSaveState("saving");
     setSaveError("");
     const activeRoomId = roomIdRef.current;
+    const card = patch.cardId ? changesRef.current?.cards.find(c => c.id === patch.cardId) : undefined;
     const payload: SaveChangeMarksInput = {
       ...patch,
-      ...(patch.cardId && changesRef.current ? { cardsRevision: cardsRevisionOf(changesRef.current) } : {}),
+      ...(card?.fingerprint ? { fingerprint: card.fingerprint } : {}),
+      ...(changesRef.current ? { cardsRevision: cardsRevisionOf(changesRef.current) } : {}),
     };
     const task = saveQueueRef.current.then(async () => {
       try {
         await conference.saveChangeMarks(activeRoomId, payload);
         failedKeysRef.current.delete(fieldKey);
-        const remainingForKey = (inFlightKeysRef.current.get(fieldKey) ?? 1) - 1;
-        if (remainingForKey <= 0) inFlightKeysRef.current.delete(fieldKey);
-        else inFlightKeysRef.current.set(fieldKey, remainingForKey);
-        if (!pendingPatchesRef.current.has(fieldKey) && !timersRef.current.has(fieldKey) && remainingForKey <= 0) {
-          dirtyKeysRef.current.delete(fieldKey);
-        }
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         if (failedKeysRef.current.size > 0) {
@@ -591,19 +494,14 @@ export function ConferenceChanges({
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const remainingForKey = (inFlightKeysRef.current.get(fieldKey) ?? 1) - 1;
-        if (remainingForKey <= 0) inFlightKeysRef.current.delete(fieldKey);
-        else inFlightKeysRef.current.set(fieldKey, remainingForKey);
-        failedKeysRef.current.set(fieldKey, msg);
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         if (err instanceof ConferenceRequestError && err.status === 409 && err.data?.changes && typeof err.data.changes === "object") {
-          dirtyKeysRef.current.delete(fieldKey);
-          failedKeysRef.current.delete(fieldKey);
           conflictRef.current = msg;
-          hydrateFromServer(err.data.changes as RoomChangesState, { conflictMsg: msg });
+          applyServerState(err.data.changes as RoomChangesState, msg);
           return;
         }
+        failedKeysRef.current.set(fieldKey, msg);
         setSaveState("error");
         setSaveError(msg);
       }
@@ -646,15 +544,14 @@ export function ConferenceChanges({
     return { ok: true, error: "" };
   }
 
-  function handleRetryClearConflict() {
-    conflictRef.current = "";
-  }
+  const isGenerating = generating || changes?.final === false;
+  const editsAllowed = Boolean(changes && !isGenerating);
+  const editsLocked = locked || flushing || !editsAllowed;
 
   function scheduleTextPatch(fieldKey: string, value: string, patch: SaveChangeMarksInput) {
-    if (flushingRef.current || locked) return;
-    handleRetryClearConflict();
+    if (flushingRef.current || locked || !editsAllowed) return;
+    conflictRef.current = "";
     setMarksSynced(prev => applyMarkPatch(prev, patch));
-    dirtyKeysRef.current.add(fieldKey);
     pendingPatchesRef.current.set(fieldKey, patch);
     const prevTimer = timersRef.current.get(fieldKey);
     if (prevTimer) clearTimeout(prevTimer);
@@ -667,7 +564,7 @@ export function ConferenceChanges({
   }
 
   function flushTextPatch(fieldKey: string, value: string, patch: SaveChangeMarksInput) {
-    if (flushingRef.current || locked) return;
+    if (flushingRef.current || locked || !editsAllowed) return;
     const hadTimer = timersRef.current.has(fieldKey);
     const lastSent = lastSentValuesRef.current.get(fieldKey);
     if (!hadTimer && lastSent === value) return;
@@ -676,8 +573,8 @@ export function ConferenceChanges({
   }
 
   function toggleCardMark(cardId: string, nextMark: ChangeMark) {
-    if (flushingRef.current || locked) return;
-    handleRetryClearConflict();
+    if (flushingRef.current || locked || !editsAllowed) return;
+    conflictRef.current = "";
     const current = marksRef.current.cards[cardId]?.mark;
     const resolved: ChangeMark | null = current === nextMark ? null : nextMark;
     const patch: SaveChangeMarksInput = { cardId, mark: resolved };
@@ -686,8 +583,8 @@ export function ConferenceChanges({
   }
 
   function toggleQuestionChoice(questionId: string, choice: string) {
-    if (flushingRef.current || locked) return;
-    handleRetryClearConflict();
+    if (flushingRef.current || locked || !editsAllowed) return;
+    conflictRef.current = "";
     const current = marksRef.current.questions[questionId]?.choice;
     const resolved: string | null = current === choice ? null : choice;
     const patch: SaveChangeMarksInput = { questionId, choice: resolved };
@@ -715,7 +612,7 @@ export function ConferenceChanges({
         void conference.getChanges(room.id, abort.signal)
           .then(pollRes => {
             if (abort.signal.aborted) return;
-            hydrateFromServer(pollRes.changes);
+            applyServerState(pollRes.changes);
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
@@ -732,12 +629,11 @@ export function ConferenceChanges({
     setLoading(true);
     setLoadError("");
     setGenerating(false);
-    dirtyKeysRef.current.clear();
 
     void conference.getChanges(room.id, abort.signal)
       .then(res => {
         if (abort.signal.aborted) return;
-        hydrateFromServer(res.changes);
+        applyServerState(res.changes);
         setLoading(false);
 
         if (res.generating) {
@@ -748,10 +644,10 @@ export function ConferenceChanges({
           void conference.generateChanges(room.id, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted) return;
-              hydrateFromServer(genRes.changes);
+              applyServerState(genRes.changes);
             })
             .catch(() => {
-              /* Fallback cards are already displayed; Retry stays available. */
+              /* Plain cards stay read-only; Retry stays available. */
             })
             .finally(() => {
               if (!abort.signal.aborted) setGenerating(false);
@@ -777,7 +673,7 @@ export function ConferenceChanges({
     void conference.generateChanges(room.id)
       .then(res => {
         if (!mountedRef.current) return;
-        hydrateFromServer(res.changes);
+        applyServerState(res.changes);
       })
       .catch(err => {
         if (!mountedRef.current) return;
@@ -833,8 +729,7 @@ export function ConferenceChanges({
     return { keep, talk, cut };
   }, [cards, marks]);
 
-  const canBuildIt = !locked && !busy && !flushing && markCounts.keep > 0;
-  const editsLocked = locked || flushing;
+  const canBuildIt = editsAllowed && !locked && !busy && !flushing && markCounts.keep > 0;
 
   async function handleBuildItClick() {
     if (!canBuildIt || flushingRef.current) return;
@@ -848,18 +743,32 @@ export function ConferenceChanges({
         setSaveError(flushed.error);
         return;
       }
-      const latestChanges = changesRef.current;
-      const latestMarks = marksRef.current;
-      if (!latestChanges) return;
-      const expectedKept = latestChanges.cards
-        .filter(c => latestMarks.cards[c.id]?.mark === "keep")
+      // Build handoff strictly from what the server saved.
+      const savedRes = await conference.getChanges(room.id);
+      if (!mountedRef.current) return;
+      applyServerState(savedRes.changes);
+      if (savedRes.changes.final === false) {
+        setSaveState("error");
+        setSaveError("Cards are still being made for this round.");
+        return;
+      }
+      const expectedKept = savedRes.changes.cards
+        .filter(c => savedRes.changes.marks.cards[c.id]?.mark === "keep")
         .map(c => ({ cardId: c.id, fingerprint: c.fingerprint ?? "" }));
-      if (!expectedKept.length) return;
+      if (!expectedKept.length) {
+        setSaveState("error");
+        setSaveError("Mark at least one card Keep first.");
+        return;
+      }
       const res = await onBuildIt(expectedKept);
       if (!mountedRef.current) return;
       if (res && !res.ok && res.conflictChanges) {
-        hydrateFromServer(res.conflictChanges, { clearAllDirty: true, conflictMsg: res.error });
+        applyServerState(res.conflictChanges, res.error);
       }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSaveState("error");
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       flushingRef.current = false;
       if (mountedRef.current) setFlushing(false);
@@ -867,7 +776,7 @@ export function ConferenceChanges({
   }
 
   async function handleAnotherRoundClick() {
-    if (locked || flushingRef.current || !changesRef.current) return;
+    if (locked || flushingRef.current || !editsAllowed || !changesRef.current) return;
     flushingRef.current = true;
     setFlushing(true);
     try {
@@ -878,10 +787,15 @@ export function ConferenceChanges({
         setSaveError(flushed.error);
         return;
       }
-      const latestChanges = changesRef.current;
-      const latestMarks = marksRef.current;
-      if (!latestChanges) return;
-      onAnotherRound(buildAnotherRoundPitch(latestChanges, latestMarks));
+      // Build handoff strictly from what the server saved.
+      const savedRes = await conference.getChanges(room.id);
+      if (!mountedRef.current) return;
+      applyServerState(savedRes.changes);
+      onAnotherRound(buildAnotherRoundPitch(savedRes.changes, normalizeServerMarks(savedRes.changes.marks)));
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSaveState("error");
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       flushingRef.current = false;
       if (mountedRef.current) setFlushing(false);
@@ -905,15 +819,17 @@ export function ConferenceChanges({
         <div className="cc-topbar-main">
           <h2 className={mock ? "mock-px cc-heading" : "cc-heading"}>What’s changing</h2>
           <p className="cc-subtitle">
-            {isFallback
-              ? "Plain points from the room’s outcome or replies while visual cards aren’t ready. Mark each item, add notes, or Retry."
-              : "Compare today with what the models propose, mark each idea, then start another round or build the Keeps."}
+            {isGenerating
+              ? "Making cards from the room’s outcome and docs. Read-only until they finish."
+              : isFallback
+                ? "Plain points from the room’s outcome or replies. Mark each item, add notes, or Retry."
+                : "Compare today with what the models propose, mark each idea, then start another round or build the Keeps."}
           </p>
         </div>
         <div className="cc-topbar-status">
-          {generating && (
+          {isGenerating && (
             <span className="cc-pill is-updating" role="status" data-testid="conf-changes-updating">
-              Updating cards…
+              Making cards
             </span>
           )}
           {saveState === "saving" && (
@@ -1150,52 +1066,54 @@ export function ConferenceChanges({
                         </div>
                       )}
 
-                      <div className="cc-card-controls">
-                        <div className="cc-marks" role="group" aria-label={`Mark for ${card.title}`}>
-                          <button
-                            type="button"
-                            className="cc-mark-btn is-keep"
-                            data-testid="conf-mark-keep"
-                            aria-pressed={cardMark === "keep"}
-                            disabled={editsLocked}
-                            onClick={() => toggleCardMark(card.id, "keep")}
-                          >
-                            Keep
-                          </button>
-                          <button
-                            type="button"
-                            className="cc-mark-btn is-talk"
-                            data-testid="conf-mark-talk"
-                            aria-pressed={cardMark === "talk"}
-                            disabled={editsLocked}
-                            onClick={() => toggleCardMark(card.id, "talk")}
-                          >
-                            Talk
-                          </button>
-                          <button
-                            type="button"
-                            className="cc-mark-btn is-cut"
-                            data-testid="conf-mark-cut"
-                            aria-pressed={cardMark === "cut"}
-                            disabled={editsLocked}
-                            onClick={() => toggleCardMark(card.id, "cut")}
-                          >
-                            Cut
-                          </button>
-                        </div>
+                      {editsAllowed && (
+                        <div className="cc-card-controls">
+                          <div className="cc-marks" role="group" aria-label={`Mark for ${card.title}`}>
+                            <button
+                              type="button"
+                              className="cc-mark-btn is-keep"
+                              data-testid="conf-mark-keep"
+                              aria-pressed={cardMark === "keep"}
+                              disabled={editsLocked}
+                              onClick={() => toggleCardMark(card.id, "keep")}
+                            >
+                              Keep
+                            </button>
+                            <button
+                              type="button"
+                              className="cc-mark-btn is-talk"
+                              data-testid="conf-mark-talk"
+                              aria-pressed={cardMark === "talk"}
+                              disabled={editsLocked}
+                              onClick={() => toggleCardMark(card.id, "talk")}
+                            >
+                              Talk
+                            </button>
+                            <button
+                              type="button"
+                              className="cc-mark-btn is-cut"
+                              data-testid="conf-mark-cut"
+                              aria-pressed={cardMark === "cut"}
+                              disabled={editsLocked}
+                              onClick={() => toggleCardMark(card.id, "cut")}
+                            >
+                              Cut
+                            </button>
+                          </div>
 
-                        <input
-                          type="text"
-                          className="cc-card-note"
-                          data-testid="conf-card-note"
-                          aria-label={`Note for ${card.title}`}
-                          placeholder="Add a note on this idea…"
-                          disabled={editsLocked}
-                          value={cardNote}
-                          onChange={e => scheduleTextPatch(noteFieldKey, e.target.value, { cardId: card.id, note: e.target.value })}
-                          onBlur={e => flushTextPatch(noteFieldKey, e.target.value, { cardId: card.id, note: e.target.value })}
-                        />
-                      </div>
+                          <input
+                            type="text"
+                            className="cc-card-note"
+                            data-testid="conf-card-note"
+                            aria-label={`Note for ${card.title}`}
+                            placeholder="Add a note on this idea…"
+                            disabled={editsLocked}
+                            value={cardNote}
+                            onChange={e => scheduleTextPatch(noteFieldKey, e.target.value, { cardId: card.id, note: e.target.value })}
+                            onBlur={e => flushTextPatch(noteFieldKey, e.target.value, { cardId: card.id, note: e.target.value })}
+                          />
+                        </div>
+                      )}
                     </article>
                   );
                 })}
@@ -1215,7 +1133,7 @@ export function ConferenceChanges({
                   return (
                     <div key={q.id} className="cc-question-card" data-question-id={q.id}>
                       <p className="cc-question-prompt">{q.prompt}</p>
-                      {q.choices.length > 0 && (
+                      {editsAllowed && q.choices.length > 0 && (
                         <div className="cc-question-choices" role="group" aria-label={`Choices for ${q.prompt}`}>
                           {q.choices.map((choice, idx) => (
                             <button
@@ -1231,17 +1149,19 @@ export function ConferenceChanges({
                           ))}
                         </div>
                       )}
-                      <input
-                        type="text"
-                        className="cc-question-answer"
-                        data-testid="conf-question-answer"
-                        aria-label={`Answer for ${q.prompt}`}
-                        placeholder="Write your own answer…"
-                        disabled={editsLocked}
-                        value={answerText}
-                        onChange={e => scheduleTextPatch(answerFieldKey, e.target.value, { questionId: q.id, answer: e.target.value })}
-                        onBlur={e => flushTextPatch(answerFieldKey, e.target.value, { questionId: q.id, answer: e.target.value })}
-                      />
+                      {editsAllowed && (
+                        <input
+                          type="text"
+                          className="cc-question-answer"
+                          data-testid="conf-question-answer"
+                          aria-label={`Answer for ${q.prompt}`}
+                          placeholder="Write your own answer…"
+                          disabled={editsLocked}
+                          value={answerText}
+                          onChange={e => scheduleTextPatch(answerFieldKey, e.target.value, { questionId: q.id, answer: e.target.value })}
+                          onBlur={e => flushTextPatch(answerFieldKey, e.target.value, { questionId: q.id, answer: e.target.value })}
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -1249,22 +1169,24 @@ export function ConferenceChanges({
             </section>
           )}
 
-          <section className="cc-room-note-wrap" aria-label="Conference note">
-            <label className={mock ? "mock-px cc-section-title" : "cc-section-title"} htmlFor={`cc-room-note-${room.id}`}>
-              Conference note
-            </label>
-            <textarea
-              id={`cc-room-note-${room.id}`}
-              className="cc-room-note"
-              data-testid="conf-changes-room-note"
-              rows={2}
-              placeholder="Any big-picture thoughts for the whole conference…"
-              disabled={editsLocked}
-              value={marks.roomNote ?? ""}
-              onChange={e => scheduleTextPatch("room-note", e.target.value, { roomNote: e.target.value })}
-              onBlur={e => flushTextPatch("room-note", e.target.value, { roomNote: e.target.value })}
-            />
-          </section>
+          {editsAllowed && (
+            <section className="cc-room-note-wrap" aria-label="Conference note">
+              <label className={mock ? "mock-px cc-section-title" : "cc-section-title"} htmlFor={`cc-room-note-${room.id}`}>
+                Conference note
+              </label>
+              <textarea
+                id={`cc-room-note-${room.id}`}
+                className="cc-room-note"
+                data-testid="conf-changes-room-note"
+                rows={2}
+                placeholder="Any big-picture thoughts for the whole conference…"
+                disabled={editsLocked}
+                value={marks.roomNote ?? ""}
+                onChange={e => scheduleTextPatch("room-note", e.target.value, { roomNote: e.target.value })}
+                onBlur={e => flushTextPatch("room-note", e.target.value, { roomNote: e.target.value })}
+              />
+            </section>
+          )}
 
           <footer className="cc-action-bar" data-testid="conf-changes-actions">
             <div className="cc-summary-counts" data-testid="conf-changes-summary">
@@ -1276,7 +1198,7 @@ export function ConferenceChanges({
                   Sent to RiffBot
                 </span>
               )}
-              {!locked && !graduated && markCounts.keep === 0 && (
+              {!locked && !graduated && editsAllowed && markCounts.keep === 0 && (
                 <span className="cc-build-hint" data-testid="conf-changes-build-hint">
                   Mark a Keep to build
                 </span>
@@ -1287,7 +1209,7 @@ export function ConferenceChanges({
                 type="button"
                 className={secondaryBtn}
                 data-testid="conf-changes-another-round"
-                disabled={locked || flushing}
+                disabled={locked || flushing || !editsAllowed}
                 onClick={() => void handleAnotherRoundClick()}
               >
                 Another round

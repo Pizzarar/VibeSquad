@@ -455,7 +455,7 @@ test("fallback state, needsGenerate background upgrade, and Retry button", { tim
 
     await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
 
-    // Immediately displays honest fallback card (never empty) + updating indicator
+    // Immediately displays honest read-only plain cards + "Making cards" indicator (no marks/notes/question answers/room note)
     await page.getByTestId("conf-changes-fallback").waitFor();
     const fbCard = page.getByTestId("conf-change-card").first();
     assert.equal(await page.getByTestId("conf-change-card").count(), 1);
@@ -466,16 +466,21 @@ test("fallback state, needsGenerate background upgrade, and Retry button", { tim
     const fbText = await fbCard.textContent();
     assert.doesNotMatch(fbText, /from the room slate/i);
     assert.doesNotMatch(fbText, /\bseats?\s*\d/i);
-    assert.equal(await fbCard.getByTestId("conf-mark-keep").count(), 1);
-    assert.equal(await fbCard.getByTestId("conf-mark-talk").count(), 1);
-    assert.equal(await fbCard.getByTestId("conf-mark-cut").count(), 1);
-    assert.equal(await fbCard.getByTestId("conf-card-note").count(), 1);
-    await page.getByTestId("conf-changes-updating").waitFor();
+    assert.equal(await fbCard.getByTestId("conf-mark-keep").count(), 0, "read-only while generating");
+    assert.equal(await fbCard.getByTestId("conf-mark-talk").count(), 0, "read-only while generating");
+    assert.equal(await fbCard.getByTestId("conf-mark-cut").count(), 0, "read-only while generating");
+    assert.equal(await fbCard.getByTestId("conf-card-note").count(), 0, "read-only while generating");
+    assert.equal(await page.getByTestId("conf-question-answer").count(), 0, "question answers hidden while generating");
+    assert.equal(await page.getByTestId("conf-changes-room-note").count(), 0, "room note hidden while generating");
+    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true);
+    assert.equal(await page.getByTestId("conf-changes-build-it").isDisabled(), true);
+    assert.match(await page.getByTestId("conf-changes-updating").textContent(), /Making cards/i);
 
-    // Background generate completes and upgrades cards
+    // Background generate completes and opens marking on final cards
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
     assert.equal(state.generateCalls, 1);
     assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-build-hint").textContent(), "Mark a Keep to build");
   } finally {
     await context.close();
   }
@@ -912,19 +917,18 @@ test("M1 & M3: polls while generating=true, serializes/flushes saves before Buil
   }
 });
 
-test("H1/M2/M3 client regressions: flush lock, post-flush pitch, fallback->model mark hydration, and 409 refresh", { timeout: 60_000 }, async () => {
-  // Part A: M2 fallback->model upgrade with local edit + stale-ID 409 re-sync
-  let mode = "fallback";
+test("H1/M3 client regressions: read-only while generating, flush lock, post-flush handoff, and 409 refresh", { timeout: 60_000 }, async () => {
+  // Part A: Read-only plain cards while generating=true (no mark buttons/notes), then final model cards open marking
   let getCount = 0;
   let serverMarks = { cards: {}, questions: {} };
-  const ctxM2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const ctxReadOnly = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
-    await ctxM2.addInitScript(() => {
+    await ctxReadOnly.addInitScript(() => {
       localStorage.setItem("vs.skin", "on");
       localStorage.setItem("vs.vibePicked", "1");
       localStorage.setItem("vs.conf.viewMode", "changes");
     });
-    const page = await ctxM2.newPage();
+    const page = await ctxReadOnly.newPage();
     page.setDefaultTimeout(8000);
     await page.route("**/api/**", route => {
       const path = new URL(route.request().url()).pathname;
@@ -942,37 +946,25 @@ test("H1/M2/M3 client regressions: flush lock, post-flush pitch, fallback->model
       if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
         getCount += 1;
         if (getCount === 1) {
-          return route.fulfill({ json: { ok: true, generating: true, changes: makeFallbackChanges(serverMarks) } });
+          return route.fulfill({ json: { ok: true, generating: true, changes: { ...makeFallbackChanges(serverMarks), final: false } } });
         }
-        mode = "model";
-        // Simulate server having remapped fallback mark slate-1 -> card-camp.
-        serverMarks = { cards: { "card-camp": { mark: "keep", note: "Remapped from fallback" } }, questions: {} };
-        return route.fulfill({ json: { ok: true, generating: false, changes: makeModelChanges(serverMarks) } });
-      }
-      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
-        const body = JSON.parse(req.postData() || "{}");
-        if (body.cardId === "slate-1" && mode === "model") {
-          return route.fulfill({
-            status: 409,
-            json: { ok: false, error: "Cards changed after you loaded them.", changes: makeModelChanges(serverMarks), marks: serverMarks },
-          });
-        }
-        serverMarks = applyServerPatch(serverMarks, body);
-        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
       }
       return route.fulfill({ json: { ok: true } });
     });
 
     await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("conf-changes-fallback").waitFor();
-    // Edit mark on fallback card BEFORE poll upgrades to model cards.
-    await page.locator('[data-card-id="slate-1"]').getByTestId("conf-mark-keep").click();
-    // Wait for poll to upgrade card set; remapped mark on card-camp MUST hydrate instead of vanishing!
+    assert.match(await page.getByTestId("conf-changes-updating").textContent(), /Making cards/i);
+    assert.equal(await page.locator('[data-card-id="slate-1"]').getByTestId("conf-mark-keep").count(), 0);
+    assert.equal(await page.locator('[data-card-id="slate-1"]').getByTestId("conf-card-note").count(), 0);
+
+    // Wait for poll to deliver final model cards; marking opens cleanly with empty marks.
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="conf-change-card"]').length === 4);
-    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
-    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note").inputValue(), "Remapped from fallback");
+    assert.equal(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.getByTestId("conf-changes-build-hint").textContent(), "Mark a Keep to build");
   } finally {
-    await ctxM2.close();
+    await ctxReadOnly.close();
   }
 
   // Part B: M3 flush lock disables controls while slow save settles & H1 409 refreshes view on Build it

@@ -23,6 +23,7 @@ export type ChangeCard = {
   section: string;
   title: string;
   today?: string;
+  todayQuote?: string;
   change: string;
   why?: string;
   size?: ChangeSize;
@@ -31,6 +32,13 @@ export type ChangeCard = {
   modelsAgainst?: string[];
   split?: boolean;
   picture?: ChangePicture;
+};
+
+export type ChangeCardSnapshot = {
+  section: string;
+  title: string;
+  today?: string;
+  change: string;
 };
 
 export type ExpectedKeptCard = {
@@ -46,7 +54,7 @@ export type ChangeQuestion = {
 };
 
 export type OwnerChangeMarks = {
-  cards: Record<string, { mark?: ChangeMark; note?: string }>;
+  cards: Record<string, { mark?: ChangeMark; note?: string; fingerprint?: string; snapshot?: ChangeCardSnapshot }>;
   questions: Record<string, { choice?: string; answer?: string }>;
   roomNote?: string;
   updatedAt?: string;
@@ -56,6 +64,7 @@ export type RoomChangesState = {
   roundId: string | null;
   sourceRoundId?: string | null;
   sourceRevision?: string;
+  final?: boolean;
   generatedAt: string;
   source: "model" | "fallback";
   extractorModel?: string;
@@ -67,6 +76,7 @@ export type RoomChangesState = {
 
 export type SaveChangeMarksInput = {
   cardId?: string;
+  fingerprint?: string;
   mark?: ChangeMark | null;
   note?: string;
   questionId?: string;
@@ -510,7 +520,7 @@ export const conference = {
   generateChanges: (id: string, signal?: AbortSignal) =>
     request<{ changes: RoomChangesState }>(`${roomPath(id)}/changes/generate`, "POST", {}, signal),
   saveChangeMarks: (id: string, patch: SaveChangeMarksInput) =>
-    request<{ marks: OwnerChangeMarks }>(`${roomPath(id)}/changes/marks`, "PATCH", patch),
+    request<{ marks: OwnerChangeMarks; changes?: RoomChangesState }>(`${roomPath(id)}/changes/marks`, "PATCH", patch),
   toInbox: (id: string, batch?: "first" | "rest") =>
     request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", batch === "rest" ? { batch: "rest" } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),

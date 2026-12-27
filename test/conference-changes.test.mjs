@@ -17,7 +17,6 @@ import {
   MAX_EXTRACTOR_PACKET_CHARS,
   mergeChangeMarks,
   pickExtractorSeat,
-  reconcileMarks,
   replaceSeatRefs,
   stripSeatAttribution,
   validateChangesPayload,
@@ -112,6 +111,7 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
           section: "UI",
           title: "Bogus image fallback",
           today: "Fixed sidebar",
+          todayQuote: "Fixed sidebar today.",
           change: "Drawer",
           why: "Mobile room",
           size: "S",
@@ -124,6 +124,7 @@ test("validateChangesPayload enforces strict schema, safe pictures, model names,
           section: "Flow",
           title: "Evil picture kind",
           today: "One step",
+          todayQuote: "One step flow today.",
           change: "Three steps",
           why: "Clearer",
           size: "L",
@@ -242,7 +243,7 @@ test("validateChangesPayload rejects malformed JSON, non-objects, missing cards,
   }
 });
 
-test("bad JSON, extractor error, and timeout fall back cleanly to Slate points and preserve marks", async () => {
+test("bad JSON, extractor error, and timeout fall back cleanly to final plain cards where marking works", async () => {
   const slate = [
     "## Decisions",
     "- Shorten the intro chapter",
@@ -254,33 +255,49 @@ test("bad JSON, extractor error, and timeout fall back cleanly to Slate points a
   ].join("\n");
   const room = await service.create({ title: "Story Redux", squad: "efi", lineup, slate });
 
-  // Save a mark before generation.
+  // Before generation finishes, plain preview cards are read-only (409 on mark writes).
   const initial = await call("GET", `rooms/${room.id}/changes`);
   assert.equal(initial.needsGenerate, true);
   assert.equal(initial.changes.source, "fallback");
+  assert.equal(initial.changes.final, false);
   assert.ok(initial.changes.cards.length >= 3);
   const firstCardId = initial.changes.cards[0].id;
   const firstQId = initial.changes.questions[0].id;
-  await call("PATCH", `rooms/${room.id}/changes/marks`, {
+  const earlyMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     cardId: firstCardId,
     mark: "keep",
-    note: "Definitely keep this",
+    note: "Too early",
   });
-  await call("PATCH", `rooms/${room.id}/changes/marks`, {
-    questionId: firstQId,
-    choice: "Yes",
-    answer: "Keep it brief",
-  });
+  assert.equal(earlyMark.status, 409);
 
-  // 1. Bad JSON fallback.
+  // 1. Bad JSON fallback -> final plain cards, marking now opens!
   opts.runExtractor = async () => "totally not json {{{";
   const badJson = await call("POST", `rooms/${room.id}/changes/generate`);
   assert.equal(badJson.status, 200);
   assert.equal(badJson.changes.source, "fallback");
+  assert.equal(badJson.changes.final, true);
   assert.ok(badJson.changes.error);
   assert.ok(badJson.changes.cards.length >= 3);
-  assert.equal(badJson.changes.marks.cards[firstCardId].mark, "keep");
-  assert.equal(badJson.changes.marks.questions[firstQId].choice, "Yes");
+  const savedCardMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: badJson.changes.cards[0].id,
+    fingerprint: badJson.changes.cards[0].fingerprint,
+    mark: "keep",
+    note: "Definitely keep this",
+  });
+  assert.equal(savedCardMark.status, 200);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].mark, "keep");
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].fingerprint, badJson.changes.cards[0].fingerprint);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.title, badJson.changes.cards[0].title);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.change, badJson.changes.cards[0].change);
+  assert.equal(savedCardMark.marks.cards[badJson.changes.cards[0].id].snapshot.section, badJson.changes.cards[0].section);
+
+  const savedQMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    questionId: firstQId,
+    choice: "Yes",
+    answer: "Keep it brief",
+  });
+  assert.equal(savedQMark.status, 200);
+  assert.equal(savedQMark.marks.questions[firstQId].choice, "Yes");
 
   // Disagreement card preserved as split, honest fallback omits today/why/size/picture and seat numbers.
   const splitCard = badJson.changes.cards.find(c => c.split === true);
@@ -364,26 +381,31 @@ test("buildFallbackChanges uses completed replies when Slate is empty and never 
 
 test("marks persist across service reload and reject invalid inputs or prototype keys", async () => {
   const room = await service.create({ title: "Reload Test", squad: "efi", lineup, slate: "## Plan\n- First item\n- Second item" });
-  const { changes } = await call("GET", `rooms/${room.id}/changes`);
+  opts.runExtractor = async () => "not json";
+  const { changes } = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(changes.final, true);
   const [c1, c2] = changes.cards;
 
-  const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, mark: "keep", note: "Ship it" });
+  const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, mark: "keep", note: "Ship it" });
   assert.equal(r1.status, 200);
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, mark: "cut", note: "Out of scope" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, fingerprint: c2.fingerprint, mark: "cut", note: "Out of scope" });
   await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: "q-1", choice: "A", answer: "Prefer A" });
   await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Overall looks sharp" });
 
   // Clear one mark via null while keeping its note.
   await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, mark: null });
   // Restore keep via bulk marks patch.
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { marks: { cards: { [c1.id]: { mark: "keep" } } } });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { marks: { cards: { [c1.id]: { mark: "keep", fingerprint: c1.fingerprint } } } });
 
   // Reload a fresh service instance against the same baseHome.
   const reloaded = createConferenceRoom({ baseHome: opts.baseHome, capOpts: caps() });
   const afterReload = reloaded.getChanges(room.id);
   assert.equal(afterReload.generating, false);
+  assert.equal(afterReload.changes.final, true);
   assert.equal(afterReload.changes.marks.cards[c1.id].mark, "keep");
   assert.equal(afterReload.changes.marks.cards[c1.id].note, "Ship it");
+  assert.equal(afterReload.changes.marks.cards[c1.id].fingerprint, c1.fingerprint);
+  assert.equal(afterReload.changes.marks.cards[c1.id].snapshot.title, c1.title);
   assert.equal(afterReload.changes.marks.cards[c2.id].mark, "cut");
   assert.equal(afterReload.changes.marks.questions["q-1"].choice, "A");
   assert.equal(afterReload.changes.marks.questions["q-1"].answer, "Prefer A");
@@ -398,8 +420,8 @@ test("marks persist across service reload and reject invalid inputs or prototype
   assert.throws(() => mergeChangeMarks({}, { questionId: "prototype", choice: "x" }));
 });
 
-test("marks saved while extraction is in flight are preserved", async () => {
-  const room = await service.create({ title: "Race Test", squad: "efi", lineup, slate: "## Plan\n- Item A" });
+test("mark writes and graduate are rejected with 409 while extraction is in flight", async () => {
+  const room = await service.create({ title: "ReadOnly Flight Test", squad: "efi", lineup, slate: "## Plan\n- Item A" });
   let releaseExtractor;
   const extractorStarted = new Promise(resolve => {
     opts.runExtractor = async () => {
@@ -413,13 +435,26 @@ test("marks saved while extraction is in flight are preserved", async () => {
 
   const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
   await extractorStarted;
+  const inFlightState = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(inFlightState.generating, true);
+  assert.equal(inFlightState.changes.final, false);
+
   const patchRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Saved mid-flight" });
-  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.status, 409);
+  const gradRes = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
+  assert.equal(gradRes.status, 409);
+
   releaseExtractor();
   const genRes = await genPromise;
   assert.equal(genRes.status, 200);
   assert.equal(genRes.changes.source, "model");
-  assert.equal(genRes.changes.marks.roomNote, "Saved mid-flight");
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.marks.roomNote, undefined);
+
+  // Once final, marking succeeds.
+  const okPatch = await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Saved after final" });
+  assert.equal(okPatch.status, 200);
+  assert.equal(okPatch.marks.roomNote, "Saved after final");
 });
 
 test("old finished room without room.changes opens immediately, generates cleanly, and omits changes from list()", async () => {
@@ -474,6 +509,7 @@ test("old finished room without room.changes opens immediately, generates cleanl
       section: "Pacing",
       title: "Tighten Act 1",
       today: "Act 1 has 5 scenes",
+      todayQuote: "Today Act 1 has 5 scenes.",
       change: "Cut scene 2 for 4 scenes",
       why: "Faster hook",
       size: "M",
@@ -602,44 +638,7 @@ test("M1: module-scope inFlightChanges shares generating state and dedupes acros
   assert.equal(serviceB.getChanges(room.id).generating, false);
 });
 
-test("H1: reconcileMarks refuses opposite polarity and divergent text; graduate rejects changed fingerprints with 409", async () => {
-  // Opposite polarity fallback -> model card MUST NOT inherit Keep.
-  const prevOpposite = [
-    { id: "fb-toolbar", section: "UI", title: "Keep the shared toolbar visible", change: "Keep the shared toolbar visible on mobile and desktop" },
-    { id: "fb-diverge", section: "Flow", title: "Shorten intro chapter", change: "Shorten the intro chapter for faster pacing" },
-  ];
-  const nextOpposite = [
-    { id: "m-toolbar", section: "UI", title: "Remove the shared toolbar", change: "Remove the shared toolbar on mobile and desktop" },
-    { id: "m-diverge", section: "Flow", title: "Shorten intro chapter", change: "Add a multiplayer lobby with voice chat and matchmaking" },
-  ];
-  const marks = {
-    cards: {
-      "fb-toolbar": { mark: "keep", note: "Keep it visible!" },
-      "fb-diverge": { mark: "keep", note: "Tight intro" },
-    },
-    questions: {},
-  };
-  const reconciled = reconcileMarks(prevOpposite, nextOpposite, marks);
-  assert.equal(reconciled.cards["m-toolbar"], undefined, "opposite polarity must never inherit keep");
-  assert.equal(reconciled.cards["m-diverge"], undefined, "materially diverged change must never inherit keep");
-
-  // Same-ID collision with flipped polarity must also drop the mark from the flipped card.
-  const flippedSameId = reconcileMarks(
-    [{ id: "same-id", section: "UI", title: "Shared toolbar", change: "Allow users to export reports" }],
-    [{ id: "same-id", section: "UI", title: "Shared toolbar", change: "Forbid users from exporting reports" }],
-    { cards: { "same-id": { mark: "keep" } }, questions: {} },
-  );
-  assert.equal(flippedSameId.cards["same-id"], undefined);
-
-  // Negation flip ("Show X" -> "Do not show X") must also refuse transfer.
-  const negated = reconcileMarks(
-    [{ id: "fb-neg", section: "UI", title: "Show the toolbar", change: "Show the shared toolbar in the header" }],
-    [{ id: "m-neg", section: "UI", title: "Do not show the toolbar", change: "Don't show the shared toolbar in the header" }],
-    { cards: { "fb-neg": { mark: "keep" } }, questions: {} },
-  );
-  assert.equal(negated.cards["m-neg"], undefined);
-
-  // Server graduate rejects with 409 when expectedKept fingerprint doesn't match current card text.
+test("H1: marks bind to exact cardId + fingerprint + snapshot; graduate rejects mismatched hashes with 409", async () => {
   const room = await service.create({
     title: "Fingerprint Guard",
     squad: "efi",
@@ -661,7 +660,34 @@ test("H1: reconcileMarks refuses opposite polarity and divergent text; graduate 
   const card = gen1.changes.cards[0];
   assert.ok(card.fingerprint, "card must expose deterministic fingerprint");
   assert.equal(card.fingerprint, cardProposalFingerprint(card));
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: card.id, mark: "keep" });
+
+  // Changing any bound field (section, title, today, change) changes the fingerprint.
+  assert.notEqual(cardProposalFingerprint({ ...card, section: "Header" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, title: "Other toolbar" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, today: "Hidden toolbar" }), card.fingerprint);
+  assert.notEqual(cardProposalFingerprint({ ...card, change: "Remove the shared toolbar" }), card.fingerprint);
+
+  // Stale fingerprint on PATCH /changes/marks returns 409.
+  const staleMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: "deadbeef00000000",
+    mark: "keep",
+  });
+  assert.equal(staleMark.status, 409);
+
+  // Exact cardId + fingerprint saves snapshot alongside the mark.
+  const okMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    mark: "keep",
+  });
+  assert.equal(okMark.status, 200);
+  assert.deepEqual(okMark.marks.cards[card.id].snapshot, {
+    section: "UI",
+    title: "Shared toolbar",
+    today: "Not stated",
+    change: "Keep the shared toolbar visible on mobile and desktop",
+  });
 
   // Matching fingerprint succeeds.
   const okGrad = await call("POST", `rooms/${room.id}/graduate`, {
@@ -752,7 +778,9 @@ test("M1 (round 2 race): completing round 2 while round 1 extraction is pending 
 
   // Now let round 1 finish — it must be discarded and NOT overwrite round 2!
   releaseR1();
-  await r1Promise;
+  const r1Discard = await r1Promise;
+  assert.equal(r1Discard.final, true, "discarded stale job must not mark newer final set as final:false");
+  assert.equal(r1Discard.sourceRoundId, "r-2");
   const finalState = service.getChanges(room.id);
   assert.equal(finalState.needsGenerate, undefined);
   assert.equal(finalState.changes.sourceRoundId, "r-2");
@@ -785,15 +813,21 @@ test("M2 (stale IDs): PATCH /changes/marks rejects retired cardId and mismatched
   assert.equal(badRevRes.status, 409);
 });
 
-test("M4: fabricated Today is downgraded, packet <= 12,000 chars, and baseline headings are prioritized intact", () => {
-  // (i) Fabricated price with zero docs/replies -> "Not stated"
+test("M4: Today requires verbatim todayQuote in packet, packet <= 12,000 chars, and baseline headings are prioritized intact", () => {
+  // (i) Fabricated price or missing/unmatched todayQuote -> "Not stated"
   const bareRoom = { title: "Pricing", lineup, slate: "## Plan\n- Simplify onboarding flow", docs: [], rounds: [] };
   const fabricated = validateChangesPayload(JSON.stringify({
-    cards: [{ section: "Pricing", title: "Lower fee", today: "Currently costs $49/month per seat", change: "Drop fee to free", modelsFor: [seatA.label] }],
+    cards: [{ section: "Pricing", title: "Lower fee", today: "Currently costs $49/month per seat", todayQuote: "costs $49/month", change: "Drop fee to free", modelsFor: [seatA.label] }],
   }), bareRoom);
   assert.equal(fabricated.cards[0].today, "Not stated");
+  assert.equal(fabricated.cards[0].todayQuote, undefined);
 
-  // Legitimate grounded Today with spelled-out number word vs digit survives.
+  const noQuote = validateChangesPayload(JSON.stringify({
+    cards: [{ section: "Plan", title: "Simplify onboarding", today: "Simplify onboarding flow", change: "Cut to two steps", modelsFor: [seatA.label] }],
+  }), bareRoom);
+  assert.equal(noQuote.cards[0].today, "Not stated");
+
+  // Legitimate grounded Today with verbatim todayQuote copied from <packet> survives.
   const groundedRoom = {
     title: "Story",
     lineup,
@@ -803,12 +837,36 @@ test("M4: fabricated Today is downgraded, packet <= 12,000 chars, and baseline h
   };
   const grounded = validateChangesPayload(JSON.stringify({
     cards: [
-      { section: "Home", title: "Add Hunter", today: "There is no hunter; no trader leads trapping, fishing, or cooking.", change: "Add the Hunter trader.", modelsFor: [seatA.label] },
-      { section: "Squad", title: "Trim squad", today: "There are 8 squadmates and 17 hideout rooms.", change: "Keep 6 squadmates.", modelsFor: [seatA.label] },
+      {
+        section: "Home",
+        title: "Add Hunter",
+        today: "There is no hunter; no trader leads trapping, fishing, or cooking.",
+        todayQuote: "There is no hunter. No trader leads trapping, fishing or cooking.",
+        change: "Add the Hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Squad",
+        title: "Trim squad",
+        today: "Eight existing squadmates and 17 hideout rooms.",
+        todayQuote: "Eight existing squadmates and 17 hideout rooms.",
+        change: "Keep 6 squadmates.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Squad",
+        title: "Hallucinated percentage",
+        today: "85% of hideout rooms are unused.",
+        todayQuote: "17 hideout rooms.",
+        change: "Cut unused rooms.",
+        modelsFor: [seatA.label],
+      },
     ],
   }), groundedRoom);
   assert.match(grounded.cards[0].today, /no hunter/i);
-  assert.match(grounded.cards[1].today, /8 squadmates/i);
+  assert.ok(grounded.cards[0].todayQuote);
+  assert.match(grounded.cards[1].today, /eight existing squadmates/i);
+  assert.equal(grounded.cards[2].today, "Not stated");
 
   // (ii) Many-doc fixture packet strictly <= 12,000 chars.
   const manyDocs = Array.from({ length: 12 }, (_, i) => ({
@@ -915,62 +973,63 @@ test("L1: compact Seat1 / Seat99 references are sanitized in titles, text, and p
   assert.deepEqual(parsed.cards[0].picture.items, ["Sol drafts", "Sonnet reviews", "the models approves"]);
 });
 
-test("M2: reconcileMarks maps marks from fallback cards onto renamed/regrouped model cards and preserves unmatched marks", async () => {
-  const prevCards = [
-    { id: "fb-intro", section: "Decisions", title: "Shorten intro chapter", change: "Shorten the intro chapter for faster pacing" },
-    { id: "fb-epilogue", section: "Decisions", title: "Keep epilogue scene", change: "Keep the quiet epilogue scene" },
-    { id: "fb-orphan", section: "Notes", title: "Unrelated legacy note", change: "Totally obsolete draft point" },
-  ];
-  const nextCards = [
-    { id: "model-pacing-intro", section: "Pacing", title: "Shorten intro chapter pacing", change: "Trim the intro chapter for faster pacing" },
-    { id: "model-epilogue", section: "Ending", title: "Keep quiet epilogue scene", change: "Retain the quiet epilogue scene at the end" },
-    { id: "model-brand-new", section: "World", title: "Add northern checkpoint", change: "New border crossing outside Reception" },
-  ];
-  const marks = {
-    cards: {
-      "fb-intro": { mark: "keep", note: "Love this cut" },
-      "fb-epilogue": { mark: "talk" },
-      "fb-orphan": { mark: "cut", note: "Keep even if unmatched" },
-    },
-    questions: { "q-1": { choice: "Yes" } },
-    roomNote: "Keep notes intact",
-  };
-  const reconciled = reconcileMarks(prevCards, nextCards, marks);
-  assert.deepEqual(reconciled.cards["model-pacing-intro"], { mark: "keep", note: "Love this cut" });
-  assert.deepEqual(reconciled.cards["model-epilogue"], { mark: "talk" });
-  assert.equal(reconciled.cards["fb-intro"], undefined);
-  assert.equal(reconciled.cards["fb-epilogue"], undefined);
-  assert.deepEqual(reconciled.cards["fb-orphan"], { mark: "cut", note: "Keep even if unmatched" });
-  assert.deepEqual(reconciled.questions["q-1"], { choice: "Yes" });
-  assert.equal(reconciled.roomNote, "Keep notes intact");
-
-  // End-to-end through generateChanges when upgrading from fallback -> model cards.
+test("new card set archives old marks in changesHistory and never carries marks over silently", async () => {
   const room = await service.create({
-    title: "Reconcile E2E",
+    title: "No Silent Carryover",
     squad: "efi",
     lineup,
     slate: "## Decisions\n- Shorten the intro chapter for faster pacing",
   });
-  const initial = await call("GET", `rooms/${room.id}/changes`);
-  const fbId = initial.changes.cards[0].id;
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: fbId, mark: "keep", note: "Survived upgrade" });
-
   opts.runExtractor = async () => JSON.stringify({
     cards: [{
       section: "Pacing",
       title: "Shorten intro chapter",
-      today: "Long intro",
+      today: "Not stated",
+      change: "Shorten the intro chapter for faster pacing",
+      why: "Stronger hook",
+      size: "S",
+      modelsFor: [seatA.label],
+    }],
+  });
+  const set1 = await call("POST", `rooms/${room.id}/changes/generate`);
+  const id1 = set1.changes.cards[0].id;
+  const fp1 = set1.changes.cards[0].fingerprint;
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: id1, fingerprint: fp1, mark: "keep", note: "Old set mark" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Old room note" });
+
+  // Regenerating (e.g. Retry or new round) archives set1 with its marks and yields empty marks on set2.
+  opts.runExtractor = async () => JSON.stringify({
+    cards: [{
+      section: "Pacing",
+      title: "Shorten intro chapter",
+      today: "Not stated",
       change: "Shorten the intro chapter for faster pacing and clarity",
       why: "Stronger hook",
       size: "S",
       modelsFor: [seatA.label],
     }],
   });
-  const upgraded = await call("POST", `rooms/${room.id}/changes/generate`);
-  assert.equal(upgraded.changes.source, "model");
-  const modelCardId = upgraded.changes.cards[0].id;
-  assert.notEqual(modelCardId, fbId);
-  assert.deepEqual(upgraded.changes.marks.cards[modelCardId], { mark: "keep", note: "Survived upgrade" });
+  const set2 = await call("POST", `rooms/${room.id}/changes/generate`);
+  assert.equal(set2.changes.source, "model");
+  assert.deepEqual(set2.changes.marks.cards, {});
+  assert.equal(set2.changes.marks.roomNote, undefined);
+
+  const persisted = stored()[0];
+  assert.equal(persisted.changesHistory.length, 1);
+  assert.equal(persisted.changesHistory[0].marks.cards[id1].mark, "keep");
+  assert.equal(persisted.changesHistory[0].marks.cards[id1].note, "Old set mark");
+  assert.equal(persisted.changesHistory[0].marks.roomNote, "Old room note");
+  // Room list omits changesHistory too.
+  const listed = await call("GET", "rooms?squad=efi");
+  assert.equal(listed.rooms[0].changesHistory, undefined);
+
+  // Retry with only roomNote (no card marks) also archives cleanly.
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Only room note" });
+  await call("POST", `rooms/${room.id}/changes/generate`);
+  const persisted2 = stored()[0];
+  assert.equal(persisted2.changesHistory.length, 2);
+  assert.equal(persisted2.changesHistory[1].marks.roomNote, "Only room note");
+  assert.equal(persisted2.changes.marks.roomNote, undefined);
 });
 
 test("M4: buildChangesPrompt keeps doc and reply excerpts even when slate.length >= 400", () => {
