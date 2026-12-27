@@ -1329,7 +1329,7 @@ function undoStatusFor(state, currentBranch, currentHead) {
  * Read the vault (or fall back to cached copy if unreachable), diff against baseline + live game sheet,
  * and snapshot changed reads into `vault-history/`.
  */
-export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault } = {}) {
+export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault, afterSheetReadFn } = {}) {
   const key = String(projectKey ?? "").trim().toLowerCase();
   const cfg = await resolveVaultConfig(key, { rootDir, teams, settings, vaultConfig });
   if (!cfg) {
@@ -1409,6 +1409,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
 
   const parsed = parseVaultFiles(readRes.files, { formatId: cfg.format });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
+  if (typeof afterSheetReadFn === "function") await afterSheetReadFn(sheetInfo);
   if (Array.isArray(sheetInfo.warnings)) {
     for (const w of sheetInfo.warnings) {
       if (w && !warnings.includes(w)) warnings.push(w);
@@ -1499,6 +1500,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     }
   }
   const derivedChanged = seeded.changed || landed.changed;
+  let lastApplyChanged = false;
   let nextState = {
     ...activeState,
     lastReadAt: nowIso,
@@ -1510,8 +1512,9 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     const latest = readState(key, home);
     if (latest) {
       const sameSeed = (latest.seededAt ?? null) === (state.seededAt ?? null);
+      lastApplyChanged = hashJson(latest.lastApply ?? null) !== hashJson(state.lastApply ?? null);
       const canPersistDerived = derivedChanged && sameSeed &&
-        hashJson(latest.lastApply ?? null) === hashJson(state.lastApply ?? null) &&
+        !lastApplyChanged &&
         hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
         (latest.legacyLastApplySeededFor ?? null) === (state.legacyLastApplySeededFor ?? null) &&
         hashJson(latest.files ?? null) === hashJson(state.files ?? null);
@@ -1532,9 +1535,23 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     }
   } catch { warnings.push("Could not update vault state."); }
 
-  const lastApply = nextState.lastApply
-    ? { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) }
-    : null;
+  let lastApply = null;
+  if (nextState.lastApply) {
+    if (lastApplyChanged && !nextState.lastApply.undoneAt) {
+      // Do not judge a newer interleaved lastApply against the stale sheetInfo HEAD read earlier.
+      let fresh = null;
+      try {
+        fresh = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
+      } catch {
+        fresh = null;
+      }
+      lastApply = fresh
+        ? { ...nextState.lastApply, ...undoStatusFor(nextState, fresh.branch, fresh.sha) }
+        : { ...nextState.lastApply };
+    } else {
+      lastApply = { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) };
+    }
+  }
 
   return {
     configured: true,

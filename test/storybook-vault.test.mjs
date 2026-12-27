@@ -2386,3 +2386,56 @@ test("M1 (Bug893): interleaved Apply during getVaultStatus refresh is preserved 
   assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh return value must reflect interleaved lastApply");
 });
 
+test("M1 (rn-5ddc3c2da362): Apply interleaved after refresh HEAD read keeps Undo available without false committed-after", async () => {
+  const baseDir = path.join(tmp, "m1rn5ddc-vault-base");
+  const liveDir = path.join(tmp, "m1rn5ddc-vault-live");
+  const home = path.join(tmp, "m1rn5ddc-vault-home");
+  const wtRoot = path.join(tmp, "m1rn5ddc-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1rn5ddc-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Post-HEAD-read apply edit."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let staleSha = null;
+  const applyTime = new Date("2026-12-26T12:04:00Z");
+  const refreshTime = new Date("2026-12-26T12:05:00Z");
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: refreshTime,
+    afterSheetReadFn: async (sheet) => {
+      staleSha = sheet.sha;
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: applyTime });
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.notEqual(staleSha, applied.afterHead, "refresh must have read an older HEAD before Apply landed");
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(afterRefreshState.lastApply?.afterHead, applied.afterHead);
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh response must keep newer lastApply");
+  assert.equal(stAfter.lastApply?.canUndo, true, "Undo must remain available when Apply landed after refresh read HEAD");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "must not falsely report committed-after for interleaved Apply");
+});
