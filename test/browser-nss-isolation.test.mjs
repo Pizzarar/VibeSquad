@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 import {
   applySnapSafeTmpdir,
+  BROWSER_LOG_TAIL_BYTES,
   buildSnapIsolationWrapper,
   closeBrowser,
   createBrowserIsolation,
@@ -17,6 +18,7 @@ import {
   persistBrowserCrashLog,
   resolveSnapName,
   SNAP_RUN_MAX_AGE_MS,
+  snapSafeTmpdir,
   withBrowserLogArgs,
   withBrowserSession,
   withDefaultBrowserExecutable,
@@ -100,10 +102,10 @@ test("createBrowserIsolation handles non-snap env isolation, snap wrapper creati
   for (const k of ["home", "data", "config", "cache"]) {
     assert.ok(fs.statSync(nonSnap.subdirs[k]).isDirectory());
   }
-  const applied = nonSnap.applyOptions({ args: ["--no-sandbox"], env: { CUSTOM: "1", HOME: "/keep/me" } });
+  const applied = nonSnap.applyOptions({ args: ["--no-sandbox"], env: { CUSTOM: "1", HOME: "/keep/me", XDG_DATA_HOME: "/keep/data" } });
   assert.equal(applied.executablePath, undefined);
   assert.equal(applied.env.CUSTOM, "1");
-  assert.equal(applied.env.HOME, "/keep/me");
+  assert.equal(applied.env.HOME, nonSnap.subdirs.home);
   assert.equal(applied.env.XDG_DATA_HOME, nonSnap.subdirs.data);
   assert.equal(applied.env.XDG_CONFIG_HOME, nonSnap.subdirs.config);
   assert.equal(applied.env.XDG_CACHE_HOME, nonSnap.subdirs.cache);
@@ -1012,31 +1014,37 @@ test("H1 (Solid533): explicit executablePath takes precedence over channel and s
   assert.equal(isoRequestedFor, "/snap/bin/chromium");
   assert.equal(launchCalled, false);
 
-  // 2. When channel is set WITHOUT executablePath, Playwright channel still skips default executable & isolation.
-  let channelIsoCalled = false;
+  // 2. When channel is set WITHOUT executablePath, Playwright channel is preserved AND isolation still applies.
+  const isoCalls = [];
+  const channelIsoRoot = mkTmp("vs-h1-chan-");
   const channelOnly = withDefaultBrowserExecutable(mod, {
     exe: "/snap/bin/chromium",
     applyTmpdir: () => {},
     isolateBrowser: true,
-    createIsolation: () => {
-      channelIsoCalled = true;
-      return null;
+    createIsolation: (args) => {
+      isoCalls.push(args);
+      return createBrowserIsolation({ ...args, baseDir: channelIsoRoot, isSnap: false });
     },
   });
   const b = await channelOnly.chromium.launch({ channel: "chrome", args: ["--no-sandbox"] });
-  assert.equal(channelIsoCalled, false);
+  assert.equal(isoCalls.length, 1);
+  assert.equal(isoCalls[0].exe, undefined);
   assert.equal(launchCalled, true);
   assert.equal(seenOpts.executablePath, undefined);
   assert.equal(seenOpts.channel, "chrome");
+  assert.ok(seenOpts.env.HOME.startsWith(channelIsoRoot + path.sep));
   await b.close();
 
-  // 3. Empty string executablePath behaves as unset (channel still wins).
+  // 3. Empty string executablePath behaves as unset (channel still wins, isolation still applies).
   launchCalled = false;
-  channelIsoCalled = false;
+  isoCalls.length = 0;
   const b2 = await channelOnly.chromium.launch({ executablePath: "", channel: "chrome", args: ["--no-sandbox"] });
-  assert.equal(channelIsoCalled, false);
+  assert.equal(isoCalls.length, 1);
+  assert.equal(isoCalls[0].exe, undefined);
   assert.equal(launchCalled, true);
   assert.equal(seenOpts.channel, "chrome");
+  assert.equal(seenOpts.executablePath, "");
+  assert.ok(seenOpts.env.HOME.startsWith(channelIsoRoot + path.sep));
   await b2.close();
 });
 
@@ -1155,4 +1163,279 @@ test("L1 (Solid533): Browser Symbol.asyncDispose marks callerClosed and avoids f
     if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
     else process.env.VS_TEST_TMPDIR = prevTmp;
   }
+});
+
+test("H1 (Solid537): withDefaultBrowserExecutable wraps and isolates channel-only and no-host-exe launches while preserving Playwright selection", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-s537-h1-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  try {
+    const seen = [];
+    const makeFakeMod = () => ({
+      chromium: {
+        name: () => "chromium",
+        executablePath: () => "/bundled/ms-playwright/chrome",
+        launch: async (opts) => {
+          seen.push(["launch", opts]);
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.emit("disconnected"); };
+          return b;
+        },
+        launchPersistentContext: async (dir, opts) => {
+          seen.push(["persistent", dir, opts]);
+          const ctx = new EventEmitter();
+          ctx.close = async () => { ctx.emit("close"); };
+          return ctx;
+        },
+        launchServer: async (opts) => {
+          seen.push(["server", opts]);
+          const srv = new EventEmitter();
+          srv.close = async () => { srv.emit("close"); };
+          return srv;
+        },
+      },
+    });
+
+    // 1. Host discovery returns null (bundled Playwright Chromium): still wrapped & isolated, executablePath() preserved.
+    const wrappedNull = withDefaultBrowserExecutable(makeFakeMod(), {
+      exe: null,
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+    assert.equal(wrappedNull.chromium.executablePath(), "/bundled/ms-playwright/chrome");
+
+    const b1 = await wrappedNull.chromium.launch({ args: ["--no-sandbox"] });
+    const l1 = seen.at(-1)[1];
+    assert.equal(l1.executablePath, undefined);
+    assert.ok(l1.env.HOME.startsWith(isoRoot + path.sep));
+    assert.ok(l1.env.XDG_DATA_HOME.startsWith(isoRoot + path.sep));
+    assert.ok(l1.args.some((a) => String(a).startsWith(`--log-file=${isoRoot}`)));
+    await b1.close();
+
+    const p1 = await wrappedNull.chromium.launchPersistentContext(path.join(isoRoot, "prof"), { args: [] });
+    const lp1 = seen.at(-1)[2];
+    assert.equal(lp1.executablePath, undefined);
+    assert.ok(lp1.env.HOME.startsWith(isoRoot + path.sep));
+    await p1.close();
+
+    const s1 = await wrappedNull.chromium.launchServer({ channel: "chrome", args: [] });
+    const ls1 = seen.at(-1)[1];
+    assert.equal(ls1.executablePath, undefined);
+    assert.equal(ls1.channel, "chrome");
+    assert.ok(ls1.env.HOME.startsWith(isoRoot + path.sep));
+    await s1.close();
+
+    assert.deepEqual(fs.readdirSync(isoRoot).filter((n) => n.startsWith("vs-b-")), []);
+  } finally {
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("H2 (Solid537): shim resolution uses effective launch env so caller browser overrides agree with isolation path", { skip: process.platform !== "linux" }, async () => {
+  const root = mkTmp("vs-s537-h2-");
+  const snapBinDir = path.join(root, "snap-bin");
+  const elfBinDir = path.join(root, "elf-bin");
+  fs.mkdirSync(snapBinDir, { recursive: true });
+  fs.mkdirSync(elfBinDir, { recursive: true });
+
+  const snapWrapper = path.join(snapBinDir, "chromium-browser");
+  fs.writeFileSync(snapWrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n", { mode: 0o755 });
+  const fakeChrome = path.join(elfBinDir, "google-chrome");
+  fs.writeFileSync(fakeChrome, "\x7fELF", { mode: 0o755 });
+
+  const shimChromiumBrowser = path.resolve(import.meta.dirname, "..", "runner", "browser-shim", "chromium-browser");
+  const prevOverride = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  const prevPath = process.env.PATH;
+  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = fakeChrome;
+  process.env.PATH = elfBinDir;
+
+  try {
+    const isoInputs = [];
+    const seenOpts = [];
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          seenOpts.push(opts);
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.emit("disconnected"); };
+          return b;
+        },
+      },
+    };
+    const isoBase = mkTmp("vs-s537-h2-iso-");
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: shimChromiumBrowser,
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+      createIsolation: (args) => {
+        isoInputs.push(args);
+        const snap = args.exe === snapWrapper;
+        return createBrowserIsolation({ ...args, baseDir: isoBase, isSnap: snap });
+      },
+    });
+
+    // 1. Caller opts.env overrides PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH to snapWrapper (even though parent env has fakeChrome).
+    const b1 = await wrapped.chromium.launch({
+      env: { ...process.env, PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: snapWrapper },
+      args: ["--no-sandbox"],
+    });
+    assert.equal(isoInputs.at(-1).exe, snapWrapper);
+    assert.ok(seenOpts.at(-1).executablePath.endsWith("launch.sh"), "expected snap wrapper for caller-overridden snap target");
+    await b1.close();
+
+    // 2. Caller opts.env provides a clean env with PATH=snapBinDir (omitting parent PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH).
+    const b2 = await wrapped.chromium.launch({
+      env: { PATH: snapBinDir },
+      args: ["--no-sandbox"],
+    });
+    assert.equal(isoInputs.at(-1).exe, snapWrapper);
+    assert.ok(seenOpts.at(-1).executablePath.endsWith("launch.sh"), "expected snap wrapper when child PATH resolves to snap");
+    await b2.close();
+
+    // 3. Default parent env resolves shim to non-snap fakeChrome and launches fakeChrome directly with env isolation.
+    const b3 = await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+    assert.equal(isoInputs.at(-1).exe, fakeChrome);
+    assert.equal(seenOpts.at(-1).executablePath, fakeChrome);
+    assert.ok(seenOpts.at(-1).env.HOME.startsWith(isoBase + path.sep));
+    await b3.close();
+  } finally {
+    if (prevOverride === undefined) delete process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+    else process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = prevOverride;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+  }
+});
+
+test("H3 (Solid537): non-snap isolation always overrides caller-supplied HOME and XDG_* including copied process.env", () => {
+  const base = mkTmp("vs-s537-h3-");
+  const iso = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: base, isSnap: false });
+  try {
+    const applied = iso.applyOptions({
+      env: {
+        ...process.env,
+        CUSTOM_FLAG: "keep",
+        HOME: "/home/account",
+        XDG_DATA_HOME: "/home/account/.local/share",
+        XDG_CONFIG_HOME: "/home/account/.config",
+        XDG_CACHE_HOME: "/home/account/.cache",
+      },
+    });
+    assert.equal(applied.env.CUSTOM_FLAG, "keep");
+    assert.equal(applied.env.HOME, iso.subdirs.home);
+    assert.equal(applied.env.XDG_DATA_HOME, iso.subdirs.data);
+    assert.equal(applied.env.XDG_CONFIG_HOME, iso.subdirs.config);
+    assert.equal(applied.env.XDG_CACHE_HOME, iso.subdirs.cache);
+  } finally {
+    iso.cleanup();
+  }
+});
+
+test("M1 (Solid537): snapSafeTmpdir rejects visible symlink TMPDIR pointing to hidden dir, broken symlink, and non-dir", { skip: process.platform !== "linux" }, () => {
+  const fakeHome = mkTmp("vs-s537-m1-home-");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenDir = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const visibleDir = path.join(fakeHome, "visible-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenDir, { recursive: true });
+  fs.mkdirSync(visibleDir, { recursive: true });
+
+  const linkToHidden = path.join(fakeHome, "vis-link-hidden");
+  fs.symlinkSync(hiddenDir, linkToHidden);
+  const linkBroken = path.join(fakeHome, "vis-link-broken");
+  fs.symlinkSync(path.join(fakeHome, ".cache", "missing-target"), linkBroken);
+  const regFile = path.join(fakeHome, "vis-file");
+  fs.writeFileSync(regFile, "not a dir");
+  const linkToTmp = path.join(fakeHome, "vis-link-tmp");
+  fs.symlinkSync("/tmp", linkToTmp);
+
+  const opts = { exe: "/snap/bin/chromium", snap: true, home: fakeHome, platform: "linux", snapCommon: fakeCommon };
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: linkToHidden }), fakeCommon);
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: path.join(linkToHidden, "nested-new") }), fakeCommon);
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: linkBroken }), fakeCommon);
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: regFile }), fakeCommon);
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: linkToTmp }), fakeCommon);
+  assert.equal(snapSafeTmpdir({ ...opts, tmpdir: visibleDir }), null, "real visible directory is accepted");
+
+  // Without snapCommon, symlink -> hidden dir still falls back to /tmp.
+  assert.equal(snapSafeTmpdir({ ...opts, snapCommon: null, tmpdir: linkToHidden }), "/tmp");
+});
+
+test("M2 (Solid537): launch failure with missing/empty browser.log still persists Playwright error stderr", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-s537-m2-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  try {
+    const mod = {
+      chromium: {
+        launch: async () => {
+          throw new Error(
+            "browserType.launch: Target page, context or browser has been closed\n" +
+            "Browser logs:\n\n" +
+            "<launching> /snap/bin/chromium --no-sandbox\n" +
+            "[pid=99][err] early stderr before log file opened",
+          );
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/usr/bin/google-chrome",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+    let caught = null;
+    try {
+      await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "expected launch to reject");
+    const saved = caught.message.match(/\[browser-env\] browser log \(([^)]+)\)/)?.[1];
+    assert.ok(saved && fs.existsSync(saved), `expected persisted crash report path in error: ${caught.message}`);
+    const content = fs.readFileSync(saved, "utf8");
+    assert.ok(content.includes("early stderr before log file opened"));
+    assert.ok(!content.includes("<launching> /snap/bin/chromium"));
+    assert.deepEqual(fs.readdirSync(isoRoot).filter((n) => n.startsWith("vs-b-")), []);
+  } finally {
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("L1 (Solid537): combined crash report and persisted file are capped at <= 8 KiB total", () => {
+  const base = mkTmp("vs-s537-l1-");
+  const logFile = path.join(base, "browser.log");
+  fs.writeFileSync(logFile, "A".repeat(12_000) + "\nchromium-tail-marker\n");
+  const recentLogs = Array.from({ length: 30 }, (_, i) => `err-${i}-` + "B".repeat(600));
+  recentLogs.push("final-utf8-\u{1F525}-marker");
+
+  const formatted = formatBrowserCrashLog({ logFile, recentLogs });
+  assert.ok(
+    Buffer.byteLength(formatted, "utf8") <= BROWSER_LOG_TAIL_BYTES,
+    `formatted report exceeded ${BROWSER_LOG_TAIL_BYTES} bytes: ${Buffer.byteLength(formatted, "utf8")}`,
+  );
+  assert.ok(formatted.includes("final-utf8-\u{1F525}-marker"));
+
+  const huge = "x".repeat(20_000) + "tail-end";
+  const saved = persistBrowserCrashLog(huge, { dir: base, pid: 1, now: 2 });
+  assert.ok(saved && fs.existsSync(saved));
+  const stat = fs.statSync(saved);
+  assert.ok(stat.size <= BROWSER_LOG_TAIL_BYTES, `persisted file exceeded ${BROWSER_LOG_TAIL_BYTES} bytes: ${stat.size}`);
+  assert.ok(fs.readFileSync(saved, "utf8").endsWith("tail-end\n"));
+});
+
+test("L2 (Solid537): setup write error removes partial vs-b-* directory", (t) => {
+  const base = mkTmp("vs-s537-l2-");
+  t.mock.method(fs, "writeFileSync", () => {
+    throw new Error("ENOSPC: simulated wrapper write failure");
+  });
+  assert.throws(
+    () => createBrowserIsolation({ exe: "/snap/bin/chromium", baseDir: base, isSnap: true, readHead: () => "" }),
+    /ENOSPC/,
+  );
+  assert.deepEqual(fs.readdirSync(base), [], "partial vs-b-* directory must be cleaned up on setup failure");
 });

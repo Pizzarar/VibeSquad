@@ -413,8 +413,8 @@ export function withBrowserLogArgs(args, logFile, { ignoreDefaultArgs = false } 
  *   so snap AppArmor allows writes (reusing `TMPDIR` only when it is a real non-hidden directory inside `snapCommonDir`,
  *   and never picking a hidden `VS_TEST_TMPDIR` or host `/tmp`), wraps launch via `snap run --shell` so `HOME`/`XDG_*`
  *   survive snap-confine, and rewrites hidden `--user-data-dir` / `userDataDir` paths into `<isoDir>/profile`.
- * - For non-snap Linux Chromium, places `isoDir` under `VS_TEST_TMPDIR || TMPDIR || os.tmpdir()` and injects
- *   `HOME`/`XDG_*` in `options.env` (preserving any keys the caller explicitly passed in `options.env`).
+ * - For non-snap Linux Chromium, places `isoDir` under `VS_TEST_TMPDIR || TMPDIR || os.tmpdir()` and overrides
+ *   `HOME`/`XDG_*` in `options.env` so every launch uses its own isolated NSS/profile directories.
  */
 export function createBrowserIsolation({
   exe,
@@ -457,7 +457,6 @@ export function createBrowserIsolation({
     config: path.join(isoDir, "config"),
     cache: path.join(isoDir, "cache"),
   };
-  for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   const profileDir = path.join(isoDir, "profile");
   const ensureProfileDir = () => {
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
@@ -465,10 +464,16 @@ export function createBrowserIsolation({
   };
   const logFile = path.join(isoDir, "browser.log");
   let wrapperPath = null;
-  if (snap) {
-    const snapName = resolveSnapName(exe, { platform, env, exists, readHead });
-    wrapperPath = path.join(isoDir, "launch.sh");
-    fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
+  try {
+    for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    if (snap) {
+      const snapName = resolveSnapName(exe, { platform, env, exists, readHead });
+      wrapperPath = path.join(isoDir, "launch.sh");
+      fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
+    }
+  } catch (err) {
+    try { fs.rmSync(isoDir, { recursive: true, force: true }); } catch {}
+    throw err;
   }
   ensureIsolationExitHook();
   activeIsolationDirs.add(isoDir);
@@ -492,16 +497,26 @@ export function createBrowserIsolation({
       const baseEnv = options.env ?? process.env;
       opts.env = {
         ...baseEnv,
-        ...(options.env?.HOME === undefined ? { HOME: subdirs.home } : {}),
-        ...(options.env?.XDG_DATA_HOME === undefined ? { XDG_DATA_HOME: subdirs.data } : {}),
-        ...(options.env?.XDG_CONFIG_HOME === undefined ? { XDG_CONFIG_HOME: subdirs.config } : {}),
-        ...(options.env?.XDG_CACHE_HOME === undefined ? { XDG_CACHE_HOME: subdirs.cache } : {}),
+        HOME: subdirs.home,
+        XDG_DATA_HOME: subdirs.data,
+        XDG_CONFIG_HOME: subdirs.config,
+        XDG_CACHE_HOME: subdirs.cache,
       };
     }
     opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
     return opts;
   };
   return { isoDir, logFile, wrapperPath, isSnap: snap, subdirs, resolveUserDataDir, applyOptions, cleanup };
+}
+
+function truncateTailUtf8(text, maxBytes) {
+  const s = String(text ?? "");
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= maxBytes) return s;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
 }
 
 function readLogTail(logFile, maxBytes = BROWSER_LOG_TAIL_BYTES) {
@@ -537,17 +552,20 @@ export function formatBrowserCrashLog({ logFile, recentLogs = [], maxLines = BRO
   if (filteredRecent.length) {
     sections.push(`-- playwright browser stderr --\n${filteredRecent.join("\n")}`);
   }
-  return sections.join("\n");
+  const combined = sections.join("\n");
+  return combined ? truncateTailUtf8(combined, maxBytes) : "";
 }
 
 /** Save a crash log file under the test temp root (`VS_TEST_TMPDIR || INITIAL_TMPDIR || TMPDIR || os.tmpdir()`). */
-export function persistBrowserCrashLog(text, { env = process.env, pid = process.pid, now = Date.now(), dir } = {}) {
+export function persistBrowserCrashLog(text, { env = process.env, pid = process.pid, now = Date.now(), dir, maxBytes = BROWSER_LOG_TAIL_BYTES } = {}) {
   if (!text || !String(text).trim()) return null;
   try {
     const targetDir = dir || env.VS_TEST_TMPDIR || INITIAL_TMPDIR || env.TMPDIR || os.tmpdir();
     fs.mkdirSync(targetDir, { recursive: true });
     const file = path.join(targetDir, `vs-browser-crash-${pid}-${now}-${Math.random().toString(36).slice(2, 8)}.log`);
-    fs.writeFileSync(file, String(text) + "\n", { mode: 0o600 });
+    const body = maxBytes > 1 ? truncateTailUtf8(String(text), maxBytes - 1) : truncateTailUtf8(String(text), maxBytes);
+    const payload = maxBytes > 1 && !body.endsWith("\n") ? `${body}\n` : body;
+    fs.writeFileSync(file, payload, { mode: 0o600 });
     return file;
   } catch {
     return null;
@@ -650,7 +668,7 @@ export function withHeadlessGpuFlag(options) {
  * and saved on unexpected disconnect or launch failure.
  */
 export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTmpdir = applySnapSafeTmpdir, maxCrashRelaunches = MAX_CRASH_RELAUNCHES, isolateBrowser, createIsolation = createBrowserIsolation } = {}) {
-  if (!exe || !mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
+  if (!mod?.chromium || typeof mod.chromium.launch !== "function") return mod;
   const defaultIsolate = isolateBrowser ?? (process.platform === "linux" && typeof mod.chromium.name === "function");
   // idea-3277: plain chromium.launch() callers occupy a browser slot when one is free (frees when the browser disconnects) so
   // withBrowserSession queuers see them, but never wait: their launch sits inside the caller's own step/hook deadline.
@@ -669,17 +687,26 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   };
   const prepareLaunch = (options) => {
     const opts = options ?? {};
-    const resolvedExe = opts.executablePath || (opts.channel ? undefined : exe);
-    if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe);
-    const withExe = resolvedExe && !opts.executablePath ? { ...opts, executablePath: resolvedExe } : options;
+    const effectiveEnv = opts.env ? { ...process.env, ...opts.env } : process.env;
+    const shimEnv = opts.env ?? process.env;
+    const rawResolvedExe = opts.executablePath || (opts.channel ? undefined : exe);
+    const shimTarget = rawResolvedExe && isBrowserShim(rawResolvedExe)
+      ? resolveShimTarget(rawResolvedExe, { env: shimEnv })
+      : null;
+    const resolvedExe = shimTarget || rawResolvedExe;
+    if (resolvedExe && applyTmpdir) applyTmpdir(resolvedExe, { env: effectiveEnv, targetEnv: process.env });
+    const withExe = resolvedExe && (shimTarget || !opts.executablePath)
+      ? { ...opts, executablePath: resolvedExe }
+      : options;
     const withGpu = withHeadlessGpuFlag(withExe);
-    if (!defaultIsolate || !resolvedExe) {
+    if (!defaultIsolate) {
       return { launchOpts: withGpu, iso: null };
     }
-    const iso = createIsolation({ exe: resolvedExe });
+    const iso = createIsolation({ exe: resolvedExe, env: effectiveEnv });
     if (!iso) {
+      const targetDesc = resolvedExe || (opts.channel ? `channel:${opts.channel}` : "bundled-chromium");
       throw new Error(
-        `[browser-env] Refusing unisolated browser launch for ${resolvedExe}: no snap-visible isolation directory is available (would share ~/.pki/nssdb).`,
+        `[browser-env] Refusing unisolated browser launch for ${targetDesc}: no snap-visible isolation directory is available (would share ~/.pki/nssdb).`,
       );
     }
     return { launchOpts: iso.applyOptions(withGpu), iso };
@@ -696,12 +723,23 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     console.warn(full);
     return { text, saved, full };
   };
+  const extractErrorLogLines = (err) => {
+    const msg = typeof err?.message === "string" ? err.message : "";
+    if (!msg) return [];
+    return msg.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+  };
   const attachLaunchFailureLog = (err, iso) => {
-    const text = formatBrowserCrashLog({ logFile: iso?.logFile });
+    if (!iso) return err;
+    const extraLogs = extractErrorLogLines(err);
+    const text = formatBrowserCrashLog({ logFile: iso.logFile, recentLogs: extraLogs });
     if (!text) return err;
     const saved = persistBrowserCrashLog(text);
-    if (err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("-- chromium log --")) {
-      err.message += `\n${saved ? `[browser-env] browser log (${saved}):` : "[browser-env] browser log:"}\n${text}`;
+    if (err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("[browser-env] browser log")) {
+      if (text.includes("-- chromium log --")) {
+        err.message += `\n${saved ? `[browser-env] browser log (${saved}):` : "[browser-env] browser log:"}\n${text}`;
+      } else if (saved) {
+        err.message += `\n[browser-env] browser log (${saved})`;
+      }
     }
     return err;
   };
@@ -862,7 +900,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
   };
   const wrappedChromium = new Proxy(mod.chromium, {
     get(target, prop) {
-      if (prop === "executablePath") return () => exe;
+      if (prop === "executablePath" && exe) return () => exe;
       if (prop === "launch") return async (options) => {
         const { browser, iso } = await launchWithIso((o) => target.launch(o), options, "disconnected");
         return wrapBrowser(browser, iso, target, options);

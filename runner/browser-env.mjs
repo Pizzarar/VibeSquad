@@ -154,6 +154,84 @@ export function isSnapHiddenPath(targetPath, { home = os.homedir(), cwd = proces
   return underHome && rel.split(path.sep).some((seg) => seg.startsWith("."));
 }
 
+function tryRealpath(p) {
+  try { return fs.realpathSync(p); } catch { return null; }
+}
+
+/**
+ * Inspect `tmpdir` on Linux beyond lexical path checks:
+ * - Reject non-directories, broken symlinks, and symlink loops (`invalid: true`).
+ * - Resolve symlinks (including symlinked ancestors) to check whether the real destination
+ *   lives under a snap-hidden directory in `home` or under `/tmp`.
+ */
+function inspectSnapTmpdir(tmpdir, { home, platform }) {
+  const absTmp = path.resolve(tmpdir);
+  let invalid = false;
+  let realTmp = null;
+  try {
+    const lst = fs.lstatSync(absTmp);
+    if (lst.isSymbolicLink()) {
+      try {
+        const st = fs.statSync(absTmp);
+        if (!st.isDirectory()) invalid = true;
+        else realTmp = fs.realpathSync(absTmp);
+      } catch {
+        invalid = true;
+      }
+    } else if (!lst.isDirectory()) {
+      invalid = true;
+    } else {
+      realTmp = tryRealpath(absTmp);
+    }
+  } catch (err) {
+    if (err?.code === "ENOTDIR" || err?.code === "ELOOP") {
+      invalid = true;
+    } else if (err?.code === "ENOENT") {
+      let cur = absTmp;
+      const tail = [];
+      let followed = 0;
+      while (followed < 16) {
+        try {
+          const st = fs.statSync(cur);
+          if (!st.isDirectory()) {
+            invalid = true;
+            break;
+          }
+          const realCur = fs.realpathSync(cur);
+          realTmp = tail.length ? path.join(realCur, ...tail.reverse()) : realCur;
+          break;
+        } catch (ancErr) {
+          if (ancErr?.code === "ENOTDIR" || ancErr?.code === "ELOOP") {
+            invalid = true;
+            break;
+          }
+          if (ancErr?.code !== "ENOENT") break;
+        }
+        try {
+          if (fs.lstatSync(cur).isSymbolicLink()) {
+            const linkTarget = fs.readlinkSync(cur);
+            cur = path.resolve(path.dirname(cur), linkTarget);
+            followed++;
+            continue;
+          }
+        } catch {}
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.push(path.basename(cur));
+        cur = parent;
+      }
+    }
+  }
+  if (invalid) return { hidden: true, privateTmp: false };
+  if (!realTmp) return { hidden: false, privateTmp: false };
+  const realHome = tryRealpath(home) ?? home;
+  const rel = path.relative(realHome, realTmp);
+  const underRealHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+  const hidden = isSnapHiddenPath(realTmp, { home: realHome, platform });
+  const privateTmp = !underRealHome && !path.relative("/tmp", realTmp).startsWith("..");
+  return { hidden, privateTmp };
+}
+
 /**
  * Where a snap browser's temp files must go, or null to leave TMPDIR alone. Playwright makes its temp profile and artifacts
  * dirs under os.tmpdir() at launch. Two tmpdirs break that for a snap: a hidden dir under $HOME (the forge service's
@@ -166,8 +244,13 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   if (!(snap ?? isSnapBrowser(exe, readHead ? { readHead } : undefined))) return null;
   const rel = path.relative(home, tmpdir);
   const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
-  const hidden = isSnapHiddenPath(tmpdir, { home, platform });
-  const privateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
+  const lexicalPrivateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  const inspected = lexicalHidden || lexicalPrivateTmp
+    ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp }
+    : inspectSnapTmpdir(tmpdir, { home, platform });
+  const hidden = lexicalHidden || inspected.hidden;
+  const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
   if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
   const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
   if (common) return common;
