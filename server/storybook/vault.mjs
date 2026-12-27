@@ -1325,11 +1325,47 @@ function undoStatusFor(state, currentBranch, currentHead) {
   return { canUndo: true, undoUnavailableReason: null };
 }
 
+function storedUndoState(la) {
+  if (!la || !la.afterHead || !la.beforeHead || la.undoneAt) {
+    return { canUndo: false, undoUnavailableReason: null };
+  }
+  return {
+    canUndo: typeof la.canUndo === "boolean" ? la.canUndo : true,
+    undoUnavailableReason: la.undoUnavailableReason ?? null,
+  };
+}
+
+async function resolveFreshLastApply(initial, { key, home, repoPath, allowedGitRoots, now, readFreshSheetFn = readLiveReviewSheet, beforeFreshSheetReadFn }) {
+  let current = initial ?? null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (typeof beforeFreshSheetReadFn === "function") await beforeFreshSheetReadFn(attempt);
+    let fresh = null;
+    try {
+      fresh = await readFreshSheetFn(repoPath, { allowedGitRoots, now });
+    } catch {
+      const afterErrState = readState(key, home);
+      if (afterErrState) current = afterErrState.lastApply ?? null;
+      return current ? { ...current, ...storedUndoState(current) } : null;
+    }
+    const afterState = readState(key, home);
+    const after = afterState ? (afterState.lastApply ?? null) : current;
+    if (hashJson(after ?? null) === hashJson(current ?? null)) {
+      return current ? { ...current, ...undoStatusFor({ lastApply: current }, fresh.branch, fresh.sha) } : null;
+    }
+    current = after;
+    if (!current) return null;
+    if (current.undoneAt) {
+      return { ...current, ...storedUndoState(current) };
+    }
+  }
+  return current ? { ...current, ...storedUndoState(current) } : null;
+}
+
 /**
  * Read the vault (or fall back to cached copy if unreachable), diff against baseline + live game sheet,
  * and snapshot changed reads into `vault-history/`.
  */
-export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault } = {}) {
+export async function getVaultStatus(projectKey, { repoPath, home, rootDir, teams, settings, vaultConfig, allowedGitRoots, now = new Date(), execFileFn, readVaultFn = readVault, afterSheetReadFn, beforeFreshSheetReadFn, readFreshSheetFn } = {}) {
   const key = String(projectKey ?? "").trim().toLowerCase();
   const cfg = await resolveVaultConfig(key, { rootDir, teams, settings, vaultConfig });
   if (!cfg) {
@@ -1409,6 +1445,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
 
   const parsed = parseVaultFiles(readRes.files, { formatId: cfg.format });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
+  if (typeof afterSheetReadFn === "function") await afterSheetReadFn(sheetInfo);
   if (Array.isArray(sheetInfo.warnings)) {
     for (const w of sheetInfo.warnings) {
       if (w && !warnings.includes(w)) warnings.push(w);
@@ -1475,9 +1512,8 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
   const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
 
-  let nextState = { ...activeState, lastReadAt: nowIso };
+  let snapshotCommitted = false;
   if (reachable) {
-    nextState.lastReachableAt = nowIso;
     try {
       replaceCacheDir(cacheDir, readRes.files, skippedInfo, { preserveAllMissing: Boolean(truncatedReason) });
     } catch {
@@ -1492,19 +1528,66 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
           { preserveSkipped: skippedInfo, preserveAllMissing: Boolean(truncatedReason) },
         );
         if (snap.committed && !partialRead) {
-          nextState.lastSnapshotHash = contentHash;
-          nextState.lastSnapshotAt = nowIso;
+          snapshotCommitted = true;
         }
       } catch {
         warnings.push("Could not save vault history snapshot.");
       }
     }
   }
-  try { writeState(key, nextState, home); } catch { warnings.push("Could not update vault state."); }
+  const derivedChanged = seeded.changed || landed.changed;
+  let lastApplyChanged = false;
+  let nextState = {
+    ...activeState,
+    lastReadAt: nowIso,
+    ...(reachable ? { lastReachableAt: nowIso } : {}),
+    ...(snapshotCommitted ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+  };
+  try {
+    // Re-read synchronously and merge only refresh-owned fields so an interleaved Apply/Undo/re-seed is never overwritten.
+    const latest = readState(key, home);
+    if (latest) {
+      const sameSeed = (latest.seededAt ?? null) === (state.seededAt ?? null);
+      lastApplyChanged = hashJson(latest.lastApply ?? null) !== hashJson(state.lastApply ?? null);
+      const canPersistDerived = derivedChanged && sameSeed &&
+        !lastApplyChanged &&
+        hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
+        (latest.legacyLastApplySeededFor ?? null) === (state.legacyLastApplySeededFor ?? null) &&
+        hashJson(latest.files ?? null) === hashJson(state.files ?? null);
+      nextState = {
+        ...latest,
+        ...(canPersistDerived ? {
+          files: activeState.files,
+          pendingApplied: activeState.pendingApplied,
+          ...(activeState.legacyLastApplySeededFor !== undefined
+            ? { legacyLastApplySeededFor: activeState.legacyLastApplySeededFor }
+            : {}),
+        } : {}),
+        lastReadAt: nowIso,
+        ...(reachable ? { lastReachableAt: nowIso } : {}),
+        ...(snapshotCommitted && sameSeed ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
+      };
+      writeState(key, nextState, home);
+    }
+  } catch { warnings.push("Could not update vault state."); }
 
-  const lastApply = nextState.lastApply
-    ? { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) }
-    : null;
+  let lastApply = null;
+  if (nextState.lastApply) {
+    if (lastApplyChanged && !nextState.lastApply.undoneAt) {
+      // Do not judge a newer interleaved lastApply against the stale sheetInfo HEAD read earlier.
+      lastApply = await resolveFreshLastApply(nextState.lastApply, {
+        key,
+        home,
+        repoPath,
+        allowedGitRoots,
+        now,
+        readFreshSheetFn,
+        beforeFreshSheetReadFn,
+      });
+    } else {
+      lastApply = { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) };
+    }
+  }
 
   return {
     configured: true,

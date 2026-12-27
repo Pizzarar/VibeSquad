@@ -2318,3 +2318,296 @@ test("L2 round 6: count-neutral landing in same file is detected as landed (not 
   assert.equal(stAfter.conflicts.length, 0, `count-neutral landed text must not show as false conflict: ${JSON.stringify(stAfter.conflicts)}`);
 });
 
+test("M1 (Bug893): interleaved Apply during getVaultStatus refresh is preserved (lastApply + pendingApplied)", async () => {
+  const baseDir = path.join(tmp, "m1b893-vault-base");
+  const liveDir = path.join(tmp, "m1b893-vault-live");
+  const home = path.join(tmp, "m1b893-vault-home");
+  const wtRoot = path.join(tmp, "m1b893-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1b893-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Interleaved apply edit."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  // Seed initial status so we have exact beforeHash/afterHash for Apply.
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let releaseRefresh;
+  let refreshStarted;
+  const startedP = new Promise((resolve) => { refreshStarted = resolve; });
+  const gateP = new Promise((resolve) => { releaseRefresh = resolve; });
+  const pauseReadVault = async (cfg, o) => {
+    refreshStarted();
+    await gateP;
+    return readLocalVault(cfg.path, o);
+  };
+
+  const refreshTime = new Date("2026-12-26T12:05:00Z");
+  const refreshP = getVaultStatus("harbor", { ...opts, now: refreshTime, readVaultFn: pauseReadVault });
+  await startedP;
+
+  // Apply finishes while the refresh is paused mid-flight.
+  const applyTime = new Date("2026-12-26T12:04:00Z");
+  const applied = await applyVaultChanges("harbor", {
+    ids: ["bram_1"],
+    expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+  }, { ...opts, now: applyTime });
+  assert.equal(applied.ok, true);
+
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterApplyState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(afterApplyState.lastApply.afterHead, applied.afterHead);
+  assert.equal(afterApplyState.pendingApplied.length, 1);
+
+  // Now let the earlier refresh complete; it must merge rather than overwrite Apply metadata.
+  releaseRefresh();
+  const stAfter = await refreshP;
+
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.deepEqual(afterRefreshState.lastApply, afterApplyState.lastApply, "refresh must not overwrite interleaved lastApply");
+  assert.deepEqual(afterRefreshState.pendingApplied, afterApplyState.pendingApplied, "refresh must not overwrite interleaved pendingApplied");
+  assert.equal(afterRefreshState.lastReadAt, refreshTime.toISOString(), "refresh must still update lastReadAt");
+  assert.equal(afterRefreshState.lastReachableAt, refreshTime.toISOString(), "refresh must still update lastReachableAt");
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh return value must reflect interleaved lastApply");
+});
+
+test("M1 (rn-5ddc3c2da362): Apply interleaved after refresh HEAD read keeps Undo available without false committed-after", async () => {
+  const baseDir = path.join(tmp, "m1rn5ddc-vault-base");
+  const liveDir = path.join(tmp, "m1rn5ddc-vault-live");
+  const home = path.join(tmp, "m1rn5ddc-vault-home");
+  const wtRoot = path.join(tmp, "m1rn5ddc-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1rn5ddc-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Post-HEAD-read apply edit."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let staleSha = null;
+  const applyTime = new Date("2026-12-26T12:04:00Z");
+  const refreshTime = new Date("2026-12-26T12:05:00Z");
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: refreshTime,
+    afterSheetReadFn: async (sheet) => {
+      staleSha = sheet.sha;
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: applyTime });
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.notEqual(staleSha, applied.afterHead, "refresh must have read an older HEAD before Apply landed");
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(afterRefreshState.lastApply?.afterHead, applied.afterHead);
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead, "refresh response must keep newer lastApply");
+  assert.equal(stAfter.lastApply?.canUndo, true, "Undo must remain available when Apply landed after refresh read HEAD");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "must not falsely report committed-after for interleaved Apply");
+});
+
+test("M1 (rn-3adb85176c76): transient git error on second HEAD read keeps defined canUndo from stored Apply", async () => {
+  const baseDir = path.join(tmp, "m1rn3a-vault-base");
+  const liveDir = path.join(tmp, "m1rn3a-vault-live");
+  const home = path.join(tmp, "m1rn3a-vault-home");
+  const wtRoot = path.join(tmp, "m1rn3a-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m1rn3a-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Git error during second HEAD read."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let freshReadCalls = 0;
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    readFreshSheetFn: async () => {
+      freshReadCalls += 1;
+      throw new Error("fatal: simulated transient git failure");
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(freshReadCalls, 1, "injected git error must have fired during the second HEAD read");
+  assert.equal(stAfter.lastApply?.afterHead, applied.afterHead);
+  assert.equal(typeof stAfter.lastApply?.canUndo, "boolean", "canUndo must never be undefined on HEAD read error");
+  assert.equal(stAfter.lastApply?.canUndo, true, "canUndo must keep stored Apply undo state on transient git error");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null);
+});
+
+test("M2 (rn-3adb85176c76): Undo completing between reads returns undoneAt without false committed-after", async () => {
+  const baseDir = path.join(tmp, "m2rn3a-vault-base");
+  const liveDir = path.join(tmp, "m2rn3a-vault-live");
+  const home = path.join(tmp, "m2rn3a-vault-home");
+  const wtRoot = path.join(tmp, "m2rn3a-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m2rn3a-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Undo between refresh reads."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  let applied = null;
+  let undone = null;
+  let attempts = 0;
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    beforeFreshSheetReadFn: async (attempt) => {
+      attempts += 1;
+      if (attempt === 0) {
+        undone = await undoVaultApply("harbor", { ...opts, now: new Date("2026-12-26T12:04:30Z") });
+      }
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(undone?.ok, true);
+  assert.equal(attempts, 1, "terminal undone record should not trigger extra retry");
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  const afterRefreshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.ok(afterRefreshState.lastApply?.undoneAt, "disk state must record undoneAt");
+  assert.equal(stAfter.lastApply?.undoneAt, afterRefreshState.lastApply.undoneAt, "refresh response must return fresh undoneAt from disk");
+  assert.equal(stAfter.lastApply?.canUndo, false);
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "must not report committed-after when Undo completed between reads");
+});
+
+test("M2 (rn-3adb85176c76): Apply changing across reads retries once and unsettled record returns stored undo state", async () => {
+  const baseDir = path.join(tmp, "m2unsettled-vault-base");
+  const liveDir = path.join(tmp, "m2unsettled-vault-live");
+  const home = path.join(tmp, "m2unsettled-vault-home");
+  const wtRoot = path.join(tmp, "m2unsettled-vault-wt");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const { work } = makeStubGameRepo(path.join(tmp, "m2unsettled-vault-repo"));
+  const mp = (repo, b) => path.join(wtRoot, b.replace(/[^A-Za-z0-9._-]/g, "-"));
+
+  writeVault(baseDir, FIXTURE_FILES);
+  const edited = {
+    ...FIXTURE_FILES,
+    "Characters/Traders/Bram.md": FIXTURE_FILES["Characters/Traders/Bram.md"]
+      .replace("Bring thirty coils of dry salt rope to the slipway.", "Unsettled interleaved Apply."),
+  };
+  writeVault(liveDir, edited);
+  seedVaultBaseline("harbor", baseDir, { home });
+  const opts = {
+    repoPath: work,
+    home,
+    allowedGitRoots: [tmp],
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+    marksOpts: { managedPath: mp },
+  };
+
+  const st0 = await getVaultStatus("harbor", { ...opts, now: new Date("2026-12-26T12:00:00Z") });
+  assert.equal(st0.ready.length, 1);
+
+  const statePath = path.join(home, "storybook", "harbor", "vault-state.json");
+  let applied = null;
+  let attempts = 0;
+  const sha1 = "1111111111111111111111111111111111111111";
+  const sha2 = "2222222222222222222222222222222222222222";
+  const stAfter = await getVaultStatus("harbor", {
+    ...opts,
+    now: new Date("2026-12-26T12:05:00Z"),
+    afterSheetReadFn: async () => {
+      applied = await applyVaultChanges("harbor", {
+        ids: ["bram_1"],
+        expected: { bram_1: { beforeHash: st0.ready[0].beforeHash, afterHash: st0.ready[0].afterHash } },
+      }, { ...opts, now: new Date("2026-12-26T12:04:00Z") });
+    },
+    beforeFreshSheetReadFn: async (attempt) => {
+      attempts += 1;
+      const cur = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      const nextSha = attempt === 0 ? sha1 : sha2;
+      fs.writeFileSync(statePath, JSON.stringify({
+        ...cur,
+        lastApply: { ...cur.lastApply, afterHead: nextSha, committed: nextSha, undoneAt: null },
+      }, null, 2));
+    },
+  });
+
+  assert.equal(applied?.ok, true);
+  assert.equal(attempts, 2, "must retry once when stored Apply changes between reads");
+  assert.equal(stAfter.lastApply?.afterHead, sha2, "must return the latest stored record");
+  assert.equal(stAfter.lastApply?.canUndo, true, "unsettled record must return stored undo state");
+  assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "unsettled record must never report committed-after");
+});
