@@ -398,3 +398,45 @@ test("a legacy raised entry with no item id re-arms without throwing or closing"
   const { closes } = await runClose(rows, lists(["a/x", "a/y"]), file, { rows });
   assert.deepEqual(closes, []);
 });
+
+test("idea-4079: several resolved legacy keys read the Squad log once per check", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drift-once-"));
+  const file = path.join(dir, "d.json");
+  const at = "2026-12-01T00:00:00.000Z";
+  const mk = (text) => ({ ts: at, agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text });
+  const a = mk("new: a/fresh (2026-12-01)"), b = mk("new: b/other (2026-12-01)");
+  const logFile = path.join(dir, "teams", "squad-z", "log.jsonl");
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, JSON.stringify(a) + "\n" + JSON.stringify(b) + "\n");
+  fs.writeFileSync(file, JSON.stringify({ raised: {
+    "a/fresh|new": { at, provider: "opencode", itemId: logItemId("vibesquad", a) },
+    "b/other|new": { at, provider: "opencode", itemId: logItemId("vibesquad", b) },
+  }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const orig = fs.readFileSync;
+  let logReads = 0;
+  t.mock.method(fs, "readFileSync", (p, ...rest) => { if (String(p) === logFile) logReads++; return orig(p, ...rest); });
+  const ok = await runClose([row({ id: "a/x" })], lists(["a/x"]), file, { team: "squad-z" });
+  const closed = ok.closes.flatMap((e) => e.closes);
+  assert.ok(closed.includes(logItemId("squad-z", a)) && closed.includes(logItemId("squad-z", b)));
+  assert.equal(logReads, 1);
+});
+
+test("idea-4076: a transient Squad log read error keeps the saved condition so a later check closes the legacy card", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "drift-transient-"));
+  const file = path.join(dir, "d.json");
+  const at = "2026-12-01T00:00:00.000Z";
+  const entry = { ts: at, agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "new: a/fresh (2026-12-01)" };
+  const logFile = path.join(dir, "teams", "squad-z", "log.jsonl");
+  fs.mkdirSync(logFile, { recursive: true }); // reading a directory fails with EISDIR (not ENOENT)
+  const legacy = logItemId("vibesquad", entry);
+  fs.writeFileSync(file, JSON.stringify({ raised: { "a/fresh|new": { at, provider: "opencode", itemId: legacy } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const first = await runClose([row({ id: "a/x" })], lists(["a/x"]), file, { team: "squad-z" });
+  assert.deepEqual(first.closes, []);
+  assert.ok(JSON.parse(fs.readFileSync(file, "utf8")).raised["a/fresh|new"], "saved condition kept");
+  fs.rmSync(logFile, { recursive: true });
+  fs.writeFileSync(logFile, JSON.stringify(entry) + "\n");
+  const second = await runClose([row({ id: "a/x" })], lists(["a/x"]), file, { team: "squad-z" });
+  const closed = second.closes.flatMap((e) => e.closes);
+  assert.ok(closed.includes(legacy) && closed.includes(logItemId("squad-z", entry)));
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).raised["a/fresh|new"], undefined);
+});

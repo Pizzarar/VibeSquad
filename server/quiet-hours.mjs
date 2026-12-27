@@ -146,7 +146,7 @@ export function quietHoursRefusal({ squad = "", exempt = false, nowMs = Date.now
   if (!config) {
     const seen = warned.get(key) ?? warned.set(key, new Set()).get(key);
     if (warning && !seen.has(warning)) {
-      if (seen.size >= WARNED_PER_FILE_MAX) seen.clear();
+      if (seen.size >= WARNED_PER_FILE_MAX) seen.delete(seen.values().next().value);
       seen.add(warning);
       try { warn(warning); } catch { /* a warning never blocks a spawn */ }
     }

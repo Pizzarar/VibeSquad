@@ -383,3 +383,21 @@ test("idea-2247: saveRunnerSettings keeps runner.quietHours", async () => {
     assert.equal(saved.other, 1);
   } finally { h.cleanup(); }
 });
+
+test("idea-4079: the 17th distinct warning evicts only the oldest, so recent ones stay deduplicated", () => {
+  resetQuietHoursWarnings();
+  const h = home("{}");
+  try {
+    const warnings = [];
+    const run = (i) => {
+      writeFileSync(join(h.dir, "settings.json"), JSON.stringify({ runner: { quietHours: { until: `nope${"abcdefghijklmnopqrstuvwxyz"[i]}${"abcdefghijklmnopqrstuvwxyz"[i]}` } } }));
+      refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    };
+    for (let i = 1; i <= 17; i++) run(i);
+    assert.equal(warnings.length, 17);
+    for (let i = 2; i <= 17; i++) run(i);
+    assert.equal(warnings.length, 17, "2nd-17th stay deduplicated");
+    run(1);
+    assert.equal(warnings.length, 18, "the oldest was evicted and warns again");
+  } finally { h.cleanup(); }
+});
