@@ -1408,7 +1408,7 @@ function clipForPrompt(text, limit, preserveLeadingIndent = false) {
   const s = preserveLeadingIndent ? trimMarkdownEdges(stripped) : stripped.trim();
   if (!s.trim()) return "";
   if (s.length <= limit) return s;
-  if (limit <= 10) return clipSurrogateSafe(s, limit);
+  if (limit <= 10) return "";
   return clipSurrogateSafe(s, limit - 8) + " …(cut)";
 }
 

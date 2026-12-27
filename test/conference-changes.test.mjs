@@ -6995,3 +6995,138 @@ test("Conf137 M2: every baseline source gets one usable excerpt before non-prior
   assert.ok(overflowResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
   assert.ok(overflowResult.baselineParts.length > 0);
 });
+
+test("Conf138: clipForPrompt drops text with <=10 chars of room instead of emitting unmarked cuts", () => {
+  const CUT = " …(cut)";
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fact = "Dose is 100000 mg per load.";
+  const wrongFact = "Dose is 10";
+  const makeRoom = (n, width, { replyText = "Reply. ".repeat(500), seats = [seat] } = {}) => ({
+    title: "Depot",
+    lineup: seats,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: seats.map((s, seatIndex) => ({ seatIndex, seat: s, status: "ok", text: replyText })),
+    }],
+    slate: "## Existing material\n### Slate basics\nSite is stable. \n\n## Proposals\n" + "Plan. ".repeat(1000),
+    docs: Array.from({ length: n }, (_, i) => ({
+      name: "d" + i + "-".padEnd(width - String(i).length - 1, "x"),
+      text: fact + " " + "Extra. ".repeat(20) + "\n\n## Existing material\nStable. " + "Extra. ".repeat(20),
+    })),
+  });
+
+  // Exact reviewer reproduction (23 attachments, 117-char names).
+  const room = makeRoom(23, 117);
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(!out.baselineParts.includes(wrongFact), "must not emit unmarked cut 'Dose is 10'");
+  for (const part of out.baselineParts) {
+    if (part.includes("Dose is")) {
+      assert.ok(
+        part.startsWith(fact) || part.endsWith(CUT),
+        `unmarked cut in baselineParts: ${JSON.stringify(part)}`,
+      );
+    }
+  }
+  const cardInput = { section: "Loads", title: "Load limit", today: wrongFact, todayQuote: wrongFact, change: "Plan." };
+  const { cards: [card] } = validateChangesPayload(JSON.stringify({ cards: [cardInput] }), room, out);
+  assert.notEqual(card.today, wrongFact, "card with unmarked cut today must be refused");
+  assert.notEqual(card.todayQuote, wrongFact, "card with unmarked cut todayQuote must be refused");
+  assert.equal(card.today, "Not stated");
+  assert.equal(card.todayQuote, undefined);
+
+  // Sweep over attachment counts, name widths, and long replies (varying seat count/labels).
+  const expectedDocRest = (fact + " " + "Extra. ".repeat(20)).trimEnd();
+  const expectedSlateRest = ("## Proposals\n" + "Plan. ".repeat(1000)).trimEnd();
+  const replyText = "Reply detail 100000 mg per load. " + "More. ".repeat(400);
+  const expectedReply = replyText.trim();
+  const longLabelSeats = [
+    { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" },
+    { label: "Reviewer Seat Alpha " + "L".repeat(40), model: "gpt-6.2-sol" },
+    { label: "Reviewer Seat Beta " + "M".repeat(60), model: "gemini-3-pro" },
+  ];
+  const extractSection = (packet, header, nextHeaders) => {
+    const start = packet.indexOf(header);
+    if (start === -1) return null;
+    const bodyStart = start + header.length;
+    let end = packet.length;
+    for (const nh of nextHeaders) {
+      const idx = packet.indexOf(`\n\n${nh}`, bodyStart);
+      if (idx !== -1 && idx < end) end = idx;
+    }
+    return packet.slice(bodyStart, end);
+  };
+
+  for (const n of [1, 5, 10, 18, 22, 23, 24, 25, 30]) {
+    for (const width of [20, 80, 114, 115, 116, 117, 118, 119, 120]) {
+      const r = makeRoom(n, width, { replyText, seats: n === 23 ? longLabelSeats : [seat] });
+      const res = buildChangesPacketWithBaseline(r);
+      const tag = `n=${n} w=${width}`;
+      assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+
+      // Check every baseline part is either full text or ends with the cut mark.
+      for (const part of res.baselineParts) {
+        if (part.includes("Dose is")) {
+          assert.ok(
+            part === expectedDocRest || (part.endsWith(CUT) && expectedDocRest.startsWith(part.slice(0, -CUT.length))),
+            `${tag}: unmarked doc rest cut in baselineParts: ${JSON.stringify(part)}`,
+          );
+        } else if (part.includes("Site is stable") || part.includes("Stable.")) {
+          const nl = part.indexOf("\n");
+          const body = nl === -1 ? part : part.slice(nl + 1);
+          assert.ok(
+            body.includes("Extra. ".repeat(20).trimEnd()) || body === "Site is stable." || body.endsWith(CUT),
+            `${tag}: unmarked priority baseline cut: ${JSON.stringify(part)}`,
+          );
+        }
+      }
+
+      // Check Slate excerpt.
+      const slateSection = extractSection(res.packetText, "Slate:\n", ["Attached docs (excerpts):\n", "Completed round replies (excerpts):\n"]);
+      if (slateSection !== null) {
+        assert.ok(slateSection.trim().length > 0, `${tag}: empty Slate section`);
+        assert.ok(
+          slateSection === expectedSlateRest || (slateSection.endsWith(CUT) && expectedSlateRest.startsWith(slateSection.slice(0, -CUT.length))),
+          `${tag}: unmarked Slate cut: ${JSON.stringify(slateSection)}`,
+        );
+      }
+
+      // Check attached doc excerpts (no empty label, no stray separator, no unmarked cut).
+      const docsSection = extractSection(res.packetText, "Attached docs (excerpts):\n", ["Completed round replies (excerpts):\n"]);
+      if (docsSection !== null) {
+        const entries = docsSection.split("\n\n");
+        assert.ok(entries.length > 0, `${tag}: empty Attached docs section`);
+        for (const entry of entries) {
+          assert.ok(entry.startsWith("[Doc: "), `${tag}: stray doc entry: ${JSON.stringify(entry)}`);
+          const nl = entry.indexOf("\n");
+          assert.ok(nl !== -1, `${tag}: doc label missing newline: ${JSON.stringify(entry)}`);
+          const body = entry.slice(nl + 1);
+          assert.ok(body.trim().length > 0, `${tag}: empty doc excerpt for ${entry.slice(0, nl)}`);
+          assert.ok(
+            body === expectedDocRest || (body.endsWith(CUT) && expectedDocRest.startsWith(body.slice(0, -CUT.length))),
+            `${tag}: unmarked doc cut: ${JSON.stringify(body)}`,
+          );
+        }
+      }
+
+      // Check completed reply excerpts (no empty label, no stray separator, no unmarked cut).
+      const repliesSection = extractSection(res.packetText, "Completed round replies (excerpts):\n", []);
+      if (repliesSection !== null) {
+        const lines = repliesSection.split("\n");
+        assert.ok(lines.length > 0, `${tag}: empty replies section`);
+        for (const line of lines) {
+          assert.ok(line.startsWith("- "), `${tag}: stray reply line: ${JSON.stringify(line)}`);
+          const colon = line.indexOf(": ");
+          assert.ok(colon !== -1, `${tag}: reply label missing ': ': ${JSON.stringify(line)}`);
+          const body = line.slice(colon + 2);
+          assert.ok(body.trim().length > 0, `${tag}: empty reply excerpt for ${line.slice(0, colon)}`);
+          assert.ok(
+            body === expectedReply || (body.endsWith(CUT) && expectedReply.startsWith(body.slice(0, -CUT.length))),
+            `${tag}: unmarked reply cut: ${JSON.stringify(body)}`,
+          );
+        }
+      }
+    }
+  }
+});
