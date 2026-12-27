@@ -405,6 +405,8 @@ export function matchRestartResult(results, req, { now = Date.now(), slackMs = 6
     const exact = eligible.find((r) => typeof r.requestId === "string" && r.requestId === reqId);
     if (exact) return exact;
   }
+  // Pending (exit 75) launches resolve only on a result explicitly tagged with this request id (or abort/timeout).
+  if (req.launch?.pending) return null;
   const fired = Date.parse(req.firedAt ?? "") || now;
   // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
   const floor = Math.max(fired - slackMs, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
@@ -427,6 +429,7 @@ export function matchesProgressForRequest(progress, req, { slackMs = 60_000 } = 
   if (typeof progress.requestId === "string" && progress.requestId) {
     return typeof req.id === "string" && progress.requestId === req.id;
   }
+  if (req.launch?.pending) return false;
   const fired = Date.parse(req.firedAt);
   const floor = req.afterId ? fired : fired - slackMs;
   return (Date.parse(progress.startedAt ?? "") || 0) >= floor;

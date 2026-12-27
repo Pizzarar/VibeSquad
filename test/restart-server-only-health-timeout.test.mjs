@@ -2092,3 +2092,80 @@ test("idea-4011 r3 H1: in-flight drain POST for A landing after A cancelled and 
   assert.equal(runnerDrain?.id, reqB.id, "B drain remains held");
   assert.ok(loopB);
 });
+
+test("idea-4011 r3 M3: pending launch resolves only on a result tagged with its requestId (or timeout)", async () => {
+  const { FIRING_TIMEOUT_MS, readRestartProgress, stepRequest } = await import("../server/restart-request.mjs");
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const req = readRestartRequest(w.home);
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: false, reason: "server-only" }),
+    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, built: false, pending: { "runner-restart": [] } }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: false, pending: true, code: 75, out: `vs restart: still pending: ${req.id}` }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing");
+  assert.equal(readRestartRequest(w.home).launch?.pending, true);
+
+  // Untagged result (no requestId) must NOT resolve the pending launch.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-01-000Z.json"),
+    JSON.stringify({ ok: true, mode: "full", serverRestarted: true, runnerRestarted: true, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing", "untagged ok result must not resolve pending launch");
+
+  // Untagged progress with alive:false must NOT match (or abort) the pending launch.
+  const { matchesProgressForRequest } = await import("../server/restart-coord.mjs");
+  writeFileSync(
+    path.join(w.home, "vs-restart-progress.json"),
+    JSON.stringify({ pid: 99, startedAt: new Date(w.nowMs).toISOString(), phase: "waiting", at: new Date(w.nowMs).toISOString() }),
+  );
+  const withUntaggedProgress = readRestartRequest(w.home);
+  assert.equal(matchesProgressForRequest({ pid: 99, startedAt: new Date(w.nowMs).toISOString(), alive: false }, withUntaggedProgress), false);
+  assert.equal(readRestartProgress(w.home, withUntaggedProgress, { alive: () => false }), null);
+
+  // Result tagged with a DIFFERENT requestId must NOT resolve the pending launch.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-02-000Z.json"),
+    JSON.stringify({ ok: true, mode: "full", serverRestarted: true, runnerRestarted: true, requestId: "rr-other-9999", startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing", "mismatched requestId must not resolve pending launch");
+
+  // Result tagged with this request's id DOES resolve it.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-03-000Z.json"),
+    JSON.stringify({ ok: true, mode: "server-only", serverRestarted: true, runnerRestarted: false, requestId: req.id, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "done", "matching requestId resolves pending launch");
+
+  // Timeout path still aborts a pending launch with no matching tagged result.
+  const firedMs = w.nowMs;
+  const timedOut = { ...readRestartRequest(w.home), state: "firing", firedAt: new Date(firedMs).toISOString(), launch: { pending: true, at: new Date(firedMs).toISOString() } };
+  delete timedOut.doneAt;
+  delete timedOut.result;
+  stepRequest(timedOut, { now: firedMs + FIRING_TIMEOUT_MS + 1, results: [] });
+  assert.equal(timedOut.state, "aborted");
+});
