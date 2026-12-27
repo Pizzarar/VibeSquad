@@ -11,7 +11,10 @@ import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { LEAD_HARD_CAP_DEFAULT, performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_HARD_CAP_DEFAULT, createLeadHandoffCoordinator, performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { createRunnerHookHost } from "../server/backend/runner-hooks.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
+import { RunnerBackend, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
@@ -20,7 +23,6 @@ import { modelProbeCache } from "../server/model-advertisements.mjs";
 import { overlordProfile, spinUpOverlord } from "../src/skyZonesLogic.ts";
 import { spawnEnvFor } from "../src/spawn-env.ts";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
 
 const O56 = "claude-opus-5-6";
@@ -1036,4 +1038,340 @@ test("idea-3947 r4: lifted lead handing off to Codex carries no vs.profile-deriv
     assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "explicit Codex handoff drops vs.profile-derived");
     assert.equal(posted[0].meta?.labels?.["vs.profile-derived"], undefined, "explicit Codex POST has no vs.profile-derived");
   });
+});
+
+// ---- idea-3947 round 5 ----
+async function withRaceHandoff({ profiles = USER_PROFILES, oldLead = {}, onReviewCaller } = {}, fn) {
+  resetLeadHandoffState();
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r5-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  const profilesPath = join(vsHome, "profiles.json");
+  const cappedProvidersPath = join(vsHome, "capped-providers.json");
+  writeFileSync(profilesPath, JSON.stringify({ profiles }));
+  writeFileSync(cappedProvidersPath, JSON.stringify({}));
+  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
+    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: cappedProvidersPath,
+  });
+  let now = 0;
+  let reserveCalls = 0;
+  const rawSlots = createDispatchSlots({ clock: () => now, ttlMs: 1 });
+  const dispatchSlots = Object.assign(Object.create(rawSlots), rawSlots, {
+    reserve: async (...args) => { reserveCalls++; return rawSlots.reserve(...args); },
+  });
+  let before;
+  const stop = createPlugin({
+    dispatchSlots, startWatcher: false, cappedProviders: {},
+    setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
+  })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
+  let pluginHost = null;
+  try {
+    const { labels: oldLabels = {}, ...oldRest } = oldLead;
+    const agents = new Map([
+      ["lead-1", {
+        id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        ...oldRest,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1", ...oldLabels },
+      }],
+      ["buddy", {
+        id: "buddy", title: "buddy", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      }],
+    ]);
+    const posted = [];
+    const seenLabels = [];
+    const attempts = [];
+    const rc = {
+      vs: vsHome,
+      home: join(vsHome, "runner"),
+      requireRunning: async () => {},
+      async request(method, path, body) {
+        if (method === "POST" && path === "/agents") {
+          posted.push(body);
+          const a = {
+            id: `succ-${posted.length}`, title: body.meta?.title, provider: body.provider, model: body.model,
+            modeId: body.meta?.permissionMode ?? body.meta?.acpMode, cwd: body.cwd, status: "running", createdAt: new Date().toISOString(),
+            labels: { ...(body.meta?.labels ?? {}) },
+          };
+          agents.set(a.id, a);
+          return { id: a.id, agent: a };
+        }
+        if (method === "POST" && /^\/agents\/[^/]+\/labels-if$/.test(path)) {
+          const id = path.split("/")[2];
+          const a = agents.get(id);
+          if (!a) return { applied: false };
+          for (const [k, allowed] of Object.entries(body.ifLabels ?? {})) {
+            if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+          }
+          a.labels = { ...a.labels, ...(body.labels ?? {}) };
+          return { applied: true };
+        }
+        throw new Error(`unexpected runner request: ${method} ${path}`);
+      },
+      stream: () => ({ close() {} }),
+    };
+    const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "", whosHere: async () => {} });
+    backend.fetchAgents = async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } });
+    backend.listAgents = async () => [...agents.values()];
+    backend.fetchAgent = async (id) => ({ agent: agents.get(id) ?? null });
+    backend.getAgent = async (id) => agents.get(id) ?? null;
+    backend.updateAgent = async (id, { name, labels }) => {
+      const a = agents.get(id);
+      if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
+    };
+    backend.sendAgentPrompt = async () => {};
+    backend.deleteHeartbeat = async () => {};
+    backend.subscribeEvents = () => () => {};
+    let reviewCallerCalls = 0;
+    backend.hookHost = async () => ({
+      async before(name, ctx) {
+        now += 10;
+        const idx = attempts.length;
+        seenLabels.push({ ...(ctx.request?.labels ?? {}) });
+        const wrappedCtx = {
+          ...ctx,
+          reviewCaller: async () => {
+            reviewCallerCalls++;
+            if (onReviewCaller) onReviewCaller({ profilesPath, call: reviewCallerCalls, attempt: idx, ctx });
+            return ctx.reviewCaller ? ctx.reviewCaller() : { kind: "owner" };
+          },
+        };
+        try {
+          const out = await before(wrappedCtx);
+          attempts.push({ ok: true, model: out?.config?.model });
+          return out;
+        } catch (err) {
+          attempts.push({ ok: false, code: err?.code, spawnRefused: err?.spawnRefused, message: err?.message });
+          throw err;
+        }
+      },
+    });
+    const httpHandoff = (extra = {}) => performLeadHandoffHttp(
+      { agentId: "lead-1", trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true, ...extra },
+      dir,
+      { baseHome: vsHome },
+    );
+    const tokenWatchHandoff = async () => {
+      const listeners = new Set();
+      backend.subscribeEvents = (l) => { listeners.add(l); return () => listeners.delete(l); };
+      const watcher = startTokenWatcher({
+        runner: backend, rootDir: dir, baseHome: vsHome, profilesPath,
+        isAsleep: () => false, hardCapCompactWaitMs: 0,
+      });
+      try {
+        const origEval = watcher.coordinator.evaluateLead.bind(watcher.coordinator);
+        let evalPromise;
+        watcher.coordinator.evaluateLead = (...args) => (evalPromise = origEval(...args));
+        const a = agents.get("lead-1");
+        a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1, inputTokens: LEAD_HARD_CAP_DEFAULT + 1 };
+        for (const l of listeners) l({ kind: "agent", agent: { ...a, labels: { ...a.labels } } });
+        assert.ok(evalPromise, "token watcher invoked evaluateLead");
+        return await evalPromise;
+      } finally {
+        watcher.stop();
+      }
+    };
+    const pluginHostHandoff = async (opts = {}) => {
+      pluginHost = await createRunnerHookHost(backend, {
+        startWatcher: false,
+        deps: {
+          dispatchSlots, cappedProviders: {},
+          setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
+        },
+      });
+      const old = agents.get("lead-1");
+      return await pluginHost.dispose.handoffCoordinator.triggerSelfHandoff(old, {
+        trigger: "buddy", callerId: "buddy", force: true, ...opts,
+      });
+    };
+    await fn({
+      httpHandoff, tokenWatchHandoff, pluginHostHandoff, backend, posted, seenLabels, attempts,
+      profilesPath, agents, vsHome, dir, getReserveCalls: () => reserveCalls, dispatchSlots,
+    });
+  } finally {
+    pluginHost?.dispose?.();
+    stop();
+    clearModelProbeCache();
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const adapter of ["http", "token-watch", "plugin-host"]) {
+  for (const mode of ["manual-only", "off"]) {
+    test(`idea-3947 r5 M1 (${adapter}, ${mode}): race between admission and final mode check retries once and launches 5.5`, async () => {
+      let flipped = false;
+      await withRaceHandoff({
+        onReviewCaller({ profilesPath, call }) {
+          if (!flipped && call === 2) {
+            flipped = true;
+            writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+          }
+        },
+      }, async ({ httpHandoff, tokenWatchHandoff, pluginHostHandoff, posted, seenLabels, attempts, agents, getReserveCalls }) => {
+        if (adapter === "http") {
+          const res = await httpHandoff();
+          assert.ok(res.successorId, `${adapter}/${mode}: successor created`);
+        } else if (adapter === "token-watch") {
+          await tokenWatchHandoff();
+        } else {
+          const res = await pluginHostHandoff();
+          assert.ok(res.successorId, `${adapter}/${mode}: successor created`);
+        }
+        assert.equal(attempts.length, 2, `${adapter}/${mode}: first attempt refused, second admitted`);
+        assert.equal(attempts[0].ok, false);
+        assert.equal(attempts[0].code, "MODEL_DISABLED");
+        assert.equal(attempts[0].spawnRefused, true);
+        assert.equal(attempts[1].ok, true);
+        assert.equal(posted.length, 1, `${adapter}/${mode}: exactly one runner POST /agents`);
+        assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${adapter}/${mode}: successor runs 5.5`);
+        assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
+        assert.equal(seenLabels[1]?.["vs.profile-derived"], "model");
+        const succs = [...agents.values()].filter((a) => a.id.startsWith("succ-"));
+        assert.equal(succs.length, 1, `${adapter}/${mode}: exactly one successor agent`);
+        assert.equal(getReserveCalls(), 1, `${adapter}/${mode}: exactly one dispatch-slot lease reserved`);
+      });
+    });
+  }
+}
+
+test("idea-3947 r5 M1 (HTTP spawnViaVsServer): MODEL_DISABLED refusal preserves code and spawnRefused across /__vibesquad/runner/spawn", async () => {
+  const err = Object.assign(new Error('refused lead spawn: "claude/claude-opus-5-6" is off'), {
+    spawnRefused: true, reason: "model-disabled", code: "MODEL_DISABLED",
+  });
+  const backend = { createAgent: async () => { throw err; } };
+  await assert.rejects(
+    () => spawnViaVsServer(
+      { config: { provider: "claude", model: O56, cwd: HOOK_CWD }, labels: { role: "lead" } },
+      { id: "rn-a", token: "t" },
+      {
+        env: { VIBESQUAD_PORT: "4999" },
+        fetchImpl: async (_url, req) => {
+          let code = 200;
+          let json = null;
+          await handleRunnerApi(
+            { url: "/__vibesquad/runner/spawn", method: req.method, on() {} },
+            {},
+            { readBody: async () => JSON.parse(req.body), sendJson: (_r, c, j) => { code = c; json = j; }, backend },
+          );
+          return new Response(JSON.stringify(json), { status: code, headers: { "content-type": "application/json" } });
+        },
+      },
+    ),
+    (e) => e.code === "MODEL_DISABLED" && e.spawnRefused === true,
+  );
+});
+
+for (const mode of ["manual-only", "off"]) {
+  test(`idea-3947 r5 M2 (lead alias, ${mode}, before admission): marks vs.profile-derived and launches 5.5`, async () => {
+    let mutated = false;
+    await withRunnerHandoff({
+      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
+      onAdmission({ profilesPath }) {
+        if (!mutated) {
+          mutated = true;
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+        }
+      },
+    }, async ({ handoff, posted, seenLabels }) => {
+      const res = await handoff();
+      assert.ok(res.successorId, `lead alias ${mode} before admission: successor created`);
+      assert.equal(posted.length, 1);
+      assert.equal(seenLabels[0]?.["vs.profile-derived"], "model", `lead alias ${mode} marked profile-derived`);
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+    });
+  });
+
+  test(`idea-3947 r5 M2 (lead alias, ${mode}, race before final check): marks vs.profile-derived, retries once, launches 5.5`, async () => {
+    let flipped = false;
+    await withRaceHandoff({
+      oldLead: { labels: { profile: "lead", "vs.profile-owner": "1" } },
+      onReviewCaller({ profilesPath, call }) {
+        if (!flipped && call === 2) {
+          flipped = true;
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+        }
+      },
+    }, async ({ httpHandoff, posted, seenLabels, attempts, getReserveCalls }) => {
+      const res = await httpHandoff();
+      assert.ok(res.successorId, `lead alias ${mode} race: successor created`);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[0].code, "MODEL_DISABLED");
+      assert.equal(attempts[1].ok, true);
+      assert.equal(posted.length, 1);
+      assert.equal(seenLabels[0]?.["vs.profile-derived"], "model");
+      assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`);
+      assert.equal(getReserveCalls(), 1);
+    });
+  });
+}
+
+test("idea-3947 r5 M1 (retry bounds): second refusal, other code, and unmarked handoffs are never retried", async () => {
+  const mkCoord = (vsHome, dir, profilesPath, createAgent, extraProfiles = []) => {
+    const oldLead = {
+      id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD, status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1" },
+    };
+    const coord = createLeadHandoffCoordinator({
+      rootDir: dir, baseHome: vsHome, profilesPath, cappedProviders: {},
+      listAgents: async () => [oldLead], getAgent: async (id) => (id === "lead-1" ? oldLead : null),
+      setLabels: async () => {}, sendMessage: async () => {}, deleteHeartbeat: async () => {},
+      createAgent,
+    });
+    return { coord, oldLead };
+  };
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r5-bounds-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  const profilesPath = join(vsHome, "profiles.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  writeFileSync(profilesPath, JSON.stringify({ profiles: [...USER_PROFILES, SONNET_LEAD] }));
+  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
+    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json"),
+  });
+  try {
+    // 1. Second MODEL_DISABLED refusal is NOT retried again (2 calls total).
+    let n1 = 0;
+    const c1 = mkCoord(vsHome, dir, profilesPath, async () => {
+      n1++;
+      throw Object.assign(new Error("disabled"), { spawnRefused: true, code: "MODEL_DISABLED" });
+    });
+    await assert.rejects(() => c1.coord.triggerSelfHandoff(c1.oldLead, { trigger: "buddy", force: true }), (e) => e.code === "MODEL_DISABLED");
+    assert.equal(n1, 2, "exactly one retry on repeated MODEL_DISABLED");
+
+    // 2. Refusal with another code is NOT retried (1 call total).
+    let n2 = 0;
+    const c2 = mkCoord(vsHome, dir, profilesPath, async () => {
+      n2++;
+      throw Object.assign(new Error("provider off"), { spawnRefused: true, code: "PROVIDER_DISABLED" });
+    });
+    await assert.rejects(() => c2.coord.triggerSelfHandoff(c2.oldLead, { trigger: "buddy", force: true }), (e) => e.code === "PROVIDER_DISABLED");
+    assert.equal(n2, 1, "no retry on non-MODEL_DISABLED code");
+
+    // 3. Unmarked handoffs (Codex, Gemini, explicit Lead - Sonnet / 5.5) are NOT retried (1 call each).
+    for (const [label, profileName] of [["Codex", "Lead - Codex"], ["Gemini", "Lead - Gemini"], ["Sonnet", "Lead - Sonnet"]]) {
+      let n = 0;
+      const c = mkCoord(vsHome, dir, profilesPath, async (payload) => {
+        n++;
+        assert.equal(payload.labels?.["vs.profile-derived"], undefined, `${label} must stay unmarked`);
+        throw Object.assign(new Error("disabled"), { spawnRefused: true, code: "MODEL_DISABLED" });
+      });
+      await assert.rejects(() => c.coord.triggerSelfHandoff(c.oldLead, { trigger: "buddy", force: true, profile: profileName }), (e) => e.code === "MODEL_DISABLED");
+      assert.equal(n, 1, `${label}: unmarked handoff must not retry`);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

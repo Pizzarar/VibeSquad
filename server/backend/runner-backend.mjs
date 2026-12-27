@@ -190,6 +190,7 @@ export async function spawnViaVsServer(body, caller, { env = process.env, fetchI
   if (!res.ok) {
     const error = new RunnerHttpError(res.status, `${res.status}: VS server spawn refused: ${data?.error ?? `server answered ${res.status}`}`);
     if (data?.code) error.code = data.code;
+    if (data?.spawnRefused === true) error.spawnRefused = true;
     throw error;
   }
   const agent = data?.agent;

@@ -1944,6 +1944,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   const usageList = capUsageList(capOpts);
+  const modelCaps = usageList.filter(isModelCapUsage).map((e) => e.id);
+  const isLiftedStockOpus = (p, targetModel) =>
+    Boolean(p && isLeadUpgradeProvider(p.provider) && !currentShippedLeadModel(p) && targetModel && leadRequestOnlyModel(targetModel));
   const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList, ...(slots ? { slots } : {}) });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.
   const roleCfg = roleHit?.profile?.role === "lead" ? roleHit : null;
@@ -1962,7 +1965,13 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
         .filter(Boolean);
       failover = { from: desiredKey, to: roleCfg.profileName, reason: why.join("; ") || roleCfg.route.softReason || "capped provider skipped" };
     }
-    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover, auto };
+    const stockLead = isLeadUpgradeProvider(roleCfg.profile.provider) && !roleCfg.route?.reasons?.includes("explicit")
+      ? findProfile(defaultClaudeCoordinatorProfile("lead"), profiles, lane)
+      : null;
+    const stockLifted = stockLead ? currentLeadModel(stockLead, { profilesPath, caps: modelCaps }) : "";
+    const roleModel = String(roleCfg.profile.model ?? "").trim().split("/").pop();
+    const liftedStockLead = isLiftedStockOpus(roleCfg.profile, stockLifted && stockLifted === roleModel ? stockLifted : "");
+    return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover, auto, liftedStockLead };
   }
   let profile =
     findProfile(desiredKey, profiles, lane) || findProfile(fallbackProfileName, profiles, lane);
@@ -1972,7 +1981,6 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // (NON_CLAUDE_LEAD_CAP_RULES), labels and env match the provider it runs on.
   // usageList already holds the caps (in-memory + disk) ahead of quota rows, so disk is not re-read here.
   let failover = null;
-  const modelCaps = usageList.filter(isModelCapUsage).map((e) => e.id);
   const leadPool = profile ? spawnFamily(profile.provider, profile.model) : "";
   const rawLeadModel = String(profile?.model ?? "").trim();
   const bareLeadModel = rawLeadModel.split("/").pop();
@@ -1990,7 +1998,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // idea-3109 r5 H1: an automatic/failover pick of a legacy shipped Lead model (effort-edited records skip migration) runs
   // the current one. The stock Lead - Claude row lifts to Opus 5.6 on every handoff, including owner-marked picks.
   const currentModel = auto || failover || isLeadUpgradeProvider(profile?.provider) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
-  const liftedStockLead = Boolean(currentModel && isLeadUpgradeProvider(profile?.provider) && !currentShippedLeadModel(profile));
+  const liftedStockLead = isLiftedStockOpus(profile, currentModel);
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -2750,7 +2758,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     timer.mark("prep");
     let created = adoptable;
     if (!adoptable && typeof deps.createAgent === "function") {
-      created = await deps.createAgent({
+      const createPayload = () => ({
         config: {
           provider: spawnCfg.provider,
           model: spawnCfg.model,
@@ -2765,10 +2773,20 @@ export function createLeadHandoffCoordinator(deps = {}) {
         title: newTitle,
         prompt,
         initialPrompt: prompt,
-        labels: newLabels,
+        labels: { ...newLabels },
         // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
         env: { VS_ROLE: "lead", ...(profileName ? { VS_PROFILE: profileName } : {}), ...(failoverText ? { VS_FAILOVER: failoverText } : {}) },
       });
+      try {
+        created = await deps.createAgent(createPayload());
+      } catch (err) {
+        // 5.6 switched off/manual-only between admission and final mode check: retry once so admission re-picks 5.5.
+        if (newLabels["vs.profile-derived"] === "model" && err?.spawnRefused === true && err?.code === "MODEL_DISABLED") {
+          created = await deps.createAgent(createPayload());
+        } else {
+          throw err;
+        }
+      }
     }
 
     timer.mark("createAgent");
