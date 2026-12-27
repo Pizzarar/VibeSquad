@@ -3548,7 +3548,7 @@ export class Runner {
     source = sanitizeSource(source);
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
-    const isLead = (f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role) === 'lead';
+    const isLead = String(f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role ?? '').trim().toLowerCase() === 'lead';
     // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
     // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
     if (model !== undefined && isLeadHydrogen(model) && isLead) {

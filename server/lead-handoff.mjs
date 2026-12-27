@@ -60,7 +60,6 @@ import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } 
 import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mjs";
-import { ROUTE_OVERRIDE_LABEL, parseRouteOverride } from "./route-override.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -1941,11 +1940,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     String(wantedRow.model ?? "").trim().split("/").pop() === stockModel &&
     (!wantedRow.modeId || !stockDef.modeId || wantedRow.modeId === stockDef.modeId));
   const note = String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim();
-  const oldOverride = !requested && !note && isLeadUpgradeProvider(oldLead?.provider) ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
-  const overrideModel = oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) ? oldOverride.model : "";
-  const leadModelPick = requested || !stockModel ? ""
-    : note ? (note === stockModel ? stockModel : "")
-    : overrideModel === stockModel ? stockModel : "";
+  const leadModelPick = !requested && stockModel && note === stockModel ? stockModel : "";
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -2018,6 +2013,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     failover,
     auto,
     leadModelPick,
+    isStockRow,
   };
 }
 
@@ -2654,14 +2650,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
-    const { profileName, spawnCfg, failover, auto: autoProfile, leadModelPick } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const resolveOpts = {
       requestedProfile,
       lane: laneId,
       slots: dispatchSlots,
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
       ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
       ...(liveQuota ? { usageProviders: liveQuota } : {}),
-    });
+    };
+    const resolved = resolveLeadProfile(oldLead, deps.profilesPath, resolveOpts);
+    const { profileName, spawnCfg, failover, auto: autoProfile, leadModelPick } = resolved;
     // R2: no silent swap. The label shows on the successor; the hook reads it (or the env twin) for `vs.route ... why=failover`.
     const failoverText = failoverLabelText(failover);
 
@@ -2804,6 +2802,28 @@ export function createLeadHandoffCoordinator(deps = {}) {
       labels: { ...(created?.labels ?? {}), ...newLabels },
       prompt,
     };
+
+    if (!adoptable && !requestedProfile && resolved.isStockRow) {
+      try {
+        const fresh = await getAgent(oldLead.id);
+        const pickOf = (a) => String(a?.labels?.[LEAD_MODEL_PICK_LABEL] ?? "").trim();
+        if (fresh && pickOf(fresh) !== pickOf(oldLead)) {
+          const next = resolveLeadProfile(fresh, deps.profilesPath, resolveOpts);
+          if (next.isStockRow && next.spawnCfg?.provider === spawnCfg.provider && (next.spawnCfg.model !== spawnCfg.model || next.leadModelPick !== leadModelPick)) {
+            const owner = !next.auto && !(next.failover?.from && next.failover.from !== next.profileName);
+            const pickPatch = { [LEAD_MODEL_PICK_LABEL]: next.leadModelPick, [LEAD_PROFILE_AUTO_LABEL]: next.auto ? "1" : "", [LEAD_PROFILE_OWNER_LABEL]: owner ? "1" : "" };
+            await setLabels(successor.id, pickPatch);
+            Object.assign(successor.labels, pickPatch);
+            if (next.spawnCfg.model !== spawnCfg.model && typeof deps.setAgentConfig === "function") {
+              await deps.setAgentConfig(successor.id, { model: next.spawnCfg.model, source: "profile-enforce" });
+              successor.model = next.spawnCfg.model;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(`[vibesquad] lead-handoff: post-create pick sync failed for ${successor.id}: ${e?.message ?? e}`);
+      }
+    }
 
     if (adoptable && (inherited.length || chipsLane)) {
       const target = agentTeamAndLane(adoptable, teams);
@@ -4471,6 +4491,11 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       async setLabels(agentId, labels, name) {
         if (connected && client && typeof backend.updateAgent === "function") {
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
+        }
+      },
+      async setAgentConfig(agentId, config) {
+        if (connected && client && typeof backend.setAgentConfig === "function") {
+          return await backend.setAgentConfig(agentId, config);
         }
       },
       async clearLabelsIf(agentId, op) {
