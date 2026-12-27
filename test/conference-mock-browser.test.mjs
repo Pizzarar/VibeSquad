@@ -312,15 +312,27 @@ test("Conference B6: final-mock dark/light/plain, Take to Decide, Pin a hit, sea
 
     await assertContrast(page, "light", CONTRAST_SELECTORS, "rgb(235, 224, 232)");
 
-    // Context drawer inherits skin tokens in both light and dark (even if data-theme is unset)
-    await page.getByTestId("conf-context-toggle").click();
-    await page.getByTestId("conf-context-drawer").waitFor();
+    // Context panel inherits skin tokens in both light and dark, anchors below the subbar toggle without shifting Relay Chat, and closes cleanly.
+    const relayBeforeCtx = await page.locator(".conf-mock-relay").boundingBox();
+    const ctxToggle = page.getByTestId("conf-context-toggle");
+    await ctxToggle.click();
+    const ctxDrawer = page.getByTestId("conf-context-drawer");
+    await ctxDrawer.waitFor();
+    assert.equal(await ctxDrawer.getAttribute("data-placement"), "popover");
+    assert.equal(await ctxToggle.getAttribute("aria-controls"), await ctxDrawer.getAttribute("id"));
+    const relayDuringCtx = await page.locator(".conf-mock-relay").boundingBox();
+    assert.equal(Math.round(relayDuringCtx.y), Math.round(relayBeforeCtx.y), "Relay Chat top must not shift when Context opens inside StationFrame");
+    assert.equal(Math.round(relayDuringCtx.height), Math.round(relayBeforeCtx.height), "Relay Chat height must not shift when Context opens inside StationFrame");
+    const ctxToggleBox = await ctxToggle.boundingBox();
+    const ctxDrawerBox = await ctxDrawer.boundingBox();
+    assert.ok(ctxDrawerBox.y >= ctxToggleBox.y + ctxToggleBox.height - 1, "Context panel must anchor below StationSubbar toggle");
     await assertContrast(page, "light-context", [".conf-context-meta", ".conf-docs li strong"], "rgb(235, 224, 232)");
     await page.evaluate(() => { delete document.documentElement.dataset.theme; });
     await page.waitForTimeout(150);
     await assertContrast(page, "default-dark-context", [".conf-context-meta", ".conf-docs li strong"], "rgb(26, 17, 48)");
-    await page.getByTestId("conf-context-toggle").click();
-    assert.equal(await page.getByTestId("conf-context-drawer").count(), 0);
+    await page.keyboard.press("Escape");
+    assert.equal(await ctxDrawer.count(), 0);
+    assert.equal(await ctxToggle.evaluate(el => el === document.activeElement), true, "Escape must restore focus to Context toggle");
 
     // Slim chat-first row shows when room has rounds, nothing unsent, and project chat exists; token note stays hidden.
     const chatRow = page.getByTestId("conf-mock-chat-row");

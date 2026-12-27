@@ -1,5 +1,5 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, MARK_INTERRUPTED_CONFIRM, ROUND_STATUS_LABELS, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type CreatedInboxCard, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type RoomSummary, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
@@ -555,13 +555,72 @@ async function readContextFile(file: File) {
   }
 }
 
-function ContextShelf({ room, locked, mutate, forceOpen }: {
+const CONTEXT_NARROW_QUERY = "(max-width: 680px)";
+const CONTEXT_VIEWPORT_MARGIN = 12;
+const CONTEXT_ANCHOR_GAP = 6;
+const CONTEXT_DESKTOP_MAX_WIDTH = 460;
+const CONTEXT_DESKTOP_MIN_WIDTH = 280;
+const CONTEXT_DESKTOP_MAX_HEIGHT = 560;
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+  "[contenteditable='true']",
+].join(",");
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(el => {
+    if (el.getAttribute("aria-hidden") === "true" || el.closest("[hidden], [inert]")) return false;
+    if (el.tabIndex < 0) return false;
+    const style = window.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
+type ContextPopoverRect = { top: number; left: number; width: number; maxHeight: number };
+
+function computeContextPopoverRect(anchorRect: DOMRect | null, vw: number, vh: number): ContextPopoverRect {
+  const width = Math.min(CONTEXT_DESKTOP_MAX_WIDTH, Math.max(CONTEXT_DESKTOP_MIN_WIDTH, vw - CONTEXT_VIEWPORT_MARGIN * 2));
+  const maxAvailable = Math.max(0, vh - CONTEXT_VIEWPORT_MARGIN * 2);
+  const validAnchor = anchorRect && (anchorRect.width > 0 || anchorRect.height > 0) ? anchorRect : null;
+  if (!validAnchor) {
+    const top = CONTEXT_VIEWPORT_MARGIN;
+    const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, vh - top - CONTEXT_VIEWPORT_MARGIN));
+    return {
+      top,
+      left: Math.max(CONTEXT_VIEWPORT_MARGIN, vw - width - CONTEXT_VIEWPORT_MARGIN),
+      width,
+      maxHeight,
+    };
+  }
+  const left = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.left, vw - width - CONTEXT_VIEWPORT_MARGIN));
+  const spaceBelow = vh - validAnchor.bottom - CONTEXT_ANCHOR_GAP - CONTEXT_VIEWPORT_MARGIN;
+  const spaceAbove = validAnchor.top - CONTEXT_ANCHOR_GAP - CONTEXT_VIEWPORT_MARGIN;
+  if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+    const top = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.bottom + CONTEXT_ANCHOR_GAP, vh - CONTEXT_VIEWPORT_MARGIN));
+    const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, vh - top - CONTEXT_VIEWPORT_MARGIN));
+    return { top, left, width, maxHeight };
+  }
+  const maxHeight = Math.max(0, Math.min(CONTEXT_DESKTOP_MAX_HEIGHT, Math.min(spaceAbove, maxAvailable)));
+  const top = Math.max(CONTEXT_VIEWPORT_MARGIN, Math.min(validAnchor.top - CONTEXT_ANCHOR_GAP - maxHeight, vh - CONTEXT_VIEWPORT_MARGIN - maxHeight));
+  return { top, left, width, maxHeight };
+}
+
+function ContextShelf({ room, locked, mutate, forceOpen, embedded }: {
   room: Room; locked: boolean;
   mutate: (action: () => Promise<{ room: Room }>) => Promise<boolean>;
   forceOpen?: boolean;
+  embedded?: boolean;
 }) {
   const { id, docs = [], lineup } = room;
-  const [open, setOpen] = useState(forceOpen ?? (docs.length > 0 && !room.rounds.length));
+  const [openState, setOpen] = useState(forceOpen ?? (docs.length > 0 && !room.rounds.length));
+  const open = embedded ? true : openState;
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [rename, setRename] = useState<Pick<RoomDoc, "id" | "name"> | null>(null);
@@ -619,10 +678,12 @@ function ContextShelf({ room, locked, mutate, forceOpen }: {
       setOpen(true);
       addFile(e.dataTransfer.files);
     }}>
-      <button type="button" className="conf-slate-toggle" aria-expanded={open} aria-controls={shelfId} onClick={() => setOpen(!open)}>
-        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-        Context <span className="conf-context-meta">({docs.length})</span>
-      </button>
+      {!embedded && (
+        <button type="button" className="conf-slate-toggle" aria-expanded={open} aria-controls={shelfId} onClick={() => setOpen(!open)}>
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+          Context <span className="conf-context-meta">({docs.length})</span>
+        </button>
+      )}
       <p className="conf-context-meta" data-testid="conf-doc-cost">
         Next round: ≈ {docTokens(nextChars)} × {lineup.length} {lineup.length === 1 ? "model" : "models"} ≈ {docTokens(nextChars * lineup.length)} tokens
         {" · later rounds: "}{pinnedChars ? <>≈ {docTokens(pinnedChars * lineup.length)} tokens/round (pinned)</> : "0 (folded into the outcome)"}
@@ -818,6 +879,20 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
   const [slateOpen, setSlateOpen] = useState(() => !skinOn && !window.matchMedia("(max-width: 680px)").matches);
   const [contextOpen, setContextOpen] = useState(false);
+  const [contextNarrow, setContextNarrow] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(CONTEXT_NARROW_QUERY).matches
+      : false,
+  );
+  const [contextRect, setContextRect] = useState<ContextPopoverRect | null>(null);
+  const contextPanelId = useId();
+  const contextToggleRef = useRef<HTMLButtonElement>(null);
+  const contextDrawerRef = useRef<HTMLDivElement>(null);
+  const contextBackdropRef = useRef<HTMLDivElement>(null);
+  const closeContext = useCallback((restoreFocus = false) => {
+    setContextOpen(false);
+    if (restoreFocus) contextToggleRef.current?.focus();
+  }, []);
   const [pinning, setPinning] = useState(false);
   const [pinnedTag, setPinnedTag] = useState("");
   const [actionNotice, setActionNotice] = useState<{ text: string; error?: boolean } | null>(null);
@@ -841,7 +916,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       ? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId
       : undefined,
   );
-  useEffect(() => { setComposerOpen(false); }, [id]);
+  useEffect(() => { setComposerOpen(false); setContextOpen(false); }, [id]);
   useEffect(() => {
     if (!skinOn || typeof MutationObserver === "undefined" || typeof document === "undefined" || !document.body) return;
     const sync = () => {
@@ -906,43 +981,146 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     openInboxBtnRef.current?.focus();
   }, [createdCards, inboxPreview]);
 
-  // Escape closes the Make Inbox to-dos preview, moving focus back to the trigger; opening moves focus to Create and scrolls into view on phone.
+  // Opening the Make Inbox to-dos preview moves focus to Create and scrolls into view on phone.
   useEffect(() => {
     if (!inboxPreview) return;
     toInboxConfirmRef.current?.focus();
     if (typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches) {
       toInboxPreviewRef.current?.scrollIntoView({ block: "nearest" });
     }
+  }, [inboxPreview]);
+
+  // Escape priority (independent of open/effect order): Room menu > Context > Make Inbox to-dos preview > Pin.
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setInboxPreview(false);
-      setShowPreviewList(false);
-      setCardsError("");
-      toInboxBtnRef.current?.focus();
+      if (skinOn) {
+        const menu = roomMenuRef.current;
+        if (menu?.open) {
+          menu.open = false;
+          menu.querySelector("summary")?.focus();
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (contextOpen) {
+          closeContext(true);
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          return;
+        }
+      }
+      if (inboxPreview) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        setInboxPreview(false);
+        setShowPreviewList(false);
+        setCardsError("");
+        toInboxBtnRef.current?.focus();
+        return;
+      }
+      if (skinOn && pinning) {
+        setPinning(false);
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [inboxPreview]);
+  }, [skinOn, contextOpen, inboxPreview, pinning, closeContext]);
 
-  // Esc leaves pinning, and a click elsewhere or Esc closes the Room menu.
-  useEffect(() => {
-    if (!skinOn) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      const menu = roomMenuRef.current;
-      if (menu?.open) { menu.open = false; menu.querySelector("summary")?.focus(); event.preventDefault(); event.stopPropagation(); }
-      else if (pinning) { setPinning(false); event.preventDefault(); event.stopPropagation(); }
+  // Keep the Context panel anchored to its toolbar trigger on desktop and switched to a bottom sheet at <=680px.
+  useLayoutEffect(() => {
+    if (!skinOn || !contextOpen || typeof window === "undefined") return;
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia(CONTEXT_NARROW_QUERY) : null;
+    const measure = () => {
+      const narrow = mq?.matches ?? false;
+      setContextNarrow(narrow);
+      if (!narrow) {
+        const rect = contextToggleRef.current?.getBoundingClientRect() ?? null;
+        setContextRect(computeContextPopoverRect(rect, window.innerWidth, window.innerHeight));
+      } else {
+        setContextRect(null);
+      }
     };
-    const onDown = (event: PointerEvent) => {
-      const menu = roomMenuRef.current;
-      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    measure();
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, { capture: true, passive: true });
+    mq?.addEventListener("change", measure);
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, true);
+      mq?.removeEventListener("change", measure);
+    };
+  }, [skinOn, contextOpen, inMockFrame]);
+
+  useEffect(() => {
+    if (!skinOn || !contextOpen) return;
+    contextDrawerRef.current?.focus({ preventScroll: true });
+  }, [skinOn, contextOpen]);
+
+  // Focus trap for the modal narrow Context sheet (aria-modal="true").
+  useEffect(() => {
+    if (!skinOn || !contextOpen || !contextNarrow) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+      const drawer = contextDrawerRef.current;
+      if (!drawer) return;
+      const focusables = getFocusableElements(drawer);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (!active || !drawer.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && (active === first || active === drawer)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [skinOn, contextOpen, contextNarrow]);
+
+  // Clicking outside closes the open Room menu or Context popover.
+  useEffect(() => {
+    if (!skinOn) return;
+    const onDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      const menu = roomMenuRef.current;
+      if (menu?.open && !menu.contains(target)) menu.open = false;
+      if (contextOpen
+        && !contextDrawerRef.current?.contains(target)
+        && !contextToggleRef.current?.contains(target)
+        && !contextBackdropRef.current?.contains(target)) {
+        const interactive = target instanceof Element && Boolean(target.closest("button, a, input, textarea, select, summary, [tabindex], [contenteditable='true']"));
+        closeContext(false);
+        if (!interactive) {
+          window.setTimeout(() => {
+            const active = document.activeElement;
+            if (!active || active === document.body || active === document.documentElement) {
+              contextToggleRef.current?.focus();
+            }
+          }, 0);
+        }
+      }
+    };
     document.addEventListener("pointerdown", onDown, true);
-    return () => { document.removeEventListener("keydown", onKey, true); document.removeEventListener("pointerdown", onDown, true); };
-  }, [skinOn, pinning]);
+    return () => { document.removeEventListener("pointerdown", onDown, true); };
+  }, [skinOn, contextOpen, closeContext]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -1628,12 +1806,23 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               onClick={() => { closeRoomMenu(); void graduate(); }}>Send the outcome to RiffBot to plan</button>
           </div>
         </details>
-        <button type="button" className="mock-t" aria-expanded={contextOpen} data-testid="conf-context-toggle"
-          onClick={() => setContextOpen(open => !open)}>
+        <button ref={contextToggleRef} type="button" className="mock-t"
+          aria-expanded={contextOpen}
+          aria-controls={contextOpen ? contextPanelId : undefined}
+          aria-haspopup="dialog"
+          data-testid="conf-context-toggle"
+          onClick={() => {
+            if (contextOpen) closeContext(false);
+            else {
+              if (roomMenuRef.current?.open) { roomMenuRef.current.open = false; setMenuOpen(false); }
+              setPinning(false);
+              setContextOpen(true);
+            }
+          }}>
           Context{docsCount > 0 ? ` ${docsCount}` : ""} ▾
         </button>
         <button type="button" className="mock-t" aria-pressed={pinning} data-testid="conf-pin-hit" data-owns-escape={pinning || undefined}
-          onClick={() => { setPinning(p => !p); setActionNotice(null); }}>
+          onClick={() => { setContextOpen(false); setPinning(p => !p); setActionNotice(null); }}>
           {pinning ? "Click what’s wrong" : "Pin a hit"}
         </button>
         <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
@@ -1855,12 +2044,6 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
               </div>
             </section>
 
-            {contextOpen && (
-              <div className="conf-mock-context-drawer" data-testid="conf-context-drawer">
-                <ContextShelf room={room} locked={locked} mutate={mutateDocs} forceOpen />
-              </div>
-            )}
-
             <section ref={relay} className="conf-relay conf-mock-relay" aria-label="Relay chat">
               <div className="conf-relay-head">
                 <h2>Relay Chat</h2>
@@ -1944,6 +2127,43 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             </footer>
           </div>
         </div>
+        )}
+        {contextOpen && (
+          <>
+            {contextNarrow && (
+              <div ref={contextBackdropRef} className="conf-mock-context-backdrop" data-testid="conf-context-backdrop"
+                aria-hidden="true" onClick={() => closeContext(true)} />
+            )}
+            <div ref={contextDrawerRef} id={contextPanelId}
+              className="conf-mock-context-drawer"
+              data-testid="conf-context-drawer"
+              data-placement={contextNarrow ? "sheet" : "popover"}
+              data-owns-escape="true"
+              role="dialog"
+              aria-modal={contextNarrow ? true : undefined}
+              aria-label="Context"
+              tabIndex={-1}
+              style={!contextNarrow && contextRect ? {
+                top: `${contextRect.top}px`,
+                left: `${contextRect.left}px`,
+                width: `${contextRect.width}px`,
+                maxHeight: `${contextRect.maxHeight}px`,
+              } : undefined}>
+              <div className="conf-mock-context-head">
+                <span className="conf-mock-context-title">
+                  Context <span className="conf-context-meta">({docsCount})</span>
+                </span>
+                <button type="button" className="mock-t conf-mock-context-close"
+                  data-testid="conf-context-close" aria-label="Close context"
+                  onClick={() => closeContext(true)}>
+                  Close
+                </button>
+              </div>
+              <div className="conf-mock-context-body">
+                <ContextShelf room={room} locked={locked} mutate={mutateDocs} forceOpen embedded />
+              </div>
+            </div>
+          </>
         )}
       </section>
     );
