@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "2af37454f84a7f6ba4a306cc7d0d54ed4bcaa230ad35fd805fc6c0440dc755e3"); // idea-3095: restored exact seat-label hint in CONFERENCE_FENCE_RULE; before: hub-false-hold r6: replaced >=80k tokens line in BRAINSTORM_PACK with compact-in-place line. Before: e295ceee125f3f9fff1ca52b75fd0f669e908025994bcffb7814e19ebbb803e6 (content-rules + rules-next merge)
+  assert.equal(hash.digest("hex"), "ea89859ef9dda167fff880ab3cac3d13bb60b690757fbb0f86f631b0fb5b9af2"); // idea-3095 seat-label hint (2af37454) + shorter floor-doing spawn rule (452b73b3), merged in batch 28; before: 3e670dbc (origin/master f9b2afaa9)
 });
 
 const eligible = {

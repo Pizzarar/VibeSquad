@@ -5410,3 +5410,476 @@ test("round 19: three independent sources, one evaluation path, and stale/unread
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("floor-reachable item 5: branch/unit-id moving names prefer shared feature label, strip w<digits>-, and disambiguate duplicates", () => {
+  // 1. Real cases from owner screenshots 4.png with shared feature labels (exact casing kept).
+  const withFeat = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-agy", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/agy-mcp-guard`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "agy-mcp-guard", branch: "agy-mcp-guard", feature: "MCP Tool Guard" },
+            })),
+            makeMember(makeAgent("rev-mutex", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", feature: "One restart at a time" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    status: makeStatus({
+      work: [
+        { workId: "agy-mcp-guard", project: P, lane: "dock", state: "review", nextAction: "agy-mcp-guard", dispatch: { attempts: [{ agentId: "rev-agy", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-mutex", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+      laneNext: {
+        [`${P}/dock`]: [
+          { id: "solid-w42-restart-mutex-part1", status: "done", goal: "Part 1 of One restart at a time", feature: "One restart at a time" },
+          { id: "solid-w42-restart-mutex", status: "running", goal: "solid-w42-restart-mutex", feature: "One restart at a time" },
+        ],
+      },
+    }),
+  });
+  const agyCard = withFeat.moving.find(m => m.agentId === "rev-agy");
+  const mutexCard = withFeat.moving.find(m => m.agentId === "rev-mutex");
+  assert.equal(agyCard?.title, "MCP Tool Guard");
+  assert.equal(mutexCard?.title, "One restart at a time");
+  assert.equal(withFeat.inspectors[agyCard.key]?.title, "MCP Tool Guard");
+  assert.equal(withFeat.inspectors[mutexCard.key]?.title, "One restart at a time");
+  assert.deepEqual(
+    withFeat.checkingStrip.map(c => c.title).sort(),
+    ["MCP Tool Guard", "One restart at a time"],
+  );
+  assert.ok(mutexCard.pieces.every(p => !/solid w42/i.test(p.title)), `piece chips must not leak branch id: ${JSON.stringify(mutexCard.pieces)}`);
+  assert.ok(mutexCard.pieces.some(p => p.title === "One restart at a time"), `expected branch piece chip lifted to feature title: ${JSON.stringify(mutexCard.pieces)}`);
+
+  // 2. When no title/feature exists at all, drop leading w<digits>- after solid-.
+  const noFeat = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-agy-2", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/agy-mcp-guard`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "agy-mcp-guard", branch: "agy-mcp-guard" },
+            })),
+            makeMember(makeAgent("rev-mutex-2", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    status: makeStatus({
+      work: [
+        { workId: "agy-mcp-guard", project: P, lane: "dock", state: "review", nextAction: "agy-mcp-guard", dispatch: { attempts: [{ agentId: "rev-agy-2", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-mutex-2", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  assert.equal(noFeat.moving.find(m => m.agentId === "rev-agy-2")?.title, "Agy mcp guard");
+  assert.equal(noFeat.moving.find(m => m.agentId === "rev-mutex-2")?.title, "Restart mutex");
+  assert.deepEqual(
+    noFeat.checkingStrip.map(c => c.title).sort(),
+    ["Agy mcp guard", "Restart mutex"],
+  );
+
+  // 3. Two distinct cards resolving to the same title get disambiguated with unit words after " · ".
+  const dupes = build({
+    views: [
+      makeView([
+        {
+          id: "dock",
+          name: "Dock",
+          members: [
+            makeMember(makeAgent("rev-dup-a", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", feature: "Restart Safety" },
+            })),
+            makeMember(makeAgent("rev-dup-b", {
+              provider: "codex",
+              model: "gpt-5",
+              title: "Reviewer",
+              cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-lock-order`,
+              labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-lock-order", branch: "solid-w42-lock-order", "vs.promise-ref": "prop-rs" },
+            })),
+          ],
+        },
+      ]),
+    ],
+    promises: [
+      { id: "prop-rs", title: "Restart Safety", detail: "Keep lock ordering safe.", order: 1, updatedAt: new Date(NOW - 5 * 60_000).toISOString(), groups: [], parts: [] },
+    ],
+    status: makeStatus({
+      promises: [
+        { proposalId: "prop-rs", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-lock-order"] },
+      ],
+      work: [
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-dup-a", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-lock-order", project: P, lane: "dock", state: "review", promiseRef: "prop-rs", nextAction: "solid-w42-lock-order", dispatch: { attempts: [{ agentId: "rev-dup-b", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  const dupTitles = dupes.moving.map(m => m.title).sort();
+  assert.deepEqual(dupTitles, ["Restart Safety · Lock order", "Restart Safety · Restart mutex"]);
+  assert.deepEqual(dupes.checkingStrip.map(c => c.title).sort(), dupTitles);
+});
+
+test("Floor doing: label wins, newest running worker wins, fallback to lastLine, jargon-only gives null, no title repeat", () => {
+  // 1. labels.doing wins over lastMessage.
+  const labelWins = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-doing-1", {
+        status: "running",
+        lastMessage: "Old assistant line from earlier turn.",
+        createdAt: new Date(NOW - 5 * 60_000).toISOString(),
+        labels: {
+          team: P, lane: "dock", role: "worker", unit: "floor-doing-a",
+          feature: "Scroll Reach",
+          doing: "Fixing the Floor lists so every card can be reached by scrolling. Next it takes screenshots.",
+        },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-a", project: P, lane: "dock", state: "active", nextAction: "Scroll Reach", dispatch: { attempts: [{ agentId: "w-doing-1", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c1 = labelWins.moving.find(m => m.agentId === "w-doing-1");
+  assert.equal(c1?.doing, "Fixing the Floor lists so every card can be reached by scrolling. Next it takes screenshots.");
+  assert.equal(labelWins.inspectors[c1.key]?.doing, c1.doing);
+  assert.equal(labelWins.inspectors[c1.key]?.lastLine, "Old assistant line from earlier turn.");
+
+  // 2. Newest running worker wins when several running workers have doing labels; idle newer worker ignored.
+  const newestWins = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-old-run", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Older worker was updating the layout.",
+          },
+        })),
+        makeMember(makeAgent("w-new-run", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Newer reviewer is checking the scrolling changes.",
+          },
+        })),
+        makeMember(makeAgent("w-newest-idle", {
+          status: "idle",
+          createdAt: new Date(NOW - 30_000).toISOString(),
+          labels: {
+            team: P, lane: "dock", role: "worker", unit: "floor-doing-multi",
+            feature: "Multi Worker",
+            doing: "Idle worker should not win.",
+          },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-multi", project: P, lane: "dock", state: "active", nextAction: "Multi Worker", dispatch: { attempts: [{ agentId: "w-old-run", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-new-run", ts: new Date(NOW - 2 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c2 = newestWins.moving.find(m => m.title === "Multi Worker");
+  assert.equal(c2?.doing, "Newer reviewer is checking the scrolling changes.");
+
+  // 3. Fallback to lastMeaningfulLineForRow when no running worker has labels.doing.
+  const fallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-fb", {
+        status: "running",
+        lastMessage: "Retaking the light and phone screenshots now.",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-fb", feature: "Shot Refresh" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-fb", project: P, lane: "dock", state: "active", nextAction: "Shot Refresh", dispatch: { attempts: [{ agentId: "w-fb", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  const c3 = fallback.moving.find(m => m.agentId === "w-fb");
+  assert.equal(c3?.doing, "Retaking the light and phone screenshots now.");
+
+  // 4. Jargon-only (ids, hashes, verdict lines, paths, markdown) gives null.
+  const jargonCases = [
+    "PASS 0/0/0 (rn-abc12345)",
+    "FAIL 1/2/0 — src/FloorView.tsx:42",
+    "rn-deadbeef12 8c81a5084d8dc1c335dcfa55fafd76c2cf2f28b9",
+    "`src/floorLogic.ts`",
+    "/home/alice/.vibesquad/worktrees/app/feat/file.mjs",
+    "C:\\Users\\alice\\repo\\src\\main.ts",
+    "## **8c81a5084** `idea-3993` prop-09954ade",
+    "VERDICT: PASS",
+  ];
+  for (const [i, text] of jargonCases.entries()) {
+    const res = build({
+      views: [makeView([{
+        id: "dock",
+        name: "Dock",
+        members: [makeMember(makeAgent(`w-jargon-${i}`, {
+          status: "running",
+          lastMessage: text,
+          labels: { team: P, lane: "dock", role: "worker", unit: `floor-doing-jargon-${i}`, feature: `Jargon Case ${i}`, doing: text },
+        }))],
+      }])],
+      status: makeStatus({
+        work: [{ workId: `floor-doing-jargon-${i}`, project: P, lane: "dock", state: "active", nextAction: `Jargon Case ${i}`, dispatch: { attempts: [{ agentId: `w-jargon-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+      }),
+    });
+    const card = res.moving.find(m => m.agentId === `w-jargon-${i}`);
+    assert.equal(card?.doing, null, `jargon case ${JSON.stringify(text)} should give null, got ${JSON.stringify(card?.doing)}`);
+  }
+
+  // 5. Markdown / id / path inside a readable sentence gets cleaned cleanly.
+  const mixed = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-clean", {
+        status: "running",
+        labels: {
+          team: P, lane: "dock", role: "worker", unit: "floor-doing-clean", feature: "Clean Text",
+          doing: "Checking **scroll cues** in [Floor view](https://example.com) now.",
+        },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-clean", project: P, lane: "dock", state: "active", nextAction: "Clean Text", dispatch: { attempts: [{ agentId: "w-clean", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(mixed.moving.find(m => m.agentId === "w-clean")?.doing, "Checking scroll cues in Floor view now.");
+
+  // 6. Never repeat the card's title (falls back to clean lastLine, else null).
+  const repeatNoFallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-rep-1", {
+        status: "running",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-rep1", feature: "Beacon Mirror", doing: "Beacon Mirror" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-rep1", project: P, lane: "dock", state: "active", nextAction: "Beacon Mirror", dispatch: { attempts: [{ agentId: "w-rep-1", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(repeatNoFallback.moving.find(m => m.agentId === "w-rep-1")?.doing, null);
+
+  const repeatWithFallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [makeMember(makeAgent("w-rep-2", {
+        status: "running",
+        lastMessage: "Calibrating the upper mirror angle.",
+        labels: { team: P, lane: "dock", role: "worker", unit: "floor-doing-rep2", feature: "Beacon Mirror", doing: "beacon mirror!" },
+      }))],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-doing-rep2", project: P, lane: "dock", state: "active", nextAction: "Beacon Mirror", dispatch: { attempts: [{ agentId: "w-rep-2", ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(repeatWithFallback.moving.find(m => m.agentId === "w-rep-2")?.doing, "Calibrating the upper mirror angle.");
+});
+
+test("Floor doing M3: short verdict, backslash rel path, HTML tags, plain pass kept", () => {
+  // M3: short verdict lines give null through both labels.doing and lastMessage fallback.
+  for (const [i, text] of ["PASS L deadbeef", "FAIL H deadbeef", "PASS L 8c81a5084", "PASS deadbeef"].entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-v-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: text } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-m3-v-${via}-${i}`, feature: `Verdict ${via} ${i}`,
+              ...(via === "label" ? { doing: text } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{ workId: `floor-m3-v-${via}-${i}`, project: P, lane: "dock", state: "active", nextAction: `Verdict ${via} ${i}`, dispatch: { attempts: [{ agentId: `w-v-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-v-${via}-${i}`);
+      assert.equal(card?.doing, null, `M3 ${via} ${JSON.stringify(text)} should give null, got ${JSON.stringify(card?.doing)}`);
+    }
+  }
+
+  // M3: relative backslash path stripped like forward slash; HTML tags removed keeping text; plain "pass" kept.
+  const sanitizeCases = [
+    ["Checking src\\FloorView.tsx now.", "Checking now."],
+    ["Reviewing <b>scroll cues</b> now.", "Reviewing scroll cues now."],
+    ["Checking the scroll pass across desktop sizes.", "Checking the scroll pass across desktop sizes."],
+    ["Pass the scroll state into the observer.", "Pass the scroll state into the observer."],
+    ["Comparing a < b and c > d safely.", "Comparing a < b and c > d safely."],
+  ];
+  for (const [i, [input, expected]] of sanitizeCases.entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-s-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: input } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-m3-s-${via}-${i}`, feature: `Sanitize ${via} ${i}`,
+              ...(via === "label" ? { doing: input } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{ workId: `floor-m3-s-${via}-${i}`, project: P, lane: "dock", state: "active", nextAction: `Sanitize ${via} ${i}`, dispatch: { attempts: [{ agentId: `w-s-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-s-${via}-${i}`);
+      assert.equal(card?.doing, expected, `M3 ${via} ${JSON.stringify(input)}`);
+    }
+  }
+});
+
+test("Floor doing M4: judge only the newest running worker (doing label, then own lastMessage, then row fallback)", () => {
+  // M4: newest running worker has no doing label but has lastMessage -> uses its own lastMessage, never older worker's doing label.
+  const m4Msg = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-m4-old", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-a", feature: "M4 Message", doing: "Older worker stale label." },
+        })),
+        makeMember(makeAgent("w-m4-new", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          lastMessage: "Checking the new review findings.",
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-a", feature: "M4 Message" },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-m4-a", project: P, lane: "dock", state: "active", nextAction: "M4 Message", dispatch: { attempts: [{ agentId: "w-m4-old", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-m4-new", ts: new Date(NOW - 2 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(m4Msg.moving.find(m => m.title === "M4 Message")?.doing, "Checking the new review findings.");
+
+  // M4: newest running worker has neither doing label nor lastMessage -> uses row fallback (checkpoint summary), never older worker's doing label.
+  const m4Fallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-m4b-old", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-b", feature: "M4 Fallback", doing: "Older worker stale label." },
+        })),
+        makeMember(makeAgent("w-m4b-new", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-b", feature: "M4 Fallback" },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{
+        workId: "floor-m4-b", project: P, lane: "dock", state: "active", nextAction: "M4 Fallback",
+        checkpoints: [{ ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "Running targeted scroll checks." }],
+        dispatch: { attempts: [{ agentId: "w-m4b-old", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-m4b-new", ts: new Date(NOW - 2 * 60_000).toISOString() }] },
+      }],
+    }),
+  });
+  assert.equal(m4Fallback.moving.find(m => m.title === "M4 Fallback")?.doing, "Running targeted scroll checks.");
+});
+
+test("Floor M5: week-numbered duplicate moving cards stay distinct without touching non-colliding cards", () => {
+  const res = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("rev-w41", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w41-restart-mutex`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w41-restart-mutex", branch: "solid-w41-restart-mutex", feature: "Restart Safety" },
+        })),
+        makeMember(makeAgent("rev-w42", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", "vs.promise-ref": "prop-rs-2" },
+        })),
+        makeMember(makeAgent("rev-other", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-lock-order`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-lock-order", branch: "solid-w42-lock-order", "vs.promise-ref": "prop-rs-3" },
+        })),
+      ],
+    }])],
+    promises: [
+      { id: "prop-rs-2", title: "Restart Safety", detail: "Keep mutex safe.", order: 1, updatedAt: new Date(NOW - 5 * 60_000).toISOString(), groups: [], parts: [] },
+      { id: "prop-rs-3", title: "Restart Safety", detail: "Keep lock ordering safe.", order: 2, updatedAt: new Date(NOW - 4 * 60_000).toISOString(), groups: [], parts: [] },
+    ],
+    status: makeStatus({
+      promises: [
+        { proposalId: "prop-rs-2", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-restart-mutex"] },
+        { proposalId: "prop-rs-3", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-lock-order"] },
+      ],
+      work: [
+        { workId: "solid-w41-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w41-restart-mutex", dispatch: { attempts: [{ agentId: "rev-w41", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", promiseRef: "prop-rs-2", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-w42", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-lock-order", project: P, lane: "dock", state: "review", promiseRef: "prop-rs-3", nextAction: "solid-w42-lock-order", dispatch: { attempts: [{ agentId: "rev-other", ts: new Date(NOW - 3 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  const titles = res.moving.map(m => m.title).sort();
+  assert.equal(new Set(titles).size, 3, `expected 3 distinct titles, got ${JSON.stringify(titles)}`);
+  assert.deepEqual(titles, [
+    "Restart Safety · Lock order",
+    "Restart Safety · Restart mutex · W41",
+    "Restart Safety · Restart mutex · W42",
+  ]);
+  assert.deepEqual(res.checkingStrip.map(c => c.title).sort(), titles);
+  for (const m of res.moving) {
+    assert.equal(res.inspectors[m.key]?.title, m.title);
+  }
+});

@@ -230,7 +230,7 @@ test('MCP: handleMessage ignores notifications and lists every tool', async () =
 test('spawn_worker: profile -> provider/model/mode, inherits team+lane, role=worker, routes to the runner lane', async () => {
   const runnerBackend = fakeBackend('rn');
   const ctx = fakeCtx({ runnerBackend, paseoBackend: fakeBackend('ps') });
-  const out = await callTool(ctx, 'spawn_worker', { title: 'Do it', profile: 'Implement - Sonnet', prompt: 'go', labels: { role: 'brainstorm', lane: 'evil', feature: 'Do it' } });
+  const out = await callTool(ctx, 'spawn_worker', { title: 'Do it', profile: 'Implement - Sonnet', prompt: 'go', labels: { role: 'brainstorm', lane: 'evil', feature: 'Do it', doing: 'Doing the task.' } });
   assert.deepEqual({ ...out, ab: undefined, route: undefined, spawned: undefined }, { id: 'rn-new', title: 'Do it', ab: undefined, route: undefined, spawned: undefined });
   assert.match(out.spawned, /^Implement · \S+ · arm$/, 'R2: Role · model · reason');
   const [, req] = runnerBackend.calls[0];
