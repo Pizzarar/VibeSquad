@@ -170,14 +170,22 @@ test("idea-3367: a browser crash or disconnect frees the slot (context/server cl
     made[1].emit("close"); // persistent context closed under us
     made[2].emit("close"); // BrowserServer process died
     assert.equal(fs.readdirSync(dir).length, 0, "all three slots freed");
-    made[0].emit("disconnected"); made[1].emit("close");
-    assert.equal(fs.readdirSync(dir).length, 0, "repeat event is harmless");
+    // A later holder takes a slot file BEFORE the earlier holders repeat their events.
+    await wrapped.launch({});
+    assert.deepEqual(fs.readdirSync(dir), ["slot-0.lock"], "later holder reuses the freed slot file");
+    const lockFile = path.join(dir, "slot-0.lock");
+    const before = fs.readFileSync(lockFile, "utf8");
+    made[0].emit("disconnected"); made[1].emit("close"); made[2].emit("close");
+    assert.deepEqual(fs.readdirSync(dir), ["slot-0.lock"], "repeat events from earlier holders leave the later holder's slot alone");
+    assert.equal(fs.readFileSync(lockFile, "utf8"), before, "slot file is still owned by the later holder");
+    made[3].emit("disconnected");
+    assert.equal(fs.readdirSync(dir).length, 0, "the later holder's own event frees it");
   } finally {
     for (const [k, v] of [["VS_BROWSER_SLOTS_DIR", prev.d], ["VS_BROWSER_SLOTS", prev.n]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
 
-test("idea-3501: queued session passes when slot wait exceeds workTimeoutMs, and slot-wait cap fails with clear error", async () => {
+test("idea-3501: queued session passes when slot wait exceeds workTimeoutMs, and a stuck holder past slotWaitMs warns and proceeds without a slot", async () => {
   const { withBrowserSession } = await import("../scripts/ui-overlap/env.mjs");
   const dir = mk();
   const prev = { d: process.env.VS_BROWSER_SLOTS_DIR, n: process.env.VS_BROWSER_SLOTS };

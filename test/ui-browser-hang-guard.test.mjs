@@ -392,6 +392,7 @@ test("subprocess exit proof: a timed-out browser test (both step timeout and t.s
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
     }
+    fs.rmSync(slotDir, { recursive: true, force: true });
   }
 });
 
