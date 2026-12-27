@@ -186,14 +186,15 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
       setS({ phase: "done", msg: `Failed: ${String((e as Error)?.message ?? e)}` });
     }
   };
-  const host = async (method: "POST" | "DELETE", id?: string) => {
-    if (method === "DELETE" && !id) {
+  const host = async (method: "POST" | "DELETE", id?: string | null) => {
+    const reqId = typeof id === "string" ? id : "";
+    if (method === "DELETE" && !reqId) {
       setH({ phase: "done", msg: "Failed: that restart already ended" });
       return;
     }
     setH({ phase: "busy" });
     try {
-      const j = await hostRestartCall(method, method === "POST" ? { mode: "urgent" } : { id }, method === "DELETE" ? id : undefined);
+      const j = await hostRestartCall(method, method === "POST" ? { mode: "urgent" } : { id: reqId }, method === "DELETE" ? reqId : undefined);
       if (j.ok) setReq(j.request ?? null);
       setH({ phase: "done", msg: !j.ok ? `Failed: ${j.error ?? "unknown"}` : method === "DELETE" ? "Host restart aborted" : "Host restart requested" });
     } catch (e) {
