@@ -715,12 +715,12 @@ export function FloorView({
   const nextDensity = densityClass(model.nextUp.length, nextCols);
   const doneDensity = densityClass(model.finished.length, doneCols);
 
-  const nextGap = isWide ? 8 : 6;
-  const nextPad = isWide ? 18 : 14;
-  const nextRowMin = nextDensity === "is-compact" ? (isWide ? 48 : 42) : (isWide ? 62 : 50);
-  const doneGap = isWide ? 8 : 5;
-  const donePad = isWide ? 18 : 14;
-  const doneRowMin = model.finished.length >= 12 ? (isWide ? 48 : 42) : (isWide ? 56 : 44);
+  const nextGap = is4k ? 10 : 6;
+  const nextPad = is4k ? 24 : 18;
+  const nextRowMin = nextDensity === "is-compact" ? (is4k ? 44 : 34) : (isWide ? 56 : 48);
+  const doneGap = is4k ? 10 : 5;
+  const donePad = is4k ? 24 : 18;
+  const doneRowMin = model.finished.length >= 12 ? (is4k ? 52 : isWide ? 44 : 42) : (is4k ? 60 : isWide ? 50 : 44);
 
   // Derive available heights from the STABLE column containers (never from shrink-wrapped boxes) to avoid resize feedback loops.
   const nextRowsTotal = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
@@ -753,8 +753,14 @@ export function FloorView({
         nextAvailH = Math.max(0, nextNeedH - secHeadH);
         doneAvailH = Math.max(0, avail - nextNeedH - secHeadH);
       } else {
-        nextAvailH = Math.max(0, Math.floor(avail / 2) - secHeadH);
-        doneAvailH = Math.max(0, Math.floor(avail / 2) - secHeadH);
+        // Split evenly, then pass any leftover row slack from Next up to What finished so real finished items use the spare room.
+        const nextShare = Math.max(0, Math.floor(avail / 2) - secHeadH);
+        const estNextCount = computeGridFit(model.nextUp.length, nextCols, nextShare, nextRowMin, nextGap, nextPad, 30);
+        const estNextRows = Math.max(1, Math.ceil(estNextCount / nextCols));
+        const estNextMore = estNextCount < model.nextUp.length ? 30 + nextGap : 0;
+        const estNextUsedH = secHeadH + nextPad + estNextRows * nextRowMin + Math.max(0, estNextRows - 1) * nextGap + estNextMore;
+        nextAvailH = nextShare;
+        doneAvailH = Math.max(0, avail - Math.min(avail / 2, estNextUsedH) - secHeadH);
       }
     }
   }
@@ -770,6 +776,13 @@ export function FloorView({
     : computeGridFit(model.finished.length, doneCols, doneAvailH, doneRowMin, doneGap, donePad, 30);
   const visibleDone = model.finished.slice(0, doneVisibleCount);
   const hiddenDoneCount = Math.max(0, model.finished.length - visibleDone.length);
+  const doneHeaderMeta = model.finished.length === 0
+    ? "0 finished today"
+    : model.finishedTodayCount === model.finished.length
+      ? `${model.finishedTodayCount} finished today`
+      : model.finishedTodayCount > 0
+        ? `${model.finishedTodayCount} today · ${model.finished.length} total`
+        : `${model.finished.length} finished earlier`;
 
   // Quiet-day band weighting: give Approved more height than Next up since Approved carries detail/chips.
   const approvedGrow = model.approved.length > 0 ? Math.min(1.25, 0.72 + model.approved.length * 0.14) : 0;
@@ -1409,7 +1422,7 @@ export function FloorView({
                   >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
-                      <span className="floor-sec-meta">{`${model.finishedTodayCount} finished today`}</span>
+                      <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
                       <div
@@ -1535,7 +1548,7 @@ export function FloorView({
                   <section className="floor-done" aria-label="What finished" data-testid="floor-done">
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
-                      <span className="floor-sec-meta">{`${model.finishedTodayCount} finished today`}</span>
+                      <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
                       <div

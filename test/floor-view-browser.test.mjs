@@ -1511,3 +1511,81 @@ test("M3: with new look off, choosing Board then Timeline switches to Features i
     await context.close();
   });
 });
+
+test("What finished shows all 5 real finished items when there is room at 1920x1080, shrinks cleanly in a short viewport, and header count matches the list", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const msAgo = (m) => now - m * 60_000;
+    const fx = {
+      agents: [
+        { id: "hw-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "hw-active", provider: "codex", title: "Active worker", status: "running", createdAt: min(10), updatedAt: min(1), activeTurn: { turnId: "t1", startedAt: min(5) }, openToolName: "Running tests", openToolSince: msAgo(2), cwd: `/home/u/.vibesquad/worktrees/${P}/u-active`, labels: { team: P, lane: "dock", role: "worker", profile: "Implement", unit: "u-active", feature: "Active Item" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        projects: {},
+        work: [],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            { id: "u-active", status: "running", goal: "Active Item", feature: "Active Item" },
+            { id: "u-next", status: "todo", goal: "Queued Followup", feature: "Queued Followup" },
+            // Sibling done units under an open feature must NOT inflate the header count above the listed items.
+            { id: "sib-1", status: "done", goal: "Hidden sibling 1", feature: "Active Item", inRunningVersion: true },
+            { id: "sib-2", status: "done", goal: "Hidden sibling 2", feature: "Active Item", inRunningVersion: true },
+          ],
+        },
+        laneBlocked: {},
+        history: {
+          generatedAt: now,
+          runningVersionState: "checked",
+          units: [
+            { unit: "sib-1", feature: "Active Item", writerStartAt: msAgo(90), lastEventAt: msAgo(45), landedAt: msAgo(45), landedSha: "s1", inRunningVersion: true },
+            { unit: "sib-2", feature: "Active Item", writerStartAt: msAgo(85), lastEventAt: msAgo(40), landedAt: msAgo(40), landedSha: "s2", inRunningVersion: true },
+            ...Array.from({ length: 5 }, (_, i) => ({
+              unit: `fin-${i + 1}`,
+              feature: `Finished Feature ${i + 1}`,
+              writerStartAt: msAgo(120 + i * 10),
+              lastEventAt: msAgo(15 + i * 5),
+              landedAt: msAgo(15 + i * 5),
+              landedSha: `f00${i + 1}`,
+              inRunningVersion: true,
+            })),
+          ],
+        },
+      },
+    };
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const init = makeInitScript(fx.agents, `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`);
+
+    const wide = await openPage({ contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
+    await wide.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
+    const wideRes = await wide.page.evaluate(() => ({
+      meta: document.querySelector('[data-testid="floor-done"] .floor-sec-meta')?.textContent?.trim(),
+      shown: document.querySelectorAll('[data-testid^="floor-fin-"]').length,
+      more: document.querySelectorAll('[data-testid="floor-done-more"]').length,
+      docScroll: document.documentElement.scrollHeight - document.documentElement.clientHeight,
+    }));
+    assert.equal(wideRes.meta, "5 finished today", "header count must match the 5 listed finished items");
+    assert.equal(wideRes.shown, 5, "all 5 real finished items render when there is room at 1920x1080");
+    assert.equal(wideRes.more, 0);
+    assert.equal(wideRes.docScroll, 0, "no desktop page scroll at 1920x1080");
+    await wide.context.close();
+
+    const tight = await openPage({ contextOptions: { viewport: { width: 1280, height: 520 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
+    await tight.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
+    const tightRes = await tight.page.evaluate(() => ({
+      meta: document.querySelector('[data-testid="floor-done"] .floor-sec-meta')?.textContent?.trim(),
+      shown: document.querySelectorAll('[data-testid^="floor-fin-"]').length,
+      more: document.querySelectorAll('[data-testid="floor-done-more"]').length,
+    }));
+    assert.equal(tightRes.meta, "5 finished today");
+    assert.ok(tightRes.shown >= 1 && tightRes.shown < 5, `short viewport should shrink cleanly down toward 1 item, got ${tightRes.shown}`);
+    assert.equal(tightRes.more, 1, "short viewport shows +N more finished button");
+    await tight.context.close();
+  });
+});

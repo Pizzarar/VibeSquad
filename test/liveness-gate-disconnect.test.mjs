@@ -20,7 +20,7 @@ const roster = [mk("rn-desk-lead", "lead"), mk("rn-desk-buddy", "brainstorm")];
 
 const initScript = `
   localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.firstRunDone", "1"); localStorage.setItem("vs.shell", "v2");
-  localStorage.setItem("vs.timeline.view.v1", "waves");
+  localStorage.setItem("vs.timeline.view.v1", "waves"); localStorage.setItem("vs.timeline.promiseView.v2", "waves");
   class FakeES { constructor() { window.emitRunner = e => this.onmessage?.({ data: JSON.stringify(e) });
     setTimeout(() => { this.onopen?.(); window.emitRunner({ kind: "connected" }); window.emitRunner({ kind: "roster", agents: ${JSON.stringify(roster)} }); }, 0); } close() {} }
   window.EventSource = FakeES;`;
@@ -105,7 +105,8 @@ test("Timeline Waves, Board tile and inspector drop live claims when the runner 
 
     // Board view: the Active tile headline and its note.
     await page.evaluate(() => window.emitRunner({ kind: "connected" }));
-    await page.getByRole("button", { name: /Board/ }).first().click();
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-board").click();
     const tile = page.locator('.tb-tile[data-bucket="active"]');
     await tile.waitFor();
     await page.waitForFunction(() => /\d/.test(document.querySelector('.tb-tile[data-bucket="active"] b')?.textContent ?? ""));

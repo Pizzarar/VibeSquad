@@ -1065,3 +1065,94 @@ test("Hub finding #2: Next up excludes finished work, landed notes, running and 
   const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
   assert.deepEqual(m.nextUp.map((n) => n.title), ["Build real next feature"]);
 });
+
+test("What finished count matches the deduplicated list, never inflated raw unit completions", () => {
+  const status = makeStatus({
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "open-u", status: "running", goal: "Active feature unit", feature: "Open Feature" },
+        ...Array.from({ length: 4 }, (_, i) => ({
+          id: `sib-done-${i}`,
+          status: "done",
+          goal: `Sibling done ${i}`,
+          feature: "Open Feature",
+          inRunningVersion: true,
+        })),
+      ],
+    },
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        ...Array.from({ length: 4 }, (_, i) => ({
+          unit: `sib-done-${i}`,
+          feature: "Open Feature",
+          writerStartAt: NOW - (90 + i) * 60_000,
+          lastEventAt: NOW - (30 + i) * 60_000,
+          landedAt: NOW - (30 + i) * 60_000,
+          landedSha: `aaa00${i}`,
+          inRunningVersion: true,
+        })),
+        {
+          unit: "solo-landed",
+          feature: "Standalone Feature",
+          writerStartAt: NOW - 80 * 60_000,
+          lastEventAt: NOW - 20 * 60_000,
+          landedAt: NOW - 20 * 60_000,
+          landedSha: "bbb999",
+          inRunningVersion: true,
+        },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [] }])] });
+  assert.equal(m.finished.length, 1);
+  assert.equal(m.finishedTodayCount, 1);
+  assert.equal(m.finished[0].title, "Standalone Feature");
+});
+
+test("live HOLD reason and stale errored agent behind newer idle agents classify as PAUSED, not FAILED", () => {
+  const oldErr = makeAgent("and-old-err", {
+    status: "error",
+    updatedAt: new Date(NOW - 37 * 60 * 60_000).toISOString(),
+    lastActivityAt: new Date(NOW - 37 * 60 * 60_000).toISOString(),
+    labels: { job: "review Home and Try", unit: "w-android", feature: "The Android app works and matches the new look" },
+  });
+  const newerIdle = makeAgent("and-new-idle", {
+    status: "idle",
+    updatedAt: new Date(NOW - 2 * 60 * 60_000).toISOString(),
+    lastActivityAt: new Date(NOW - 2 * 60 * 60_000).toISOString(),
+    labels: { job: "review phone back history", unit: "w-android", feature: "The Android app works and matches the new look" },
+  });
+  const status = makeStatus({
+    work: [
+      {
+        workId: "w-android",
+        project: P,
+        lane: "core",
+        state: "parked",
+        nextAction: "The Android app works and matches the new look",
+        retired: { outcome: "parked", ts: new Date(NOW - 200 * 60_000).toISOString() },
+        dispatch: { attempts: [{ agentId: "and-old-err", ts: new Date(NOW - 37 * 60 * 60_000).toISOString() }, { agentId: "and-new-idle", ts: new Date(NOW - 2 * 60 * 60_000).toISOString() }] },
+      },
+    ],
+    laneBlocked: {
+      [`${P}/core`]: [
+        { id: "w3-w4-next", goal: "Waves 3 and 4", reason: "HOLD: Hub80 wrap-up hold active; start nothing new until lifted", feature: "Saved ideas" },
+      ],
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "core", members: [makeMember(oldErr, { attention: { tone: "error", reason: "old crash" } }), makeMember(newerIdle)] }])],
+  });
+  const holdItem = m.unblock.find((u) => u.title.includes("Waves 3 and 4"));
+  assert.ok(holdItem);
+  assert.equal(holdItem.kind, "paused");
+  assert.equal(holdItem.tag, "PAUSED");
+
+  const androidItem = m.unblock.find((u) => u.title === "The Android app works and matches the new look");
+  assert.ok(androidItem);
+  assert.equal(androidItem.kind, "paused");
+  assert.equal(androidItem.tag, "PAUSED");
+});

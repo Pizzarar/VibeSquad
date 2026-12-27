@@ -594,6 +594,7 @@ function classifyStoppedRow(
   row: FeatureRow,
   worksById: ReadonlyMap<string, SchedulerWork>,
   agentsById: ReadonlyMap<string, Member>,
+  allMembers: readonly Member[] = [],
 ): { kind: "waiting" | "paused" | "failed"; tag: "WAITING FOR YOU" | "PAUSED" | "FAILED"; badge: "Waiting for you" | "Paused" | "Failed" } {
   const codes = extractReasonCodesForRow(row, worksById);
   if (codes.some(c => REAL_FAILURE_CODES.has(c))) {
@@ -606,17 +607,45 @@ function classifyStoppedRow(
   if (/^waiting for your ok\b/i.test(reasonText) || /needs a fresh ok\b/i.test(reasonText)) {
     return { kind: "waiting", tag: "WAITING FOR YOU", badge: "Waiting for you" };
   }
-  if (codes.some(c => PAUSED_REASON_CODES.has(c)) || row.hold) {
+  if (codes.some(c => PAUSED_REASON_CODES.has(c)) || row.hold || /^hold\s*:/i.test(clean(row.reason))) {
     return { kind: "paused", tag: "PAUSED", badge: "Paused" };
   }
   if (codes.some(c => UNKNOWN_FAILURE_CODE_RE.test(c))) {
     return { kind: "failed", tag: "FAILED", badge: "Failed" };
   }
 
-  const hasAgentError =
-    row.errors.length > 0
-    || !!row.dismissAgent
-    || row.agentIds.some(id => agentsById.get(id)?.agent.status === "error");
+  const rawLow = low(reasonText);
+  const isNoPickup = !reasonText || NO_PICKUP_REASON_RE.test(reasonText) || /^(?:paused|parked|stopped without a plain explanation yet)\.?$/i.test(rawLow);
+
+  // Only treat an agent's error (from row.errors, row.dismissAgent, or status:"error") as a current failure
+  // if no newer non-errored agent worked the row (or, on a feat: row with no-pickup reason, the same feature).
+  const agentActivityMs = (a: Member["agent"]): number => {
+    const ext = a as Member["agent"] & { lastActivityAt?: string | null };
+    return parseMsOrNull(ext.lastActivityAt ?? a.updatedAt ?? a.createdAt) ?? 0;
+  };
+  const featNameLow = row.key.startsWith("feat:") ? row.key.slice(5) : null;
+  const candidateNonErrorAgents: Member["agent"][] = [
+    ...row.agentIds.map(id => agentsById.get(id)?.agent).filter((a): a is Member["agent"] => !!a && a.status !== "error"),
+    ...(isNoPickup && featNameLow
+      ? allMembers
+          .map(m => m.agent)
+          .filter(a => a.status !== "error" && low(clean(a.labels?.feature)) === featNameLow)
+      : []),
+  ];
+  const newestNonErrorAt = Math.max(0, ...candidateNonErrorAgents.map(agentActivityMs));
+  const isCurrentErrorAgent = (id: string): boolean => {
+    const a = agentsById.get(id)?.agent;
+    if (!a) return true;
+    const errAt = agentActivityMs(a);
+    return newestNonErrorAt === 0 || errAt >= newestNonErrorAt;
+  };
+  const hasCurrentRowError = row.errors.some(e => isCurrentErrorAgent(e.id));
+  const hasCurrentDismiss = !!row.dismissAgent && isCurrentErrorAgent(row.dismissAgent.id);
+  const hasCurrentAgentError = row.agentIds.some(id => {
+    const a = agentsById.get(id)?.agent;
+    return !!a && a.status === "error" && isCurrentErrorAgent(id);
+  });
+  const hasAgentError = hasCurrentRowError || hasCurrentDismiss || hasCurrentAgentError;
   const hasWorkError = (row.workIds ?? []).some(id => {
     const w = worksById.get(low(id));
     if (!w) return false;
@@ -624,8 +653,6 @@ function classifyStoppedRow(
     const lastAttempt = w.dispatch?.attempts?.filter(Boolean).at(-1);
     return low(lastAttempt?.outcome) === "failed" || low(lastAttempt?.outcome) === "unparseable";
   });
-  const rawLow = low(reasonText);
-  const isNoPickup = !reasonText || NO_PICKUP_REASON_RE.test(reasonText) || /^(?:paused|parked|stopped without a plain explanation yet)\.?$/i.test(rawLow);
 
   if (hasAgentError || hasWorkError || (!row.stopped && !isNoPickup)) {
     return { kind: "failed", tag: "FAILED", badge: "Failed" };
@@ -1236,7 +1263,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       || (g.groupedBy === "promise" && approvedPromiseIds.has(normPromiseKey(g.key)));
     const erroredRows = rowKeys.map(rk => rowByKey.get(rk)).filter((r): r is FeatureRow => !!r && (r.state === "errored" || r.stopped));
     const hasErrored = erroredRows.length > 0;
-    const stoppedClassifications = erroredRows.map(r => classifyStoppedRow(r, worksById, agentsById));
+    const stoppedClassifications = erroredRows.map(r => classifyStoppedRow(r, worksById, agentsById, allMembers));
     const stoppedLabel = stoppedClassifications.some(c => c.kind === "failed")
       ? "Failed"
       : stoppedClassifications.some(c => c.kind === "waiting")
@@ -1470,7 +1497,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const isStalled = !disconnected && typeof rt?.frozenMs === "number" && row.state !== "errored" && !row.stopped;
     const isStoppedOrErrored = row.state === "errored" || row.stopped;
     if (isStalled || isStoppedOrErrored) {
-      const stoppedCls = isStalled ? null : classifyStoppedRow(row, worksById, agentsById);
+      const stoppedCls = isStalled ? null : classifyStoppedRow(row, worksById, agentsById, allMembers);
       const kind: FloorUnblockKind = isStalled ? "stalled" : stoppedCls!.kind;
       const tag = isStalled ? "STALLED" : stoppedCls!.tag;
       const badge = isStalled ? "Stalled" : stoppedCls!.badge;
@@ -2083,6 +2110,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     unmapped: unmappedGroup ? unmappedGroup.pieces.length : 0,
   };
 
+  // Header count always matches the deduplicated `finished` list shown directly underneath it.
+  const finishedTodayCount = finished.filter(
+    f => f.endedAt !== null && Number.isFinite(f.endedAt) && f.endedAt >= timing.todayStartEtMs && f.endedAt <= now,
+  ).length;
+
   return {
     mapTiles,
     counts,
@@ -2091,7 +2123,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     approved,
     nextUp,
     finished,
-    finishedTodayCount: timing.finishedToday,
+    finishedTodayCount,
     checkingStrip,
     readyStrip,
     tickerText,
