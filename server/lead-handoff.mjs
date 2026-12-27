@@ -1987,8 +1987,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
-  // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
-  const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
+  // idea-3109 r5 H1: an automatic/failover pick of a legacy shipped Lead model (effort-edited records skip migration) runs
+  // the current one. The stock Lead - Claude row lifts to Opus 5.6 on every handoff, including owner-marked picks.
+  const currentModel = auto || failover || isLeadUpgradeProvider(profile?.provider) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -2004,7 +2005,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
 /** 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): the model a Lead REQUEST runs for a shipped Lead profile,
  * else "". currentShippedLeadModel (legacy Codex / Gemini models), plus the stock Lead - Claude row (pack or saved, any effort)
  * still on the pack model (Opus 5.5): it runs the registry's Lead-only Opus (5.6) while that is active AND advertised,
- * else keeps its own model. Callers apply it to Lead requests only, never to an owner pick / owner pin.
+ * else keeps its own model. Callers apply it to Lead requests only (including owner-marked profile names), never to a trusted explicit model pin.
  * @param {{ name?: string, role?: string, provider?: string, model?: string, modeId?: string, thinkingOptionId?: string } | undefined} profile
  * @param {{ profilesPath?: string, caps?: string[], ignoreDiskCaps?: boolean, cappedProviders?: any, cappedProvidersPath?: string, usageList?: any[], usageProviders?: any[] }} [opts] */
 export function currentLeadModel(profile, opts = {}) {

@@ -92,7 +92,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   let ineligible = false;
   if (scopedRole && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", scopedRole, candidate.model);
-    // 12-22 owner Lead 5.6 default: for a Lead request with no owner marker / trusted pin (opts.leadDefault, set by the spawn
+    // 12-22 owner Lead 5.6 default: for a Lead request with no trusted pin (opts.leadDefault, set by the spawn
     // hook), the BUILT-IN Tier A rung (never one from stakes-ladder.json, whatever it pins) yields to the Lead role rung head
     // (Opus 5.6 while it is active and advertised, else Opus 5.5). Every other request keeps the base rung.
     if (scopedRole === "lead" && opts.leadDefault === true && rung?.model && rung === DEFAULT_STAKES_LADDER[family]?.[s]) {

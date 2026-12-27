@@ -11,7 +11,7 @@ import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { clearModelProbeCache } from "../server/providers-catalog.mjs";
@@ -165,7 +165,7 @@ async function withHook(profiles, fn, { modelModes, stakesLadder, advertised, ca
     return (await routingFixture(before, caller)({ request: req })) ?? req;
   };
   try {
-    await fn({ spawn, profilesPath });
+    await fn({ spawn, profilesPath, vsHome, cappedProvidersPath: process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH });
   } finally {
     stop();
     clearModelProbeCache();
@@ -255,10 +255,10 @@ test("hook r3 H3: a worker or Buddy naming Lead - Claude keeps the base model (O
   }
 });
 
-test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead row stays 5.5", async () => {
+test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead - Claude row lifts to 5.6", async () => {
   await withHook([...USER_PROFILES, { name: "Lead - Sonnet", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" }], async ({ spawn }) => {
     assert.equal(await tryLand(spawn({}, { profile: "Lead - Sonnet", role: "lead" })), "claude/claude-sonnet-5-5");
-    assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "lead", "vs.profile-owner": "1" })), `claude/${O55}`);
+    assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "lead", "vs.profile-owner": "1" })), `claude/${O56}`);
   });
 });
 
@@ -356,10 +356,10 @@ test("r1 H1c: a Buddy request naming the pack Lead - Claude row stays Opus 5.5",
   });
 });
 
-test("r1 H2: Tier A Lead keeps Opus 5.5 when owner-marked (saved row) or under a trusted owner override", async () => {
+test("r1 H2: Tier A Lead lifts to Opus 5.6 when owner-marked (profile name only), keeps 5.5 under a trusted owner override", async () => {
   await withHook(USER_PROFILES, async ({ spawn }) => {
     for (const [cn, caller] of Object.entries(CALLERS)) {
-      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security", "vs.profile-owner": "1" }), undefined, caller)), `claude/${O55}`, `owner-marked ${cn}`);
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security", "vs.profile-owner": "1" }), undefined, caller)), `claude/${O56}`, `owner-marked ${cn}`);
     }
     const override = lead({ stakes: "tierA-security", "vs.route-override": `provider=claude model=${O55}` });
     assert.equal(await tryLand(spawn({}, override, undefined, CALLERS.owner)), `claude/${O55}`, "trusted owner override");
@@ -560,4 +560,175 @@ test("r3 M1: 5.6 off respects last reserved Claude slot (94% + 1 lease >= 95% ->
   } finally {
     prevSoft === undefined ? delete process.env.VS_QUOTA_SOFT_PCT : (process.env.VS_QUOTA_SOFT_PCT = prevSoft);
   }
+});
+
+// ---- idea-3947: handoffs start on Opus 5.6 even when the row/profile carries vs.profile-owner ----
+async function withHandoffHost(profiles, fn, hookOpts = {}) {
+  resetLeadHandoffState();
+  await withHook(profiles, async ({ spawn, profilesPath, vsHome, cappedProvidersPath }) => {
+    const dir = join(vsHome, "..");
+    mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+    const agents = new Map();
+    const mk = (id, role, over = {}) => {
+      const { labels: overLabels, ...rest } = over;
+      const a = {
+        id,
+        title: role === "lead" ? `★ ${id}` : id,
+        provider: "claude",
+        model: O55,
+        modeId: "auto",
+        cwd: HOOK_CWD,
+        status: "idle",
+        createdAt: "2026-12-22T00:00:00.000Z",
+        ...rest,
+        labels: { team: "vibesquad", lane: "vibesquad", role, ...(role === "lead" ? { ord: "3", profile: "Lead - Claude" } : {}), ...overLabels },
+      };
+      agents.set(id, a);
+      return a;
+    };
+    mk("buddy", "brainstorm");
+    let seq = 0;
+    const records = [];
+    const backend = {
+      async fetchAgents() { return { entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } }; },
+      async fetchAgent(id) { return { agent: agents.get(id) ?? null }; },
+      async updateAgent(id, { name, labels }) {
+        const a = agents.get(id);
+        if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
+      },
+      async sendAgentPrompt() {},
+      async deleteHeartbeat() {},
+      async createAgent(req) {
+        const { labels, prompt: _p, ...rest } = req;
+        const out = await spawn(rest.config, labels, req.env, { kind: "agent", role: "brainstorm", team: "vibesquad", lane: "vibesquad" });
+        const id = `succ-${++seq}`;
+        const a = {
+          id,
+          title: out.config.title ?? id,
+          provider: out.config.provider,
+          model: out.config.model,
+          modeId: out.config.modeId,
+          cwd: out.config.cwd ?? HOOK_CWD,
+          status: "running",
+          createdAt: new Date().toISOString(),
+          labels: { ...(out.labels ?? labels) },
+        };
+        agents.set(id, a);
+        records.push({ req, out, agent: a });
+        return a;
+      },
+    };
+    const handoff = (agentId, extra = {}) => performLeadHandoffHttp(
+      { agentId, trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true, ...extra },
+      dir,
+      { baseHome: vsHome },
+    );
+    await fn({ spawn, mk, agents, records, handoff, profilesPath, cappedProvidersPath });
+  }, hookOpts);
+}
+
+test("idea-3947 A: owner picked 5.6, capped handoff to GPT, handoff back -> 5.6", async () => {
+  const cappedProviders = {};
+  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff, cappedProvidersPath }) => {
+    mk("lead-1", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-owner": "1" } });
+    // Cap Claude -> handoff fails over to GPT (Codex), recording vs.failover-from: Lead - Claude.
+    cappedProviders.claude = { reason: "test cap" };
+    writeFileSync(cappedProvidersPath, JSON.stringify({ claude: { reason: "test cap" } }));
+    const toGpt = await handoff("lead-1");
+    const rec1 = records.at(-1);
+    assert.ok(toGpt.successorId, "toGpt.successorId");
+    assert.equal(rec1.req.config.provider, "codex", "capped handoff request provider");
+    assert.equal(rec1.out.config.provider, "codex", "capped handoff hook provider");
+    assert.equal(rec1.agent.labels["vs.failover-from"], "Lead - Claude");
+    // Lift cap -> handoff back returns to Lead - Claude on Opus 5.6.
+    delete cappedProviders.claude;
+    writeFileSync(cappedProvidersPath, JSON.stringify({}));
+    const back = await handoff(toGpt.successorId);
+    assert.equal(records.length, 2, "handoff back spawned a second successor");
+    assert.ok(back.successorId, "back.successorId");
+    const rec2 = records.at(-1);
+    assert.equal(`${rec2.req.config.provider}/${rec2.req.config.model}`, `claude/${O56}`, "handoff back request");
+    assert.equal(`${rec2.out.config.provider}/${rec2.out.config.model}`, `claude/${O56}`, "handoff back hook");
+  }, { cappedProviders });
+});
+
+test("idea-3947 B: automatic lead, then handoff naming 'lead' and one naming 'Lead - Claude' with owner mark -> 5.6", async () => {
+  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff }) => {
+    mk("lead-auto", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-auto": "1" } });
+    const rRole = await handoff("lead-auto", { profile: "lead" });
+    assert.ok(rRole.successorId, "rRole.successorId");
+    const recRole = records.at(-1);
+    assert.equal(`${recRole.req.config.provider}/${recRole.req.config.model}`, `claude/${O56}`, "handoff naming lead request");
+    assert.equal(`${recRole.out.config.provider}/${recRole.out.config.model}`, `claude/${O56}`, "handoff naming lead hook");
+    const rNamed = await handoff(rRole.successorId, { profile: "Lead - Claude" });
+    assert.equal(records.length, 2, "named handoff spawned a second successor");
+    assert.ok(rNamed.successorId, "rNamed.successorId");
+    const recNamed = records.at(-1);
+    assert.equal(recNamed.req.labels["vs.profile-owner"], "1", "named Lead - Claude carries owner mark");
+    assert.equal(`${recNamed.req.config.provider}/${recNamed.req.config.model}`, `claude/${O56}`, "handoff naming Lead - Claude request");
+    assert.equal(`${recNamed.out.config.provider}/${recNamed.out.config.model}`, `claude/${O56}`, "handoff naming Lead - Claude hook");
+  });
+});
+
+test("idea-3947 C: two handoffs in a row stay on 5.6", async () => {
+  await withHandoffHost(USER_PROFILES, async ({ mk, records, handoff }) => {
+    mk("lead-1", "lead", { model: O56, labels: { profile: "Lead - Claude", "vs.profile-owner": "1" } });
+    const r1 = await handoff("lead-1");
+    assert.ok(r1.successorId, "r1.successorId");
+    const rec1 = records.at(-1);
+    assert.equal(`${rec1.req.config.provider}/${rec1.req.config.model}`, `claude/${O56}`, "first handoff request");
+    assert.equal(`${rec1.out.config.provider}/${rec1.out.config.model}`, `claude/${O56}`, "first handoff hook");
+    assert.equal(rec1.req.labels["vs.profile-owner"], "1");
+    const r2 = await handoff(r1.successorId);
+    assert.equal(records.length, 2, "second handoff spawned a second successor");
+    assert.ok(r2.successorId, "r2.successorId");
+    const rec2 = records.at(-1);
+    assert.equal(`${rec2.req.config.provider}/${rec2.req.config.model}`, `claude/${O56}`, "second handoff request");
+    assert.equal(`${rec2.out.config.provider}/${rec2.out.config.model}`, `claude/${O56}`, "second handoff hook");
+  });
+});
+
+test("idea-3947 D: owner launch with explicit Opus 5.5 model still launches on 5.5", async () => {
+  await withHook(USER_PROFILES, async ({ spawn }) => {
+    // Route override on Lead - Claude (normal and tierA-security) and role route 'lead'.
+    for (const profile of ["Lead - Claude", "lead"]) {
+      for (const stakes of ["normal", "tierA-security"]) {
+        const out = await spawn({}, { profile, role: "lead", stakes, "vs.route-override": `provider=claude model=${O55}` }, undefined, CALLERS.owner);
+        assert.equal(landedOn(out), `claude/${O55}`, `owner override ${profile} ${stakes}`);
+      }
+    }
+  });
+});
+
+test("idea-3947 E: owner-marked Lead - Sonnet, custom profile, and legacy Codex/Gemini rows resolve the same as on master", async () => {
+  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
+  const legacyCodex = { name: "Lead - Codex", role: "lead", provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high" };
+  const legacyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-4-hydrogen-medium", modeId: "accept-edits", thinkingOptionId: "high" };
+  const profiles = [
+    ...USER_PROFILES.filter((p) => !["Lead - Codex", "Lead - Gemini"].includes(p.name)),
+    SONNET_LEAD,
+    customClaude,
+    legacyCodex,
+    legacyGemini,
+  ];
+  await withHandoffHost(profiles, async ({ mk, records, handoff, spawn }) => {
+    const cases = [
+      // [profile, provider, handoffRequestModel, hookModel] — legacy Lead - Gemini stays hydrogen in handoff request,
+      // and matches master's leadHydrogenGuard -> neon through the hook.
+      ["Lead - Sonnet", "claude", "claude-sonnet-5-5", "claude-sonnet-5-5"],
+      ["Lead - Custom", "claude", O55, O55],
+      ["Lead - Codex", "codex", "gpt-6.3-astra", "gpt-6.3-astra"],
+      ["Lead - Gemini", "antigravity-cli", "gemini-4-hydrogen-medium", "gemini-4-neon"],
+    ];
+    for (const [profileName, provider, reqModel, hookModel] of cases) {
+      const id = `old-${profileName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      mk(id, "lead", { provider, model: reqModel, labels: { profile: profileName, "vs.profile-owner": "1" } });
+      await handoff(id);
+      const rec = records.at(-1);
+      assert.equal(`${rec.req.config.provider}/${rec.req.config.model}`, `${provider}/${reqModel}`, `${profileName} handoff request`);
+      assert.equal(`${rec.out.config.provider}/${rec.out.config.model}`, `${provider}/${hookModel}`, `${profileName} handoff hook`);
+      const direct = await spawn({ provider }, { profile: profileName, role: "lead", "vs.profile-owner": "1" }, undefined, CALLERS.owner);
+      assert.equal(landedOn(direct), `${provider}/${hookModel}`, `${profileName} direct hook`);
+    }
+  });
 });
