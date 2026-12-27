@@ -458,16 +458,17 @@ describe("remote --gui flow", () => {
     assert.equal(h.metrics[0], "remote: host=winbox mode=gui outcome=cleanup-failed");
   });
 
-  test("signal while the window is up: the handler deletes the task once and exits 143", async () => {
+  test("signal while the window is up: the handler deletes the task once, emits interrupted once, and exits 143", async () => {
     let h;
     h = harness({ onStep: (s) => { if (s === "wait") h.signal("SIGTERM"); } });
     await runRemote(gui("--", "notepad.exe"), h.deps);
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(h.exits, [143]);
     assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
   });
 
-  test("signal while the finally-path cleanup ssh is in flight: exit waits for the same delete", async () => {
+  test("signal while the finally-path cleanup ssh is in flight: exit waits for the same delete and emits interrupted once", async () => {
     const order = [];
     let h;
     let fired = false;
@@ -485,15 +486,22 @@ describe("remote --gui flow", () => {
       if (bin !== "scp" && decodeStep(args).step === "cleanup") c.on("close", () => order.push("deleted"));
       return c;
     };
+    h.deps.logMetric = async (m) => {
+      await new Promise((r) => setTimeout(r, 10));
+      h.metrics.push(m);
+      order.push(`metric:${m}`);
+    };
     h.deps.guiDeps.exitFn = (c) => { order.push(`exit ${c}`); h.exits.push(c); };
     const code = await runRemote(gui("--", "notepad.exe"), h.deps);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 40));
     assert.equal(code, 0);
-    assert.deepEqual(order, ["deleted", "exit 143"]);
+    assert.equal(order.at(-1), "exit 143");
+    assert.deepEqual(new Set(order), new Set(["deleted", "metric:remote: host=winbox mode=gui outcome=interrupted", "exit 143"]));
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
     assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
   });
 
-  test("signal while waiting for the owner: card cancelled, staged folder removed, exit 130, nothing run", async () => {
+  test("signal while waiting for the owner: card cancelled, staged folder removed, exit 130, emits interrupted once, nothing run", async () => {
     let h;
     let n = 0;
     h = harness({ pollStatuses: ["pending"] });
@@ -507,6 +515,7 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.exits, [130]);
     assert.equal(h.posts.filter((p) => p.action === "cancel").length, 1);
     assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
   });
 
   test("8100 cap: an oversized program line is refused before ssh or a card", async () => {

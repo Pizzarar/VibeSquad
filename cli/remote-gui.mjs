@@ -327,13 +327,30 @@ export async function runRemoteGui(
     exitFn = (code) => process.exit(code),
   } = {},
 ) {
+  const dryRun = Boolean(opts.guiDryRun);
+  const mode = dryRun ? "gui-dry" : "gui";
+  let metricHost = "unknown";
+  let metricPromise = null;
+  const emitMetricOnce = (outcome) => {
+    if (metricPromise) return metricPromise;
+    const line = formatGuiMetricLine({ host: metricHost, mode, outcome });
+    metricPromise = (async () => {
+      if (typeof logMetric !== "function") return;
+      try {
+        await logMetric(line);
+      } catch {
+        // best-effort telemetry
+      }
+    })();
+    return metricPromise;
+  };
   const argv = Array.isArray(opts.argv) ? opts.argv.map(String) : [];
   if (!argv.length || !argv[0].trim()) {
     stderr.write("vs remote --gui: missing <program> after --\n");
     return 1;
   }
-  const dryRun = Boolean(opts.guiDryRun);
   const hostCfg = resolveHost(opts.host, { env, configPath });
+  metricHost = hostCfg.name;
   const agentId = String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
   const timeoutSec = Number(opts.timeoutSec);
   const screenshotSec = Number(opts.screenshotSec || 0);
@@ -485,6 +502,8 @@ export async function runRemoteGui(
   const disposeSignals = registerSignals((sig) => {
     if (state.aborted) return;
     state.aborted = true;
+    state.outcome = "interrupted";
+    const metricDone = emitMetricOnce("interrupted");
     const code = sig === "SIGINT" ? 130 : 143;
     (async () => {
       try {
@@ -493,6 +512,7 @@ export async function runRemoteGui(
         await removeStagedDir();
       } finally {
         releaseSlot();
+        await metricDone;
         exitFn(code);
       }
     })();
@@ -581,6 +601,7 @@ export async function runRemoteGui(
         }
         if (CLOSED.has(status)) break;
       }
+      if (state.aborted) return 130;
       if (status !== "approved") {
         state.outcome = "refused";
         await cancelCard();
@@ -727,24 +748,22 @@ export async function runRemoteGui(
 
   let code = 1;
   let unstageOk = true;
+  let threw = false;
   try {
     code = await body();
+  } catch (e) {
+    threw = true;
+    throw e;
   } finally {
     disposeSignals();
     await cancelCard();
     unstageOk = await removeStagedDir();
     releaseSlot();
-  }
-  if (!cleanupOk || !unstageOk) {
-    code = EXIT_GUI_CLEANUP;
-    state.outcome = "cleanup-failed";
-  }
-  if (typeof logMetric === "function") {
-    try {
-      await logMetric(formatGuiMetricLine({ host: hostCfg.name, mode: dryRun ? "gui-dry" : "gui", outcome: state.outcome }));
-    } catch {
-      // best-effort telemetry
+    if (!cleanupOk || !unstageOk) {
+      if (!threw) code = EXIT_GUI_CLEANUP;
+      if (!state.aborted) state.outcome = "cleanup-failed";
     }
+    await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
   }
   return code;
 }
