@@ -481,9 +481,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let ctxMax = null; // { model: string | null, max: number } — live window reported for activeModel in this session
       const normModel = (m) => { const s = typeof m === 'string' ? m.trim().toLowerCase() : ''; return s || null; };
       const servingModel = () => (typeof activeModel === 'string' && activeModel.trim() ? activeModel.trim() : null);
+      const sameModelAsActive = (m) => normModel(m) === normModel(servingModel());
+      const holdUsage = (u) => ({ used: u.used, size: u.size, model: servingModel() });
       const resetCtxState = () => {
         ctxMax = null;
         ctxNow = 0;
+        compactHeld = null;
+        postCompactHeld = null;
         if (sessionReady) ctxPrev = null;
       };
       const setActiveModel = (next) => {
@@ -616,9 +620,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   // agy emits the LLM call's real usage_update right before tool_call (0-25ms) when there is no preceding thought/output.
                   const held = postCompactHeld;
                   postCompactHeld = null;
-                  postCompact = false;
-                  ctxNow = held.used;
-                  emit('usage', readingFields(held.used, held.size));
+                  if (sameModelAsActive(held.model)) {
+                    postCompact = false;
+                    ctxNow = held.used;
+                    emit('usage', readingFields(held.used, held.size));
+                  }
                 }
               }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
@@ -630,7 +636,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'usage_update': {
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
               let heldUsage = false;
-              if (Number.isFinite(u.used) && compacting) { compactHeld = u; heldUsage = true; }
+              if (Number.isFinite(u.used) && compacting) { compactHeld = holdUsage(u); heldUsage = true; }
               else if (Number.isFinite(u.used) && postCompact && !turnHasModelOutput) {
                 if (postCompactHeld) {
                   // Second usage_update in the same post-compact turn (stale pre-call reading followed by real LLM-call reading
@@ -640,7 +646,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   ctxNow = u.used;
                   emit('usage', readingFields(u.used, u.size));
                 } else {
-                  postCompactHeld = u;
+                  postCompactHeld = holdUsage(u);
                   heldUsage = true;
                 }
               } else if (Number.isFinite(u.used)) {
@@ -1145,12 +1151,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
           } else {
             const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
+            const heldCompact = compactHeld;
+            compactHeld = null;
             const heldPostCompact = postCompactHeld;
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
-            if (compactHeld) { ctxNow = compactHeld.used; emit('usage', readingFields(compactHeld.used, compactHeld.size)); } // an ordinary turn after all
-            else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
+            if (heldCompact && sameModelAsActive(heldCompact.model)) { ctxNow = heldCompact.used; emit('usage', readingFields(heldCompact.used, heldCompact.size)); } // an ordinary turn after all
+            else if (heldPostCompact && sameModelAsActive(heldPostCompact.model) && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
               // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
               postCompact = false;
               ctxNow = heldPostCompact.used;

@@ -1138,3 +1138,185 @@ test("Bug894 M2: ACP unmeasured turn leaves ctxPrev baseline untouched for delta
     await tick(20);
   }
 });
+
+test("Bug898 H1: ACP model switch drops buffered usage instead of relabeling it with the new model", async () => {
+  // Case 1: compactHeld buffered under Neon (90,000 / 100,000), switched mid-turn to Carbon, turn ends without compacting.
+  {
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-h1-compact-held",
+                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
+            child.push({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-h1-compact-held",
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+                },
+              },
+            });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "/compact");
+    await tick(80);
+
+    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const usages = logEvents.filter((e) => e.type === "usage");
+    assert.equal(usages.length, 0, "pre-switch Neon compactHeld reading must be dropped on switch to Carbon");
+    assert.equal(runner.status(id).usage?.contextTokens ?? undefined, undefined);
+    runner.shutdown?.();
+    await tick(20);
+  }
+
+  // Case 2: compactHeld buffered under Neon, switched mid-turn to Carbon, then Carbon reports its own reading.
+  {
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-h1-compact-held-replace",
+                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held-replace", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
+            child.push({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-h1-compact-held-replace",
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+                },
+              },
+            });
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-compact-held-replace", update: { sessionUpdate: "usage_update", used: 20_000, size: 200_000 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "/compact");
+    await tick(80);
+
+    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const usages = logEvents.filter((e) => e.type === "usage");
+    assert.ok(usages.length >= 1, "Carbon compactHeld reading is emitted");
+    assert.ok(usages.every((e) => e.model === "gemini-4-carbon" && e.contextTokens === 20_000 && e.contextMax === 200_000));
+    runner.shutdown?.();
+    await tick(20);
+  }
+
+  // Case 3: postCompactHeld buffered under Neon (90,000 / 100,000), switched mid-turn to Carbon, followed by tool_call and end_turn.
+  {
+    let promptTurn = 0;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-h1-post-compact-held",
+                configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 1_000, outputTokens: 200 } } });
+            } else {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-post-compact-held", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
+              child.push({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "acp-h1-post-compact-held",
+                  update: {
+                    sessionUpdate: "config_option_update",
+                    configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+                  },
+                },
+              });
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-h1-post-compact-held", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", kind: "read", title: "read" } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "/compact");
+    await tick(80);
+    runner.send(id, "after compact");
+    await tick(80);
+
+    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(logEvents.filter((e) => e.type === "usage" && e.model === "gemini-4-carbon" && e.contextTokens === 90_000).length, 0);
+    assert.equal(logEvents.filter((e) => e.type === "usage" && e.contextMax === 100_000).length, 0);
+    runner.shutdown?.();
+    await tick(20);
+  }
+});
