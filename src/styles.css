@@ -8497,9 +8497,9 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .phone-actions { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; min-width: 0; }
 .phone-actions > * { flex: 0 0 auto; min-width: 0; }
 .phone-actions-empty { padding: 24px; text-align: center; }
-.phone-actions .boring-decision-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+.phone-actions .boring-decision-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: break-word; }
 .phone-actions .boring-decision-ask { font-weight: 650; }
-.phone-actions .boring-owner-action { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.phone-actions .boring-owner-action { display: grid; gap: 8px; min-width: 0; overflow-wrap: break-word; }
 .phone-actions button { min-height: 44px; }
 .phone-actions .boring-decision-choices { display: flex; flex-wrap: wrap; gap: 8px; }
 .phone-actions .boring-decision-choices > button { flex: 1 1 8rem; }

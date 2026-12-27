@@ -1037,6 +1037,60 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   assert.equal(receipt.id, "grant");
 });
 
+test("a promise waiver can be limited to listed branches (idea-2829)", async (t) => {
+  hs.slots = [];
+  t.after(() => { hs.slots = []; });
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    posts.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ id: "grant", expires: 12345 }) };
+  });
+  const views = [{ team: { id: "alpha", name: "Alpha", lanes: [{ id: "desk" }] } }];
+  const grants = [];
+  const render = () => { hs.i = 0; return NewWaiver({ views, grants, onGranted() {}, disabled: false }); };
+  const button = name => walk(render(), n => n.type === "button" && n.props.children === name)[0].props;
+  const fields = name => walk(render(), n => n.type === "label" && n.props.children[0] === name);
+  const change = (name, value) => fields(name)[0].props.children[1].props.onChange({ target: { value } });
+  const listed = "Only these branches (optional)";
+  button("New waiver").onClick();
+  assert.equal(fields(listed).length, 0, "only a promise takes a branch list");
+  change("Team", "alpha");
+  change("Lane", "desk");
+  change("Scope", "promise");
+  change("Promise reference", "proposal:oak");
+  change("Reason (required)", "Families capped");
+  change(listed, " a, b\tb,,feature/c a ");
+  button("Review waiver").onClick();
+  const preview = walk(render(), n => !!n.props?.preview)[0];
+  assert.match(JSON.stringify(preview.type(preview.props)), /Promise · proposal:oak · only branches a, b, feature\/c/);
+
+  // The same list in another order is the same grant; the open promise grant and a shorter list are not.
+  const active = { team: "alpha", lane: "desk", scope: "promise", promiseRef: "proposal:oak" };
+  grants.push(active, { ...active, branches: ["a", "b"] });
+  assert.equal(button("Confirm waiver").disabled, false);
+  grants.push({ ...active, branches: ["feature/c", "b", "a"] });
+  assert.equal(button("Confirm waiver").disabled, true);
+  grants.length = 0;
+  await button("Confirm waiver").onClick();
+  assert.deepEqual(posts[0].branches, ["a", "b", "feature/c"]);
+
+  button("Edit").onClick();
+  change(listed, " , ");
+  button("Review waiver").onClick();
+  await button("Confirm waiver").onClick();
+  assert.equal("branches" in posts[1], false, "a blank list stays an open promise grant");
+  button("Edit").onClick();
+  change(listed, "a");
+  change("Scope", "lane");
+  button("Review waiver").onClick();
+  await button("Confirm waiver").onClick();
+  assert.equal("branches" in posts[2], false, "another scope never sends the hidden list");
+  button("Cancel").onClick();
+  button("New waiver").onClick();
+  change("Scope", "promise");
+  assert.equal(fields(listed)[0].props.children[1].props.value, "");
+});
+
 test("listed promises keep their branches and remaining uses with Eastern expiry", () => {
   const grant = { scope: "promise", promiseRef: "proposal:oak", branches: ["a", "b"], usesLeft: 2, maxUses: 3,
     status: "pending", expires: Date.parse("2026-12-25T13:00:00Z") };
@@ -1134,6 +1188,48 @@ test("pending cards take priority until expiry is within an hour, opening and de
   assert.match(JSON.stringify(render()), /Could not verify revocation/);
   assert.equal(walk(render(), n => n.type === "li").length, 1);
   assert.equal(button("Revoke").disabled, false);
+});
+
+test("a decisions poll reloads waivers without locking Revoke, and a stale list cannot bring a revoked row back (idea-2830)", async t => {
+  hs.slots = [];
+  resetDecisionStoreForTest();
+  t.after(() => { hs.slots = []; resetDecisionStoreForTest(); });
+  const grant = { id: "w", team: "a", lane: "l", branch: "b", expires: Date.now() + 7200000 };
+  const reads = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [] }) };
+    if (opts?.method === "DELETE") return { ok: true };
+    return new Promise(resolve => reads.push(() => resolve({ ok: true, json: async () => ({ grants: [grant] }) })));
+  });
+  const availability = [];
+  const render = () => {
+    hs.i = 0;
+    return ReviewWaivers({ views: [], hasPending: false, revokeOnly: true, result: null, onWaiversChanged() {}, onAvailability: value => availability.push(value) });
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const button = label => walk(render(), n => n.type === "button" && n.props.children === label)[0]?.props;
+  render();
+  reads.shift()();
+  await settle();
+  assert.equal(button("Revoke").disabled, false);
+
+  await refreshDecisions();
+  render();
+  assert.equal(reads.length, 1, "the poll reloads the list");
+  assert.equal(button("Revoke").disabled, false);
+  assert.doesNotMatch(JSON.stringify(render()), /Loading review waivers/);
+  button("Revoke").onClick({ currentTarget: {} });
+  assert.equal(button("Confirm revoke").disabled, false);
+  await button("Confirm revoke").onClick();
+  reads.shift()(); // read before the revoke, answered after it
+  await settle();
+  assert.equal(walk(render(), n => n.type === "li").length, 0);
+  assert.match(JSON.stringify(render()), /Waiver revoked\./, "the last revoke stays confirmed on the phone");
+  assert.equal(walk(render(), n => n.type === "details")[0].props.open, true);
+  assert.equal(availability.at(-1), true, "the phone keeps its Decide tab while the receipt shows");
+  button("Close").onClick();
+  assert.equal(render(), null);
+  assert.equal(availability.at(-1), false);
 });
 
 // idea-3424 R8: one rule for "All clear" (decisionEmptyState); every surface reads it.

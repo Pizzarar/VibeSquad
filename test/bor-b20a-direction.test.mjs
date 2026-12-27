@@ -193,6 +193,8 @@ for (const theme of ["dark", "light"]) {
               await page.keyboard.press("Tab");
               assert.equal(await menu.evaluate(el => document.activeElement === el), true);
             }
+            // idea-2659: the freeze reads "ET" like the hold, never EST/EDT.
+            assert.equal(await menu.locator("time").textContent(), "Dec 14, 2026, 9:00 PM ET");
             const box = await menu.boundingBox();
             assert.ok(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height);
             assert.equal(await menu.evaluate(el => document.elementFromPoint(el.getBoundingClientRect().x + 4, el.getBoundingClientRect().y + 4) === el), true);

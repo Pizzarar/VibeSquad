@@ -185,6 +185,32 @@ test("explicit replies in the current chat resolve predecessor offers", () => {
   }
 });
 
+test("a plain reply answers nothing by itself, but keeps a dismissed offer closed (idea-3535)", () => {
+  const agentId = "rn-overlord";
+  const entries = [
+    { timestamp: "2026-12-20T14:31:00.000Z", item: { type: "assistant_message", text: FENCE("summary: Name it?\nkind: answer") } },
+    { item: { type: "user_message", text: "Call it Oak" } },
+  ];
+  const [open] = chatDecisionStates(agentId, entries);
+  assert.equal(open.answered, false);
+  assert.equal(decisionFromEntries(agentId, entries)?.id, open.id);
+  const dismissed = (id, sourceRef) => id === open.id && sourceRef === open.sourceRef;
+  assert.equal(chatDecisionStates(agentId, entries, dismissed)[0].answered, true);
+  assert.equal(decisionFromEntries(agentId, entries, dismissed), null);
+});
+
+test("a reply in another chat does not answer this chat's offer, even with its sourceRef (idea-3535)", () => {
+  const agentId = "rn-overlord";
+  const timestamp = "2026-12-20T14:31:00.000Z";
+  const offer = { timestamp, item: { type: "assistant_message", text: FENCE("summary: Name it?\nkind: answer") } };
+  const item = { type: "user_message", text: encodeChatTransfer("Call it Oak", messageSourceRef(agentId, { timestamp })) };
+  const elsewhere = [offer, { sourceAgentId: "rn-other", item }];
+  assert.equal(chatDecisionStates(agentId, elsewhere)[0].answered, false);
+  assert.ok(decisionFromEntries(agentId, elsewhere));
+  assert.equal(chatDecisionStates(agentId, [offer, { item }])[0].answered, true);
+  assert.equal(decisionFromEntries(agentId, [offer, { item }]), null);
+});
+
 test("Needs-you correlates chat offers with Decision Desk IDs and message refs", () => {
   const offer = { id: "decision:*:-:abc", sourceRef: "message:rn-overlord/2026-12-20T14:31:00.000Z" };
   assert.ok(matchesChatDecision({ id: offer.id }, offer));

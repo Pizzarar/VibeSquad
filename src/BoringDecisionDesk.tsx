@@ -2068,6 +2068,11 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
 
 const WAIVER_API = "/__vibesquad/runner/review-waiver";
 
+/** Branch names cannot hold commas or spaces, so either one separates a list. Repeats are dropped. */
+const branchList = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+const sameBranches = (a: readonly string[] = [], b: readonly string[] = []) =>
+  a.length === b.length && a.every(name => b.includes(name));
+
 // Existing action cards are immutable. Owner-authored grants use the same
 // owner-only runner resource as list/revoke, with a frozen review step.
 function NewWaiver({ views, grants, onGranted, disabled }: {
@@ -2079,6 +2084,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   const [scope, setScope] = useState<WaiverScope>("branch");
   const [branch, setBranch] = useState("");
   const [promiseRef, setPromiseRef] = useState("");
+  const [branchText, setBranchText] = useState("");
   const [reason, setReason] = useState("");
   const [hours, setHours] = useState(24);
   const capTouched = useRef(false);
@@ -2094,6 +2100,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
     setScope("branch");
     setBranch("");
     setPromiseRef("");
+    setBranchText("");
     setReason("");
     setHours(24);
     setMaxUses(1);
@@ -2103,10 +2110,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
     setEditing(false);
   };
   const lanes = views.find(v => v.team.id === team)?.team.lanes ?? [];
+  const branches = scope === "promise" ? branchList(branchText) : [];
   const valid = lanes.some(l => l.id === lane) && reason.trim() &&
     (scope === "branch" ? branch.trim() : scope === "promise" ? /^proposal:[\w.-]+$/.test(promiseRef.trim()) : true);
   const existingGrants = review ? grants.filter(g => g.team === review.team && g.lane === review.lane &&
-    g.promiseRef === review.promiseRef && g.branch === review.branch) : [];
+    g.promiseRef === review.promiseRef && g.branch === review.branch && sameBranches(g.branches, review.branches)) : [];
   const grant = () => runExclusive(lock, async () => {
     if (!review || existingGrants.length || disabled) return;
     setBusy(true);
@@ -2157,8 +2165,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
             : scope === "promise" ? <label>Promise reference<input required placeholder="proposal:id" value={promiseRef}
                 onChange={e => setPromiseRef(e.target.value)} /></label>
             : null}
+          {scope === "promise" && <label>Only these branches (optional)<input placeholder="branch-a, branch-b" value={branchText}
+            onChange={e => setBranchText(e.target.value)} /></label>}
           {scope !== "branch" && <span>{waiverScope({ team, lane: lane || "selected lane", reason, scope,
-            promiseRef: scope === "promise" ? promiseRef.trim() || "proposal:id" : undefined }, views)}</span>}
+            promiseRef: scope === "promise" ? promiseRef.trim() || "proposal:id" : undefined,
+            ...(branches.length && { branches }) }, views)}</span>}
           <label>Expiry<select value={hours} onChange={e => setHours(Number(e.target.value))}>
             <option value={1}>1 hour</option><option value={24}>24 hours</option>
             <option value={72}>3 days</option><option value={168}>7 days</option>
@@ -2178,7 +2189,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
             onClick={() => { setError(""); setReview(null); }}>Edit</button>
         </> : <button type="button" className="boring-decision-choice" disabled={disabled || !valid}
           onClick={() => setReview({ team, lane, scope, reason: reason.trim(), maxUses, expiresInMs: hours * 3_600_000,
-            ...(scope === "branch" ? { branch: branch.trim() } : scope === "promise" ? { promiseRef: promiseRef.trim() } : {}),
+            ...(scope === "branch" ? { branch: branch.trim() } : scope === "promise" ? { promiseRef: promiseRef.trim(), ...(branches.length && { branches }) } : {}),
           })}>Review waiver</button>}
         <button type="button" className="boring-decision-dismiss" disabled={busy}
           onClick={cancel}>Cancel</button>
@@ -2204,6 +2215,9 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const revokeLock = useRef(false);
+  const revokes = useRef(0);
+  // What the last visible load was for. A decisions poll changes neither, so it reloads without locking the buttons.
+  const shownLoad = useRef<{ result: WaiverResult | null; revision: number } | null>(null);
   const summaryRef = useRef<HTMLElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const revokeRef = useRef<HTMLButtonElement | null>(null);
@@ -2218,20 +2232,24 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
 
   useEffect(() => {
     let live = true;
-    setLoading(true);
+    const revokesAtStart = revokes.current;
+    // A list read before a revoke finished may still hold the revoked row, so drop it.
+    const current = () => live && revokesAtStart === revokes.current;
+    if (shownLoad.current?.result !== result || shownLoad.current.revision !== revision) setLoading(true);
+    shownLoad.current = { result, revision };
     void (async () => {
       try {
         const res = await fetch(WAIVER_API);
         if (!res.ok) throw new Error("Waiver list unavailable");
         const data: { grants: WaiverGrant[] } = await res.json();
         if (!Array.isArray(data.grants)) throw new Error("Invalid waiver list");
-        if (live) {
+        if (current()) {
           setError("");
           setGrants(data.grants);
           setConfirmId(id => data.grants.some(g => g.id === id) ? id : null);
         }
       } catch {
-        if (live) {
+        if (current()) {
           setGrants([]);
           setConfirmId(null);
           setError(plain ? "Could not load your review skips. Try Refresh." : "Could not load review waivers. Try refreshing.");
@@ -2245,10 +2263,12 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
 
   const soonest = Math.min(...grants.map(grant => grant.expires));
   const urgent = soonest <= Date.now() + 3_600_000;
-  const expanded = open ?? (!!error || urgent || (!hasPending && grants.length > 0));
+  // Phone: after the last revoke the panel stays to confirm it, until the owner closes it.
+  const receipt = !!revokeOnly && !grants.length && !error && !!status;
+  const expanded = open ?? (!!error || !!status || urgent || (!hasPending && grants.length > 0));
   useEffect(() => {
-    onAvailability?.(grants.length > 0 || !!error);
-  }, [onAvailability, grants.length, error]);
+    onAvailability?.(grants.length > 0 || !!error || receipt);
+  }, [onAvailability, grants.length, error, receipt]);
 
   useEffect(() => {
     if (!Number.isFinite(soonest) || soonest <= Date.now()) return;
@@ -2273,6 +2293,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
         method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }),
       });
       if (!res.ok) throw new Error("Waiver revoke failed");
+      revokes.current++;
       setGrants((rows) => rows.filter((row) => row.id !== id));
       setStatus(plain ? "Taken back. That work needs its check again." : "Waiver revoked.");
       onWaiversChanged();
@@ -2285,7 +2306,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
     }
   });
 
-  if (revokeOnly && !grants.length && !error) return null;
+  if (revokeOnly && !grants.length && !error && !receipt) return null;
   return (
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
       {result && !revokeOnly && !hideResult && (
@@ -2355,10 +2376,13 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
             </ul>
           )}
           <div className="boring-decision-choices">
-            <button type="button" className="boring-decision-choice" disabled={loading || Boolean(confirmId)} onClick={() => {
+            {receipt ? <button type="button" className="boring-decision-dismiss" onClick={() => {
+              setStatus("");
+              refocusAfterClose([() => visibleEl('[role="tab"][aria-selected="true"]')]);
+            }}>Close</button> : <button type="button" className="boring-decision-choice" disabled={loading || Boolean(confirmId)} onClick={() => {
               setStatus("");
               refresh((value) => value + 1);
-            }}>{plain ? "Refresh" : "Refresh waivers"}</button>
+            }}>{plain ? "Refresh" : "Refresh waivers"}</button>}
           </div>
         </div>
       </details>
