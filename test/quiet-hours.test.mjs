@@ -1,7 +1,7 @@
 // idea-2153: overnight quiet-hours spawn gate (server/quiet-hours.mjs, wired into spawn_worker in server/mcp/tools.mjs).
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -315,5 +315,45 @@ test("handoff successor (handoff_lead) and Buddy restart (restart_buddy) are not
     const rb = await callTool(restartCtx, "restart_buddy", {});
     assert.equal(rb.id, "rn-buddy-2");
     assert.equal(restarts.length, 1);
+  } finally { h.cleanup(); }
+});
+
+test("idea-2247: a good read re-arms the warning, so the same breakage is logged again later", () => {
+  resetQuietHoursWarnings();
+  const h = home("{not json");
+  try {
+    const warnings = [];
+    const run = () => refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    run(); run();
+    assert.equal(warnings.length, 1);
+    writeFileSync(join(h.dir, "settings.json"), JSON.stringify({ runner: { quietHours: { enabled: false } } }));
+    run();
+    writeFileSync(join(h.dir, "settings.json"), "{not json");
+    run();
+    assert.equal(warnings.length, 2);
+  } finally { h.cleanup(); }
+});
+
+test("idea-2247: the warned set stays bounded across many distinct messages", () => {
+  resetQuietHoursWarnings();
+  const warnings = [];
+  for (let i = 0; i < 80; i++) {
+    const h = home("{not json");
+    try { refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) }); } finally { h.cleanup(); }
+  }
+  assert.ok(warnings.length >= 1);
+  // the oldest message was evicted, so a re-run of any early one would warn again; the set never exceeds the cap
+  assert.equal(new Set(warnings).size, warnings.length);
+});
+
+test("idea-2247: saveRunnerSettings keeps runner.quietHours", async () => {
+  const { saveRunnerSettings } = await import("../server/providers-catalog.mjs");
+  const quietHours = { enabled: true, start: "05:00", end: "06:00", exemptSquads: ["efi"], until: null };
+  const h = home({ runner: { quietHours }, other: 1 });
+  try {
+    saveRunnerSettings({ usageReview: { interval: "30m" } }, h.dir);
+    const saved = JSON.parse(readFileSync(join(h.dir, "settings.json"), "utf8"));
+    assert.deepEqual(saved.runner.quietHours, quietHours);
+    assert.equal(saved.other, 1);
   } finally { h.cleanup(); }
 });

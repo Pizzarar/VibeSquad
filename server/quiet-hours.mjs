@@ -134,6 +134,7 @@ export function quietHoursSwitchedOff(processEnv = process.env) {
 }
 
 const warned = new Set();
+const WARNED_MAX = 50; // idea-2247: distinct messages can carry paths; never grow without bound
 /**
  * The refusal text for a spawn from `squad` now, or "" when allowed. `exempt` is the caller check (owner, hub, lead
  * spawn) done by the caller. An unreadable config warns once per distinct message and allows (fail open).
@@ -143,11 +144,13 @@ export function quietHoursRefusal({ squad = "", exempt = false, nowMs = Date.now
   const { config, warning } = readQuietHoursConfig({ env, ...(file ? { file } : {}) });
   if (!config) {
     if (warning && !warned.has(warning)) {
+      if (warned.size >= WARNED_MAX) warned.delete(warned.values().next().value);
       warned.add(warning);
       try { warn(warning); } catch { /* a warning never blocks a spawn */ }
     }
     return "";
   }
+  warned.clear(); // a good read ends the problem: the same breakage later is reported again (idea-2247)
   if (!quietHoursActive(config, nowMs).active) return "";
   if (config.exemptSquads.includes(String(squad ?? "").trim().toLowerCase())) return "";
   return quietHoursText(config, { squad, nowMs });

@@ -575,3 +575,39 @@ test("idea-2609: idle-lane-kick reads scheduler state once per tick across multi
   assert.deepEqual(await kick.tick(), []);
   assert.equal(reads, 2, "expected 1 fresh read on the next tick even when state.json is corrupt");
 });
+
+test("openPlanBlocks (idea-1233): a LANDED/DONE/MERGED line and a hyphenated board-open token are not open blocks", () => {
+  const md = [
+    "- M1 LANDED abc123 board-open -> raid_prep fix",
+    "- M2 DONE: was open",
+    "- M3 merged, todo cleanup",
+    "- M4 board-open -> raid_prep fix",
+    "- M5 reopen path",
+    "- M6 still open",
+    "- M7 not-started",
+  ].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block M6"]);
+});
+
+for (const [name, worker] of [
+  ["a Review spawned by the lead with no lane labels", { id: "R", labels: { role: "review", "vs.parent": "L" }, status: "running" }],
+  ["a worker from the lead's predecessor, tagged with this lane", { id: "W", labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "OLD" }, status: "running" }],
+  ["a worker whose lane is the lane's code only", { id: "W", labels: { role: "worker", lane: "bug" }, status: "running" }],
+]) {
+  test(`idea-2871: ${name} keeps the lane from going idle`, async () => {
+    const s = setup({ agents: [ag("L", "lead", "bug"), worker] });
+    await s.kick.tick();
+    s.advance(30 * MIN);
+    await s.kick.tick();
+    assert.equal(s.sent.length, 0);
+  });
+}
+
+test("idea-2871: an errored or finished worker does not hide an idle lane", async () => {
+  const done = (id, status) => ({ id, labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "L" }, status });
+  const s = setup({ agents: [ag("L", "lead", "bug"), done("W1", "error"), done("W2", "idle"), done("W3", "closed")] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});

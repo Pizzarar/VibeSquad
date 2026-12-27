@@ -91,10 +91,25 @@ export function openPlanBlocks(briefText) {
   if (fl) text = text.slice(fl.index + fl[0].length).split(/^##[ \t]/m)[0];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*[-*]\s*\**([A-Z]{1,3}\d+[a-z]?)\b/.exec(line);
-    if (!m || /\bPASS\b/.test(line) || !/\b(todo|open|pending|not started|queued|running|in progress)\b/i.test(line)) continue;
+    // idea-1233: a closed line (LANDED/DONE/MERGED) is finished; a state word glued to a hyphen or word ("board-open", "not-started") is not a state.
+    if (!m || /\b(PASS|LANDED|DONE|MERGED)\b/i.test(line) || !/(?<![\w-])(todo|open|pending|not started|queued|running|in progress)(?![\w-])/i.test(line)) continue;
     out.push(`plan block ${m[1]}`);
   }
   return out;
+}
+
+/** idea-2871: agents still turning that this lane's lead owns: spawned by the target (any role but lead/Buddy, internal ones too) or
+ * carrying this lane's labels. Status decides, so an errored or finished one never hides an idle lane. */
+export function runningLaneWorkers(agents, target, teamId, laneId) {
+  const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
+  return (agents ?? []).filter((a) => {
+    if (!a || a.id === target.id || a.archivedAt || isDigestAgent(a)) return false;
+    if (effectiveAgentRole(a) !== "worker" || !BUSY.has(String(a.status ?? "").toLowerCase())) return false;
+    const l = a.labels ?? {};
+    if ((l["vs.parent"] || a.parentAgentId) === target.id) return true;
+    const aLane = l.lane || l.lead;
+    return !!aLane && same(aLane, laneId) && (!l.team || same(l.team, teamId));
+  });
 }
 
 /** Tail of one file (last LOG_TAIL_BYTES), async. */
@@ -730,7 +745,7 @@ export function createIdleLaneKick({
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
       episode.set(k, ep);
       // A Reject restores context only. It can coexist with running WF1 workers.
-      const busyWorkers = findOpenWorkersForLead(agents.filter((a) => a.id !== target.id), target, lane.teamId, lane.laneId).some((w) => BUSY.has(String(w.status ?? "").toLowerCase()));
+      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId).length > 0;
       if (busyWorkers || (target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS)) {
         laneWorkAt.set(k, t0);
         endRun(k);
