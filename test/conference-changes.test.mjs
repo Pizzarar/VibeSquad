@@ -1691,3 +1691,74 @@ test("Conf46 M3: reject unknown questionId (409) and invalid choice (400) withou
   assert.equal(okChoice.status, 200);
   assert.equal(okChoice.marks.questions[activeQ.id].choice, "Four");
 });
+
+test("Conf49 M1: baseline-like subheadings nested inside a proposal section are never promoted to baseline", () => {
+  const room = {
+    title: "Nested Baseline Heading",
+    lineup,
+    slate: [
+      "## Proposed changes",
+      "### Current state after the patch",
+      "Enable fast travel from any camp.",
+      "",
+      "## Existing material",
+      "Fast travel is disabled.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(room);
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal subheading rejected",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Sibling baseline heading kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packet);
+
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(parsed.cards[1].todayQuote, "Fast travel is disabled.");
+
+  // Also ensure the same rule holds when there is no sibling baseline heading.
+  const proposalOnlyRoom = {
+    title: "Proposal Only",
+    lineup,
+    slate: [
+      "## Proposed changes",
+      "### Current state after the patch",
+      "Enable fast travel from any camp.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const packetOnly = buildChangesPacket(proposalOnlyRoom);
+  const parsedOnly = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Nested proposal subheading rejected without sibling",
+        today: "Enable fast travel from any camp.",
+        todayQuote: "Enable fast travel from any camp.",
+        change: "Enable fast travel from any camp.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), proposalOnlyRoom, packetOnly);
+  assert.equal(parsedOnly.cards[0].today, "Not stated");
+  assert.equal(parsedOnly.cards[0].todayQuote, undefined);
+});

@@ -1161,11 +1161,29 @@ function splitBaselineSections(rawText) {
 
   const priority = [];
   const restParts = [];
+  let proposalDepth = null;
   for (const sec of sections) {
     const body = sec.lines.join("\n").trim();
     if (!body) continue;
-    if (sec.heading && BASELINE_HEADING_RE.test(sec.heading)) priority.push(body);
-    else restParts.push(body);
+    const headingMatch = sec.heading ? /^(#{1,6})\s+/.exec(sec.heading) : null;
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      if (proposalDepth !== null && level > proposalDepth) {
+        restParts.push(body);
+        continue;
+      }
+      proposalDepth = null;
+      if (PROPOSAL_HEADING_RE.test(sec.heading)) {
+        proposalDepth = level;
+        restParts.push(body);
+        continue;
+      }
+      if (BASELINE_HEADING_RE.test(sec.heading)) {
+        priority.push(body);
+        continue;
+      }
+    }
+    restParts.push(body);
   }
   return { priority, rest: restParts.join("\n\n").trim() };
 }

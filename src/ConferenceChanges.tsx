@@ -382,6 +382,7 @@ export function ConferenceChanges({
   const debouncedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const conflictDraftKeysRef = useRef<Set<string>>(new Set());
+  const preservedDraftPatchesRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
   const recoveryPollRef = useRef(false);
   const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
@@ -448,12 +449,18 @@ export function ConferenceChanges({
     options?: { preserveConflictDrafts?: boolean },
   ) => {
     const prevMarks = marksRef.current;
-    const preservedKeys: string[] = [];
-    const seenPreserved = new Set<string>();
-    const addPreserved = (key: string) => {
-      if (seenPreserved.has(key) || !canApplyFieldKeyToState(nextChanges, key)) return;
-      seenPreserved.add(key);
-      preservedKeys.push(key);
+    const prevChanges = changesRef.current;
+    const isIntermediate = nextChanges.final === false;
+    const candidatePatches = new Map<string, SaveChangeMarksInput>();
+    const currentPatchFor = (key: string, fallback?: SaveChangeMarksInput): SaveChangeMarksInput | null => {
+      const targetVisible = prevChanges ? canApplyFieldKeyToState(prevChanges, key) : false;
+      const livePatch = targetVisible ? buildPatchForFieldKey(key, prevMarks) : null;
+      return livePatch ?? preservedDraftPatchesRef.current.get(key) ?? fallback ?? null;
+    };
+    const addCandidate = (key: string, fallback?: SaveChangeMarksInput) => {
+      if (candidatePatches.has(key)) return;
+      const patch = currentPatchFor(key, fallback);
+      if (patch) candidatePatches.set(key, patch);
     };
 
     if (conflict) {
@@ -462,15 +469,15 @@ export function ConferenceChanges({
         const isOtherDirtyField = key !== conflict.fieldKey;
         const isPendingDebounced = debouncedPatchesRef.current.has(key);
         if (isNewerSameField || isOtherDirtyField || isPendingDebounced) {
-          addPreserved(key);
+          addCandidate(key, entry.patch);
         }
       }
       for (const key of conflictDraftKeysRef.current) {
-        if (key !== conflict.fieldKey) addPreserved(key);
+        if (key !== conflict.fieldKey) addCandidate(key);
       }
     } else if (options?.preserveConflictDrafts) {
       for (const key of conflictDraftKeysRef.current) {
-        addPreserved(key);
+        addCandidate(key);
       }
     }
 
@@ -487,14 +494,22 @@ export function ConferenceChanges({
     const serverMarks = normalizeServerMarks(nextChanges.marks);
     let mergedMarks = serverMarks;
     const nextConflictKeys = new Set<string>();
-    for (const key of preservedKeys) {
-      const patch = buildPatchForFieldKey(key, prevMarks);
-      if (!patch) continue;
-      mergedMarks = applyMarkPatch(mergedMarks, patch);
-      const bumpedSeq = seqMap.get(key) ?? 1;
-      dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
-      nextConflictKeys.add(key);
+    const nextPreservedPatches = new Map<string, SaveChangeMarksInput>();
+    for (const [key, patch] of candidatePatches.entries()) {
+      if (canApplyFieldKeyToState(nextChanges, key)) {
+        mergedMarks = applyMarkPatch(mergedMarks, patch);
+        const bumpedSeq = seqMap.get(key) ?? 1;
+        dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
+        nextConflictKeys.add(key);
+        nextPreservedPatches.set(key, patch);
+      } else if (isIntermediate) {
+        // Keep unresolved drafts parked through intermediate final:false polls
+        // so they can be restored once final:true brings the target card back.
+        nextConflictKeys.add(key);
+        nextPreservedPatches.set(key, patch);
+      }
     }
+    preservedDraftPatchesRef.current = nextPreservedPatches;
     setConflictDraftKeys(nextConflictKeys);
     setChangesSynced(nextChanges);
     setMarksSynced(mergedMarks);
@@ -523,6 +538,7 @@ export function ConferenceChanges({
     fieldSeqRef.current = seqMap;
     failedKeysRef.current.clear();
     dirtyPatchesRef.current.clear();
+    preservedDraftPatchesRef.current.clear();
     recoveryPollRef.current = false;
     setConflictDraftKeys(new Set());
     inFlightSaveCountRef.current = 0;
@@ -563,6 +579,9 @@ export function ConferenceChanges({
     }
     debouncedPatchesRef.current.delete(fieldKey);
     dirtyPatchesRef.current.set(fieldKey, { patch, seq });
+    if (conflictDraftKeysRef.current.has(fieldKey)) {
+      preservedDraftPatchesRef.current.set(fieldKey, patch);
+    }
     inFlightSaveCountRef.current += 1;
     setSaveState("saving");
     setSaveError("");
@@ -591,6 +610,7 @@ export function ConferenceChanges({
         // Ignore stale outcomes so an older save can never clobber a newer edit.
         if (seqMap.get(fieldKey) !== seq) return;
         dirtyPatchesRef.current.delete(fieldKey);
+        preservedDraftPatchesRef.current.delete(fieldKey);
         if (conflictDraftKeysRef.current.has(fieldKey)) {
           const nextConflict = new Set(conflictDraftKeysRef.current);
           nextConflict.delete(fieldKey);
@@ -653,6 +673,9 @@ export function ConferenceChanges({
     setMarksSynced(prev => applyMarkPatch(prev, patch));
     debouncedPatchesRef.current.set(fieldKey, { patch, seq });
     dirtyPatchesRef.current.set(fieldKey, { patch, seq });
+    if (conflictDraftKeysRef.current.has(fieldKey)) {
+      preservedDraftPatchesRef.current.set(fieldKey, patch);
+    }
     const prevTimer = timersRef.current.get(fieldKey);
     if (prevTimer) clearTimeout(prevTimer);
     setSaveState("saving");
@@ -668,6 +691,9 @@ export function ConferenceChanges({
     const lastSent = lastSentValuesRef.current.get(fieldKey);
     if (!hadTimer && lastSent === value) return;
     const seq = nextFieldSeq(fieldKey);
+    if (conflictDraftKeysRef.current.has(fieldKey)) {
+      preservedDraftPatchesRef.current.set(fieldKey, patch);
+    }
     void sendPatchNow(fieldKey, patch, seq);
   }
 
@@ -695,8 +721,10 @@ export function ConferenceChanges({
     if (locked || !editsAllowed || conflictDraftKeysRef.current.size === 0) return;
     const keys = Array.from(conflictDraftKeysRef.current);
     const currentMarks = marksRef.current;
+    const currentChanges = changesRef.current;
     for (const fieldKey of keys) {
-      const patch = buildPatchForFieldKey(fieldKey, currentMarks);
+      if (currentChanges && !canApplyFieldKeyToState(currentChanges, fieldKey)) continue;
+      const patch = buildPatchForFieldKey(fieldKey, currentMarks) ?? preservedDraftPatchesRef.current.get(fieldKey);
       if (!patch) continue;
       const seq = nextFieldSeq(fieldKey);
       void sendPatchNow(fieldKey, patch, seq);
@@ -709,6 +737,7 @@ export function ConferenceChanges({
     timersRef.current.clear();
     debouncedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
+    preservedDraftPatchesRef.current.clear();
     setConflictDraftKeys(new Set());
     failedKeysRef.current.clear();
     const seqMap = getRoomFieldSeq(roomIdRef.current);
@@ -784,12 +813,17 @@ export function ConferenceChanges({
               setGenerating(false);
             }
           })
-          .catch(() => {
-            if (!abort.signal.aborted) {
-              recoveryPollRef.current = false;
-              setPollActive(false);
-              setGenerating(false);
+          .catch(err => {
+            if (abort.signal.aborted) return;
+            if (isRecoverableGenerateError(err) && pollAttempts < POLL_MAX_ATTEMPTS) {
+              setGenerating(true);
+              schedulePoll();
+              return;
             }
+            recoveryPollRef.current = false;
+            setPollActive(false);
+            setGenerating(false);
+            setLoadError(err instanceof Error ? err.message : String(err));
           });
       }, POLL_INTERVAL_MS);
     };
