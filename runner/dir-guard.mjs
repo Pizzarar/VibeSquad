@@ -365,7 +365,8 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
       const target = operands(args)[0];
       dir = target ? at(dir, target) : curEnv.HOME || os.homedir();
     } else if (name === 'mktemp') {
-      if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) add(p);
+      // mktemp randomizes the basename inside its parent dir, so an existing file/dir/symlink at the literal template path does not skip creation.
+      if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) if (p) out.push(p);
     } else if (SHELLS.has(name)) {
       const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
       if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));

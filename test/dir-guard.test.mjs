@@ -554,3 +554,44 @@ test("Solid619 H2: native apply_patch Delete File targets are checked against th
     null,
   );
 });
+
+test("Solid621 H1: mktemp -d checks the resolved parent dir and does not skip existing literal template paths", () => {
+  const sHome = join(root, "h621");
+  const vsDir = join(sHome, ".vibesquad");
+  const managedSub = join(vsDir, "scratch", "unit");
+  const safeTmp = join(root, "safe-621");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(managedSub, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-621" };
+  const check = (command) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: hEnv });
+
+  // 1. Existing file or dir at literal ~/.vibesquad/foo.XXXXXX -> STILL refused
+  const existingFile = join(vsDir, "file.XXXXXX");
+  const existingDir = join(vsDir, "dir.XXXXXX");
+  writeFileSync(existingFile, "x");
+  mkdirSync(existingDir, { recursive: true });
+  assert.deepEqual(dirsCreatedBy("mktemp -d ~/.vibesquad/file.XXXXXX", { cwd: repo, env: hEnv }), [existingFile]);
+  assert.deepEqual(dirsCreatedBy("mktemp -d ~/.vibesquad/dir.XXXXXX", { cwd: repo, env: hEnv }), [existingDir]);
+  assert.match(check("mktemp -d ~/.vibesquad/file.XXXXXX") ?? "", /VibeSquad internal state/);
+  assert.match(check("mktemp -d ~/.vibesquad/dir.XXXXXX") ?? "", /VibeSquad internal state/);
+
+  // 4. Managed subroot ~/.vibesquad/scratch/unit/foo.XXXXXX (even if literal exists) -> allowed
+  const existingManaged = join(managedSub, "ok.XXXXXX");
+  mkdirSync(existingManaged, { recursive: true });
+  assert.deepEqual(dirsCreatedBy("mktemp -d ~/.vibesquad/scratch/unit/ok.XXXXXX", { cwd: repo, env: hEnv }), [existingManaged]);
+  assert.equal(check("mktemp -d ~/.vibesquad/scratch/unit/ok.XXXXXX"), null);
+
+  if (process.platform !== "win32") {
+    // 2. Symlink at literal ~/.vibesquad/foo.XXXXXX -> <safeTmp> -> STILL refused
+    const symLiteral = join(vsDir, "sym.XXXXXX");
+    symlinkSync(safeTmp, symLiteral);
+    assert.deepEqual(dirsCreatedBy("mktemp -d ~/.vibesquad/sym.XXXXXX", { cwd: repo, env: hEnv }), [symLiteral]);
+    assert.match(check("mktemp -d ~/.vibesquad/sym.XXXXXX") ?? "", /VibeSquad internal state/);
+
+    // 3. Symlink parent <safeTmp>/link -> ~/.vibesquad -> STILL refused
+    const symParent = join(safeTmp, "link");
+    symlinkSync(vsDir, symParent);
+    assert.match(check(`mktemp -d ${fw(symParent)}/foo.XXXXXX`) ?? "", /VibeSquad internal state/);
+  }
+});

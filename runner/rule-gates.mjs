@@ -12,6 +12,7 @@
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
+import path from 'node:path';
 import { depsArgvRefusal } from './deps-guard.mjs';
 import { dirGuardRefusal, dirsCreatedBy, isVibesquadInternalPath, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
@@ -119,7 +120,9 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
 export function mktempStateRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   const src = String(command ?? '');
   if (!/\bmktemp\b/i.test(src)) return null;
-  const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(p, { env }));
+  // Check the resolved parent directory rather than the literal template path: mktemp randomizes the basename inside that parent
+  // and does not follow a symlink at the literal template basename.
+  const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(path.dirname(p), { env }));
   return badState ? dirGuardRefusal(badState, { reason: 'vibesquad-state' }) : null;
 }
 
