@@ -3700,3 +3700,12 @@ html[data-vibe="boring"] .phone-action-slide-handle {
   cursor: grab;
   touch-action: none;
 }
+
+/* solid-w47 (idea-4069 L1, idea-3603): readable resting outline on "N need a look", Decide loading text contrast,
+   project name truncates (not clips) at 320px, count wraps under it. */
+html[data-vibe="boring"] .boring-decision-need-look { border: 1px solid var(--text-2); }
+html[data-vibe="boring"] .boring-decision-need-look:hover { border-color: var(--text-1); }
+html[data-vibe="boring"] [data-testid="boring-decision-empty-loading"] { color: var(--text-1); }
+html[data-vibe="boring"] .boring-decision-squad-label { flex-wrap: wrap; min-width: 0; }
+html[data-vibe="boring"] .boring-decision-squad-name { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-squad-count { white-space: normal; overflow-wrap: anywhere; }

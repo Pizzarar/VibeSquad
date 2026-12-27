@@ -4765,12 +4765,12 @@ export function BoringDecisionDesk({
       ];
       countLabel = nonOlderHere === grp.items.length && grp.items.length + otherSum === pillCount && otherParts.length > 0
         ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total: ${otherParts.join(", ")})`
-        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`;
+        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total in this project, ${pillCount - grp.items.length} listed elsewhere)`;
     }
     return (
     <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
-        <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
+        <span className="boring-decision-squad-name">{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
         <span className="boring-decision-squad-count">{countLabel}</span>
       </div>
       <div className="boring-decision-cards">
@@ -6752,8 +6752,8 @@ export function BoringDecisionDesk({
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : "in view"}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred"];
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : `in view of ${decideCounts.total} total`}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total} total in all projects`] : [])];
           return (
             <div className="boring-decision-section-head">
               {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
