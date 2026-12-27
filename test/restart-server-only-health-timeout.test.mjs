@@ -1461,3 +1461,25 @@ test("idea-4011 (a): cancel during failing pre-disqualify health probe -> stays 
   assert.equal(after.state, "aborted");
   assert.equal(after.mode, undefined, "mode must not be overwritten on an aborted request");
 });
+
+// idea-4011 (b): verify idea-4004 already prevents a sync.lock failure after a missed health probe from turning server-only into full.
+test("idea-4011 (b): sync.lock failure after missed health probe stays server-only refusal and cleans up restart-runtime.lock", async () => {
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+    onSyncLock: () => {
+      throw new Error("fixture sync lock timed out");
+    },
+  });
+  try {
+    const initialServerPid = w.serverPid;
+    const res = await run({ serverOnly: true });
+    assertServerOnlyRefused(res, w, initialServerPid, /sync\.lock failed: fixture sync lock timed out/, "idea-4011 (b) syncLockFailureAfterMiss");
+    assert.equal(res.promotedFrom, undefined);
+    assert.equal(res.promotionReason, undefined);
+    assert.equal(existsSync(path.join(w.outDir, "restart-runtime.lock")), false, "restart-runtime.lock must be released");
+    assert.equal(w.alive.has(w.runnerPid), true, "runner 5001 must stay alive");
+  } finally {
+    await stop();
+  }
+});
