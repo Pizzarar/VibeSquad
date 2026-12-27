@@ -174,3 +174,23 @@ test("(d) Lead and Overlord packs include vs:conference recipe with and without 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("idea-3095 / idea-3113 L2: the conference rule keeps its exact seat-label hint, and an older project copy never duplicates it", () => {
+  assert.match(CONFERENCE_FENCE_RULE, /seats: Fable 5\.2 -> gemini-4-carbon -> gpt-6\.3-astra \(exact seat labels or models, last seat finalizes\)/);
+  const dir = mkdtempSync(join(tmpdir(), "vs-pins-pack-old-"));
+  try {
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(
+      join(dir, "docs", "LEAD_RULES.md"),
+      "Role: lead.\n- Custom project rule.\n- Conference Room: ```vs:conference with title:, seats: A -> B (last finalizes), optional pitch: |.\n",
+      "utf8",
+    );
+    const pack = rolePack("lead", dir, false, false);
+    assert.ok(pack.includes("Custom project rule."));
+    assert.equal(pack.match(/```vs:conference/g)?.length, 1, "older copy dropped, shared rule kept");
+    assert.ok(pack.includes("exact seat labels or models"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
