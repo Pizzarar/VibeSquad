@@ -2069,6 +2069,13 @@ html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; backgr
   gap: 10px;
   border-top: 1px solid var(--line);
 }
+.inbox-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
 .inbox-composer {
   display: flex;
   gap: 8px;

@@ -97,6 +97,7 @@ let inboxOpenState: boolean = (() => {
   }
 })();
 let lastNoticeState = "";
+let inboxLoadErrorState = "";
 const listeners = new Set<() => void>();
 
 function emitInbox() {
@@ -118,6 +119,10 @@ export function getInboxOpenSnapshot(): boolean {
 
 export function getInboxNoticeSnapshot(): string {
   return lastNoticeState;
+}
+
+export function getInboxLoadErrorSnapshot(): string {
+  return inboxLoadErrorState;
 }
 
 export function setInboxOpen(open: boolean) {
@@ -159,6 +164,10 @@ export function useInboxOpen(): boolean {
 
 export function useInboxNotice(): string {
   return useSyncExternalStore(subscribeInbox, getInboxNoticeSnapshot);
+}
+
+export function useInboxLoadError(): string {
+  return useSyncExternalStore(subscribeInbox, getInboxLoadErrorSnapshot);
 }
 
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -209,24 +218,56 @@ export async function refreshInboxCards(): Promise<InboxCard[]> {
         raw = JSON.stringify(DEMO_INBOX_SEED);
         localStorage.setItem(DEMO_INBOX_KEY, raw);
       }
-      cardsState = raw ? JSON.parse(raw) : [];
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) {
+        inboxLoadErrorState = "Could not load Inbox (unexpected demo data).";
+        emitInbox();
+        return cardsState;
+      }
+      cardsState = parsed as InboxCard[];
       inboxLoadedOnce = true;
+      inboxLoadErrorState = "";
       emitInbox();
-    } catch {}
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : String(err ?? "");
+      inboxLoadErrorState = detail
+        ? `Could not load Inbox (${detail}).`
+        : "Could not load Inbox.";
+      emitInbox();
+    }
     return cardsState;
   }
   if (inboxFetch) return inboxFetch; // one in-flight fetch shared by every caller
   inboxFetch = (async () => {
     try {
       const res = await fetch("/__vibesquad/inbox");
-      const body = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(body.cards)) {
+      let body: { ok?: boolean; cards?: unknown; error?: unknown } | null = null;
+      let parseFailed = false;
+      try {
+        body = await res.json();
+      } catch {
+        parseFailed = true;
+      }
+      if (res.ok && !parseFailed && body && Array.isArray(body.cards)) {
         cardsState = body.cards;
         inboxLoadedOnce = true;
+        inboxLoadErrorState = "";
+        emitInbox();
+      } else {
+        const serverError = typeof body?.error === "string" && body.error.trim() ? body.error.trim() : "";
+        inboxLoadErrorState = serverError
+          || (!res.ok ? `Could not load Inbox (HTTP ${res.status}).`
+            : parseFailed ? "Could not load Inbox (invalid JSON response)."
+            : "Could not load Inbox (unexpected response).");
         emitInbox();
       }
-    } catch {
+    } catch (err) {
       /* keep the last known cards; loadedOnce stays false so the next open retries */
+      const detail = err instanceof Error && err.message ? err.message : String(err ?? "");
+      inboxLoadErrorState = detail
+        ? `Could not load Inbox (${detail}).`
+        : "Could not load Inbox (network error).";
+      emitInbox();
     } finally {
       inboxFetch = null;
     }
@@ -260,6 +301,10 @@ export async function parkIdeasInInbox(opts: {
   const added: InboxCard[] = Array.isArray(body.added) ? body.added : [];
   const cards: InboxCard[] = Array.isArray(body.cards) ? body.cards : cardsState;
   const summary: string = body.summary || `parked ${added.length} ideas → Inbox`;
+  if (Array.isArray(body.cards)) {
+    inboxLoadedOnce = true;
+    inboxLoadErrorState = "";
+  }
   cardsState = cards;
   flashInboxNotice(summary);
   emitInbox();
@@ -289,6 +334,8 @@ export async function triageInbox(body: {
   }
   if (Array.isArray(data.cards)) {
     cardsState = data.cards;
+    inboxLoadedOnce = true;
+    inboxLoadErrorState = "";
     emitInbox();
   } else {
     await refreshInboxCards();
@@ -309,6 +356,8 @@ export async function sendInboxCardClient(opts: { cardId: string }): Promise<{ c
   }
   if (Array.isArray(data.cards)) {
     cardsState = data.cards;
+    inboxLoadedOnce = true;
+    inboxLoadErrorState = "";
   } else if (data.card) {
     cardsState = cardsState.map((c) => (c.id === data.card.id ? data.card : c));
   }
@@ -319,12 +368,19 @@ export async function sendInboxCardClient(opts: { cardId: string }): Promise<{ c
 
 export const SidebarInboxBadge = memo(function SidebarInboxBadge({ onSelect }: { onSelect?: () => void }) {
   const cards = useInboxCards();
+  const loadError = useInboxLoadError();
+  const loadedOnce = isInboxLoadedOnce();
   const open = useInboxOpen();
   const parkedCount = useMemo(() => cards.filter(isOpenIdea).length, [cards]);
 
   useEffect(() => {
     void refreshInboxCards();
   }, []);
+
+  const badgeCount = loadError && !loadedOnce ? "!" : loadError ? `${parkedCount}!` : String(parkedCount);
+  const title = loadError
+    ? `Inbox load error: ${loadError}`
+    : "Open Idea Inbox on Team Page (0 tokens while parked)";
 
   return (
     <button
@@ -333,10 +389,10 @@ export const SidebarInboxBadge = memo(function SidebarInboxBadge({ onSelect }: {
         if (onSelect) onSelect();
         else openAndScrollToInbox();
       }}
-      title="Open Idea Inbox on Team Page (0 tokens while parked)"
+      title={title}
       data-testid="sidebar-inbox-badge"
     >
-      <span>📥 Inbox ({parkedCount})</span>
+      <span>📥 Inbox ({badgeCount})</span>
     </button>
   );
 });
@@ -348,7 +404,10 @@ export const isInboxControlClick = (target: EventTarget | null): boolean =>
 export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { team: TeamDef; view?: TeamView; onOpenLane?: (pin: Pin) => void | Promise<unknown> }) {
   const open = useInboxOpen();
   const cards = useInboxCards();
+  const loadError = useInboxLoadError();
+  const loadedOnce = isInboxLoadedOnce();
   const notice = useInboxNotice();
+  const [retrying, setRetrying] = useState(false);
   const [stageRefreshTick, setStageRefreshTick] = useState(0);
   const laneStages = useLaneStages(open, stageRefreshTick);
   const [draft, setDraft, clearDraft] = useDraft("inbox:draft");
@@ -407,6 +466,16 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
       setError(String(e));
     } finally {
       setSendingId(null);
+    }
+  };
+
+  const handleRetryLoad = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await refreshInboxCards();
+    } finally {
+      setRetrying(false);
     }
   };
 
@@ -720,7 +789,8 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
       <div className="inbox-header">
         <button className="cast-toggle inbox-toggle" onClick={toggleInboxOpen}>
           <span>
-            {open ? "▾" : "▸"} 📥 IDEA INBOX ({parkedCards.length})
+            {open ? "▾" : "▸"} 📥 IDEA INBOX (
+            {loadError && !loadedOnce ? "unavailable" : loadError ? `${parkedCards.length} · load error` : parkedCards.length})
           </span>
           <span className="inbox-zero-cost muted small">0 TOKENS AT REST · CHEAP SORTER</span>
         </button>
@@ -758,6 +828,24 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
           </div>
           )}
 
+          {loadError && (
+            <div className="stat-alert small inbox-load-error" role="alert" data-testid="inbox-load-error">
+              <span>
+                {loadError}
+                {loadedOnce ? " Showing the last loaded cards." : ""}
+              </span>
+              <button
+                type="button"
+                className="btn ghost small"
+                disabled={retrying}
+                onClick={() => void handleRetryLoad()}
+                data-testid="inbox-load-retry"
+              >
+                {retrying ? "Retrying…" : "Retry"}
+              </button>
+            </div>
+          )}
+
           {error && <div className="stat-alert small">{error}</div>}
 
           <div className="inbox-toolbar">
@@ -766,7 +854,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
                 className={`tchip ${laneFilter === "all" ? "on" : ""}`}
                 onClick={() => setLaneFilter("all")}
               >
-                All teams ({parkedCards.length})
+                All teams ({loadError && !loadedOnce ? "—" : parkedCards.length})
               </button>
               <button
                 className={`tchip ${laneFilter === "team" ? "on" : ""}`}
@@ -782,7 +870,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
                     className={`tchip ${laneFilter === lane ? "on" : ""}`}
                     onClick={() => setLaneFilter(lane)}
                   >
-                    {laneName(lane)} ({count})
+                    {laneName(lane)} ({loadError && !loadedOnce ? "—" : count})
                   </button>
                 );
               })}
@@ -796,11 +884,17 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
           </div>
 
           {filteredCards.length === 0 ? (
-            <div className="muted small inbox-empty">
-              {parkInOneChat
-                ? "No parked ideas in this filter. Type /idea <text> in the chat box on the right, or use [📥 Park in Inbox] in any brainstorm chat."
-                : "No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat."}
-            </div>
+            loadError ? (
+              <div className="muted small inbox-empty" data-testid="inbox-load-empty">
+                Inbox could not be loaded. Fix the issue above and click Retry.
+              </div>
+            ) : (
+              <div className="muted small inbox-empty">
+                {parkInOneChat
+                  ? "No parked ideas in this filter. Type /idea <text> in the chat box on the right, or use [📥 Park in Inbox] in any brainstorm chat."
+                  : "No parked ideas in this filter. Type above or use [📥 Park in Inbox] in any brainstorm chat."}
+              </div>
+            )
           ) : (
             <div className="inbox-card-list">
               {renderCards(filteredCards.filter(card => !isDeferred(card)))}
