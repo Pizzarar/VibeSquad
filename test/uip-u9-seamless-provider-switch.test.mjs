@@ -320,16 +320,15 @@ test("sendWithBehavior switches and sends on the staged provider", () => {
   assert.match(agentSrc, /useEffect\(\(\) => \{\s*setStagedSwitchState\(stagedSwitchByAgent\.get\(agent\.id\) \?\? null\);\s*\}, \[agent\.id\]\);/);
   // The queue branch must skip when a switch is staged.
   assert.match(agentSrc, /shouldQueueOnSend\(agent\.status, forceImmediate\) &&\s*!stagedSwitch &&/);
-  // The staged-switch branch puts only the recent conversation recap in the boot prompt (server-marked) and sends the owner's message separately.
+  // The staged-switch branch builds recent conversation context and hands the message to the new provider.
   assert.match(agentSrc, /Recent conversation before provider switch:\\n\\n/);
-  assert.doesNotMatch(agentSrc, /User message to answer now:\\n/);
+  assert.match(agentSrc, /User message to answer now:\\n/);
   assert.match(agentSrc, /stripBootPreamble\(it\.text\)/);
-  assert.match(agentSrc, /triggerBrainstormRestart\(\{\s*agent,\s*teamId,\s*laneId,\s*reason:\s*"provider-switch",\s*usedTokens:\s*bsUsedTokens,\s*pendingPrompt:\s*recap \|\| undefined,\s*profileName:\s*switchTarget\.profile,\s*model:\s*switchTarget\.model,\s*modeId:\s*switchTarget\.modeId,\s*thinkingOptionId:\s*switchTarget\.thinkingOptionId,\s*deferOpenTab:\s*true,\s*\}\)/s);
-  assert.match(agentSrc, /prepareMessage\(r\.newAgentId, text, payload, \{ activeTurnBehavior: behavior \}\)/);
+  assert.match(agentSrc, /await doRestart\("provider-switch", recentTurnsAndMessage, switchTarget\.profile, switchTarget\.model, switchTarget\.modeId, switchTarget\.thinkingOptionId\)/);
   assert.match(agentSrc, /labels: providerSwitchLabels\(nextLabels, agent\.id, \{ modelDerived: Boolean\(switchTarget\.model && !switchTarget\.modelPicked\) \}\),/);
   const handoffSrc = readFileSync(new URL("../src/oneChatHandoff.ts", import.meta.url), "utf8");
   assert.match(handoffSrc, /out\["vs\.restart-reason"\] = "provider-switch";/);
-  assert.match(agentSrc, /openAgentInTab\(pending\.newAgentId, pending\.pane, agent\.id\)/);
+  assert.match(agentSrc, /openAgentInTab\(newId, paneOfAgent\(agent\.id\), agent\.id\)/);
 });
 
 // ─── 6. predecessor timeline stitching ───

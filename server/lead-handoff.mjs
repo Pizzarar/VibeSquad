@@ -2289,9 +2289,13 @@ const sharedCompactNoteInFlight = new Map(); // key -> { count, promise, resolve
 const sharedCompactNoteLatestCount = new Map(); // key -> highest vs.compact-count observed in this process
 const sharedCompactNoteHashCache = new Map(); // key -> { count, lookedUp: Set<string>, found: Map<string, string> }
 
+const AGENT_NOT_FOUND_RE = /^(?:no such agent(?:\s+\S+)?|unknown agent(?:\s+\S+)?|agent(?:\s+\S+)?\s+not[ _-]?found)\.?$/i;
+
 /** True only for a definite "agent does not exist" error; any other fetch failure is transient and must not read as dead. */
 export function isAgentNotFoundError(err) {
-  return /not[ _-]?found|no such agent|unknown agent|\b404\b/i.test(String(err?.message ?? err));
+  const status = err?.status ?? err?.statusCode;
+  if (status != null) return Number(status) === 404;
+  return AGENT_NOT_FOUND_RE.test(String(err?.message ?? err).trim());
 }
 
 /** Clear module-level lead handoff state (tests only). */
@@ -4308,15 +4312,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
           };
         }
         writePrompted250.add(lead.id);
-        const promptAttemptKey = [
-          lead.id,
-          labels[COMPACT_COUNT_LABEL] ?? "",
-          labels[COMPACT_ATTEMPT_AT_LABEL] ?? "",
-          labels[COMPACTED_AT] ?? "",
-          labels[COMPACT_OUTCOME_LABEL] ?? "",
-          labels[AUTO_250_AT_LABEL] ?? "",
-        ].join("\0");
-        const clientMsgId = `p250-${sha256Hex(promptAttemptKey).slice(0, 24)}`;
+        const promptStamp = String(labels["handoff-write-prompted"] ?? "").trim();
+        const clientMsgId = `p250-${sha256Hex(`${lead.id}\0${promptStamp}`).slice(0, 24)}`;
         try {
           await sendMessage(lead.id, WRITE_HANDOFF_PROMPT, { serverPing: true, clientMsgId });
         } catch (err) {

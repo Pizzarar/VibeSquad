@@ -70,7 +70,7 @@ test("G1 R2: an errored Claude turn (error, then a normal-looking turn_done) lea
 });
 
 test("G1 R2: auto restart after an errored Claude turn carries the owner message to the successor", async () => {
-  const { rootDir, profilesPath, agentClient, creates, sends, oldAgent } = setup();
+  const { rootDir, profilesPath, agentClient, creates, oldAgent } = setup();
   const events = [
     ev(0, "input", { text: "send it", owner: true }),
     ev(1, "status", { status: "running" }),
@@ -78,16 +78,12 @@ test("G1 R2: auto restart after an errored Claude turn carries the owner message
     ev(3, "turn_done", { stopReason: "end_turn" }),
     ev(4, "status", { status: "idle" }),
   ];
-  const r = await performBrainstormRestart(
+  await performBrainstormRestart(
     { agentId: oldAgent.id, oldAgent: { ...oldAgent, provider: "claude" }, reason: "auto-token-limit", agentClient, profilesPath, backstopDelayMs: 60_000, readAgentEvents: () => events },
     rootDir,
   );
-  assert.doesNotMatch(creates[0].initialPrompt, /Pending message from the user/, "carried owner text must not be embedded in server-marked boot prompt");
-  assert.equal(sends.length, 1);
-  assert.equal(sends[0].id, r.newAgentId);
-  assert.equal(sends[0].text, "send it");
-  assert.equal(sends[0].opts.owner, true);
-  assert.match(String(sends[0].opts.clientMsgId ?? ""), /^bc-[0-9a-f]{24}$/);
+  assert.match(creates[0].initialPrompt, /Pending message from the user to answer now:\nsend it\s*$/);
+  assert.equal(creates[0].serverPing, undefined, "boot prompt with carried owner text must not carry serverPing");
 });
 
 function setup() {
@@ -130,14 +126,11 @@ test("G1: an auto restart puts the owner's unanswered message in the successor's
   );
   assert.equal(r.ok, true);
   assert.equal(creates.length, 1);
-  assert.doesNotMatch(creates[0].initialPrompt, /Pending message from the user/);
+  assert.match(creates[0].initialPrompt, /Pending message from the user to answer now:\nsend it\s*$/);
+  assert.equal(creates[0].serverPing, undefined, "boot prompt with carried owner text must not carry serverPing");
   assert.doesNotMatch(creates[0].initialPrompt, /earlier, answered/);
   assert.equal(r.pendingPrompt, undefined, "the carried text is not handed back to the drawer as a draft");
-  assert.equal(sends.length, 1);
-  assert.equal(sends[0].id, r.newAgentId);
-  assert.equal(sends[0].text, "send it");
-  assert.equal(sends[0].opts.owner, true);
-  assert.match(String(sends[0].opts.clientMsgId ?? ""), /^bc-[0-9a-f]{24}$/);
+  assert.equal(sends.length, 0, "nothing arrived late");
 });
 
 test("G1: nothing unanswered -> the auto-retire boot tail, unchanged", async () => {
@@ -149,6 +142,7 @@ test("G1: nothing unanswered -> the auto-retire boot tail, unchanged", async () 
   );
   assert.doesNotMatch(creates[0].initialPrompt, /Pending message from the user/);
   assert.match(creates[0].initialPrompt, /Keep this first turn small/);
+  assert.equal(creates[0].serverPing, true, "boot prompt with no owner text must carry serverPing");
 });
 
 test("G1: a caller's pendingPrompt wins; a manual restart does not scan the old log", async () => {
@@ -180,9 +174,9 @@ test("G1: an owner message that reaches the old Buddy while the successor spawns
     rootDir,
   );
   assert.doesNotMatch(creates[0].initialPrompt, /Pending message/);
+  assert.equal(creates[0].serverPing, true, "boot prompt with no owner text must carry serverPing");
   assert.equal(sends.length, 1);
   assert.equal(sends[0].id, r.newAgentId);
   assert.equal(sends[0].text, "wait, also X");
   assert.equal(sends[0].opts.owner, true);
-  assert.match(String(sends[0].opts.clientMsgId ?? ""), /^bc-[0-9a-f]{24}$/);
 });

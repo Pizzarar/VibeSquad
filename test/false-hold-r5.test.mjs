@@ -176,15 +176,13 @@ test("r5 H2: VS-generated first prompt is recorded as server; owner-typed first 
     const repoRoot = join(import.meta.dirname, "..");
     const callers = [
       ["server/lead-handoff.mjs", /initialPrompt:\s*prompt,\s*serverPing:\s*true/],
-      ["server/brainstorm.mjs", /initialPrompt,\s*serverPing:\s*true/],
+      ["server/brainstorm.mjs", /initialPrompt,\s*\.\.\.\(effectivePendingPrompt\.trim\(\)\s*\?\s*\{\}\s*:\s*\{\s*serverPing:\s*true\s*\}\)/],
       ["server/schedules.mjs", /initialPrompt:\s*s\.prompt,\s*serverPing:\s*true/],
       ["server/token-watch.mjs", /runner\.createAgent\(\{[\s\S]*?serverPing:\s*true/],
       ["server/hooks/agent-duties.ts", /prompt:\s*payload\.prompt,\s*labels:\s*payload\.labels,\s*serverPing:\s*true/],
       ["server/hooks/agent-duties.ts", /prompt:\s*spawnPrompt,\s*labels:\s*newLabels,\s*serverPing:\s*true/],
       ["server/hooks/agent-duties.ts", /digestFor:\s*d\.setId\s*\},\s*serverPing:\s*true/],
       ["src/DrawerHeader.tsx", /initialPrompt:\s*prompt,\s*serverPing:\s*true/],
-      ["src/AgentDrawer.tsx", /initialPrompt:\s*recap,\s*serverPing:\s*true/],
-      ["src/AgentDrawer.tsx", /initialPrompt:\s*text,\s*owner:\s*true/],
       ["src/spawn-env.ts", /initialPrompt:\s*req\.prompt\s*\|\|\s*undefined,\s*\.\.\.\(req\.prompt\s*\?\s*\{\s*owner:\s*true\s*\}\s*:\s*\{\s*\}\)/],
       ["runner/server.mjs", /b\.senderId\s*=\s*caller\.id/],
       ["runner/server.mjs", /else if \(seat \|\| b\.owner === true\) b\.owner = true/],

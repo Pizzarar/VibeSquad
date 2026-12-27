@@ -8,10 +8,8 @@
 //      + Right Rail Active Buddy Card (`pin-rail-active-buddy`) render with 0 page errors.
 //   2. Change `Provider ▾` (Claude → ◆ Gemini) → top bar updates in place without wiping the
 //      timeline or firing `/__vibesquad/brainstorm-restart`; type + Enter → restart is called
-//      with `reason: "provider-switch"`, a Brainstorm-role `profileName`, and a recap-only
-//      `pendingPrompt` that does NOT contain the typed message (plus a live non-demo flow verifying
-//      the message arrives as its own separate owner-marked runner send, once, unchanged, and retry
-//      after send failure reuses the same successor and clientMsgId).
+//      with `reason: "provider-switch"`, a Brainstorm-role `profileName`, and a
+//      `pendingPrompt` containing the typed message.
 //   3. Change `Model ▾` while staged on Gemini → the selected model updates in place.
 //   4. Click `★ Lead` and a worker under `Team under this Buddy` → the center chat switches
 //      while `pinFocus` (the right rail) stays active.
@@ -229,16 +227,15 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
           await composer.fill(msg);
           await composer.press("Enter");
 
-          // The restart request must carry the recap-only provider-switch payload (no owner text).
+          // The restart request must carry the provider-switch payload.
           await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart");
           const body = restartBodies[restartBodies.length - 1];
           assert.equal(body.reason, "provider-switch");
           assert.match(body.profileName, /^Brainstorm\b/, "restart should carry the Brainstorm role profile");
-          assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the recap");
-          assert.match(body.pendingPrompt, /^Recent conversation before provider switch:/, "pendingPrompt should carry the recap");
+          assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the typed message");
           assert.ok(
-            !body.pendingPrompt.includes(msg),
-            `pendingPrompt recap must NOT contain the typed owner message; got: ${JSON.stringify(body.pendingPrompt)}`,
+            body.pendingPrompt.includes(msg),
+            `pendingPrompt should contain the typed message; got: ${JSON.stringify(body.pendingPrompt)}`,
           );
 
           // The mock returns no `agent`, so the synthetic successor (`demo-bs-restart`) swaps into the
@@ -294,11 +291,9 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
           assert.equal(body.reason, "provider-switch");
           assert.equal(body.model, "gemini-4-carbon", "staged model should resolve to base line gemini-4-carbon in demo mode");
           assert.equal(body.thinkingOptionId, "high", "staged switch should carry Think effort 'high'");
-          assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the recap");
-          assert.match(body.pendingPrompt, /^Recent conversation before provider switch:/, "pendingPrompt should carry the recap");
           assert.ok(
-            !body.pendingPrompt.includes(msg),
-            `pendingPrompt recap must NOT contain the typed owner message; got: ${JSON.stringify(body.pendingPrompt)}`,
+            typeof body.pendingPrompt === "string" && body.pendingPrompt.includes(msg),
+            `pendingPrompt should contain the typed message; got: ${JSON.stringify(body.pendingPrompt)}`,
           );
 
           await sleep(400);
@@ -370,193 +365,6 @@ test("U11: live click-through of the 5 core UI flows", { skip }, async (t) => {
       );
 
       await step("u11-close: context.close", () => context.close());
-    },
-  );
-});
-
-test("U11: non-demo Buddy provider switch sends owner message separately and retries without second successor", { skip }, async (t) => {
-  await withBrowserSession(
-    {
-      signal: t.signal, workTimeoutMs: 180000,
-      chromium: pw.chromium,
-      exe: executablePath,
-      stepTimeoutMs: STEP_MS,
-    },
-    async ({ baseUrl, step, openPage }) => {
-      const liveRestarts = [];
-      const liveInputs = [];
-      let failFirstInput = true;
-      const liveBuddy = {
-        id: "rn-bs-live",
-        title: "BRAINSTORM · VIBESQUAD",
-        provider: "claude",
-        model: "claude-opus-4-6",
-        status: "idle",
-        cwd: "/tmp/vs-smoke",
-        labels: { role: "brainstorm", team: "vibesquad", lane: "vibesquad", lead: "vibesquad", profile: "Brainstorm" },
-        lastUsage: { contextWindowUsedTokens: 12000, inputTokens: 12000 },
-        updatedAt: new Date().toISOString(),
-        pendingPermissions: [],
-        requiresAttention: false,
-      };
-      const successorBuddy = {
-        ...liveBuddy,
-        id: "rn-bs-restart",
-        provider: "antigravity-cli",
-        model: "gemini-4-neon",
-        labels: {
-          ...liveBuddy.labels,
-          "vs.restarted-from": liveBuddy.id,
-          "vs.restart-reason": "provider-switch",
-        },
-      };
-      const liveTimeline = [
-        { seq: 1, ts: 1, type: "input", text: "Earlier owner question", owner: true },
-        { seq: 2, ts: 2, type: "output", text: "Earlier assistant reply" },
-      ];
-      const agents = new Map([[liveBuddy.id, liveBuddy]]);
-
-      const { context, page } = await openPage({
-        label: "u11-live-switch",
-        contextOptions: { viewport: { width: 1280, height: 800 } },
-        initScript: `
-          try {
-            localStorage.setItem("vs.vibeMigratedNormal", "1");
-            const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
-            localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "fun" }));
-          } catch {}
-          window.EventSource = class FakeES {
-            constructor(url) {
-              this.url = url;
-              this.readyState = 1;
-              this.onmessage = null;
-              this.onopen = null;
-              this.onerror = null;
-              setTimeout(() => {
-                this.onopen?.({});
-                if (url.includes("/runner/events")) {
-                  this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) });
-                  this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [${JSON.stringify(liveBuddy)}] }) });
-                }
-              }, 0);
-            }
-            addEventListener() {}
-            removeEventListener() {}
-            close() {}
-          };
-        `,
-        routes: async (ctx) => {
-          await ctx.route("**/*", async (route) => {
-            const req = route.request();
-            const url = new URL(req.url());
-            const pathname = url.pathname;
-            if (/\.(woff2?|ttf|otf|eot)(\?|$)/i.test(pathname)) {
-              return route.fulfill({ status: 200, contentType: "font/woff2", body: "" });
-            }
-            if (pathname === "/api/teams") {
-              return route.fulfill({ json: TEAMS_REGISTRY });
-            }
-            if (pathname === "/__vibesquad/health") {
-              return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
-            }
-            if (pathname === "/__vibesquad/runner/status") {
-              return route.fulfill({ json: { enabled: true } });
-            }
-            if (pathname === "/__vibesquad/runner/agents" && url.searchParams.get("archived") !== "1") {
-              return route.fulfill({ json: { enabled: true, agents: [...agents.values()] } });
-            }
-            if (pathname === "/__vibesquad/runner/agents") {
-              return route.fulfill({ json: { enabled: true, agents: [] } });
-            }
-            const tlMatch = pathname.match(/^\/__vibesquad\/runner\/agents\/([^/]+)\/timeline$/);
-            if (tlMatch) {
-              const id = decodeURIComponent(tlMatch[1]);
-              return route.fulfill({
-                json: {
-                  entries: id === liveBuddy.id ? [
-                    { seq: 1, item: { type: "user_message", text: liveTimeline[0].text, owner: true } },
-                    { seq: 2, item: { type: "assistant_message", text: liveTimeline[1].text } },
-                  ] : [],
-                  hasOlder: false,
-                },
-              });
-            }
-            const inputMatch = pathname.match(/^\/__vibesquad\/runner\/agents\/([^/]+)\/input$/);
-            if (inputMatch && req.method() === "POST") {
-              const body = req.postDataJSON?.() ?? JSON.parse(req.postData() || "{}");
-              liveInputs.push({ id: decodeURIComponent(inputMatch[1]), body });
-              if (failFirstInput) {
-                failFirstInput = false;
-                return route.fulfill({ status: 500, json: { error: "simulated send failure" } });
-              }
-              return route.fulfill({ json: { ok: true } });
-            }
-            if (pathname === "/__vibesquad/brainstorm-restart" && req.method() === "POST") {
-              const body = req.postDataJSON?.() ?? JSON.parse(req.postData() || "{}");
-              liveRestarts.push(body);
-              agents.set(successorBuddy.id, successorBuddy);
-              return route.fulfill({ json: { ok: true, newAgentId: successorBuddy.id, title: successorBuddy.title, agent: successorBuddy } });
-            }
-            if (pathname.startsWith("/__vibesquad/")) {
-              return route.fulfill({ json: { ok: true } });
-            }
-            return route.continue();
-          });
-        },
-        url: null,
-        defaultTimeout: STEP_MS,
-      });
-
-      const errs = [];
-      page.on("pageerror", (e) => errs.push(String(e?.message ?? e)));
-
-      await step("live-switch: open Buddy drawer and switch provider", async () => {
-        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
-        await page.getByRole("button", { name: "SQUADS", exact: true }).waitFor({ timeout: 20000 });
-        await page.getByRole("button", { name: "SQUADS", exact: true }).click();
-        await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).waitFor({ timeout: 15000 });
-        await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).click();
-        await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
-        await page.locator(`[data-testid="sq-floor-char-${liveBuddy.id}"]`).click();
-        await page.locator('[data-testid="drawer-head-compact"]').waitFor({ timeout: 15000 });
-        await page.getByText("Earlier assistant reply").waitFor({ timeout: 10000 });
-
-        const provider = page.locator('[data-testid="drawer-provider-select"]');
-        await provider.waitFor({ timeout: 15000 });
-        await provider.selectOption("antigravity-cli");
-        await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "provider to stage Gemini");
-
-        const msg = "owner-switch-exact-text-99";
-        const composer = page.locator('textarea[placeholder^="Message"]');
-        await composer.fill(msg);
-        await composer.press("Enter");
-
-        // Wait for restart + failed input send.
-        await waitFor(() => liveRestarts.length === 1 && liveInputs.length === 1, 15000, "restart and first input send");
-        const restartBody = liveRestarts[0];
-        assert.equal(restartBody.reason, "provider-switch");
-        assert.match(restartBody.pendingPrompt, /^Recent conversation before provider switch:/);
-        assert.ok(!restartBody.pendingPrompt.includes(msg), "recap pendingPrompt must NOT contain owner text");
-
-        assert.equal(liveInputs[0].id, successorBuddy.id);
-        assert.equal(liveInputs[0].body.text, msg, "owner message must arrive unchanged");
-        assert.ok(liveInputs[0].body.clientMsgId, "owner send must carry a clientMsgId");
-
-        // On send failure: text remains in composer and error is visible.
-        await page.getByText(/Send failed:/i).waitFor({ timeout: 10000 });
-        assert.equal(await composer.inputValue(), msg, "failed send must keep owner text in composer");
-
-        // Retry: must NOT call brainstorm-restart again, and must reuse the SAME clientMsgId and successor.
-        await composer.press("Enter");
-        await waitFor(() => liveInputs.length === 2, 15000, "retry input send");
-        assert.equal(liveRestarts.length, 1, "retry must NOT start a second successor");
-        assert.equal(liveInputs[1].id, successorBuddy.id, "retry must target the same successor");
-        assert.equal(liveInputs[1].body.text, msg, "retry must send unchanged owner text");
-        assert.equal(liveInputs[1].body.clientMsgId, liveInputs[0].body.clientMsgId, "retry must reuse the exact same clientMsgId");
-        assert.deepEqual(errs, [], `unexpected page errors: ${errs.join("\n")}`);
-      });
-
-      await step("live-switch-close: context.close", () => context.close());
     },
   );
 });

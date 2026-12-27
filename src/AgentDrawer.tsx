@@ -14,7 +14,7 @@ import { canDismissPinnedAnswer, chatAskDismissKey, scopedChatAskId } from "./de
 import { decisionApplyProposal } from "./proposalChatLogic";
 import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
-import { getPaseoState, prepareMessage, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
+import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { getPending } from "./pendingSend";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
@@ -104,9 +104,8 @@ export async function triggerBrainstormRestart(opts: {
   model?: string;
   modeId?: string;
   thinkingOptionId?: string | null;
-  deferOpenTab?: boolean;
-}): Promise<{ newAgentId: string | null; title?: string; retired?: boolean; pendingPrompt?: string; pane?: ReturnType<typeof paneOfAgent>; agent?: PaseoAgent }> {
-  const { agent, teamId, laneId, reason, usedTokens: ut, pendingPrompt, summaryUpdate, profileName, model, modeId, thinkingOptionId, deferOpenTab } = opts;
+}): Promise<{ newAgentId: string | null; title?: string; retired?: boolean; pendingPrompt?: string }> {
+  const { agent, teamId, laneId, reason, usedTokens: ut, pendingPrompt, summaryUpdate, profileName, model, modeId, thinkingOptionId } = opts;
   const pane = paneOfAgent(agent.id);
   const res = await fetch("/__vibesquad/brainstorm-restart", {
     method: "POST",
@@ -157,13 +156,13 @@ export async function triggerBrainstormRestart(opts: {
         "vs.mock-tokens": "",
       },
     } as unknown as PaseoAgent);
-  upsertLocalAgent(createdAgent, deferOpenTab ? undefined : agent.id);
-  if (!deferOpenTab) openAgentInTab(newAgentId, pane, agent.id);
+  upsertLocalAgent(createdAgent, agent.id);
+  openAgentInTab(newAgentId, pane, agent.id);
   // Remotely the server never saw pendingPrompt, so hand it to the fresh Buddy over the relay instead.
   if (pendingPrompt && isRemote() && body.newAgentId) {
     await sendMessage(newAgentId, pendingPrompt).catch(() => undefined);
   }
-  return { newAgentId, title, pane, agent: createdAgent };
+  return { newAgentId, title };
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
@@ -171,17 +170,6 @@ type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (prof
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
-
-type PendingSwitchSend = {
-  target: ProviderSwitchTarget;
-  newAgentId: string;
-  pane: ReturnType<typeof paneOfAgent>;
-  text: string;
-  send: () => Promise<void>;
-  retireOldAgent?: PaseoAgent;
-};
-/** Tracks an already-spawned provider-switch successor whose owner message failed to send, so retrying reuses it and keeps the same clientMsgId. */
-export const pendingSwitchSendByAgent = new Map<string, PendingSwitchSend>();
 
 function formatSwitchLabel(agent: Pick<HandoffAgentLike, "provider" | "model">): string {
   const prov = providerSpec(agent.provider ?? "");
@@ -861,63 +849,20 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
             })
             .filter((line): line is string => typeof line === "string")
             .join("\n");
-          const recap = turnsText ? `Recent conversation before provider switch:\n\n${turnsText}` : "";
+          const recentTurnsAndMessage = turnsText
+            ? `Recent conversation before provider switch:\n\n${turnsText}\n\nUser message to answer now:\n${text}`
+            : text;
+          setStagedSwitch(null);
           const nextLabels = {
             ...labels,
             ...(switchTarget.profile ? { profile: switchTarget.profile } : {}),
           };
           // A Lead's live labels.profile must stay intact: the successor is spawned, this agent isn't flipped in place.
           if (kindOf(agent) !== "lead") await updateAgent(agent.id, { labels: nextLabels });
-          const payload = imgs.images.length ? await blobsToPaseoImages(imgs.images) : undefined;
-          const existingPending = pendingSwitchSendByAgent.get(agent.id);
-          if (existingPending) {
-            const send = existingPending.text === text
-              ? existingPending.send
-              : prepareMessage(existingPending.newAgentId, text, payload, { activeTurnBehavior: behavior });
-            const nextPending: PendingSwitchSend = { ...existingPending, text, send };
-            pendingSwitchSendByAgent.set(agent.id, nextPending);
-            pendingBubble = true;
-            await send();
-            if (nextPending.retireOldAgent) upsertLocalAgent(nextPending.retireOldAgent, agent.id);
-            pendingSwitchSendByAgent.delete(agent.id);
-            setStagedSwitch(null);
-            openAgentInTab(nextPending.newAgentId, nextPending.pane, agent.id);
-          } else if (isBs) {
+          if (isBs) {
             if (switchTarget.profile) setLastBrainstormProfile(switchTarget.profile);
-            const r = await triggerBrainstormRestart({
-              agent,
-              teamId,
-              laneId,
-              reason: "provider-switch",
-              usedTokens: bsUsedTokens,
-              pendingPrompt: recap || undefined,
-              profileName: switchTarget.profile,
-              model: switchTarget.model,
-              modeId: switchTarget.modeId,
-              thinkingOptionId: switchTarget.thinkingOptionId,
-              deferOpenTab: true,
-            });
-            if (r.newAgentId && !r.retired) {
-              const send = prepareMessage(r.newAgentId, text, payload, { activeTurnBehavior: behavior });
-              const pending: PendingSwitchSend = {
-                target: switchTarget,
-                newAgentId: r.newAgentId,
-                pane: r.pane ?? paneOfAgent(agent.id),
-                text,
-                send,
-                ...(r.agent ? { retireOldAgent: r.agent } : {}),
-              };
-              pendingSwitchSendByAgent.set(agent.id, pending);
-              pendingBubble = true;
-              await send();
-              if (pending.retireOldAgent) upsertLocalAgent(pending.retireOldAgent, agent.id);
-              pendingSwitchSendByAgent.delete(agent.id);
-              setStagedSwitch(null);
-              openAgentInTab(pending.newAgentId, pending.pane, agent.id);
-            } else {
-              setStagedSwitch(null);
-            }
-          } else if (recap) {
+            await doRestart("provider-switch", recentTurnsAndMessage, switchTarget.profile, switchTarget.model, switchTarget.modeId, switchTarget.thinkingOptionId);
+          } else {
             // Never copy the previous lead's vs.handoff-from onto a provider-switch successor:
             // its actual immediate predecessor is vs.restarted-from (this agent).
             const spawned = await runnerSpawn({
@@ -926,8 +871,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 cwd: agent.cwd,
                 title: agent.title ?? agent.id,
               },
-              initialPrompt: recap,
-              serverPing: true,
+              initialPrompt: recentTurnsAndMessage,
               labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
               // Keep the staged model/mode/thinking against the plugin's profile enforcement.
               env: {
@@ -937,42 +881,6 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
             });
             const newId = spawned.id;
             if (spawned) upsertLocalAgent(spawned);
-            if (newId) {
-              const send = prepareMessage(newId, text, payload, { activeTurnBehavior: behavior });
-              const pending: PendingSwitchSend = {
-                target: switchTarget,
-                newAgentId: newId,
-                pane: paneOfAgent(agent.id),
-                text,
-                send,
-              };
-              pendingSwitchSendByAgent.set(agent.id, pending);
-              pendingBubble = true;
-              await send();
-              pendingSwitchSendByAgent.delete(agent.id);
-              setStagedSwitch(null);
-              openAgentInTab(pending.newAgentId, pending.pane, agent.id);
-            } else {
-              setStagedSwitch(null);
-            }
-          } else {
-            const spawned = await runnerSpawn({
-              config: {
-                ...providerSwitchConfig(switchTarget),
-                cwd: agent.cwd,
-                title: agent.title ?? agent.id,
-              },
-              initialPrompt: text,
-              owner: true,
-              labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
-              env: {
-                VS_PROFILE_OVERRIDE: "1",
-                ...(switchTarget.model && !switchTarget.modelPicked ? { VS_PROFILE_DERIVED: "model" } : {}),
-              },
-            });
-            const newId = spawned.id;
-            if (spawned) upsertLocalAgent(spawned);
-            setStagedSwitch(null);
             if (newId) openAgentInTab(newId, paneOfAgent(agent.id), agent.id);
           }
           if (agentGenRef.current === opGen) {

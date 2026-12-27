@@ -10724,7 +10724,7 @@ ${detail}` : text, refs: [d.setId] };
             const r = await paseo.agents.ref(deadId).refresh();
             a = r?.agent ? ({ ...r.agent, labels: r.agent.labels ?? {} } as AgentSnap) : null;
           } catch (err: any) {
-            if (err?.status === 404 || isAgentNotFoundError(err)) {
+            if (isAgentNotFoundError(err)) {
               delete current[key];
               dirty = true;
               continue;

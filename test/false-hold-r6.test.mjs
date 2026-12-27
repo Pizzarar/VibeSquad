@@ -6,11 +6,10 @@ import { tmpdir } from "node:os";
 
 import { Runner } from "../runner/runner.mjs";
 import { isRetiredLeadNudgeRow } from "../server/input-provenance.mjs";
-import { createLeadHandoffCoordinator, resetLeadHandoffState, selfHandoffVerdict, WRITE_HANDOFF_PROMPT } from "../server/lead-handoff.mjs";
+import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict, WRITE_HANDOFF_PROMPT } from "../server/lead-handoff.mjs";
 import * as leadHandoffMod from "../server/lead-handoff.mjs";
 import { loadBrainstormThresholds, startTokenWatcher } from "../server/token-watch.mjs";
-import { buildBrainstormInitialPrompt, performBrainstormRestart, resetBrainstormRestartState, unansweredOwnerMessages } from "../server/brainstorm.mjs";
-import { seedDefaultPack } from "../server/profiles.mjs";
+import { buildBrainstormInitialPrompt } from "../server/brainstorm.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { buildNewSquadTeamDef } from "../src/newSquadDef.ts";
 import { getBrainstormThresholds, successorDue } from "../src/teams.ts";
@@ -166,8 +165,9 @@ test("r6 M2: successorDue ignores paired handoff-nudged + handoff-flagged below 
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1" }, 250_000)), true, "250k+ still due");
 });
 
-// M3: two coordinators evaluating the same 260k snapshot send prompt-250 with the same valid clientMsgId; later attempt gets a new id.
-test("r6 M3: prompt-250 uses stable clientMsgId per lead+attempt; dedupes across coordinators; later attempt gets new id", async (t) => {
+// M3 / r7 M4: two coordinators evaluating the same 250k handoff with stale and current compact counts
+// read the same handoff-write-prompted stamp value and MUST send the exact same clientMsgId.
+test("r7 M4: prompt-250 clientMsgId derives from lead id + handoff-write-prompted stamp, not compact count", async (t) => {
   const hRoot = mkTmp("r6-m3-root-");
   const hHome = mkTmp("r6-m3-home-");
   t.after(() => {
@@ -191,23 +191,23 @@ test("r6 M3: prompt-250 uses stable clientMsgId per lead+attempt; dedupes across
   const c1 = makeCoord();
   const c2 = makeCoord();
   await Promise.all([
-    c1.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels } }, { usedTokens: 260_000 }),
-    c2.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels } }, { usedTokens: 260_000 }),
+    c1.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "vs.compact-count": "1" } }, { usedTokens: 260_000 }),
+    c2.evaluateLead({ id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "vs.compact-count": "2" } }, { usedTokens: 260_000 }),
   ]);
   assert.equal(sent.length, 2);
   assert.equal(sent[0].text, WRITE_HANDOFF_PROMPT);
   assert.match(String(sent[0].opts?.clientMsgId ?? ""), /^[\w-]{1,64}$/, "must pass valid clientMsgId");
-  assert.equal(sent[0].opts.clientMsgId, sent[1].opts.clientMsgId, "same snapshot must produce identical clientMsgId");
+  assert.equal(sent[0].opts.clientMsgId, sent[1].opts.clientMsgId, "stale vs current compact count reading the same stamp must produce identical clientMsgId");
   assert.equal(seenKeys.size, 1, "runner dedup collapses both sends into one");
 
-  // A later, separate attempt (different compaction cycle) gets a new id.
+  // A different stamp value (e.g. after a future stamp change) gets a different id.
   const c3 = makeCoord();
   await c3.evaluateLead(
-    { id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "vs.compact-count": "2" } },
+    { id: "rn-m3", provider: "claude", status: "running", labels: { ...baseLabels, "handoff-write-prompted": "0" } },
     { usedTokens: 260_000 },
   );
   assert.equal(sent.length, 3);
-  assert.notEqual(sent[2].opts.clientMsgId, sent[0].opts.clientMsgId, "later separate attempt must get a new clientMsgId");
+  assert.notEqual(sent[2].opts.clientMsgId, sent[0].opts.clientMsgId, "different stamp value must get a new clientMsgId");
 });
 
 // L1: turn rotation stamp removed from vsAsked and constant deleted.
@@ -228,108 +228,19 @@ test("r6 80k cleanup: Buddy boot prompt and DrawerHeader remove 80k warning advi
   assert.doesNotMatch(duties, /At >=80k tokens/, "BRAINSTORM_PACK must not mention >=80k");
 });
 
-// H3: Buddy restart sends boot prompt first, then each carried owner message separately (owner:true, stable clientMsgId);
-// keeps old Buddy unretired if carry send fails; survives two restarts in a row.
-test("r6 H3: Buddy restart sends carried owner messages separately as owner:true; fails before retire; survives two restarts", async (t) => {
-  const rootDir = mkTmp("r6-h3-root-");
-  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
-  mkdirSync(join(rootDir, "docs", "brainstorm"), { recursive: true });
-  writeFileSync(join(rootDir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L" }] }] }));
-  writeFileSync(join(rootDir, "docs", "brainstorm", "l.md"), "# Brief\n", "utf8");
-  const profilesPath = join(rootDir, "profiles.json");
-  seedDefaultPack(profilesPath);
-
-  const logs = new Map();
-  const creates = [];
-  const sends = [];
-  const archives = [];
-  let failSendOnce = true;
-  const makeClient = () => ({
-    async fetchAgents() { return []; },
-    async createAgent(req) {
-      const id = `rn-bs-${creates.length + 1}`;
-      creates.push({ id, ...req });
-      logs.set(id, [ev(0, "input", { text: req.initialPrompt, ...(req.serverPing ? { serverPing: true } : {}) })]);
-      return { id, labels: req.labels };
-    },
-    async updateAgent() {},
-    async archiveAgent(id) { archives.push(id); },
-    async cancelAgent() {},
-    async sendAgentPrompt(id, text, opts = {}) {
-      sends.push({ id, text, opts });
-      if (failSendOnce && text === "second ask") {
-        failSendOnce = false;
-        throw new Error("runner busy");
-      }
-      const list = logs.get(id) ?? [];
-      // Deduplicate by clientMsgId just like the runner does.
-      if (opts.clientMsgId && list.some((e) => e.type === "input" && e.clientMsgId === opts.clientMsgId)) {
-        return { queued: false, deduped: true };
-      }
-      list.push(ev(list.length, "input", { text, owner: opts.owner === true, ...(opts.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}) }));
-      logs.set(id, list);
-      return { queued: false };
-    },
-  });
-
-  const old1 = { id: "rn-bs-0", provider: "claude", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm" } };
-  logs.set(old1.id, [
-    ev(0, "input", { text: "/compact", serverPing: true }),
-    ev(1, "input", { text: "first ask", owner: true, ownTurn: true, clientMsgId: "owner-msg-1" }),
-    ev(2, "input", { text: "second ask", owner: true, ownTurn: true, clientMsgId: "owner-msg-2" }),
-    ev(3, "turn_done", { stopReason: "end_turn" }),
-  ]);
-
-  resetBrainstormRestartState();
-  // First try fails on second carry send: old Buddy must NOT be retired!
-  await assert.rejects(() => performBrainstormRestart(
-    { agentId: old1.id, oldAgent: { ...old1 }, reason: "auto-token-limit", agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  ));
-  assert.deepEqual(archives, [], "old Buddy must stay unarchived when a carry send fails");
-  assert.equal(old1.archivedAt, undefined, "oldAgent must not be marked archived on carry failure");
-  assert.doesNotMatch(creates[0].initialPrompt, /first ask/, "boot prompt must NOT contain carried owner message");
-  assert.doesNotMatch(creates[0].initialPrompt, /second ask/, "boot prompt must NOT contain carried owner message");
-
-  // Retry succeeds: old Buddy retired, both messages arrive in order with stable clientMsgId.
-  sends.length = 0;
-  resetBrainstormRestartState();
-  const r1 = await performBrainstormRestart(
-    { agentId: old1.id, oldAgent: { ...old1 }, reason: "auto-token-limit", agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  );
-  assert.equal(r1.ok, true);
-  assert.deepEqual(archives, [old1.id]);
-  assert.equal(sends.length, 2);
-  assert.deepEqual(sends.map((s) => s.text), ["first ask", "second ask"], "carried messages keep order");
-  assert.ok(sends.every((s) => s.opts.owner === true), "carried messages are owner-marked");
-  assert.ok(sends.every((s) => /^[\w-]{1,64}$/.test(s.opts.clientMsgId ?? "")), "stable valid clientMsgId required");
-  assert.doesNotMatch(creates[1].initialPrompt, /first ask/);
-  assert.doesNotMatch(creates[1].initialPrompt, /second ask/);
-  const succ1Id = r1.newAgentId;
-  const succ1Owners = (logs.get(succ1Id) ?? []).filter((e) => e.type === "input" && e.owner === true);
-  assert.deepEqual(succ1Owners.map((e) => e.text), ["first ask", "second ask"]);
-
-  // Second restart in a row BEFORE either message is answered!
-  const firstClientIds = sends.map((s) => s.opts.clientMsgId);
-  sends.length = 0;
-  resetBrainstormRestartState();
-  const old2 = { id: succ1Id, provider: "claude", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm" } };
-  const r2 = await performBrainstormRestart(
-    { agentId: old2.id, oldAgent: { ...old2 }, reason: "auto-token-limit", cooldownMs: 0, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  );
-  assert.equal(r2.ok, true);
-  assert.deepEqual(sends.map((s) => s.text), ["first ask", "second ask"], "second successor receives both messages once");
-  assert.deepEqual(sends.map((s) => s.opts.clientMsgId), firstClientIds, "stable carry clientMsgId survives chained restarts");
-  assert.equal(unansweredOwnerMessages(logs.get(r2.newAgentId)).text, "first ask\n\nsecond ask", "still found by next scan");
-});
-
-// M1: provider switch in AgentDrawer keeps generated recap server-marked and sends owner text separately as owner input.
-test("r6 M1: AgentDrawer provider switch separates server-marked recap from owner-marked message", () => {
-  const src = readFileSync(join(import.meta.dirname, "..", "src", "AgentDrawer.tsx"), "utf8");
-  assert.doesNotMatch(src, /User message to answer now:\\n\$\{text\}/, "must not concatenate owner text into server-marked recap prompt");
-  assert.doesNotMatch(src, /initialPrompt:\s*recentTurnsAndMessage/, "must not pass concatenated recap+owner text as initialPrompt");
+// r7 H5: isAgentNotFoundError trusts HTTP status first and only matches exact agent-not-found messages when no status is set.
+test("r7 H5: isAgentNotFoundError rejects 503 even with discovery-file not-found text and matches only exact agent-not-found without status", () => {
+  assert.equal(isAgentNotFoundError(Object.assign(new Error("runner discovery file not found"), { status: 503 })), false);
+  assert.equal(isAgentNotFoundError(Object.assign(new Error("no such agent"), { status: 503 })), false);
+  assert.equal(isAgentNotFoundError(Object.assign(new Error("agent not found"), { statusCode: 503 })), false);
+  assert.equal(isAgentNotFoundError(Object.assign(new Error("not found"), { status: 404 })), true);
+  assert.equal(isAgentNotFoundError(Object.assign(new Error("Service Unavailable"), { status: 404 })), true);
+  assert.equal(isAgentNotFoundError(new Error("runner discovery file not found")), false);
+  assert.equal(isAgentNotFoundError(new Error("file not found")), false);
+  assert.equal(isAgentNotFoundError(new Error("no such agent rn-1")), true);
+  assert.equal(isAgentNotFoundError(new Error("agent rn-1 not found")), true);
+  assert.equal(isAgentNotFoundError(new Error("unknown agent")), true);
+  assert.equal(isAgentNotFoundError(new Error("agent not found")), true);
 });
 
 // H4: recovered queued AND owed jobs carry inputSeqs from their turn group so primer excludes the triggering message.
@@ -409,6 +320,7 @@ test("r6 H2: legacy recovery retains on 503/throw, drops on 404, saves after eac
 
   writeFileSync(pendingFile, JSON.stringify({
     "rn-503": { deadId: "rn-503", title: "W503", where: { team: "t", lane: "l" }, droppedInputs: ["msg503"] },
+    "rn-503-disc": { deadId: "rn-503-disc", title: "W503D", where: { team: "t", lane: "l" }, droppedInputs: ["msg503d"] },
     "rn-404": { deadId: "rn-404", title: "W404", where: { team: "t", lane: "l" }, droppedInputs: ["msg404"] },
     "rn-arch-1": { deadId: "rn-arch-1", title: "W1", where: { team: "t", lane: "l" }, droppedInputs: ["msg1"] },
     "rn-arch-2": { deadId: "rn-arch-2", title: "W2", where: { team: "t", lane: "l" }, droppedInputs: ["msg2"] },
@@ -431,6 +343,7 @@ test("r6 H2: legacy recovery retains on 503/throw, drops on 404, saves after eac
       ref: (id) => ({
         refresh: async () => {
           if (id === "rn-503") throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+          if (id === "rn-503-disc") throw Object.assign(new Error("runner discovery file not found"), { status: 503 });
           if (id === "rn-404") throw Object.assign(new Error("agent not found"), { status: 404 });
           const hit = [lead, arch1, arch2, liveW].find((a) => a.id === id);
           if (!hit) throw Object.assign(new Error("not found"), { status: 404 });
@@ -452,108 +365,12 @@ test("r6 H2: legacy recovery retains on 503/throw, drops on 404, saves after eac
 
   const after = JSON.parse(readFileSync(pendingFile, "utf8"));
   assert.ok("rn-503" in after, "503 lookup failure MUST retain pending record");
+  assert.ok("rn-503-disc" in after, "503 with 'runner discovery file not found' MUST retain pending record");
   assert.equal("rn-404" in after, false, "definite 404 MUST drop pending record");
   assert.equal("rn-arch-1" in after, false, "succeeded send MUST be removed");
   assert.ok("rn-arch-2" in after, "failed send MUST remain");
   assert.ok(savedDuringSend2 && !("rn-arch-1" in savedDuringSend2), "file must be saved immediately after first send succeeds");
   assert.ok(!sent.some((s) => s.text.includes("rn-live")), "live worker must not receive archived recovery notice");
-});
-
-// H3 retry safety: when createAgent succeeded and a carry send fails, retrying WITHOUT resetting state
-// must reuse the same successor, never spawn a second one, skip confirmed sends, and dedupe uncertain sends.
-test("r6 H3 retry: failed carry send reuses successor without spawning a second or duplicating messages", async (t) => {
-  const rootDir = mkTmp("r6-h3-retry-");
-  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
-  mkdirSync(join(rootDir, "docs", "brainstorm"), { recursive: true });
-  writeFileSync(join(rootDir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L" }] }] }));
-  writeFileSync(join(rootDir, "docs", "brainstorm", "l.md"), "# Brief\n", "utf8");
-  const profilesPath = join(rootDir, "profiles.json");
-  seedDefaultPack(profilesPath);
-
-  const logs = new Map();
-  const creates = [];
-  const sendCalls = [];
-  const archives = [];
-  let failSecond = true;
-  let uncertainFirst = true;
-  const makeClient = () => ({
-    async fetchAgents() { return []; },
-    async fetchAgent(id) {
-      if (!logs.has(id)) throw Object.assign(new Error("not found"), { status: 404 });
-      return { agent: { id, labels: { role: "brainstorm", team: "t", lane: "l" } } };
-    },
-    async createAgent(req) {
-      const id = `rn-bs-r-${creates.length + 1}`;
-      creates.push({ id, ...req });
-      logs.set(id, [ev(0, "input", { text: req.initialPrompt, ...(req.serverPing ? { serverPing: true } : {}) })]);
-      return { id, labels: req.labels };
-    },
-    async updateAgent() {},
-    async archiveAgent(id) { archives.push(id); },
-    async cancelAgent() {},
-    async sendAgentPrompt(id, text, opts = {}) {
-      sendCalls.push({ id, text, opts });
-      const list = logs.get(id) ?? [];
-      // Runner accepts and deduplicates by clientMsgId.
-      if (!opts.clientMsgId || !list.some((e) => e.type === "input" && e.clientMsgId === opts.clientMsgId)) {
-        list.push(ev(list.length, "input", { text, owner: opts.owner === true, ...(opts.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}) }));
-        logs.set(id, list);
-      }
-      if (uncertainFirst && text === "ask one") {
-        uncertainFirst = false;
-        throw new Error("timeout after accept");
-      }
-      if (failSecond && text === "ask two") {
-        failSecond = false;
-        throw new Error("runner busy on two");
-      }
-      return { queued: false };
-    },
-  });
-
-  const old = { id: "rn-bs-orig", provider: "claude", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm" } };
-  logs.set(old.id, [
-    ev(0, "input", { text: "/compact", serverPing: true }),
-    ev(1, "input", { text: "ask one", owner: true, ownTurn: true, clientMsgId: "retry-m1" }),
-    ev(2, "input", { text: "ask two", owner: true, ownTurn: true, clientMsgId: "retry-m2" }),
-    ev(3, "turn_done", { stopReason: "end_turn" }),
-  ]);
-
-  resetBrainstormRestartState();
-  // Attempt 1: uncertain timeout after "ask one" was already accepted on successor #1.
-  await assert.rejects(() => performBrainstormRestart(
-    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  ));
-  assert.equal(creates.length, 1);
-  assert.deepEqual(archives, []);
-
-  // Attempt 2 (no reset!): reuses successor #1; "ask one" retried with same clientMsgId (deduped!), "ask two" fails.
-  await assert.rejects(() => performBrainstormRestart(
-    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  ));
-  assert.equal(creates.length, 1, "retry 2 must reuse successor #1");
-  assert.deepEqual(archives, []);
-  const m1Calls = sendCalls.filter((s) => s.text === "ask one");
-  assert.equal(m1Calls.length, 2);
-  assert.equal(m1Calls[0].opts.clientMsgId, m1Calls[1].opts.clientMsgId, "uncertain retry must reuse same clientMsgId");
-
-  // Attempt 3 (no reset!): reuses successor #1; "ask one" is now confirmed so NOT re-sent; "ask two" succeeds; old Buddy retired.
-  const res = await performBrainstormRestart(
-    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
-    rootDir,
-  );
-  assert.equal(res.ok, true);
-  assert.equal(res.newAgentId, creates[0].id);
-  assert.equal(creates.length, 1, "retry 3 must still NOT create a second successor");
-  assert.equal(sendCalls.filter((s) => s.text === "ask one").length, 2, "confirmed ask one must NOT be sent again");
-  const m2Calls = sendCalls.filter((s) => s.text === "ask two");
-  assert.equal(m2Calls.length, 2);
-  assert.equal(m2Calls[0].opts.clientMsgId, m2Calls[1].opts.clientMsgId, "retry of ask two must reuse same clientMsgId");
-  assert.deepEqual(archives, [old.id]);
-  const ownerRows = (logs.get(res.newAgentId) ?? []).filter((e) => e.type === "input" && e.owner === true);
-  assert.deepEqual(ownerRows.map((e) => e.text), ["ask one", "ask two"], "each message appears exactly once in order");
 });
 
 // L2: retired-notice filtering applies only to server rows, never agent rows.

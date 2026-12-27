@@ -324,9 +324,9 @@ test("thinkingSelect onChange while staged makes zero live model or thinking cal
   }
 });
 
-test("AgentDrawer forwards stagedSwitch.model/modeId/thinkingOptionId through triggerBrainstormRestart with recap-only pendingPrompt", () => {
-  // M1: Buddy provider switch passes recap-only pendingPrompt with deferOpenTab: true, then sends the owner's text separately.
-  assert.match(agentSrc, /triggerBrainstormRestart\(\{\s*agent,\s*teamId,\s*laneId,\s*reason:\s*"provider-switch",\s*usedTokens:\s*bsUsedTokens,\s*pendingPrompt:\s*recap \|\| undefined,\s*profileName:\s*switchTarget\.profile,\s*model:\s*switchTarget\.model,\s*modeId:\s*switchTarget\.modeId,\s*thinkingOptionId:\s*switchTarget\.thinkingOptionId,\s*deferOpenTab:\s*true,\s*\}\)/s);
+test("AgentDrawer forwards stagedSwitch.model/modeId/thinkingOptionId through doRestart → triggerBrainstormRestart", () => {
+  // doRestart -> triggerBrainstormRestart: the restart path forwards the staged model/modeId/thinkingOptionId.
+  assert.match(agentSrc, /await doRestart\("provider-switch", recentTurnsAndMessage, switchTarget\.profile, switchTarget\.model, switchTarget\.modeId, switchTarget\.thinkingOptionId\)/);
   // doRestart → triggerBrainstormRestart passes the three through (not just the profile).
   assert.match(agentSrc, /profileName,\s*model,\s*modeId,\s*thinkingOptionId,\s*\}\);/s);
 });
@@ -342,7 +342,7 @@ test("AgentDrawer worker switches send staged settings and profile overrides to 
     import { providerSwitchLabels } from ${handoffUrl};
     ${helper}
     export async function switchWorker(switchTarget, runnerSpawn, nextLabels = {}) {
-      const agent = { id: "old" }, recap = "Recent conversation before provider switch:\\n\\nAssistant: hi";
+      const agent = { id: "old" }, recentTurnsAndMessage = "resume";
       ${spawn}
     }
   `);
