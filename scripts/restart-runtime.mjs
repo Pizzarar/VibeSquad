@@ -1107,7 +1107,7 @@ export function applyLaunchEnv(opts, env = process.env) {
   return env;
 }
 
-// idea-4002: OS-owned mutex name in front of restart-runtime.lock so one restart runs at a time and the OS frees it on exit.
+// idea-4002: OS-owned mutex name in front of restart-runtime.lock; only the name holder touches the lock file, busy/unavailable always refuses.
 // Single-user app: another Linux account holding the abstract socket only causes refusal, never two restarts (M2 accepted).
 export function restartPipePath(outDir, platform = process.platform) {
   const key = platform === 'win32' ? realpathSync.native(outDir).toLowerCase() : realpathSync(outDir);
@@ -1208,7 +1208,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     return result;
   }
 
-  // Idempotence: one restart at a time. A second run while the first is alive exits; a dead holder's lock is taken over.
+  // Idempotence: one restart at a time. Only the OS-name holder may touch the lock file; a live holder under 45 min refuses.
   mkdirSync(outDir, { recursive: true });
   const lockFile = path.join(outDir, 'restart-runtime.lock');
   const markerFile = path.join(configDir, 'server.restarting');
@@ -1221,29 +1221,26 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
 
   const LOCK_STALE_MS = 45 * 60000;
   let lastCode = null;
-  const onNameError = (e) => { lastCode = e?.code ?? null; };
-  const refuseBusy = (holder) => {
+  const refuseBusy = (holder, stale = false) => {
     const who = holder?.pid ? ` (pid ${holder.pid})` : '';
-    step('abort', { reason: `another restart is running${who}` });
-    emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
+    const note = stale ? `; lock file is ${Math.floor((d.now() - holder.at) / 60000)} min old, ${holder?.pid ? `pid ${holder.pid}` : 'the holder'} may be stuck and can be stopped by hand` : '';
+    step('abort', { reason: `another restart is running${who}${note}` });
+    emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}${note}` });
     result.errors.push('already running'); result.alreadyRunning = true; return result;
   };
   const refuseName = (holder) => {
-    if (lastCode === 'EADDRINUSE') return refuseBusy(holder);
+    if (lastCode === 'EADDRINUSE') return refuseBusy(holder, Number.isFinite(holder?.at) && d.now() - holder.at > LOCK_STALE_MS);
     const suffix = lastCode ? ` (${lastCode})` : '';
     step('restart mutex unavailable', { code: lastCode });
     emitGuardOutcome({ ok: false, reason: 'lock-failed', message: `vs restart: could not take restart lock${suffix}` });
     result.errors.push(`could not take restart lock${suffix}`); return result;
   };
-  const name = await takeRestartName(outDir, d.platform, onNameError);
-  const staleOk = (h) => typeof h?.at === 'number' && Number.isFinite(h.at) && d.now() - h.at >= LOCK_STALE_MS;
-  if (name === 'busy') { const holder = readJson(lockFile); if (!staleOk(holder)) return refuseName(holder); }
-  const nameServer = name && name !== 'busy' ? name : null;
+  const nameServer = await takeRestartName(outDir, d.platform, (e) => { lastCode = e?.code ?? null; });
+  if (nameServer === 'busy') return refuseName(readJson(lockFile));
   let lockTaken = false;
   try {
     if (!takeLock()) {
       const holder = readJson(lockFile);
-      if (name === 'busy' && !staleOk(holder)) return refuseName(holder);
       if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < LOCK_STALE_MS) return refuseBusy(holder);
       rmSync(lockFile, { force: true });
       if (!takeLock()) { emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' }); result.errors.push('could not take restart lock'); return result; }

@@ -65,21 +65,21 @@ function runChild(modeConfig) {
 
     const cfg = JSON.parse(process.env.RMX_CFG);
 
-    // Optional pause right before writing restart-runtime.lock (between taking OS name and writing lock file).
-    if (cfg.pauseBeforeLockFile) {
-      const origWrite = fs.writeFileSync;
+    // Optional pause right before writing or removing restart-runtime.lock.
+    if (cfg.pauseBeforeLockFile || cfg.pauseBeforeRmLock) {
+      const target = cfg.pauseBeforeRmLock ? 'rmSync' : 'writeFileSync';
+      const orig = fs[target];
       let pausedOnce = false;
-      fs.writeFileSync = function patchedWrite(file, data, opts) {
-        if (!pausedOnce && String(file) === cfg.lockFile && opts && opts.flag === 'wx') {
+      fs[target] = function patched(file, ...rest) {
+        const match = cfg.pauseBeforeRmLock ? String(file) === cfg.lockFile : (String(file) === cfg.lockFile && rest[1]?.flag === 'wx');
+        if (!pausedOnce && match) {
           pausedOnce = true;
-          origWrite(cfg.pausedSignal, String(process.pid));
+          fs.writeFileSync(cfg.pausedSignal, String(process.pid));
           const sab = new Int32Array(new SharedArrayBuffer(4));
           const end = Date.now() + 5000;
-          while (!fs.existsSync(cfg.releaseSignal) && Date.now() < end) {
-            Atomics.wait(sab, 0, 0, 15);
-          }
+          while (!fs.existsSync(cfg.releaseSignal) && Date.now() < end) Atomics.wait(sab, 0, 0, 15);
         }
-        return origWrite.apply(this, arguments);
+        return orig.apply(this, arguments);
       };
       syncBuiltinESMExports();
     }
@@ -362,39 +362,23 @@ test("holder finishes quickly while contender already refused: contender does no
   assert.deepEqual(readEntries(entriesFile), [String(holder.child.pid)], "only one restart entered");
 });
 
-test("holder alive with lock `at` 44 minutes old is refused; 46 minutes old does base takeover", async () => {
-  for (const [ageMin, expectRefused] of [[44, true], [46, false]]) {
+test("holder alive with lock `at` 44 minutes old is refused; 46 minutes old with busy name is also refused", async () => {
+  for (const ageMin of [44, 46]) {
     const dirs = makeWorldDirs();
     const entriesFile = path.join(dirs.root, "entries.log");
     const enteredSignal = path.join(dirs.root, "entered");
     const holdInBodySignal = path.join(dirs.root, "release");
-
-    const holder = runChild({
-      ...dirs,
-      entriesFile,
-      enteredSignal,
-      holdInBodySignal,
-      nowOffsetMs: -ageMin * 60000,
-    });
+    const holder = runChild({ ...dirs, entriesFile, enteredSignal, holdInBodySignal, nowOffsetMs: -ageMin * 60000 });
     await waitForFile(enteredSignal);
     const holderPid = holder.child.pid;
-
     const contender = await runChild({ ...dirs, entriesFile }).done;
-    if (expectRefused) {
-      assert.equal(contender.result?.alreadyRunning, true, `${ageMin}m old lock should be refused`);
-      assert.ok(contender.result.logs.some((l) => l.includes(`pid ${holderPid}`)), `should name holder pid ${holderPid}`);
-      assert.deepEqual(readEntries(entriesFile), [String(holderPid)], "contender must not enter");
-    } else {
-      assert.equal(contender.result?.alreadyRunning, false, `${ageMin}m old lock should take over; stderr=${contender.stderr}`);
-      assert.equal(readEntries(entriesFile).length, 2, "contender entered via base takeover");
-    }
-
+    assert.equal(contender.result?.alreadyRunning, true, `${ageMin}m old lock with busy name must be refused`);
+    assert.ok(contender.result.logs.some((l) => l.includes(`pid ${holderPid}`)), `should name holder pid ${holderPid}`);
+    assert.deepEqual(readEntries(entriesFile), [String(holderPid)], "contender must not enter");
     writeFileSync(holdInBodySignal, "go");
     await holder.done;
   }
 });
-
-// Replaced in round 7 by R7 table case "bind error EACCES refuses with lock-failed and never touches lock file".
 
 test("in-process sequential runs: name is free after success, exception under lock, already-running, and lock-failed", { skip: skipWithoutOsName }, async () => {
   const { restartRuntime } = await import(SCRIPT_URL);
@@ -498,45 +482,68 @@ test("grandchild process started by holder does not keep the name after holder e
   }
 });
 
-test("hung holder keeps the name; 46-minute-old lock file is taken over; taker finishes and removes file; next run with no lock file refuses", { skip: skipWithoutOsName }, async () => {
+test("three-process H1: A holds aged lock, B sees EADDRINUSE, A finishes, C takes name and enters, B resumes -> B refuses and leaves C lock untouched", { skip: skipWithoutOsName }, async () => {
+  const dirs = makeWorldDirs();
+  const entriesFile = path.join(dirs.root, "entries.log");
+  const aEntered = path.join(dirs.root, "a-entered");
+  const aRelease = path.join(dirs.root, "a-release");
+  const bPaused = path.join(dirs.root, "b-paused");
+  const bRelease = path.join(dirs.root, "b-release");
+  const cEntered = path.join(dirs.root, "c-entered");
+  const cRelease = path.join(dirs.root, "c-release");
+
+  const procA = runChild({ ...dirs, entriesFile, enteredSignal: aEntered, holdInBodySignal: aRelease, nowOffsetMs: -46 * 60000 });
+  await waitForFile(aEntered);
+
+  const procB = runChild({ ...dirs, entriesFile, pauseBeforeRmLock: true, pausedSignal: bPaused, releaseSignal: bRelease });
+  const bRace = await Promise.race([
+    waitForFile(bPaused, 4000).then(() => "paused"),
+    procB.done.then((out) => ({ out })),
+  ]);
+
+  if (bRace === "paused") {
+    writeFileSync(aRelease, "go");
+    await procA.done;
+    const procC = runChild({ ...dirs, entriesFile, enteredSignal: cEntered, holdInBodySignal: cRelease });
+    await waitForFile(cEntered);
+    const cLockBefore = readFileSync(dirs.lockFile, "utf8");
+    writeFileSync(bRelease, "go");
+    const outB = await procB.done;
+    const cLockAfter = existsSync(dirs.lockFile) ? readFileSync(dirs.lockFile, "utf8") : null;
+    writeFileSync(cRelease, "go");
+    await procC.done;
+    assert.equal(outB.result?.alreadyRunning, true, `B must refuse; entries=${readEntries(entriesFile).join(",")}`);
+    assert.equal(cLockAfter, cLockBefore, "C's fresh lock file must stay untouched");
+    assert.deepEqual(readEntries(entriesFile), [String(procA.child.pid), String(procC.child.pid)]);
+    return;
+  }
+
+  assert.equal(bRace.out.result?.alreadyRunning, true, `B must refuse; stderr=${bRace.out.stderr}`);
+  writeFileSync(aRelease, "go");
+  await procA.done;
+  const procC = runChild({ ...dirs, entriesFile, enteredSignal: cEntered, holdInBodySignal: cRelease });
+  await waitForFile(cEntered);
+  assert.equal(JSON.parse(readFileSync(dirs.lockFile, "utf8")).pid, procC.child.pid, "C owns lock file");
+  writeFileSync(cRelease, "go");
+  await procC.done;
+  assert.deepEqual(readEntries(entriesFile), [String(procA.child.pid), String(procC.child.pid)]);
+});
+
+test("free OS name with 46-minute-old live lock file is taken over (base rule)", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
   const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
-  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
-  const hungSrv = net.createServer((s) => s.destroy());
-  const hungPath = await osSocketPath(dirs.outDir);
-  await new Promise((resolve, reject) => {
-    hungSrv.once("error", reject);
-    hungSrv.listen({ path: hungPath, exclusive: true }, resolve);
-  });
-  try {
-    let clock = Date.now();
-    let entered = 0;
-    let sleepCalls = 0;
-    const deps = stubDeps({
-      onEnter: () => { entered += 1; },
-      now: () => clock,
-      sleep: (ms) => { clock += ms; sleepCalls += 1; return Promise.resolve(); },
-      pidAlive: (p) => p === 555555,
-    });
-
-    writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
-    const taker = await restartRuntime(opts, deps, env, () => {});
-    assert.equal(taker.alreadyRunning, undefined, "46-minute-old lock file must be taken over");
-    assert.equal(entered, 1, "taker entered");
-    assert.equal(existsSync(dirs.lockFile), false, "taker removed lock file");
-    assert.equal(sleepCalls, 0, "must not wait when name is busy");
-
-    // Hung holder still holds the OS name, and there is no lock file now -> must refuse (round 7 H2).
-    sleepCalls = 0;
-    const next = await restartRuntime(opts, deps, env, () => {});
-    assert.equal(next.alreadyRunning, true, "next run with missing lock file must refuse");
-    assert.equal(entered, 1, "next run must not enter");
-    assert.equal(existsSync(dirs.lockFile), false, "next run must not create lock file");
-    assert.equal(sleepCalls, 0, "must not wait when name is busy");
-  } finally {
-    await new Promise((r) => hungSrv.close(() => r()));
-  }
+  let entered = 0;
+  writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: Date.now() - 46 * 60000 }));
+  const r = await restartRuntime(
+    { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
+    stubDeps({ onEnter: () => { entered += 1; }, pidAlive: (p) => p === 555555 }),
+    env,
+    () => {}
+  );
+  assert.equal(r.alreadyRunning, undefined, "free name with 46m old file must take over");
+  assert.equal(entered, 1);
+  assert.equal(existsSync(dirs.lockFile), false);
 });
 
 test("directory at lock-file path: first call throws as on base; after removing it, same process can run at once", { skip: skipWithoutOsName }, async () => {
@@ -559,12 +566,6 @@ test("directory at lock-file path: first call throws as on base; after removing 
   assert.equal(entered, 1, "retry entered");
 });
 
-// Deleted: H1 ("name busy, file exists at first and is removed right after; name freed 300 ms later") pinned the deleted 20 x 100 ms wait.
-
-// Replaced in round 7 by R7 table cases:
-// - "busy + empty file with 24h old mtime refuses"
-// - "busy + missing file refuses"
-// Deleted row: "busy then EACCES refuses with lock-failed" pinned retrying after EADDRINUSE.
 test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", async (t) => {
   const { restartRuntime } = await import(SCRIPT_URL);
   const fs = await import("node:fs");
@@ -574,7 +575,7 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
     { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0 } },
     { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
     { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 0, preserveFile: true } },
-    { name: "busy + recorded holder 46 min old goes on", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { enter: true, entered: 1, sleeps: 0 } },
+    { name: "busy + recorded holder 46 min old refuses with age and stuck hint", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { reason: "already-running", msgParts: ["46 min", "pid 555555", "stuck", "by hand"], entered: 0, sleeps: 0, preserveFile: true } },
     { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 0, preserveFile: true } },
   ];
 
@@ -610,7 +611,9 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
         };
         syncBuiltinESMExports();
       } else if (row.setup === "stale-46m") {
-        writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
+        beforeContent = JSON.stringify({ pid: 555555, at: clock - 46 * 60000 });
+        writeFileSync(dirs.lockFile, beforeContent);
+        beforeMtime = statSync(dirs.lockFile).mtimeMs;
       } else if (row.setup === "young") {
         beforeContent = JSON.stringify({ pid: 555555, at: clock });
         writeFileSync(dirs.lockFile, beforeContent);
@@ -671,6 +674,9 @@ test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES", a
         }
         if (row.expect.codeInMsg) {
           assert.ok(guardLine.includes(row.expect.codeInMsg), `expected ${row.expect.codeInMsg} in ${guardLine}`);
+        }
+        for (const part of row.expect.msgParts ?? []) {
+          assert.ok(guardLine.includes(part), `expected ${part} in ${guardLine}`);
         }
         if (row.expect.preserveFile) {
           assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
@@ -764,7 +770,6 @@ test("M1: cleanup throws (directory at marker path): rejects as on base and rele
   }
 });
 
-// Replaced deleted test "busy, no file, and name is freed within 2 seconds: enters as owner" (pinned the deleted 20 x 100 ms wait).
 test("busy name with no lock file refuses at once with 0 sleeps even if name would be freed on next try", async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
@@ -896,58 +901,6 @@ test("release order releases OS name before removing lock file, and restart star
   assert.equal(first.result?.alreadyRunning, false, `first stderr=${first.stderr}`);
   assert.equal(second.result?.alreadyRunning, false, `second stderr=${second.stderr}`);
   assert.equal(readEntries(entriesFile).length, 2, "both sequential child restarts entered");
-});
-
-test("R8 M2: live fresh holder + busy name refuses with 0 sleeps even if name would be freed on the next try", async () => {
-  const dirs = makeWorldDirs();
-  const { restartRuntime } = await import(SCRIPT_URL);
-  const origCreateServer = net.createServer;
-  let clock = Date.now();
-  let listens = 0;
-  let sleeps = 0;
-  let entered = 0;
-  writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock }));
-
-  net.createServer = () => {
-    const ee = new EventEmitter();
-    ee.listen = (_opts, cb) => {
-      listens += 1;
-      if (listens === 1) {
-        setImmediate(() => ee.emit("error", Object.assign(new Error("busy"), { code: "EADDRINUSE" })));
-      } else {
-        setImmediate(() => cb?.());
-      }
-      return ee;
-    };
-    ee.unref = () => ee;
-    ee.close = (cb) => cb?.();
-    return ee;
-  };
-  const logs = [];
-  try {
-    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
-    const r = await restartRuntime(
-      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
-      {
-        ...stubDeps({
-          onEnter: () => { entered += 1; },
-          now: () => clock,
-          sleep: (ms) => { clock += ms; sleeps += 1; rmSync(dirs.lockFile, { force: true }); return Promise.resolve(); },
-          pidAlive: (p) => p === 555555,
-        }),
-        platform: "linux",
-      },
-      env,
-      (line) => logs.push(line)
-    );
-    assert.equal(r.alreadyRunning, true, "must refuse when lock records a live fresh holder");
-    assert.equal(entered, 0, "must not enter restart body");
-    assert.equal(sleeps, 0, "must refuse with 0 sleeps");
-    assert.equal(listens, 1, "must not retry after seeing live fresh holder");
-    assert.ok(logs.some((l) => l.includes('"reason":"already-running"') && l.includes("pid 555555")), "must report holder pid");
-  } finally {
-    net.createServer = origCreateServer;
-  }
 });
 
 test("R8 M1: mixed-case Windows path gives helper and production the same name", async () => {
