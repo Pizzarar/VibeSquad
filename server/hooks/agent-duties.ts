@@ -587,7 +587,11 @@ const WAKE_TYPES = new Set(["done", "blocker", "decision", "needs-you", "you", L
 // - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
 // - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded)
 // - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
-export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
+// idea-4045: permanent cert/authority errors (idea-1428: unknown CA/authority, cert verify failed, wrong TLS version) are never
+// transient, same tokens as src/antigravity.ts TLS_TRANSIENT_RE and runner/adapters/acp.mjs UPSTREAM_FAILURE_RE. handleFailure also
+// checks PERMANENT_TLS_ERROR first, so a message that carries another transient token (googleapis, EOF) is not retried either.
+export const PERMANENT_TLS_ERROR = /unknown (?:ca|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number/i;
+export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown (?:ca|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
 const MAX_RETRIES = 2;
 const MAX_TEXT = 240;
 const REPO_ROOT = path.resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta?.dirname === "string" ? path.join(import.meta.dirname, "..", "..") : path.join(os.homedir(), "projects", "VibeSquad")));
@@ -4865,6 +4869,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 1: before agent.create ---------------------------------------
 
     type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void | Promise<void> };
+    /** idea-2728: the live (unarchived) agent stamped with this dispatch lease token, "" when none or the roster is unreadable. */
+    const dispatchLeaseHolder = async (token: string): Promise<string> => {
+      if (!token || !paseoApi?.agents?.list) return "";
+      try {
+        const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true } } as any);
+        const hit = ((res?.entries ?? []) as any[]).map(e => e?.agent)
+          .find(a => a?.id && !a.archivedAt && a.labels?.["vs.dispatch-lease"] === token);
+        return hit ? String(hit.id) : "";
+      } catch (err) {
+        log(`dispatch lease lookup failed: ${err}`);
+        return "";
+      }
+    };
     stops.push(
       server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
@@ -4874,7 +4891,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const out = await beforeAgentCreate(ctx, st, dispatch);
           const { lease, settleWaiver } = dispatch;
           if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
-          if (lease || settleWaiver) ctx.onDispatch?.(async id => {
+          if (lease || settleWaiver) ctx.onDispatch?.(async dispatchedId => {
+            // idea-2728: an "aborted" dispatch (no id: the create call failed or timed out) may still have created the agent.
+            // Reconcile by its vs.dispatch-lease label first, so the waiver and slot follow the live agent instead of being
+            // released (which let a second waived-stamped reviewer start and queue a second spot-check card).
+            const id = dispatchedId || (lease ? await dispatchLeaseHolder(lease.token) : "") || undefined;
+            if (id && !dispatchedId) log(`dispatch settlement: aborted dispatch reconciled to ${id} by vs.dispatch-lease`);
             try { await settleWaiver?.(id); }
             catch (err) {
               log(`review-waiver settlement failed for ${id || "aborted dispatch"}: ${err}`);
@@ -8133,6 +8155,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const message = String(error.message ?? "");
       const rateLimited = error.kind === "transient-rate-limit";
       if (regionBlocked || REGION_BLOCKED_RE.test(message)) return false;
+      if (PERMANENT_TLS_ERROR.test(message)) {
+        log(`TLS cert/authority error on ${agent.id}: not transient, no A4 retry (idea-4045)`);
+        return false;
+      }
       if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return false;
       const metric = (detail: string) => {
         if (rateLimited) logProfileMetric(agent.labels ?? {}, agent.cwd, `fallback=transient kind=transient-rate-limit agent=${agent.id} provider=${agent.provider} pool=${spawnFamily(agent.provider, agent.model)} ${detail}`, [agent.id]);

@@ -11,7 +11,8 @@ function validateLedger(doc) {
     if (!lease || typeof lease.token !== "string" || !lease.token
       || typeof lease.pool !== "string" || !lease.pool || typeof lease.role !== "string" || !lease.role
       || typeof lease.unknown !== "boolean" || !Number.isFinite(lease.until)
-      || (lease.id != null && typeof lease.id !== "string")) {
+      || (lease.id != null && typeof lease.id !== "string")
+      || (lease.released != null && typeof lease.released !== "boolean")) {
       throw new Error("Invalid dispatch ledger: malformed lease");
     }
   }
@@ -23,6 +24,10 @@ function validateLedger(doc) {
 
 // Runner creation can be in a CLI process and completion in the server. Read
 // once for ranking and recheck under the shared file lock at admission.
+// idea-2728: a released pending lease stays as an uncounted tombstone this long, so a late agent.created bind (the runner
+// created the agent after the spawn call already gave up) revives it instead of leaving that agent running uncounted.
+export const RELEASED_LEASE_GRACE_MS = 5 * 60_000;
+
 export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.now } = {}) {
   const empty = () => ({ leases: [], stopped: [], notices: [] });
   let data = empty();
@@ -56,8 +61,9 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   function state(pool, role, known) {
     prune();
     if (!known && data.stopped.includes(pool)) return { blocked: "canary-failed" };
-    if (!known && data.leases.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
-    return { count: data.leases.filter(l => l.pool === pool).length };
+    const live = data.leases.filter(l => !l.released);
+    if (!known && live.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
+    return { count: live.filter(l => l.pool === pool).length };
   }
   return {
     refresh, state,
@@ -82,13 +88,29 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
       });
       return lease;
     },
-    releasePending(token) {
-      return change(() => { data.leases = data.leases.filter(l => l.token !== token || l.id); });
+    // tombstone=false: the lease can never back a runner agent (a tools-off guest call), so drop it outright.
+    releasePending(token, { tombstone = true } = {}) {
+      return change(() => {
+        const lease = data.leases.find(l => l.token === token && !l.id);
+        if (!lease) return;
+        if (!tombstone) {
+          data.leases = data.leases.filter(l => l !== lease);
+          return;
+        }
+        lease.released = true;
+        lease.until = Math.min(lease.until, clock() + RELEASED_LEASE_GRACE_MS);
+      });
     },
     bind(token, id) {
       return change(() => {
         const lease = data.leases.find(l => l.token === token);
-        if (lease && !lease.id) lease.id = id;
+        if (!lease || lease.id) return;
+        lease.id = id;
+        // idea-2728: the agent exists after all: the lease counts again for its full TTL.
+        if (lease.released) {
+          delete lease.released;
+          lease.until = clock() + ttlMs;
+        }
       });
     },
     async finish(id, failed = false) {

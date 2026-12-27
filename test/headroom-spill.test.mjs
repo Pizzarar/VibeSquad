@@ -442,6 +442,47 @@ test("concurrent identical title and cwd use the lease of the actual create", as
   } finally { stop(); }
 });
 
+test("idea-2728: an aborted dispatch whose agent exists keeps its lease (reconciled by vs.dispatch-lease)", async () => {
+  let create;
+  const slots = createDispatchSlots();
+  const live = [];
+  const plugin = createPlugin({
+    startWatcher: false, dispatchSlots: slots, cappedProviders: {},
+    usageProviders: poolIds().map(id => sample(id, 10)),
+  });
+  const stop = plugin({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  stop.setPaseo({ agents: { list: async () => ({ entries: live.map(agent => ({ agent })) }) } });
+  const dispatch = async () => {
+    let settle, token;
+    const request = { config: { cwd: dir, title: "Raced worker" }, labels: { role: "worker", profile: "Implement" } };
+    await create({ request, onDispatch: (callback, id) => { settle = callback; token = id; } });
+    return { settle, token };
+  };
+  try {
+    // Race: the create POST failed client-side, but the runner made the agent (it carries the lease label).
+    const a = await dispatch();
+    assert.ok(a.token);
+    live.push({ id: "runner-raced", labels: { "vs.dispatch-lease": a.token } });
+    await a.settle();
+    assert.equal(slots.state(primary, role, true).count, 1, "the raced agent still holds its slot");
+    await slots.finish("runner-raced");
+    assert.equal(slots.state(primary, role, true).count, 0);
+    // A truly aborted dispatch (no labeled agent, or only an archived one) still releases.
+    const b = await dispatch();
+    live.push({ id: "runner-gone", archivedAt: "2026-12-27T00:00:00Z", labels: { "vs.dispatch-lease": b.token } });
+    await b.settle();
+    assert.equal(slots.state(primary, role, true).count, 0);
+    // Late agent.created after the release: the bind revives the uncounted tombstone.
+    await slots.bind(b.token, "runner-late");
+    assert.equal(slots.state(primary, role, true).count, 1);
+    await slots.finish("runner-late");
+    assert.equal(slots.state(primary, role, true).count, 0);
+  } finally { stop(); }
+});
+
 test("legacy automatic fallback excludes a top-only candidate on normal and mechanical work", () => {
   const opus = modelRows().find(row => row.spillLast);
   const source = { name: "Source", role, provider: primary, model: route.model };

@@ -323,3 +323,28 @@ test("R2 L1: capped providers are skipped, everything capped -> no-alternate, un
   assert.equal(f3.created.length, 0);
   assert.match(metrics("rn-l1-nots").at(-1).text, /reason=stale-exit/);
 });
+
+test("idea-4045: a TLS cert/authority failure is never an A4 transient retry, even next to another transient token", async () => {
+  const cases = [
+    "Post https://generativelanguage.googleapis.com/v1: tls: failed to verify certificate: x509: certificate signed by unknown authority",
+    "TLS handshake failed: x509: certificate signed by unknown authority",
+    "write EPROTO 140234:error:0A00010B:SSL routines::wrong version number (ERR_SSL_WRONG_VERSION_NUMBER)",
+    "unexpected EOF during TLS handshake: cert verify failed",
+  ];
+  for (const [i, message] of cases.entries()) {
+    const id = `rn-tls-${i}`;
+    const f = fakeRunner({ id });
+    await withHost(f, async (host) => {
+      await emitFailedTurn(host, f, id, message);
+      await sleep(150); // past the 30 ms A4 backoff
+    });
+    assert.equal(f.sends.filter((s) => s.id === id).length, 0, `no A4 resend: ${message}`);
+  }
+  // Control: a transient TLS handshake timeout is still retried once.
+  const f = fakeRunner({ id: "rn-tls-ok" });
+  await withHost(f, async (host) => {
+    await emitFailedTurn(host, f, "rn-tls-ok", "Post https://api.example.com: net/http: TLS handshake timeout");
+    await sleep(150);
+  });
+  assert.equal(f.sends.filter((s) => s.id === "rn-tls-ok").length, 1);
+});

@@ -166,7 +166,8 @@ export async function prepareShadow(home, row, { run = runGuestSeat, git = defau
       const raw = await run(seat, { prompt, baseHome: home, capOpts: capOptions(home, extra) });
       return shadowResult(raw, seat.model);
     } finally {
-      await slots.releasePending(lease.token);
+      // idea-2728: a guest call never creates a runner agent (no vs.dispatch-lease holder to reconcile): release outright.
+      await slots.releasePending(lease.token, { tombstone: false });
     }
   } };
 }
