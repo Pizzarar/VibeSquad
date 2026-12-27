@@ -3124,3 +3124,149 @@ test("Conf64 H1: preserve unsaved note on transient 503 save failure after switc
     await ctxB.close();
   }
 });
+
+test("Conf68 H1: preserve unsaved note when PATCH returns 503 BEFORE switching to Room", { timeout: 60_000 }, async () => {
+  let serverMarks = { cards: {}, questions: {} };
+  const patches = [];
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patches.push(body);
+        if (patches.length === 1) {
+          return route.fulfill({ status: 503, json: { ok: false, error: "Temporarily unavailable" } });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await campNote.waitFor();
+
+    // Mounted PATCH returns 503 and displays Save failed while still in What's changing.
+    await campNote.fill("mounted 503 note");
+    await campNote.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Save failed:"));
+    assert.equal(patches.length, 1);
+
+    // Switch to Room, then reopen What's changing.
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-lineup").waitFor();
+    await page.getByTestId("conf-view-changes").click();
+
+    const restoredNote = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await restoredNote.waitFor();
+    assert.equal(await restoredNote.inputValue(), "mounted 503 note");
+    const banner = page.getByTestId("conf-changes-conflict-banner");
+    assert.ok(await banner.isVisible());
+    assert.match(await banner.textContent(), /1 pending change/);
+    assert.ok(await page.getByTestId("conf-changes-save-preserved").isVisible());
+    assert.ok(await page.getByTestId("conf-changes-discard-preserved").isVisible());
+
+    // Blurring a restored draft must not auto-PATCH.
+    await restoredNote.focus();
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(550);
+    assert.equal(patches.length, 1, "tabbing out of restored mounted-503 draft must NOT auto-PATCH");
+
+    // Save preserved changes persists it on subsequent 200.
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(serverMarks.cards["card-camp"]?.note, "mounted 503 note");
+    assert.equal(patches.length, 2);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf68 M2: empty room shows honest empty state and does not POST /changes/generate", { timeout: 60_000 }, async () => {
+  const emptyRoom = {
+    ...makeRoom(),
+    slate: "",
+    docs: [],
+    rounds: [],
+  };
+  let generateCalls = 0;
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = emptyRoom;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "idle" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: emptyRoom } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({
+          json: {
+            ok: true,
+            generating: false,
+            needsGenerate: false,
+            changes: {
+              ...makeFallbackChanges(),
+              cards: [],
+              questions: [],
+              final: true,
+            },
+          },
+        });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate`) {
+        generateCalls += 1;
+        return route.fulfill({ status: 500, json: { ok: false, error: "must not generate on empty room" } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-empty").waitFor();
+    assert.match(await page.getByTestId("conf-changes-empty").textContent(), /Nothing to compare yet/);
+    assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-retry").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-room-note").count(), 0);
+    await page.waitForTimeout(300);
+    assert.equal(generateCalls, 0, "empty room must never POST /changes/generate");
+  } finally {
+    await ctx.close();
+  }
+});

@@ -2437,3 +2437,107 @@ test("Conf64 M2: exclude finalizer standard synthesis sections from Today baseli
   assert.equal(withBaselineParsed.cards[0].today, "The bunker currently has one exit.");
   assert.equal(withBaselineParsed.cards[1].today, "Not stated");
 });
+
+test("Conf68 M1: 1-3 spaces followed by a tab (4-column tab stop) start an indented code block, not a Setext heading", () => {
+  for (const indent of [" \t", "  \t", "   \t"]) {
+    const room = {
+      title: "Tab-Stop Indented Code Block",
+      lineup,
+      slate: [
+        "## Existing material",
+        "The bunker currently has one exit.",
+        "",
+        "## Proposed changes",
+        `${indent}Current state`,
+        "---",
+        "The proposed second exit is open overnight.",
+      ].join("\n"),
+      docs: [],
+      rounds: [],
+    };
+    const packet = buildChangesPacket(room);
+    const corpus = buildTodayBaselineCorpus(room, packet);
+    assert.ok(corpus.includes("bunker currently has one exit"));
+    assert.ok(!corpus.includes("proposed second exit is open overnight"), `indent ${JSON.stringify(indent)} must not end ## Proposed changes via Setext`);
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [{
+        section: "Bunker",
+        title: "Tab-stop proposal rejected",
+        today: "The proposed second exit is open overnight.",
+        todayQuote: "The proposed second exit is open overnight.",
+        change: "Add a second exit.",
+        modelsFor: [seatA.label],
+      }],
+    }), room, packet);
+    assert.equal(parsed.cards[0].today, "Not stated", `expected Not stated for indent ${JSON.stringify(indent)}`);
+    assert.equal(parsed.cards[0].todayQuote, undefined);
+  }
+});
+
+test("Conf68 M2: empty room (no Slate, no enabled docs, no ok replies) never triggers extraction", async () => {
+  let extractorCalls = 0;
+  opts.runExtractor = async () => {
+    extractorCalls += 1;
+    return JSON.stringify({
+      cards: [{
+        section: "Hallucinated",
+        title: "Invented card",
+        today: "Not stated",
+        change: "Should never be generated on an empty room.",
+        why: "Bug if invoked",
+        size: "S",
+        modelsFor: [seatA.label],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const emptyRoom = await service.create({ title: "Empty Room", squad: "efi", lineup, slate: "" });
+  const getRes = await call("GET", `rooms/${emptyRoom.id}/changes`);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.needsGenerate, false);
+  assert.equal(getRes.generating, false);
+  assert.equal(getRes.changes.final, true);
+  assert.equal(getRes.changes.source, "fallback");
+  assert.deepEqual(getRes.changes.cards, []);
+  assert.deepEqual(getRes.changes.questions, []);
+
+  const genRes = await call("POST", `rooms/${emptyRoom.id}/changes/generate`);
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, true);
+  assert.equal(genRes.changes.source, "fallback");
+  assert.deepEqual(genRes.changes.cards, []);
+  assert.deepEqual(genRes.changes.questions, []);
+  assert.equal(extractorCalls, 0, "generate must not invoke extractor on empty room");
+
+  // Direct extractRoomChanges call also short-circuits without invoking the extractor.
+  const direct = await extractRoomChanges(
+    {
+      title: "Whitespace and disabled doc only",
+      lineup,
+      slate: "   \n  ",
+      docs: [{ id: "d1", name: "off.md", text: "Ignored text", enabled: false }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat: seatA, status: "error", text: "failed" }] }],
+    },
+    { runExtractor: opts.runExtractor },
+  );
+  assert.equal(direct.source, "fallback");
+  assert.deepEqual(direct.cards, []);
+  assert.deepEqual(direct.questions, []);
+  assert.equal(extractorCalls, 0, "extractRoomChanges must not invoke extractor when there is no extractable content");
+
+  // Verify the service also treats whitespace-only slate + disabled doc as empty.
+  const offDocRoom = await service.create({ title: "Disabled Doc Only", squad: "efi", lineup, slate: "   " });
+  await service.changeDoc(offDocRoom.id, {
+    input: { name: "off.md", text: "Ignored disabled doc content.", enabled: false },
+  });
+  const offDocState = service.getChanges(offDocRoom.id);
+  assert.equal(offDocState.needsGenerate, false);
+  assert.equal(offDocState.changes.final, true);
+  assert.deepEqual(offDocState.changes.cards, []);
+  const offDocGen = await service.generateChanges(offDocRoom.id);
+  assert.equal(offDocGen.source, "fallback");
+  assert.deepEqual(offDocGen.cards, []);
+  assert.equal(extractorCalls, 0);
+});

@@ -17,6 +17,7 @@ import {
   cardProposalFingerprint,
   ChangesError,
   extractRoomChanges,
+  hasStructuredSourceContent,
   mergeChangeMarks,
   normalizeMarks,
   withCardFingerprints,
@@ -1015,6 +1016,15 @@ export function createConferenceRoom(opts = {}) {
     const currentRevision = roomSourceRevision(room);
     const currentRoundId = latestCompletedRoundForChanges(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
+    if (!hasStructuredSourceContent(room)) {
+      const empty = {
+        ...buildFallbackChanges(room),
+        sourceRevision: currentRevision,
+        sourceRoundId: currentRoundId,
+        final: true,
+      };
+      return { changes: empty, generating: false, needsGenerate: false };
+    }
     if (room.changes) {
       const savedRoundId = room.changes.sourceRoundId ?? room.changes.roundId ?? null;
       if (room.changes.sourceRevision === currentRevision && savedRoundId === currentRoundId) {
@@ -1039,6 +1049,14 @@ export function createConferenceRoom(opts = {}) {
     }
     const targetRevision = roomSourceRevision(snapshot);
     const targetRoundId = latestCompletedRoundForChanges(snapshot)?.roundId ?? null;
+    if (!hasStructuredSourceContent(snapshot)) {
+      return Promise.resolve({
+        ...buildFallbackChanges(snapshot),
+        sourceRevision: targetRevision,
+        sourceRoundId: targetRoundId,
+        final: true,
+      });
+    }
     const key = changesJobKey(id, targetRevision);
     const existing = inFlightChanges.get(key);
     if (existing) return existing;

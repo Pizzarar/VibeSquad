@@ -483,6 +483,16 @@ function isRecoverableGenerateError(err: unknown): boolean {
   return err instanceof TypeError || err instanceof SyntaxError;
 }
 
+function hasExtractableRoomContent(room: Room): boolean {
+  if (typeof room.slate === "string" && room.slate.trim().length > 0) return true;
+  if (Array.isArray(room.docs) && room.docs.some(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))) {
+    return true;
+  }
+  return Array.isArray(room.rounds) && room.rounds.some(r =>
+    Array.isArray(r?.replies) && r.replies.some(rep => rep?.status === "ok" && typeof rep.text === "string" && rep.text.trim().length > 0),
+  );
+}
+
 function normalizeServerMarks(raw?: OwnerChangeMarks): OwnerChangeMarks {
   if (!raw) return EMPTY_MARKS;
   return {
@@ -525,6 +535,7 @@ export function ConferenceChanges({
   const mountedRef = useRef(true);
   const inFlightSaveCountRef = useRef(0);
   const failedKeysRef = useRef<Map<string, string>>(new Map());
+  const failedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
 
@@ -619,7 +630,10 @@ export function ConferenceChanges({
     for (const [key, seq] of seqMap.entries()) {
       seqMap.set(key, seq + 1);
     }
-    if (conflict) failedKeysRef.current.clear();
+    if (conflict) {
+      failedKeysRef.current.clear();
+      failedPatchesRef.current.clear();
+    }
     const serverMarks = normalizeServerMarks(nextChanges.marks);
     let mergedMarks = serverMarks;
     const nextPreservedPatches = new Map<string, SaveChangeMarksInput>();
@@ -664,6 +678,7 @@ export function ConferenceChanges({
     const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
     failedKeysRef.current.clear();
+    failedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
     recoveryPollRef.current = false;
     setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
@@ -674,6 +689,11 @@ export function ConferenceChanges({
       timersRef.current.clear();
       const pending = Array.from(debouncedPatchesRef.current.entries());
       debouncedPatchesRef.current.clear();
+      const failed = Array.from(failedPatchesRef.current.entries());
+      failedPatchesRef.current.clear();
+      for (const [fieldKey, { patch, seq }] of failed) {
+        saveUnmountedTransientDraft(activeRoomId, fieldKey, patch, seq, seqMap);
+      }
       const snapshotChanges = changesRef.current;
       if (snapshotChanges?.final !== false) {
         const rev = snapshotChanges ? cardsRevisionOf(snapshotChanges) : "";
@@ -719,6 +739,7 @@ export function ConferenceChanges({
       timersRef.current.delete(fieldKey);
     }
     debouncedPatchesRef.current.delete(fieldKey);
+    failedPatchesRef.current.delete(fieldKey);
     const activeRoomId = roomIdRef.current;
     dirtyPatchesRef.current.set(fieldKey, { patch, seq });
     if (roomConflictDrafts.get(activeRoomId)?.has(fieldKey)) {
@@ -772,6 +793,7 @@ export function ConferenceChanges({
           lastSentValuesRef.current.set(fieldKey, sentText);
         }
         failedKeysRef.current.delete(fieldKey);
+        failedPatchesRef.current.delete(fieldKey);
         if (failedKeysRef.current.size > 0) {
           setSaveState("error");
           setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
@@ -804,14 +826,20 @@ export function ConferenceChanges({
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
         if (seqMap.get(fieldKey) !== seq) return;
         failedKeysRef.current.set(fieldKey, msg);
+        failedPatchesRef.current.set(fieldKey, { patch, seq });
         setSaveState("error");
         setSaveError(msg);
       }
     });
   }
 
+  const cards = changes?.cards ?? [];
+  const questions = changes?.questions ?? [];
+  const isFallback = changes?.source === "fallback";
+  const hasRoomContent = hasExtractableRoomContent(room);
+  const isEmptyRoom = Boolean(changes && !generating && !loadError && !hasRoomContent && cards.length === 0 && questions.length === 0);
   const isGenerating = generating || (changes?.final === false && !loadError);
-  const editsAllowed = Boolean(changes && !generating && changes.final !== false);
+  const editsAllowed = Boolean(changes && !generating && changes.final !== false && !isEmptyRoom);
   const editsLocked = locked || !editsAllowed;
 
   function scheduleTextPatch(fieldKey: string, _value: string, patch: SaveChangeMarksInput) {
@@ -820,6 +848,7 @@ export function ConferenceChanges({
     setMarksSynced(prev => applyMarkPatch(prev, patch));
     debouncedPatchesRef.current.set(fieldKey, { patch, seq });
     dirtyPatchesRef.current.set(fieldKey, { patch, seq });
+    failedPatchesRef.current.delete(fieldKey);
     const drafts = roomConflictDrafts.get(roomIdRef.current);
     if (drafts?.has(fieldKey)) {
       drafts.set(fieldKey, patch);
@@ -897,6 +926,7 @@ export function ConferenceChanges({
     clearRoomConflictDrafts(activeRoomId);
     setConflictDrafts([]);
     failedKeysRef.current.clear();
+    failedPatchesRef.current.clear();
     const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
     for (const [key, seq] of seqMap.entries()) {
@@ -1144,10 +1174,6 @@ export function ConferenceChanges({
       });
   }
 
-  const cards = changes?.cards ?? [];
-  const questions = changes?.questions ?? [];
-  const isFallback = changes?.source === "fallback";
-
   const sectionCounts = useMemo(() => {
     const counts = new Map<string, number>();
     let splits = 0;
@@ -1223,9 +1249,11 @@ export function ConferenceChanges({
               ? "Making cards from the room’s outcome and docs. Read-only until they finish."
               : loadError && changes?.final === false
                 ? "Couldn’t check card status. Read-only until cards finish loading — click Retry."
-                : isFallback
-                  ? "Plain points from the room’s outcome or replies. Mark each item, add notes, or Retry."
-                  : "Compare today with what the models propose, mark each idea, and add notes."}
+                : isEmptyRoom
+                  ? "Nothing to compare yet — run a round or add a Slate or doc in the Room view."
+                  : isFallback
+                    ? "Plain points from the room’s outcome or replies. Mark each item, add notes, or Retry."
+                    : "Compare today with what the models propose, mark each idea, and add notes."}
           </p>
         </div>
         <div className="cc-topbar-status">
@@ -1291,7 +1319,7 @@ export function ConferenceChanges({
         </div>
       )}
 
-      {changes?.source === "fallback" && (
+      {changes?.source === "fallback" && !isEmptyRoom && (
         <div className="cc-banner is-fallback" role="status" data-testid="conf-changes-fallback">
           <span className="cc-banner-text">
             Showing plain points from the room’s outcome right now — visual summary cards aren’t ready yet.
@@ -1369,11 +1397,13 @@ export function ConferenceChanges({
           {cards.length === 0 ? (
             <div className="cc-empty" data-testid="conf-changes-empty">
               <p>
-                {isFallback
-                  ? "No change cards yet. Run a round in the Room view or use Retry above to build cards from the current outcome."
-                  : "No change cards yet. Run a round in the Room view or click Retry to build cards from the current outcome."}
+                {isEmptyRoom
+                  ? "Nothing to compare yet. Run a round or add a Slate or doc in the Room view."
+                  : isFallback
+                    ? "No change cards yet. Run a round in the Room view or use Retry above to build cards from the current outcome."
+                    : "No change cards yet. Run a round in the Room view or click Retry to build cards from the current outcome."}
               </p>
-              {!isFallback && !loadError && (
+              {!isEmptyRoom && !isFallback && !loadError && (
                 <button
                   type="button"
                   className={secondaryBtn}

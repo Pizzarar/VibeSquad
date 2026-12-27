@@ -539,7 +539,7 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
 const PROPOSAL_HEADING_RE = /proposed|what would change|changes|decisions?|recommendations?|plan|next steps|where (?:the )?(?:seats|models) (?:agree|disagree)|open questions?|^\s*(?:final\s+)?slate\s*(?:\([^)]*\))?\s*$/i;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
-const INDENTED_CODE_LINE_RE = /^(?:[ ]{4}|\t)/;
+const INDENTED_CODE_LINE_RE = /^(?:[ ]{4}|[ ]{0,3}\t)/;
 const NON_PARAGRAPH_BOUNDARY_RE = /^[ ]{0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)/;
 
 function parseAtxHeading(line) {
@@ -616,7 +616,7 @@ function scanMarkdownSections(rawText) {
           }
           startIdx -= 1;
         }
-        // Leading 4-space/tab-indented lines right after a blank line or block boundary
+        // Leading 4-column indented lines (4 spaces or 0–3 spaces + tab) right after a blank line or block boundary
         // are an indented code block, not part of the paragraph.
         while (startIdx < current.lines.length && INDENTED_CODE_LINE_RE.test(current.lines[startIdx])) {
           startIdx += 1;
@@ -670,7 +670,7 @@ function stripProposalSlateSections(rawSlate) {
   return kept.join("\n").trim();
 }
 
-function hasStructuredSourceContent(room) {
+export function hasStructuredSourceContent(room) {
   if (!room || typeof room !== "object") return false;
   if (typeof room.slate === "string" && room.slate.trim()) return true;
   if (Array.isArray(room.docs) && room.docs.some(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())) {
@@ -1526,6 +1526,9 @@ export function pickExtractorSeat(room, capOpts = {}) {
  * Never throws: returns a Slate/replies fallback with `source: "fallback"` and `error` on failure.
  */
 export async function extractRoomChanges(room, opts = {}) {
+  if (!hasStructuredSourceContent(room)) {
+    return buildFallbackChanges(room);
+  }
   const timeoutMs = opts.timeoutMs ?? EXTRACTOR_TIMEOUT_MS;
   const packetWithBaseline = buildChangesPacketWithBaseline(room);
   const prompt = buildChangesPrompt(room);
