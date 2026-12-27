@@ -124,7 +124,8 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       const strip = await checkComfortableBar(page, theme);
       assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
 
-      // A plain click still selects a station; draggable tabs do not turn clicks into moves.
+      // A plain click still selects a station; tabs are only draggable in Reorder mode.
+      assert.equal(await strip.locator("#station-tab-storybook").getAttribute("draggable"), "false");
       await strip.locator("#station-tab-storybook").click();
       assert.equal(await strip.locator("#station-tab-storybook").getAttribute("aria-pressed"), "true");
       await strip.locator("#station-tab-try").click();
@@ -132,6 +133,7 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       if (screenshots) await page.screenshot({ path: join(screenshots, `stations-${theme}-normal-2560x1369.png`), animations: "disabled" });
 
       await page.getByRole("button", { name: "Reorder", exact: true }).click();
+      assert.equal(await strip.locator("#station-tab-storybook").getAttribute("draggable"), "true");
       assert.equal(await strip.getByRole("button", { name: "Move Usage left", exact: true }).isVisible(), true);
       assert.equal(await strip.getByRole("button", { name: "Move Timeline left", exact: true }).isDisabled(), true);
       const more = page.locator("details.shell-v2-station-more");
@@ -162,7 +164,9 @@ test("station tabs drag, arrow-reorder, persist, reset, and render Block A icons
       assert.deepEqual(await tabOrder(strip), DEFAULT_ORDER);
       assert.equal(await storedOrder(page), null);
       await page.getByRole("button", { name: "Done", exact: true }).click();
+      assert.equal(await strip.locator("#station-tab-storybook").getAttribute("draggable"), "false");
 
+      await page.getByRole("button", { name: "Reorder", exact: true }).click();
       await strip.locator("#station-tab-storybook").dragTo(strip.locator("#station-tab-try"));
       const dragOrder = moveToIndex(FULL_ORDER, "storybook", FULL_ORDER.indexOf("try"));
       await page.waitForFunction(expected => document.querySelectorAll(".shell-v2-station-tab")[1]?.dataset.stationId === expected, "storybook");
@@ -210,6 +214,16 @@ test("1440px station bar fits the Timeline catalog and Reorder", { skip }, async
     const requiredHeadroom = DEFAULT_ORDER.includes("timeline") ? 0 : 110;
     assert.ok(headroom >= requiredHeadroom,
       `1440px: expected at least ${requiredHeadroom}px headroom, got ${headroom.toFixed(1)}px`);
+    const iconsShown = await strip.evaluate(node => {
+      const tabs = [...node.querySelectorAll(".shell-v2-station-tab > button")];
+      return tabs.filter(btn => [...btn.querySelectorAll(".shell-v2-station-art, .shell-v2-station-fallback")].some(a => getComputedStyle(a).display !== "none")).length;
+    });
+    assert.equal(iconsShown, DEFAULT_ORDER.length, `1440px normal mode: expected all ${DEFAULT_ORDER.length} station icons visible, got ${iconsShown}`);
+    await page.getByRole("button", { name: "Reorder", exact: true }).click();
+    await page.evaluate(() => document.fonts.ready);
+    const reorderOverflow = await strip.evaluate(node => node.scrollWidth - node.clientWidth);
+    assert.ok(reorderOverflow <= 0, `1440px reorder mode: station strip overflows by ${reorderOverflow}px`);
+    await page.getByRole("button", { name: "Done", exact: true }).click();
   });
 });
 

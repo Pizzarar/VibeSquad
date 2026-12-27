@@ -640,7 +640,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
       }}>
       <button type="button" id={`station-tab-${item.id}`} aria-pressed={!hiddenByOverview && !panelHidden && activeTabIdForUi === item.id}
         aria-label={mockNotReadyInMore ? `${item.label} (coming soon) — ${item.forLine}` : next ? (isMock ? `${item.label} (coming soon)` : `${item.label}, Next`) : undefined}
-        title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={!mockNotReadyInMore} disabled={mockNotReadyInMore}
+        title={mockNotReadyInMore ? `Coming soon: ${item.forLine}` : item.forLine} draggable={reordering && !mockNotReadyInMore} disabled={mockNotReadyInMore}
         onDragStart={event => {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("application/x-vibesquad-station", item.id);

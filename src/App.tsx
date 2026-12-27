@@ -575,7 +575,7 @@ const Sidebar = memo(function Sidebar(props: {
                   title={[u.account, u.resetAt && `resets ${etDateTime(u.resetAt)}`, u.staleModelListWarning && "model list may be stale"].filter(Boolean).join(" · ")}
                 >
                   <span style={{ color: prov.color }}>{prov.symbol} {prov.name}</span>
-                  <span>{u.usedPct !== undefined ? `${Math.round(u.usedPct)}% used` : u.remainingLabel}</span>
+                  <span>{u.usedPct !== undefined ? `${Math.max(0, 100 - Math.round(u.usedPct))}% left` : u.remainingLabel}</span>
                   <span className="quota-bar"><i style={{ width: `${u.usedPct ?? 0}%` }} /></span>
                 </div>
               );

@@ -496,16 +496,22 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   }
 }
 
-/* Keep every normal-mode label reachable without scrolling at the existing desktop checkpoint. */
+/* Keep every normal-mode label and icon reachable without scrolling at desktop checkpoints (9 primary tabs). */
 @media (min-width: 1400px) and (max-width: 2000px) {
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip {
     gap: 2px;
     padding-inline: 2px;
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-tab > button {
-    gap: 4px;
-    padding-inline: 6px;
+    gap: 5px;
+    padding-inline: 8px;
     font-size: 12px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-move button {
+    min-width: 26px;
+    min-height: 32px;
+    padding: 2px;
+    font-size: 11px;
   }
   html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll-button {
     min-width: 36px;
@@ -516,8 +522,21 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-cockpit-stations > .shell-v2-
   }
 }
 @media (min-width: 1400px) and (max-width: 1600px) {
-  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-tab > button[aria-pressed="false"] :is(.shell-v2-station-art, .shell-v2-station-fallback) {
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip:has(.shell-v2-station-move) .shell-v2-station-tab {
+    gap: 1px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip:has(.shell-v2-station-move) .shell-v2-station-tab > button {
+    gap: 3px;
+    padding-inline: 5px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip:has(.shell-v2-station-move) .shell-v2-station-tab > button[aria-pressed="false"] :is(.shell-v2-station-art, .shell-v2-station-fallback) {
     display: none;
+  }
+  html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-strip .shell-v2-station-move button {
+    min-width: 22px;
+    min-height: 28px;
+    padding: 1px;
+    font-size: 10px;
   }
 }
 
