@@ -2140,10 +2140,21 @@ for (const [kind, res] of [
       assert.equal(sameIdle.triggered, false);
       assert.equal(calls, 1, "does not spin on the same idle");
       assert.equal(h.created.length, 0);
-      // After a new turn runs and returns to idle: transient failures retry; still-over stays done
+      // Within 10 minutes (even after running->idle): does not retry early
       const cur = h.agents.get("lead-ft");
       await h.coordinator.evaluateLead({ ...cur, status: "running" }, { usedTokens: LEAD_FLAG_DEFAULT + 12 });
-      await h.coordinator.evaluateLead({ ...cur, status: "idle" }, { usedTokens: LEAD_FLAG_DEFAULT + 15 });
+      await h.coordinator.evaluateLead({ ...cur, status: "idle" }, { usedTokens: LEAD_FLAG_DEFAULT + 13 });
+      assert.equal(calls, 1, `kind=${kind} must wait for 10-min cooldown`);
+      // Once more than 10 minutes have passed since the last attempt: transient failures retry; still-over stays done
+      const aged = {
+        ...h.agents.get("lead-ft"),
+        status: "idle",
+        labels: {
+          ...h.agents.get("lead-ft").labels,
+          "vs.compact-attempt-at": new Date(Date.now() - 11 * 60_000).toISOString(),
+        },
+      };
+      await h.coordinator.evaluateLead(aged, { usedTokens: LEAD_FLAG_DEFAULT + 15 });
       const expectedCalls = res?.outcome === "still-over" ? 1 : 2;
       assert.equal(calls, expectedCalls, `kind=${kind}`);
       assert.deepEqual(h.messages, []);

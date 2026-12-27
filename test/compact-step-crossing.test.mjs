@@ -232,14 +232,17 @@ for (const [mode, outcome, reason] of [["timeout", "timeout", "turn"], ["no-boun
     await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
     assert.deepEqual(texts(r), ["/compact"]);
     assert.match(laneLog(), new RegExp(`compact-step lead agent=rn-l outcome=${outcome} .*reason=${reason}.*falling through to handoff`));
-    // Same idle: does not spin
+    // Same idle and running->idle within 10 minutes: does not spin
     await step(r, "rn-l", FLAG + 9);
     assert.equal(compacts(r).length, 1);
     assert.equal(r.agents.get("rn-l").labels["handoff-nudged"], undefined);
-    // Later idle after a new turn: retries compaction
     r.agents.get("rn-l").status = "running";
     await step(r, "rn-l", FLAG + 11);
     r.agents.get("rn-l").status = "idle";
+    await step(r, "rn-l", FLAG + 13);
+    assert.equal(compacts(r).length, 1, "does not retry within 10-min cooldown");
+    // Once more than 10 minutes have passed since the last attempt: retries compaction on idle
+    r.agents.get("rn-l").labels["vs.compact-attempt-at"] = new Date(Date.now() - 11 * 60_000).toISOString();
     await step(r, "rn-l", FLAG + 15, () => compactLogs() >= 2 && !compactPending.has("rn-l"));
     assert.equal(compacts(r).length, 2);
     assert.deepEqual(texts(r), ["/compact", "/compact"]);
