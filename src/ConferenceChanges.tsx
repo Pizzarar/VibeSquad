@@ -483,6 +483,16 @@ export function ConferenceChanges({
     const task = saveQueueRef.current.then(async () => {
       try {
         await conference.saveChangeMarks(activeRoomId, payload);
+        const sentText = "note" in patch && typeof patch.note === "string"
+          ? patch.note
+          : "answer" in patch && typeof patch.answer === "string"
+            ? patch.answer
+            : "roomNote" in patch && typeof patch.roomNote === "string"
+              ? patch.roomNote
+              : undefined;
+        if (sentText !== undefined) {
+          lastSentValuesRef.current.set(fieldKey, sentText);
+        }
         failedKeysRef.current.delete(fieldKey);
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
@@ -501,6 +511,9 @@ export function ConferenceChanges({
           applyServerState(err.data.changes as RoomChangesState, msg);
           return;
         }
+        if (!pendingPatchesRef.current.has(fieldKey)) {
+          pendingPatchesRef.current.set(fieldKey, patch);
+        }
         failedKeysRef.current.set(fieldKey, msg);
         setSaveState("error");
         setSaveError(msg);
@@ -517,13 +530,13 @@ export function ConferenceChanges({
       timersRef.current.clear();
       pendingPatchesRef.current.clear();
       for (const [fieldKey, patch] of pendingEntries) {
-        if ("note" in patch && typeof patch.note === "string") lastSentValuesRef.current.set(fieldKey, patch.note);
-        if ("answer" in patch && typeof patch.answer === "string") lastSentValuesRef.current.set(fieldKey, patch.answer);
-        if ("roomNote" in patch && typeof patch.roomNote === "string") lastSentValuesRef.current.set(fieldKey, patch.roomNote);
         void sendPatchNow(fieldKey, patch);
       }
       const currentQueue = saveQueueRef.current;
       await currentQueue;
+      if (conflictRef.current || failedKeysRef.current.size > 0) {
+        break;
+      }
       if (
         saveQueueRef.current === currentQueue
         && pendingPatchesRef.current.size === 0
@@ -548,7 +561,7 @@ export function ConferenceChanges({
   const editsAllowed = Boolean(changes && !isGenerating);
   const editsLocked = locked || flushing || !editsAllowed;
 
-  function scheduleTextPatch(fieldKey: string, value: string, patch: SaveChangeMarksInput) {
+  function scheduleTextPatch(fieldKey: string, _value: string, patch: SaveChangeMarksInput) {
     if (flushingRef.current || locked || !editsAllowed) return;
     conflictRef.current = "";
     setMarksSynced(prev => applyMarkPatch(prev, patch));
@@ -558,7 +571,6 @@ export function ConferenceChanges({
     setSaveState("saving");
     timersRef.current.set(fieldKey, setTimeout(() => {
       timersRef.current.delete(fieldKey);
-      lastSentValuesRef.current.set(fieldKey, value);
       void sendPatchNow(fieldKey, patch);
     }, 400));
   }
@@ -568,7 +580,6 @@ export function ConferenceChanges({
     const hadTimer = timersRef.current.has(fieldKey);
     const lastSent = lastSentValuesRef.current.get(fieldKey);
     if (!hadTimer && lastSent === value) return;
-    lastSentValuesRef.current.set(fieldKey, value);
     void sendPatchNow(fieldKey, patch);
   }
 
@@ -733,6 +744,17 @@ export function ConferenceChanges({
 
   async function handleBuildItClick() {
     if (!canBuildIt || flushingRef.current) return;
+    const clickedChanges = changesRef.current;
+    if (!clickedChanges) return;
+    const clickedRevision = cardsRevisionOf(clickedChanges);
+    const clickedKept = clickedChanges.cards
+      .filter(c => marksRef.current.cards[c.id]?.mark === "keep")
+      .map(c => ({ cardId: c.id, fingerprint: c.fingerprint ?? "" }));
+    if (!clickedKept.length) {
+      setSaveState("error");
+      setSaveError("Mark at least one card Keep first.");
+      return;
+    }
     flushingRef.current = true;
     setFlushing(true);
     try {
@@ -743,7 +765,7 @@ export function ConferenceChanges({
         setSaveError(flushed.error);
         return;
       }
-      // Build handoff strictly from what the server saved.
+      // Verify the server-saved kept set still matches what the owner clicked.
       const savedRes = await conference.getChanges(room.id);
       if (!mountedRef.current) return;
       applyServerState(savedRes.changes);
@@ -752,15 +774,20 @@ export function ConferenceChanges({
         setSaveError("Cards are still being made for this round.");
         return;
       }
-      const expectedKept = savedRes.changes.cards
+      const serverKept = savedRes.changes.cards
         .filter(c => savedRes.changes.marks.cards[c.id]?.mark === "keep")
         .map(c => ({ cardId: c.id, fingerprint: c.fingerprint ?? "" }));
-      if (!expectedKept.length) {
+      const keptKey = (item: ExpectedKeptCard) => `${item.cardId}\0${item.fingerprint}`;
+      const serverKeptSet = new Set(serverKept.map(keptKey));
+      const keptMatches = cardsRevisionOf(savedRes.changes) === clickedRevision
+        && serverKept.length === clickedKept.length
+        && clickedKept.every(item => serverKeptSet.has(keptKey(item)));
+      if (!keptMatches) {
         setSaveState("error");
-        setSaveError("Mark at least one card Keep first.");
+        setSaveError("Kept cards changed in another tab or after refresh. Review them and click Build it again.");
         return;
       }
-      const res = await onBuildIt(expectedKept);
+      const res = await onBuildIt(clickedKept);
       if (!mountedRef.current) return;
       if (res && !res.ok && res.conflictChanges) {
         applyServerState(res.conflictChanges, res.error);
@@ -776,7 +803,9 @@ export function ConferenceChanges({
   }
 
   async function handleAnotherRoundClick() {
-    if (locked || flushingRef.current || !editsAllowed || !changesRef.current) return;
+    const clickedChanges = changesRef.current;
+    if (locked || flushingRef.current || !editsAllowed || !clickedChanges) return;
+    const clickedRevision = cardsRevisionOf(clickedChanges);
     flushingRef.current = true;
     setFlushing(true);
     try {
@@ -787,10 +816,20 @@ export function ConferenceChanges({
         setSaveError(flushed.error);
         return;
       }
-      // Build handoff strictly from what the server saved.
+      // Build handoff strictly from the same final card set the owner clicked.
       const savedRes = await conference.getChanges(room.id);
       if (!mountedRef.current) return;
       applyServerState(savedRes.changes);
+      if (savedRes.changes.final === false) {
+        setSaveState("error");
+        setSaveError("Cards are still being made for this round.");
+        return;
+      }
+      if (cardsRevisionOf(savedRes.changes) !== clickedRevision) {
+        setSaveState("error");
+        setSaveError("Cards changed in another tab or after refresh. Review them and click Another round again.");
+        return;
+      }
       onAnotherRound(buildAnotherRoundPitch(savedRes.changes, normalizeServerMarks(savedRes.changes.marks)));
     } catch (err) {
       if (!mountedRef.current) return;
@@ -915,16 +954,22 @@ export function ConferenceChanges({
 
           {cards.length === 0 ? (
             <div className="cc-empty" data-testid="conf-changes-empty">
-              <p>No change cards yet. Run a round in the Room view or click Retry to build cards from the current outcome.</p>
-              <button
-                type="button"
-                className={secondaryBtn}
-                data-testid="conf-changes-retry"
-                disabled={generating}
-                onClick={retryGenerate}
-              >
-                {generating ? "Generating…" : "Retry"}
-              </button>
+              <p>
+                {isFallback
+                  ? "No change cards yet. Run a round in the Room view or use Retry above to build cards from the current outcome."
+                  : "No change cards yet. Run a round in the Room view or click Retry to build cards from the current outcome."}
+              </p>
+              {!isFallback && (
+                <button
+                  type="button"
+                  className={secondaryBtn}
+                  data-testid="conf-changes-retry"
+                  disabled={generating}
+                  onClick={retryGenerate}
+                >
+                  {generating ? "Generating…" : "Retry"}
+                </button>
+              )}
             </div>
           ) : (
             <>

@@ -1041,3 +1041,222 @@ test("H1/M3 client regressions: read-only while generating, flush lock, post-flu
     await ctxM3.close();
   }
 });
+
+test("Conf34 regressions: H1 cross-tab Keep swap, M3 retry after transient failure, M4 Another round guard, M5 draft preserve, L1 single Retry", { timeout: 60_000 }, async () => {
+  // H1 + M4: cross-tab Keep swap before Build it GET & provisional/changed revision on Another round
+  let marks = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
+  let swapOnNextGet = false;
+  let provisionalOnNextGet = false;
+  let revVersion = "v1";
+  let graduateCalls = 0;
+  let getCount = 0;
+  const ctxH1M4 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxH1M4.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxH1M4.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (swapOnNextGet) {
+          swapOnNextGet = false;
+          marks = { cards: { "card-phone": { mark: "keep" } }, questions: {} };
+        }
+        const payload = makeModelChanges(marks);
+        payload.generatedAt = `2026-12-26T22:12:00.${revVersion === "v1" ? "000" : "999"}Z`;
+        if (provisionalOnNextGet) {
+          provisionalOnNextGet = false;
+          payload.final = false;
+        }
+        return route.fulfill({ json: { ok: true, changes: payload } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/graduate` && req.method() === "POST") {
+        graduateCalls += 1;
+        return route.fulfill({ json: { ok: true, agentId: "riffbot", roomId: ROOM_ID, message: "ok" } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.locator('[data-card-id="card-camp"]').waitFor();
+
+    // H1: another tab swaps Keep A -> Keep B before post-flush GET
+    swapOnNextGet = true;
+    await page.getByTestId("conf-changes-build-it").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Kept cards changed in another tab"));
+    assert.equal(graduateCalls, 0, "Build it must not send the other tab's Keep");
+
+    // M4a: Another round refuses when revision changes underneath
+    revVersion = "v2";
+    await page.getByTestId("conf-changes-another-round").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("Cards changed in another tab"));
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 1, "must stay on changes view when revision drifted");
+
+    // M4b: Another round refuses when post-flush GET returns final: false and locks controls
+    provisionalOnNextGet = true;
+    await page.getByTestId("conf-changes-another-round").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("still being made"));
+    assert.equal(await page.getByTestId("conf-changes-view").count(), 1, "must stay on changes view when final: false");
+    assert.equal(await page.getByTestId("conf-changes-another-round").isDisabled(), true, "provisional state must lock Another round");
+    assert.ok(getCount >= 4);
+  } finally {
+    await ctxH1M4.close();
+  }
+
+  // M3: transient text-save failure retries cleanly on blur (same unchanged text)
+  let patchAttempts = 0;
+  let marksM3 = { cards: { "card-camp": { mark: "keep" } }, questions: {} };
+  const ctxM3Retry = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxM3Retry.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxM3Retry.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marksM3) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        patchAttempts += 1;
+        if (patchAttempts === 1) {
+          return route.fulfill({ status: 500, json: { ok: false, error: "temporary blip" } });
+        }
+        marksM3 = applyServerPatch(marksM3, JSON.parse(req.postData() || "{}"));
+        return route.fulfill({ json: { ok: true, marks: marksM3 } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const noteInput = page.locator('[data-card-id="card-camp"]').getByTestId("conf-card-note");
+    await noteInput.waitFor();
+    await noteInput.fill("Retry me note");
+    await noteInput.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.includes("temporary blip"));
+    assert.equal(patchAttempts, 1);
+
+    // Focus and blur the SAME unchanged text -> must retry and succeed!
+    await noteInput.focus();
+    await noteInput.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(patchAttempts, 2);
+    assert.equal(marksM3.cards["card-camp"].note, "Retry me note");
+  } finally {
+    await ctxM3Retry.close();
+  }
+
+  // M5: Another round preserves existing unsent room draft
+  const ctxM5 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxM5.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxM5.newPage();
+    page.setDefaultTimeout(8000);
+    const roomWithDraft = { ...makeRoom(), draftPitch: "My existing unsent draft" };
+    const marksM5 = { cards: { "card-camp": { mark: "keep", note: "Keep note" } }, questions: {} };
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = roomWithDraft;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: roomWithDraft } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(marksM5) } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-view").waitFor();
+    await page.getByTestId("conf-changes-another-round").click();
+    const pitchBox = page.getByTestId("conf-pitch-form").locator("textarea");
+    await pitchBox.waitFor();
+    const combined = await pitchBox.inputValue();
+    assert.ok(combined.startsWith("My existing unsent draft\n\n"), `expected existing draft preserved, got: ${JSON.stringify(combined)}`);
+    assert.match(combined, /Keep \(settled\):/);
+  } finally {
+    await ctxM5.close();
+  }
+
+  // L1: empty fallback renders exactly 1 Retry button
+  const ctxL1 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctxL1.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctxL1.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({
+          json: {
+            ok: true,
+            changes: { ...makeFallbackChanges(), cards: [] },
+          },
+        });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("conf-changes-empty").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-retry").count(), 1, "empty fallback must render only 1 Retry button");
+  } finally {
+    await ctxL1.close();
+  }
+});

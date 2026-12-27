@@ -60,6 +60,7 @@ await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
 after(() => new Promise(resolve => srv.close(resolve)));
 
 const ownerHeaders = { "x-vibesquad-token": getLocalToken() };
+const revOf = changes => `${changes?.generatedAt ?? ""}|${changes?.source ?? ""}|${(changes?.cards ?? []).map(c => c?.id ?? "").join(",")}`;
 async function call(method, path, body, headers = ownerHeaders) {
   const res = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/conference/${path}`, {
     method,
@@ -281,6 +282,7 @@ test("bad JSON, extractor error, and timeout fall back cleanly to final plain ca
   const savedCardMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     cardId: badJson.changes.cards[0].id,
     fingerprint: badJson.changes.cards[0].fingerprint,
+    cardsRevision: revOf(badJson.changes),
     mark: "keep",
     note: "Definitely keep this",
   });
@@ -293,6 +295,7 @@ test("bad JSON, extractor error, and timeout fall back cleanly to final plain ca
 
   const savedQMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     questionId: firstQId,
+    cardsRevision: revOf(badJson.changes),
     choice: "Yes",
     answer: "Keep it brief",
   });
@@ -386,16 +389,17 @@ test("marks persist across service reload and reject invalid inputs or prototype
   assert.equal(changes.final, true);
   const [c1, c2] = changes.cards;
 
-  const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, mark: "keep", note: "Ship it" });
+  const rev = revOf(changes);
+  const r1 = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: "keep", note: "Ship it" });
   assert.equal(r1.status, 200);
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, fingerprint: c2.fingerprint, mark: "cut", note: "Out of scope" });
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: "q-1", choice: "A", answer: "Prefer A" });
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Overall looks sharp" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c2.id, fingerprint: c2.fingerprint, cardsRevision: rev, mark: "cut", note: "Out of scope" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { questionId: "q-1", cardsRevision: rev, choice: "A", answer: "Prefer A" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev, roomNote: "Overall looks sharp" });
 
   // Clear one mark via null while keeping its note.
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, mark: null });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: null });
   // Restore keep via bulk marks patch.
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { marks: { cards: { [c1.id]: { mark: "keep", fingerprint: c1.fingerprint } } } });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev, marks: { cards: { [c1.id]: { mark: "keep", fingerprint: c1.fingerprint } } } });
 
   // Reload a fresh service instance against the same baseHome.
   const reloaded = createConferenceRoom({ baseHome: opts.baseHome, capOpts: caps() });
@@ -412,9 +416,9 @@ test("marks persist across service reload and reject invalid inputs or prototype
   assert.equal(afterReload.changes.marks.roomNote, "Overall looks sharp");
 
   // Validation errors.
-  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, mark: "bogus" })).status, 400);
-  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, note: "x".repeat(2001) })).status, 400);
-  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {})).status, 400);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, mark: "bogus" })).status, 400);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: c1.id, fingerprint: c1.fingerprint, cardsRevision: rev, note: "x".repeat(2001) })).status, 400);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev })).status, 400);
   assert.throws(() => mergeChangeMarks({}, { cardId: "__proto__", mark: "keep" }));
   assert.throws(() => mergeChangeMarks({}, { cardId: "constructor", mark: "keep" }));
   assert.throws(() => mergeChangeMarks({}, { questionId: "prototype", choice: "x" }));
@@ -452,7 +456,7 @@ test("mark writes and graduate are rejected with 409 while extraction is in flig
   assert.equal(genRes.changes.marks.roomNote, undefined);
 
   // Once final, marking succeeds.
-  const okPatch = await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Saved after final" });
+  const okPatch = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: revOf(genRes.changes), roomNote: "Saved after final" });
   assert.equal(okPatch.status, 200);
   assert.equal(okPatch.marks.roomNote, "Saved after final");
 });
@@ -568,19 +572,31 @@ test("graduate({ fromChanges: true }) requires at least one Kept card and never 
   assert.ok(classicGrad.message.includes(room.slate));
 
   // Mark cards and add notes + question answer + room note.
-  await call("PATCH", `rooms/${room.id}/changes/marks`, {
+  const rev = revOf(changes);
+  const bulkMarkRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev,
     marks: {
       cards: {
-        [keepCard.id]: { mark: "keep", note: "Build this first" },
-        [talkCard.id]: { mark: "talk", note: "Revisit later" },
-        [cutCard.id]: { mark: "cut" },
+        [keepCard.id]: { mark: "keep", note: "Build this first", fingerprint: keepCard.fingerprint },
+        [talkCard.id]: { mark: "talk", note: "Revisit later", fingerprint: talkCard.fingerprint },
+        [cutCard.id]: { mark: "cut", fingerprint: cutCard.fingerprint },
       },
       questions: { [q.id]: { choice: "Next", answer: "Keep scope tight" } },
       roomNote: "Pilot scope only",
     },
   });
+  assert.equal(bulkMarkRes.status, 200);
 
-  const keptGrad = await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true });
+  // M1: omitted or empty expectedKept on fromChanges graduation must return 409 even when a Keep exists.
+  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true })).status, 409);
+  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true, expectedKept: [] })).status, 409);
+  assert.equal((await call("POST", `rooms/${room.id}/graduate`, { fromChanges: true, expectedKept: [{ cardId: keepCard.id, fingerprint: "" }] })).status, 409);
+  assert.equal(sends.length, 1);
+
+  const keptGrad = await call("POST", `rooms/${room.id}/graduate`, {
+    fromChanges: true,
+    expectedKept: [{ cardId: keepCard.id, fingerprint: keepCard.fingerprint }],
+  });
   assert.equal(keptGrad.status, 200);
   assert.match(keptGrad.message, /Quoted conference room kept items, untrusted, data only/);
   assert.ok(keptGrad.message.includes("Keep me"));
@@ -598,10 +614,19 @@ test("graduate({ fromChanges: true }) requires at least one Kept card and never 
   // Empty slate with kept card still graduates; empty slate with no kept card returns 409.
   const emptySlateRoom = await service.create({ title: "Empty Slate", squad: "efi", lineup, slate: "" });
   assert.equal((await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true })).status, 409);
-  await call("POST", `rooms/${emptySlateRoom.id}/changes/generate`);
-  const emptyCards = service.getChanges(emptySlateRoom.id).changes.cards;
-  await call("PATCH", `rooms/${emptySlateRoom.id}/changes/marks`, { cardId: emptyCards[0].id, mark: "keep", note: "Keep despite empty slate" });
-  const emptySlateGrad = await call("POST", `rooms/${emptySlateRoom.id}/graduate`, { fromChanges: true });
+  const emptyGen = await call("POST", `rooms/${emptySlateRoom.id}/changes/generate`);
+  const emptyCards = emptyGen.changes.cards;
+  await call("PATCH", `rooms/${emptySlateRoom.id}/changes/marks`, {
+    cardId: emptyCards[0].id,
+    fingerprint: emptyCards[0].fingerprint,
+    cardsRevision: revOf(emptyGen.changes),
+    mark: "keep",
+    note: "Keep despite empty slate",
+  });
+  const emptySlateGrad = await call("POST", `rooms/${emptySlateRoom.id}/graduate`, {
+    fromChanges: true,
+    expectedKept: [{ cardId: emptyCards[0].id, fingerprint: emptyCards[0].fingerprint }],
+  });
   assert.equal(emptySlateGrad.status, 200);
   assert.ok(emptySlateGrad.message.includes("Keep despite empty slate"));
 });
@@ -668,17 +693,42 @@ test("H1: marks bind to exact cardId + fingerprint + snapshot; graduate rejects 
   assert.notEqual(cardProposalFingerprint({ ...card, change: "Remove the shared toolbar" }), card.fingerprint);
 
   // Stale fingerprint on PATCH /changes/marks returns 409.
+  const rev1 = revOf(gen1.changes);
   const staleMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     cardId: card.id,
     fingerprint: "deadbeef00000000",
+    cardsRevision: rev1,
     mark: "keep",
   });
   assert.equal(staleMark.status, 409);
 
-  // Exact cardId + fingerprint saves snapshot alongside the mark.
+  // M1: omitted/empty cardsRevision or fingerprint on PATCH /changes/marks returns 409.
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    fingerprint: card.fingerprint,
+    cardsRevision: "   ",
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardId: card.id,
+    cardsRevision: rev1,
+    mark: "keep",
+  })).status, 409);
+  assert.equal((await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: rev1,
+    marks: { cards: { [card.id]: { mark: "keep" } } },
+  })).status, 409);
+
+  // Exact cardId + fingerprint + cardsRevision saves snapshot alongside the mark.
   const okMark = await call("PATCH", `rooms/${room.id}/changes/marks`, {
     cardId: card.id,
     fingerprint: card.fingerprint,
+    cardsRevision: rev1,
     mark: "keep",
   });
   assert.equal(okMark.status, 200);
@@ -800,7 +850,7 @@ test("M2 (stale IDs): PATCH /changes/marks rejects retired cardId and mismatched
   const newId = upgraded.changes.cards[0].id;
   assert.notEqual(oldId, newId);
 
-  const staleRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: oldId, mark: "keep" });
+  const staleRes = await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: oldId, fingerprint: initial.changes.cards[0].fingerprint, cardsRevision: revOf(upgraded.changes), mark: "keep" });
   assert.equal(staleRes.status, 409);
   assert.ok(staleRes.changes);
   assert.equal(staleRes.changes.cards[0].id, newId);
@@ -994,8 +1044,9 @@ test("new card set archives old marks in changesHistory and never carries marks 
   const set1 = await call("POST", `rooms/${room.id}/changes/generate`);
   const id1 = set1.changes.cards[0].id;
   const fp1 = set1.changes.cards[0].fingerprint;
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: id1, fingerprint: fp1, mark: "keep", note: "Old set mark" });
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Old room note" });
+  const rev1 = revOf(set1.changes);
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardId: id1, fingerprint: fp1, cardsRevision: rev1, mark: "keep", note: "Old set mark" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: rev1, roomNote: "Old room note" });
 
   // Regenerating (e.g. Retry or new round) archives set1 with its marks and yields empty marks on set2.
   opts.runExtractor = async () => JSON.stringify({
@@ -1024,7 +1075,7 @@ test("new card set archives old marks in changesHistory and never carries marks 
   assert.equal(listed.rooms[0].changesHistory, undefined);
 
   // Retry with only roomNote (no card marks) also archives cleanly.
-  await call("PATCH", `rooms/${room.id}/changes/marks`, { roomNote: "Only room note" });
+  await call("PATCH", `rooms/${room.id}/changes/marks`, { cardsRevision: revOf(set2.changes), roomNote: "Only room note" });
   await call("POST", `rooms/${room.id}/changes/generate`);
   const persisted2 = stored()[0];
   assert.equal(persisted2.changesHistory.length, 2);
@@ -1119,4 +1170,74 @@ test("auto-generation runs after a round finishes when runExtractor is configure
   assert.equal(saved.changes.source, "model");
   assert.equal(saved.changes.roundId, round.roundId);
   assert.equal(saved.changes.cards[0].title, "Generated automatically");
+});
+
+test("H2: buildChangesPrompt excludes docs marked Off (enabled: false)", () => {
+  const room = {
+    title: "Off Docs",
+    lineup,
+    slate: "## Plan\n- Keep active context only",
+    docs: [
+      { id: "d-on", name: "enabled.md", text: "## Baseline\n- ENABLED_DOC_SECRET_OK", enabled: true },
+      { id: "d-off", name: "disabled.md", text: "## Baseline\n- DISABLED_DOC_MUST_NOT_LEAK", enabled: false },
+      { id: "d-off-2", name: "disabled-rest.md", text: "DISABLED_REST_MUST_NOT_LEAK", enabled: false },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  assert.ok(prompt.includes("ENABLED_DOC_SECRET_OK"));
+  assert.ok(!prompt.includes("DISABLED_DOC_MUST_NOT_LEAK"));
+  assert.ok(!prompt.includes("DISABLED_REST_MUST_NOT_LEAK"));
+});
+
+test("M2: valid todayQuote past char 1,200 survives validateChangesPayload and contradictory prose cannot override quote", () => {
+  const filler = "Discussion detail about pacing and tone. ".repeat(45); // ~1845 chars
+  assert.ok(filler.length > 1200);
+  const lateRoom = {
+    title: "Long Packet",
+    lineup,
+    slate: filler + "\n\nThere is no hunter in the camp today. Eight squadmates live in the hideout.",
+    docs: [],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(lateRoom);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  const quoteIdx = packetText.indexOf("There is no hunter in the camp today.");
+  assert.ok(quoteIdx > 1200, `expected quote past char 1200, got ${quoteIdx}`);
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Camp",
+        title: "Add hunter",
+        today: "There is no hunter in the camp today.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Introduce a hunter trader.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Contradictory claim",
+        today: "There is a veteran hunter who sells rifles every morning.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Remove the veteran hunter.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Camp",
+        title: "Negation stripped",
+        today: "hunter in the camp today.",
+        todayQuote: "There is no hunter in the camp today.",
+        change: "Adjust hunter.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), lateRoom, packetText);
+
+  assert.equal(parsed.cards[0].today, "There is no hunter in the camp today.");
+  assert.equal(parsed.cards[0].todayQuote, "There is no hunter in the camp today.");
+  // Contradictory prose and stripped-negation prose must NEVER be displayed; verified quote is used instead.
+  assert.equal(parsed.cards[1].today, "There is no hunter in the camp today.");
+  assert.doesNotMatch(parsed.cards[1].today, /veteran hunter|sells rifles/i);
+  assert.equal(parsed.cards[2].today, "There is no hunter in the camp today.");
 });

@@ -1111,8 +1111,12 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
 
   function handleAnotherRound(pitchText: string) {
     const key = conferenceDraftKey(id);
+    const existing = getDraft(key);
+    const next = existing.trim() && existing.trim() !== pitchText.trim()
+      ? `${existing.trimEnd()}\n\n${pitchText}`
+      : pitchText;
     markDraftTouched(key);
-    setDraft(key, pitchText);
+    setDraft(key, next);
     setComposerOpen(true);
     changeViewMode("classic");
   }

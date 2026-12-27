@@ -465,13 +465,17 @@ function stripOptionalJsonFence(raw) {
   return trimmed;
 }
 
-function normQuote(value) {
-  return plainLine(String(value ?? ""), 1200)
+function normQuote(value, maxLen = MAX_FIELD_LEN) {
+  return plainLine(String(value ?? ""), maxLen)
     .toLowerCase()
     .replace(/[“”„‟]/g, '"')
     .replace(/[’‘]/g, "'")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function looseWords(value) {
+  return value.replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
@@ -492,7 +496,16 @@ function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
       return { today: "Not stated" };
     }
   }
-  return { today, todayQuote: quote };
+  // Never display unverified or contradictory prose paired with a real quote.
+  const qLoose = looseWords(qNorm);
+  const todayLoose = looseWords(normQuote(today));
+  const match = todayLoose ? new RegExp(`(?:^| )${escapeRegExp(todayLoose)}(?: |$)`).exec(qLoose) : null;
+  const prefix = match ? qLoose.slice(0, match.index) : "";
+  const todayVerified = Boolean(
+    todayLoose
+    && (todayLoose === qLoose || (match && !/\b(no|not|never|none|without)\b/.test(prefix))),
+  );
+  return { today: todayVerified ? today : quote, todayQuote: quote };
 }
 
 /**
@@ -521,7 +534,7 @@ export function validateChangesPayload(raw, room = {}, packetText = null) {
   }
 
   const validImageIds = collectRoomImageIds(room);
-  const packetNorm = normQuote(packetText ?? buildChangesPacket(room));
+  const packetNorm = normQuote(packetText ?? buildChangesPacket(room), MAX_EXTRACTOR_PACKET_CHARS);
   const usedCardIds = new Set();
   const rawIdToCardId = new Map();
   const cards = [];
@@ -1070,7 +1083,7 @@ export function buildChangesPacket(room) {
   const okReplies = completed
     ? completed.replies.filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
     : [];
-  const docs = (room?.docs ?? []).filter(d => d && typeof d.text === "string" && d.text.trim());
+  const docs = (room?.docs ?? []).filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim());
 
   const slateSplit = splitBaselineSections(slate);
   const docSplits = docs.map(d => ({

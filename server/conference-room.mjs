@@ -1112,29 +1112,35 @@ export function createConferenceRoom(opts = {}) {
           marks: normalizeMarks(activeChanges.marks),
         });
       };
-      if (input && typeof input === "object" && !Array.isArray(input)) {
-        if (typeof input.cardsRevision === "string" && input.cardsRevision && input.cardsRevision !== currentCardsRevision(activeChanges)) {
-          conflict();
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new ChangesError(400, "marks patch must be an object");
+      }
+      if (typeof input.cardsRevision !== "string" || !input.cardsRevision.trim() || input.cardsRevision !== currentCardsRevision(activeChanges)) {
+        conflict();
+      }
+      if (input.cardId !== undefined) {
+        if (typeof input.cardId !== "string") {
+          throw new ChangesError(400, "cardId must be a string");
         }
-        if (typeof input.cardId === "string") {
-          const trimmed = input.cardId.trim();
+        const trimmed = input.cardId.trim();
+        if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed)) {
           const card = cardById.get(trimmed);
-          if (trimmed && !["__proto__", "constructor", "prototype"].includes(trimmed)) {
-            if (!card) conflict();
-            if (typeof input.fingerprint === "string" && input.fingerprint && input.fingerprint !== cardProposalFingerprint(card)) {
-              conflict();
-            }
+          if (!card) conflict();
+          if (typeof input.fingerprint !== "string" || !input.fingerprint.trim() || input.fingerprint !== cardProposalFingerprint(card)) {
+            conflict();
           }
         }
-        if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
-          && input.marks.cards && typeof input.marks.cards === "object" && !Array.isArray(input.marks.cards)) {
-          for (const [cardId, patch] of Object.entries(input.marks.cards)) {
-            if (["__proto__", "constructor", "prototype"].includes(cardId)) continue;
-            const card = cardById.get(cardId);
-            if (!card) conflict();
-            if (patch && typeof patch === "object" && typeof patch.fingerprint === "string" && patch.fingerprint && patch.fingerprint !== cardProposalFingerprint(card)) {
-              conflict();
-            }
+      }
+      if (input.marks && typeof input.marks === "object" && !Array.isArray(input.marks)
+        && input.marks.cards && typeof input.marks.cards === "object" && !Array.isArray(input.marks.cards)) {
+        for (const [cardId, patch] of Object.entries(input.marks.cards)) {
+          if (["__proto__", "constructor", "prototype"].includes(cardId)) continue;
+          const card = cardById.get(cardId);
+          if (!card) conflict();
+          if (!patch || typeof patch !== "object" || Array.isArray(patch)
+            || typeof patch.fingerprint !== "string" || !patch.fingerprint.trim()
+            || patch.fingerprint !== cardProposalFingerprint(card)) {
+            conflict();
           }
         }
       }
@@ -1165,33 +1171,33 @@ export function createConferenceRoom(opts = {}) {
       const currentKeptIds = new Set(
         (activeChanges.cards ?? []).filter(c => cardMarks[c.id]?.mark === "keep").map(c => c.id),
       );
-      if (expectedKept !== undefined) {
-        const conflict = () => {
-          throw new ChangesError(409, "Some kept cards changed after regeneration. Review them and click Build it again.", {
-            changes: activeChanges,
-            marks: normalizeMarks(activeChanges.marks),
-          });
-        };
-        if (!Array.isArray(expectedKept) || !expectedKept.length) conflict();
-        const seen = new Set();
-        for (const item of expectedKept) {
-          if (!item || typeof item !== "object" || typeof item.cardId !== "string" || typeof item.fingerprint !== "string") {
-            conflict();
-          }
-          if (seen.has(item.cardId)) conflict();
-          seen.add(item.cardId);
-          const card = cardById.get(item.cardId);
-          const entry = cardMarks[item.cardId];
-          if (!card || entry?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
-            conflict();
-          }
-          if (entry.fingerprint && entry.fingerprint !== item.fingerprint) conflict();
-        }
-        if (seen.size !== currentKeptIds.size) conflict();
-      }
-      if (!hasKeptChangeCards(room)) {
+      if (expectedKept === undefined && !hasKeptChangeCards(room)) {
         throw new RoomError(409, "Mark at least one card Keep before sending to RiffBot.");
       }
+      const conflict = () => {
+        throw new ChangesError(409, "Some kept cards changed after regeneration. Review them and click Build it again.", {
+          changes: activeChanges,
+          marks: normalizeMarks(activeChanges.marks),
+        });
+      };
+      if (!Array.isArray(expectedKept) || !expectedKept.length) conflict();
+      const seen = new Set();
+      for (const item of expectedKept) {
+        if (!item || typeof item !== "object"
+          || typeof item.cardId !== "string" || !item.cardId.trim()
+          || typeof item.fingerprint !== "string" || !item.fingerprint.trim()) {
+          conflict();
+        }
+        if (seen.has(item.cardId)) conflict();
+        seen.add(item.cardId);
+        const card = cardById.get(item.cardId);
+        const entry = cardMarks[item.cardId];
+        if (!card || entry?.mark !== "keep" || cardProposalFingerprint(card) !== item.fingerprint) {
+          conflict();
+        }
+        if (entry.fingerprint && entry.fingerprint !== item.fingerprint) conflict();
+      }
+      if (seen.size !== currentKeptIds.size) conflict();
       return room;
     }
     if (!room.slate.trim()) {
