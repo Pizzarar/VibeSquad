@@ -2169,3 +2169,80 @@ test("idea-4011 r3 M3: pending launch resolves only on a result tagged with its 
   stepRequest(timedOut, { now: firedMs + FIRING_TIMEOUT_MS + 1, results: [] });
   assert.equal(timedOut.state, "aborted");
 });
+
+test("idea-4011 r3 M4: firing request drain TTL is capped to remaining FIRING_DRAIN_MAX_MS and stops refreshing at cap", async () => {
+  const { FIRING_DRAIN_MAX_MS, REQUEST_DRAIN_TTL_MS, requestDrainBody, requestHoldsDrain } = await import("../server/restart-request.mjs");
+  const firedMs = Date.parse("2026-12-27T18:00:00.000Z");
+  const req = { id: "rr-cap-1", tip: "abc1234", state: "firing", mode: "full", firedAt: new Date(firedMs).toISOString(), launch: { pending: true, at: new Date(firedMs).toISOString() } };
+
+  // Early in firing: full REQUEST_DRAIN_TTL_MS.
+  const early = requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + 60_000);
+  assert.equal(early.ttlMs, REQUEST_DRAIN_TTL_MS);
+
+  // Near cap (30s left): capped to 30_000 so runner expiry matches hook FIRING_DRAIN_MAX_MS.
+  const near = requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS - 30_000);
+  assert.equal(near.ttlMs, 30_000);
+  assert.equal(firedMs + FIRING_DRAIN_MAX_MS - 30_000 + near.ttlMs, firedMs + FIRING_DRAIN_MAX_MS);
+
+  // Less than 1000ms left (runner minimum ttlMs is 1000) or past cap: returns null (no refresh).
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS - 500), null);
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS), null);
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS + 10_000), null);
+  assert.equal(requestHoldsDrain(req, firedMs + FIRING_DRAIN_MAX_MS), false);
+
+  // Missing firedAt while firing fails closed (no refresh).
+  assert.equal(requestDrainBody({ ...req, firedAt: undefined }, REQUEST_DRAIN_TTL_MS, firedMs), null);
+
+  // Non-firing open request keeps full TTL.
+  assert.equal(requestDrainBody({ ...req, state: "draining" }, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS).ttlMs, REQUEST_DRAIN_TTL_MS);
+
+  // Loop stops refreshing and releases drain once past FIRING_DRAIN_MAX_MS.
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const baseReq = readRestartRequest(w.home);
+  const loopFiredAt = w.nowMs;
+  writeFileSync(
+    path.join(w.home, "restart-request.json"),
+    JSON.stringify({ current: { ...baseReq, state: "firing", mode: "full", firedAt: new Date(loopFiredAt).toISOString(), launch: { pending: true, at: new Date(loopFiredAt).toISOString() } }, history: [] }),
+  );
+  const setTtls = [];
+  const clearedIds = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: {
+      set: async (r) => {
+        const b = requestDrainBody(r, REQUEST_DRAIN_TTL_MS, w.nowMs);
+        if (b) setTtls.push(b.ttlMs);
+        return { ok: true, status: 200 };
+      },
+      clear: async (id) => { clearedIds.push(id); return { ok: true, status: 200 }; },
+    },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not re-fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  w.nowMs = loopFiredAt + FIRING_DRAIN_MAX_MS - 20_000;
+  await loop.tick();
+  assert.deepEqual(setTtls, [20_000], "drain refresh capped to remaining 20s");
+  assert.deepEqual(clearedIds, []);
+
+  w.nowMs = loopFiredAt + FIRING_DRAIN_MAX_MS;
+  await loop.tick();
+  assert.deepEqual(setTtls, [20_000], "no refresh once at FIRING_DRAIN_MAX_MS");
+  assert.deepEqual(clearedIds, [baseReq.id], "drain released by id at FIRING_DRAIN_MAX_MS");
+});

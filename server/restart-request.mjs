@@ -2894,9 +2894,17 @@ export function createRestartRequestLoop({
   return loop;
 }
 
-/** The runner POST /drain/request body for an open request (its id scopes the later DELETE). */
-export function requestDrainBody(req, ttlMs = REQUEST_DRAIN_TTL_MS) {
-  return { id: req.id, tip: req.tip, ttlMs, reason: `restart request ${req.id} for ${req.tip} (${req.state})` };
+/** The runner POST /drain/request body for an open request (its id scopes the later DELETE). Caps TTL to remaining FIRING_DRAIN_MAX_MS while firing so runner refusals end with the hook cap. */
+export function requestDrainBody(req, ttlMs = REQUEST_DRAIN_TTL_MS, now = Date.now()) {
+  let ttl = ttlMs;
+  if (req?.state === "firing") {
+    const fired = Date.parse(req.firedAt ?? "");
+    if (!Number.isFinite(fired)) return null;
+    const remaining = Math.floor(fired + FIRING_DRAIN_MAX_MS - now);
+    if (remaining < 1000) return null; // runner enforces ttlMs >= 1000
+    ttl = Math.min(ttl, remaining);
+  }
+  return { id: req.id, tip: req.tip, ttlMs: ttl, reason: `restart request ${req.id} for ${req.tip} (${req.state})` };
 }
 
 /** The production loop on the real home: the shared runner backend's agent list and /health held list. */
@@ -2904,6 +2912,7 @@ export async function startRestartRequestLoop({
   home, log = (l) => console.warn(l), backend, runVs, teams, stampOf, now,
 } = {}) {
   backend ??= (await import("./backend/index.mjs")).sharedRunnerBackend();
+  const nowFn = now ?? Date.now;
   const loop = createRestartRequestLoop({
     home, log, runVs, teams, stampOf, now,
     listAgents: () => backend.listAgents(),
@@ -2913,7 +2922,11 @@ export async function startRestartRequestLoop({
     heldList: async () => heldListFromHealth(await backend.rc.request("GET", "/health", undefined, { restartWait: false })),
     runnerHealth: () => backend.rc.request("GET", "/health", undefined, { restartWait: false }),
     drain: {
-      set: (req) => backend.rc.request("POST", "/drain/request", requestDrainBody(req), { restartWait: false }),
+      set: (req) => {
+        const body = requestDrainBody(req, REQUEST_DRAIN_TTL_MS, nowFn());
+        if (!body) return Promise.resolve({ ok: true, skipped: true });
+        return backend.rc.request("POST", "/drain/request", body, { restartWait: false });
+      },
       clear: (id) => backend.rc.request("DELETE", "/drain/request", { id }, { restartWait: false }),
       rediscover: async () => { await backend.rc._awaitRestart?.(); backend.rc.conn = null; },
     },
