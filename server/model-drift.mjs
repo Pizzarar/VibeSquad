@@ -219,13 +219,10 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
       delete st.raised[k];
     }
   }
-  // a batched `new` card closes only once every id it listed has cleared
+  // a batched `new` card closes only once every id it listed has cleared; the closes log AFTER the state write below
+  // (idea-3461), so a failed write retries without emitting a duplicate close.
   const stillRaised = new Set(Object.values(st.raised).map((v) => entryOf(v).itemId));
-  for (const itemId of cleared) {
-    if (stillRaised.has(itemId)) continue;
-    // closes through the same `log` sink (a decision entry by the card's own asker; the duties hook spreads the entry last)
-    try { log({ type: "decision", text: "Model drift cleared: the condition that raised this card no longer holds.", closes: [itemId] }); } catch { /* closing is best effort */ }
-  }
+  const closing = [...cleared].filter((itemId) => !stillRaised.has(itemId));
   for (const k of Object.keys(st.off)) {
     const still = changes.some((c) => c.kind === "gone" && c.id.toLowerCase() === k);
     const row = allRows.find((r) => r.id.toLowerCase() === k);
@@ -278,6 +275,10 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
   else { st.lastRunAt = now; st.retryAfter = 0; }
   if (weekly && !failed) st.tick = (st.tick ?? 0) + 1;
   writeDriftState(file, st);
+  for (const itemId of closing) {
+    // closes through the same `log` sink (a decision entry by the card's own asker; the duties hook spreads the entry last)
+    try { log({ type: "decision", text: "Model drift cleared: the condition that raised this card no longer holds.", closes: [itemId] }); } catch { /* closing is best effort */ }
+  }
   if (research.length) await queueResearch?.(research);
   return { raised, changes, tick: st.tick, failed };
 }

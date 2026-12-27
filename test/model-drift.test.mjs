@@ -256,7 +256,12 @@ test("duty hook: boot queues a Usage card, and an inbox failure still leaves a n
       { teamId: "vibesquad", laneId: "usage", text: `new: zzz/never-heard (${st.raised["zzz/never-heard|new"].at.slice(0, 10)})`, source: "model-drift" },
     ]);
     const entries = fs.readFileSync(path.join(dir, "teams", "no-usage", "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.ok(entries.some((entry) => entry.type === "needs-you" && entry.text.includes("zzz/other")));
+    const ask = entries.find((entry) => entry.type === "needs-you" && entry.text.includes("zzz/other"));
+    assert.ok(ask);
+    // idea-3461: the stored card id is derived under the hook's Squad, not runDriftCheck's "vibesquad" default.
+    const stMissing = JSON.parse(fs.readFileSync(path.join(dir, "missing.json"), "utf8"));
+    assert.equal(stMissing.raised["zzz/other|new"].itemId, logItemId("no-usage", ask));
+    assert.notEqual(stMissing.raised["zzz/other|new"].itemId, logItemId("vibesquad", ask));
   } finally {
     prevHome === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prevHome);
     prevTeams === undefined ? delete process.env.VIBESQUAD_TEAMS_FILE : (process.env.VIBESQUAD_TEAMS_FILE = prevTeams);
@@ -303,6 +308,25 @@ for (const [kind, c] of Object.entries(cases)) {
     assert.equal((await runClose(c.clear ?? c.rows, c.off, file)).closes.length, 0, "closes once");
   });
 }
+
+test("idea-3461: a failed state write logs no close (no duplicate close on the retry); a good write closes once under the given team", async () => {
+  const file = tmp();
+  const c = cases.new;
+  const a = await runClose(c.rows, c.on, file, { team: "squad-z" });
+  const id = logItemId("squad-z", a.asks[0]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).raised["a/fresh|new"].itemId, id);
+  fs.mkdirSync(`${file}.${process.pid}.tmp`); // the temp-file write now fails
+  const entries = [];
+  await assert.rejects(runDriftCheck({ rows: c.rows, probe: async () => c.off, log: (e) => entries.push(e), now: NOW, file, team: "squad-z" }));
+  assert.deepEqual(entries.filter((e) => e.type === "decision"), [], "no close before the state is saved");
+  fs.rmdirSync(`${file}.${process.pid}.tmp`);
+  const ok = await runClose(c.rows, c.off, file, { team: "squad-z" });
+  assert.deepEqual(ok.closes.map((e) => e.closes), [[id]]);
+  // newText stays within the 240-char field, so the id derived from the logged entry matches the stored one.
+  const many = Array.from({ length: 40 }, (_, i) => `vendor/model-${i}-with-a-long-name`);
+  const big = await runClose([row({ id: "a/x" })], lists(["a/x", ...many]), tmp(), { team: "squad-z" });
+  assert.ok(big.asks[0].text.length <= 240);
+});
 
 test("a legacy raised entry with no item id re-arms without throwing or closing", async () => {
   const file = tmp();

@@ -140,6 +140,7 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
       push(workerId, { type: 'user_message', text: 'fix round' });
       push(workerId, { type: 'assistant_message', text });
     },
+    pushItem: (item) => push(workerId, item),
     setHost: (h) => (host = h),
     digestIds: () => [...agents.values()].filter((a) => a.labels.digestFor === workerId).map((a) => a.id),
   };
@@ -448,6 +449,31 @@ for (const [source, options] of [
     }
   });
 }
+
+test('idea-3643: a non-reviewer done digest fails closed on a blank final message instead of quoting earlier mid-turn text', async () => {
+  const workerId = 'rn-w-blank-final';
+  const f = fakeRunner([], workerId, { workerFinal: 'PASS: mid-turn claim that is not the final' });
+  f.pushItem({ type: 'assistant_message', text: ' \n\t ' });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.deepEqual(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)), []);
+  } finally {
+    host.dispose();
+  }
+  // Null path: a non-blank final still digests.
+  const g = fakeRunner([], 'rn-w-final-ok', { workerFinal: 'PASS: earlier' });
+  g.pushItem({ type: 'assistant_message', text: 'PASS: the real final' });
+  const host2 = await createRunnerHookHost(g.backend, { startWatcher: false, pollMs: 20 });
+  g.setHost(host2);
+  try {
+    await host2.emit('agent.turn_ended', { agent: await g.backend.getAgent('rn-w-final-ok'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.deepEqual(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes('rn-w-final-ok')).map((e) => e.text), ['PASS: the real final']);
+  } finally {
+    host2.dispose();
+  }
+});
 
 test('(e) Art Painter still digests', async () => {
   const paintId = 'rn-w-art-painter';
