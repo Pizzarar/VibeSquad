@@ -60,6 +60,7 @@ import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } 
 import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mjs";
+import { ROUTE_OVERRIDE_LABEL, parseRouteOverride } from "./route-override.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -1987,12 +1988,17 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
-  // idea-3109 r5 H1: an automatic/failover pick of a legacy shipped Lead model (effort-edited records skip migration) runs
-  // the current one. The stock Lead - Claude row lifts to Opus 5.6 on every handoff, including owner-marked picks.
-  const currentModel = auto || failover || isLeadUpgradeProvider(profile?.provider) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
-  const liftedStockLead = Boolean(
-    profile && isLeadUpgradeProvider(profile.provider) && !currentShippedLeadModel(profile) && currentModel && leadRequestOnlyModel(currentModel),
-  );
+  // idea-3109 r5 H1: legacy shipped Lead models lift automatically; stock Lead - Claude lifts unless vs.route-override pins its saved model.
+  const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
+  const stockLeadDef = !auto && !requested && !failover && isLeadUpgradeProvider(profile?.provider) && String(profile?.name ?? "").trim().toLowerCase() === stockLeadName
+    ? COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) : null;
+  const oldOverride = stockLeadDef ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
+  const pinnedRouteOverride = stockLeadDef && oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) &&
+    oldOverride.model === stockLeadDef.model && String(profile?.model ?? "").trim().split("/").pop() === stockLeadDef.model &&
+    (!profile?.modeId || !stockLeadDef.modeId || profile.modeId === stockLeadDef.modeId) ? oldLabels[ROUTE_OVERRIDE_LABEL] : "";
+  const savedModel = profile.model;
+  const currentModel = auto || failover || (isLeadUpgradeProvider(profile?.provider) && !pinnedRouteOverride) ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
+  const liftedFromModel = profile && isLeadUpgradeProvider(profile.provider) && !currentShippedLeadModel(profile) && currentModel && leadRequestOnlyModel(currentModel) ? savedModel : "";
   if (currentModel) profile = { ...profile, model: currentModel };
   const spawnCfg = toPaseoSpawnConfig(profile);
 
@@ -2002,7 +2008,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
-    liftedStockLead,
+    liftedFromModel,
+    pinnedRouteOverride,
   };
 }
 
@@ -2639,7 +2646,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
     const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
-    const { profileName, spawnCfg, failover, auto: autoProfile, liftedStockLead } = resolveLeadProfile(oldLead, deps.profilesPath, {
+    const { profileName, spawnCfg, failover, auto: autoProfile, liftedFromModel, pinnedRouteOverride } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
       slots: dispatchSlots,
@@ -2745,17 +2752,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
       ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
       // idea-3109 r18 H2: the successor runs the owner's choice: mark it positively so the next successor keeps it.
       ...(!autoProfile && !(failover?.from && failover.from !== profileName) ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
-      // Mark only a stock Lead - Claude lift to Opus 5.6 so admission re-checks routing modes without touching Codex/Gemini.
-      ...(liftedStockLead ? { "vs.profile-derived": "model" } : {}),
+      // Mark only a stock Lead - Claude lift to Opus 5.6; keep an explicit saved-model pin across handoffs.
+      ...(liftedFromModel ? { "vs.profile-derived": "model" } : {}),
+      ...(pinnedRouteOverride ? { [ROUTE_OVERRIDE_LABEL]: pinnedRouteOverride } : {}),
     };
 
     timer.mark("prep");
     let created = adoptable;
     if (!adoptable && typeof deps.createAgent === "function") {
-      const createPayload = () => ({
+      const createPayload = (model = spawnCfg.model) => ({
         config: {
           provider: spawnCfg.provider,
-          model: spawnCfg.model,
+          model,
           cwd,
           title: newTitle,
           modeId: spawnCfg.modeId,
@@ -2774,9 +2782,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       try {
         created = await deps.createAgent(createPayload());
       } catch (err) {
-        // 5.6 switched off/manual-only between admission and final mode check: retry once so admission re-picks 5.5.
-        if (newLabels["vs.profile-derived"] === "model" && err?.spawnRefused === true && err?.code === "MODEL_DISABLED") {
-          created = await deps.createAgent(createPayload());
+        // Only retry once when the lifted 5.6 model itself was refused; submit the unlifted saved 5.5 model without the lift marker.
+        const refusedModel = String(err?.refusedTarget ?? "").trim().split("/").pop();
+        if (liftedFromModel && err?.code === "MODEL_DISABLED" && refusedModel === String(spawnCfg.model ?? "").trim().split("/").pop()) {
+          delete newLabels["vs.profile-derived"];
+          created = await deps.createAgent(createPayload(liftedFromModel));
         } else {
           throw err;
         }
