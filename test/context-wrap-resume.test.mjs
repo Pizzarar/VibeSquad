@@ -71,7 +71,6 @@ function writeTeams(extra = {}, teamExtra = {}) {
 writeTeams();
 
 const {
-  WORKER_WRAP_NUDGE,
   parseContinueSignal,
   hasWorkerContextMark,
   isWorkerAutoResumeEnabled,
@@ -270,7 +269,6 @@ function makeLead(id = "rn-lead") {
 // ---- 1. Pure helpers: CONTINUE parser, unwrapOriginalPrompt, nudge wording, off-switch ----
 
 test("2067-1: parseContinueSignal matches only exact line-start CONTINUE: on the last non-empty line", () => {
-  assert.match(WORKER_WRAP_NUDGE, /CONTINUE: <next step>/);
   assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests"), "finish tests");
   assert.equal(parseContinueSignal("Done step 1.\nCONTINUE: finish tests\n\n  \n"), "finish tests");
   assert.equal(parseContinueSignal("CONTINUE: mid-text\nActually all done."), null);
@@ -306,28 +304,23 @@ test("2067-3: teams.json workerAutoResume defaults on; top-level and team-level 
   writeTeams({ workerAutoResume: true }, { workerAutoResume: false });
   assert.equal(isWorkerAutoResumeEnabled(w, VS_ROOT), false);
 
-  // Guard soft-limit ping reflects off-switch vs on-switch
+  // Guard is metric-only (hub-worker-no-wrap): never sends messages to workers or leads regardless of workerAutoResume.
   const sent = [];
   const lead = makeLead();
   const guard = createWorkerContextGuard({
     rootDir: VS_ROOT,
     baseHome: VS_HOME,
-    sendMessage: async (id, text) => { sent.push({ id, text }); return { delivered: true }; },
-    listAgents: async () => [lead, w],
-    getAgent: async (id) => (id === lead.id ? lead : w),
-    currentWorker: async () => ({ status: "running" }),
+    log: () => {},
   });
   setGuardMarks({});
   await guard.evaluateWorker({ ...w, status: "running" }, { usedTokens: 155_000 });
-  const leadPingOff = sent.find((s) => s.id === lead.id);
-  assert.match(leadPingOff.text, /spawn a fresh worker from its final note/);
+  assert.equal(sent.length, 0);
+  assert.equal(hasWorkerContextMark("rn-cfg", VS_HOME), true);
 
   writeTeams(); // back to default on
   const w2 = makeWorker("rn-cfg-on");
-  sent.length = 0;
   await guard.evaluateWorker({ ...w2, status: "running" }, { usedTokens: 155_000 });
-  const leadPingOn = sent.find((s) => s.id === lead.id);
-  assert.match(leadPingOn.text, /VS will continue the work itself if it ends with CONTINUE:/);
+  assert.equal(sent.length, 0);
   assert.equal(hasWorkerContextMark("rn-cfg-on", VS_HOME), true);
   assert.equal(hasWorkerContextMark("rn-never-marked", VS_HOME), false);
 });
@@ -654,20 +647,16 @@ test("2067-13: scheduler-owned worker (vs.scheduler-attempt) skips auto-continue
     host.dispose();
   }
 
-  // Soft-limit guard ping also uses the non-auto-resume wording for scheduler-owned workers.
+  // Guard is metric-only (hub-worker-no-wrap): never pings the lead at soft limit.
   setGuardMarks({});
   const sent = [];
   const guard = createWorkerContextGuard({
     rootDir: VS_ROOT,
     baseHome: VS_HOME,
-    sendMessage: async (id, text) => { sent.push({ id, text }); return { delivered: true }; },
-    listAgents: async () => [lead, w],
-    getAgent: async (id) => (id === lead.id ? lead : w),
-    currentWorker: async () => ({ status: "running" }),
+    log: () => {},
   });
   await guard.evaluateWorker({ ...w, status: "running" }, { usedTokens: 155_000 });
-  const softPing = sent.find((s) => s.id === lead.id);
-  assert.match(softPing.text, /spawn a fresh worker from its final note/);
+  assert.equal(sent.length, 0);
 });
 
 function readTeamLog() {
@@ -1622,18 +1611,14 @@ test("2067-27: L5 — soft-limit nudge only tells auto-resume-eligible workers t
   for (const w of [normalW, reviewerW, schedW, digestW]) {
     await guard.evaluateWorker(w, { usedTokens: 155_000 });
   }
-  const msgOf = (id) => sent.find((s) => s.id === id)?.text ?? "";
-  assert.match(msgOf("rn-l5-normal"), /CONTINUE: <next step>/, "eligible worker gets CONTINUE: wording");
-  assert.doesNotMatch(msgOf("rn-l5-rev"), /CONTINUE:/, "reviewer must get earlier wording without CONTINUE:");
-  assert.doesNotMatch(msgOf("rn-l5-sched"), /CONTINUE:/, "scheduler-owned worker must get earlier wording without CONTINUE:");
-  assert.doesNotMatch(msgOf("rn-l5-dig"), /CONTINUE:/, "digest worker must get earlier wording without CONTINUE:");
+  assert.equal(sent.length, 0, "hub-worker-no-wrap: guard never sends any nudge to workers or leads");
 
-  // When workerAutoResume is disabled in teams.json, even a normal worker gets the earlier wording.
+  // When workerAutoResume is disabled in teams.json, guard still sends zero messages.
   writeTeams({ workerAutoResume: false });
   try {
     const disabledW = makeWorker("rn-l5-disabled", { status: "running" });
     await guard.evaluateWorker(disabledW, { usedTokens: 155_000 });
-    assert.doesNotMatch(msgOf("rn-l5-disabled"), /CONTINUE:/, "disabled auto-resume must use earlier wording without CONTINUE:");
+    assert.equal(sent.length, 0, "guard sends zero messages when auto-resume is disabled");
   } finally {
     writeTeams();
   }

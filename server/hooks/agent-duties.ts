@@ -8142,6 +8142,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return msgs;
     }
 
+    // LEGACY (hub-worker-no-wrap): workers are no longer nudged to wrap up or end with CONTINUE:.
+    // Kept unchanged only for workers already nudged by the previous live version that still end with CONTINUE:.
     async function maybeResumeAfterWrapUp(paseo: Paseo, agent: any, labels: Labels, me: AgentSnap | null, turnId: string | null = null): Promise<{ handled: boolean }> {
       const deadId = String(agent?.id ?? "").trim();
       if (!deadId) return { handled: false };

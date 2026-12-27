@@ -67,6 +67,17 @@ export function droppedSteerSeqs(events) {
   return dropped;
 }
 
+// Default soft threshold above which an idle compactable worker runs /compact before a newly sent message.
+export const WORKER_SOFT_COMPACT_DEFAULT = 150_000;
+
+function compactableProvider(provider) {
+  const id = String(provider ?? '').toLowerCase();
+  return Boolean(
+    (Object.hasOwn(PROVIDERS, id) ? PROVIDERS[id].compact : undefined)
+    ?? Object.values(PROVIDERS).find((p) => p.compact?.aliases?.includes(id))?.compact,
+  );
+}
+
 // idea-869: a slash command (`/compact`, `/compact <focus>`, `/clear`) only works as a turn's WHOLE text: the CLI parses the
 // prompt's first token. Joined to other text (either side) it reaches the model as plain text. A path ("/home/x") is not one.
 const SLASH_RE = /^\s*\/[A-Za-z][\w:.-]*(?=\s|$)/;
@@ -822,7 +833,8 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, capPollIntervalMs = capPollIntervalFromEnv(), now = Date.now, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, swapInFlightMaxMs = DEFAULT_SWAP_IN_FLIGHT_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000 }) {
+  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, capPollIntervalMs = capPollIntervalFromEnv(), now = Date.now, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, swapInFlightMaxMs = DEFAULT_SWAP_IN_FLIGHT_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null, bgWakeRetryMs = 10_000, workerSoftTokens = WORKER_SOFT_COMPACT_DEFAULT }) {
+    this.workerSoftTokens = workerSoftTokens;
     // The runner may be launched with --home independent of VIBESQUAD_HOME.
     this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
@@ -3342,15 +3354,22 @@ export class Runner {
     // idea-869: one job per turn: plain texts join as always, a slash command is a job of its own (images ride with this text).
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
-    const groups = turnGroups([...lead, text]);
+    // hub-worker-no-wrap: when a new non-slash message arrives for an idle worker above the soft threshold on a compactable
+    // provider, enqueue `/compact` and the message as two ordered durable entries so a restart between them loses nothing.
+    const compactFirst = !slash && !mine.length && !(live?.inflight > 0) && !pending && !owed && this._shouldCompactWorkerBeforeSend(id, live, spec);
+    const groups = turnGroups(compactFirst ? ['/compact', ...lead, text] : [...lead, text]);
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
+    if (compactFirst) {
+      const compactSeq = this.store.append(id, 'input', { text: '/compact', ownTurn: true, ...(owner ? { owner: true } : {}), serverPing: true }).seq;
+      if (Number.isSafeInteger(compactSeq)) (groups[0].inputs ??= []).push({ seq: compactSeq, own: true });
+    }
     const seq = this.store.append(id, 'input', { text, ...(images.length ? { images: images.length } : {}), ...(owner ? { owner: true } : opts.owner === false ? { owner: false } : {}), ...(own ? { ownTurn: true } : {}), ...provenance }).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
-      const ownTurn = i > 0 || behind;
+      const ownTurn = i > 0 || behind || (compactFirst && i === 0);
       const job = {
         id, spec, family, needsTurn: true, kind: 'send', owner: owner || pending?.owner === true || owed?.owner === true, digest: this._isDigest(id, spec), text: g.text, images: i === groups.length - 1 ? images : [],
         run: () => this._deliverJob(job),
@@ -3417,6 +3436,23 @@ export class Runner {
     const [key, budget] = kind === 'owner' ? ['ownerOverCap', this.overCapOwner] : ['digestOverCap', this.overCapDigest];
     entry[key] = (entry[key] ?? 0) + 1;
     budget.set(job.family, (budget.get(job.family) ?? 0) + 1);
+  }
+
+  // True when an idle worker with an existing session on a compactable provider is at or above workerSoftTokens
+  // (excluding post-compact ACP estimates, which carry usage.compacted === true).
+  _shouldCompactWorkerBeforeSend(id, live, spec) {
+    if (!live && !spec?.resume) return false;
+    let fold;
+    try { fold = this._fold(id); } catch { return false; }
+    if (!fold || fold.archived || fold.exit) return false;
+    const meta = Runner._metaCopy(fold);
+    if (isRetiredMeta(meta) || !(isWorkerAgent(meta) || isDigestMeta(meta))) return false;
+    const provider = live?.provider ?? spec?.provider ?? fold.created?.provider;
+    if (!compactableProvider(provider)) return false;
+    const usage = fold.usage;
+    if (!usage || usage.compacted === true) return false;
+    const used = Number(usage.contextTokens);
+    return Number.isFinite(used) && used >= this.workerSoftTokens;
   }
 
   // A send to a digest agent (a transient-error retry, a coalesced follow-up) keeps the digest's queue priority.
