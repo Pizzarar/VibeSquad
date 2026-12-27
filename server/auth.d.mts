@@ -31,6 +31,8 @@ export function getAuthStatus(rootDir?: string): {
   lanCertReason: string | null;
   distReady: boolean;
   caFingerprint: { full: string | null; short: string | null };
+  lanCaFingerprint?: { full: string | null; short: string | null };
+  lanCaMode?: "primary" | "lan";
   lanHttpsUrl: string | null;
   lanCaUrl: string | null;
   lanDesktopInstallerUrl: string | null;
@@ -88,11 +90,41 @@ export function renewTls(
   },
 ): TlsInfo;
 export function getTls(): { key: Buffer; cert: Buffer; ca: Buffer };
+export function invalidateLanTlsCache(): void;
+export function getLanTls(opts?: {
+  lanIp?: string | null;
+  primaryTls?: { key: Buffer; cert: Buffer; ca: Buffer };
+  opensslFn?: (args: string[], cwd?: string) => string;
+  renameFn?: (oldPath: string, newPath: string) => void;
+  fsyncFn?: (fd: number, path?: string) => void;
+  nowMs?: number;
+  invalidate?: boolean;
+}): {
+  key: Buffer;
+  cert: Buffer;
+  ca: Buffer;
+  caFingerprint: { full: string | null; short: string | null };
+  mode: "primary" | "lan";
+  lanIp: string | null;
+};
 export function setLanTlsRefused(err: unknown): void;
 export function setLanListeningState(state: { enabled: boolean; starting?: boolean; ips?: string[] } | null): number;
 export function setLanStarting(starting: boolean, gen?: number): boolean;
 export function isLanStarting(): boolean;
-export function recordLanIpListening(ip: string, owner: unknown, gen?: number, caPem?: Buffer | string | null): boolean;
+export function recordLanIpListening(
+  ip: string,
+  owner: unknown,
+  gen?: number,
+  caPem?: Buffer | string | null,
+  listenerMeta?: { mode?: "primary" | "lan"; certPem?: Buffer | string | null; caFingerprint?: { full: string | null; short: string | null } | null },
+): boolean;
+export function getBoundListenerInfo(ip: string): {
+  owner: unknown;
+  mode: "primary" | "lan";
+  caPem: Buffer | string | null;
+  certPem: Buffer | string | null;
+  caFingerprint: { full: string | null; short: string | null } | null;
+} | null;
 export function dropLanIpListening(ip: string, owner?: unknown, gen?: number): boolean;
 export function isIpListening(ip: string | null | undefined): boolean;
 export function isTlsRefused(): boolean;
@@ -142,7 +174,8 @@ export function ownOrigin(req: IncomingMessage): string | null;
 export function cookieWriteRefusal(req: IncomingMessage): string | null;
 export function originRefusal(req: IncomingMessage): string | null;
 export function sendCrossSiteRefused(req: IncomingMessage, res: ServerResponse): void;
-export function handleCaCrt(req: IncomingMessage, res: ServerResponse): void;
+export function handleCaCrt(req: IncomingMessage, res: ServerResponse, opts?: { caPem?: Buffer | string | null }): void;
+export function pairFpQuery(fp?: { full: string | null; short: string | null }): string;
 export function handlePairStart(req: IncomingMessage, res: ServerResponse): Promise<void>;
 export function handlePairRedeem(req: IncomingMessage, res: ServerResponse): Promise<void>;
 export function handleDevices(req: IncomingMessage, res: ServerResponse): void;

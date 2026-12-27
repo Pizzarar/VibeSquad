@@ -3587,6 +3587,10 @@ export function formatPairOutput(p, qr = "", { port = 4180 } = {}) {
   if (relayLink) lines.push(`Relay link:     ${relayLink}`);
   if (p.relay?.browserLink) lines.push(`Relay browser:  ${p.relay.browserLink}`);
   if (p.lanPairUrl && p.lanPairUrl !== p.pairUrl) lines.push(`LAN link:       ${p.lanPairUrl}`);
+  const lanFp = p.lanCaFingerprint?.full || p.lanCaFingerprint?.short || "";
+  if (p.lanPairUrl && lanFp && (p.lanCaMode === "lan" || lanFp !== (p.caFingerprint?.full || p.caFingerprint?.short || ""))) {
+    lines.push(`LAN CA fingerprint: ${lanFp}`);
+  }
   if (p.lanCertCovered === false && p.lanCertReason) lines.push(`Home LAN:       unavailable — ${p.lanCertReason}`);
   if (p.pairIpUrl && p.pairIpUrl !== p.pairUrl && p.pairIpUrl !== p.lanPairUrl) lines.push(`IP link:        ${p.pairIpUrl}`);
   if (hasDirect || p.caFingerprint?.full || p.caFingerprint?.short) {
