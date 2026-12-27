@@ -473,3 +473,61 @@ test("Claude adapter: ignores mismatched Haiku result on Opus, supports untagged
     handle.kill();
   }
 });
+
+test("Bug887 M1: Claude keeps reported window on second turn when modelUsage matches via canonicalModel", async () => {
+  const home = tmp();
+  let turn = 0;
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", () => {
+      turn += 1;
+      if (turn === 1) {
+        child.push({ type: "system", subtype: "init", session_id: "sess-canon", model: "claude-opus-5-6" });
+        child.push({ type: "assistant", message: { usage: { input_tokens: 20_000, output_tokens: 1_000 }, content: [{ type: "text", text: "t1" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, modelUsage: { "claude-opus-alias": { canonicalModel: "claude-opus-5-6", contextWindow: 200_000 } } });
+      } else {
+        child.push({ type: "assistant", message: { usage: { input_tokens: 40_000, output_tokens: 1_000 }, content: [{ type: "text", text: "t2" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.02, modelUsage: { "claude-opus-alias": { canonicalModel: "claude-opus-5-6", contextWindow: 200_000 } } });
+      }
+    });
+    return child;
+  };
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "claude", model: "claude-opus-5-6", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "turn 1");
+  await tick(60);
+  const t1Runner = runner.status(id);
+  const t1Roster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(t1Runner.usage.contextTokens, 21_000);
+  assert.equal(t1Runner.usage.contextMax, 200_000);
+  assert.equal(t1Runner.usage.model, "claude-opus-5-6");
+  assert.equal(rosterAgent(id, t1Roster.created.model, t1Roster, "claude").lastUsage.contextWindowMaxTokens, 200_000);
+
+  runner.send(id, "turn 2");
+  await tick(60);
+  const t2Runner = runner.status(id);
+  const t2Roster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  const t2Agent = rosterAgent(id, t2Roster.created.model, t2Roster, "claude");
+  assert.equal(t2Runner.usage.contextTokens, 41_000);
+  assert.equal(t2Runner.usage.contextMax, 200_000);
+  assert.equal(t2Runner.usage.model, "claude-opus-5-6");
+  assert.equal(t2Agent.lastUsage.contextWindowUsedTokens, 41_000);
+  assert.equal(t2Agent.lastUsage.contextWindowMaxTokens, 200_000);
+  assert.equal(toAgent(t2Runner).lastUsage.contextWindowMaxTokens, 200_000);
+
+  // Confirm turn 2 did not emit a redundant windowOnly usage event and token accounting stays 21000 + 41000.
+  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const nonWindowUsages = logEvents.filter((e) => e.type === "usage" && e.windowOnly !== true);
+  assert.equal(nonWindowUsages.length, 2);
+  assert.equal(nonWindowUsages[1].contextMax, 200_000);
+  assert.equal(logEvents.filter((e) => e.type === "usage" && e.windowOnly === true).length, 1);
+
+  runner.shutdown?.();
+  await tick(20);
+});
