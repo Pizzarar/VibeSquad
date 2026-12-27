@@ -336,7 +336,7 @@ test("One Chat W2-6: an unusable revision refreshes first and never sends an ung
 
 test("One Chat W2-6: the shell wires a confirmed, focus-safe revert for the owner with a selected project only", () => {
   const src = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
-  assert.match(src, /const revert = owner && project && <RevertToClassic key=\{project\.id\} project=\{project\} \/>/);
+  assert.match(src, /const revert = owner && project && <RevertToClassic key=\{`revert-to-classic:\$\{project\.id\}`\} project=\{project\} \/>/);
   assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*\n?[^>]*disabled=\{busy \|\| !enabled\}/);
   // The trigger only opens the confirm; only the confirm's yes button writes.
   assert.match(src, /role="alertdialog"[^>]*data-testid="shell-v2-revert-confirm"/);
@@ -439,4 +439,10 @@ test("Revert One Chat in the new look says older chat, never classic, lane or co
   }
   assert.match(texts[0], /1 area of work gets a separate chat/);
   assert.match(texts[1], /2 areas of work get a separate chat/);
+});
+
+test("station frame names the agent in a tooltip and the +N badge says what it counts", () => {
+  const src = readFileSync(new URL("../src/ShellV2StationFrame.tsx", import.meta.url), "utf8");
+  assert.equal((src.match(/className="shell-v2-station-agent" title=\{`Agent: \$\{agentName\}`\}/g) ?? []).length, 2);
+  assert.match(src, /moreLabel=\{`\$\{moreLanes\} more live /);
 });

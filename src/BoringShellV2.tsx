@@ -859,7 +859,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
   const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
-  const revert = owner && project && <RevertToClassic key={project.id} project={project} />;
+  const revert = owner && project && <RevertToClassic key={`revert-to-classic:${project.id}`} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   // New look: one chat for every page, moved into place by the dock. Old looks render it inside each layout.

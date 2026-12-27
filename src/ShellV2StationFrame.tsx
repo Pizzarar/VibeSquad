@@ -283,7 +283,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
             </button>
           </div>}
           {!hasSubbar && <div className="shell-v2-station-subbar-meta">
-            {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
+            {agentName && <span className="shell-v2-station-agent" title={`Agent: ${agentName}`}>{agentName}</span>}
             {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
               : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
           </div>}
@@ -291,7 +291,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
       </> : <header className="shell-v2-station-header">
         {mascot && <MascotBadge role={mascot} more={moreLanes} moreLabel={`${moreLanes} more live ${moreLanes === 1 ? "lane" : "lanes"}`} />}
         {!hideTitle && <strong>{label}</strong>}
-        {agentName && <span className="shell-v2-station-agent">{agentName}</span>}
+        {agentName && <span className="shell-v2-station-agent" title={`Agent: ${agentName}`}>{agentName}</span>}
         {(!Body || (link === "up" && schedulerFresh)) ? <span className="shell-v2-station-badge">{Body ? "Live" : "Concept"}</span>
           : <UnknownNote className="shell-v2-station-unknown" testId="shell-v2-station-unknown" />}
         <span className="shell-v2-station-badge">{projectName}</span>
