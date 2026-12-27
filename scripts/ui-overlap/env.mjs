@@ -470,6 +470,7 @@ export function buildSnapIsolationWrapper({ isoDir, snapName = "chromium", snapB
     '  export XDG_DATA_HOME="$VS_ISO_DIR/data"',
     '  export XDG_CONFIG_HOME="$VS_ISO_DIR/config"',
     '  export XDG_CACHE_HOME="$VS_ISO_DIR/cache"',
+    '  export VS_BROWSER_ISOLATED=1',
     '  mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"',
     '  exec "$SNAP/bin/chromium.launcher" "$@"',
     "' -- \"$@\"",
@@ -624,6 +625,7 @@ export function createBrowserIsolation({
         XDG_DATA_HOME: subdirs.data,
         XDG_CONFIG_HOME: subdirs.config,
         XDG_CACHE_HOME: subdirs.cache,
+        VS_BROWSER_ISOLATED: "1",
       };
     }
     opts.args = withBrowserLogArgs(opts.args, logFile, { ignoreDefaultArgs: opts.ignoreDefaultArgs });
@@ -946,17 +948,17 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
       throw err;
     }
   };
-  const surfaceCrash = (iso, browser, extraLogs = [], collector = null) => {
+  const surfaceCrash = (iso, browser, extraLogs = [], collector = null, reason = "browser disconnected unexpectedly") => {
     const recentLogs = [...getPlaywrightRecentLogs(browser, collector), ...extraLogs];
     const text = formatBrowserCrashLog({ logFile: iso?.logFile, isoDir: iso?.isoDir, isoId: iso?.isoId, recentLogs });
     if (!text) return null;
     const saved = persistBrowserCrashLog(text);
     const header = saved
-      ? `[browser-env] browser disconnected unexpectedly (log: ${saved})`
-      : "[browser-env] browser disconnected unexpectedly";
+      ? `[browser-env] ${reason} (log: ${saved})`
+      : `[browser-env] ${reason}`;
     const full = `${header}\n${text}`;
     console.warn(full);
-    return { text, saved, full };
+    return { text, saved, full, warned: true };
   };
   const extractErrorLogLines = (err) => {
     const msg = typeof err?.message === "string" ? err.message : "";
@@ -1059,24 +1061,37 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         if (p === RAW_BROWSER) return current;
         if (p === MARK_BROWSER_CLOSED) return () => { callerClosed = true; };
         if (p === CLEANUP_BROWSER_ISOLATION) return () => { currentIso?.cleanup(); };
-        if (p === CONSUME_BROWSER_CRASH_LOG) return () => {
+        if (p === CONSUME_BROWSER_CRASH_LOG) return ({ extraLogs = [], warn = false, reason = "" } = {}) => {
           if (lastCrashInfo) {
             const info = lastCrashInfo;
             lastCrashInfo = null;
+            if (warn && info.full && !info.warned) {
+              info.warned = true;
+              console.warn(info.full);
+            }
             return info;
           }
           if (!crashHandledForCurrent && currentIso) {
+            if (warn) {
+              const info = surfaceCrash(currentIso, current, extraLogs, currentCollector, reason || "browser log");
+              if (info) {
+                crashHandledForCurrent = true;
+                return info;
+              }
+              return null;
+            }
+            const recentLogs = [...getPlaywrightRecentLogs(current, currentCollector), ...extraLogs];
             const text = formatBrowserCrashLog({
               logFile: currentIso.logFile,
               isoDir: currentIso.isoDir,
               isoId: currentIso.isoId,
-              recentLogs: getPlaywrightRecentLogs(current, currentCollector),
+              recentLogs,
             });
             if (text) {
               crashHandledForCurrent = true;
               const saved = persistBrowserCrashLog(text);
-              const full = `${saved ? `[browser-env] browser log (${saved}):` : "[browser-env] browser log:"}\n${text}`;
-              return { text, saved, full };
+              const full = `${saved ? `[browser-env] ${reason || "browser log"} (${saved}):` : `[browser-env] ${reason || "browser log"}:`}\n${text}`;
+              return { text, saved, full, warned: false };
             }
           }
           return null;
@@ -1088,6 +1103,15 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
             callerClosed = true;
             try {
               return await fn.apply(current, a);
+            } catch (err) {
+              if (!crashHandledForCurrent) {
+                const info = surfaceCrash(currentIso, current, extractErrorLogLines(err), currentCollector, "browser.close failed");
+                if (info) {
+                  crashHandledForCurrent = true;
+                  lastCrashInfo = info;
+                }
+              }
+              throw err;
             } finally {
               currentIso?.cleanup();
             }
@@ -1504,7 +1528,16 @@ export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_
         await withStepTimeout("browser.close", () => target.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
         for (const p of procs) { try { p.unref?.(); } catch {} }
         return;
-      } catch {}
+      } catch (closeErr) {
+        const extraLogs = closeErr
+          ? String(closeErr?.message ?? closeErr).split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean)
+          : [];
+        browser?.[CONSUME_BROWSER_CRASH_LOG]?.({
+          extraLogs,
+          warn: true,
+          reason: "browser.close failed",
+        });
+      }
     }
     if (bp?.kill) {
       await withStepTimeout("browserProcess.kill", () => bp.kill(), Math.min(timeoutMs, 1000)).catch(() => {});

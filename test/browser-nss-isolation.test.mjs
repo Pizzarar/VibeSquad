@@ -3081,31 +3081,35 @@ test("M2 (Solid558): valid child TMPDIR does not mask a replaced Node process.en
   }
 });
 
-test("M3 (Solid558): snapCommonDir enforces exact 107-byte Unix socket budget for 16-hex run dir suffixes", { skip: process.platform !== "linux" }, () => {
+test("M3 (Solid558/Solid564 H2): snapCommonDir enforces exact 107-byte Unix socket budget for 6-hex run dir suffixes", { skip: process.platform !== "linux" }, () => {
   const socketTail = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
   const runDirSegmentLen = 1 + SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN;
-  assert.equal(BOUND_DIR_SUFFIX_LEN, 16);
+  assert.equal(BOUND_DIR_SUFFIX_LEN, 6);
   assert.equal(SNAP_COMMON_MAX_LEN, 107 - runDirSegmentLen - socketTail.length);
-  assert.equal(SNAP_COMMON_MAX_LEN, 39);
+  assert.equal(SNAP_COMMON_MAX_LEN, 49);
 
-  // Construct virtual home paths so <home>/snap/chromium/common has lengths 39, 40, and 49 bytes.
+  // Construct virtual home paths so <home>/snap/chromium/common has lengths 45, 49, 50, 54, and 59 bytes.
   const suffix = "/snap/chromium/common"; // 21 bytes
   const homeForLen = (commonLen) => {
     const homeLen = commonLen - suffix.length;
     return "/h/" + "a".repeat(homeLen - 3);
   };
 
-  const home39 = homeForLen(39);
-  const common39 = path.join(home39, "snap", "chromium", "common");
-  assert.equal(Buffer.byteLength(common39, "utf8"), 39);
-  assert.equal(
-    snapCommonDir({ home: home39, platform: "linux", exists: () => true }),
-    common39,
-    "39-byte common path yields exact 107-byte socket path and must be accepted",
-  );
-  assert.equal(Buffer.byteLength(common39, "utf8") + runDirSegmentLen + socketTail.length, 107);
+  for (const len of [45, 49]) {
+    const homeN = homeForLen(len);
+    const commonN = path.join(homeN, "snap", "chromium", "common");
+    assert.equal(Buffer.byteLength(commonN, "utf8"), len);
+    assert.equal(
+      snapCommonDir({ home: homeN, platform: "linux", exists: () => true }),
+      commonN,
+      `${len}-byte common path fits within 107-byte socket budget and must be accepted`,
+    );
+  }
+  const home49 = homeForLen(49);
+  const common49 = path.join(home49, "snap", "chromium", "common");
+  assert.equal(Buffer.byteLength(common49, "utf8") + runDirSegmentLen + socketTail.length, 107);
 
-  for (const len of [40, 44, 49]) {
+  for (const len of [50, 54, 59]) {
     const homeN = homeForLen(len);
     const commonN = path.join(homeN, "snap", "chromium", "common");
     assert.equal(Buffer.byteLength(commonN, "utf8"), len);
@@ -3122,7 +3126,7 @@ test("M3 (Solid558): snapCommonDir enforces exact 107-byte Unix socket budget fo
   try {
     const name = path.basename(created.path);
     assert.equal(name.length, SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN);
-    const maxSocketPath = `${common39}/${name}${socketTail}`;
+    const maxSocketPath = `${common49}/${name}${socketTail}`;
     assert.equal(Buffer.byteLength(maxSocketPath, "utf8"), 107);
   } finally {
     removeBoundDir(created.identity, captureDirIdentity(base));
@@ -3243,13 +3247,13 @@ test("H2 (Solid561): launch.sh is created exclusively via open dirFd with O_EXCL
   }
 });
 
-test("M2 (Solid561): snapCommonDir enforces SNAP_COMMON_MAX_LEN on the canonical realpathSync path", { skip: process.platform !== "linux" }, (t) => {
+test("M2 (Solid561/Solid564 H2): snapCommonDir enforces SNAP_COMMON_MAX_LEN on the canonical realpathSync path", { skip: process.platform !== "linux" }, (t) => {
   const shortHome = "/h/s";
-  const shortCommon = path.join(shortHome, "snap", "chromium", "common"); // 25 bytes <= 39
+  const shortCommon = path.join(shortHome, "snap", "chromium", "common"); // 25 bytes <= 49
   const longHome = "/h/s/real-home-dir";
-  const longCommon = path.join(longHome, "snap", "chromium", "common-very-long-target"); // > 39 bytes
+  const longCommon = path.join(longHome, "snap", "chromium", "common-very-long-target"); // 56 bytes > 49
   const exactHome = "/h/r";
-  const exactCommon = path.join(exactHome, "snap", "chromium", "common-1234567890123");
+  const exactCommon = path.join(exactHome, "snap", "chromium", "common-12345678901234567890123"); // 49 bytes
   assert.ok(Buffer.byteLength(shortCommon, "utf8") <= SNAP_COMMON_MAX_LEN);
   assert.ok(Buffer.byteLength(longCommon, "utf8") > SNAP_COMMON_MAX_LEN);
   assert.equal(Buffer.byteLength(exactCommon, "utf8"), SNAP_COMMON_MAX_LEN);
@@ -3286,7 +3290,7 @@ test("M2 (Solid561): snapCommonDir enforces SNAP_COMMON_MAX_LEN on the canonical
   });
 
   try {
-    // Short symlink (25 bytes) resolving to >39-byte canonical path must be rejected.
+    // Short symlink (25 bytes) resolving to >49-byte canonical path must be rejected.
     mode = "too-long";
     assert.equal(
       snapCommonDir({ home: shortHome, platform: "linux", exists: (p) => p === shortCommon }),
@@ -3294,12 +3298,12 @@ test("M2 (Solid561): snapCommonDir enforces SNAP_COMMON_MAX_LEN on the canonical
       "short symlink resolving past SNAP_COMMON_MAX_LEN must be rejected",
     );
 
-    // Short symlink (25 bytes) resolving to exact 39-byte canonical path must be accepted and return canonical path.
+    // Short symlink (25 bytes) resolving to exact 49-byte canonical path must be accepted and return canonical path.
     mode = "exact";
     assert.equal(
       snapCommonDir({ home: shortHome, platform: "linux", exists: (p) => p === shortCommon }),
       exactCommon,
-      "short symlink resolving to exact 39-byte canonical path must return resolved path",
+      "short symlink resolving to exact 49-byte canonical path must return resolved path",
     );
   } finally {
     lstatMock.mock.restore();
@@ -3379,5 +3383,59 @@ test("M3 (Solid561): /var/tmp is treated as not snap-visible and redirected away
   } finally {
     if (prevTmpdir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = prevTmpdir;
+  }
+});
+
+test("M1 (Solid564): closeBrowser captures, persists, and warns browser.log diagnostic before removing isoDir when close() rejects", async () => {
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  const isoRoot = mkTmp("vs-s564-m1-");
+  process.env.VS_TEST_TMPDIR = isoRoot;
+  const warns = [];
+  const origWarn = console.warn;
+  try {
+    let seenIsoDir = null;
+    let seenLogFile = null;
+    let isoExistedDuringWarn = false;
+    console.warn = (...a) => {
+      if (seenIsoDir && fs.existsSync(seenIsoDir)) isoExistedDuringWarn = true;
+      warns.push(a.join(" "));
+    };
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          const flag = opts.args?.find((a) => String(a).startsWith("--log-file="));
+          assert.ok(flag, "expected --log-file flag on isolated launch");
+          seenLogFile = flag.slice("--log-file=".length);
+          seenIsoDir = path.dirname(seenLogFile);
+          fs.writeFileSync(seenLogFile, "close-failure-diagnostic\n");
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => {
+            throw new Error("close RPC failed");
+          };
+          return b;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, { exe: "/usr/bin/google-chrome", applyTmpdir: () => {}, isolateBrowser: true });
+    const browser = await wrapped.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+    assert.ok(seenIsoDir && fs.existsSync(seenIsoDir));
+
+    await closeBrowser(browser);
+
+    assert.equal(fs.existsSync(seenIsoDir), false, "isoDir must be removed after closeBrowser");
+    assert.equal(isoExistedDuringWarn, true, "diagnostic warning must fire before isoDir is removed");
+    const matching = warns.find((w) => w.includes("close-failure-diagnostic"));
+    assert.ok(matching, `expected close-failure-diagnostic warning, got: ${JSON.stringify(warns)}`);
+    const savedMatch = matching.match(/\(log:\s*([^)]+)\)/);
+    assert.ok(savedMatch, `expected persisted crash log path in warning, got: ${matching}`);
+    assert.ok(fs.existsSync(savedMatch[1]), "persisted crash log file must exist");
+    const savedBody = fs.readFileSync(savedMatch[1], "utf8");
+    assert.ok(savedBody.includes("close-failure-diagnostic"), "persisted crash log must contain browser.log diagnostic");
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
   }
 });

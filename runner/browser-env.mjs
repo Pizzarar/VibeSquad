@@ -157,12 +157,12 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   try { return readHead(exe).includes("/snap/bin/"); } catch { return false; }
 }
 
-export const BOUND_DIR_SUFFIX_BYTES = 8;
+export const BOUND_DIR_SUFFIX_BYTES = 3;
 export const BOUND_DIR_SUFFIX_LEN = BOUND_DIR_SUFFIX_BYTES * 2;
 const CHROMIUM_SOCKET_TAIL = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
 // Snap Chromium sees its own private /tmp and cannot write under a hidden $HOME dir. ~/snap/chromium/common is the one place it and
 // the host see identically, so Playwright can delete what the browser wrote there (idea-1834/1840).
-// Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/<SNAP_RUN_PREFIX><16-hex>/org.chromium.Chromium.XXXXXX/SingletonSocket.
+// Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/<SNAP_RUN_PREFIX><6-hex>/org.chromium.Chromium.XXXXXX/SingletonSocket.
 export const SNAP_COMMON_MAX_LEN = 107 - (1 + SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN) - CHROMIUM_SOCKET_TAIL.length;
 
 function isPathInside(child, parent) {

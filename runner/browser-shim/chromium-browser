@@ -64,17 +64,56 @@ case $real in
   *) head -c 4096 "$real" 2>/dev/null | grep -q '/snap/bin/' && is_snap=1 ;;
 esac
 
+already_iso=
+[ "${VS_BROWSER_ISOLATED:-}" = "1" ] && already_iso=1
+
 if [ -z "$is_snap" ]; then
-  exec "$real" "$@"
+  if [ -n "$already_iso" ]; then
+    exec "$real" "$@"
+  fi
+  iso_base=${VS_TEST_TMPDIR:-${TMPDIR:-/tmp}}
+  mkdir -p "$iso_base" 2>/dev/null || iso_base=/tmp
+  iso=$(mktemp -d "$iso_base/vs-c-XXXXXX" 2>/dev/null || true)
+  if [ -z "$iso" ]; then
+    echo "vs browser-shim: refusing unisolated browser launch (cannot create temp isolation dir)" >&2
+    exit 1
+  fi
+  chmod 700 "$iso" 2>/dev/null || true
+  mkdir -p -m 700 "$iso/home" "$iso/config" "$iso/cache" "$iso/data" 2>/dev/null || {
+    rm -rf "$iso" 2>/dev/null || true
+    echo "vs browser-shim: refusing unisolated browser launch (cannot create isolation subdirs)" >&2
+    exit 1
+  }
+  printf '%s\n' "$$" > "$iso/.vs-owner-pid" 2>/dev/null || true
+  export HOME="$iso/home"
+  export XDG_CONFIG_HOME="$iso/config"
+  export XDG_CACHE_HOME="$iso/cache"
+  export XDG_DATA_HOME="$iso/data"
+  export VS_BROWSER_ISOLATED=1
+  child_pid=
+  cleanup_iso() {
+    [ -n "$iso" ] && rm -rf "$iso" 2>/dev/null || true
+  }
+  trap cleanup_iso EXIT
+  trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi' TERM INT HUP
+  "$real" "$@" 0<&0 &
+  child_pid=$!
+  wait "$child_pid"
+  rc=$?
+  while [ "$rc" -gt 128 ] && kill -0 "$child_pid" 2>/dev/null; do
+    wait "$child_pid"
+    rc=$?
+  done
+  exit "$rc"
 fi
 
 home=${HOME%/}
 common="$home/snap/chromium/common"
 stage=
-if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
+if [ -n "$home" ] && [ -d "$common" ] && [ ! -L "$common" ] && [ "${#common}" -le 49 ]; then
   # Sweep dead CDP stage dirs (separate vs-c- prefix; only remove dirs with a dead .vs-owner-pid).
   for d in "$common"/vs-c-*; do
-    [ -d "$d" ] || continue
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
     pid_file="$d/.vs-owner-pid"
     [ -f "$pid_file" ] && [ ! -L "$pid_file" ] || continue
     owner_pid=$(cat "$pid_file" 2>/dev/null || true)
@@ -87,12 +126,30 @@ if [ -n "$home" ] && [ -d "$common" ] && [ "${#common}" -le 49 ]; then
   done
   stage=$(mktemp -d "$common/vs-c-XXXXXX" 2>/dev/null || true)
   if [ -n "$stage" ]; then
+    chmod 700 "$stage" 2>/dev/null || true
     # exec preserves $$, so this PID stays alive for the full lifetime of the Chromium process.
     printf '%s\n' "$$" > "$stage/.vs-owner-pid" 2>/dev/null || true
   fi
 fi
 
+if [ -z "$stage" ] && [ -z "$already_iso" ]; then
+  echo "vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)" >&2
+  exit 1
+fi
+
 if [ -n "$stage" ]; then
+  if [ -z "$already_iso" ]; then
+    mkdir -p -m 700 "$stage/home" "$stage/config" "$stage/cache" "$stage/data" 2>/dev/null || {
+      rm -rf "$stage" 2>/dev/null || true
+      echo "vs browser-shim: refusing unisolated snap Chromium launch (cannot create isolation subdirs)" >&2
+      exit 1
+    }
+    export HOME="$stage/home"
+    export XDG_CONFIG_HOME="$stage/config"
+    export XDG_CACHE_HOME="$stage/cache"
+    export XDG_DATA_HOME="$stage/data"
+    export VS_BROWSER_ISOLATED=1
+  fi
   case ${TMPDIR:-/tmp} in
     "$home"/.*|"$home"/*/.*|/tmp|/tmp/*) export TMPDIR="$stage" ;;
   esac
@@ -128,6 +185,54 @@ else
   case ${TMPDIR:-} in
     "$home"/.*|"$home"/*/.*) export TMPDIR=/tmp ;;
   esac
+fi
+
+if [ -z "$already_iso" ] && [ -n "$stage" ]; then
+  real_resolved=$(readlink -f "$real" 2>/dev/null || printf '%s' "$real")
+  use_snap_shell=
+  case $real:$real_resolved in
+    /snap/*:*|/usr/bin/*:*|*:/snap/*|*:/usr/bin/snap)
+      [ -x /usr/bin/snap ] && use_snap_shell=1
+      ;;
+  esac
+  if [ -n "$use_snap_shell" ]; then
+    snap_name=chromium
+    case $real_resolved in
+      /snap/bin/*)
+        cand=${real_resolved#/snap/bin/}
+        cand=${cand%%/*}
+        cand=${cand%%.*}
+        [ -n "$cand" ] && [ "$cand" != "chromium-browser" ] && snap_name=$cand
+        ;;
+      /snap/*)
+        cand=${real_resolved#/snap/}
+        cand=${cand%%/*}
+        [ -n "$cand" ] && [ "$cand" != "bin" ] && [ "$cand" != "chromium-browser" ] && snap_name=$cand
+        ;;
+    esac
+    case $snap_name in
+      *[!a-z0-9-]*|''|-*) snap_name=chromium ;;
+    esac
+    if [ ! -f "/snap/$snap_name/current/bin/chromium.launcher" ]; then
+      if [ -f /snap/chromium/current/bin/chromium.launcher ]; then
+        snap_name=chromium
+      else
+        use_snap_shell=
+      fi
+    fi
+    if [ -n "$use_snap_shell" ]; then
+      export VS_ISO_DIR="$stage"
+      exec /usr/bin/snap run --shell "$snap_name" -c '
+        export HOME="$VS_ISO_DIR/home"
+        export XDG_DATA_HOME="$VS_ISO_DIR/data"
+        export XDG_CONFIG_HOME="$VS_ISO_DIR/config"
+        export XDG_CACHE_HOME="$VS_ISO_DIR/cache"
+        export VS_BROWSER_ISOLATED=1
+        mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+        exec "$SNAP/bin/chromium.launcher" "$@"
+      ' -- "$@"
+    fi
+  fi
 fi
 
 exec "$real" "$@"

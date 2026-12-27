@@ -588,3 +588,132 @@ test("agentEnv provides worker browser defaults and Linux browser-shim without a
   assert.equal(l.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, undefined);
   assert.ok(!l.PATH.split(":").includes(BROWSER_SHIM_DIR), "lead PATH strips browser-shim");
 });
+
+test("H1 (Solid564): browser shim isolates HOME and XDG_* per launch for CLI and CDP pipe modes (non-snap and snap)", { skip: process.platform !== "linux" }, () => {
+  const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
+  const parseEnvOutput = (stdout) => Object.fromEntries(
+    stdout.trim().split("\n").filter(Boolean).map((line) => {
+      const idx = line.indexOf("=");
+      return [line.slice(0, idx), line.slice(idx + 1)];
+    }),
+  );
+
+  // 1. Non-snap CLI + CDP pipe: distinct HOME & XDG_DATA_HOME, never shared account HOME, cleaned up after exit.
+  const nonSnapRoot = mkTmp("vs-h1-nonsnap-");
+  const nonSnapHome = path.join(nonSnapRoot, "shared-home");
+  const nonSnapBin = path.join(nonSnapRoot, "bin");
+  const nonSnapTmp = path.join(nonSnapRoot, "tmp");
+  fs.mkdirSync(nonSnapHome, { recursive: true });
+  fs.mkdirSync(nonSnapBin, { recursive: true });
+  fs.mkdirSync(nonSnapTmp, { recursive: true });
+  fs.writeFileSync(path.join(nonSnapBin, "chromium-browser"), `#!/bin/sh
+printf 'HOME=%s\\n' "$HOME"
+printf 'XDG_DATA_HOME=%s\\n' "$XDG_DATA_HOME"
+printf 'XDG_CONFIG_HOME=%s\\n' "$XDG_CONFIG_HOME"
+printf 'XDG_CACHE_HOME=%s\\n' "$XDG_CACHE_HOME"
+printf 'VS_BROWSER_ISOLATED=%s\\n' "$VS_BROWSER_ISOLATED"
+`, { mode: 0o755 });
+
+  const nonSnapEnv = {
+    ...process.env,
+    HOME: nonSnapHome,
+    XDG_DATA_HOME: path.join(nonSnapHome, ".local", "share"),
+    TMPDIR: nonSnapTmp,
+    VS_TEST_TMPDIR: nonSnapTmp,
+    PATH: `${BROWSER_SHIM_DIR}:${nonSnapBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete nonSnapEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete nonSnapEnv.VS_BROWSER_ISOLATED;
+
+  const cli1 = spawnSync(shimExe, ["--version"], { env: nonSnapEnv, encoding: "utf8" });
+  const cli2 = spawnSync(shimExe, ["--version"], { env: nonSnapEnv, encoding: "utf8" });
+  assert.equal(cli1.status, 0, cli1.stderr);
+  assert.equal(cli2.status, 0, cli2.stderr);
+  const c1 = parseEnvOutput(cli1.stdout);
+  const c2 = parseEnvOutput(cli2.stdout);
+  assert.notEqual(c1.HOME, nonSnapHome);
+  assert.notEqual(c2.HOME, nonSnapHome);
+  assert.notEqual(c1.HOME, c2.HOME, "consecutive non-snap CLI launches must get distinct HOME");
+  assert.notEqual(c1.XDG_DATA_HOME, c2.XDG_DATA_HOME, "consecutive non-snap CLI launches must get distinct XDG_DATA_HOME");
+  assert.notEqual(c1.XDG_DATA_HOME, nonSnapEnv.XDG_DATA_HOME);
+  assert.equal(c1.VS_BROWSER_ISOLATED, "1");
+  assert.deepEqual(fs.readdirSync(nonSnapTmp), [], "non-snap CLI isolation dirs cleaned up");
+
+  const cdp1 = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: nonSnapEnv, encoding: "utf8" });
+  const cdp2 = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: nonSnapEnv, encoding: "utf8" });
+  assert.equal(cdp1.status, 0, cdp1.stderr);
+  assert.equal(cdp2.status, 0, cdp2.stderr);
+  const p1 = parseEnvOutput(cdp1.stdout);
+  const p2 = parseEnvOutput(cdp2.stdout);
+  assert.notEqual(p1.HOME, nonSnapHome);
+  assert.notEqual(p2.HOME, nonSnapHome);
+  assert.notEqual(p1.HOME, p2.HOME, "consecutive non-snap CDP launches must get distinct HOME");
+  assert.notEqual(p1.XDG_DATA_HOME, p2.XDG_DATA_HOME, "consecutive non-snap CDP launches must get distinct XDG_DATA_HOME");
+  assert.notEqual(p1.XDG_DATA_HOME, nonSnapEnv.XDG_DATA_HOME);
+  assert.equal(p1.VS_BROWSER_ISOLATED, "1");
+  assert.deepEqual(fs.readdirSync(nonSnapTmp), [], "non-snap CDP isolation dirs cleaned up");
+
+  // Already-isolated caller env (VS_BROWSER_ISOLATED=1) must not be overwritten.
+  const preIsoHome = path.join(nonSnapRoot, "pre-iso-home");
+  const preIsoData = path.join(nonSnapRoot, "pre-iso-data");
+  const preIsoEnv = { ...nonSnapEnv, HOME: preIsoHome, XDG_DATA_HOME: preIsoData, VS_BROWSER_ISOLATED: "1" };
+  const preCli = parseEnvOutput(spawnSync(shimExe, ["--version"], { env: preIsoEnv, encoding: "utf8" }).stdout);
+  const preCdp = parseEnvOutput(spawnSync(shimExe, ["--remote-debugging-pipe"], { env: preIsoEnv, encoding: "utf8" }).stdout);
+  assert.equal(preCli.HOME, preIsoHome);
+  assert.equal(preCli.XDG_DATA_HOME, preIsoData);
+  assert.equal(preCdp.HOME, preIsoHome);
+  assert.equal(preCdp.XDG_DATA_HOME, preIsoData);
+
+  // 2. Snap CLI + CDP pipe: distinct HOME & XDG_DATA_HOME under snap common, never shared account HOME.
+  const snapHome = fs.mkdtempSync("/tmp/vsi-");
+  tmpDirs.push(snapHome);
+  const common = path.join(snapHome, "snap", "chromium", "common");
+  const snapBin = path.join(snapHome, "bin");
+  fs.mkdirSync(common, { recursive: true });
+  fs.mkdirSync(snapBin, { recursive: true });
+  fs.writeFileSync(path.join(snapBin, "chromium-browser"), `#!/bin/sh
+# marker for isSnapBrowser: /snap/bin/chromium
+printf 'HOME=%s\\n' "$HOME"
+printf 'XDG_DATA_HOME=%s\\n' "$XDG_DATA_HOME"
+printf 'XDG_CONFIG_HOME=%s\\n' "$XDG_CONFIG_HOME"
+printf 'XDG_CACHE_HOME=%s\\n' "$XDG_CACHE_HOME"
+printf 'VS_BROWSER_ISOLATED=%s\\n' "$VS_BROWSER_ISOLATED"
+`, { mode: 0o755 });
+
+  const snapEnv = {
+    ...process.env,
+    HOME: snapHome,
+    XDG_DATA_HOME: path.join(snapHome, ".local", "share"),
+    TMPDIR: path.join(snapHome, ".cache", "vibesquad-tmp"),
+    PATH: `${BROWSER_SHIM_DIR}:${snapBin}:/usr/bin:/bin`,
+    VS_GIT_GUARD_NODE: process.execPath,
+  };
+  delete snapEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  delete snapEnv.VS_BROWSER_ISOLATED;
+
+  const sCli1 = spawnSync(shimExe, ["--version"], { env: snapEnv, encoding: "utf8" });
+  const sCli2 = spawnSync(shimExe, ["--version"], { env: snapEnv, encoding: "utf8" });
+  assert.equal(sCli1.status, 0, sCli1.stderr);
+  assert.equal(sCli2.status, 0, sCli2.stderr);
+  const sc1 = parseEnvOutput(sCli1.stdout);
+  const sc2 = parseEnvOutput(sCli2.stdout);
+  assert.ok(sc1.HOME.startsWith(`${common}/${SNAP_RUN_PREFIX}`), sc1.HOME);
+  assert.ok(sc2.HOME.startsWith(`${common}/${SNAP_RUN_PREFIX}`), sc2.HOME);
+  assert.notEqual(sc1.HOME, sc2.HOME, "consecutive snap CLI launches must get distinct HOME");
+  assert.notEqual(sc1.XDG_DATA_HOME, sc2.XDG_DATA_HOME, "consecutive snap CLI launches must get distinct XDG_DATA_HOME");
+  assert.equal(sc1.VS_BROWSER_ISOLATED, "1");
+  assert.deepEqual(fs.readdirSync(common), [], "snap CLI stage/isolation dirs cleaned up");
+
+  const sCdp1 = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: snapEnv, encoding: "utf8" });
+  const sCdp2 = spawnSync(shimExe, ["--remote-debugging-pipe"], { env: snapEnv, encoding: "utf8" });
+  assert.equal(sCdp1.status, 0, sCdp1.stderr);
+  assert.equal(sCdp2.status, 0, sCdp2.stderr);
+  const sp1 = parseEnvOutput(sCdp1.stdout);
+  const sp2 = parseEnvOutput(sCdp2.stdout);
+  assert.ok(sp1.HOME.startsWith(`${common}/${SNAP_CDP_PREFIX}`), sp1.HOME);
+  assert.ok(sp2.HOME.startsWith(`${common}/${SNAP_CDP_PREFIX}`), sp2.HOME);
+  assert.notEqual(sp1.HOME, sp2.HOME, "consecutive snap CDP launches must get distinct HOME");
+  assert.notEqual(sp1.XDG_DATA_HOME, sp2.XDG_DATA_HOME, "consecutive snap CDP launches must get distinct XDG_DATA_HOME");
+  assert.equal(sp1.VS_BROWSER_ISOLATED, "1");
+});

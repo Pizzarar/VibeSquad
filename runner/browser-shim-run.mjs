@@ -190,6 +190,7 @@ const cwd = process.cwd();
 const preferName = process.env.VS_BROWSER_SHIM_CMD || "";
 const runEnv = { ...process.env };
 delete runEnv.VS_BROWSER_SHIM_CMD;
+const alreadyIsolated = runEnv.VS_BROWSER_ISOLATED === "1";
 
 const real = findRealBrowser({ env: runEnv, preferName });
 if (!real) {
@@ -197,9 +198,85 @@ if (!real) {
   process.exit(127);
 }
 
+const ISO_SUBDIRS = ["home", "config", "cache", "data"];
+
+function applyIsolatedEnv(env, isoDir) {
+  env.HOME = path.join(isoDir, "home");
+  env.XDG_CONFIG_HOME = path.join(isoDir, "config");
+  env.XDG_CACHE_HOME = path.join(isoDir, "cache");
+  env.XDG_DATA_HOME = path.join(isoDir, "data");
+  env.VS_BROWSER_ISOLATED = "1";
+}
+
+function readFileHeadSafe(p, n = 4096) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  let fd = null;
+  try {
+    fd = fs.openSync(p, flags);
+    if (!fs.fstatSync(fd).isFile()) return "";
+    const buf = Buffer.alloc(n);
+    return buf.subarray(0, fs.readSync(fd, buf, 0, n, 0)).toString("latin1");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+/**
+ * Resolve snap name only for real system snap binaries (under /snap/ or /usr/bin/), never for fake
+ * snap wrapper scripts in unit test temp dirs.
+ */
+function resolveSystemSnapName(exe) {
+  const isSystemPath = (p) => p && (p.startsWith("/snap/") || p.startsWith("/usr/bin/") || p === "/usr/bin/snap");
+  let realResolved = exe;
+  try { realResolved = fs.realpathSync(exe); } catch {}
+  if (!isSystemPath(exe) && !isSystemPath(realResolved)) return null;
+  if (!fs.existsSync("/usr/bin/snap")) return null;
+  const match = String(realResolved).match(/\/snap\/(?:bin\/)?([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?(?:\/|$)/);
+  let snapName = match && match[1] !== "bin" ? match[1] : null;
+  if (!snapName) {
+    const hm = readFileHeadSafe(exe).match(/\/snap\/bin\/([a-z0-9][a-z0-9-]*)(?:\.[a-z0-9-]+)?/);
+    if (hm) snapName = hm[1];
+  }
+  if (!snapName || snapName === "chromium-browser" || !/^[a-z0-9][a-z0-9-]*$/.test(snapName)) snapName = "chromium";
+  if (fs.existsSync(`/snap/${snapName}/current/bin/chromium.launcher`)) return snapName;
+  if (fs.existsSync("/snap/chromium/current/bin/chromium.launcher")) return "chromium";
+  return null;
+}
+
+const SNAP_ISOLATION_SHELL = [
+  'export HOME="$VS_ISO_DIR/home"',
+  'export XDG_DATA_HOME="$VS_ISO_DIR/data"',
+  'export XDG_CONFIG_HOME="$VS_ISO_DIR/config"',
+  'export XDG_CACHE_HOME="$VS_ISO_DIR/cache"',
+  'export VS_BROWSER_ISOLATED=1',
+  'mkdir -p -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"',
+  'exec "$SNAP/bin/chromium.launcher" "$@"',
+].join("\n");
+
 const snap = process.platform === "linux" && isSnapBrowser(real);
 if (!snap) {
-  const res = spawnSync(real, argv, { stdio: "inherit", env: runEnv });
+  let isoBaseId = null;
+  let isoDirId = null;
+  if (!alreadyIsolated) {
+    const isoBase = runEnv.VS_TEST_TMPDIR || runEnv.TMPDIR || runEnv.TMP || runEnv.TEMP || os.tmpdir();
+    fs.mkdirSync(isoBase, { recursive: true });
+    isoBaseId = captureDirIdentity(isoBase);
+    if (!isoBaseId) {
+      process.stderr.write(`vs browser-shim: refusing unisolated browser launch (invalid temp base: ${isoBase})\n`);
+      process.exit(1);
+    }
+    const createdIso = createBoundDir(isoBaseId, "vs-b-", { ownerPid: process.pid, subdirs: ISO_SUBDIRS });
+    isoDirId = createdIso.identity;
+    applyIsolatedEnv(runEnv, createdIso.path);
+  }
+  let res;
+  try {
+    res = spawnSync(real, argv, { stdio: "inherit", env: runEnv });
+  } finally {
+    if (isoDirId) removeBoundDir(isoDirId, isoBaseId);
+  }
   if (res.signal) { process.kill(process.pid, res.signal); }
   process.exit(res.status ?? 1);
 }
@@ -212,13 +289,18 @@ const needsArgStaging = stageSnapArgs(argv, { stageDir: "/vs-probe", home, cwd }
 let stageBase = null;
 if (safeTmp && safeTmp !== "/tmp") {
   stageBase = safeTmp;
-} else if (needsArgStaging) {
+} else if (needsArgStaging || !alreadyIsolated) {
   const common = snapCommonDir({ home });
   if (common) {
     stageBase = common;
   } else if (curTmp && path.relative("/tmp", curTmp).startsWith("..")) {
     stageBase = validateSnapDirInsideHome(curTmp, { home });
   }
+}
+
+if (!stageBase && !alreadyIsolated) {
+  process.stderr.write("vs browser-shim: refusing unisolated snap Chromium launch (no snap-visible staging directory available)\n");
+  process.exit(1);
 }
 
 let stageDir = null;
@@ -233,10 +315,17 @@ if (stageBase) {
     throw new Error(`[browser-env] Refusing to sweep or create snap stage dir outside home: ${stageBase}`);
   }
   sweepStaleSnapRunDirs(stageBaseId, { home });
-  const createdStage = createBoundDir(stageBaseId, SNAP_RUN_PREFIX, { ownerPid: process.pid, home });
+  const createdStage = createBoundDir(stageBaseId, SNAP_RUN_PREFIX, {
+    ownerPid: process.pid,
+    home,
+    subdirs: alreadyIsolated ? [] : ISO_SUBDIRS,
+  });
   stageDir = createdStage.path;
   stageDirId = createdStage.identity;
   if (safeTmp && safeTmp !== "/tmp") runEnv.TMPDIR = stageDir;
+  if (!alreadyIsolated) {
+    applyIsolatedEnv(runEnv, stageDir);
+  }
   if (needsArgStaging) {
     const staged = stageSnapArgs(argv, { stageDir, home, cwd });
     runArgs = staged.args;
@@ -266,7 +355,13 @@ let signal = null;
 const missingOutputs = [];
 const refusedOutputs = [];
 try {
-  const res = spawnSync(real, runArgs, { stdio: "inherit", env: runEnv });
+  const sysSnapName = !alreadyIsolated && stageDir ? resolveSystemSnapName(real) : null;
+  const res = sysSnapName
+    ? spawnSync("/usr/bin/snap", ["run", "--shell", sysSnapName, "-c", SNAP_ISOLATION_SHELL, "--", ...runArgs], {
+      stdio: "inherit",
+      env: { ...runEnv, VS_ISO_DIR: stageDir },
+    })
+    : spawnSync(real, runArgs, { stdio: "inherit", env: runEnv });
   status = res.status ?? 1;
   signal = res.signal ?? null;
   if (!signal && status === 0) {
