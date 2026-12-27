@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -1103,6 +1103,102 @@ export function scanArtifactFile(filePath, {
   return { kind: isApk ? "apk" : "so", scannedSoCount, entryCount, hits: {} };
 }
 
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BUILD_PATH_SEP = String.raw`(?:\\+|\\?\/)`;
+const BUILD_PATH_VERBATIM = String.raw`(?:(?:\\+|\\?\/){2}\?(?:\\+|\\?\/))?`;
+const BUILD_PATH_END = String.raw`(?=$|[\s"'\`\\\/\x1f=,;:\)\]\}>])`;
+
+/**
+ * Redacts build-host home and remap source paths from child stdout/stderr/error text so failures (such as tauri-cli
+ * dumping `CARGO_ENCODED_RUSTFLAGS` when `gradlew.bat` fails) never leak build-host paths into logs or stderr.
+ * Matches longest prefix first in a single pass, case-insensitively, across raw `\`, escaped `\\`/`\\\\`, forward `/`,
+ * and `\\?\` / `\\\\?\\` / `//?/` verbatim forms. Never touches the env sent to the compiler.
+ */
+export function redactBuildOutput(text, prefixes = []) {
+  if (text === null || text === undefined) return "";
+  const str = Buffer.isBuffer(text) ? text.toString("utf8") : String(text);
+  if (!str || !prefixes?.length) return str;
+  const seen = new Set();
+  const entries = [];
+  for (const p of prefixes) {
+    const raw = String(p?.from ?? "").replace(/^(?:\\\\\?\\|\/\/\?\/)/, "");
+    if (!raw) continue;
+    const key = raw.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ from: raw.replace(/[\\/]+$/, ""), to: String(p?.to ?? "<host-path>") });
+  }
+  if (!entries.length) return str;
+  entries.sort((a, b) => b.from.length - a.from.length);
+  const active = [];
+  for (const { from, to } of entries) {
+    const segs = from.split(/[\\/]+/).filter(Boolean).map(escapeRegex);
+    if (!segs.length) continue;
+    const isDrive = /^[A-Za-z]:$/.test(segs[0]);
+    if (isDrive && segs.length < 2) continue; // never redact a bare drive letter
+    const pattern = isDrive
+      ? `(?<![A-Za-z0-9])${BUILD_PATH_VERBATIM}${segs[0]}${BUILD_PATH_SEP}${segs.slice(1).join(BUILD_PATH_SEP)}${BUILD_PATH_END}`
+      : `${BUILD_PATH_SEP}${segs.join(BUILD_PATH_SEP)}${BUILD_PATH_END}`;
+    active.push({ pattern, to });
+  }
+  if (!active.length) return str;
+  const re = new RegExp(active.map((e) => `(${e.pattern})`).join("|"), "gi");
+  return str.replace(re, (...args) => {
+    for (let i = 0; i < active.length; i++) {
+      if (args[i + 1] !== undefined) return active[i].to;
+    }
+    return args[0];
+  });
+}
+
+function redactBuildError(err, prefixes) {
+  if (!err || typeof err !== "object") return err;
+  const out = new Error(redactBuildOutput(err.message ?? String(err), prefixes));
+  out.name = err.name || "Error";
+  if (err.code !== undefined) out.code = err.code;
+  if (err.status !== undefined) out.status = err.status;
+  if (err.signal !== undefined) out.signal = err.signal;
+  if (err.stdout !== undefined && err.stdout !== null) out.stdout = redactBuildOutput(err.stdout, prefixes);
+  if (err.stderr !== undefined && err.stderr !== null) out.stderr = redactBuildOutput(err.stderr, prefixes);
+  if (Array.isArray(err.output)) {
+    out.output = err.output.map((chunk) => (chunk === null || chunk === undefined ? chunk : redactBuildOutput(chunk, prefixes)));
+  }
+  if (typeof err.stack === "string") out.stack = redactBuildOutput(err.stack, prefixes);
+  return out;
+}
+
+/**
+ * Runs a build subprocess synchronously while keeping `env` untouched for the compiler, capturing stdout/stderr,
+ * redacting `redactPrefixes` from everything written to `stdoutWrite`/`stderrWrite` and from any thrown error.
+ */
+export function runRedactedCommand(cmd, args, {
+  redactPrefixes = [],
+  stdoutWrite = (chunk) => process.stdout.write(chunk),
+  stderrWrite = (chunk) => process.stderr.write(chunk),
+  maxBuffer = 64 * 1024 * 1024,
+  ...spawnOpts
+} = {}) {
+  const res = spawnSync(cmd, args, { ...spawnOpts, stdio: ["inherit", "pipe", "pipe"], maxBuffer });
+  const outText = res.stdout ? redactBuildOutput(res.stdout, redactPrefixes) : "";
+  const errText = res.stderr ? redactBuildOutput(res.stderr, redactPrefixes) : "";
+  if (outText) stdoutWrite(outText);
+  if (errText) stderrWrite(errText);
+  if (res.error || res.status !== 0 || res.signal) {
+    const msg = res.error
+      ? redactBuildOutput(res.error.message, redactPrefixes)
+      : `Command failed: ${redactBuildOutput([cmd, ...args].join(" "), redactPrefixes)} (exit ${res.status ?? res.signal})`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.signal = res.signal;
+    if (res.error?.code) err.code = res.error.code;
+    err.stdout = outText;
+    err.stderr = errText;
+    err.output = [null, outText, errText];
+    throw err;
+  }
+  return res.stdout;
+}
+
 /**
  * Builds the Android APK: remote frontend → `tauri android init` (if needed) → deep-link intent-filter
  * → `tauri android build --apk` → host-path scan → sign (if unsigned) → copy to `dist-desktop/VibeSquad.apk`.
@@ -1122,6 +1218,8 @@ export function buildAndroidApk({
   platform = process.platform,
   home = homedir(),
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
+  stdoutWrite = (chunk) => process.stdout.write(chunk),
+  stderrWrite = (chunk) => process.stderr.write(chunk),
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
   sideload = sideload || debug;
@@ -1138,9 +1236,25 @@ export function buildAndroidApk({
   const repoRoots = [rootDir];
   try { repoRoots.push(realpathSync(rootDir)); } catch {}
   const remapPrefixes = hostPathPrefixes({ env: androidEnv, home, repoRoots: [...new Set(repoRoots)], platform });
+  const extraHomes = [...new Set([androidEnv.USERPROFILE, androidEnv.HOME].filter((h) => h && h !== home))];
+  const redactPrefixes = extraHomes.length
+    ? [...remapPrefixes, ...extraHomes.flatMap((h) => hostPathPrefixes({ env: {}, home: h, repoRoots: [], platform }))]
+    : remapPrefixes;
   const remapRoles = [...new Set(remapPrefixes.map((p) => p.role))].join(", ");
-  const run = (cmd, args, opts = {}) => exec(cmd, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
-  const runNode = (args, opts = {}) => exec(process.execPath, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
+  const run = (cmd, args, opts = {}) => {
+    const callOpts = { cwd: rootDir, env: androidEnv, ...opts };
+    if (exec === execFileSync) {
+      return runRedactedCommand(cmd, args, { ...callOpts, redactPrefixes, stdoutWrite, stderrWrite });
+    }
+    try {
+      return exec(cmd, args, { ...callOpts, stdio: "inherit" });
+    } catch (err) {
+      const redacted = redactBuildError(err, redactPrefixes);
+      if (redacted.stderr) stderrWrite(redacted.stderr);
+      throw redacted;
+    }
+  };
+  const runNode = (args, opts = {}) => run(process.execPath, args, opts);
 
   // Step 1: lean remote frontend bundle (VITE_VS_REMOTE=1).
   console.log("[build:android] 1/6 Building remote frontend (npm run build:remote)...");

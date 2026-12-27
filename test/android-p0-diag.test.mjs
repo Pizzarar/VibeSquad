@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { deflateRawSync } from "node:zlib";
 import { handleEnter } from "../server/auth.mjs";
-import { buildAndroidApk, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin } from "../server/build-android.mjs";
+import { buildAndroidApk, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin, redactBuildOutput, runRedactedCommand } from "../server/build-android.mjs";
+import { hostPathPrefixes } from "../server/rust-path-remap.mjs";
 import { diagError, diagLines, installDiagOverlay } from "../src/diagOverlay.ts";
 import { isAndroidApkPath } from "../server/vibesquad-api.mjs";
 
@@ -214,5 +215,119 @@ describe("idea-3769 BuildTask.kt patch on win32", () => {
     const out = readFileSync(buildTask, "utf8");
     assert.ok(!out.includes('listOf("tauri", "android"'));
     assert.ok(out.includes("tauri.js"));
+  });
+});
+
+describe("idea-3769 failure output redaction", () => {
+  const WIN_HOME = "C:\\Users\\RealBuildUser";
+  const WIN_REPO = "C:\\Users\\RealBuildUser\\projects\\VibeSquad";
+  const WIN_PREFIXES = hostPathPrefixes({
+    home: WIN_HOME,
+    repoRoots: [WIN_REPO],
+    env: { CARGO_HOME: "D:\\custom\\cargo", RUSTUP_HOME: "D:\\custom\\rustup" },
+    platform: "win32",
+  });
+
+  test("redacts win32 home, repo, cargo, rustup across raw, escaped, forward-slash, verbatim, and case variants", () => {
+    const raw = [
+      `failed to run 'C:\\Users\\RealBuildUser\\projects\\VibeSquad\\src-tauri\\gen\\android\\gradlew.bat'`,
+      `CARGO_ENCODED_RUSTFLAGS="-Clink-arg=-landroid\\x1f--remap-path-prefix=C:\\\\Users\\\\RealBuildUser=/home\\x1f--remap-path-prefix=\\\\\\\\?\\\\C:\\\\Users\\\\RealBuildUser=/home\\x1f--remap-path-prefix=c:/users/realbuilduser/projects/vibesquad=/vibesquad\\x1f--remap-path-prefix=D:\\\\custom\\\\cargo=/cargo\\x1f--remap-path-prefix=\\\\\\\\?\\\\D:\\\\custom\\\\rustup=/rustup"`,
+      `plain cargo=D:\\custom\\cargo\\registry rustup=//?/D:/custom/rustup/toolchains`,
+      `other user C:\\Users\\RealBuildUserOther\\notes.txt stays untouched`,
+    ].join("\n");
+    const redacted = redactBuildOutput(raw, WIN_PREFIXES);
+    assert.doesNotMatch(redacted, /RealBuildUser(?!Other)/i);
+    assert.doesNotMatch(redacted, /D:\\+custom\\+(?:cargo|rustup)/i);
+    assert.doesNotMatch(redacted, /D:\/custom\/(?:cargo|rustup)/i);
+    assert.match(redacted, /--remap-path-prefix=\/home=\/home/);
+    assert.match(redacted, /--remap-path-prefix=\/vibesquad=\/vibesquad/);
+    assert.match(redacted, /--remap-path-prefix=\/cargo=\/cargo/);
+    assert.match(redacted, /--remap-path-prefix=\/rustup=\/rustup/);
+    assert.match(redacted, /RealBuildUserOther/);
+    assert.match(redacted, /-Clink-arg=-landroid/);
+  });
+
+  test("redacts POSIX home and remap paths", () => {
+    const prefixes = hostPathPrefixes({ home: "/home/secretbuilder", repoRoots: ["/opt/repo"], platform: "linux" });
+    const raw = `CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=/home/secretbuilder=/home\x1f--remap-path-prefix=/home/secretbuilder/.cargo=/cargo\x1f--remap-path-prefix=/opt/repo=/vibesquad"`;
+    const redacted = redactBuildOutput(raw, prefixes);
+    assert.doesNotMatch(redacted, /secretbuilder/);
+    assert.doesNotMatch(redacted, /\/opt\/repo/);
+    assert.match(redacted, /\/home=\/home/);
+    assert.match(redacted, /\/cargo=\/cargo/);
+    assert.match(redacted, /\/vibesquad=\/vibesquad/);
+  });
+
+  test("runRedactedCommand keeps compiler env unredacted while redacting stdout, stderr, and thrown error", () => {
+    const outChunks = [];
+    const errChunks = [];
+    const secretHome = "C:\\Users\\SecretCompilerOwner";
+    const prefixes = hostPathPrefixes({ home: secretHome, repoRoots: [], platform: "win32" });
+    const script = [
+      `process.stdout.write("stdout:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
+      `process.stderr.write("stderr:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
+      `process.exit(1);`,
+    ].join("");
+    let caught = null;
+    try {
+      runRedactedCommand(process.execPath, ["-e", script], {
+        env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: `--remap-path-prefix=${secretHome}=/home\x1f--remap-path-prefix=\\\\?\\${secretHome}=/home` },
+        redactPrefixes: prefixes,
+        stdoutWrite: (s) => outChunks.push(s),
+        stderrWrite: (s) => errChunks.push(s),
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "expected non-zero exit to throw");
+    const out = outChunks.join("");
+    const err = errChunks.join("");
+    assert.match(out, /stdout:--remap-path-prefix=\/home=\/home/);
+    assert.match(err, /stderr:--remap-path-prefix=\/home=\/home/);
+    assert.doesNotMatch(out + err + caught.message + caught.stdout + caught.stderr, /SecretCompilerOwner/i);
+  });
+
+  test("buildAndroidApk keeps unredacted env for child while redacting failure stderr, USERPROFILE, and thrown error", () => {
+    const root = mkdtempSync(join(tmpdir(), "vs-redact-e2e-"));
+    tmpDirs.push(root);
+    const seenEnvs = [];
+    const stderrChunks = [];
+    const winHome = "C:\\Users\\AubreyBuild";
+    const altProfile = "D:\\AltProfile\\AubreyAlt";
+    const origLog = console.log;
+    console.log = () => {};
+    let caught = null;
+    try {
+      buildAndroidApk({
+        rootDir: root,
+        platform: "win32",
+        home: winHome,
+        env: { PATH: "p", USERPROFILE: altProfile, CARGO_HOME: "E:\\cargo-home" },
+        unsigned: true,
+        stderrWrite: (s) => stderrChunks.push(s),
+        exec: (_cmd, args, opts) => {
+          if (args.includes("build") && args.includes("android")) {
+            seenEnvs.push(opts.env.CARGO_ENCODED_RUSTFLAGS);
+            const e = new Error(`gradlew.bat failed under ${winHome} and ${altProfile}`);
+            e.stderr = Buffer.from(`env:\nCARGO_ENCODED_RUSTFLAGS="${opts.env.CARGO_ENCODED_RUSTFLAGS}"\nUSERPROFILE="${altProfile}"\n`);
+            throw e;
+          }
+        },
+      });
+    } catch (err) {
+      caught = err;
+    } finally {
+      console.log = origLog;
+    }
+    assert.ok(caught, "expected failure to propagate");
+    // Compiler/child received the exact unredacted remap flags.
+    assert.equal(seenEnvs.length, 1);
+    assert.ok(seenEnvs[0].includes(`--remap-path-prefix=${winHome}=/home`));
+    assert.ok(seenEnvs[0].includes("--remap-path-prefix=E:\\cargo-home=/cargo"));
+    // Written stderr and thrown error have all host/remap paths redacted.
+    const combined = stderrChunks.join("") + "\n" + caught.message + "\n" + (caught.stderr || "");
+    assert.doesNotMatch(combined, /AubreyBuild|AubreyAlt|cargo-home/i);
+    assert.match(stderrChunks.join(""), /CARGO_ENCODED_RUSTFLAGS=/);
+    assert.match(stderrChunks.join(""), /\/home=\/home/);
   });
 });
