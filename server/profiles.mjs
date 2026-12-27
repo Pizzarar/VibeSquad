@@ -777,8 +777,9 @@ export function upgradeLeadCodexDefault(profiles) {
 // while preserving user-edited notes or deliberate model/effort pins.
 export function upgradePrecheckFlashDefault(profiles) {
   const cheap = modelRowByKey("GEMINI_CHEAP_MODEL");
+  const precheck = modelRowByKey("GEMINI_PRECHECK_MODEL");
   const def = DEFAULT_PACK_PROFILES.find(
-    (p) => p.role === "worker" && p.model === "gemini-4-hydrogen-low",
+    (p) => p.role === "worker" && p.model === precheck.routeId,
   );
   if (!def) return false;
   let changed = false;
@@ -837,12 +838,15 @@ export function loadProfiles(profilesPath, options = {}) {
           options.mergePaseoIntoExisting === true &&
           normalizedPaseo.length > 0
         ) {
+          let merged = false;
           for (const pp of normalizedPaseo) {
             if (!profiles.some((ep) => matchesProfileIdentity(ep, pp))) {
               profiles.push(pp);
+              merged = true;
               dirty = true;
             }
           }
+          if (merged && upgradePrecheckFlashDefault(profiles)) dirty = true;
         }
         if (dirty && !options.readOnly) {
           writeProfilesFile(targetPath, profiles);
@@ -880,6 +884,7 @@ export function loadProfiles(profilesPath, options = {}) {
     upgradeCheapDefaults(imported.profiles);
     upgradeLeadGeminiDefault(imported.profiles);
     upgradeLeadCodexDefault(imported.profiles);
+    upgradePrecheckFlashDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
       const mergedProfiles = [...imported.profiles];
       if (options.mergeDefaultPack !== false) {

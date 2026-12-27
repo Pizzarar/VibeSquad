@@ -334,16 +334,22 @@ export function buildCatalog({ probes, home, codexCachePath } = {}) {
     const cfg = settings.providers[id] ?? {};
     const models = new Map();
     const usesThinkingSuffixes = Boolean(REGISTRY_PROVIDERS[id]?.modelDrift?.thinkingSuffixes);
-    const add = (mid, label, source, description = "") => {
+    const add = (mid, label, source, description = "", thinkingOptions) => {
       if (!mid || models.has(mid) || disabledPools.has(spawnFamily(id, mid))) return;
       if (usesThinkingSuffixes && registryRow(mid)?.status === "watch") return;
-      models.set(mid, { id: mid, label: label || mid, description: description || `from ${source}`, source });
+      models.set(mid, {
+        id: mid,
+        label: label || mid,
+        description: description || `from ${source}`,
+        source,
+        ...(Array.isArray(thinkingOptions) && thinkingOptions.length ? { thinkingOptions } : {}),
+      });
     };
     for (const [mid, label] of BASE_MODELS[id] ?? []) add(mid, label, "built-in");
     for (const m of cachedModelLists()[id]?.models ?? []) add(m.id, m.label, "cli probe");
     if (REGISTRY_PROVIDERS[id]?.catalog?.models === "account-cache") { // codex-model-list-refresh: the account catalog file (listed rows), else the typed gpt-6.x fallback
       const c = codexListedModels(codexCachePath ? { path: codexCachePath } : {});
-      for (const m of c.models) add(m.id, m.label, c.source);
+      for (const m of c.models) add(m.id, m.label, c.source, "", m.thinkingOptions);
     }
     for (const p of profiles) if (canon(p.provider) === id && p.model) add(p.model, p.model, `profile ${p.name}`);
     for (const mid of cfg.models ?? []) add(mid, mid, "settings.json");

@@ -285,7 +285,30 @@ test("L1 phone (UX m4b): the reason sits in its own non-shrinking span; provider
 
 test("L1 all-capped (UX m3): New Agent / Add Buddy show the warning note and a warn badge only when every provider is capped", () => {
   const ta = srcText("TeamActions.tsx");
-  assert.match(ta, /note: l\.allCapped \? allCappedNote\(\) : ""/, "roleBadges carries the note only when all capped");
+  assert.match(ta, /const note = l\.allCapped \? allCappedNote\(\) : l\.refused \? "This spawn will be refused under the current routing rules\." : "";/, "roleBadges prefers allCapped retry guidance over generic refusal");
+  // Evaluate the roleBadges body directly to confirm all-capped + refused keeps quota retry guidance.
+  const fnMatch = /function roleBadges\([\s\S]*?\): \{ badges: \[string, string\]\[\]; note: string; viaTitle\?: string \} \{([\s\S]*?)\n\}/.exec(ta);
+  assert.ok(fnMatch, "roleBadges function found");
+  const roleBadges = new Function("allCappedNote", "providerName", `return (l, stakes) => { ${fnMatch[1].replace(/const l = roleLandingPick\([^;]*;/, "")} }`)(
+    allCappedNote,
+    (p) => p,
+  );
+  assert.equal(
+    roleBadges({ provider: "claude", model: "claude-sonnet-5-5", via: "all capped", allCapped: true, refused: true }, "normal").note,
+    "All eligible providers are capped. Try again when quota is available.",
+  );
+  assert.equal(
+    roleBadges({ provider: "claude", model: "claude-sonnet-5-5", via: "refused", allCapped: false, refused: true }, "normal").note,
+    "This spawn will be refused under the current routing rules.",
+  );
+  assert.equal(
+    roleBadges({ provider: "", model: "", via: "refused", allCapped: false, refused: true }, "normal").note,
+    "No enabled provider is available for this role.",
+  );
+  assert.equal(
+    roleBadges({ provider: "claude", model: "claude-sonnet-5-5", via: "ladder", allCapped: false, refused: false }, "normal").note,
+    "",
+  );
   // Both dialogs: New Agent (`landing`) and Add Buddy (`buddyLanding`).
   for (const v of ["landing", "buddyLanding"]) {
     assert.match(ta, new RegExp(`\\{${v}\\?\\.note && \\(\\s*<div className="stat-alert small" data-testid="all-capped-note">\\s*\\{${v}\\.note\\}`), `${v}: note`);

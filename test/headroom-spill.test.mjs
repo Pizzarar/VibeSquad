@@ -636,3 +636,32 @@ test("idea-3109 r2 M1: Implement with capped Codex tail, no measured quota, and 
   const r = resolveRoute({ role: "implement", caps: ["codex"], unknown: ["claude"] });
   assert.equal(r.provider, "antigravity-cli");
 });
+
+test("idea-3071 L3: rankSpill under pressure prefers a mid-rung candidate with prefersMidRole ahead of compareRoleRank", () => {
+  const plain = {
+    pool: "pool-a",
+    model: "model-plain",
+    tier: "mid",
+    requestedTier: "mid",
+    quota: { usedPct: 30, hard: 95 },
+    row: { id: "model-plain", roleScores: { implement: 90 } },
+  };
+  const preferred = {
+    pool: "pool-b",
+    model: "model-preferred",
+    tier: "mid",
+    requestedTier: "mid",
+    quota: { usedPct: 30, hard: 95 },
+    row: { id: "model-preferred", preferredFor: ["implement"], roleScores: { implement: 70 } },
+  };
+  // Under spill pressure (source failed), equal owner-chain rank & known headroom: prefersMidRole wins over higher roleScore.
+  const hit = rankSpill([failure("source"), plain, preferred], { role: "implement", useOwnerChain: false });
+  assert.equal(hit.chosen, "pool-b");
+  assert.equal(hit.model, "model-preferred");
+  // Outside mid tier (e.g. top), prefersMidRole does not apply and higher roleScore wins.
+  const topHit = rankSpill(
+    [failure("source"), { ...plain, tier: "top", requestedTier: "top" }, { ...preferred, tier: "top", requestedTier: "top" }],
+    { role: "implement", useOwnerChain: false },
+  );
+  assert.equal(topHit.chosen, "pool-a");
+});

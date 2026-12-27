@@ -724,7 +724,7 @@ const providerEntries = {
       { id: "gemini-helium", routeId: "gemini-helium-medium", fallbackId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32", "2026-12-18", { "pre-check": 70, implement: 71, planner: 67, review: 63 }),
         bestRoles: roles(["*", "cheap", "medium"], ["*", "mechanical", "medium"]), source: "Owner idea-2824: activate Helium as the Flash successor" },
-      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", preferredFor: ["pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, contextWindow: 1_048_576,
+      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_PRECHECK_MODEL", preferredFor: ["pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, contextWindow: 1_048_576,
         ...prior(90, "2026-11-12", {
           lead: 66, brainstorm: 65, planner: 66, implement: 70, "work-order": 66,
           review: 62, "ux-review": 62, "pre-check": 67, "art-director": 59, "art-painter": 55,
@@ -1369,9 +1369,17 @@ export function resolveSuffixedModelId(modelOrBase, effort = "", available = [])
 // idea-2995 M1: the dash pick and the null rule apply only to thinkingSuffixes providers (agy), from `provider` or the
 // requested row; other providers (opencode "x-low" ids) ignore a dash effort and take the medium-first pick.
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
+const BRACKET_EFFORT_SUFFIX = /\[([^[\]]+)\]$/;
 export function resolveModelRequest(want, available = [], effort = '', provider = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-  const bound = effort && rowsById.get(String(want ?? '').toLowerCase());
+  const wantStr = String(want ?? '');
+  // idea-3086: a stored bracketed model id (e.g. m[medium]) swaps to its requested [effort] sibling when advertised.
+  const bracketMatch = effort && wantStr.match(BRACKET_EFFORT_SUFFIX);
+  if (bracketMatch && bracketMatch[1] !== effort) {
+    const sibling = `${wantStr.slice(0, -bracketMatch[0].length)}[${effort}]`;
+    if (ids.includes(sibling)) return sibling;
+  }
+  const bound = effort && rowsById.get(wantStr.toLowerCase());
   const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
   if (suffix && suffix[1] !== effort) {
     const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
@@ -1383,6 +1391,7 @@ export function resolveModelRequest(want, available = [], effort = '', provider 
     : (row?.provider ?? registryRow(want)?.provider ?? "");
   const dashEffort = Boolean(effort) && providerUsesThinkingSuffixes(effectiveProvider);
   if (dashEffort && ids.includes(`${want}-${effort}`)) return `${want}-${effort}`;
+  if (effort && ids.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   if (ids.includes(want)) return want;
   // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
   if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;

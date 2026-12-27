@@ -307,7 +307,7 @@ export function thinkingLevelsFor(
   useFallback: boolean,
   provider = agent.provider,
   selectedModel?: string | null,
-  liveModels?: ReadonlyArray<{ id: string }> | null,
+  liveModels?: ReadonlyArray<{ id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> | null,
 ): string[] {
   const id = typeof normalizeProviderId === "function" ? normalizeProviderId(provider ?? "") : (provider ?? "");
   const metadata = typeof PROVIDERS !== "undefined" ? PROVIDERS[id] : undefined;
@@ -344,11 +344,25 @@ export function thinkingLevelsFor(
   }
   if (useFallback) {
     if (!metadata || (metadata.adapter === "acp" && !metadata.acpThinkingConfig)) return [];
+    // idea-3086: a catalog entry's own thinkingOptions beat the tier ladder (a fallback for what to show, never a reason to change a value).
+    const hit = catalogEntryFor(liveModels, selectedModel);
+    if (hit?.thinkingOptions?.length) return hit.thinkingOptions.map((o) => o.id);
     const ladder = DEFAULT_TIER_LADDER[id];
     return [...new Set<string>(["cheap", "mid", "top"].flatMap(tier =>
       ladder?.[tier]?.effort ? [ladder[tier].effort] : []))];
   }
   return (agent.thinkingOptions ?? []).map((o) => o.id);
+}
+
+/** Live catalog entry for a model by base id (`gpt-6.3-astra[max]` finds `gpt-6.3-astra`) that lists its own thinkingOptions. */
+export function catalogEntryFor(
+  liveModels: ReadonlyArray<{ id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> | null | undefined,
+  model?: string | null,
+): { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> } | undefined {
+  const base = (id: unknown) => String(id ?? "").trim().replace(/\[[^[\]]+\]$/, "");
+  const want = base(model);
+  if (!want || !Array.isArray(liveModels)) return undefined;
+  return liveModels.find((m) => base(m?.id) === want && Array.isArray(m.thinkingOptions) && m.thinkingOptions.length > 0);
 }
 
 export function nextModeInCycle(modes: Array<{ id: string }>, currentId: string | null): string {

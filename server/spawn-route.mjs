@@ -543,7 +543,9 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
         if (!lineData[family]) continue;
         const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });
         if (cross?.refused) {
-          if (!refused) [refused, refusedFamily] = [cross.refused, family];
+          if (!refused || (!refused.startsWith("ambiguous-scope") && cross.refused.startsWith("ambiguous-scope"))) {
+            [refused, refusedFamily] = [cross.refused, family];
+          }
         } else if (cross) {
           route = cross;
           reviewWaits = null;
@@ -705,8 +707,9 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     ladder: rungs,
     routingModes: base.routingModes,
   };
-  if (crossLineBlocker(pre)) return null;
   if (explicit && reviewFamilyOf(ovProvider, ovModel) !== family) return null;
+  const blocker = crossLineBlocker(pre);
+  if (blocker) return { refused: blocker };
   // B3: the family's own provider route (claude -> direct claude, gemini -> antigravity-cli, deepseek -> opencode, codex).
   const provider = crossLineProviderOf(family);
   if (!provider) return null;
@@ -739,14 +742,17 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     if (explicit && judged[0]) return { refused: judged[0].v.reason };
     // rn-3a89ae2c810d M1: records that disagree make the unpinned review wait too; say why (fix the labels).
     const ambiguous = judged.find((j) => j.v.reason.startsWith("ambiguous-scope"));
-    return ambiguous ? { refused: ambiguous.v.reason } : null;
+    if (ambiguous) return { refused: ambiguous.v.reason };
+    // idea-3430: surface the refusal reason instead of silently returning null.
+    const reason = judged.find((j) => j.v.reason)?.v.reason;
+    return reason ? { refused: reason } : null;
   }
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
   // directClaude: the route is the family's own provider, never a pool walked beside it (a no-op for a family without one).
   const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { roles: crossTable, automaticPin: !explicit });
   if (!route?.provider || route.capped || route.provider !== provider) return null;
   const v = crossLineVerdict({ ...pre, reviewerModel: route.model, pinAuthorized: pinAuthorized(route.model) });
-  if (!v.ok) return null;
+  if (!v.ok) return v.reason ? { refused: v.reason } : null;
   const info = { reviewer: v.reviewer, mode: v.mode, model: route.model, writers: [...knownLines] };
   // route.crossLine (B3, any family) + route.claudeCross (the idea-1798 shape, claude only).
   return { ...route, crossLine: { family, ...info }, ...(family === LEGACY_CROSS_FAMILY ? { claudeCross: info } : {}) };

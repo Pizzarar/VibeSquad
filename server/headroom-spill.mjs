@@ -61,7 +61,8 @@ export function roleRungs(pool, tier, role, rung, {
   return eligible;
 }
 
-// A preferred role model keeps its pool's place on the role's mid rung.
+// A preferred mid-rung role model promotes its pool ahead of owner-chain order in rankRoleWalk,
+// and breaks ties ahead of compareRoleRank (after owner-chain/known/unread/last/cheap) in rankSpill.
 function prefersMidRole(candidate, role) {
   return candidate.tier === "mid" && candidate.requestedTier === "mid" && candidate.row?.preferredFor?.includes(role);
 }

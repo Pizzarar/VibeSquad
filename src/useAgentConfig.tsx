@@ -29,6 +29,7 @@ import {
   setThinkingHelper,
   splitThinkingSuffix,
   thinkingLevelsFor,
+  catalogEntryFor,
   type ProviderSwitchTarget,
 } from "./DrawerHeader";
 
@@ -88,7 +89,18 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     if (staged) {
       // Staging: pick the model for the *target* provider without touching the old agent.
       setModelValue(next);
-      stageSwitch({ ...staged, model: next, modelPicked: true }); // idea-3109 r17 H4: an owner pick, not the prefilled model
+      // Only an owner model pick may change the effort, and only when that model's own catalog entry lists options without it.
+      const currentThinking = staged.thinkingOptionId ?? agent.thinkingOptionId ?? "";
+      const ownLevels = providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) ? undefined : catalogEntryFor(liveModels, next)?.thinkingOptions?.map((o) => o.id);
+      const baseModel = (id: string) => id.replace(/\[[^\]]*\]$/, "").trim();
+      const modelChanged = !staged.model || baseModel(staged.model) !== baseModel(next); // same model re-submitted: effort stays as is
+      const clampThinking = modelChanged && Boolean(currentThinking) && !!ownLevels && !ownLevels.includes(currentThinking);
+      stageSwitch({
+        ...staged,
+        model: next,
+        modelPicked: true, // idea-3109 r17 H4: an owner pick, not the prefilled model
+        ...(clampThinking ? { thinkingOptionId: ownLevels.includes("medium") ? "medium" : ownLevels[0] } : {}),
+      });
       return;
     }
     setModelBusy(true);

@@ -134,6 +134,14 @@ test("3. thinkingLevelsFor uses provider-specific live and staged effort levels"
   const codex = { provider: "codex", thinkingOptions: [{ id: "medium" }, { id: "max" }] };
   assert.deepEqual(thinkingLevelsFor(codex, false), ["medium", "max"]);
   assert.deepEqual(thinkingLevelsFor({}, true, "codex"), ["low", "medium", "high"]);
+  // idea-3086: staged Codex Thinking uses per-model thinkingOptions from liveModels when present.
+  const codexLive = [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "minimal" }, { id: "low" }, { id: "medium" }] },
+  ];
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "gpt-6.3-astra", codexLive), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "gpt-6-luna", codexLive), ["minimal", "low", "medium"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "unknown-codex", codexLive), ["low", "medium", "high"]);
   assert.deepEqual(thinkingLevelsFor({}, false, "codex"), []);
   assert.deepEqual(thinkingLevelsFor({}, false, "grok"), []);
   assert.deepEqual(thinkingLevelsFor({}, false, "opencode"), []);
@@ -518,4 +526,115 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
   assert.equal(runnerSpawnRequest({ provider: "gemini", thinkingOptionId: "high" }).config.thinkingOptionId, "high",
     "runnerSpawnRequest forwards req.thinkingOptionId to runnerSpawn");
+});
+
+// Solid784: nothing may change a staged effort by itself; only an owner model pick clamps, from that model's own catalog options.
+async function stagedCodexHarness(t, liveCache) {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const dir = mkdtempSync(join(tmpdir(), "bug2995-solid784-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim784;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh784;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs784.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+  globalThis.__stubs784 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => new Promise(() => {}) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Codex", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh784 = {
+    providerSwitchOptions: () => [{ provider: "codex", label: "Codex", model: "gpt-6.3-astra", thinkingOptionId: "medium" }],
+    buildProviderModelOptions, configNote: () => "", effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "default", label: "Default" }], nextModeInCycle: () => "default", normalizeProviderId,
+    nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {}, setModelHelper: async () => {},
+    setThinkingHelper: async () => {}, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  const effects = [];
+  globalThis.__shim784 = { useState: (i) => [typeof i === "function" ? i() : i, () => {}], useRef: (v) => ({ current: v }), useEffect: (fn) => { effects.push(fn); } };
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const calls = [];
+  const agent = { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} };
+  const mount = (stagedSwitch, a = agent) => {
+    const cfg = useAgentConfig({ agent: a, active: true, isBs: false, doRestart: async () => {}, stagedSwitch, onStageSwitch: (x) => calls.push(x) });
+    for (const fn of effects.splice(0)) fn();
+    return cfg;
+  };
+  return { mount, calls };
+}
+
+const levelsOf = (cfg) => cfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value);
+
+test("10. Solid784: model pick clamps only from the new model's own options; no automatic change", async (t) => {
+  const codexLive = [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+  ];
+  const cache = new Map([["codex", codexLive]]);
+  const { mount, calls } = await stagedCodexHarness(t, cache);
+
+  // Reviewer probe 1: a valid staged max on a bracketed model id with a loaded catalog stays max, display and staged.
+  const bracket = mount({ provider: "codex", model: "gpt-6.3-astra[max]", thinkingOptionId: "max" });
+  assert.equal(bracket.thinkingSelect.props.value, "max");
+  assert.deepEqual(levelsOf(bracket), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(calls, [], "nothing stages by itself");
+
+  // Reviewer probe 2: an effort absent from the shown levels is kept and still shown as the selected value.
+  const stale = mount({ provider: "codex", model: "gpt-6-luna", thinkingOptionId: "xhigh" });
+  assert.equal(stale.thinkingSelect.props.value, "xhigh");
+  assert.ok(levelsOf(stale).includes("xhigh"));
+  assert.deepEqual(calls, []);
+
+  // An owner pick: Astra xhigh -> Luna resets to medium; low is kept; bracketed source ids find their base entry.
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.deepEqual([calls.at(-1).model, calls.at(-1).thinkingOptionId], ["gpt-6-luna", "medium"]);
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "low" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "low");
+  mount({ provider: "codex", model: "gpt-6-luna", thinkingOptionId: "max" }).modelControl.props.onChange({ target: { value: "gpt-6.3-astra[max]" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "max");
+
+  // A picked model with no catalog entry leaves the effort alone.
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" }).modelControl.props.onChange({ target: { value: "gpt-unknown" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "xhigh");
+});
+
+test("11. Solid784: a cold catalog that then loads changes nothing", async (t) => {
+  const cache = new Map();
+  const { mount, calls } = await stagedCodexHarness(t, cache);
+  const staged = { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "xhigh" };
+  assert.equal(mount(staged).thinkingSelect.props.value, "xhigh");
+  cache.set("codex", [{ id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] }]);
+  const loaded = mount(staged);
+  assert.equal(loaded.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(calls, [], "loading the catalog must not stage anything");
+  // A model pick with a cold catalog does not touch the effort either.
+  cache.clear();
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "xhigh");
+});
+
+test("12. Solid792: custom model field blur/Enter with the staged model unchanged keeps the effort", async (t) => {
+  const cache = new Map([["codex", [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "max" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+  ]]]);
+  const { mount, calls } = await stagedCodexHarness(t, cache);
+  // Luna lacks max in its own entry; re-submitting the same staged model must not lower it.
+  for (const model of ["gpt-6-luna", "gpt-6-luna[max]"]) {
+    const cfg = mount({ provider: "codex", model, thinkingOptionId: "max" });
+    cfg.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+    assert.equal(calls.at(-1).thinkingOptionId, "max", `same model ${model} keeps max`);
+  }
+  // A different model whose entry lacks the level still resets to medium.
+  mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(calls.at(-1).thinkingOptionId, "medium");
 });

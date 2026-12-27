@@ -752,3 +752,86 @@ test("idea-3401 hook: a Review pinned to an unresolved reviewer family waits, at
     }
   }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL]);
 });
+
+test("idea-3430: crossLineRoute surfaces refusal reasons and formatReviewWaits names the blocker", () => {
+  // writer-family-unknown: crossLineRoute returns { refused: "writer-family-unknown" } instead of silent null.
+  const unresolved = roleSpawnProfile("Review", {
+    writerFamilies: ["claude"],
+    writersUnresolved: true,
+    crossLines: { claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true } },
+    caps: capsOf(["gemini", "codex", goFamily, "grok"]),
+  });
+  assert.equal(unresolved.reviewWaits?.crossReason, "writer-family-unknown");
+  assert.match(formatReviewWaits({ ...unresolved.reviewWaits }), /Claude self-review refused: writer-family-unknown\./);
+
+  // uncapped:* on pinned same-family review: crossReason names the uncapped peer instead of silent null.
+  const uncapped = roleSpawnProfile("Review", {
+    writerFamilies: ["claude"],
+    crossLines: { claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true } },
+    caps: [],
+    override: { provider: "claude", model: "claude-sonnet-5-5" },
+  });
+  assert.match(uncapped.reviewWaits?.crossReason ?? "", /^uncapped:/);
+  assert.match(formatReviewWaits({ ...uncapped.reviewWaits }), /Claude self-review refused: uncapped:/);
+
+  // unpinned same-model:* / writer-record-unknown surfaced in formatReviewWaits.
+  assert.match(
+    formatReviewWaits({ writer: ["claude"], waitingOn: ["gemini", "codex"], crossReason: "same-model:sonnet free=opus" }),
+    /Claude self-review refused: same-model:sonnet free=opus\./,
+  );
+  assert.match(
+    formatReviewWaits({ writer: ["gemini"], waitingOn: ["claude", "codex"], crossReason: "writer-record-unknown", family: "gemini" }),
+    /Gemini self-review refused: writer-record-unknown\./,
+  );
+});
+
+test("Solid756 M1: explicit cross-line pin only reports the targeted family's refusal", () => {
+  const crossLines = {
+    claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true },
+    gemini: { models: ["neon"], records: [["neon"]], modelsKnown: true },
+  };
+  // With both Claude and Gemini writers and all non-Gemini review families capped, a Neon pin must report Gemini's refusal.
+  const neonRefused = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines,
+    caps: capsOf(["claude", "codex", goFamily, "grok"]),
+    override: { provider: "antigravity-cli", model: "gemini-4-neon" },
+  });
+  assert.equal(neonRefused.reviewWaits?.crossFamily, "gemini");
+  assert.equal(neonRefused.reviewWaits?.crossReason, "same-model:neon free=flash");
+  assert.match(
+    formatReviewWaits({ ...neonRefused.reviewWaits, family: neonRefused.reviewWaits?.crossFamily }),
+    /pin a Gemini line no writer used \(flash\), or unpin\.$/,
+  );
+
+  // When Claude is still uncapped, a Neon pin still reports Gemini's uncapped:claude blocker, never Claude's uncapped:antigravity-cli.
+  const neonUncapped = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines,
+    caps: capsOf(["codex", goFamily, "grok"]),
+    override: { provider: "antigravity-cli", model: "gemini-4-neon" },
+  });
+  assert.equal(neonUncapped.reviewWaits?.crossFamily, "gemini");
+  assert.equal(neonUncapped.reviewWaits?.crossReason, "uncapped:claude");
+  assert.match(
+    formatReviewWaits({ ...neonUncapped.reviewWaits, family: neonUncapped.reviewWaits?.crossFamily }),
+    /Gemini self-review refused: uncapped:claude/,
+  );
+});
+
+test("unpinned Review with Claude+Gemini writers, capped peers, and conflicting Gemini records reports ambiguous-scope", () => {
+  const res = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines: {
+      claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true },
+      gemini: { models: ["neon"], records: [["neon"], ["flash"]], modelsKnown: true },
+    },
+    caps: capsOf(["claude", "codex", goFamily, "grok"]),
+  });
+  assert.equal(res.reviewWaits?.crossFamily, "gemini");
+  assert.match(res.reviewWaits?.crossReason ?? "", /^ambiguous-scope: records disagree .*fix branch\/unit labels$/);
+  assert.match(
+    formatReviewWaits({ ...res.reviewWaits, family: res.reviewWaits?.crossFamily }),
+    /Gemini self-review refused: ambiguous-scope: records disagree .*fix branch\/unit labels\./,
+  );
+});
