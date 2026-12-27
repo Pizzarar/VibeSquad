@@ -854,3 +854,146 @@ test("r4 automatic senders all pass a sender mark (serverPing or senderId)", () 
     assert.match(src, re, `${rel} must pass serverPing: true`);
   }
 });
+
+test("r12 M3: 10-minute compaction cooldown belongs to its own threshold across lead, Buddy, plain ISO, and watcher restart", async () => {
+  const { startTokenWatcher } = await import("../server/token-watch.mjs");
+  const { COMPACT_ATTEMPT_AT_LABEL, COMPACT_OUTCOME_LABEL, COMPACT_STAGE_LABEL, COMPACTED_AT } = await import("../server/compact-crossing.mjs");
+  const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+  const runLeadScenario = async ({ restartBetween, firstUsed, secondUsed, seedLabels = {} }) => {
+    const rootDir = mkTmp("r12-m3-root-");
+    const homeDir = mkTmp("r12-m3-home-");
+    try {
+      resetLeadHandoffState();
+      let nowMs = Date.UTC(2026, 11, 27, 12, 0, 0);
+      const lead = {
+        id: "rn-lead-m3",
+        provider: "claude",
+        status: "idle",
+        cwd: rootDir,
+        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", ...seedLabels },
+        lastUsage: { contextWindowUsedTokens: firstUsed },
+      };
+      const attempts = [];
+      const sent = [];
+      const makeCoord = () => createLeadHandoffCoordinator({
+        rootDir,
+        baseHome: homeDir,
+        now: () => nowMs,
+        listAgents: async () => [{ ...lead, labels: { ...lead.labels } }],
+        getAgent: async () => ({ ...lead, labels: { ...lead.labels } }),
+        setLabels: async (_id, patch = {}) => { lead.labels = { ...lead.labels, ...patch }; },
+        clearLabelsIf: async (_id, op = {}) => {
+          if (op.labels) lead.labels = { ...lead.labels, ...op.labels };
+          return { applied: true };
+        },
+        sendMessage: async (id, text, opts) => { sent.push({ id, text, opts }); return { queued: false }; },
+        compactStep: async (a, opts) => {
+          attempts.push(opts.cap);
+          if (opts.labels) lead.labels = { ...lead.labels, ...opts.labels };
+          if (opts.cap === 150_000 && secondUsed >= 250_000 && firstUsed < 250_000) {
+            return { outcome: "timeout", after: opts.cap + 5_000 };
+          }
+          if (opts.cap === 250_000 && firstUsed >= 250_000) {
+            return { outcome: "timeout", after: opts.cap + 5_000 };
+          }
+          return { outcome: "ok", after: 80_000 };
+        },
+      });
+      let coord = makeCoord();
+      if (Object.keys(seedLabels).length === 0) {
+        await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: firstUsed });
+      }
+      if (restartBetween) {
+        resetLeadHandoffState();
+        coord = makeCoord();
+      }
+      nowMs += 60_000;
+      lead.lastUsage = { contextWindowUsedTokens: secondUsed };
+      const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: secondUsed });
+      return { attempts, sent, res, labels: { ...lead.labels } };
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  };
+
+  // Lead fails at 155k, 1 min later 255k -> attempts [150000, 250000], no handoff prompt (both same watcher and restarted).
+  for (const restartBetween of [false, true]) {
+    const out = await runLeadScenario({ restartBetween, firstUsed: 155_000, secondUsed: 255_000 });
+    assert.deepEqual(out.attempts, [150_000, 250_000], `restart=${restartBetween}: 150k timeout must not block first 250k attempt`);
+    assert.equal(out.sent.length, 0, `restart=${restartBetween}: no handoff prompt`);
+    assert.equal(out.res.stage, "compact", `restart=${restartBetween}: upper stage compacts`);
+  }
+
+  // Lead fails at 255k, 1 min later 256k -> no second attempt, normal prompt-250 handoff (both same watcher and restarted).
+  for (const restartBetween of [false, true]) {
+    const out = await runLeadScenario({ restartBetween, firstUsed: 255_000, secondUsed: 256_000 });
+    assert.deepEqual(out.attempts, [250_000], `restart=${restartBetween}: 250k timeout cools down for 10 min`);
+    assert.equal(out.sent.length, 1, `restart=${restartBetween}: normal handoff prompt sent`);
+    assert.equal(out.res.stage, "prompt-250");
+  }
+
+  // Legacy plain ISO label defaults to lowest threshold (blocks 155k retry, allows first 250k attempt).
+  const oneMinAgo = new Date(Date.UTC(2026, 11, 27, 12, 0, 0) - 60_000).toISOString();
+  const legacyAt155 = await runLeadScenario({
+    restartBetween: false,
+    firstUsed: 155_000,
+    secondUsed: 155_000,
+    seedLabels: { [COMPACT_STAGE_LABEL]: "", [COMPACT_ATTEMPT_AT_LABEL]: oneMinAgo, [COMPACTED_AT]: oneMinAgo, [COMPACT_OUTCOME_LABEL]: "timeout" },
+  });
+  assert.deepEqual(legacyAt155.attempts, [], "plain ISO blocks 155k retry within 10 min");
+  const legacyAt255 = await runLeadScenario({
+    restartBetween: false,
+    firstUsed: 155_000,
+    secondUsed: 255_000,
+    seedLabels: { [COMPACT_STAGE_LABEL]: "", [COMPACT_ATTEMPT_AT_LABEL]: oneMinAgo, [COMPACTED_AT]: oneMinAgo, [COMPACT_OUTCOME_LABEL]: "timeout" },
+  });
+  assert.deepEqual(legacyAt255.attempts, [250_000], "plain ISO defaults to 150k and allows first 250k attempt");
+
+  // Buddy: stores <iso>|<threshold>, waits 10 min on same threshold, respects legacy plain ISO.
+  const bRoot = mkTmp("r12-m3-broot-");
+  try {
+    let nowMs = Date.UTC(2026, 11, 27, 12, 0, 0);
+    const buddy = {
+      id: "rn-buddy-m3",
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+    };
+    const bAttempts = [];
+    const listeners = new Set();
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      fetchAgent: async () => ({ agent: { ...buddy, labels: { ...buddy.labels } } }),
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = {
+      run: async (_a, opts) => {
+        bAttempts.push(opts.cap);
+        buddy.labels = { ...buddy.labels, ...opts.labels };
+        return { outcome: "timeout", after: 155_000 };
+      },
+    };
+    const bw = startTokenWatcher({ runner, rootDir: bRoot, compactor, now: () => nowMs, restartBuddy: async () => {} });
+    try {
+      buddy.lastUsage = { contextWindowUsedTokens: 155_000 };
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+      await tick(30);
+      assert.equal(buddy.labels[COMPACT_ATTEMPT_AT_LABEL], `${new Date(nowMs).toISOString()}|150000`, "Buddy writes <iso>|<threshold>");
+      assert.deepEqual(bAttempts, [150_000]);
+      nowMs += 60_000;
+      buddy.lastUsage = { contextWindowUsedTokens: 160_000 };
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+      await tick(30);
+      assert.deepEqual(bAttempts, [150_000], "Buddy waits 10 min after failed 150k attempt");
+    } finally {
+      bw.stop();
+    }
+  } finally {
+    rmSync(bRoot, { recursive: true, force: true });
+  }
+});

@@ -52,7 +52,27 @@ test("G1 R2: an errored Claude turn (error, then a normal-looking turn_done) lea
   const nudged = [...errored, ev(6, "input", { text: "Context check: update your brief" }), ev(7, "status", { status: "running" }), ev(8, "turn_done", { stopReason: "end_turn" })];
   assert.equal(unansweredOwnerMessages(nudged).text, "send it");
   const answered = [...nudged, ev(9, "input", { text: "retry", owner: true }), ev(10, "status", { status: "running" }), ev(11, "turn_done", { stopReason: "end_turn" })];
-  assert.equal(unansweredOwnerMessages(answered).text, "send it", "newer completed turn clears seq 9 only, not failed seq 0");
+  assert.equal(unansweredOwnerMessages(answered).text, "", "newer completed owner turn clears older failed seq 0 and seq 9");
+  // r12 M1: cancelled "Hold dispatch" followed by completed "Resume dispatch" -> ""
+  const holdThenResume = [
+    ev(0, "input", { text: "Hold dispatch", owner: true }),
+    ev(1, "status", { status: "running" }),
+    ev(2, "cancel"),
+    ev(3, "turn_done", { stopReason: "cancelled" }),
+    ev(4, "input", { text: "Resume dispatch", owner: true }),
+    ev(5, "status", { status: "running" }),
+    ev(6, "output", { text: "Dispatch resumed." }),
+    ev(7, "turn_done", { stopReason: "end_turn" }),
+  ];
+  assert.equal(unansweredOwnerMessages(holdThenResume).text, "", "r12 M1: completed Resume clears cancelled Hold");
+  // r12 M1: queued ownTurn message with a lower seq than a completed mid-turn message stays pending
+  const queuedBeforeMid = [
+    ev(0, "input", { text: "/compact", serverPing: true }),
+    ev(1, "input", { text: "queued earlier", owner: true, ownTurn: true }),
+    ev(2, "input", { text: "mid-turn owner", owner: true }),
+    ev(3, "turn_done", { stopReason: "end_turn" }),
+  ];
+  assert.equal(unansweredOwnerMessages(queuedBeforeMid).text, "queued earlier", "r12 M1: lower-seq queued message survives higher-seq completed mid-turn message");
   // queued ownTurn owner messages are cleared only when their own delivery id (upTo) is consumed and that turn completes
   const queued = [
     ev(0, "input", { text: "/compact", serverPing: true }),

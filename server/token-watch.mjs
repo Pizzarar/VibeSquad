@@ -1,6 +1,6 @@
-// Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). The same duty the Paseo plugin ran in
-// server/hooks/agent-duties.ts (lead compact-first at the flag, then the wrap-up nudge and 250k/300k successor, Buddy warn / hard-limit retire), now driven by the runner's
-// usage-bearing "agent" upserts. Idempotent through labels, so a server restart or an event replay never repeats a send.
+// Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). Drives lead compact-first at 150k/250k
+// with 250k/300k successor handoff, and Buddy compact-first at 150k with automatic restart at 250k (no lead wrap-up nudge
+// or Buddy 80k warning), from the runner's usage-bearing "agent" upserts. Idempotent through labels across restarts/replays.
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { effectiveAgentRole, isRetiredAgent } from "./identity.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
@@ -19,7 +19,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, isDeadForCompact } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, parseCompactAttempt } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -187,12 +187,12 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
-      const attemptRaw = labels[COMPACT_ATTEMPT_AT_LABEL] || labels[COMPACTED_AT];
-      const lastAttemptMs = Date.parse(String(attemptRaw ?? "").trim()) || 0;
-      if (!(Number(labels[COMPACT_STAGE_LABEL]) > 0) && lastAttemptMs > 0 && now() - lastAttemptMs <= COMPACT_RETRY_COOLDOWN_MS) {
+      const lastAttempt = parseCompactAttempt(labels[COMPACT_ATTEMPT_AT_LABEL], compactTokens);
+      const attempt = lastAttempt.ms > 0 ? lastAttempt : parseCompactAttempt(labels[COMPACTED_AT], compactTokens);
+      if (!(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === compactTokens && attempt.ms > 0 && now() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS) {
         return;
       }
-      const attemptAt = new Date(now()).toISOString();
+      const attemptAt = formatCompactAttempt(new Date(now()).toISOString(), compactTokens);
       const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
       const res = await runCompact(agent, {
         focus: BUDDY_COMPACT_FOCUS,
@@ -412,7 +412,7 @@ export function startTokenWatcher({
       const attemptIso = new Date(now()).toISOString();
       const patch = {
         [COMPACTED_AT]: attemptIso,
-        [COMPACT_ATTEMPT_AT_LABEL]: attemptIso,
+        [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(attemptIso, compactTokens),
         [COMPACT_STAGE_LABEL]: String(compactTokens),
         [COMPACT_COUNT_LABEL]: String(nextCount),
       };

@@ -171,8 +171,8 @@ export interface WatchEngine {
   markFailed(keys: string[], error: string): Promise<void>;
   /** idea-418: adopt set `setId` from retired owner `from` for `to` (no-op unless `from` still owns it); never rejects. */
   reown(setId: string, from: string, to: string, reason?: string): Promise<{ reowned: string[] }>;
-  /** idea-1101: retarget open watch sets from cut worker `from` to its successor `to`; never rejects. */
-  retarget(from: string, to: string, reason?: string): Promise<{ retargeted: string[] }>;
+  /** idea-1101: retarget open watch sets from cut worker `from` to its successor `to`; never rejects unless `throwOnError` is true. */
+  retarget(from: string, to: string, reason?: string, opts?: { throwOnError?: boolean }): Promise<{ retargeted: string[] }>;
   get(id: string): WatchSet | null;
   list(): WatchSet[];
 }

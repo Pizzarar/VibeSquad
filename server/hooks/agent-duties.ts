@@ -178,7 +178,7 @@ import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEviden
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model-guard.mjs";
-import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, verdictBlock } from "../watch-sets.mjs";
+import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, retargetWatchesAsync, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
@@ -11084,14 +11084,17 @@ ${detail}` : text, refs: [d.setId] };
       const entries = Object.entries(raw);
       if (entries.length === 0) return;
       let allAgents: any[] | null = null;
-      const hasRespawn = async (id: string): Promise<boolean> => {
+      const findExistingSuccessor = async (id: string): Promise<{ oldSnap: any; existingId: string } | null> => {
         if (allAgents === null) {
           try {
             const { entries: all } = await p!.agents.list({ filter: { includeArchived: true } });
             allAgents = (all ?? []).map((x: any) => x?.agent ?? x);
           } catch { allAgents = []; }
         }
-        return (allAgents ?? []).some((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === id);
+        const oldSnap = (allAgents ?? []).find((a: any) => a?.id === id);
+        const prior = (allAgents ?? []).find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === id);
+        const existingId = String(prior?.id ?? oldSnap?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim();
+        return existingId ? { oldSnap, existingId } : null;
       };
       const remaining: Record<string, any> = { ...raw };
       for (const [key, entry] of entries) {
@@ -11125,19 +11128,32 @@ ${detail}` : text, refs: [d.setId] };
         const head = `Legacy pending worker follow-up for ${title && title !== workerId ? `${title} (${workerId})` : workerId} (from context-resume-pending.json; auto-resume retired)`;
         const body = `${head}\n\n${parts.join("\n\n")}`;
         try {
-          let logged = await hasRespawn(workerId);
-          if (!logged) try {
-            for (const l of linesFromEndSync(logPath(team))) {
-              if (!l.includes('"blocker"')) continue;
-              try {
-                const r = JSON.parse(l) as LogEntry;
-                if (r.type === "blocker" && r.agent === "plugin" && (r.refs ?? []).includes(workerId) && r.text === body) { logged = true; break; }
-              } catch { /* skip malformed */ }
+          const existing = await findExistingSuccessor(workerId);
+          if (existing) {
+            const { oldSnap, existingId } = existing;
+            if (oldSnap && oldSnap.labels?.[RESPAWNED_AS_LABEL] !== existingId) {
+              await deps.setLabels(workerId, { [RESPAWNED_AS_LABEL]: existingId });
             }
-          } catch (readErr: any) { if (readErr?.code !== "ENOENT") throw readErr; }
-          if (!logged) appendLog(team, { agent: "plugin", lane, type: "blocker", text: body, refs: [workerId] }, { maxText: body.length });
+            const { retargeted } = watch
+              ? await watch.retarget(workerId, existingId, "context-limit resume", { throwOnError: true })
+              : await retargetWatchesAsync({ from: workerId, to: existingId, reason: "context-limit resume" }, { home: baseDir() });
+            if (retargeted.length) log(`watch retarget ${workerId} -> ${existingId}: ${retargeted.join(", ")}`);
+            log(`context-resume result=skipped reason=already-resumed(${existingId}) agent=${workerId}`);
+          } else {
+            let logged = false;
+            try {
+              for (const l of linesFromEndSync(logPath(team))) {
+                if (!l.includes('"blocker"')) continue;
+                try {
+                  const r = JSON.parse(l) as LogEntry;
+                  if (r.type === "blocker" && r.agent === "plugin" && (r.refs ?? []).includes(workerId) && r.text === body) { logged = true; break; }
+                } catch { /* skip malformed */ }
+              }
+            } catch (readErr: any) { if (readErr?.code !== "ENOENT") throw readErr; }
+            if (!logged) appendLog(team, { agent: "plugin", lane, type: "blocker", text: body, refs: [workerId] }, { maxText: body.length });
+          }
         } catch (err: any) {
-          log(`context-resume-pending.json log write failed for ${workerId} (kept): ${err?.message ?? err}`);
+          log(`context-resume-pending.json handover failed for ${workerId} (kept): ${err?.message ?? err}`);
           continue;
         }
         delete remaining[key];

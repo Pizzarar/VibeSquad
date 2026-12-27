@@ -741,3 +741,118 @@ test("r7 H5: isAgentNotFoundError rejects 503 even with discovery-file not-found
   assert.equal(isAgentNotFoundError(new Error("unknown agent")), true);
   assert.equal(isAgentNotFoundError(new Error("agent not found")), true);
 });
+
+// r12 M2: existing successor gets respawnedAs backlink and open watch retargeted before dropping the row;
+// accepts reverse direction (old worker already has respawnedAs); keeps row if label write or retarget fails; no archive/resume/create.
+test("r12 M2: handOverLegacyPendingContextResumes repairs respawnedAs and retargets watches before clearing row, keeps row on failure", async (t) => {
+  const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
+  const rootDir = mkTmp("r12-m2-root-");
+  const homeDir = mkTmp("r12-m2-home-");
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_ROOT = rootDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = prevRoot;
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  const watchTarget = (id) => listWatches({ home: homeDir }).find((s) => s.id === id)?.items?.[0]?.ref;
+
+  const runCase = async ({ entries, setLabels, watchSets = false, subscribeRunnerEvents }) => {
+    let archived = 0;
+    let created = 0;
+    let sent = 0;
+    const plugin = createPlugin({
+      startWatcher: false,
+      doneSweepOnStart: false,
+      watchSets,
+      ...(subscribeRunnerEvents ? { subscribeRunnerEvents } : {}),
+      setLabels,
+    });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+    dispose.setPaseo({
+      agents: {
+        list: async () => ({ entries }),
+        create: async () => { created += 1; return { id: "rn-unexpected" }; },
+        ref: () => ({
+          refresh: async () => ({ agent: null }),
+          archive: async () => { archived += 1; },
+          send: async () => { sent += 1; },
+        }),
+      },
+    });
+    await tick(40);
+    dispose();
+    return { archived, created, sent };
+  };
+
+  // Case A: successor carries respawnOf, old worker lacks respawnedAs (and Case B: different respawnedAs) -> repaired & retargeted, no blocker, row removed.
+  const wA = addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref: "rn-old-a" }] }, { home: homeDir }).id;
+  const wB = addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref: "rn-old-b" }] }, { home: homeDir }).id;
+  // Case C: reverse direction — old worker already has respawnedAs, no respawnOf agent -> retargeted, no blocker, row removed.
+  const wC = addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref: "rn-old-c" }] }, { home: homeDir }).id;
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-old-a": { deadId: "rn-old-a", where: { team: "alpha", lane: "feat" }, nextStep: "a" },
+    "rn-old-b": { deadId: "rn-old-b", where: { team: "alpha", lane: "feat" }, nextStep: "b" },
+    "rn-old-c": { deadId: "rn-old-c", where: { team: "alpha", lane: "feat" }, nextStep: "c" },
+  }));
+  const labelWrites = [];
+  const res1 = await runCase({
+    entries: [
+      { id: "rn-old-a", labels: {} },
+      { id: "rn-new-a", labels: { respawnOf: "rn-old-a" } },
+      { id: "rn-old-b", labels: { respawnedAs: "rn-wrong" } },
+      { id: "rn-new-b", labels: { respawnOf: "rn-old-b" } },
+      { id: "rn-old-c", labels: { respawnedAs: "rn-new-c" } },
+    ],
+    setLabels: async (id, labels) => { labelWrites.push({ id, labels }); },
+  });
+  assert.deepEqual(res1, { archived: 0, created: 0, sent: 0 }, "no archive, create, or send");
+  assert.deepEqual(labelWrites, [
+    { id: "rn-old-a", labels: { respawnedAs: "rn-new-a" } },
+    { id: "rn-old-b", labels: { respawnedAs: "rn-new-b" } },
+  ]);
+  assert.equal(watchTarget(wA), "rn-new-a");
+  assert.equal(watchTarget(wB), "rn-new-b");
+  assert.equal(watchTarget(wC), "rn-new-c");
+  assert.equal(existsSync(logFile), false, "0 blockers logged for existing successors");
+  assert.deepEqual(JSON.parse(readFileSync(pendingFile, "utf8")), {});
+
+  // Case D: label write fails -> row stays on disk for next start.
+  const wD = addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref: "rn-old-d" }] }, { home: homeDir }).id;
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-old-d": { deadId: "rn-old-d", where: { team: "alpha", lane: "feat" }, nextStep: "d" },
+  }));
+  await runCase({
+    entries: [
+      { id: "rn-old-d", labels: {} },
+      { id: "rn-new-d", labels: { respawnOf: "rn-old-d" } },
+    ],
+    setLabels: async () => { throw new Error("label write failed"); },
+  });
+  assert.equal("rn-old-d" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "row kept when setLabels fails");
+  assert.equal(watchTarget(wD), "rn-old-d");
+  assert.equal(existsSync(logFile), false, "no blocker logged on label write failure");
+
+  // Case E: watch retarget fails (corrupt watches.json) with active watch engine -> row stays on disk.
+  const watchesFile = join(homeDir, "watches.json");
+  writeFileSync(watchesFile, "{corrupt");
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-old-e": { deadId: "rn-old-e", where: { team: "alpha", lane: "feat" }, nextStep: "e" },
+  }));
+  await runCase({
+    entries: [
+      { id: "rn-old-e", labels: { respawnedAs: "rn-new-e" } },
+      { id: "rn-new-e", labels: { respawnOf: "rn-old-e" } },
+    ],
+    watchSets: { home: homeDir },
+    setLabels: async () => {},
+  });
+  assert.equal("rn-old-e" in JSON.parse(readFileSync(pendingFile, "utf8")), true, "row kept when watch retarget fails");
+  assert.equal(existsSync(logFile), false);
+});

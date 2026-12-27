@@ -44,7 +44,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, lifeCapMetric, parseCompactAttempt } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -3859,22 +3859,20 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    const parseAttemptMs = (v) => {
-      const ms = Date.parse(String(v ?? "").trim());
-      return Number.isFinite(ms) && ms > 0 ? ms : 0;
-    };
-    const lastAttemptMs = parseAttemptMs(labels[COMPACT_ATTEMPT_AT_LABEL]) || parseAttemptMs(labels[COMPACTED_AT]);
-    const retryCoolingDown = !(Number(labels[COMPACT_STAGE_LABEL]) > 0) && lastAttemptMs > 0 && nowMs() - lastAttemptMs <= COMPACT_RETRY_COOLDOWN_MS;
+    const lastAttempt = parseCompactAttempt(labels[COMPACT_ATTEMPT_AT_LABEL], flagTokens);
+    const attempt = lastAttempt.ms > 0 ? lastAttempt : parseCompactAttempt(labels[COMPACTED_AT], flagTokens);
+    const retryCoolingDownFor = (cap) =>
+      !(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS;
 
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
-    // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
+    // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
     // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
     // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
-      if (plan.action === "compact" && retryCoolingDown) {
-        // One simple rule: retry only after 10 minutes have passed since the last attempt.
+      if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
+        // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
       } else if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
@@ -3900,7 +3898,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactPending.has(lead.id) || autoCompactPending.has(lead.id)) {
           return { stage: "compact-deferred", triggered: false, usedTokens: used };
         }
-        const attemptAt = new Date(nowMs()).toISOString();
+        const attemptIso = new Date(nowMs()).toISOString();
+        const attemptAt = formatCompactAttempt(attemptIso, plan.cap);
         const res = await deps
           .compactStep(lead, {
             focus: LEAD_COMPACT_FOCUS,
@@ -3917,7 +3916,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
         if (res?.outcome === "ok") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptAt };
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso };
           const patch = {
             ...(await softFlagClear("compact soft-flag clear")),
             ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
@@ -3959,12 +3958,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (res?.reason === "hard-cap") {
           if (!compactNotAttempted(res)) {
             compactCrossing.record(lead.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
-            labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: attemptAt }) };
+            labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: attemptIso }) };
           }
           if (Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
         } else if (!compactNotAttempted(res) && res?.outcome === "still-over") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptAt, [COMPACT_OUTCOME_LABEL]: "still-over" };
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, [COMPACT_OUTCOME_LABEL]: "still-over" };
           await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: "still-over" }, { what: "compact outcome stamp" })
             .catch((e) => console.warn(`[vibesquad] compact outcome stamp ${lead.id}: ${e?.message ?? e}`));
         } else if (!compactNotAttempted(res)) {

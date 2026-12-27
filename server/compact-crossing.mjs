@@ -23,6 +23,26 @@ export const COMPACT_STAGE_LABEL = "vs.compact-stage";
 export const COMPACT_COUNT_LABEL = "vs.compact-count";
 export const COMPACT_OUTCOME_LABEL = "vs.compact-outcome";
 export const COMPACT_ATTEMPT_AT_LABEL = "vs.compact-attempt-at";
+
+/** Format `vs.compact-attempt-at` as `<iso>|<threshold>` (plain `<iso>` when no threshold is supplied). */
+export function formatCompactAttempt(iso, threshold) {
+  const s = String(iso ?? "").trim();
+  if (!s) return "";
+  const t = Number(threshold);
+  return Number.isFinite(t) && t > 0 ? `${s}|${t}` : s;
+}
+
+/** Parse `vs.compact-attempt-at` (or legacy plain ISO `vs.compacted-at`). Plain ISO defaults to `defaultThreshold`. */
+export function parseCompactAttempt(raw, defaultThreshold = 0) {
+  const s = String(raw ?? "").trim();
+  if (!s) return { ms: 0, threshold: 0 };
+  const bar = s.indexOf("|");
+  const ms = Date.parse((bar >= 0 ? s.slice(0, bar) : s).trim());
+  if (!Number.isFinite(ms) || ms <= 0) return { ms: 0, threshold: 0 };
+  const parsed = bar >= 0 ? Number(s.slice(bar + 1).trim()) : 0;
+  const fallback = Number(defaultThreshold);
+  return { ms, threshold: Number.isFinite(parsed) && parsed > 0 ? parsed : (Number.isFinite(fallback) && fallback > 0 ? fallback : 0) };
+}
 export const COMPACT_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 export const COMPACT_LIFE_CAP = 5;
 export const COMPACT_REARM_RATIO = 0.9;
@@ -110,9 +130,9 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     // M1: ignore any saved stage once the 10-minute retry cooldown since the last attempt has elapsed.
     const labels = agent?.labels ?? {};
     const attemptRaw = labels[COMPACT_ATTEMPT_AT_LABEL] || labels[COMPACTED_AT];
-    const attemptMs = Date.parse(String(attemptRaw ?? "").trim());
+    const attemptMs = parseCompactAttempt(attemptRaw, stages[0]).ms;
     const now = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
-    const cooldownElapsed = Number.isFinite(attemptMs) && attemptMs > 0 && now - attemptMs > COMPACT_RETRY_COOLDOWN_MS;
+    const cooldownElapsed = attemptMs > 0 && now - attemptMs > COMPACT_RETRY_COOLDOWN_MS;
     if (st.stage >= cap && !cooldownElapsed) return { action: "none", count: st.count };
     const effectiveLifeCap = opts?.lifeCap !== undefined ? opts.lifeCap : lifeCap;
     if (Number.isFinite(effectiveLifeCap) && st.count >= effectiveLifeCap) {

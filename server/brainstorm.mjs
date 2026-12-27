@@ -398,7 +398,9 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
     } else if (e.type === "turn_done") {
       const completed = !turnErrored && !/cancel|error/i.test(String(e.stopReason ?? ""));
       if (completed && activeOwnerSeqs.size > 0) {
-        pending = pending.filter((p) => !activeOwnerSeqs.has(p.seq));
+        let upTo = -Infinity;
+        for (const s of activeOwnerSeqs) if (Number.isFinite(s) && s > upTo) upTo = s;
+        pending = pending.filter((p) => !activeOwnerSeqs.has(p.seq) && (queued.includes(p.seq) || !(p.seq <= upTo)));
       }
       activeOwnerSeqs = new Set();
       turnOpen = false;
