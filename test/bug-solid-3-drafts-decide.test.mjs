@@ -228,7 +228,12 @@ test("idea-3541(5): shown-notice keys are pruned once their notices are gone", a
   const first = d.getAnswerNotices()[0];
   d.dismissAnswerNotice(first.key);
   // Replacing a notice (same id, new key) must not leave the old key behind either.
+  const activeN1 = d.getAnswerNotices().find((n) => n.id === "n1");
+  assert.ok(activeN1, "n1 is still live (never dismissed)");
+  assert.equal(d.takeUnshownNotices([activeN1]).length, 0, "the live, non-dismissed n1 key is held in shownNotices");
   d.pushAnswerNotice("n1", "again");
+  // n1's old key was dropped by replacement (not dismissed): it must be pruned from shownNotices.
+  assert.equal(d.takeUnshownNotices([activeN1]).length, 1, "a replaced (not dismissed) key is pruned from shownNotices");
   const live = d.getAnswerNotices();
   assert.equal(d.takeUnshownNotices(live).length, 1, "only the replacement is new");
   assert.equal(d.takeUnshownNotices(live).length, 0, "nothing is shown twice");

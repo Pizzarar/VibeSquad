@@ -626,7 +626,15 @@ test("M3: detects browser-shim/chromium and browser-shim/chromium-browser by the
   );
 });
 
-test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args into isoDir/profile", { skip: process.platform !== "linux" }, async () => {
+test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args into isoDir/profile", { skip: process.platform !== "linux" }, async (t) => {
+  const prevTmpdirEnv = process.env.TMPDIR;
+  const prevVsTestTmp = process.env.VS_TEST_TMPDIR;
+  t.after(() => {
+    if (prevTmpdirEnv === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdirEnv;
+    if (prevVsTestTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevVsTestTmp;
+  });
   const fakeHome = mkTmp("vs-m3-home-");
   const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
   const hiddenProf = path.join(fakeHome, ".cache", "pw-prof");

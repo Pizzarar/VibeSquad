@@ -1563,12 +1563,19 @@ test("M2 (Solid693): CLI shim never falls back to another snap's TMPDIR when own
   // process.env.TMPDIR into ~/snap/chromium/common/vs-pw-* cannot contaminate this fixture). When
   // hermetic.mjs places INITIAL_TMPDIR under /tmp, fall back to an existing directory outside /tmp
   // so the control case still exercises the non-/tmp fallback branch in browser-shim-run.mjs.
-  const nonTmpBase = [
-    INITIAL_TMPDIR,
-    path.join(INITIAL_HOME, ".cache", "vs-test-tmp"),
-    "/var/tmp",
-  ].find((d) => d && path.relative("/tmp", d).startsWith("..") && fs.existsSync(d));
-  assert.ok(nonTmpBase, "need an existing directory outside /tmp for fixture home");
+  const r19Root = path.join(INITIAL_HOME, ".cache", "vs-test-tmp");
+  fs.mkdirSync(r19Root, { recursive: true });
+  assert.ok(!fs.lstatSync(r19Root).isSymbolicLink(), "R19 root must not be a symlink");
+  const r19Real = fs.realpathSync(r19Root);
+  for (const bad of ["/tmp", "/var/tmp"]) {
+    const rel = path.relative(fs.realpathSync(bad), r19Real);
+    assert.ok(rel.startsWith("..") || path.isAbsolute(rel), `R19 root must not resolve inside ${bad}: ${r19Real}`);
+  }
+  const nonTmpBase = (INITIAL_TMPDIR && fs.existsSync(INITIAL_TMPDIR) && path.relative(r19Real, fs.realpathSync(INITIAL_TMPDIR)).split(path.sep)[0] !== ".." && !path.isAbsolute(path.relative(r19Real, fs.realpathSync(INITIAL_TMPDIR))))
+    ? INITIAL_TMPDIR
+    : r19Root;
+  const baseRel = path.relative(r19Real, fs.realpathSync(nonTmpBase));
+  assert.ok(!baseRel.startsWith("..") && !path.isAbsolute(baseRel), `fixture base must sit inside the R19 root, got ${nonTmpBase}`);
   const fakeHome = fs.mkdtempSync(path.join(nonTmpBase, "vs693-"));
   tmpDirs.push(fakeHome);
   const binDir = path.join(fakeHome, "bin");
