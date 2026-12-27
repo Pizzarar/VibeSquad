@@ -369,7 +369,7 @@ test("phone Decide stays reachable with Retry when the proposal feed fails and n
   } finally { await context.close(); }
 });
 
-test("phone hides the waiver panel and waiver-only Decide tab after the last revoke (classic) and detaches panel (v2)", async t => {
+test("phone confirms the last revoke, then Close hides the waiver panel and waiver-only Decide tab (classic), and detaches panel (v2)", async t => {
   if (unavailable) return t.skip(unavailable);
   for (const shell of ["v2", "classic"]) {
     let grants = [{ id: "grant", team: "efi", lane: "desk", branch: "desk", expires: Date.now() + 7200000 }];
@@ -396,8 +396,15 @@ test("phone hides the waiver panel and waiver-only Decide tab after the last rev
       await panel.getByRole("button", { name: /^Revoke waiver/ }).click();
       await panel.getByText("Confirm revoke").click();
       if (shell === "classic") {
+        // idea-2830: the last revoke is confirmed and keeps focus until the owner closes it.
+        await panel.getByRole("status").filter({ hasText: "Waiver revoked." }).waitFor();
+        assert.equal(await panel.locator("summary").evaluate((el) => el === document.activeElement), true);
+        assert.equal(await tab.count(), 1);
+        await panel.getByRole("button", { name: "Close", exact: true }).click();
         await panel.waitFor({ state: "detached" });
         await tab.waitFor({ state: "detached" });
+        // Close removed the focused button: focus lands on the selected phone tab, not BODY.
+        await page.waitForFunction(() => document.activeElement?.matches('[role="tab"][aria-selected="true"]'));
       } else {
         await panel.locator("summary").filter({ hasText: /Standing waivers · 0 active/ }).waitFor();
         assert.equal(await panel.locator(".boring-waiver-grants li").count(), 0);

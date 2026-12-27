@@ -37,14 +37,20 @@ export function directionPaletteActions(
   ] as const;
 }
 
-const directionHoldTime = new Intl.DateTimeFormat("en-US", {
+const directionTimeFormat = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric",
   hour: "numeric", minute: "2-digit",
 });
 
+/** Hold and release-freeze times share one format: Eastern, always labelled "ET". Empty when the date is invalid. */
+function directionTime(at: string) {
+  const time = Date.parse(at);
+  return Number.isFinite(time) ? `${directionTimeFormat.format(time)} ET` : "";
+}
+
 export function directionHoldLabel(hold: NonNullable<TeamDirection["hold"]>) {
-  const time = Date.parse(hold.at);
-  return ["Held", hold.by && `by ${hold.by}`, Number.isFinite(time) && `since ${directionHoldTime.format(time)} ET`]
+  const time = directionTime(hold.at);
+  return ["Held", hold.by && `by ${hold.by}`, time && `since ${time}`]
     .filter(Boolean).join(" ");
 }
 
@@ -179,10 +185,7 @@ export function BoringDirectionMenu({ squadId, team, direction, ownerCanEdit, on
                 ? `Release scope frozen${freeze.release ? ` · ${freeze.release}` : ""}`
                 : `Frozen${freeze.release ? ` ${freeze.release}` : ""}`}</strong>
               <span>Commit <code>{freeze.commit}</code></span>
-              <time dateTime={freeze.at}>{new Date(freeze.at).toLocaleString("en-US", {
-                timeZone: "America/New_York", timeZoneName: "short", month: "short", day: "numeric", year: "numeric",
-                hour: "numeric", minute: "2-digit",
-              })}</time>
+              <time dateTime={freeze.at}>{directionTime(freeze.at)}</time>
               {!!freeze.items?.length && <span>{freeze.items.join(", ")}</span>}
               {ownerCanEdit && <button type="button" disabled={busy} onClick={() => void save(scope.run)}>Unfreeze</button>}
             </>
