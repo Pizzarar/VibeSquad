@@ -71,6 +71,12 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "### **Verdict**: ***FAIL***-closed",
     "### **Verdict:** ___FAIL___-closed",
     "### **Verdict:**FAIL_CODE",
+    "### **Verdict:** FAIL_CODE",
+    "### **Verdict: ** FAIL_CODE",
+    "*** FAIL_CODE ***",
+    "### Verdict: *** fail_1",
+    "*** fail-closed",
+    "### Verdict: *** fail-closed",
     "**Verdict:**FAIL_CODE",
     "### __Verdict:__FAIL_CODE",
     "### *Verdict:*FAIL_CODE",
@@ -210,11 +216,23 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "### _FAIL_abc1234",
     "### FAIL**1/0/0 abc1234",
     "### FAIL__1/0/0 abc1234",
+    // Solid705 H1: optional horizontal whitespace after opening emphasis marker still blocks.
+    "### Verdict: *** fail 1/0/0 abc1234 ***",
+    "*** fail 1/0/0 abc1234 ***",
+    "### *** fail 1/0/0 abc1234 ***",
+    "Verdict *** fail 1/0/0 abc1234 ***",
+    "### Verdict *** fail 1/0/0 abc1234 ***",
+    "### Verdict: ___ fail ___",
+    "### **Verdict:** *** fail 1/0/0 abc1234 ***",
+    "### **Verdict**: *** fail 1/0/0 abc1234 ***",
+    "### Verdict: ***\tfail 1/0/0 abc1234 ***",
+    "Verdict: *** fail 1/0/0 abc1234 ***",
+    "*** **FAIL** ***",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
     assert.equal(untypedFailLine(mixed), line, line);
-    assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line}`, line);
+    assert.equal(itemVerdict(reviewer({ final: mixed })), `FAIL (untyped) ${line.replace(/\t/g, " ")}`, line);
     assert.equal(reportsFailure(mixed), true, line);
     assert.equal(reportsFailure(line), true, line);
   }
@@ -256,6 +274,17 @@ test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no R
     `### *Verdict*${spaceRun}x\nPASS 0/1/3 ${TIP}`,
     `### ${starRun}Verdict${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
     `### ${underRun}Verdict${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    // Solid705 H1: whitespace after opening emphasis marker stays strictly linear.
+    `### Verdict: ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ***${"\t".repeat(40_000)}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict: ${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `***${spaceRun}***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `Verdict ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### Verdict ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:** ***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict:**${spaceRun}***${spaceRun}x\nPASS 0/1/3 ${TIP}`,
   ];
   const t0 = performance.now();
   for (const s of inputs) {

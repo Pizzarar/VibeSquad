@@ -110,13 +110,15 @@ const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t
 // runs (`FAIL*1`, `**FAIL**_x`, `FAIL****:`, `_**FAIL**_`, `__FAIL__1`, `FAIL____:`, `____FAIL____`) still block, while single-
 // underscore snake_case identifiers (`FAIL_CODE`, `FAIL_ON_ERROR=1`, `TEST_FAIL_1`) stay prose unless an opening emphasis marker
 // sits directly before `FAIL` (`_FAIL_1`, `### Verdict: _FAIL_1`, `__FAIL_1__`).
+// Solid705 H1: an opening emphasis marker separated from `FAIL` by horizontal whitespace (`*** fail 1/0/0`, `___ fail ___`)
+// still blocks via `FAIL_END` (keeping spaced identifiers like `*** FAIL_CODE ***` and `### **Verdict: ** FAIL_CODE` prose).
 const EMPH_RUN = `[${EMPHASIS_CHARS.map(reEsc).join("")}]+`;
 const EMPH_MARK_ATOMIC = `(?:${EMPHASIS_CHARS.map((c) => { const e = reEsc(c); return `${e}{1,3}(?!${e})`; }).join("|")})`;
 const FAIL_COMPOUND_RE = "-(?:closed|safe|open|fast|soft|over|back)(?![A-Za-z0-9_])";
 const NOT_WORD_OR_HYPHEN_COMPOUND = `(?![A-Za-z0-9_]|${FAIL_COMPOUND_RE})`;
 const FAIL_END = `(?!${EMPH_MARK_ATOMIC}${FAIL_COMPOUND_RE})(?:_(?![A-Za-z0-9])|${NOT_WORD_OR_HYPHEN_COMPOUND})`;
 const FAIL_END_EMPH = `(?!${EMPH_MARK_ATOMIC}${FAIL_COMPOUND_RE})(?:_|${NOT_WORD_OR_HYPHEN_COMPOUND})`;
-const FAIL_TOKEN = `(?:${EMPH_RUN}${ci("fail")}${FAIL_END_EMPH}|${ci("fail")}${FAIL_END})`;
+const FAIL_TOKEN = `(?:${EMPH_RUN}${ci("fail")}${FAIL_END_EMPH}|(?:${EMPH_RUN}[ \\t]+)?${ci("fail")}${FAIL_END})`;
 // Solid696 H2 / Solid700 M1: a `Verdict:` label may close emphasis before or after the colon (`**Verdict**:`, `**Verdict:**`).
 // When it opens with emphasis (`(${EMPH_RUN})`), match that same run after `:` (forbidding fallback when `\1` sits at `:`) so
 // `**Verdict:**FAIL_CODE` never misreads the label's closing `**` as opening emphasis on `FAIL_CODE`, while `**Verdict:**FAIL`,
