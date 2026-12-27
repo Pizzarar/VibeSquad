@@ -97,6 +97,13 @@ test('TLS/cert transient errors stay in parity across UPSTREAM_FAILURE_RE, TRANS
     assert.match(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR: ${m}`);
   }
   for (const m of tlsCases) assert.doesNotMatch(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR transient non-match: ${m}`);
+  // Solid859 L1: "unknown CA" is word-bounded, so "unknown cause" stays a transient EOF.
+  for (const m of ['EOF: unknown cause', 'TLS handshake: unknown cause', 'unexpected EOF (unknown caller)']) {
+    assert.doesNotMatch(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR unknown-cause non-match: ${m}`);
+    assert.match(m, TRANSIENT_ERROR, `TRANSIENT_ERROR unknown-cause match: ${m}`);
+  }
+  assert.match('x509: unknown CA', PERMANENT_TLS_ERROR);
+  assert.doesNotMatch('TLS handshake: x509: unknown CA', TRANSIENT_ERROR);
 });
 
 test('exit.error reaches lastMessage (vs status / digest) instead of an empty string', () => {

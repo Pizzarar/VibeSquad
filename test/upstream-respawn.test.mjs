@@ -340,6 +340,15 @@ test("idea-4045: a TLS cert/authority failure is never an A4 transient retry, ev
     });
     assert.equal(f.sends.filter((s) => s.id === id).length, 0, `no A4 resend: ${message}`);
   }
+  // Solid859 L1: "unknown cause" is not "unknown CA": an EOF with it is still retried once; an x509 unknown CA is not.
+  for (const [id, message, n] of [["rn-eof-cause", "EOF: unknown cause", 1], ["rn-x509-ca", "x509: unknown CA", 0]]) {
+    const f = fakeRunner({ id });
+    await withHost(f, async (host) => {
+      await emitFailedTurn(host, f, id, message);
+      await sleep(150);
+    });
+    assert.equal(f.sends.filter((s) => s.id === id).length, n, `A4 resends for ${message}`);
+  }
   // Control: a transient TLS handshake timeout is still retried once.
   const f = fakeRunner({ id: "rn-tls-ok" });
   await withHost(f, async (host) => {

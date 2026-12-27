@@ -2733,6 +2733,61 @@ test("idea-2739: waived UX Review spends one branch grant and queues one spot-ch
   } finally { h.stop?.(); }
 }));
 
+test("Solid859 M1: an uncertain dispatch (runner timeout, roster unreadable) keeps the waiver reserved and binds it to the late reviewer", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const cards = [];
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED,
+    queueInboxCard: async (body, scope) => cards.push({ body, scope }) });
+  try {
+    await h.attachPaseo(agents);
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const request = () => ({
+      config: { title: "UX Review", provider: "claude", cwd: repo }, prompt: "review the UI",
+      labels: LABELS("UX Review", { stakes: "tierA-security", "vs.profile-derived": "provider" }),
+    });
+    const grant = await h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+    // The runner took the POST but the reply was lost (transport timeout): it may still create the reviewer.
+    let sent;
+    let rosterBroken = false;
+    const roster = { map: (fn) => { if (rosterBroken) throw new Error("roster unreadable"); return agents.map(fn); } };
+    const backend = new RunnerBackend({
+      client: {
+        requireRunning: async () => {},
+        request: async (method, path, body) => {
+          sent = body;
+          rosterBroken = true;
+          throw Object.assign(new Error("runner not responding (no answer in 15s)"), { status: 504, transport: true, timedOut: true });
+        },
+      },
+      hooks: { before: (_, ctx) => h.before({ ...ctx, reviewCaller: async () => caller }) },
+    });
+    // The roster turns unreadable once the POST is out, while the settlement reconciles.
+    await h.attachPaseo(roster);
+    await assert.rejects(backend.createAgent(request()), /runner not responding/);
+    const token = sent?.meta?.labels?.["vs.dispatch-lease"];
+    assert.ok(token, "the dispatch carried a lease token");
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")), false, "waiver not released on an uncertain outcome");
+    assert.deepEqual(h.stop.listReviewWaivers({ kind: "owner" }).map(g => ({ id: g.id, status: g.status, usesLeft: g.usesLeft })),
+      [{ id: grant.id, status: "reserved", usesLeft: 0 }], "waiver stays reserved, not reusable");
+    // A second reviewer cannot take the waiver while the first may still be created.
+    rosterBroken = false;
+    await assert.rejects(waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => caller }), request()), REFUSED);
+    // The runner created it after all: the late agent.created binds the waiver to this agent id.
+    const { team, lane, role, profile, labels } = sent.meta;
+    const late = { id: "rn-late-reviewer", config: sent, cwd: repo, labels: { team, lane, role, profile, ...labels } };
+    await h.created(late);
+    const used = metricLines(env.vsHome).filter(t => t.includes("review-waiver used mode=waived"));
+    assert.equal(used.length, 1, "one binding use");
+    const rows = readFileSync(join(env.vsHome, "teams", scope.team, "log.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+    assert.equal(rows.filter(r => r.type === "metric" && r.text?.startsWith("review-waiver used mode=waived")).at(-1)?.refs?.[4], late.id,
+      "the audit names the late reviewer (binding verdict)");
+    assert.deepEqual(h.stop.listReviewWaivers({ kind: "owner" }), [], "the spent grant is gone, never revived");
+    await h.created(late);
+    assert.equal(cards.length, 1, "one spot-check card");
+  } finally { h.stop?.(); }
+}));
+
 test("idea-2739: writer and reviewer match the same live promise, including expiry and revocation during lookup", withEnv(async env => {
   const { repo } = evFixture(env);
   const { createReviewWaivers } = await import("../server/review-waiver.mjs");

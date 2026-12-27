@@ -475,11 +475,21 @@ test("idea-2728: an aborted dispatch whose agent exists keeps its lease (reconci
     live.push({ id: "runner-gone", archivedAt: "2026-12-27T00:00:00Z", labels: { "vs.dispatch-lease": b.token } });
     await b.settle();
     assert.equal(slots.state(primary, role, true).count, 0);
-    // Late agent.created after the release: the bind revives the uncounted tombstone.
-    await slots.bind(b.token, "runner-late");
+    // Solid859 M1/M2: an uncertain settlement (the runner took the POST, no reply) with an unreadable roster keeps the slot
+    // counted, and the late agent.created bind takes the same lease over (never a second one).
+    const c = await dispatch();
+    stop.setPaseo({ agents: { list: async () => { throw new Error("roster unreadable"); } } });
+    await c.settle(undefined, { uncertain: true });
+    assert.equal(slots.state(primary, role, true).count, 1, "uncertain lease still counts");
+    await slots.bind(c.token, "runner-late");
     assert.equal(slots.state(primary, role, true).count, 1);
     await slots.finish("runner-late");
     assert.equal(slots.state(primary, role, true).count, 0);
+    // A missing (readable roster, no holder) but uncertain settlement also keeps it counted.
+    stop.setPaseo({ agents: { list: async () => ({ entries: [] }) } });
+    const d = await dispatch();
+    await d.settle(undefined, { uncertain: true });
+    assert.equal(slots.state(primary, role, true).count, 1);
   } finally { stop(); }
 });
 

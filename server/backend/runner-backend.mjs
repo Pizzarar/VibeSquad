@@ -1745,6 +1745,9 @@ export class RunnerBackend {
     };
     let settleDispatch;
     let dispatchToken;
+    // Solid859 M1/M2: set once the create request leaves. A transport failure after that (timeout, reset: the runner may have
+    // taken the request) or a reply without an id is an uncertain settlement; an HTTP refusal or an earlier failure is not.
+    let posted = false;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       if (seat) {
@@ -1891,6 +1894,7 @@ export class RunnerBackend {
         // during setup (hooks, prefix, a retry) never sends the request that would start Claude.
         created = await retryWorktreeCleanup(() => {
           if (signal?.aborted) throw Object.assign(new Error("create cancelled before the runner request"), { code: "SPAWN_CANCELLED", status: 499 });
+          posted = true;
           return this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
@@ -1914,7 +1918,7 @@ export class RunnerBackend {
       if (settleDispatch) {
         const settle = settleDispatch;
         settleDispatch = undefined;
-        await settle(id).catch(err => {
+        await settle(id, { uncertain: !id }).catch(err => {
           if (err?.code === "WAIVER_SETTLEMENT_FAILED") throw err;
           console.warn(`dispatch bind: ${err}`);
         });
@@ -1925,7 +1929,7 @@ export class RunnerBackend {
       Object.defineProperty(agent, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
       return agent;
     } catch (err) {
-      if (settleDispatch) await settleDispatch().catch(e => console.warn(`dispatch release: ${e}`));
+      if (settleDispatch) await settleDispatch(undefined, { uncertain: posted && err?.transport === true }).catch(e => console.warn(`dispatch release: ${e}`));
       try {
         if (err && (typeof err === "object" || typeof err === "function")) {
           Object.defineProperty(err, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });

@@ -24,8 +24,10 @@ function validateLedger(doc) {
 
 // Runner creation can be in a CLI process and completion in the server. Read
 // once for ranking and recheck under the shared file lock at admission.
-// idea-2728: a released pending lease stays as an uncounted tombstone this long, so a late agent.created bind (the runner
-// created the agent after the spawn call already gave up) revives it instead of leaving that agent running uncounted.
+// idea-2728 / Solid859 M2: a pending lease whose runner outcome is uncertain (the create request went out, no id came back)
+// stays COUNTED for this short grace, so a late agent.created bind (the runner created the agent after the spawn call gave
+// up) takes it over and no replacement can take its slot or its unknown-quota canary meanwhile. A confirmed non-creation
+// (tombstone: false) frees the slot at once.
 export const RELEASED_LEASE_GRACE_MS = 5 * 60_000;
 
 export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.now } = {}) {
@@ -61,9 +63,9 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   function state(pool, role, known) {
     prune();
     if (!known && data.stopped.includes(pool)) return { blocked: "canary-failed" };
-    const live = data.leases.filter(l => !l.released);
-    if (!known && live.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
-    return { count: live.filter(l => l.pool === pool).length };
+    // Uncertain (released) leases still count until bound or expired (Solid859 M2).
+    if (!known && data.leases.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
+    return { count: data.leases.filter(l => l.pool === pool).length };
   }
   return {
     refresh, state,
@@ -88,7 +90,8 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
       });
       return lease;
     },
-    // tombstone=false: the lease can never back a runner agent (a tools-off guest call), so drop it outright.
+    // tombstone=false: confirmed non-creation (a tools-off guest call, a refusal before the runner request): drop it outright.
+    // Otherwise the outcome is uncertain: keep it counted, bounded to the short grace, until a late bind or expiry.
     releasePending(token, { tombstone = true } = {}) {
       return change(() => {
         const lease = data.leases.find(l => l.token === token && !l.id);
@@ -106,7 +109,8 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
         const lease = data.leases.find(l => l.token === token);
         if (!lease || lease.id) return;
         lease.id = id;
-        // idea-2728: the agent exists after all: the lease counts again for its full TTL.
+        // idea-2728: the agent exists after all: the (still counted) lease gets its full TTL back. It never adds a lease, so a
+        // late bind cannot push the pool over its limit or start a second canary.
         if (lease.released) {
           delete lease.released;
           lease.until = clock() + ttlMs;
