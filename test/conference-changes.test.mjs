@@ -3,12 +3,10 @@ import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import crypto, { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { tryCreateLock } from "../runner/lock.mjs";
@@ -6749,54 +6747,80 @@ test("Conf134 M1: long Slate and attachment baseline are both represented under 
   assert.equal(headingOnly.length, 0, "no body-bearing subsection may be heading-only");
 });
 
-test("Conf134 M1: prior v2 packet variants 1 and 2 remain byte-for-byte identical to 153b08d67", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "conf134-parity-"));
-  const baseFile = join(dir, "conference-changes-base.mjs");
-  try {
-    const serverUrl = pathToFileURL(resolve("server")).href;
-    const src = execFileSync("git", ["show", "153b08d67:server/conference-changes.mjs"], { encoding: "utf8" })
-      .replaceAll('from "./', `from "${serverUrl}/`);
-    writeFileSync(baseFile, src);
-    const base = await import(pathToFileURL(baseFile).href);
+test("Conf134 M1: prior v2 packet variants 1 and 2 remain byte-for-byte identical to 153b08d67", () => {
+  // Fixed SHA-256 digests computed directly from 153b08d67:server/conference-changes.mjs (no git call at test time).
+  const expected = [
+    ["9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8", "9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8", "9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8"],
+    ["8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b", "8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b", "8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b"],
+    ["7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187", "7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187", "7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187"],
+    ["3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11", "3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11", "3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11"],
+    ["bb7a66613628d57d15579c0a51d672ef499fb1f92865e6e17514a7f4f54b8f1f", "bb7a66613628d57d15579c0a51d672ef499fb1f92865e6e17514a7f4f54b8f1f", "5137d158678c59ae2cc67907c61904a87272a011dd8f1d9487fc3165a61f153b"],
+    ["bb89d8426244bbbef25a08af925febc94a93e09696fa39490c60df023cfe09e5", "bb89d8426244bbbef25a08af925febc94a93e09696fa39490c60df023cfe09e5", "47addcd2caed36991ab1c469191acf2c163f62fb57e7bf8495217f70530c1ffb"],
+    ["d0aa1089f8fb97034d0f5e4b42714406a316d2ed564cd62d2ba0dd6af5e68e71", "cfb249c3614459d806a44a996cb503000af600a2ee0cc41b92fdc79c5502b94d", "74cd2f9ed519189d03f3c2dbdfd0c8248b214a99b6fdd3d6aa4910973551d732"],
+    ["9a22165b2e0a89faec57a31b7c7a8edeb35dcd16bf6a0d51122740456860343f", "39c56c82e5af3e2471454b8a32376aa1e446ba04b9b7d3d7e654869e70db41e8", "4c9cd0859dc6e766031aa937e5bc8756fcace4df166107743c569b4509892d1a"],
+    ["c44bf2eee39c13b6a8e7695fde19078cd8fa32f5c451893328b18c97e33108a3", "4dfda3d195726159ae7ed63bb9b66e71fdc2724db37bdec980b729c4c8ae5e2e", "2e95ec5f6561c6ff4aa665cd1551cdce98d8a2e2701eeafd32ed91787e5a24d9"],
+    ["e40d8e1c434236d5b1289d18d2e6f4d049aaf5265d98858fefb0202c15138ce9", "64dcc8af4edf548a21e7a859f815568e4faeb2d5eb539b21ee0b7149bdbe8723", "ca164f7602cbf337e29467eba63b087ab5256817e92bad31e2a096d7e45e5e12"],
+    ["f8bd56e32fa1570912a5819bc96cc99ca500cccfa886e2eddfbfe60f0173d027", "09328d65f693daaeecfeb01e4f548aced75befcd7aee6d491c225117d2d4edd7", "d123ee73ad184a8564e6ab9f6bf2bc7f31099c74d55379386db0982382df1015"],
+    ["dcd0a1143a22f9e2c98492c0cc970db31eb3a5aeb6790f63efa95287acd59f9c", "1f2d28b01fd77c4840a972aedfca48eada9068b7f0e959970bb9138b07057599", "9b71bdb3da5526fd69506466cb22b7ca759a27194e463a4af777c18831669f0d"],
+    ["2ec7b35bbf21a4e11c1e9cac51d42fcf9a4d80e265efe05d9a457d8a09cc8efa", "12e2ee8c8f99311fda1205c76a2973d74ac47a8946213a3e41d45771e9437c9f", "dda3e7d763d837600572aa59b05a8f9626f903ddd353f39412fd05b0e802eeb3"],
+    ["6f9bb2df5d928f240ef03acc74f310cf68bcdfe746fe89850486fb6719c13a56", "5be1fefe033cda2532e05c51bd6c4b2b38eaf1fb79fe6a466ded4851dab7d411", "2e95709b266b9add2cfd3bbb3a6264efcfecad1f9fe8c5b8afb2355d1a5e923b"],
+    ["972d812d07854a5605e59fc7681695866ff70436f32b154824f98daf71a14319", "42b1e9d65f0b7297a1b19b001560a3b61e7ce2d6de461cbf2077e545266a4ba0", "26dabe20597af1ec39c0cf46399b5f423365efcacfa93a6c440852545040a38d"],
+    ["745b001677f4c2443aeb4be1b5474c5710404df8526822b915133aee10ff8aea", "173e1051b78a92fd2d508747f6f2618c4eada5e78f67c6087623b8d9b4c93eba", "5445473f7ba7ddbce5b9739918161e91b0fe2d4f6d276499930ed8d259597e9c"],
+    ["fd38a526ea9929ef18a0b934f56e1b702086f2679b225c75e743041e01e55350", "bd63bd828da2b03e9b76cfa364390e762e4634786d64c6eade429d8a61b77ccf", "70ac04bcccaa32d157d772ab74b55294ca4f1402a333ddaaa779d58d4ba9cdf8"],
+    ["aeda05f26d5dba1ccee40b92b661d31d8edbde9dd4bb1d9f2bbdb42847528d4a", "549551c8632f685f3b9599581c5d6e637724e51dc315791eefabd191656a1d8e", "e869942e48c88dd1cb467630c6fc0e7d4d2e9477a651ac0fa12cb298fb1ca6b2"],
+    ["bba63baebb2217fab9715fc423af2aca0a1854bf9384358c1034c874b64fe705", "f82c4704c03d9d7cf1b73e2aeae1b56d2cf42acc9956feea59b0518cffb6b484", "f82c4704c03d9d7cf1b73e2aeae1b56d2cf42acc9956feea59b0518cffb6b484"],
+    ["a1efaa989d8554ccf88a45bde1ab37535b338fd39e07a8bd983a0f5b4629bb8a", "5e1caa45b1192fbe5775068287cedf0ff63876e0c77ab129b722350b58c6d2bc", "5e1caa45b1192fbe5775068287cedf0ff63876e0c77ab129b722350b58c6d2bc"],
+    ["70f56600fd39bad3c683c24f051c041b813c1fbf2da0463463fa0f659ee4ed30", "4856780549d2a695cec595364384c2999898ce61d761ddcdd5217d5f6a15ffe0", "4856780549d2a695cec595364384c2999898ce61d761ddcdd5217d5f6a15ffe0"],
+    ["d44d49dcbbc93a4116e8284a6094b117e3ac9b9a6135de3cc290a4b300893a73", "85229ee85d3bd579a6d0af32df2a51734fd81d66b4e77ea4dfc6cc28a6db3eb1", "85229ee85d3bd579a6d0af32df2a51734fd81d66b4e77ea4dfc6cc28a6db3eb1"],
+    ["fd5b64aee6c66fccb68d7ea3d6c37266527ed1ee9f3fee27729a315146f051c9", "80abb9b7a78db8c23347bf42c9d267c8c3a21dfc32f6ae3797343917e33be334", "1ffcc20c162763adf366af24ef1efd5f4a7d8fe12e9f3df328a74a832c58f9ed"],
+    ["fce7617873afea0086e34f543f7cf2d67c111504541a611628ffe8271ee917fe", "835712cf756d6d59119d0d7f54d0b52b5be2997f6cdee7db544f6402c2b25f64", "6e2e645b9d874a02760a8628b111578c619fc19acdb30676f0c912462b62eed7"],
+    ["b5b0dcff758ea0fc630124af56de746ec85ed4b397351a388e84829685afba01", "908f643f543685313a81eec996484890d84bdcf1a9bb223e5a98e56d6c12f4af", "c18af973577a68998263446e93590d2bbd0cd95931a17066c0abc4f937a2a624"],
+    ["baf48e3ecfabb0fa5ce78cdbca39dd7744febc3261c84b3405899f5ab72dfd0b", "60a0b6cc92c50b3c14cd3857f0676007adad7ca6595b5c70821883cb0f3e009a", "a44b38774ec969b5772e2815d10d813804c149a4e11f57adad4f6d9e57714db5"],
+    ["f2c4ea95d1b524b73a420efd3dbb4409feaacf5bbdaf4a157c25a844d5526e32", "9f7cc3abb010cf72e1c7006ba8c6eb7f7de61a4c95a019fa1a6440160fdd7fb6", "c5e4a2f36edad42fd830cba299edd52aa2e09fdada095c91a24957b302ac25d5"],
+    ["0a59c33af096bda192212881ba2a084421cb536535695dfa3d8d0bedcc067e69", "d1f41eb59def4fa27302a3de82f7adcaa4c82e5652113c8496b03038bf76b9c8", "17cd70eac6d5521d2c4dfd03ec52500c0e7a23089f118f1e633a353efe14e4ce"],
+    ["bd3065266d2dede7b28df1a579a1430480d98aecde88ec0dfd384c096cef733e", "0932c1428cd51277eb154bdc9d5f2a148ef2b1a7efaee6b25437159cea34e930", "c93686a1b4266f23e7edeb08cefb2ae2d832746d695c47ff00f65314ca804f4c"],
+    ["5c4650be82bd154092acf495cd1c6364c8e211e047fe7699fd0433090abebd19", "29db986b5f6038018fc5c30310faf1c744d654ca523f803f5ef4482f3867a389", "6bcfb9ee0aee2dc1e2ab5b76558f84515808d37223961cca2cae42ca712cda98"],
+  ];
+  const sha = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
-    const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
-    const longSlate = [
-      "## Existing material",
-      ...Array.from({ length: 40 }, (_, i) => `### Depot sector ${i} long inventory heading\nFact_${i}: operational. ` + "Detail. ".repeat(6)),
-      "## Proposals\nSwitch to batteries. " + "Rollout. ".repeat(200),
-    ].join("\n\n");
-    const slates = [
-      "",
-      longSlate,
-      "## Existing material\r\n\r\n### Child\r\nFact.\r\n\r\n## Proposals\r\n### Fake baseline\r\nNope.",
-      "   Indented intro.\n\nExisting material\n===\nLine.\n\n    code block",
-      "## Existing material\n### 😀\n" + "🚀".repeat(8000),
-    ];
-    const docSets = [
-      [],
-      [{ name: "notes.md", text: "Legacy tanks. ".repeat(100) }],
-      [{ name: "base.md", text: "## Existing material\n### D1\nDoc fact.\n\n## Proposals\n### P\nNo." }],
-    ];
-    const roundSets = [
-      [],
-      [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Seat note. ".repeat(100) }] }],
-    ];
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const longSlate = [
+    "## Existing material",
+    ...Array.from({ length: 40 }, (_, i) => `### Depot sector ${i} long inventory heading\nFact_${i}: operational. ` + "Detail. ".repeat(6)),
+    "## Proposals\nSwitch to batteries. " + "Rollout. ".repeat(200),
+  ].join("\n\n");
+  const slates = [
+    "",
+    longSlate,
+    "## Existing material\r\n\r\n### Child\r\nFact.\r\n\r\n## Proposals\r\n### Fake baseline\r\nNope.",
+    "   Indented intro.\n\nExisting material\n===\nLine.\n\n    code block",
+    "## Existing material\n### 😀\n" + "🚀".repeat(8000),
+  ];
+  const docSets = [
+    [],
+    [{ name: "notes.md", text: "Legacy tanks. ".repeat(100) }],
+    [{ name: "base.md", text: "## Existing material\n### D1\nDoc fact.\n\n## Proposals\n### P\nNo." }],
+  ];
+  const roundSets = [
+    [],
+    [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Seat note. ".repeat(100) }] }],
+  ];
 
-    for (const slate of slates) {
-      for (const docs of docSets) {
-        for (const rounds of roundSets) {
-          const room = { title: "Parity", lineup: [seat], slate, docs, rounds };
-          const tipVariants = buildPriorV2PacketVariants(room);
-          const baseVariants = base.buildPriorV2PacketVariants(room);
-          assert.deepEqual(tipVariants[0], baseVariants[0], "variant 1 must stay byte-for-byte identical");
-          assert.deepEqual(tipVariants[1], baseVariants[1], "variant 2 must stay byte-for-byte identical");
-          assert.deepEqual(tipVariants[2], baseVariants[2], "variant 3 must stay byte-for-byte identical");
-        }
+  let idx = 0;
+  for (const slate of slates) {
+    for (const docs of docSets) {
+      for (const rounds of roundSets) {
+        const room = { title: "Parity", lineup: [seat], slate, docs, rounds };
+        const tipVariants = buildPriorV2PacketVariants(room);
+        const exp = expected[idx];
+        assert.equal(sha(tipVariants[0]), exp[0], `fixture ${idx} variant 1 must stay byte-for-byte identical`);
+        assert.equal(sha(tipVariants[1]), exp[1], `fixture ${idx} variant 2 must stay byte-for-byte identical`);
+        assert.equal(sha(tipVariants[2]), exp[2], `fixture ${idx} variant 3 must stay byte-for-byte identical`);
+        idx++;
       }
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
+  assert.equal(idx, expected.length);
 });
 
 test("Conf137 M1: cut headings always carry …(cut) marker in ATX and Setext forms and across matrix", () => {
@@ -7241,4 +7265,183 @@ test("Conf141: prior v2 variants rebuild pre-2294496dc packets byte-for-byte so 
     "5565a81157a9ce75936833b8edd80c8117c668a842bef714b30c240870eaa22e",
     "sweep of widths 105-125 x 18-26 attachments must match 5d5cf3e36 byte-for-byte",
   );
+});
+
+test("Conf142 M1: Dosing subsection is never kept without its retired parent heading and out-of-service sentence", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const archiveHeading = "## Existing material archive";
+  const retiredHeading = "### Retired equipment at the North Depot";
+  const retiredSentence = "This equipment is permanently out of service and must not be used.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const cardPayload = JSON.stringify({
+    cards: [{ section: "Dosing", title: "Dose", today: dosingQuote, todayQuote: dosingQuote, change: "Update." }],
+  });
+
+  // Case 1: 200 short sibling subsections fill most of the baseline budget (leaving room for Dosing alone,
+  // not Retired + Dosing). On e9dfe9dd2 Dosing is emitted alone and the Today quote passes.
+  const tightRoom = {
+    title: "North Depot",
+    lineup: [seat],
+    slate: [
+      archiveHeading,
+      ...Array.from({ length: 200 }, (_, i) => `### S${i}\nX`),
+      `${retiredHeading}\n${retiredSentence}`,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const tightOut = buildChangesPacketWithBaseline(tightRoom);
+  assert.ok(tightOut.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  const tightHasDosing = tightOut.baselineCorpus.includes(dosingHeading) || tightOut.baselineCorpus.includes(dosingQuote);
+  if (tightHasDosing) {
+    assert.ok(tightOut.baselineCorpus.includes(archiveHeading), "tight: archive ancestor heading must be present");
+    assert.ok(tightOut.baselineCorpus.includes(retiredHeading), "tight: retired heading must be present with Dosing");
+    assert.ok(tightOut.baselineCorpus.includes(retiredSentence), "tight: retired sentence must be present with Dosing");
+  }
+  const { cards: [tightCard] } = validateChangesPayload(cardPayload, tightRoom, tightOut);
+  if (!tightHasDosing) {
+    assert.equal(tightCard.today, "Not stated", "tight: Today quote must be refused when Dosing chain is dropped");
+    assert.equal(tightCard.todayQuote, undefined);
+  }
+
+  // Case 2: 200 slightly longer siblings where Dosing has higher priority than siblings, so on e9dfe9dd2
+  // Dosing is kept while Retired is dropped. With parent chains, Retired heading + sentence appear first.
+  const prioRoom = {
+    title: "North Depot",
+    lineup: [seat],
+    slate: [
+      archiveHeading,
+      ...Array.from({ length: 200 }, (_, i) => `### Active unit ${i} operating summary\nStatus: active in bay ${i}. ` + "Note. ".repeat(8)),
+      `${retiredHeading}\n${retiredSentence}`,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const prioOut = buildChangesPacketWithBaseline(prioRoom);
+  assert.ok(prioOut.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  const prioHasDosing = prioOut.baselineCorpus.includes(dosingHeading) || prioOut.baselineCorpus.includes(dosingQuote);
+  if (prioHasDosing) {
+    const aIdx = prioOut.baselineCorpus.indexOf(archiveHeading);
+    const rIdx = prioOut.baselineCorpus.indexOf(retiredHeading);
+    const sIdx = prioOut.baselineCorpus.indexOf(retiredSentence);
+    const dIdx = prioOut.baselineCorpus.indexOf(dosingHeading);
+    assert.ok(aIdx >= 0, "prio: archive ancestor heading must be present");
+    assert.ok(rIdx > aIdx, "prio: retired heading must be present in full after archive heading");
+    assert.ok(sIdx > rIdx, "prio: out-of-service sentence must be present after retired heading");
+    assert.ok(dIdx > sIdx, "prio: Dosing must appear after retired heading and sentence");
+  }
+  const { cards: [prioCard] } = validateChangesPayload(cardPayload, prioRoom, prioOut);
+  if (!prioHasDosing) {
+    assert.equal(prioCard.today, "Not stated", "prio: Today quote must be refused when Dosing is dropped");
+    assert.equal(prioCard.todayQuote, undefined);
+  }
+});
+
+test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece carries all whole ancestor headings in order", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const bodyFor = (id, len) => {
+    const lead = `Fact_${id}: verified. `;
+    return len <= lead.length ? lead.trimEnd() : (lead + "Detail. ".repeat(Math.ceil((len - lead.length) / 8))).slice(0, len).trimEnd();
+  };
+
+  for (const depth of [2, 3, 4, 5]) {
+    for (const siblings of [5, 25, 80]) {
+      for (const parentBodyLen of [0, 40, 140, 260]) {
+        for (const headingPad of [0, 40, 90]) {
+          // Build a nested tree rooted at "## Existing material" (level 2) down to depth (level 2 + depth - 1).
+          const nodeHeading = new Map();
+          const nodeAncestors = new Map();
+          const lines = [];
+          const rootId = "root";
+          const rootHeading = `## Existing material${headingPad ? " " + "r".repeat(headingPad) : ""}`;
+          nodeHeading.set(rootId, rootHeading);
+          nodeAncestors.set(rootId, []);
+          lines.push(parentBodyLen ? `${rootHeading}\n${bodyFor(rootId, parentBodyLen)}` : rootHeading);
+
+          // Primary deep chain down to `depth`.
+          let chain = [rootId];
+          for (let d = 2; d <= depth; d++) {
+            const id = `chain_d${d}`;
+            const hashes = "#".repeat(Math.min(6, d + 1));
+            const h = `${hashes} Ancestor ${d}${headingPad ? " " + "p".repeat(headingPad) : ""}`;
+            nodeHeading.set(id, h);
+            nodeAncestors.set(id, [...chain]);
+            const isLeaf = d === depth;
+            lines.push(isLeaf || parentBodyLen
+              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen)}`
+              : h);
+            chain.push(id);
+          }
+
+          // Siblings at level 3 (and short leaves so allocation pressure varies).
+          for (let s = 0; s < siblings; s++) {
+            const id = `sib_${s}`;
+            const h = `### Sibling ${s}`;
+            nodeHeading.set(id, h);
+            nodeAncestors.set(id, [rootId]);
+            lines.push(`${h}\n${bodyFor(id, 45)}`);
+          }
+
+          const room = {
+            title: "NestProp",
+            lineup: [seat],
+            slate: [...lines, "## Proposals\n" + "Plan. ".repeat(800)].join("\n\n"),
+            docs: [{ name: "notes.md", text: "Notes. ".repeat(400) }],
+            rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(400) }] }],
+          };
+          const out = buildChangesPacketWithBaseline(room);
+          const tag = `depth=${depth} sib=${siblings} pBody=${parentBodyLen} hPad=${headingPad}`;
+          assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+
+          // Inspect emitted slate baseline block (between "[Slate baseline]\n" and the next "\n\n").
+          const slateStart = out.packetText.indexOf("[Slate baseline]\n");
+          if (slateStart === -1) continue;
+          const bodyStart = slateStart + "[Slate baseline]\n".length;
+          const nextBlock = out.packetText.indexOf("\n\nSlate:\n", bodyStart);
+          const nextDoc = out.packetText.indexOf("\n\n[Doc baseline:", bodyStart);
+          const nextDocs = out.packetText.indexOf("\n\nAttached docs", bodyStart);
+          const nextReplies = out.packetText.indexOf("\n\nCompleted round", bodyStart);
+          const ends = [nextBlock, nextDoc, nextDocs, nextReplies].filter(x => x !== -1);
+          const block = out.packetText.slice(bodyStart, ends.length ? Math.min(...ends) : out.packetText.length);
+          const parts = block.split("\n\n");
+
+          for (const [id, ancestors] of nodeAncestors.entries()) {
+            const partIdx = parts.findIndex(p => p.includes(`Fact_${id}:`) || p === nodeHeading.get(id) || p.startsWith(`${nodeHeading.get(id)}\n`));
+            if (partIdx === -1) continue;
+            let lastPos = -1;
+            for (const ancId of ancestors) {
+              const ancH = nodeHeading.get(ancId);
+              const ancIdx = parts.findIndex((p, idx) => idx < partIdx && (p === ancH || p.startsWith(`${ancH}\n`)));
+              assert.ok(
+                ancIdx > lastPos,
+                `${tag}: kept piece ${id} missing whole ancestor heading ${JSON.stringify(ancH)} in order before it`,
+              );
+              // When parent has a body, verify up to 160 chars of body are present (with …(cut) if clipped).
+              if (parentBodyLen > 0) {
+                const ancPart = parts[ancIdx];
+                const nl = ancPart.indexOf("\n");
+                assert.ok(nl !== -1, `${tag}: ancestor ${ancId} missing body`);
+                const ancBody = ancPart.slice(nl + 1);
+                const fullBody = bodyFor(ancId, parentBodyLen);
+                if (parentBodyLen <= 160) {
+                  assert.equal(ancBody, fullBody, `${tag}: ancestor ${ancId} body <=160 must be whole`);
+                } else {
+                  assert.ok(
+                    ancBody === fullBody || (ancBody.endsWith(" …(cut)") && ancBody.length >= 160 && fullBody.startsWith(ancBody.slice(0, -7))),
+                    `${tag}: ancestor ${ancId} body >160 must keep >=160 chars with …(cut), got len=${ancBody.length}`,
+                  );
+                }
+              }
+              lastPos = ancIdx;
+            }
+          }
+        }
+      }
+    }
+  }
 });

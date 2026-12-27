@@ -1431,7 +1431,8 @@ function splitBaselineSections(rawText, { groupNested = false } = {}) {
     if (!body.trim()) continue;
     if (sec.level > 0) {
       while (stack.length && stack.at(-1).level >= sec.level) stack.pop();
-      const parentKind = stack.at(-1)?.kind ?? "neutral";
+      const parentEntry = stack.at(-1);
+      const parentKind = parentEntry?.kind ?? "neutral";
       let kind;
       if (PROPOSAL_HEADING_RE.test(sec.title)) {
         kind = "proposal";
@@ -1440,7 +1441,9 @@ function splitBaselineSections(rawText, { groupNested = false } = {}) {
       } else {
         kind = parentKind;
       }
-      stack.push({ level: sec.level, kind });
+      const parent = kind === "baseline" && parentKind === "baseline" ? parentEntry.priorityIdx : null;
+      const priorityIdx = kind === "baseline" && !groupNested ? priority.length : null;
+      stack.push({ level: sec.level, kind, priorityIdx });
       if (kind === "baseline") {
         if (groupNested && parentKind === "baseline" && priority.length) {
           priority[priority.length - 1] += `\n\n${body}`;
@@ -1449,7 +1452,7 @@ function splitBaselineSections(rawText, { groupNested = false } = {}) {
         } else {
           const heading = trimMarkdownEdges(sec.lines.slice(0, sec.bodyStart).join("\n"));
           const content = trimMarkdownEdges(sec.lines.slice(sec.bodyStart).join("\n"));
-          priority.push({ text: body, heading, body: content });
+          priority.push({ text: body, heading, body: content, parent });
         }
       } else {
         restParts.push(body);
@@ -1493,16 +1496,33 @@ function splitBaselineSectionsLegacy(rawText) {
 }
 
 const MIN_CLIPPED_BODY_BUDGET = 30;
+const MIN_PARENT_BODY_BUDGET = 160;
 const MIN_CLIPPED_HEADING_BUDGET = 40;
 const HEADING_SHARE_RATIO = 0.4;
 
 function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
   const picked = [];
+  const pickedSet = new Set();
   let used = 0;
   for (const item of [...items].sort((a, b) => prioOf(a) - prioOf(b) || a.order - b.order)) {
-    const add = (picked.length ? 2 : 0) + minOf(item);
+    if (pickedSet.has(item)) continue;
+    const toTake = [item];
+    const chainSeen = new Set([item]);
+    let cur = item;
+    while (cur.parent !== null && cur.parent !== undefined) {
+      const parent = items[cur.parent];
+      if (!parent || pickedSet.has(parent) || chainSeen.has(parent)) break;
+      chainSeen.add(parent);
+      toTake.push(parent);
+      cur = parent;
+    }
+    const sepCount = picked.length ? toTake.length : toTake.length - 1;
+    const add = sepCount * 2 + toTake.reduce((sum, t) => sum + minOf(t), 0);
     if (used + add > budget) continue;
-    picked.push(item);
+    for (const t of toTake) {
+      picked.push(t);
+      pickedSet.add(t);
+    }
     used += add;
   }
   if (!picked.length) return [];
@@ -1522,15 +1542,21 @@ function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
 
 function minUsablePieceShare(piece) {
   if (!piece.hasBody) return piece.heading.length;
-  const headingNeed = Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
-  const bodyNeed = Math.min(piece.body.length, MIN_CLIPPED_BODY_BUDGET);
+  const headingNeed = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
+  const bodyNeed = Math.min(piece.body.length, piece.hasChildren ? MIN_PARENT_BODY_BUDGET : MIN_CLIPPED_BODY_BUDGET);
   return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
 }
 
 function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
   if (piece.text.length <= share) return piece.text;
-  const headingNeed = Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
-  const headingCap = Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
+  const headingNeed = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
+  const headingCap = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
   const hPart = clipFn(piece.heading, hLimit, true);
@@ -1653,7 +1679,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       for (let i = 0; i < priorityPieces.length; i++) {
         const p = priorityPieces[i];
         const hasBody = Boolean(p.body && p.body.trim());
-        const item = { ...p, hasBody, order: i, minShare: minUsablePieceShare({ ...p, hasBody }) };
+        const item = { ...p, hasBody, hasChildren: false, order: i };
         let g = groups.at(-1);
         if (!g || g.sourceKey !== p.sourceKey) {
           g = { sourceKey: p.sourceKey, label: p.label, pieces: [], rawLen: p.label.length + 1, order: groups.length };
@@ -1668,9 +1694,30 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
         rawPriorityTotalLen += p.text.length;
       }
       for (const g of groups) {
+        for (const p of g.pieces) {
+          if (p.parent !== null && p.parent !== undefined && g.pieces[p.parent]) {
+            g.pieces[p.parent].hasChildren = true;
+          }
+        }
+        for (const p of g.pieces) {
+          p.minShare = minUsablePieceShare(p);
+        }
+        const chainCost = (p) => {
+          let total = 0;
+          let count = 0;
+          const seen = new Set();
+          let cur = p;
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            total += cur.minShare;
+            count += 1;
+            cur = cur.parent !== null && cur.parent !== undefined ? g.pieces[cur.parent] : null;
+          }
+          return total + (count - 1) * 2;
+        };
         const bodyPieces = g.pieces.filter(p => p.hasBody);
         const pool = bodyPieces.length ? bodyPieces : g.pieces;
-        g.minCost = g.label.length + 1 + Math.min(...pool.map(p => p.minShare));
+        g.minCost = g.label.length + 1 + Math.min(...pool.map(chainCost));
       }
 
       // M3: reserve packet budget for non-priority sections (proposals/remaining Slate, docs, replies)
