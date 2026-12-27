@@ -100,6 +100,8 @@ export type FloorMapTile = {
 
 export type FloorUnblockKind = "needs-you" | "waiting" | "paused" | "stalled" | "failed";
 
+export type FloorDismissEntry = { id: string; signature: string };
+
 export type FloorUnblockItem = {
   key: string;
   kind: FloorUnblockKind;
@@ -120,6 +122,7 @@ export type FloorUnblockItem = {
   /** Present only for dismissible failed/stopped/paused/stalled rows (never real owner asks). */
   dismissId?: string | null;
   dismissSignature?: string | null;
+  dismissEntries?: FloorDismissEntry[] | null;
 };
 
 export type FloorMovingCard = {
@@ -276,6 +279,7 @@ export type FloorInspectorTarget = {
   /** Present only for dismissible failed/stopped/paused/stalled rows (never real owner asks). */
   dismissId?: string | null;
   dismissSignature?: string | null;
+  dismissEntries?: FloorDismissEntry[] | null;
 };
 
 export type FloorCounts = {
@@ -1617,7 +1621,12 @@ function humanizeUnitId(unitKey: string): string {
 
 function inspectorPieceTitle(p: FeaturePiece, work: SchedulerWork | undefined): string {
   const workTitle = clean((work as { title?: string } | undefined)?.title);
-  if (workTitle && !REPORT_LINE_TITLE_RE.test(workTitle) && !REPORT_NOISE_RE.test(workTitle)) {
+  if (
+    workTitle
+    && cleanFailureText(workTitle) === workTitle
+    && !REPORT_LINE_TITLE_RE.test(workTitle)
+    && !REPORT_NOISE_RE.test(workTitle)
+  ) {
     return workTitle;
   }
   const raw = clean(p.title);
@@ -2090,9 +2099,9 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     unitTruthsByGroup.set(g.key, g.pieces.map(truthForPiece));
   }
 
-  // Precompute dismiss ids/signatures & which rows are currently locally dismissed so map tiles stay honest too.
-  // H1 / M1: hashed id & signature only (no title, row key, worker id, work id, or failure text),
-  // and one dismissal identity per failure regardless of whether the row also has a question.
+  // Precompute per-event dismiss tokens & which rows are currently locally dismissed so map tiles stay honest too.
+  // H1 / M1 / M2: one dismissal entry per failure event (hashed project id + token), with no readable
+  // project id, title, row key, worker id, work id, or failure text reaching localStorage.
   const isHidden = input.isHidden ?? (() => false);
   const shortHashToken = (raw: string): string => {
     let h = 0xcbf29ce484222325n;
@@ -2102,8 +2111,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     }
     return `h:${h.toString(16).padStart(16, "0")}`;
   };
-  const safeProjectId = low(projectId).replace(/[^a-z0-9._-]/g, "_") || "default";
-  const dismissMetaCache = new Map<string, { dismissId: string; dismissSignature: string }>();
+  const projectHashKey = low(projectId) || "default";
+  const dismissMetaCache = new Map<string, { dismissEntries: FloorDismissEntry[]; dismissId: string | null; dismissSignature: string | null }>();
   const rowReasonCache = new Map<string, string | null>();
   const cachedRowReason = (row: FeatureRow, kind: FloorUnblockKind, includeAsk = true): string | null => {
     const ck = `${row.key}\0${kind}\0${includeAsk ? 1 : 0}`;
@@ -2116,12 +2125,19 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const ck = `${row.key}\0${isStalled ? 1 : 0}`;
     const hit = dismissMetaCache.get(ck);
     if (hit) return hit;
-    const dismissId = `floor:ub:${safeProjectId}:${shortHashToken(row.key)}`;
     const eventTokens = new Set<string>();
     const rt = timing.rows[row.key];
     if (isStalled) {
-      const stalledAt = rt?.lastSignAt ?? rt?.startedAt ?? 0;
-      eventTokens.add(`st:${Math.trunc(stalledAt)}`);
+      const stalledAt = Math.trunc(rt?.lastSignAt ?? rt?.startedAt ?? 0);
+      const stalledWorkIds = [...new Set((row.workIds ?? []).map(low).filter(Boolean))].sort();
+      const stalledAgentIds = [...new Set((row.agentIds ?? []).map(clean).filter(Boolean))].sort();
+      if (stalledWorkIds.length > 0) {
+        for (const wid of stalledWorkIds) eventTokens.add(`st:w:${shortHashToken(wid)}:${stalledAt}`);
+      } else if (stalledAgentIds.length > 0) {
+        for (const aid of stalledAgentIds) eventTokens.add(`st:a:${shortHashToken(aid)}:${stalledAt}`);
+      } else {
+        eventTokens.add(`st:r:${shortHashToken(row.key)}:${stalledAt}`);
+      }
     } else {
       const errorAgentIds = new Set<string>();
       for (const e of row.errors ?? []) if (clean(e?.id)) errorAgentIds.add(clean(e.id));
@@ -2153,24 +2169,34 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           const eid = clean(pm.id) || clean(pm.attemptId) || clean(pm.runId);
           eventTokens.add(
             eid
-              ? `w:${shortHashToken(wid)}:e:${shortHashToken(eid)}`
-              : `w:${shortHashToken(wid)}:at:${Math.trunc(parseMsOrNull(pm.ts) ?? 0)}`,
+              ? `w:${shortHashToken(low(wid))}:e:${shortHashToken(eid)}`
+              : `w:${shortHashToken(low(wid))}:at:${Math.trunc(parseMsOrNull(pm.ts) ?? 0)}`,
           );
         } else if (errorAgentIds.size === 0) {
           const ts = parseMsOrNull(w.retired?.ts)
             ?? parseMsOrNull(w.heldAt)
             ?? parseMsOrNull(w.parkedAt)
             ?? 0;
-          if (ts > 0) eventTokens.add(`w:${shortHashToken(wid)}:at:${Math.trunc(ts)}`);
+          if (ts > 0) eventTokens.add(`w:${shortHashToken(low(wid))}:at:${Math.trunc(ts)}`);
         }
       }
     }
-    const sorted = [...eventTokens].sort();
-    const dismissSignature = shortHashToken(sorted.length > 0 ? sorted.join("|") : `ev:${isStalled ? "stalled" : "fail"}:0`);
-    const meta = { dismissId, dismissSignature };
+    const dismissEntries: FloorDismissEntry[] = [...eventTokens]
+      .sort()
+      .map(tok => ({
+        id: `floor:ub:${shortHashToken(`${projectHashKey}\0${tok}`)}`,
+        signature: shortHashToken(tok),
+      }));
+    const meta = {
+      dismissEntries,
+      dismissId: dismissEntries[0]?.id ?? null,
+      dismissSignature: dismissEntries[0]?.signature ?? null,
+    };
     dismissMetaCache.set(ck, meta);
     return meta;
   };
+  const isDismissMetaHidden = (meta: { dismissEntries: readonly FloorDismissEntry[] }): boolean =>
+    meta.dismissEntries.length > 0 && meta.dismissEntries.every(e => isHidden(e.id, e.signature));
   // M2: Single shared helper so Unblock, Map tile, and Inspect all pick failure reasons
   // from non-dismissed rows only.
   const failureKindRank: Record<FloorUnblockKind, number> = {
@@ -2207,8 +2233,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const hasFailure = rowHasRecordedFailure(row, agentsById, worksById);
     const isStalled = !hasOpenAsk && !disconnected && typeof rt?.frozenMs === "number" && !hasFailure;
     if (!isStalled && !hasFailure) continue;
-    const { dismissId, dismissSignature } = dismissMetaForRow(row, isStalled);
-    if (isHidden(dismissId, dismissSignature)) dismissedRowKeys.add(row.key);
+    const meta = dismissMetaForRow(row, isStalled);
+    if (isDismissMetaHidden(meta)) dismissedRowKeys.add(row.key);
   }
 
   const mapTiles: FloorMapTile[] = orderedGroups.map((g): FloorMapTile => {
@@ -2554,8 +2580,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         : ageSinceAt !== null
           ? Math.max(0, activityNow - ageSinceAt)
           : null;
-      const { dismissId, dismissSignature } = dismissMetaForRow(row, isStalled);
-      const isDismissed = isHidden(dismissId, dismissSignature);
+      const meta = dismissMetaForRow(row, isStalled);
+      const isDismissed = isDismissMetaHidden(meta);
       const key = isNeedsYouRow ? `ub:${row.key}:fail` : `ub:${row.key}`;
       if (!seenUnblockKeys.has(key)) {
         seenUnblockKeys.add(key);
@@ -2574,8 +2600,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           actionKind: kind === "waiting" ? "decide" : "inspect",
           actionLabel: kind === "waiting" ? "Decide" : "Inspect",
           actionableItem: null,
-          dismissId,
-          dismissSignature,
+          ...(meta.dismissEntries.length > 0
+            ? {
+                dismissId: meta.dismissId,
+                dismissSignature: meta.dismissSignature,
+                dismissEntries: meta.dismissEntries,
+              }
+            : {}),
         };
         if (isDismissed) dismissedUnblock.push(item);
         else unblock.push(item);
@@ -2608,8 +2639,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           rowKey: row.key,
           canDecide: kind === "waiting",
           decideKind: kind === "waiting" ? "actionable" : null,
-          dismissId,
-          dismissSignature,
+          ...(meta.dismissEntries.length > 0
+            ? {
+                dismissId: meta.dismissId,
+                dismissSignature: meta.dismissSignature,
+                dismissEntries: meta.dismissEntries,
+              }
+            : {}),
         };
       }
     }
@@ -2841,36 +2877,14 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
   // Prioritize owner asks in Unblock first, and highest-attention workers in Moving now.
   // m7: failed and stalled rows sort ahead of the sixth question so Dismiss is never hidden behind "+N more".
-  // UX 1: a job with both a failure and a question lists the question directly after its failure.
   const unblockRank: Record<FloorUnblockKind, number> = { "needs-you": 0, waiting: 1, stalled: 2, failed: 3, paused: 4 };
   unblock.sort((a, b) => unblockRank[a.kind] - unblockRank[b.kind]);
   const questions = unblock.filter(u => u.kind === "needs-you" || u.kind === "waiting");
   const urgent = unblock.filter(u => u.kind === "stalled" || u.kind === "failed");
   const paused = unblock.filter(u => u.kind === "paused");
-  const urgentRowKeys = new Set(urgent.map(u => u.rowKey).filter((k): k is string => !!k));
-  const pairedQuestions = new Map<string, FloorUnblockItem[]>();
-  const standaloneQuestions: FloorUnblockItem[] = [];
-  for (const q of questions) {
-    if (q.rowKey && urgentRowKeys.has(q.rowKey)) {
-      const list = pairedQuestions.get(q.rowKey) ?? [];
-      list.push(q);
-      pairedQuestions.set(q.rowKey, list);
-    } else {
-      standaloneQuestions.push(q);
-    }
-  }
-  const expandedUrgent = urgent.flatMap(u => {
-    if (!u.rowKey) return [u];
-    const attached = pairedQuestions.get(u.rowKey);
-    if (!attached) return [u];
-    pairedQuestions.delete(u.rowKey);
-    return [u, ...attached];
-  });
-  if (standaloneQuestions.length + expandedUrgent.length > 5 && expandedUrgent.length > 0) {
-    const leadQ = Math.max(0, 5 - expandedUrgent.length);
-    unblock.splice(0, unblock.length, ...standaloneQuestions.slice(0, leadQ), ...expandedUrgent, ...standaloneQuestions.slice(leadQ), ...paused);
-  } else if (expandedUrgent.length !== urgent.length) {
-    unblock.splice(0, unblock.length, ...standaloneQuestions, ...expandedUrgent, ...paused);
+  if (questions.length + urgent.length > 5 && urgent.length > 0) {
+    const leadQ = Math.max(0, 5 - urgent.length);
+    unblock.splice(0, unblock.length, ...questions.slice(0, leadQ), ...urgent, ...questions.slice(leadQ), ...paused);
   }
   const movingRank: Record<FloorMovingCard["state"], number> = { stalled: 0, rework: 1, checking: 2, building: 3 };
   moving.sort((a, b) => movingRank[a.state] - movingRank[b.state]);

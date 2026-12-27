@@ -2285,7 +2285,7 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
   });
 });
 
-test("round 11 section 4 (1920x1080): compact single-piece card shows full feature name, stalled compact card shows reason, and question follows its failure", { skip }, async (t) => {
+test("round 11 section 4 (1920x1080): compact single-piece card shows full feature name and stalled compact card shows reason", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const now = Date.now();
     const min = (m) => new Date(now - m * 60_000).toISOString();
@@ -2367,13 +2367,6 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
     await stallReason.waitFor({ state: "visible", timeout: 5_000 });
     assert.ok((await stallReason.textContent())?.trim().length > 0, "stalled compact card must show reason");
     assert.ok((await stallReason.getAttribute("title"))?.trim().length > 0, "stalled compact card reason must have hover title");
-
-    const ubKeys = await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').evaluateAll((els) =>
-      els.map((el) => ({ id: el.getAttribute("data-testid") ?? "", text: el.textContent ?? "" })),
-    );
-    const failIdx = ubKeys.findIndex((u) => u.text.includes("Toll Ledger") && u.text.includes("FAILED"));
-    const askIdx = ubKeys.findIndex((u) => u.text.includes("Toll Ledger") && u.text.includes("NEEDS YOU"));
-    assert.ok(failIdx >= 0 && askIdx === failIdx + 1, `UX 1: expected Toll Ledger question right after failure, got ${JSON.stringify(ubKeys)}`);
 
     await context.close();
   });

@@ -29,7 +29,7 @@ const store = (): Storage | null => {
 };
 
 const MAX_ENTRIES = 200;
-const FLOOR_DISMISS_ID_RE = /^floor:ub:[^:\s]+:h:[0-9a-f]{16}$/;
+const FLOOR_DISMISS_ID_RE = /^floor:ub:h:[0-9a-f]{16}$/;
 const FLOOR_DISMISS_SIG_RE = /^h:[0-9a-f]{16}$/;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

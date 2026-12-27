@@ -1676,6 +1676,33 @@ export function scanReviewVerdictResult(file, agent, { maxBytes = ROSTER_REVIEW_
   const { events, reachedTurnStart } = readTailReviewTurnEvents(file, { maxBytes });
   if (!reachedTurnStart) return { verdict: null, truncated: true };
   if (events.length === 0) return { verdict: null, truncated: false };
+  // Classify the latest turn using reduceTurn (no duplicate stop-reason list): only a normally
+  // finished turn can produce a verdict; cancelled, errored, or still-running turns yield none.
+  let start = 0;
+  const t = { status: "idle", errored: false };
+  if (events[0].type === "created") {
+    t.status = "initializing";
+    start = 1;
+  } else if (events[0].type === "turn_done") {
+    start = 1;
+    while (start < events.length && events[start].type === "status" && events[start].status === "idle") start++;
+    if (events[start]?.type !== "input") t.awaiting = true;
+  } else if (events[0].type !== "input") {
+    t.awaiting = true;
+  }
+  let sawTurnDone = false;
+  let lastEnd = null;
+  for (let i = start; i < events.length; i++) {
+    const e = events[i];
+    if (e.type === "turn_done") sawTurnDone = true;
+    const ev = reduceTurn(t, e);
+    if (ev?.kind === "turn_ended") lastEnd = ev.outcome;
+    if (ev?.kind === "turn_started") { sawTurnDone = false; lastEnd = null; }
+  }
+  const outcome = lastEnd ?? (sawTurnDone ? reduceTurn(t, { type: "status", status: "idle" })?.outcome : null);
+  if (!sawTurnDone || outcome?.kind !== "completed" || t.status === "running" || t.awaiting) {
+    return { verdict: null, truncated: false };
+  }
   const text = reviewTurnText({ entries: toTimeline(events), hasOlder: false });
   if (!text) return { verdict: null, truncated: false };
   return { verdict: buildReviewVerdictSummary(agent, text), truncated: false };

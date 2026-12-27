@@ -522,7 +522,7 @@ export function FloorView({
   const [unblockExpanded, setUnblockExpanded] = useState(false);
   const [dismissTick, setDismissTick] = useState(0);
   const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
-  const [lastDismissed, setLastDismissed] = useState<{ dismissId: string; ubKey: string; title: string; scrollTop: number } | null>(null);
+  const [lastDismissed, setLastDismissed] = useState<{ dismissIds: string[]; ubKey: string; title: string; scrollTop: number } | null>(null);
   const undoTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
@@ -733,11 +733,21 @@ export function FloorView({
     setFeedOpen(o => !o);
   };
 
-  const handleDismissUnblock = (dismissId: string, dismissSignature: string, ubKey: string, title: string, rowIdx: number, fromDrawer: boolean) => {
+  const handleDismissUnblock = (
+    dismissEntries: readonly { id: string; signature: string }[],
+    ubKey: string,
+    title: string,
+    rowIdx: number,
+    fromDrawer: boolean,
+  ) => {
+    if (dismissEntries.length === 0) return;
     const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
-    const res = dismissLocal(dismissId, dismissSignature);
-    if (!res.persisted) setSessionOnlyDismissNotice(true);
-    setLastDismissed({ dismissId, ubKey, title, scrollTop: savedScrollTop });
+    let persisted = true;
+    for (const entry of dismissEntries) {
+      if (!dismissLocal(entry.id, entry.signature).persisted) persisted = false;
+    }
+    if (!persisted) setSessionOnlyDismissNotice(true);
+    setLastDismissed({ dismissIds: dismissEntries.map(e => e.id), ubKey, title, scrollTop: savedScrollTop });
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     undoTimerRef.current = window.setTimeout(() => {
       undoTimerRef.current = null;
@@ -771,13 +781,13 @@ export function FloorView({
 
   const handleUndoDismiss = () => {
     if (!lastDismissed) return;
-    const { dismissId, ubKey, scrollTop } = lastDismissed;
+    const { dismissIds, ubKey, scrollTop } = lastDismissed;
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
     }
     setLastDismissed(null);
-    undismissLocal([dismissId]);
+    undismissLocal(dismissIds);
     setDismissTick(t => t + 1);
     const restoreAfterUndo = () => {
       if (workScrollRef.current) workScrollRef.current.scrollTop = scrollTop;
@@ -801,7 +811,13 @@ export function FloorView({
   };
 
   const handleRestoreDismissed = () => {
-    const ids = model.dismissedUnblock.map(u => u.dismissId).filter((x): x is string => !!x);
+    const ids = model.dismissedUnblock.flatMap(u =>
+      u.dismissEntries?.length
+        ? u.dismissEntries.map(e => e.id)
+        : u.dismissId
+          ? [u.dismissId]
+          : [],
+    );
     if (ids.length === 0) return;
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
@@ -1447,7 +1463,7 @@ export function FloorView({
                                     Inspect
                                   </button>
                                 )}
-                                {ub.dismissId && ub.dismissSignature && (
+                                {(ub.dismissEntries?.length || (ub.dismissId && ub.dismissSignature)) && (
                                   <button
                                     type="button"
                                     className="floor-btn floor-btn-dismiss"
@@ -1455,7 +1471,10 @@ export function FloorView({
                                     aria-label={`Dismiss ${ub.title}`}
                                     onClick={e => {
                                       e.stopPropagation();
-                                      handleDismissUnblock(ub.dismissId!, ub.dismissSignature!, ub.key, ub.title, ubIdx, false);
+                                      const entries = ub.dismissEntries?.length
+                                        ? ub.dismissEntries
+                                        : [{ id: ub.dismissId!, signature: ub.dismissSignature! }];
+                                      handleDismissUnblock(entries, ub.key, ub.title, ubIdx, false);
                                     }}
                                   >
                                     Dismiss
@@ -2219,14 +2238,17 @@ export function FloorView({
                   Open worker chat
                 </button>
               )}
-              {inspector.dismissId && inspector.dismissSignature && (
+              {(inspector.dismissEntries?.length || (inspector.dismissId && inspector.dismissSignature)) && (
                 <button
                   type="button"
                   className="floor-btn floor-btn-dismiss"
                   data-testid="floor-insp-dismiss"
                   onClick={() => {
                     const idx = model.unblock.findIndex(u => u.key === inspector.key);
-                    handleDismissUnblock(inspector.dismissId!, inspector.dismissSignature!, inspector.key, inspector.title, idx >= 0 ? idx : 0, true);
+                    const entries = inspector.dismissEntries?.length
+                      ? inspector.dismissEntries
+                      : [{ id: inspector.dismissId!, signature: inspector.dismissSignature! }];
+                    handleDismissUnblock(entries, inspector.key, inspector.title, idx >= 0 ? idx : 0, true);
                   }}
                 >
                   Dismiss
