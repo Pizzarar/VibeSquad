@@ -151,10 +151,10 @@ export function startTokenWatcher({
   const isLiveBuddy = (a) =>
     Boolean(a && !a.archivedAt && a.status !== "closed" && !a.labels?.["vs.restarted-into"] && effectiveAgentRole(a) === "brainstorm");
 
-  function otherLiveBuddyIn(agent) {
+  function otherLiveBuddyIn(roster, agent) {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     const topic = String(agent.labels?.topic ?? "").trim().toLowerCase();
-    for (const other of live.values()) {
+    for (const other of roster) {
       if (!other?.id || other.id === agent.id || !isLiveBuddy(other)) continue;
       const o = resolveTeamAndLane(other, rootDir);
       const oTopic = String(other.labels?.topic ?? "").trim().toLowerCase();
@@ -243,8 +243,24 @@ export function startTokenWatcher({
     // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
     if (isBusyForRestart(agent) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
     const isRetry = restartRetried.has(agent.id);
-    const nowSnap = await readFreshAgent(agent.id);
-    if (goneOrStopped()) return;
+    const useRoster = isRetry && typeof runner.listAgents === "function";
+    let roster = null;
+    let nowSnap = null;
+    if (useRoster) {
+      try {
+        const res = await runner.listAgents();
+        if (Array.isArray(res)) roster = res;
+      } catch {
+        roster = null;
+      }
+      if (goneOrStopped()) return;
+      if (!roster) { restartWaiting.delete(agent.id); return; }
+      nowSnap = roster.find((a) => a?.id === agent.id) ?? null;
+      if (!nowSnap) { restartWaiting.delete(agent.id); return; }
+    } else {
+      nowSnap = await readFreshAgent(agent.id);
+      if (goneOrStopped()) return;
+    }
     const current = nowSnap ?? live.get(agent.id) ?? agent;
     if (!isLiveBuddy(current) || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { liveStop(); return; }
     if (isAsleep(current)) { restartWaiting.delete(agent.id); return; }
@@ -254,8 +270,12 @@ export function startTokenWatcher({
     const finalCap = getBuddyThresholds(current).restartTokens;
     if (finalUsed < finalCap) { restartWaiting.delete(agent.id); return; }
     if (isRetry) {
-      if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
-      if (otherLiveBuddyIn(current)) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
+      if (useRoster) {
+        if (otherLiveBuddyIn(roster, current)) { restartWaiting.delete(agent.id); return; }
+      } else {
+        if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
+        if (otherLiveBuddyIn(live.values(), current)) { restartWaiting.delete(agent.id); return; }
+      }
     }
     restartWaiting.delete(agent.id);
     restarted.add(agent.id);
