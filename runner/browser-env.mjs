@@ -220,13 +220,20 @@ function tryRealpath(p) {
   try { return fs.realpathSync(p); } catch { return null; }
 }
 
+function isTmpOrInsideTmp(p) {
+  if (!p) return false;
+  const rel = path.relative("/tmp", path.resolve(p));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
 /**
  * Inspect `tmpdir` on Linux beyond lexical path checks:
  * - Reject non-directories, broken symlinks, and symlink loops (`invalid: true`).
+ * - When `requireExisting` is true, also reject nonexistent (`ENOENT`) paths.
  * - Resolve symlinks (including symlinked ancestors) to check whether the real destination
  *   lives under a snap-hidden directory in `home` or under `/tmp`.
  */
-function inspectSnapTmpdir(tmpdir, { home, platform }) {
+function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false }) {
   const absTmp = path.resolve(tmpdir);
   let invalid = false;
   let realTmp = null;
@@ -249,54 +256,60 @@ function inspectSnapTmpdir(tmpdir, { home, platform }) {
     if (err?.code === "ENOTDIR" || err?.code === "ELOOP") {
       invalid = true;
     } else if (err?.code === "ENOENT") {
-      let cur = absTmp;
-      const tail = [];
-      let followed = 0;
-      while (followed < 16) {
-        try {
-          const st = fs.statSync(cur);
-          if (!st.isDirectory()) {
-            invalid = true;
+      if (requireExisting) {
+        invalid = true;
+      } else {
+        let cur = absTmp;
+        const tail = [];
+        let followed = 0;
+        while (followed < 16) {
+          try {
+            const st = fs.statSync(cur);
+            if (!st.isDirectory()) {
+              invalid = true;
+              break;
+            }
+            const realCur = fs.realpathSync(cur);
+            realTmp = tail.length ? path.join(realCur, ...tail.reverse()) : realCur;
             break;
+          } catch (ancErr) {
+            if (ancErr?.code === "ENOTDIR" || ancErr?.code === "ELOOP") {
+              invalid = true;
+              break;
+            }
+            if (ancErr?.code !== "ENOENT") break;
           }
-          const realCur = fs.realpathSync(cur);
-          realTmp = tail.length ? path.join(realCur, ...tail.reverse()) : realCur;
-          break;
-        } catch (ancErr) {
-          if (ancErr?.code === "ENOTDIR" || ancErr?.code === "ELOOP") {
-            invalid = true;
-            break;
-          }
-          if (ancErr?.code !== "ENOENT") break;
+          try {
+            if (fs.lstatSync(cur).isSymbolicLink()) {
+              const linkTarget = fs.readlinkSync(cur);
+              cur = path.resolve(path.dirname(cur), linkTarget);
+              followed++;
+              continue;
+            }
+          } catch {}
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          tail.push(path.basename(cur));
+          cur = parent;
         }
-        try {
-          if (fs.lstatSync(cur).isSymbolicLink()) {
-            const linkTarget = fs.readlinkSync(cur);
-            cur = path.resolve(path.dirname(cur), linkTarget);
-            followed++;
-            continue;
-          }
-        } catch {}
-        const parent = path.dirname(cur);
-        if (parent === cur) break;
-        tail.push(path.basename(cur));
-        cur = parent;
       }
+    } else if (requireExisting) {
+      invalid = true;
     }
   }
   if (invalid) return { hidden: true, privateTmp: false };
-  if (!realTmp) return { hidden: false, privateTmp: false };
+  if (!realTmp) return { hidden: requireExisting, privateTmp: false };
   const realHome = tryRealpath(home) ?? home;
   const rel = path.relative(realHome, realTmp);
   const underRealHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const hidden = isSnapHiddenPath(realTmp, { home: realHome, platform });
-  const privateTmp = !underRealHome && !path.relative("/tmp", realTmp).startsWith("..");
+  const privateTmp = !underRealHome && isTmpOrInsideTmp(realTmp);
   return { hidden, privateTmp };
 }
 
 /**
- * True when `tmpdir` is a snap-visible directory (neither under a hidden `$HOME` path nor under `/tmp`,
- * nor a symlink/non-directory resolving there). Always true off Linux.
+ * True when `tmpdir` is an existing snap-visible directory (neither under a hidden `$HOME` path nor under `/tmp`,
+ * nor nonexistent, nor a symlink/non-directory resolving there). Always true off Linux.
  */
 export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = process.platform } = {}) {
   if (platform !== "linux") return true;
@@ -304,9 +317,9 @@ export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = pr
   const rel = path.relative(home, tmpdir);
   const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
-  const lexicalPrivateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  const lexicalPrivateTmp = !underHome && isTmpOrInsideTmp(tmpdir);
   if (lexicalHidden || lexicalPrivateTmp) return false;
-  const inspected = inspectSnapTmpdir(tmpdir, { home, platform });
+  const inspected = inspectSnapTmpdir(tmpdir, { home, platform, requireExisting: true });
   return !inspected.hidden && !inspected.privateTmp;
 }
 
@@ -323,7 +336,7 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const rel = path.relative(home, tmpdir);
   const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
-  const lexicalPrivateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  const lexicalPrivateTmp = !underHome && isTmpOrInsideTmp(tmpdir);
   const inspected = lexicalHidden || lexicalPrivateTmp
     ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp }
     : inspectSnapTmpdir(tmpdir, { home, platform });
@@ -386,6 +399,12 @@ function openAndFstatDir(realPath, platform = process.platform) {
  */
 export function captureDirIdentity(dir, { home, platform = process.platform } = {}) {
   if (!dir) return null;
+  try {
+    const rawLst = fs.lstatSync(dir);
+    if (rawLst.isSymbolicLink() || !rawLst.isDirectory()) return null;
+  } catch {
+    return null;
+  }
   let safeReal = null;
   let homeReal = null;
   let homeDev = null;
@@ -459,6 +478,71 @@ export function verifyDirIdentity(identity, { home, platform = process.platform 
   }
 }
 
+function emptyOpenDirLinux(dirFd, dirFlags) {
+  const dirProc = `/proc/self/fd/${dirFd}`;
+  const entries = fs.readdirSync(dirProc, { withFileTypes: true });
+  for (const entry of entries) {
+    const childPath = `${dirProc}/${entry.name}`;
+    let lst;
+    try {
+      lst = fs.lstatSync(childPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    if (lst.isDirectory() && !lst.isSymbolicLink()) {
+      const childFd = fs.openSync(childPath, dirFlags);
+      try {
+        const childFst = fs.fstatSync(childFd);
+        if (!childFst.isDirectory() || childFst.dev !== lst.dev || childFst.ino !== lst.ino) {
+          throw new Error("[browser-env] directory identity changed during bound cleanup");
+        }
+        if ((childFst.mode & 0o700) !== 0o700) {
+          try { fs.fchmodSync(childFd, 0o700); } catch {}
+        }
+        emptyOpenDirLinux(childFd, dirFlags);
+        // POSIX rmdir(2) only removes an empty directory; holding childFd open across
+        // the lstat verification and rmdirSync prevents inode reuse between check and removal.
+        const finalChildLst = fs.lstatSync(childPath);
+        if (finalChildLst.isSymbolicLink() || !finalChildLst.isDirectory() || finalChildLst.dev !== childFst.dev || finalChildLst.ino !== childFst.ino) {
+          throw new Error("[browser-env] directory identity changed before rmdir");
+        }
+        fs.rmdirSync(childPath);
+      } finally {
+        try { fs.closeSync(childFd); } catch {}
+      }
+    } else {
+      fs.unlinkSync(childPath);
+    }
+  }
+}
+
+function removeOpenBoundDirLinux(parentFd, targetFd, entryName, targetStat, parentIdentity, { home, platform }) {
+  const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  if (!entryName || entryName === "." || entryName === "..") return false;
+  if (parentIdentity && !verifyDirIdentity(parentIdentity, { home, platform })) return false;
+
+  const targetViaParent = `/proc/self/fd/${parentFd}/${entryName}`;
+  const preLst = fs.lstatSync(targetViaParent);
+  if (preLst.isSymbolicLink() || !preLst.isDirectory() || preLst.dev !== targetStat.dev || preLst.ino !== targetStat.ino) {
+    return false;
+  }
+
+  if ((targetStat.mode & 0o700) !== 0o700) {
+    try { fs.fchmodSync(targetFd, 0o700); } catch {}
+  }
+  emptyOpenDirLinux(targetFd, dirFlags);
+
+  // POSIX rmdir(2) only removes an empty directory; holding targetFd open across
+  // the lstat verification and rmdirSync prevents inode reuse between check and removal.
+  const finalLst = fs.lstatSync(targetViaParent);
+  if (finalLst.isSymbolicLink() || !finalLst.isDirectory() || finalLst.dev !== targetStat.dev || finalLst.ino !== targetStat.ino) {
+    return false;
+  }
+  fs.rmdirSync(targetViaParent);
+  return true;
+}
+
 function removeBoundDirLinux(targetIdentity, parentIdentity, { home, platform }) {
   const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
   const parentPath = parentIdentity ? parentIdentity.realPath : path.dirname(targetIdentity.realPath);
@@ -485,50 +569,7 @@ function removeBoundDirLinux(targetIdentity, parentIdentity, { home, platform })
     if (parentIdentity && !verifyDirIdentity(parentIdentity, { home, platform })) return false;
     if (!verifyDirIdentity(targetIdentity, { home, platform })) return false;
 
-    const emptyOpenDir = (dirFd) => {
-      const dirProc = `/proc/self/fd/${dirFd}`;
-      const entries = fs.readdirSync(dirProc, { withFileTypes: true });
-      for (const entry of entries) {
-        const childPath = `${dirProc}/${entry.name}`;
-        let lst;
-        try {
-          lst = fs.lstatSync(childPath);
-        } catch (err) {
-          if (err?.code === "ENOENT") continue;
-          throw err;
-        }
-        if (lst.isDirectory() && !lst.isSymbolicLink()) {
-          const childFd = fs.openSync(childPath, dirFlags);
-          try {
-            const childFst = fs.fstatSync(childFd);
-            if (!childFst.isDirectory() || childFst.dev !== lst.dev || childFst.ino !== lst.ino) {
-              throw new Error("[browser-env] directory identity changed during bound cleanup");
-            }
-            if ((childFst.mode & 0o700) !== 0o700) {
-              try { fs.fchmodSync(childFd, 0o700); } catch {}
-            }
-            emptyOpenDir(childFd);
-          } finally {
-            try { fs.closeSync(childFd); } catch {}
-          }
-          fs.rmdirSync(childPath);
-        } else {
-          fs.unlinkSync(childPath);
-        }
-      }
-    };
-
-    if ((targetFst.mode & 0o700) !== 0o700) {
-      try { fs.fchmodSync(targetFd, 0o700); } catch {}
-    }
-    emptyOpenDir(targetFd);
-
-    const finalLst = fs.lstatSync(targetViaParent);
-    if (finalLst.isSymbolicLink() || !finalLst.isDirectory() || finalLst.dev !== targetIdentity.dev || finalLst.ino !== targetIdentity.ino) {
-      return false;
-    }
-    fs.rmdirSync(targetViaParent);
-    return true;
+    return removeOpenBoundDirLinux(parentFd, targetFd, baseName, targetFst, parentIdentity, { home, platform });
   } catch {
     return false;
   } finally {
@@ -563,8 +604,9 @@ export function removeBoundDir(targetIdentity, parentIdentity = null, { home, pl
 
 /**
  * Sweep stale `vs-pw-*` directories under a validated `baseIdentity` (skipping live owner PIDs and
- * non-matching identities, and never touching CDP `vs-c-*` dirs). Re-verifies both `baseIdentity` and
- * each target entry's `(dev, ino)` right before deletion.
+ * non-matching identities, and never touching CDP `vs-c-*` dirs). On Linux, opens `baseIdentity` and
+ * each `vs-pw-*` entry directly via `/proc/self/fd/${baseFd}/${name}` with `O_DIRECTORY | O_NOFOLLOW`
+ * so prefix, age, owner, and recursive removal all bind to the same directory entry without following symlinks.
  */
 export function sweepStaleSnapRunDirs(
   baseIdentity,
@@ -572,6 +614,41 @@ export function sweepStaleSnapRunDirs(
 ) {
   let removed = 0;
   if (!verifyDirIdentity(baseIdentity, { home, platform })) return { removed };
+  if (platform === "linux" && process.platform === "linux") {
+    const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+    const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+    let baseFd = null;
+    try {
+      baseFd = fs.openSync(baseIdentity.realPath, dirFlags);
+      const baseFst = fs.fstatSync(baseFd);
+      if (!baseFst.isDirectory() || baseFst.dev !== baseIdentity.dev || baseFst.ino !== baseIdentity.ino) {
+        return { removed };
+      }
+      const baseProc = `/proc/self/fd/${baseFd}`;
+      for (const e of fs.readdirSync(baseProc, { withFileTypes: true })) {
+        if (!e.name.startsWith(SNAP_RUN_PREFIX) || e.isSymbolicLink() || !e.isDirectory()) continue;
+        let entryFd = null;
+        try {
+          entryFd = fs.openSync(`${baseProc}/${e.name}`, dirFlags);
+          const entryStat = fs.fstatSync(entryFd);
+          if (!entryStat.isDirectory()) continue;
+          if (currentUid !== null && entryStat.uid !== currentUid) continue;
+          if (now - entryStat.mtimeMs <= maxAgeMs) continue;
+          if (isStageDirOwnerAlive(`/proc/self/fd/${entryFd}`, { pidAlive })) continue;
+          if (removeOpenBoundDirLinux(baseFd, entryFd, e.name, entryStat, baseIdentity, { home, platform })) {
+            removed++;
+          }
+        } catch {
+          // Entry disappeared, became a symlink (ELOOP/ENOTDIR), or changed concurrently; skip.
+        } finally {
+          if (entryFd !== null) { try { fs.closeSync(entryFd); } catch {} }
+        }
+      }
+    } catch {} finally {
+      if (baseFd !== null) { try { fs.closeSync(baseFd); } catch {} }
+    }
+    return { removed };
+  }
   try {
     for (const e of fs.readdirSync(baseIdentity.realPath, { withFileTypes: true })) {
       if (!e.isDirectory() || e.isSymbolicLink() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;

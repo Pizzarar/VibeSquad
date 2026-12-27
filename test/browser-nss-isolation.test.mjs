@@ -11,9 +11,11 @@ import {
   captureDirIdentity,
   createSnapStageDir,
   isSnapBrowser,
+  isSnapVisibleTmpdir,
   removeBoundDir,
   SNAP_OWNER_PID_FILE,
   snapCommonDir,
+  sweepStaleSnapRunDirs,
 } from "../runner/browser-env.mjs";
 import {
   applySnapSafeTmpdir,
@@ -2176,8 +2178,9 @@ test("H2 (Solid546): crash log reader rejects symlinks outside isoDir, does not 
   // 1. Direct formatBrowserCrashLog rejects symlinked browser.log -> secretFile with 0 leaked content.
   const iso1 = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: isoBase, isSnap: false });
   try {
+    fs.unlinkSync(iso1.logFile);
     fs.symlinkSync(secretFile, iso1.logFile);
-    const out = formatBrowserCrashLog({ logFile: iso1.logFile, isoDir: iso1.isoDir, isoId: iso1.isoId, recentLogs: [] });
+    const out = formatBrowserCrashLog({ logFile: iso1.logFile, isoDir: iso1.isoDir, isoId: iso1.isoId, logFileId: iso1.logFileId, recentLogs: [] });
     assert.equal(out, "", "symlinked browser.log must not be read");
     assert.ok(!out.includes("TOP_SECRET_CREDENTIAL_DO_NOT_LEAK"));
   } finally {
@@ -2187,9 +2190,10 @@ test("H2 (Solid546): crash log reader rejects symlinks outside isoDir, does not 
   // 2. Direct formatBrowserCrashLog rejects a FIFO without blocking and returns empty.
   const iso2 = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: isoBase, isSnap: false });
   try {
+    fs.unlinkSync(iso2.logFile);
     execFileSync("mkfifo", [iso2.logFile]);
     const started = Date.now();
-    const out = formatBrowserCrashLog({ logFile: iso2.logFile, isoDir: iso2.isoDir, isoId: iso2.isoId, recentLogs: [] });
+    const out = formatBrowserCrashLog({ logFile: iso2.logFile, isoDir: iso2.isoDir, isoId: iso2.isoId, logFileId: iso2.logFileId, recentLogs: [] });
     assert.equal(out, "", "FIFO browser.log must return empty without blocking");
     assert.ok(Date.now() - started < 2000, "FIFO read must not block");
   } finally {
@@ -2203,7 +2207,7 @@ test("H2 (Solid546): crash log reader rejects symlinks outside isoDir, does not 
   fs.mkdirSync(iso3.isoDir, { recursive: true });
   fs.writeFileSync(iso3.logFile, "SPOOFED_LOG_CONTENT\n");
   try {
-    const out = formatBrowserCrashLog({ logFile: iso3.logFile, isoDir: iso3.isoDir, isoId: iso3.isoId, recentLogs: [] });
+    const out = formatBrowserCrashLog({ logFile: iso3.logFile, isoDir: iso3.isoDir, isoId: iso3.isoId, logFileId: iso3.logFileId, recentLogs: [] });
     assert.equal(out, "", "swapped isoDir inode must not be read");
   } finally {
     iso3.cleanup();
@@ -2222,8 +2226,14 @@ test("H2 (Solid546): crash log reader rejects symlinks outside isoDir, does not 
         launch: async (opts) => {
           const logFlag = opts.args.find((a) => String(a).startsWith("--log-file="));
           const logFile = logFlag.slice("--log-file=".length);
-          if (opts.args.includes("--symlink-log")) fs.symlinkSync(secretFile, logFile);
-          if (opts.args.includes("--fifo-log")) execFileSync("mkfifo", [logFile]);
+          if (opts.args.includes("--symlink-log")) {
+            fs.unlinkSync(logFile);
+            fs.symlinkSync(secretFile, logFile);
+          }
+          if (opts.args.includes("--fifo-log")) {
+            fs.unlinkSync(logFile);
+            execFileSync("mkfifo", [logFile]);
+          }
           const b = new EventEmitter();
           b.connected = true;
           b.isConnected = () => b.connected;
@@ -2375,4 +2385,322 @@ test("M2 (Solid546): without snapCommon, safe parent TMPDIR populates partial ch
     if (prevTmpdir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = prevTmpdir;
   }
+});
+
+test("H1 (Solid550): sweepStaleSnapRunDirs and captureDirIdentity never follow a vs-pw-* symlink to a sibling", { skip: process.platform !== "linux" }, (t) => {
+  const root = mkTmp("vs-s550-h1-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const siblingDir = path.join(fakeCommon, "important-sibling");
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(path.join(siblingDir, "keep.txt"), "do-not-delete");
+  const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+  fs.utimesSync(siblingDir, old, old);
+
+  // 1. Existing symlink vs-pw-link -> siblingDir: captureDirIdentity returns null and sweep does not delete sibling.
+  const linkEntry = path.join(fakeCommon, "vs-pw-link");
+  fs.symlinkSync(siblingDir, linkEntry);
+  assert.equal(captureDirIdentity(linkEntry, { home: fakeHome, platform: "linux" }), null, "captureDirIdentity must reject symlinks");
+
+  const baseId = captureDirIdentity(fakeCommon, { home: fakeHome, platform: "linux" });
+  assert.ok(baseId);
+  const res1 = sweepStaleSnapRunDirs(baseId, { home: fakeHome, platform: "linux", now: Date.now() });
+  assert.equal(res1.removed, 0);
+  assert.equal(fs.existsSync(path.join(siblingDir, "keep.txt")), true, "sibling dir must remain intact");
+
+  // 2. Race: vs-pw-race is a real directory during readdirSync, then swapped to a symlink -> siblingDir before openSync.
+  const raceEntry = path.join(fakeCommon, "vs-pw-race");
+  fs.mkdirSync(raceEntry, { recursive: true });
+  fs.utimesSync(raceEntry, old, old);
+  const realOpenSync = fs.openSync;
+  let swapped = false;
+  t.mock.method(fs, "openSync", (p, flags, mode) => {
+    if (!swapped && String(p).endsWith("/vs-pw-race")) {
+      swapped = true;
+      fs.rmSync(raceEntry, { recursive: true, force: true });
+      fs.symlinkSync(siblingDir, raceEntry);
+    }
+    return realOpenSync.call(fs, p, flags, mode);
+  });
+
+  const res2 = sweepStaleSnapRunDirs(baseId, { home: fakeHome, platform: "linux", now: Date.now() });
+  assert.equal(swapped, true, "expected sweep to open vs-pw-race directly via /proc/self/fd");
+  assert.equal(res2.removed, 0, "swapped symlink must not be deleted or followed");
+  assert.equal(fs.existsSync(path.join(siblingDir, "keep.txt")), true, "sibling dir must not be deleted after symlink swap");
+  assert.equal(fs.lstatSync(raceEntry).isSymbolicLink(), true, "symlink itself must not be removed");
+});
+
+test("H2 (Solid550): replacing browser.log with a hard link to an outside file returns empty and leaks 0 bytes", { skip: process.platform !== "linux" }, async () => {
+  const root = mkTmp("vs-s550-h2-");
+  const secretFile = path.join(root, "outside-secret.txt");
+  fs.writeFileSync(secretFile, "HARDLINK_SECRET_DO_NOT_LEAK\n");
+
+  const isoBase = path.join(root, "iso-base");
+  fs.mkdirSync(isoBase, { recursive: true });
+
+  // 1. createBrowserIsolation pre-creates browser.log (0600) and captures logFileId.
+  const iso = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: isoBase, isSnap: false });
+  try {
+    assert.ok(iso.logFileId && typeof iso.logFileId.dev === "number" && typeof iso.logFileId.ino === "number");
+    assert.equal(fs.lstatSync(iso.logFile).mode & 0o777, 0o600);
+
+    // Replace browser.log with a brand-new regular file (nlink === 1, different inode) before unlinking original
+    // so the filesystem must allocate a distinct inode.
+    const replacementLog = path.join(iso.isoDir, "other.log");
+    fs.writeFileSync(replacementLog, "DIFFERENT_INODE_CONTENT\n");
+    fs.renameSync(replacementLog, iso.logFile);
+    const outDiffInode = formatBrowserCrashLog({
+      logFile: iso.logFile,
+      isoDir: iso.isoDir,
+      isoId: iso.isoId,
+      logFileId: iso.logFileId,
+      recentLogs: [],
+    });
+    assert.equal(outDiffInode, "", "replaced browser.log with different inode must be rejected");
+
+    // Replace browser.log with a hard link to the outside secret file.
+    fs.unlinkSync(iso.logFile);
+    fs.linkSync(secretFile, iso.logFile);
+
+    const outWithId = formatBrowserCrashLog({
+      logFile: iso.logFile,
+      isoDir: iso.isoDir,
+      isoId: iso.isoId,
+      logFileId: iso.logFileId,
+      recentLogs: [],
+    });
+    assert.equal(outWithId, "", "hard-linked browser.log must return empty");
+    assert.ok(!outWithId.includes("HARDLINK_SECRET_DO_NOT_LEAK"));
+
+    // Even without logFileId, nlink !== 1 rejects hard links.
+    const outNoId = formatBrowserCrashLog({
+      logFile: iso.logFile,
+      isoDir: iso.isoDir,
+      isoId: iso.isoId,
+      recentLogs: [],
+    });
+    assert.equal(outNoId, "", "hard-linked browser.log must be rejected even without logFileId");
+  } finally {
+    iso.cleanup();
+  }
+
+  // 2. End-to-end crash reporting via withDefaultBrowserExecutable leaks 0 bytes from hard-linked browser.log.
+  const prevTmp = process.env.VS_TEST_TMPDIR;
+  process.env.VS_TEST_TMPDIR = isoBase;
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warns.push(a.join(" "));
+  try {
+    let rawBrowser = null;
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          const logFlag = opts.args.find((a) => String(a).startsWith("--log-file="));
+          const logFile = logFlag.slice("--log-file=".length);
+          fs.unlinkSync(logFile);
+          fs.linkSync(secretFile, logFile);
+          const b = new EventEmitter();
+          b.connected = true;
+          b.isConnected = () => b.connected;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.connected = false; b.emit("disconnected"); };
+          rawBrowser = b;
+          return b;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/usr/bin/google-chrome",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+    });
+    await wrapped.chromium.launch({ args: ["--no-sandbox"] });
+    rawBrowser.connected = false;
+    rawBrowser.emit("disconnected");
+    assert.equal(warns.length, 0, `expected 0 leaked bytes from hard-linked browser.log, got ${JSON.stringify(warns)}`);
+  } finally {
+    console.warn = origWarn;
+    if (prevTmp === undefined) delete process.env.VS_TEST_TMPDIR;
+    else process.env.VS_TEST_TMPDIR = prevTmp;
+  }
+});
+
+test("M1 (Solid550): removeBoundDir keeps target/child FDs open across rmdirSync and skips mismatched inode", { skip: process.platform !== "linux" }, (t) => {
+  // 1. Nested subdirectory replaced with a different empty directory right before rmdirSync must NOT be deleted,
+  //    and childFd must still be open when rmdirSync is reached.
+  const root = mkTmp("vs-s550-m1-");
+  const parent = path.join(root, "parent");
+  const target = path.join(parent, "vs-b-m1");
+  const sub = path.join(target, "nested-sub");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, "f.txt"), "x");
+
+  const parentId = captureDirIdentity(parent);
+  const targetId = captureDirIdentity(target);
+  const movedSub = path.join(root, "moved-sub");
+
+  const openFds = new Set();
+  const realOpenSync = fs.openSync;
+  const realCloseSync = fs.closeSync;
+  const realUnlinkSync = fs.unlinkSync;
+  const realRmdirSync = fs.rmdirSync;
+  let childFdSeen = null;
+  let subReplaced = false;
+  let rmdirCalledOnSub = false;
+
+  t.mock.method(fs, "openSync", (p, flags, mode) => {
+    const fd = realOpenSync.call(fs, p, flags, mode);
+    openFds.add(fd);
+    if (String(p).endsWith("/nested-sub")) childFdSeen = fd;
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd) => {
+    openFds.delete(fd);
+    return realCloseSync.call(fs, fd);
+  });
+  t.mock.method(fs, "unlinkSync", (p) => {
+    const res = realUnlinkSync.call(fs, p);
+    if (!subReplaced && String(p).endsWith("/f.txt")) {
+      subReplaced = true;
+      // Swap nested-sub to a brand-new empty directory right after it was emptied, before rmdirSync.
+      fs.renameSync(sub, movedSub);
+      fs.mkdirSync(sub);
+    }
+    return res;
+  });
+  t.mock.method(fs, "rmdirSync", (p) => {
+    if (String(p).endsWith("/nested-sub")) rmdirCalledOnSub = true;
+    return realRmdirSync.call(fs, p);
+  });
+
+  assert.equal(removeBoundDir(targetId, parentId), false, "mismatched nested subdir inode must abort removal");
+  assert.equal(subReplaced, true);
+  assert.notEqual(childFdSeen, null);
+  assert.equal(rmdirCalledOnSub, false, "rmdirSync must not be called on replaced nested subdir");
+  assert.equal(fs.existsSync(sub), true, "replacement empty nested subdir must remain intact");
+
+  // 2. Normal removal keeps both childFd and targetFd open until after their respective rmdirSync calls.
+  const root2 = mkTmp("vs-s550-m1-ok-");
+  const parent2 = path.join(root2, "parent");
+  const target2 = path.join(parent2, "vs-b-m1-ok");
+  const sub2 = path.join(target2, "sub2");
+  fs.mkdirSync(sub2, { recursive: true });
+  const parentId2 = captureDirIdentity(parent2);
+  const targetId2 = captureDirIdentity(target2);
+
+  const openFds2 = new Set();
+  let sub2Fd = null;
+  let target2Fd = null;
+  let sub2OpenAtRmdir = false;
+  let target2OpenAtRmdir = false;
+
+  t.mock.method(fs, "openSync", (p, flags, mode) => {
+    const fd = realOpenSync.call(fs, p, flags, mode);
+    openFds2.add(fd);
+    if (String(p).startsWith("/proc/self/fd/") && String(p).endsWith("/sub2")) sub2Fd = fd;
+    if (String(p).startsWith("/proc/self/fd/") && String(p).endsWith("/vs-b-m1-ok")) target2Fd = fd;
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd) => {
+    openFds2.delete(fd);
+    return realCloseSync.call(fs, fd);
+  });
+  t.mock.method(fs, "rmdirSync", (p) => {
+    if (String(p).endsWith("/sub2")) sub2OpenAtRmdir = openFds2.has(sub2Fd);
+    if (String(p).endsWith("/vs-b-m1-ok")) target2OpenAtRmdir = openFds2.has(target2Fd);
+    return realRmdirSync.call(fs, p);
+  });
+
+  assert.equal(removeBoundDir(targetId2, parentId2), true);
+  assert.equal(sub2OpenAtRmdir, true, "childFd must remain open across nested rmdirSync");
+  assert.equal(target2OpenAtRmdir, true, "targetFd must remain open across top-level rmdirSync");
+  assert.equal(fs.existsSync(target2), false);
+});
+
+test("M2 (Solid550): env.TMPDIR pointing to a replaced cachedSnapRunDir invalidates cache and allocates a fresh dir", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s550-m2-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+
+  // 1. Prime cachedSnapRunDir via applySnapSafeTmpdir (which sets targetEnv.TMPDIR to the cached run dir).
+  const targetEnv = { TMPDIR: hiddenCache };
+  const cachedDir = applySnapSafeTmpdir("/snap/bin/chromium", {
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: hiddenCache },
+    targetEnv,
+    readHead: () => "",
+  });
+  assert.ok(cachedDir && cachedDir.startsWith(fs.realpathSync(fakeCommon) + path.sep));
+  assert.equal(targetEnv.TMPDIR, cachedDir);
+
+  // 2. Replace cachedDir at the exact same pathname with a brand-new directory (different inode).
+  const movedCached = path.join(root, "moved-cached");
+  fs.renameSync(cachedDir, movedCached);
+  fs.mkdirSync(cachedDir);
+
+  // 3. createBrowserIsolation with env.TMPDIR still naming cachedDir must NOT reuse the replaced directory.
+  const iso = createBrowserIsolation({
+    exe: "/snap/bin/chromium",
+    isSnap: true,
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: cachedDir },
+    readHead: () => "",
+  });
+  assert.ok(iso);
+  try {
+    const allocatedRunDir = path.dirname(iso.isoDir);
+    assert.notEqual(allocatedRunDir, cachedDir, "replaced cachedSnapRunDir named by env.TMPDIR must not be reused");
+    assert.ok(fs.realpathSync(allocatedRunDir).startsWith(fs.realpathSync(fakeCommon) + path.sep));
+    assert.deepEqual(fs.readdirSync(cachedDir), [], "replaced directory must not receive new browser isolation files");
+  } finally {
+    iso.cleanup();
+  }
+});
+
+test("M3 (Solid550): isSnapVisibleTmpdir rejects nonexistent TMPDIR and classifies /tmp/..foo as inside /tmp", { skip: process.platform !== "linux" }, () => {
+  const root = mkTmp("vs-s550-m3-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const existingVisible = path.join(fakeHome, "visible-tmp");
+  const nonexistentVisible = path.join(fakeHome, "does-not-exist-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(existingVisible, { recursive: true });
+
+  // 1. Existing visible dir is accepted; nonexistent dir is rejected.
+  assert.equal(isSnapVisibleTmpdir(existingVisible, { home: fakeHome, platform: "linux" }), true);
+  assert.equal(isSnapVisibleTmpdir(nonexistentVisible, { home: fakeHome, platform: "linux" }), false);
+
+  // 2. /tmp/..foo is classified as inside /tmp (not outside /tmp).
+  assert.equal(isSnapVisibleTmpdir("/tmp/..foo", { home: fakeHome, platform: "linux" }), false);
+  assert.equal(
+    snapSafeTmpdir({
+      exe: "/snap/bin/chromium",
+      snap: true,
+      tmpdir: "/tmp/..foo",
+      home: fakeHome,
+      platform: "linux",
+      snapCommon: fakeCommon,
+    }),
+    fs.realpathSync(fakeCommon),
+    "/tmp/..foo must be redirected as a /tmp descendant",
+  );
+  assert.equal(
+    snapSafeTmpdir({
+      exe: "/snap/bin/chromium",
+      snap: true,
+      tmpdir: "/tmpfoo",
+      home: fakeHome,
+      platform: "linux",
+      snapCommon: fakeCommon,
+    }),
+    null,
+    "/tmpfoo is not under /tmp",
+  );
 });
