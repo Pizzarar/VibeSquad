@@ -4571,6 +4571,8 @@ function assertSafeLaunchArg(a) {
 export const RESTART_STARTED_LINE = "restart-runtime started";
 /** Machine-readable guard outcome line emitted by scripts/restart-runtime.mjs after its pre-stop guard phase (mirrors GUARD_OUTCOME_PREFIX). */
 export const RESTART_GUARD_PREFIX = "restart-runtime guard: ";
+/** Machine-readable lock-wait marker emitted by scripts/restart-runtime.mjs when waiting on sync.lock (mirrors LOCK_WAIT_PREFIX, idea-4011). */
+export const RESTART_LOCK_WAIT_PREFIX = "restart-runtime lock-wait: ";
 
 function parseRestartGuardOutcome(text) {
   for (const line of String(text ?? "").split(/\r?\n/)) {
@@ -4606,8 +4608,9 @@ export function writeRestartLaunchFailure(vsHome, error, extra = {}) {
  * - `"exited"`: pid exited without writing RESTART_STARTED_LINE
  * - `"unconfirmed"`: pid is still alive after timeoutMs and never wrote RESTART_STARTED_LINE
  */
-export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+export async function confirmRestartStarted(logFile, pid, { timeoutMs, lockWaitMs, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
   const effectiveTimeoutMs = timeoutMs ?? (waitForGuard ? 30000 : 10000);
+  const effectiveLockWaitMs = lockWaitMs ?? (waitForGuard ? 35000 : 0);
   const readLog = () => { try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; } };
   const check = (text) => {
     const guard = parseRestartGuardOutcome(text);
@@ -4619,6 +4622,7 @@ export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGu
     return null;
   };
   const end = now() + effectiveTimeoutMs;
+  const maxEnd = end + Math.max(0, effectiveLockWaitMs);
   for (;;) {
     const text = readLog();
     const res = check(text);
@@ -4629,7 +4633,8 @@ export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGu
       if (afterRes) return afterRes;
       return waitForGuard && after.includes(RESTART_STARTED_LINE) ? "exited_before_guard" : "exited";
     }
-    if (now() >= end) {
+    const deadline = waitForGuard && text.includes(RESTART_LOCK_WAIT_PREFIX) ? maxEnd : end;
+    if (now() >= deadline) {
       return waitForGuard && text.includes(RESTART_STARTED_LINE) ? "guard_pending" : "unconfirmed";
     }
     await sleep(250);
@@ -4876,7 +4881,8 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
     }
     if (st === "exited") throw launchFail(`restart script pid ${pid} exited without starting (it never wrote "${RESTART_STARTED_LINE}" to the log)`);
     if (st === "guard_pending") {
-      process.stdout.write(`vs restart: pid ${pid} started, but its pre-stop guard outcome has not been logged yet (still probing); check the log/result below.\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      const ref = requestId ?? `pid ${pid}`;
+      process.stdout.write(`vs restart: still pending: ${ref}, check vs restart status (pid ${pid} started, pre-stop guard outcome has not been logged yet).\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
       return 0;
     }
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);

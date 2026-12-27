@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 
-import { restartRuntime, GUARD_OUTCOME_PREFIX } from "../scripts/restart-runtime.mjs";
+import { restartRuntime, GUARD_OUTCOME_PREFIX, LOCK_WAIT_PREFIX, STARTED_LINE, PROGRESS_FILE } from "../scripts/restart-runtime.mjs";
+import { commandRestart, confirmRestartStarted, RESTART_LOCK_WAIT_PREFIX } from "../cli/vs.mjs";
 import {
   abortRestartRequest,
   createRestartRequest,
@@ -1482,4 +1483,162 @@ test("idea-4011 (b): sync.lock failure after missed health probe stays server-on
   } finally {
     await stop();
   }
+});
+
+// idea-4011 (c): when another process holds sync.lock ~12s after missed /health probes, helper logs lock-wait and CLI
+// extends its wait past 30s to receive the real guard outcome; if even the extended wait expires, CLI reports "still pending".
+test("idea-4011 (c): helper emits lock-wait on contended sync.lock and CLI extends wait past 30s with fake lock holder", async () => {
+  assert.equal(RESTART_LOCK_WAIT_PREFIX, LOCK_WAIT_PREFIX);
+
+  // 1. Helper emits lock-wait (waiting + acquired) and waiting-sync-lock progress when sync.lock exists.
+  const logLines = [];
+  const { w, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+  });
+  try {
+    const lockFile = path.join(w.runtimeDir, "sync.lock");
+    // Fake lock holder creates sync.lock before restartRuntime reaches runUnderSyncLock.
+    writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startedAt: w.nowMs, token: "fake-holder" }));
+
+    const res = await restartRuntime(
+      {
+        home: w.home,
+        outDir: w.outDir,
+        configDir: w.configDir,
+        runtimeDir: w.runtimeDir,
+        port: w.serverPort,
+        expectedCommit: TARGET_SHA,
+        serverOnly: true,
+        wait: false,
+        stopTimeoutSec: 5,
+        bootTimeoutSec: 5,
+      },
+      {
+        platform: "linux",
+        serverStopMode: "graceful",
+        now: () => w.nowMs,
+        sleep: async (ms) => { w.nowMs += ms; },
+        pidAlive: (pid) => w.alive.has(pid),
+        procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: w.outDir } : null),
+        procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
+        listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
+        httpCall: async (url, reqOpts) => {
+          if (url.includes(`:${w.runnerPort}/health`)) {
+            w.healthAttempts += 1;
+            if (Number.isFinite(reqOpts?.timeoutMs)) w.nowMs += reqOpts.timeoutMs;
+            const err = new Error("request timed out");
+            err.code = "ETIMEDOUT";
+            throw err;
+          }
+          return { status: 200, body: { ok: true } };
+        },
+        termGracefully: (pid) => { w.termCalls.push(pid); },
+        killHard: (pid) => { w.killCalls.push(pid); },
+        spawnDetached: () => 9999,
+        runnerRestartNeeded: () => ({ needed: false, failClosed: false, reason: "no runner files changed", changed: [], closureSize: 12 }),
+        withSyncLock: async (_dir, fn) => {
+          const prog = JSON.parse(readFileSync(path.join(w.outDir, PROGRESS_FILE), "utf8"));
+          assert.equal(prog.phase, "waiting-sync-lock", "progress should show waiting-sync-lock while contended");
+          // Fake lock holder holds sync.lock for ~12s on the fake clock.
+          w.nowMs += 12_000;
+          rmSync(lockFile, { force: true });
+          return fn();
+        },
+        runVs: () => ({ ok: true, out: "" }),
+      },
+      { ...process.env, VIBESQUAD_HOME: w.outDir, VIBESQUAD_RUNTIME_DIR: w.runtimeDir },
+      (line) => logLines.push(line),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "server-only");
+    assert.equal(w.termCalls.length, 0);
+    assert.ok(logLines.some((l) => l.includes(LOCK_WAIT_PREFIX) && l.includes('"state":"waiting"')), "must log lock-wait waiting");
+    assert.ok(logLines.some((l) => l.includes(LOCK_WAIT_PREFIX) && l.includes('"state":"acquired"')), "must log lock-wait acquired");
+    const guardLine = logLines.find((l) => l.includes(GUARD_OUTCOME_PREFIX));
+    assert.ok(guardLine, "guard outcome line must be emitted");
+
+    // 2. CLI confirmRestartStarted extends past 30s when lock-wait is logged and receives the real guard outcome at 32s.
+    const logDir = tmp("vs-4011-cli-log-");
+    const logFile = path.join(logDir, "restart.log");
+    writeFileSync(logFile, `[t0] ${STARTED_LINE} (pid 42)\n`);
+    let t = 0;
+    const outcome = await confirmRestartStarted(logFile, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+        if (t === 16_000) {
+          writeFileSync(logFile, `[t16] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"waiting"}\n`, { flag: "a" });
+        }
+        if (t === 28_000) {
+          writeFileSync(logFile, `[t28] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"acquired"}\n`, { flag: "a" });
+        }
+        if (t === 32_000) {
+          writeFileSync(logFile, `${guardLine}\n`, { flag: "a" });
+        }
+      },
+    });
+    assert.equal(t, 32_000, "CLI must keep waiting past 30s while lock-wait is present and finish at 32s");
+    assert.equal(typeof outcome, "object");
+    assert.equal(outcome.status, "refused");
+    assert.equal(outcome.reason, "runner-health-timeout");
+
+    // 3. Same timeline without lock-wait still times out at 30s with guard_pending (no regression).
+    const logFileNoLock = path.join(logDir, "restart-nolock.log");
+    writeFileSync(logFileNoLock, `[t0] ${STARTED_LINE} (pid 42)\n`);
+    let t2 = 0;
+    const outcomeNoLock = await confirmRestartStarted(logFileNoLock, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t2,
+      sleep: async (ms) => {
+        t2 += ms;
+        if (t2 === 32_000) writeFileSync(logFileNoLock, `${guardLine}\n`, { flag: "a" });
+      },
+    });
+    assert.equal(t2, 30_000);
+    assert.equal(outcomeNoLock, "guard_pending");
+
+    // 4. Extended wait is bounded (30s + 35s = 65s): if lock is still held past 65s, returns guard_pending (never hangs / never reports started).
+    const logFileLong = path.join(logDir, "restart-long.log");
+    writeFileSync(logFileLong, `[t0] ${STARTED_LINE} (pid 42)\n[t16] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"waiting"}\n`);
+    let t3 = 0;
+    const outcomeLong = await confirmRestartStarted(logFileLong, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t3,
+      sleep: async (ms) => { t3 += ms; },
+    });
+    assert.equal(t3, 65_000);
+    assert.equal(outcomeLong, "guard_pending");
+  } finally {
+    await stop();
+  }
+
+  // 5. CLI commandRestart reports "still pending: <requestId>, check vs restart status" (never failure, never "restart launched").
+  const home = tmp("vs-4011-cli-home-");
+  const out = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let rc;
+  try {
+    rc = await commandRestart(
+      { requestId: "rr-4011" },
+      {
+        env: { VIBESQUAD_HOME: home },
+        teams: TEAMS,
+        hasOwnerProof: () => true,
+        spawnFn: () => 7777,
+        confirmStart: async () => "guard_pending",
+      },
+    );
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const stdout = out.join("");
+  assert.equal(rc, 0);
+  assert.match(stdout, /still pending: rr-4011, check vs restart status/);
+  assert.doesNotMatch(stdout, /restart launched/);
 });

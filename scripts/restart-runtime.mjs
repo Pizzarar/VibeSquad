@@ -772,6 +772,8 @@ export const HEALTH_TIMEOUTS_MS = [3000, 5000, 5000];
 export const STARTED_LINE = 'restart-runtime started';
 /** Machine-readable guard outcome line emitted after the pre-stop guard phase (cli/vs.mjs RESTART_GUARD_PREFIX mirrors it, S4 M1). */
 export const GUARD_OUTCOME_PREFIX = 'restart-runtime guard: ';
+/** Machine-readable lock-wait marker emitted when waiting on sync.lock (cli/vs.mjs RESTART_LOCK_WAIT_PREFIX mirrors it, idea-4011). */
+export const LOCK_WAIT_PREFIX = 'restart-runtime lock-wait: ';
 const HEALTH_BACKOFF_MS = [1000, 2000];
 /** idea-375: how long a restart whose waited-on runner vanished polls runner.json for a supervisor-started replacement. */
 export const REPLACEMENT_WAIT_MS = 10000;
@@ -1679,9 +1681,22 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
       const runUnderSyncLock = async (fn) => {
         if (!stampDir) throw new Error('no runtime dir for sync.lock');
-        if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, fn);
+        const lockBase = path.join(stampDir, 'sync');
+        const sawContended = existsSync(`${lockBase}.lock`);
+        if (sawContended) {
+          log(`[${new Date(d.now()).toISOString()}] ${LOCK_WAIT_PREFIX}${JSON.stringify({ lock: 'sync.lock', state: 'waiting', timeoutMs: opts.syncLockTimeoutMs ?? 30_000 })}`);
+          progress('waiting-sync-lock');
+        }
+        const wrapped = async () => {
+          if (sawContended) {
+            log(`[${new Date(d.now()).toISOString()}] ${LOCK_WAIT_PREFIX}${JSON.stringify({ lock: 'sync.lock', state: 'acquired' })}`);
+            progress('starting');
+          }
+          return fn();
+        };
+        if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, wrapped);
         const { withFileLock } = await loadFileLock();
-        return withFileLock(path.join(stampDir, 'sync'), fn, { timeoutMs: opts.syncLockTimeoutMs ?? 30_000, staleMs: Infinity });
+        return withFileLock(lockBase, wrapped, { timeoutMs: opts.syncLockTimeoutMs ?? 30_000, staleMs: Infinity });
       };
       let serverOnlyCommitted = false;
       const SERVER_ONLY_FATAL = new Set(['abort', 'server not healthy', 'server did not stop', 'runner changed during server-only restart']);
