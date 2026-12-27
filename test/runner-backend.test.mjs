@@ -545,7 +545,7 @@ const rev = (seq, type, o) => ({ seq, ts: 1000 + seq, type, ...o });
 const rsum = (e) => e.map((x) => `${x.item.type}:${x.item.text ?? ''}`);
 
 for (const [label, input, expected] of [
-  ['owner takes precedence', { owner: true, senderId: 'rn-lane', origin: 'relay' }, 'owner'],
+  ['sender mark overrides owner flag', { owner: true, senderId: 'rn-lane', origin: 'relay' }, 'rn-lane'],
   ['sender takes precedence over origin', { owner: false, senderId: 'rn-lane', origin: 'relay' }, 'rn-lane'],
   ['background wake', { origin: 'bg-wake' }, 'bg-wake'],
   ['unstamped input', {}, 'owner'],

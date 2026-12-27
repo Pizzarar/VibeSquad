@@ -21,7 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { inputSender, isRetiredLeadNudgeText } from '../server/input-provenance.mjs';
+import { inputSender, isOwnerInputRow, isRetiredLeadNudgeRow } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
@@ -1869,7 +1869,7 @@ export class Runner {
     const turns = [];
     for (const e of events) {
       if (e.type === 'input' && typeof e.text === 'string') {
-        if (!dropped.has(e.seq) && !isRetiredLeadNudgeText(e.text)) {
+        if (!dropped.has(e.seq) && !isRetiredLeadNudgeRow(e)) {
           const sender = inputSender(e);
           const isSys = sender === 'server' || sender === 'resume';
           const isAgent = !isSys && sender !== 'owner';
@@ -2650,7 +2650,7 @@ export class Runner {
     const c = f?.created;
     if (c?.type !== 'created' || !this.adapters[c.provider]) return null;
     if (f.lastState !== 'queued' || f.archived) return null;
-    const inputs = f.pending;
+    const inputs = f.pending.filter((e) => !isRetiredLeadNudgeRow(e));
     if (!inputs.length) return null;
     const meta = Runner._metaCopy(f);
     if (isRetiredMeta(meta)) return null; // retirePredecessors / confirmTakeover only relabel the role (never archive): a former-lead stays dead
@@ -2662,7 +2662,7 @@ export class Runner {
     return {
       spec: { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, ...(resumable ? { resume: sessionId } : {}) },
       text: inputs.map((e) => e.text).join('\n\n'),
-      owner: inputs.some((e) => e.owner === true),
+      owner: inputs.some((e) => isOwnerInputRow({ ...e, type: 'input' })),
       ts: inputs[0].ts ?? 0,
       supersededBy,
     };
@@ -2676,13 +2676,14 @@ export class Runner {
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
     const items = Array.isArray(inputs)
-      ? inputs.map((e) => ({
+      ? inputs.filter((e) => !isRetiredLeadNudgeRow(e)).map((e) => ({
           text: e.text,
           seq: e.seq,
           own: e.own === true,
           ...(e.resume === true ? { resume: true } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
           ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
+          ...(typeof e.origin === 'string' && e.origin ? { origin: e.origin } : {}),
         }))
       : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
@@ -2723,16 +2724,19 @@ export class Runner {
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
+    const active = own.filter((p) => !isRetiredLeadNudgeRow(p));
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
+    const upTo = Math.max(...own.map((p) => p.seq));
+    if (!active.length) return { items: [], upTo, owner: false, deliverable: false };
     return {
-      items: own.map((p) => ({
+      items: active.map((p) => ({
         text: formatInputForModel(p.text, { serverPing: p.serverPing === true, senderId: p.senderId }),
         seq: p.seq,
         own: true,
       })),
-      upTo: Math.max(...own.map((p) => p.seq)),
-      owner: own.some((p) => p.owner === true && p.serverPing !== true),
+      upTo,
+      owner: active.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
     };
   }

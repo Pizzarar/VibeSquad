@@ -1,6 +1,5 @@
-export const RETIRED_LEAD_NUDGE_RE: RegExp;
+export const RETIRED_LEAD_NUDGE_PREFIXES: readonly string[];
 export function isRetiredLeadNudgeText(text: unknown): boolean;
-export function isKnownAutoServerText(text: unknown): boolean;
 export function inputSender(row: {
   owner?: boolean;
   senderId?: string;
@@ -10,3 +9,4 @@ export function inputSender(row: {
   text?: string;
 } | null | undefined): string;
 export function isOwnerInputRow(row: unknown): boolean;
+export function isRetiredLeadNudgeRow(row: unknown): boolean;
