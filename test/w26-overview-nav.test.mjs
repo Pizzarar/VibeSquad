@@ -364,13 +364,19 @@ test("w26-overview-nav item 2: reload with overview open clears vsOverview so st
     await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
     assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), true);
 
-    await page.reload();
+    await page.reload({ waitUntil: "load" });
     await page.locator("#station-tab-timeline").waitFor();
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached", timeout: 10_000 });
+    await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector("#station-tab-timeline")?.getAttribute("aria-selected") === "true"
+      || document.querySelector("#station-tab-timeline")?.getAttribute("aria-pressed") === "true"
+      || document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-timeline", null, { timeout: 10_000 });
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "overview starts closed after reload");
     assert.equal(await page.evaluate(() => Boolean(history.state?.vsOverview)), false, "stale vsOverview flag cleared on load");
 
     await page.locator("#station-tab-usage").click();
-    await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"));
+    await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"), null, { timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage", null, { timeout: 10_000 });
     await page.goBack();
     await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
     await page.waitForTimeout(150);

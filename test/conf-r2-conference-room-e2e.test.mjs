@@ -74,7 +74,7 @@ async function relayFixture({ docs = false } = {}) {
 
 for (const phone of [false, true]) {
   const device = phone ? "phone 390×844" : "desktop 1280×800";
-  test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 120_000 }, async () => {
+  test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 60_000 }, async () => {
     assert.equal(lineup.length, 3);
     const fixture = await relayFixture();
     const context = await browser.newContext({
@@ -89,7 +89,7 @@ for (const phone of [false, true]) {
       }, theme);
       const page = await context.newPage();
       await page.clock.install({ time: Date.now() });
-      page.setDefaultTimeout(15_000);
+      page.setDefaultTimeout(8000);
       const errors = [];
       const graduatePosts = [];
       const rejectedPitch = Promise.withResolvers();
