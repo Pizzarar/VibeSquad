@@ -174,7 +174,7 @@ describe("H2 restart-host: the gate", () => {
       assert.equal(g.status, 200, `${who} GET ${g.body}`);
       const p = await call({ url: URL_, method: "POST", body: {}, ...opts });
       assert.equal(p.status, 200, `${who} POST ${p.body}`);
-      const d = await call({ url: URL_, method: "DELETE", ...opts });
+      const d = await call({ url: URL_, method: "DELETE", body: { id: p.json.request.id }, ...opts });
       assert.equal(d.status, 200, `${who} DELETE ${d.body}`);
     }
   });
@@ -224,15 +224,47 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     assert.deepEqual(again.json.request.tips, [SHORT_HEAD]);
     assert.equal((await owner("POST", { mode: "window" })).status, 409);
 
-    const d = await owner("DELETE");
+    const d = await owner("DELETE", { id: req.id });
     assert.equal(d.status, 200, d.body);
     assert.equal(d.json.request.state, "aborted");
     assert.match(d.json.request.abortReason, /aborted by owner: phone cockpit cancel/);
     assert.equal(rr.readRestartRequest().state, "aborted");
 
-    const d2 = await owner("DELETE");
+    const d2 = await owner("DELETE", { id: req.id });
     assert.equal(d2.status, 409, "nothing left to abort");
     assert.match(d2.json.error, /no open restart request/);
+  });
+
+  test("idea-4011 H2: DELETE requires matching request id (400 if missing, 409 if stale)", async () => {
+    resetRequests();
+    const pA = await owner("POST", {});
+    const reqA = pA.json.request;
+    // Missing id is rejected and leaves A open
+    const noId = await owner("DELETE");
+    assert.equal(noId.status, 400, noId.body);
+    assert.match(noId.json.error, /requires request id/);
+    assert.equal(rr.readRestartRequest().id, reqA.id);
+    assert.equal(rr.readRestartRequest().state, "requested");
+    // Cancel A, create B, then send stale DELETE for A -> 409 and B stays open
+    const cancelA = await call({ url: `${URL_}?id=${encodeURIComponent(reqA.id)}`, method: "DELETE", headers: bearer(ownerTok) });
+    assert.equal(cancelA.status, 200, cancelA.body);
+    const pB = await owner("POST", {});
+    const reqB = pB.json.request;
+    assert.notEqual(reqB.id, reqA.id);
+    const staleBody = await owner("DELETE", { id: reqA.id });
+    assert.equal(staleBody.status, 409, staleBody.body);
+    assert.match(staleBody.json.error, /that restart already ended/);
+    assert.equal(rr.readRestartRequest().id, reqB.id);
+    assert.equal(rr.readRestartRequest().state, "requested");
+    const staleQuery = await call({ url: `${URL_}?id=${encodeURIComponent(reqA.id)}`, method: "DELETE", headers: bearer(ownerTok) });
+    assert.equal(staleQuery.status, 409, staleQuery.body);
+    assert.match(staleQuery.json.error, /that restart already ended/);
+    assert.equal(rr.readRestartRequest().id, reqB.id);
+    assert.equal(rr.readRestartRequest().state, "requested");
+    // Matching id aborts B
+    const cancelB = await owner("DELETE", { id: reqB.id });
+    assert.equal(cancelB.status, 200, cancelB.body);
+    assert.equal(rr.readRestartRequest().state, "aborted");
   });
 
   test("POST mode=window queues for the next window with a reason; urgent with a reason promotes it", async () => {
@@ -268,7 +300,7 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     doc.current.state = "firing";
     doc.current.firedAt = new Date().toISOString();
     writeFileSync(reqFile(), JSON.stringify(doc));
-    const d = await owner("DELETE");
+    const d = await owner("DELETE", { id: p.json.request.id });
     assert.equal(d.status, 409, d.body);
     assert.match(d.json.error, /cannot be called back/);
     assert.equal(rr.readRestartRequest().id, p.json.request.id);

@@ -405,6 +405,8 @@ export function matchRestartResult(results, req, { now = Date.now(), slackMs = 6
     const exact = eligible.find((r) => typeof r.requestId === "string" && r.requestId === reqId);
     if (exact) return exact;
   }
+  // Pending (exit 75) launches resolve only on a result explicitly tagged with this request id (or abort/timeout).
+  if (req.launch?.pending) return null;
   const fired = Date.parse(req.firedAt ?? "") || now;
   // Allow clock granularity around the fire, bounded by drain start. A parent can finish in the same millisecond its successor starts.
   const floor = Math.max(fired - slackMs, Date.parse(req.requestedAt ?? req.createdAt ?? "") || 0);
@@ -427,6 +429,7 @@ export function matchesProgressForRequest(progress, req, { slackMs = 60_000 } = 
   if (typeof progress.requestId === "string" && progress.requestId) {
     return typeof req.id === "string" && progress.requestId === req.id;
   }
+  if (req.launch?.pending) return false;
   const fired = Date.parse(req.firedAt);
   const floor = req.afterId ? fired : fired - slackMs;
   return (Date.parse(progress.startedAt ?? "") || 0) >= floor;
@@ -944,6 +947,7 @@ export function handleDrainAdmission(adm, { onAccepted, onDeferred, onGateExpire
 export async function admitRunnerDrain({
   attempt,
   rediscover = null,
+  shouldContinue = null,
   sleep = defaultSleep,
   now = () => Date.now(),
   timeoutMs = DRAIN_ADMIT_TIMEOUT_MS,
@@ -967,6 +971,9 @@ export async function admitRunnerDrain({
   let lastError = "";
 
   for (;;) {
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil };
+    }
     attempts += 1;
     let status = null;
     let body = null;
@@ -1046,7 +1053,13 @@ export async function admitRunnerDrain({
         attempts,
       };
     }
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil: effectiveUntil };
+    }
     await sleep(Math.min(stepMs, left));
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil: effectiveUntil };
+    }
     if (rediscover) {
       try { await rediscover(); } catch { /* rediscovery failure retries until deadline */ }
     }

@@ -205,9 +205,15 @@ test("(1) POST/DELETE /drain/request: admin only (agent 403, no auth 401), valid
     assert.equal(mine.body.drain, null);
     assert.equal((await call(admin, "GET", "/health")).body.drain, null);
     assert.ok(!existsSync(drainFile));
-    // DELETE without an id: whatever request drain is held (a restarted VS server does not know the id it set)
+    // DELETE without an id (or id:null): only clears an id-less legacy drain, never a request-scoped drain (idea-4011 M1)
     await call(admin, "POST", "/drain/request", { id: "rr-3", ttlMs: 60_000 });
-    assert.equal((await call(admin, "DELETE", "/drain/request", {})).body.cleared, true);
+    assert.equal((await call(admin, "DELETE", "/drain/request", {})).body.cleared, false, "empty DELETE never clears rr-3");
+    assert.equal((await call(admin, "DELETE", "/drain/request", { id: null })).body.cleared, false, "id:null never clears rr-3");
+    assert.equal((await call(admin, "GET", "/health")).body.drain.request.id, "rr-3");
+    assert.equal((await call(admin, "DELETE", "/drain/request", { id: "rr-3" })).body.cleared, true, "matching id clears rr-3");
+    h.runner._reqDrain = { id: "", tip: "", since: Date.now(), until: Date.now() + 60_000, reason: "legacy" };
+    assert.equal((await call(admin, "DELETE", "/drain/request", { id: null })).body.cleared, true, "id:null clears an id-less legacy drain");
+    assert.equal(h.runner.drainState(), null);
   } finally { await close(srv); h.runner.shutdown(); }
 });
 
@@ -352,19 +358,19 @@ test("(1) requestHoldsDrain: open yes; firing only until launch and never past t
 test("(1) loop: a server restarted mid-request clears a drain an earlier process set (once), even with nothing open", async () => {
   const home = tmp();
   const w = loopWorld(home);
-  openRequest(home);
+  const req = openRequest(home);
   rr.abortRestartRequest(home, { reason: "aborted while the server was down", now: T0 });
   const fresh = w.loop(); // a new server process: it never set the drain itself
   await fresh.tick();
-  assert.deepEqual(w.clears, [null], "DELETE without an id: whatever request drain the runner holds");
+  assert.deepEqual(w.clears, [req.id], "DELETE scoped to the terminal current request id, never null");
   await fresh.tick();
-  assert.deepEqual(w.clears, [null]);
+  assert.deepEqual(w.clears, [req.id]);
   const empty = tmp();
   const w2 = loopWorld(empty);
   const l2 = w2.loop();
   await l2.tick();
   await l2.tick();
-  assert.deepEqual(w2.clears, [null], "no request file at all: one clear at start, then quiet");
+  assert.deepEqual(w2.clears, [null], "no request file at all: one legacy-only clear at start, then quiet");
 });
 
 test("(1) loop: an unreadable request file releases the drain (background allowed), steps nothing, logs why", async () => {

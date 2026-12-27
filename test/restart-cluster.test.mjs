@@ -344,12 +344,18 @@ test('idea-653: vs restart status shows the firing script\'s phase, wait deadlin
 
 // ---- idea-673: vs restart extend; abort reaches a waiting script; the drain hook stops lagging an abort ----
 const OWNER = { hasOwnerProof: () => true, teams: [{ id: 'vibesquad', name: 'VibeSquad', hub: 'vibesquad', lanes: [{ id: 'vibesquad' }] }] };
-async function vsRestart(home, args, opts = {}) {
+async function vsRestartRc(home, args, opts = {}) {
   const { commandRestartRequest } = await import('../cli/vs.mjs');
   const out = [];
   const orig = process.stdout.write.bind(process.stdout);
   process.stdout.write = (c) => { out.push(String(c)); return true; };
-  try { await commandRestartRequest({ _: args, ...(opts.flags ?? {}) }, { env: { VIBESQUAD_HOME: home }, ...OWNER, now: () => FIRED + 60_000, ackMs: 0, ...opts }); return out.join(''); } finally { process.stdout.write = orig; }
+  try {
+    const code = await commandRestartRequest({ _: args, ...(opts.flags ?? {}) }, { env: { VIBESQUAD_HOME: home }, ...OWNER, now: () => FIRED + 60_000, ackMs: 0, ...opts });
+    return { code, out: out.join('') };
+  } finally { process.stdout.write = orig; }
+}
+async function vsRestart(home, args, opts = {}) {
+  return (await vsRestartRc(home, args, opts)).out;
 }
 const setState = (home, patch) => { const f = path.join(home, 'restart-request.json'); const doc = JSON.parse(readFileSync(f, 'utf8')); Object.assign(doc.current, patch); writeFileSync(f, JSON.stringify(doc)); };
 const CONTROL = 'vs-restart-control.json';
@@ -435,9 +441,11 @@ test('idea-673: vs restart extend / abort on a firing request write the control 
   // acknowledged: the script read it (its nonce in progress) and the CLI says the new deadline
   const acked = await vsRestart(home, ['extend', '5'], { ackMs: 2000, sleep: async () => { const n = readControl(home).nonce; writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: '2026-11-23T16:40:05.000Z', control: { nonce: n } }); } });
   assert.match(acked, /now waits for runner idle until 2026-11-23T16:40:05.000Z \(rr-test-0001\)/);
-  const ab = await vsRestart(home, ['abort'], { flags: { reason: 'wrong tip' } });
+  const ab = await vsRestartRc(home, ['abort'], { flags: { reason: 'wrong tip' } });
   assert.deepEqual(readControl(home).abort, { reason: 'wrong tip' });
-  assert.match(ab, /abort written for vs restart pid/);
+  assert.equal(ab.code, 1, 'unacknowledged abort must exit non-zero');
+  assert.match(ab.out, /could not confirm cancel; restart may still run/);
+  assert.doesNotMatch(ab.out, /stops nothing/);
   assert.equal(readRestartRequest(home).state, 'firing', 'the request ends when the script\'s result lands, not before');
   writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'restarting' });
   await assert.rejects(vsRestart(home, ['abort']), /past its idle wait \(restarting\); a stop or relaunch is never cut halfway/);
@@ -457,8 +465,56 @@ test('idea-673 (rn-01a55ab3f1bf minor): vs restart abort reports the abort when 
   const out = await vsRestart(home, ['abort'], { ackMs: 2000, sleep: finished(true) });
   assert.match(out, /aborted in its idle wait: nothing was stopped; rr-test-0001 ends as aborted/);
   writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: new Date(FIRED + 600_000).toISOString() });
-  const lost = await vsRestart(home, ['abort'], { ackMs: 2000, sleep: finished(false) });
-  assert.match(lost, /left its idle wait before reading the abort \(finished\)/, 'without the nonce (the pre-fix finally) it reads as missed');
+  const lost = await vsRestartRc(home, ['abort'], { ackMs: 2000, sleep: finished(false) });
+  assert.equal(lost.code, 1, 'left idle wait without ack must exit non-zero');
+  assert.match(lost.out, /left its idle wait before reading the abort \(finished\)/, 'without the nonce (the pre-fix finally) it reads as missed');
+  assert.match(lost.out, /could not confirm cancel; restart may still run/);
+  // H1 (idea-4011): positive ack marker confirms cancel even if progress stayed stale 'waiting'; stale progress alone never succeeds.
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: new Date(FIRED + 600_000).toISOString() });
+  const staleNoAck = await vsRestartRc(home, ['abort'], { ackMs: 500, sleep: async () => {} });
+  assert.equal(staleNoAck.code, 1);
+  assert.match(staleNoAck.out, /could not confirm cancel; restart may still run/);
+  assert.doesNotMatch(staleNoAck.out, /stops nothing/);
+  const ackMarker = await vsRestartRc(home, ['abort'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const n = readControl(home).nonce;
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: n, kind: 'abort', by: 'owner', at: new Date(FIRED + 61_000).toISOString() }));
+    },
+  });
+  assert.equal(ackMarker.code, 0);
+  assert.match(ackMarker.out, /aborted in its idle wait: nothing was stopped/);
+});
+
+test('idea-4011 M3: vs restart extend treats a matching control ack as authoritative success even when progress snapshot is stale', async () => {
+  const home = firingHome();
+  const oldDeadline = new Date(FIRED + 600_000).toISOString();
+  const newDeadline = new Date(FIRED + 1_200_000).toISOString();
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: oldDeadline });
+  const extWithDeadline = await vsRestartRc(home, ['extend', '10'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const n = readControl(home).nonce;
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: n, kind: 'extend', by: 'owner', at: new Date(FIRED + 61_000).toISOString(), waitDeadline: newDeadline }));
+    },
+  });
+  assert.equal(extWithDeadline.code, 0);
+  assert.doesNotMatch(extWithDeadline.out, /left its idle wait/);
+  assert.match(extWithDeadline.out, new RegExp(`now waits for runner idle until ${newDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(rr-test-0001\\)`));
+
+  // Ack without waitDeadline falls back to ctl.extendUntil rather than the stale progress snapshot's oldDeadline.
+  writeProgressFile(home, { pid: process.pid, startedAt: new Date(FIRED + 3000).toISOString(), phase: 'waiting', waitDeadline: oldDeadline });
+  const extNoDeadline = await vsRestartRc(home, ['extend', '10'], {
+    ackMs: 2000,
+    sleep: async () => {
+      const c = readControl(home);
+      writeFileSync(path.join(home, 'vs-restart-control-ack.json'), JSON.stringify({ pid: process.pid, nonce: c.nonce, kind: 'extend', by: 'owner', at: new Date(FIRED + 62_000).toISOString() }));
+    },
+  });
+  assert.equal(extNoDeadline.code, 0);
+  assert.doesNotMatch(extNoDeadline.out, /left its idle wait/);
+  assert.doesNotMatch(extNoDeadline.out, new RegExp(oldDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(extNoDeadline.out, new RegExp(`now waits for runner idle until ${newDeadline.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 });
 
 test('idea-673: with no open request, abort/extend reach a direct vs restart still waiting; with none waiting the old error stands', async () => {
@@ -490,6 +546,7 @@ test('idea-673: the drain hook lifts a request drain at once when its request is
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing' })), false, 'fired, not launched yet');
   for (const st of ['aborted', 'done', 'queued']) assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: st })), true, st);
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { ok: true } })), true, 'launched: the script drains itself');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { ok: false, error: 'boom' } })), true, 'failed launch lifts drain');
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-2', state: 'draining' })), true, 'another request');
   assert.equal(requestDrainLifted(drain, doc(null)), true, 'no current request');
   assert.equal(requestDrainLifted({ ...drain, kind: 'restart' }, doc({ id: 'rr-1', state: 'aborted' })), false, 'vs restart\'s own drain is never lifted here');
@@ -505,4 +562,35 @@ test('idea-673: the drain hook lifts a request drain at once when its request is
   assert.equal(hook(), 2, 'request still draining');
   writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc({ id: 'rr-1', state: 'aborted' })));
   assert.equal(hook(), 0, 'aborted: allowed before the server clears the drain');
+});
+
+test('idea-4011: the drain hook keeps a request drain held while launch is pending (bounded by FIRING_DRAIN_MAX_MS)', async () => {
+  const { requestDrainLifted, activeDrain, FIRING_DRAIN_MAX_MS } = await import('../runner/drain-hook.mjs');
+  const { FIRING_DRAIN_MAX_MS: serverMaxMs } = await import('../server/restart-request.mjs');
+  assert.equal(FIRING_DRAIN_MAX_MS, serverMaxMs, 'runner and server share the same firing drain cap');
+  const now = Date.now();
+  const drain = { kind: 'request', since: now - 10_000, until: now + 60_000, request: { id: 'rr-1', tip: 'abc' } };
+  const doc = (cur) => ({ version: 1, current: cur, history: [] });
+  const firedAt = new Date(now - 5_000).toISOString();
+  const pendingCur = { id: 'rr-1', state: 'firing', firedAt, launch: { pending: true, at: firedAt, out: 'still pending' } };
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), now), false, 'pending launch keeps drain held');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { pending: true, at: firedAt } }), now), false, 'pending launch without firedAt fails closed');
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS - 1), false, 'still held just before cap');
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), true, 'pending launch lifts at FIRING_DRAIN_MAX_MS');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', firedAt }), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), true, 'unlaunched firing also lifts at FIRING_DRAIN_MAX_MS');
+  assert.equal(requestDrainLifted(drain, doc({ ...pendingCur, launch: { ok: true, at: firedAt } }), now), true, 'confirmed launch lifts drain');
+  assert.equal(requestDrainLifted(drain, doc({ ...pendingCur, launch: { ok: false, at: firedAt, error: 'boom' } }), now), true, 'failed launch lifts drain');
+  // activeDrain passes `now` through and the hook CLI refuses while launch is pending
+  const vsHome = tmp('vs-rc-pending-');
+  mkdirSync(path.join(vsHome, 'runner'));
+  const drainFile = path.join(vsHome, 'runner', 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ ...drain, until: Date.parse(firedAt) + FIRING_DRAIN_MAX_MS + 60_000 }));
+  writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc(pendingCur)));
+  assert.ok(activeDrain(drainFile, now), 'activeDrain stays set while pending');
+  assert.equal(activeDrain(drainFile, Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), null, 'activeDrain lifts at FIRING_DRAIN_MAX_MS');
+  const status = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'runner', 'drain-hook.mjs'), drainFile], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'npm test', run_in_background: true } }), encoding: 'utf8', timeout: 10_000 }).status;
+  assert.equal(status, 2, 'hook process refuses background launch while launch is pending');
+  writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc({ ...pendingCur, launch: { ok: true, at: firedAt } })));
+  const statusConfirmed = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'runner', 'drain-hook.mjs'), drainFile], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'npm test', run_in_background: true } }), encoding: 'utf8', timeout: 10_000 }).status;
+  assert.equal(statusConfirmed, 0, 'hook process allows background launch once launch is confirmed');
 });

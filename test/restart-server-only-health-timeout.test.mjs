@@ -9,8 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 
-import { restartRuntime, GUARD_OUTCOME_PREFIX } from "../scripts/restart-runtime.mjs";
+import { restartRuntime, GUARD_OUTCOME_PREFIX, LOCK_WAIT_PREFIX, STARTED_LINE, PROGRESS_FILE } from "../scripts/restart-runtime.mjs";
+import { commandRestart, confirmRestartStarted, RESTART_LOCK_WAIT_PREFIX } from "../cli/vs.mjs";
 import {
+  abortRestartRequest,
   createRestartRequest,
   createRestartRequestLoop,
   formatRequestStatus,
@@ -322,7 +324,9 @@ test("(c) explicit full restart is unchanged when runner /health times out", asy
 
 function createCoordWorld({
   deadlineMin = 15,
+  needs = "server-restart",
   healthFn,
+  syncFn = async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } }),
   runnerStateFn = async () => ({ alive: true, present: true, state: "running", pid: 5001 }),
   useDefaultRunnerState = false,
 } = {}) {
@@ -343,7 +347,7 @@ function createCoordWorld({
 
   createRestartRequest(home, {
     tip: TARGET_SHA.slice(0, 7),
-    needs: "server-restart",
+    needs,
     requestedBy: "rn-lead",
     team: "vibesquad",
     lane: "bug-chaser",
@@ -364,7 +368,7 @@ function createCoordWorld({
     ...(useDefaultRunnerState ? {} : { runnerState: runnerStateFn }),
     runnerCheck: () => ({ needed: false, failClosed: false, reason: "no runner files changed", changed: [], closureSize: 12 }),
     stampOf: () => ({ commit: TARGET_SHA }),
-    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } }),
+    sync: syncFn,
     runVs: async (args) => { w.vsCalls.push(args); return { ok: true, out: "" }; },
     fire: async (req) => { w.fireCalls.push(req); return { ok: true, out: "launched" }; },
     drain: {
@@ -1378,4 +1382,1294 @@ test("r6: eligible server-only restart and plain full restart still behave as be
       await stop();
     }
   }
+});
+
+// idea-4011 (a): cancel during a succeeding runner health check must win — never overwrite aborted state, never launch, release drain.
+test("idea-4011 (a): cancel during a successful health probe after recovery -> stays aborted, no launch, drain released", async () => {
+  let calls = 0;
+  let cancelled = false;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("request timed out");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      // Cancel arrives while the recovering /health probe is succeeding.
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during recovery", now: w.nowMs });
+      cancelled = true;
+      return { ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] };
+    },
+  });
+
+  const t1 = await w.loop.tick();
+  assert.equal(t1.deferred, "runner-health-timeout");
+  assert.equal(readRestartRequest(w.home).healthTimeoutDefers, 1);
+
+  w.nowMs += 15_000;
+  const t2 = await w.loop.tick();
+  assert.equal(cancelled, true);
+  assert.equal(t2.state, "aborted", "tick must return aborted when cancel arrived during succeeding /health probe");
+  assert.equal(w.fireCalls.length, 0, "cancelled request must never launch");
+  assert.equal(w.drainClearCalls.length, 1, "drain must be released when cancelled during /health probe");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined, "cancelled request must not be overwritten with mode: server-only/full");
+  assert.match(after.abortReason ?? "", /aborted by owner: cancel during recovery/);
+});
+
+test("idea-4011 (a): cancel during sync inside server-only mode check -> stays aborted, no launch, drain released", async () => {
+  let syncCalls = 0;
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    needs: "server-restart,build",
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    syncFn: async () => {
+      syncCalls += 1;
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during sync", now: w.nowMs });
+      return { ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, pending: { "runner-restart": [] } };
+    },
+  });
+
+  const r = await w.loop.tick();
+  assert.equal(syncCalls, 1);
+  assert.equal(r.state, "aborted");
+  assert.equal(w.fireCalls.length, 0, "cancelled request must never launch");
+  assert.equal(w.drainClearCalls.length, 1, "drain must be released");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined);
+  assert.equal(after.sync, undefined, "sync result must not be written onto cancelled request");
+  assert.match(after.abortReason ?? "", /aborted by owner: cancel during sync/);
+});
+
+test("idea-4011 (a): cancel during failing pre-disqualify health probe -> stays aborted, mode not overwritten", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => {
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during bad health", now: w.nowMs });
+      return { hash: "no-boot-commit" };
+    },
+  });
+
+  const r = await w.loop.tick();
+  assert.equal(r.state, "aborted");
+  assert.equal(w.fireCalls.length, 0);
+  assert.equal(w.drainClearCalls.length, 1);
+  const after = readRestartRequest(w.home);
+  assert.equal(after.state, "aborted");
+  assert.equal(after.mode, undefined, "mode must not be overwritten on an aborted request");
+});
+
+// idea-4011 (b): verify idea-4004 already prevents a sync.lock failure after a missed health probe from turning server-only into full.
+test("idea-4011 (b): sync.lock failure after missed health probe stays server-only refusal and cleans up restart-runtime.lock", async () => {
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+    onSyncLock: () => {
+      throw new Error("fixture sync lock timed out");
+    },
+  });
+  try {
+    const initialServerPid = w.serverPid;
+    const res = await run({ serverOnly: true });
+    assertServerOnlyRefused(res, w, initialServerPid, /sync\.lock failed: fixture sync lock timed out/, "idea-4011 (b) syncLockFailureAfterMiss");
+    assert.equal(res.promotedFrom, undefined);
+    assert.equal(res.promotionReason, undefined);
+    assert.equal(existsSync(path.join(w.outDir, "restart-runtime.lock")), false, "restart-runtime.lock must be released");
+    assert.equal(w.alive.has(w.runnerPid), true, "runner 5001 must stay alive");
+  } finally {
+    await stop();
+  }
+});
+
+// idea-4011 (c): when another process holds sync.lock ~12s after missed /health probes, helper logs lock-wait and CLI
+// extends its wait past 30s to receive the real guard outcome; if even the extended wait expires, CLI reports "still pending".
+test("idea-4011 (c): helper emits lock-wait on contended sync.lock and CLI extends wait past 30s with fake lock holder", async () => {
+  assert.equal(RESTART_LOCK_WAIT_PREFIX, LOCK_WAIT_PREFIX);
+
+  // 1. Helper emits lock-wait (waiting + acquired) and waiting-sync-lock progress when sync.lock exists.
+  const logLines = [];
+  const { w, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+  });
+  try {
+    const lockFile = path.join(w.runtimeDir, "sync.lock");
+    // Fake lock holder creates sync.lock before restartRuntime reaches runUnderSyncLock.
+    writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startedAt: w.nowMs, token: "fake-holder" }));
+
+    const res = await restartRuntime(
+      {
+        home: w.home,
+        outDir: w.outDir,
+        configDir: w.configDir,
+        runtimeDir: w.runtimeDir,
+        port: w.serverPort,
+        expectedCommit: TARGET_SHA,
+        serverOnly: true,
+        wait: false,
+        stopTimeoutSec: 5,
+        bootTimeoutSec: 5,
+      },
+      {
+        platform: "linux",
+        serverStopMode: "graceful",
+        now: () => w.nowMs,
+        sleep: async (ms) => { w.nowMs += ms; },
+        pidAlive: (pid) => w.alive.has(pid),
+        procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: w.outDir } : null),
+        procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
+        listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
+        httpCall: async (url, reqOpts) => {
+          if (url.includes(`:${w.runnerPort}/health`)) {
+            w.healthAttempts += 1;
+            if (Number.isFinite(reqOpts?.timeoutMs)) w.nowMs += reqOpts.timeoutMs;
+            const err = new Error("request timed out");
+            err.code = "ETIMEDOUT";
+            throw err;
+          }
+          return { status: 200, body: { ok: true } };
+        },
+        termGracefully: (pid) => { w.termCalls.push(pid); },
+        killHard: (pid) => { w.killCalls.push(pid); },
+        spawnDetached: () => 9999,
+        runnerRestartNeeded: () => ({ needed: false, failClosed: false, reason: "no runner files changed", changed: [], closureSize: 12 }),
+        withSyncLock: async (_dir, fn, lockOpts) => {
+          // Simulate sync taking the lock during actual acquisition (not pre-existing before entry).
+          lockOpts?.onWait?.();
+          const prog = JSON.parse(readFileSync(path.join(w.outDir, PROGRESS_FILE), "utf8"));
+          assert.equal(prog.phase, "waiting-sync-lock", "progress should show waiting-sync-lock while contended");
+          // Fake lock holder holds sync.lock for ~12s on the fake clock.
+          w.nowMs += 12_000;
+          rmSync(lockFile, { force: true });
+          return fn();
+        },
+        runVs: () => ({ ok: true, out: "" }),
+      },
+      { ...process.env, VIBESQUAD_HOME: w.outDir, VIBESQUAD_RUNTIME_DIR: w.runtimeDir },
+      (line) => logLines.push(line),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "server-only");
+    assert.equal(w.termCalls.length, 0);
+    assert.ok(logLines.some((l) => l.includes(LOCK_WAIT_PREFIX) && l.includes('"state":"waiting"')), "must log lock-wait waiting");
+    assert.ok(logLines.some((l) => l.includes(LOCK_WAIT_PREFIX) && l.includes('"state":"acquired"')), "must log lock-wait acquired");
+    const guardLine = logLines.find((l) => l.includes(GUARD_OUTCOME_PREFIX));
+    assert.ok(guardLine, "guard outcome line must be emitted");
+
+    // 2. CLI confirmRestartStarted extends past 30s when lock-wait is logged and receives the real guard outcome at 32s.
+    const logDir = tmp("vs-4011-cli-log-");
+    const logFile = path.join(logDir, "restart.log");
+    writeFileSync(logFile, `[t0] ${STARTED_LINE} (pid 42)\n`);
+    let t = 0;
+    const outcome = await confirmRestartStarted(logFile, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+        if (t === 16_000) {
+          writeFileSync(logFile, `[t16] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"waiting"}\n`, { flag: "a" });
+        }
+        if (t === 28_000) {
+          writeFileSync(logFile, `[t28] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"acquired"}\n`, { flag: "a" });
+        }
+        if (t === 32_000) {
+          writeFileSync(logFile, `${guardLine}\n`, { flag: "a" });
+        }
+      },
+    });
+    assert.equal(t, 32_000, "CLI must keep waiting past 30s while lock-wait is present and finish at 32s");
+    assert.equal(typeof outcome, "object");
+    assert.equal(outcome.status, "refused");
+    assert.equal(outcome.reason, "runner-health-timeout");
+
+    // 3. Same timeline without lock-wait still times out at 30s with guard_pending (no regression).
+    const logFileNoLock = path.join(logDir, "restart-nolock.log");
+    writeFileSync(logFileNoLock, `[t0] ${STARTED_LINE} (pid 42)\n`);
+    let t2 = 0;
+    const outcomeNoLock = await confirmRestartStarted(logFileNoLock, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t2,
+      sleep: async (ms) => {
+        t2 += ms;
+        if (t2 === 32_000) writeFileSync(logFileNoLock, `${guardLine}\n`, { flag: "a" });
+      },
+    });
+    assert.equal(t2, 30_000);
+    assert.equal(outcomeNoLock, "guard_pending");
+
+    // 4. Extended wait is bounded (30s + 35s = 65s): if lock is still held past 65s, returns guard_pending (never hangs / never reports started).
+    const logFileLong = path.join(logDir, "restart-long.log");
+    writeFileSync(logFileLong, `[t0] ${STARTED_LINE} (pid 42)\n[t16] ${LOCK_WAIT_PREFIX}{"lock":"sync.lock","state":"waiting"}\n`);
+    let t3 = 0;
+    const outcomeLong = await confirmRestartStarted(logFileLong, 42, {
+      waitForGuard: true,
+      alive: () => true,
+      now: () => t3,
+      sleep: async (ms) => { t3 += ms; },
+    });
+    assert.equal(t3, 65_000);
+    assert.equal(outcomeLong, "guard_pending");
+  } finally {
+    await stop();
+  }
+
+  // 5. CLI commandRestart reports "still pending: <requestId>, check vs restart status" (never failure, never "restart launched").
+  const home = tmp("vs-4011-cli-home-");
+  const out = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let rc;
+  try {
+    rc = await commandRestart(
+      { requestId: "rr-4011" },
+      {
+        env: { VIBESQUAD_HOME: home },
+        teams: TEAMS,
+        hasOwnerProof: () => true,
+        spawnFn: () => 7777,
+        confirmStart: async () => "guard_pending",
+      },
+    );
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const stdout = out.join("");
+  assert.equal(rc, 75);
+  assert.match(stdout, /still pending: rr-4011, check vs restart status/);
+  assert.doesNotMatch(stdout, /restart launched/);
+});
+
+test("idea-4011 M1: coordinator records pending launch without claiming ok:true and keeps watching for helper result", async () => {
+  const { runVsAsync, RESTART_PENDING_EXIT_CODE, formatRequestStatus, requestHoldsDrain, FIRING_DRAIN_MAX_MS } = await import("../server/restart-request.mjs");
+  const pendingRes = await runVsAsync(["restart"], {
+    exec: async () => ({ ok: false, code: RESTART_PENDING_EXIT_CODE, out: "vs restart: still pending: rr-m1, check vs restart status\n", err: "" }),
+  });
+  assert.equal(pendingRes.ok, false);
+  assert.equal(pendingRes.pending, true);
+  assert.equal(pendingRes.code, RESTART_PENDING_EXIT_CODE);
+
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const logs = [];
+  const req = readRestartRequest(w.home);
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: false, reason: "server-only" }),
+    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, built: false, pending: { "runner-restart": [] } }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => pendingRes,
+    log: (m) => logs.push(m),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop.tick();
+  const cur = readRestartRequest(w.home);
+  assert.equal(cur.state, "firing");
+  assert.equal(cur.launch?.pending, true);
+  assert.equal(cur.launch?.ok, undefined);
+  assert.ok(logs.some((m) => /launch pending/.test(m)), JSON.stringify(logs));
+  assert.ok(!logs.some((m) => /vs restart launched/.test(m)), JSON.stringify(logs));
+  const status = formatRequestStatus(cur, w.nowMs);
+  assert.match(status, /launch pending: waiting for helper result/);
+  assert.doesNotMatch(status, /vs restart launched/);
+  // idea-4011 r2 M2: pending launch keeps a non-server-only drain held until helper result lands (bounded by FIRING_DRAIN_MAX_MS).
+  const fullPending = { ...cur, mode: "full" };
+  assert.equal(requestHoldsDrain(fullPending, w.nowMs), true, "pending launch must keep drain held");
+  assert.equal(requestHoldsDrain(fullPending, Date.parse(fullPending.firedAt) + FIRING_DRAIN_MAX_MS), false, "pending launch drain still bounded by FIRING_DRAIN_MAX_MS");
+  assert.equal(requestHoldsDrain({ ...fullPending, launch: { ok: true, at: fullPending.launch.at } }, w.nowMs), false, "confirmed launch releases request drain");
+  assert.equal(requestHoldsDrain({ ...fullPending, launch: { ok: false, at: fullPending.launch.at, error: "boom" } }, w.nowMs), false, "failed launch releases request drain");
+  // Request remains firing until helper result lands, then transitions to done.
+  w.nowMs += 5000;
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing");
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-00-000Z.json"),
+    JSON.stringify({ ok: true, mode: "server-only", serverRestarted: true, runnerRestarted: false, requestId: req.id, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  w.nowMs += 5000;
+  await loop.tick();
+  const doneReq = readRestartRequest(w.home);
+  assert.equal(doneReq.state, "done");
+  assert.equal(requestHoldsDrain({ ...doneReq, mode: "full" }, w.nowMs), false, "done request releases drain");
+  const doneStatus = formatRequestStatus(doneReq, w.nowMs);
+  assert.doesNotMatch(doneStatus, /launch pending: waiting for helper result/);
+  assert.match(doneStatus, /launch confirmed by helper result/);
+  const abortedStatus = formatRequestStatus({ ...cur, state: "aborted", abortedAt: new Date(w.nowMs).toISOString(), abortReason: "timed out" }, w.nowMs);
+  assert.doesNotMatch(abortedStatus, /launch pending: waiting for helper result/);
+  assert.match(abortedStatus, /launch did not confirm before abort/);
+});
+
+test("idea-4011 M2: lock-wait marker fires from actual withFileLock contention (not pre-check)", async () => {
+  const { withFileLock } = await import("../server/file-lock.mjs");
+  const dir = tmp("vs-4011-m2-lock-");
+  const lockBase = path.join(dir, "sync");
+
+  // 1. Uncontended acquisition does not emit onWait.
+  let waits = 0;
+  await withFileLock(lockBase, async () => "ok", { onWait: () => { waits += 1; }, timeoutMs: 2000, staleMs: Infinity });
+  assert.equal(waits, 0);
+
+  // 2. Contended acquisition (sync takes sync.lock right before acquire) emits onWait once and acquires after release.
+  let releaseHolder;
+  const holderReady = new Promise((r) => { releaseHolder = r; });
+  const holder = withFileLock(lockBase, async () => {
+    await new Promise((r) => setTimeout(r, 80));
+    releaseHolder();
+  }, { timeoutMs: 2000, staleMs: Infinity });
+  const events = [];
+  await withFileLock(lockBase, async () => { events.push("acquired"); }, {
+    onWait: () => { events.push("waiting"); },
+    timeoutMs: 2000,
+    staleMs: Infinity,
+  });
+  await holder;
+  await holderReady;
+  assert.deepEqual(events, ["waiting", "acquired"]);
+
+  // 3. Helper runUnderSyncLock does NOT emit lock-wait solely from a pre-existing snapshot when acquire succeeds immediately.
+  const logLines = [];
+  const { w, close: stop } = await createHelperWorld({ runnerAlive: true, healthMode: "timeout" });
+  try {
+    const staleLock = path.join(w.runtimeDir, "sync.lock");
+    writeFileSync(staleLock, JSON.stringify({ pid: process.pid, startedAt: w.nowMs, token: "vanishing" }));
+    await restartRuntime(
+      {
+        home: w.home, outDir: w.outDir, configDir: w.configDir, runtimeDir: w.runtimeDir,
+        port: w.serverPort, expectedCommit: TARGET_SHA, serverOnly: true, wait: false, stopTimeoutSec: 5, bootTimeoutSec: 5,
+      },
+      {
+        platform: "linux", serverStopMode: "graceful",
+        now: () => w.nowMs, sleep: async (ms) => { w.nowMs += ms; },
+        pidAlive: (pid) => w.alive.has(pid),
+        procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: w.outDir } : null),
+        procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
+        listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
+        httpCall: async () => { const err = new Error("timeout"); err.code = "ETIMEDOUT"; throw err; },
+        termGracefully: (pid) => { w.termCalls.push(pid); },
+        killHard: (pid) => { w.killCalls.push(pid); },
+        spawnDetached: () => 9999,
+        runnerRestartNeeded: () => ({ needed: false, failClosed: false, reason: "ok", changed: [], closureSize: 12 }),
+        withSyncLock: async (_dir, fn) => { rmSync(staleLock, { force: true }); return fn(); }, // vanished before wait
+        runVs: () => ({ ok: true, out: "" }),
+      },
+      { ...process.env, VIBESQUAD_HOME: w.outDir, VIBESQUAD_RUNTIME_DIR: w.runtimeDir },
+      (line) => logLines.push(line),
+    );
+    assert.ok(!logLines.some((l) => l.includes(LOCK_WAIT_PREFIX)), `should not emit lock-wait without real contention: ${logLines.join("\n")}`);
+  } finally {
+    await stop();
+  }
+});
+
+test("idea-4011 M3: owner cancels during runtimeLag() -> no sync-refused, no needs-you, no requester send", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    needs: "server-restart,build",
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  const vsCalls = [];
+  const logs = [];
+  let lagCalled = false;
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    sync: async () => ({ ok: false, reason: "dirty runtime checkout" }),
+    runtimeLag: async () => {
+      lagCalled = true;
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during lag", now: w.nowMs });
+      return { sha: BOOT_SHA, behind: 1 };
+    },
+    stampOf: () => ({ commit: BOOT_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async (args) => { vsCalls.push(args); return { ok: true, out: "" }; },
+    fire: async () => { throw new Error("must not fire"); },
+    log: (m) => logs.push(m),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const res = await loop.tick();
+  assert.equal(lagCalled, true);
+  assert.equal(res.state, "aborted");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.id, reqA.id);
+  assert.equal(after.state, "aborted");
+  assert.match(after.abortReason ?? "", /cancel during lag/);
+  assert.equal(after.sync, undefined, "sync refusal must not overwrite cancelled request");
+  assert.deepEqual(vsCalls, [], `must emit no needs-you/sync-refused/send after cancel, got ${JSON.stringify(vsCalls)}`);
+  assert.ok(!logs.some((m) => /sync-skipped|sync-refused/.test(m)), JSON.stringify(logs));
+});
+
+test("idea-4011 M4: A cancelled and B created during A's agent-list read -> stale tick drops without draining for B", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  const drainSetIds = [];
+  const drainClearIds = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => {
+      // Cancel A and create B while A's agent-list read is in flight.
+      abortRestartRequest(w.home, { by: "owner", reason: "replace A", now: w.nowMs });
+      reqB = createRestartRequest(w.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w.nowMs + 10 });
+      return [];
+    },
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: {
+      set: async (req) => { drainSetIds.push(req.id); return { ok: true, status: 200 }; },
+      clear: async (id) => { drainClearIds.push(id); return { ok: true, status: 200 }; },
+    },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const res = await loop.tick();
+  assert.ok(reqB && reqB.id !== reqA.id);
+  assert.equal(res.dropped, true);
+  assert.ok(!drainSetIds.includes(reqB.id), `stale tick must not drain for B (${reqB.id}): ${JSON.stringify(drainSetIds)}`);
+  assert.equal(readRestartRequest(w.home).id, reqB.id);
+  assert.equal(readRestartRequest(w.home).state, "requested");
+  assert.equal(readRestartRequest(w.home).mode, undefined);
+});
+
+test("idea-4011 L1: direct (non-coordinated) pending restart points to pid, progress file, and log instead of vs restart status", async () => {
+  const home = tmp("vs-4011-l1-home-");
+  const out = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let rc;
+  try {
+    rc = await commandRestart(
+      {},
+      {
+        env: { VIBESQUAD_HOME: home },
+        teams: TEAMS,
+        hasOwnerProof: () => true,
+        spawnFn: () => 8888,
+        confirmStart: async () => "guard_pending",
+      },
+    );
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const stdout = out.join("");
+  assert.equal(rc, 75);
+  assert.match(stdout, /still pending: pid 8888/);
+  assert.match(stdout, /vs-restart-progress\.json/);
+  assert.match(stdout, /log:/);
+  assert.doesNotMatch(stdout, /vs restart status/);
+  assert.doesNotMatch(stdout, /restart launched/);
+});
+
+test("idea-4011 r3 M1: releaseDrain with drainHeld undefined never sends id:null when a current request exists", async () => {
+  // Case 1: fresh loop starts on a terminal request A -> clears A by id, never null.
+  const w1 = createCoordWorld({ deadlineMin: 15 });
+  const reqA = readRestartRequest(w1.home);
+  abortRestartRequest(w1.home, { by: "owner", reason: "aborted before restart", now: w1.nowMs });
+  const cleared1 = [];
+  const loop1 = createRestartRequestLoop({
+    home: w1.home,
+    env: w1.env,
+    platform: "linux",
+    now: () => w1.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared1.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop1.tick();
+  assert.deepEqual(cleared1, [reqA.id], "terminal request in fresh process clears by request id, not null");
+
+  // Case 2: fresh loop runs scoped abortOnSyncRefusal for A while drainHeld is undefined -> clears A by id, never null.
+  const w2 = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const req2 = readRestartRequest(w2.home);
+  const cleared2 = [];
+  const loop2 = createRestartRequestLoop({
+    home: w2.home,
+    env: w2.env,
+    platform: "linux",
+    now: () => w2.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    sync: async () => ({ ok: false, reason: "dirty checkout" }),
+    runtimeLag: async () => ({ sha: BOOT_SHA, behind: 1 }),
+    stampOf: () => ({ commit: BOOT_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared2.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop2.tick();
+  assert.equal(readRestartRequest(w2.home).state, "aborted");
+  assert.ok(cleared2.length >= 1, "scoped abort released drain");
+  assert.ok(cleared2.every((id) => id === req2.id), `must never send null/other id: ${JSON.stringify(cleared2)}`);
+
+  // Case 3: fresh loop starts with unreadable request file -> clears null (runner only clears id-less legacy drain).
+  const w3 = createCoordWorld({ deadlineMin: 15 });
+  writeFileSync(path.join(w3.home, "restart-request.json"), "{bad json");
+  const cleared3 = [];
+  const loop3 = createRestartRequestLoop({
+    home: w3.home,
+    env: w3.env,
+    platform: "linux",
+    now: () => w3.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: { set: async () => ({ ok: true }), clear: async (id) => { cleared3.push(id); return { ok: true }; } },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const r3 = await loop3.tick();
+  assert.equal(r3.unreadable, true);
+  assert.deepEqual(cleared3, [null], "no readable current request sends null (legacy-only clear at runner)");
+});
+
+test("idea-4011 r3 H1: in-flight drain POST for A landing after A cancelled and B created is immediately cleared by A id", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  let runnerDrain = null;
+  let releaseAPost = null;
+  let aPostInFlight = null;
+  const events = [];
+
+  const drain = {
+    set: async (req) => {
+      if (req.id === reqA.id) {
+        await new Promise((resolve) => {
+          releaseAPost = () => {
+            // Simulate A's delayed POST /drain/request finally arriving at runner AFTER A cancelled and B created.
+            runnerDrain = { id: req.id, tip: req.tip };
+            events.push(`set:${req.id}`);
+            resolve();
+          };
+          aPostInFlight?.();
+        });
+        return { ok: true, status: 200, body: { ok: true, drain: { kind: "request", request: runnerDrain } } };
+      }
+      runnerDrain = { id: req.id, tip: req.tip };
+      events.push(`set:${req.id}`);
+      return { ok: true, status: 200, body: { ok: true, drain: { kind: "request", request: runnerDrain } } };
+    },
+    clear: async (id) => {
+      events.push(`clear:${id}`);
+      if (runnerDrain && runnerDrain.id === id) {
+        runnerDrain = null;
+        return { ok: true, cleared: true, drain: null };
+      }
+      return { ok: true, cleared: false, drain: runnerDrain };
+    },
+  };
+
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain,
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: true, out: "" }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  // Start A's tick and wait until A's drain POST is in flight.
+  const startedA = new Promise((resolve) => { aPostInFlight = resolve; });
+  const tickA = loop.tick();
+  await startedA;
+
+  // Cancel A and create B while A's POST is still delayed on the wire.
+  abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs });
+  reqB = createRestartRequest(w.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w.nowMs + 10 });
+
+  // Now A's delayed POST lands on the runner (storing A.id) and its response reaches the coordinator.
+  releaseAPost();
+  const resA = await tickA;
+  assert.equal(resA.dropped, true, "stale tick A dropped");
+  assert.deepEqual(events, [`set:${reqA.id}`, `clear:${reqA.id}`], "coordinator immediately clears A by id on stale response");
+  assert.equal(runnerDrain, null, "runner drain is no longer stuck on cancelled A");
+
+  // Also verify: if B is already held at the runner, clearing A by id leaves B intact.
+  const loopB = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs + 20,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain,
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: true, out: "" }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await drain.set(reqB);
+  assert.equal(runnerDrain?.id, reqB.id);
+  const clrA = await drain.clear(reqA.id);
+  assert.equal(clrA.cleared, false, "clearing A never clears B");
+  assert.equal(runnerDrain?.id, reqB.id, "B drain remains held");
+  assert.ok(loopB);
+});
+
+test("idea-4011 r3 M3: pending launch resolves only on a result tagged with its requestId (or timeout)", async () => {
+  const { FIRING_TIMEOUT_MS, readRestartProgress, stepRequest } = await import("../server/restart-request.mjs");
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const req = readRestartRequest(w.home);
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: false, reason: "server-only" }),
+    sync: async () => ({ ok: true, commit: TARGET_SHA, targetSha: TARGET_SHA, built: false, pending: { "runner-restart": [] } }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: false, pending: true, code: 75, out: `vs restart: still pending: ${req.id}` }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing");
+  assert.equal(readRestartRequest(w.home).launch?.pending, true);
+
+  // Untagged result (no requestId) must NOT resolve the pending launch.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-01-000Z.json"),
+    JSON.stringify({ ok: true, mode: "full", serverRestarted: true, runnerRestarted: true, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing", "untagged ok result must not resolve pending launch");
+
+  // Untagged progress with alive:false must NOT match (or abort) the pending launch.
+  const { matchesProgressForRequest } = await import("../server/restart-coord.mjs");
+  writeFileSync(
+    path.join(w.home, "vs-restart-progress.json"),
+    JSON.stringify({ pid: 99, startedAt: new Date(w.nowMs).toISOString(), phase: "waiting", at: new Date(w.nowMs).toISOString() }),
+  );
+  const withUntaggedProgress = readRestartRequest(w.home);
+  assert.equal(matchesProgressForRequest({ pid: 99, startedAt: new Date(w.nowMs).toISOString(), alive: false }, withUntaggedProgress), false);
+  assert.equal(readRestartProgress(w.home, withUntaggedProgress, { alive: () => false }), null);
+
+  // Result tagged with a DIFFERENT requestId must NOT resolve the pending launch.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-02-000Z.json"),
+    JSON.stringify({ ok: true, mode: "full", serverRestarted: true, runnerRestarted: true, requestId: "rr-other-9999", startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "firing", "mismatched requestId must not resolve pending launch");
+
+  // Result tagged with this request's id DOES resolve it.
+  w.nowMs += 5000;
+  writeFileSync(
+    path.join(w.home, "restart-2026-12-27T18-00-03-000Z.json"),
+    JSON.stringify({ ok: true, mode: "server-only", serverRestarted: true, runnerRestarted: false, requestId: req.id, startedAt: new Date(w.nowMs - 1000).toISOString(), finishedAt: new Date(w.nowMs).toISOString() }),
+  );
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "done", "matching requestId resolves pending launch");
+
+  // Timeout path still aborts a pending launch with no matching tagged result.
+  const firedMs = w.nowMs;
+  const timedOut = { ...readRestartRequest(w.home), state: "firing", firedAt: new Date(firedMs).toISOString(), launch: { pending: true, at: new Date(firedMs).toISOString() } };
+  delete timedOut.doneAt;
+  delete timedOut.result;
+  stepRequest(timedOut, { now: firedMs + FIRING_TIMEOUT_MS + 1, results: [] });
+  assert.equal(timedOut.state, "aborted");
+});
+
+test("idea-4011 r3 M4: firing request drain TTL is capped to remaining FIRING_DRAIN_MAX_MS and stops refreshing at cap", async () => {
+  const { FIRING_DRAIN_MAX_MS, REQUEST_DRAIN_TTL_MS, requestDrainBody, requestHoldsDrain } = await import("../server/restart-request.mjs");
+  const firedMs = Date.parse("2026-12-27T18:00:00.000Z");
+  const req = { id: "rr-cap-1", tip: "abc1234", state: "firing", mode: "full", firedAt: new Date(firedMs).toISOString(), launch: { pending: true, at: new Date(firedMs).toISOString() } };
+
+  // Early in firing: full REQUEST_DRAIN_TTL_MS.
+  const early = requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + 60_000);
+  assert.equal(early.ttlMs, REQUEST_DRAIN_TTL_MS);
+
+  // Near cap (30s left): capped to 30_000 so runner expiry matches hook FIRING_DRAIN_MAX_MS.
+  const near = requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS - 30_000);
+  assert.equal(near.ttlMs, 30_000);
+  assert.equal(firedMs + FIRING_DRAIN_MAX_MS - 30_000 + near.ttlMs, firedMs + FIRING_DRAIN_MAX_MS);
+
+  // Less than 1000ms left (runner minimum ttlMs is 1000) or past cap: returns null (no refresh).
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS - 500), null);
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS), null);
+  assert.equal(requestDrainBody(req, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS + 10_000), null);
+  assert.equal(requestHoldsDrain(req, firedMs + FIRING_DRAIN_MAX_MS), false);
+
+  // Missing firedAt while firing fails closed (no refresh).
+  assert.equal(requestDrainBody({ ...req, firedAt: undefined }, REQUEST_DRAIN_TTL_MS, firedMs), null);
+
+  // Non-firing open request keeps full TTL.
+  assert.equal(requestDrainBody({ ...req, state: "draining" }, REQUEST_DRAIN_TTL_MS, firedMs + FIRING_DRAIN_MAX_MS).ttlMs, REQUEST_DRAIN_TTL_MS);
+
+  // Loop stops refreshing and releases drain once past FIRING_DRAIN_MAX_MS.
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const baseReq = readRestartRequest(w.home);
+  const loopFiredAt = w.nowMs;
+  writeFileSync(
+    path.join(w.home, "restart-request.json"),
+    JSON.stringify({ current: { ...baseReq, state: "firing", mode: "full", firedAt: new Date(loopFiredAt).toISOString(), launch: { pending: true, at: new Date(loopFiredAt).toISOString() } }, history: [] }),
+  );
+  const setTtls = [];
+  const clearedIds = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: {
+      set: async (r) => {
+        const b = requestDrainBody(r, REQUEST_DRAIN_TTL_MS, w.nowMs);
+        if (b) setTtls.push(b.ttlMs);
+        return { ok: true, status: 200 };
+      },
+      clear: async (id) => { clearedIds.push(id); return { ok: true, status: 200 }; },
+    },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not re-fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  w.nowMs = loopFiredAt + FIRING_DRAIN_MAX_MS - 20_000;
+  await loop.tick();
+  assert.deepEqual(setTtls, [20_000], "drain refresh capped to remaining 20s");
+  assert.deepEqual(clearedIds, []);
+
+  w.nowMs = loopFiredAt + FIRING_DRAIN_MAX_MS;
+  await loop.tick();
+  assert.deepEqual(setTtls, [20_000], "no refresh once at FIRING_DRAIN_MAX_MS");
+  assert.deepEqual(clearedIds, [baseReq.id], "drain released by id at FIRING_DRAIN_MAX_MS");
+});
+
+test("idea-4011 r4 H1: cancel A then queue B before next tick releases held drain A by id and prevents detached scan kill", async () => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { DETACHED_FILE } = await import("../runner/detached.mjs");
+  const runnerDir = tmp("vs-4011-r4-h1-runner-");
+  const fakeKills = [];
+  let foundEntries = [];
+  const ems = new Map();
+  let nextPid = 9100;
+  const runner = new Runner({
+    dir: runnerDir,
+    adapters: {
+      fake: {
+        canPark: true,
+        start({ id, emit }) {
+          const pid = nextPid++;
+          ems.set(id, emit);
+          return { pid, send() { emit("status", { status: "running" }); }, cancel() {}, kill() {} };
+        },
+      },
+    },
+    parkGraceMs: 0,
+    parkHoldPollMs: 20,
+    bgProbe: async () => [],
+    detachedScanMs: 60_000,
+    detachedFile: path.join(runnerDir, DETACHED_FILE),
+    detachedProbe: {
+      scan: async () => foundEntries.map((e) => ({ ...e })),
+      kill: async (entries) => { fakeKills.push(...entries.map((e) => e.root)); return { killed: entries, skipped: [] }; },
+      reapLedger: async () => ({ reaped: [], gone: [], skipped: [], left: [] }),
+    },
+  });
+  try {
+    const agentId = runner.create({ provider: "fake", cwd: os.tmpdir(), prompt: "go" });
+    ems.get(agentId)("session", { sessionId: `s-${agentId}` });
+
+    const w = createCoordWorld({
+      deadlineMin: 15,
+      healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    });
+    const reqA = readRestartRequest(w.home);
+    const clearedIds = [];
+    const loop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [
+        { id: "rn-lead", status: "running", title: "Lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" } },
+        { id: "rn-other", status: "running", title: "Other", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+      ],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+      runnerCheck: () => ({ needed: true, reason: "full" }),
+      stampOf: () => ({ commit: TARGET_SHA }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async (req) => {
+          runner.setRequestDrain({ id: req.id, tip: req.tip, ttlMs: 300_000, reason: `restart ${req.id}` });
+          await runner._detachedScan;
+          return { ok: true, status: 200 };
+        },
+        clear: async (id) => {
+          clearedIds.push(id);
+          const cleared = runner.clearRequestDrain({ id });
+          return { ok: true, status: 200, cleared };
+        },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+
+    // Tick 1: A holds drain on runner while draining.
+    await loop.tick();
+    assert.equal(readRestartRequest(w.home).state, "draining", "tick 1 leaves A draining");
+    const drainA = runner.drainState();
+    assert.equal(drainA?.request?.id, reqA.id, "tick 1 holds drain for A");
+
+    // Cancel A, then queue B (--window -> queued, requestHoldsDrain(B) === false) before next tick.
+    abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs });
+    const reqB = createRestartRequest(w.home, {
+      tip: TARGET_SHA.slice(0, 7),
+      requestedBy: "owner",
+      team: "vibesquad",
+      lane: "bug-chaser",
+      window: true,
+      now: w.nowMs + 10,
+    });
+    assert.equal(reqB.state, "queued");
+    assert.notEqual(reqB.id, reqA.id);
+
+    // Tick 2: coordinator sees B queued (not holding drain), must release held drain A by A's own id.
+    await loop.tick();
+    assert.deepEqual(clearedIds, [reqA.id], "must clear held drain A by its own id");
+    assert.equal(runner.drainState(), null, "runner drain A must be cleared");
+
+    // Detached scan with work started after A's drain began must NOT kill it.
+    foundEntries = [{ agentId, tokenSha: "x", root: 600, pgid: 600, createdMs: drainA.since + 5000, cmd: "npm test", pids: [{ pid: 600 }] }];
+    const scanRes = await runner.scanDetached({ why: "drain" });
+    assert.equal(scanRes.refused.length, 0);
+    assert.deepEqual(fakeKills, [], "no detached work killed after A cancelled and B queued");
+
+    // Also verify stale held drain D is cleared by D's own id when cur transitions to a different terminal request E.
+    const w2 = createCoordWorld({ deadlineMin: 15 });
+    const reqC = readRestartRequest(w2.home);
+    abortRestartRequest(w2.home, { by: "owner", reason: "abort C", now: w2.nowMs });
+    const cleared2 = [];
+    const loop2 = createRestartRequestLoop({
+      home: w2.home,
+      env: w2.env,
+      platform: "linux",
+      now: () => w2.nowMs,
+      listAgents: async () => [
+        { id: "rn-lead", status: "running", title: "Lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" } },
+        { id: "rn-other", status: "running", title: "Other", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+      ],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+      runnerCheck: () => ({ needed: true, reason: "full" }),
+      stampOf: () => ({ commit: TARGET_SHA }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async (req) => { runner.setRequestDrain({ id: req.id, tip: req.tip, ttlMs: 300_000, reason: `restart ${req.id}` }); await runner._detachedScan; return { ok: true, status: 200 }; },
+        clear: async (id) => { cleared2.push(id); return { ok: true, status: 200, cleared: runner.clearRequestDrain({ id }) }; },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+    const reqD = createRestartRequest(w2.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w2.nowMs + 20 });
+    await loop2.tick();
+    assert.equal(runner.drainState()?.request?.id, reqD.id);
+    abortRestartRequest(w2.home, { by: "owner", reason: "cancel D", now: w2.nowMs + 30 });
+    const reqE = createRestartRequest(w2.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w2.nowMs + 40 });
+    abortRestartRequest(w2.home, { by: "owner", reason: "cancel E", now: w2.nowMs + 50 });
+    await loop2.tick();
+    assert.notEqual(reqE.id, reqD.id);
+    assert.notEqual(reqC.id, reqD.id);
+    assert.deepEqual(cleared2, [reqD.id], "terminal replacement E clears held drain D by D's own id");
+    assert.equal(runner.drainState(), null);
+  } finally {
+    runner.shutdown();
+  }
+});
+
+test("idea-4011 r4 M1: queuing B while A's cancellation log is in flight still sends A's close/lift notice", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  const sends = [];
+  const logs = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [
+      { id: "rn-lead", status: "running", title: "Lead", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" } },
+      { id: "rn-other", status: "running", title: "Other", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } },
+    ],
+    heldList: async () => null,
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async (args) => {
+      if (args[0] === "log" && args[1] === "restart-feedback" && String(args[2]).includes("aborted") && !reqB) {
+        // Queue B while A's cancellation log is in flight (A is already marked notifiedAt on disk).
+        reqB = createRestartRequest(w.home, {
+          tip: TARGET_SHA.slice(0, 7),
+          requestedBy: "owner",
+          team: "vibesquad",
+          lane: "bug-chaser",
+          window: true,
+          now: w.nowMs + 10,
+        });
+      }
+      if (args[0] === "log") logs.push(args);
+      if (args[0] === "send") sends.push({ to: args[1], text: String(args[2]) });
+      return { ok: true, out: "" };
+    },
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  // Tick 1: A asks rn-other to hold.
+  await loop.tick();
+  assert.equal(readRestartRequest(w.home).state, "draining");
+  assert.ok(readRestartRequest(w.home).asked?.["rn-other"], "rn-other was asked to hold for A");
+
+  // Cancel A before Tick 2; Tick 2 logs abort, B queues mid-log, A's lift notice MUST still send.
+  abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs + 5 });
+  sends.length = 0;
+  logs.length = 0;
+  await loop.tick();
+
+  assert.ok(reqB && reqB.id !== reqA.id, "B replaced current while A's cancellation log was in flight");
+  assert.equal(readRestartRequest(w.home).id, reqB.id);
+  assert.equal(readRestartRequest(w.home).state, "queued");
+  const sendsForA = sends.filter((s) => s.to === "rn-other" && s.text.includes(reqA.id) && /lift your background-suite hold/i.test(s.text));
+  assert.equal(sendsForA.length, 1, `expected sendsForA=1, got ${JSON.stringify(sends)}`);
+});
+
+test("idea-4011 r5 H1: fresh coordinator reads runner drain owner, clears A (not queued B), retries on cleared:false, prevents detached kill", async () => {
+  const { Runner } = await import("../runner/runner.mjs");
+  const { DETACHED_FILE } = await import("../runner/detached.mjs");
+  const runnerDir = tmp("vs-4011-r5-h1-runner-");
+  const fakeKills = [];
+  let foundEntries = [];
+  const ems = new Map();
+  let nextPid = 9200;
+  const runner = new Runner({
+    dir: runnerDir,
+    adapters: {
+      fake: {
+        canPark: true,
+        start({ id, emit }) {
+          const pid = nextPid++;
+          ems.set(id, emit);
+          return { pid, send() { emit("status", { status: "running" }); }, cancel() {}, kill() {} };
+        },
+      },
+    },
+    parkGraceMs: 0,
+    parkHoldPollMs: 20,
+    bgProbe: async () => [],
+    detachedScanMs: 60_000,
+    detachedFile: path.join(runnerDir, DETACHED_FILE),
+    detachedProbe: {
+      scan: async () => foundEntries.map((e) => ({ ...e })),
+      kill: async (entries) => { fakeKills.push(...entries.map((e) => e.root)); return { killed: entries, skipped: [] }; },
+      reapLedger: async () => ({ reaped: [], gone: [], skipped: [], left: [] }),
+    },
+  });
+  try {
+    const agentId = runner.create({ provider: "fake", cwd: os.tmpdir(), prompt: "go" });
+    ems.get(agentId)("session", { sessionId: `s-${agentId}` });
+
+    // A was cancelled after setting runner drain; B is now queued on disk.
+    const w = createCoordWorld({ deadlineMin: 15 });
+    const reqA = readRestartRequest(w.home);
+    const drainA = runner.setRequestDrain({ id: reqA.id, tip: TARGET_SHA.slice(0, 7), ttlMs: 300_000, reason: `restart ${reqA.id}` });
+    await runner._detachedScan;
+    abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs });
+    const reqB = createRestartRequest(w.home, {
+      tip: TARGET_SHA.slice(0, 7),
+      requestedBy: "owner",
+      team: "vibesquad",
+      lane: "bug-chaser",
+      window: true,
+      now: w.nowMs + 10,
+    });
+    assert.equal(reqB.state, "queued");
+    assert.notEqual(reqB.id, reqA.id);
+
+    // Fresh coordinator (drainHeld undefined): first clear returns cleared:false (must retry), second clears A.
+    const clearedIds = [];
+    let forceFalse = true;
+    let healthReads = 0;
+    const freshLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => { healthReads += 1; return { ok: true, pid: 5001, bootCommit: BOOT_SHA, drain: runner.drainState() }; },
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => {
+          clearedIds.push(id);
+          if (forceFalse) { forceFalse = false; return { ok: true, status: 200, cleared: false, drain: runner.drainState() }; }
+          const cleared = runner.clearRequestDrain({ id });
+          return { ok: true, status: 200, cleared, drain: runner.drainState() };
+        },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+
+    // Tick 1: reads drain owner (A), sends clear(A) — never B — gets cleared:false so does not mark cleanup done.
+    await freshLoop.tick();
+    assert.ok(healthReads >= 1, "fresh coordinator must read runner drain owner first");
+    assert.deepEqual(clearedIds, [reqA.id], "must clear A by its own id, never queued B");
+    assert.equal(runner.drainState()?.request?.id, reqA.id, "runner still holds A after cleared:false");
+
+    // Tick 2: retries, reads owner (A), clears A with cleared:true.
+    await freshLoop.tick();
+    assert.deepEqual(clearedIds, [reqA.id, reqA.id], "must retry on cleared:false");
+    assert.equal(runner.drainState(), null, "A's drain must be cleared on retry");
+    assert.equal(readRestartRequest(w.home).id, reqB.id, "B remains current");
+    assert.equal(readRestartRequest(w.home).state, "queued", "B remains queued and untouched");
+
+    // Tick 3: cleanup marked complete after cleared:true, no more DELETEs.
+    await freshLoop.tick();
+    assert.equal(clearedIds.length, 2, "no further DELETE once cleared:true");
+
+    // Detached scan kills nothing now that A is cleared.
+    foundEntries = [{ agentId, tokenSha: "x", root: 601, pgid: 601, createdMs: drainA.since + 5000, cmd: "npm test", pids: [{ pid: 601 }] }];
+    const scanRes = await runner.scanDetached({ why: "drain" });
+    assert.equal(scanRes.refused.length, 0);
+    assert.deepEqual(fakeKills, [], "no detached work killed after fresh coordinator clears A");
+
+    // Id-less legacy drain with no open drain-holding request (B queued) clears with null.
+    const legacyCleared = [];
+    let legacyHeld = { id: "", tip: "" };
+    const legacyLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, drain: legacyHeld ? { kind: "request", request: legacyHeld } : null }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => { legacyCleared.push(id); legacyHeld = null; return { ok: true, cleared: true, drain: null }; },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+    await legacyLoop.tick();
+    assert.deepEqual(legacyCleared, [null], "id-less legacy drain cleared with null when B is queued");
+
+    // Restart-only drain (no .request) sends no DELETE /drain/request and marks cleanup complete.
+    const restartOnlyCleared = [];
+    const restartOnlyLoop = createRestartRequestLoop({
+      home: w.home,
+      env: w.env,
+      platform: "linux",
+      now: () => w.nowMs,
+      listAgents: async () => [],
+      heldList: async () => null,
+      runnerHealth: async () => ({ ok: true, drain: { kind: "restart", since: w.nowMs - 1000, until: w.nowMs + 60_000, reason: "vs restart" } }),
+      teams: () => TEAMS,
+      asleepTeams: () => [],
+      pauseRegistry: () => ({ teams: TEAMS }),
+      drain: {
+        set: async () => { throw new Error("must not set drain for queued B"); },
+        clear: async (id) => { restartOnlyCleared.push(id); return { ok: true, cleared: false }; },
+      },
+      runVs: async () => ({ ok: true, out: "" }),
+      fire: async () => { throw new Error("must not fire"); },
+      progressOf: () => null,
+      conferencesOf: () => [],
+      requesterWatch: () => false,
+    });
+    await restartOnlyLoop.tick();
+    await restartOnlyLoop.tick();
+    assert.deepEqual(restartOnlyCleared, [], "restart-only drain sends no /drain/request DELETE");
+  } finally {
+    runner.shutdown();
+  }
+});
+
+test("idea-4011 r5 L1: matching helper result abort during idle wait drops 'did not confirm' phrase", async () => {
+  const { stepRequest } = await import("../server/restart-request.mjs");
+  const w = createCoordWorld({ deadlineMin: 15 });
+  const req = readRestartRequest(w.home);
+  const firedAt = new Date(w.nowMs).toISOString();
+  const base = {
+    ...req,
+    state: "firing",
+    firedAt,
+    launch: { pending: true, at: firedAt },
+  };
+  const stepRes = stepRequest(base, {
+    now: w.nowMs + 5000,
+    leads: [],
+    drained: new Set(),
+    held: null,
+    results: [{
+      file: "restart-2026-12-27T18-00-00-000Z.json",
+      ok: false,
+      requestId: req.id,
+      controlAbort: { by: "owner", reason: "wrong tip" },
+      errors: ["aborted by owner while waiting for runner idle: wrong tip; nothing was stopped"],
+      startedAt: firedAt,
+      finishedAt: new Date(w.nowMs + 4000).toISOString(),
+    }],
+    asleep: new Set(),
+    verdicts: new Map(),
+    progress: null,
+    stamp: null,
+  });
+  assert.ok(stepRes !== null);
+  assert.equal(base.state, "aborted");
+  assert.equal(base.result?.controlAbort, true);
+  const status = formatRequestStatus(base, w.nowMs + 5000);
+  assert.doesNotMatch(status, /did not confirm/i);
+  assert.match(status, /vs restart abort by owner while the restart waited for runner idle: wrong tip; nothing was stopped/);
+
+  // Also works for persisted records without result.controlAbort (inferred from matching result + abortReason).
+  const legacyStatus = formatRequestStatus({
+    ...base,
+    result: { file: base.result.file, ok: false, finishedAt: base.result.finishedAt },
+  }, w.nowMs + 5000);
+  assert.doesNotMatch(legacyStatus, /did not confirm/i);
 });

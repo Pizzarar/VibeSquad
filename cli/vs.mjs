@@ -4571,6 +4571,10 @@ function assertSafeLaunchArg(a) {
 export const RESTART_STARTED_LINE = "restart-runtime started";
 /** Machine-readable guard outcome line emitted by scripts/restart-runtime.mjs after its pre-stop guard phase (mirrors GUARD_OUTCOME_PREFIX). */
 export const RESTART_GUARD_PREFIX = "restart-runtime guard: ";
+/** Machine-readable lock-wait marker emitted by scripts/restart-runtime.mjs when waiting on sync.lock (mirrors LOCK_WAIT_PREFIX, idea-4011). */
+export const RESTART_LOCK_WAIT_PREFIX = "restart-runtime lock-wait: ";
+/** Distinct exit code when vs restart started the helper but the pre-stop guard outcome is still pending (idea-4011 M1). */
+export const RESTART_PENDING_EXIT_CODE = 75;
 
 function parseRestartGuardOutcome(text) {
   for (const line of String(text ?? "").split(/\r?\n/)) {
@@ -4606,8 +4610,9 @@ export function writeRestartLaunchFailure(vsHome, error, extra = {}) {
  * - `"exited"`: pid exited without writing RESTART_STARTED_LINE
  * - `"unconfirmed"`: pid is still alive after timeoutMs and never wrote RESTART_STARTED_LINE
  */
-export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+export async function confirmRestartStarted(logFile, pid, { timeoutMs, lockWaitMs, waitForGuard = false, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
   const effectiveTimeoutMs = timeoutMs ?? (waitForGuard ? 30000 : 10000);
+  const effectiveLockWaitMs = lockWaitMs ?? (waitForGuard ? 35000 : 0);
   const readLog = () => { try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; } };
   const check = (text) => {
     const guard = parseRestartGuardOutcome(text);
@@ -4619,6 +4624,7 @@ export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGu
     return null;
   };
   const end = now() + effectiveTimeoutMs;
+  const maxEnd = end + Math.max(0, effectiveLockWaitMs);
   for (;;) {
     const text = readLog();
     const res = check(text);
@@ -4629,7 +4635,8 @@ export async function confirmRestartStarted(logFile, pid, { timeoutMs, waitForGu
       if (afterRes) return afterRes;
       return waitForGuard && after.includes(RESTART_STARTED_LINE) ? "exited_before_guard" : "exited";
     }
-    if (now() >= end) {
+    const deadline = waitForGuard && text.includes(RESTART_LOCK_WAIT_PREFIX) ? maxEnd : end;
+    if (now() >= deadline) {
       return waitForGuard && text.includes(RESTART_STARTED_LINE) ? "guard_pending" : "unconfirmed";
     }
     await sleep(250);
@@ -4706,10 +4713,17 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
       const fired = e.code === "FIRING" ? rr.readRestartRequest(vsHome) : null;
       const { ctl, ack } = await scriptControl({ kind: "extend", minutes, req: fired });
       const p = ack.progress;
-      process.stdout.write(ack.acked && p?.control?.nonce === ctl.nonce
-        ? `vs restart (pid ${ctl.pid}) now waits for runner idle until ${p.waitDeadline}${fired ? ` (${fired.id})` : ""}; the drain was refreshed to cover it.\n`
-        : ack.acked ? `vs restart (pid ${ctl.pid}) left its idle wait before reading the extend (${p?.phase ?? "exited"}); see vs restart status.\n`
+      if (ack.confirmed) {
+        const deadline = (ack.ack?.pid === ctl.pid && ack.ack?.nonce === ctl.nonce && ack.ack?.waitDeadline)
+          || (p?.pid === ctl.pid && p?.control?.nonce === ctl.nonce && p?.waitDeadline)
+          || new Date(ctl.extendUntil).toISOString();
+        process.stdout.write(`vs restart (pid ${ctl.pid}) now waits for runner idle until ${deadline}${fired ? ` (${fired.id})` : ""}; the drain was refreshed to cover it.\n`);
+      } else {
+        const phase = p && p.pid === ctl.pid ? p.phase : "exited";
+        process.stdout.write(ack.acked
+          ? `vs restart (pid ${ctl.pid}) left its idle wait before reading the extend (${phase}); see vs restart status.\n`
           : `extend to ${new Date(ctl.extendUntil).toISOString()} written for vs restart pid ${ctl.pid}; it reads it on its next 2 s poll (vs restart status shows the new wait deadline).\n`);
+      }
       return 0;
     }
     process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
@@ -4723,11 +4737,16 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
       let res;
       try { res = await scriptControl({ kind: "abort", reason: flags.reason ?? "", req: e.req ?? null }); } catch (e2) { throw e.code === "NONE" ? e : e2; } // no request and no waiting script: the old error
       const p = res.ack.progress;
-      process.stdout.write(res.ack.acked && p?.control?.nonce === res.ctl.nonce
-        ? `vs restart (pid ${res.ctl.pid}) aborted in its idle wait: nothing was stopped${e.req ? `; ${e.req.id} ends as aborted on the server's next tick` : ""}.\n`
-        : res.ack.acked ? `vs restart (pid ${res.ctl.pid}) left its idle wait before reading the abort (${p?.phase ?? "exited"}); see vs restart status.\n`
-          : `abort written for vs restart pid ${res.ctl.pid}; it reads it on its next 2 s poll and stops nothing (vs restart status).\n`);
-      return 0;
+      if (res.ack.confirmed) {
+        process.stdout.write(`vs restart (pid ${res.ctl.pid}) aborted in its idle wait: nothing was stopped${e.req ? `; ${e.req.id} ends as aborted on the server's next tick` : ""}.\n`);
+        return 0;
+      }
+      if (p && p.pid === res.ctl.pid && p.phase !== "waiting") {
+        process.stdout.write(`vs restart (pid ${res.ctl.pid}) left its idle wait before reading the abort (${p.phase}); could not confirm cancel; restart may still run (see vs restart status).\n`);
+        return 1;
+      }
+      process.stdout.write(`vs restart (pid ${res.ctl.pid}): could not confirm cancel; restart may still run (abort control written, no acknowledgment received; see vs restart status).\n`);
+      return 1;
     }
     process.stdout.write(`${rr.formatRequestStatus(req, now())}\n`);
     return 0;
@@ -4876,8 +4895,12 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
     }
     if (st === "exited") throw launchFail(`restart script pid ${pid} exited without starting (it never wrote "${RESTART_STARTED_LINE}" to the log)`);
     if (st === "guard_pending") {
-      process.stdout.write(`vs restart: pid ${pid} started, but its pre-stop guard outcome has not been logged yet (still probing); check the log/result below.\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
-      return 0;
+      if (requestId) {
+        process.stdout.write(`vs restart: still pending: ${requestId}, check vs restart status (pid ${pid} started, pre-stop guard outcome has not been logged yet).\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      } else {
+        process.stdout.write(`vs restart: still pending: pid ${pid} (pre-stop guard outcome has not been logged yet). Check ${path.join(vsHome, "vs-restart-progress.json")}, the log below, or whether pid ${pid} is still running.\nlog: ${logFile}\nresult: ${vsHome}/restart-<ts>.json\n`);
+      }
+      return RESTART_PENDING_EXIT_CODE;
     }
     if (st !== "started") process.stdout.write(`vs restart: pid ${pid} is alive but has not logged its start yet; check the log below.\n`);
   }

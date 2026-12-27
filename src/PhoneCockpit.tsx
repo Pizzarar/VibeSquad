@@ -144,8 +144,9 @@ const ABORTABLE = new Set(["queued", "requested", "draining", "ready"]);
 const ACTIVE = new Set([...ABORTABLE, "firing"]);
 const HOST_RESTART_URL = "/__vibesquad/restart-host";
 
-async function hostRestartCall(method: "GET" | "POST" | "DELETE", body?: unknown): Promise<{ ok: boolean; error?: string; request?: HostRestartReq }> {
-  const r = await fetch(HOST_RESTART_URL, { method, ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) });
+async function hostRestartCall(method: "GET" | "POST" | "DELETE", body?: unknown, queryId?: string): Promise<{ ok: boolean; error?: string; request?: HostRestartReq }> {
+  const url = method === "DELETE" && queryId ? `${HOST_RESTART_URL}?id=${encodeURIComponent(queryId)}` : HOST_RESTART_URL;
+  const r = await fetch(url, { method, ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) });
   return (await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }))) as { ok: boolean; error?: string; request?: HostRestartReq };
 }
 
@@ -185,10 +186,15 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
       setS({ phase: "done", msg: `Failed: ${String((e as Error)?.message ?? e)}` });
     }
   };
-  const host = async (method: "POST" | "DELETE") => {
+  const host = async (method: "POST" | "DELETE", id?: string | null) => {
+    const reqId = typeof id === "string" ? id : "";
+    if (method === "DELETE" && !reqId) {
+      setH({ phase: "done", msg: "Failed: that restart already ended" });
+      return;
+    }
     setH({ phase: "busy" });
     try {
-      const j = await hostRestartCall(method, method === "POST" ? { mode: "urgent" } : undefined);
+      const j = await hostRestartCall(method, method === "POST" ? { mode: "urgent" } : { id: reqId }, method === "DELETE" ? reqId : undefined);
       if (j.ok) setReq(j.request ?? null);
       setH({ phase: "done", msg: !j.ok ? `Failed: ${j.error ?? "unknown"}` : method === "DELETE" ? "Host restart aborted" : "Host restart requested" });
     } catch (e) {
@@ -226,7 +232,7 @@ function RestartHost({ hostRestart }: { hostRestart?: HostRestartReq }) {
           {ABORTABLE.has(liveState) && (
             <>
               {" "}
-              <button type="button" className="btn ghost small" data-testid="phone-restart-host-abort" disabled={h.phase === "busy"} onClick={() => void host("DELETE")}>Abort</button>
+              <button type="button" className="btn ghost small" data-testid="phone-restart-host-abort" disabled={h.phase === "busy"} onClick={() => void host("DELETE", live?.id)}>Abort</button>
             </>
           )}
         </div>

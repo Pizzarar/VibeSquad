@@ -3243,7 +3243,15 @@ async function handleRestartHost(req, res, { owner, rootDir, home = undefined, r
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
     if (req.method === "DELETE") {
-      const request = abortRestartRequest(home, { by: "owner", reason: "phone cockpit cancel" });
+      const qId = new URL(req.url, "http://x").searchParams.get("id");
+      const body = await readBody(req);
+      const rawId = qId !== null ? qId : body?.id;
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (!id) return sendJson(res, 400, { ok: false, error: "restart-host DELETE requires request id" });
+      if (qId !== null && typeof body?.id === "string" && body.id.trim() && body.id.trim() !== id) {
+        return sendJson(res, 400, { ok: false, error: "restart-host DELETE request id mismatch" });
+      }
+      const request = abortRestartRequest(home, { by: "owner", reason: "phone cockpit cancel", id });
       console.warn(`[vibesquad] restart-host: owner aborted ${request.id}`);
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }

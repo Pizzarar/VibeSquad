@@ -344,7 +344,7 @@ test("H2: Restart Host (Server & Runner) — two-step confirm, coordinated route
   // the button only opens the confirm; only Confirm POSTs, only Abort DELETEs
   assert.match(t, /data-testid="phone-restart-host-btn"[^>]*onClick=\{\(\) => setH\(\{ phase: "confirm" \}\)\}/);
   assert.match(t, /data-testid="phone-restart-host-confirm" onClick=\{\(\) => void host\("POST"\)\}/);
-  assert.match(t, /data-testid="phone-restart-host-abort"[^>]*onClick=\{\(\) => void host\("DELETE"\)\}/);
+  assert.match(t, /data-testid="phone-restart-host-abort"[^>]*onClick=\{\(\) => void host\("DELETE", live\?\.id\)\}/);
   assert.match(t, /const ABORTABLE = new Set\(\["queued", "requested", "draining", "ready"\]\)/, "no Abort once firing");
   assert.match(t, /<RestartHost hostRestart=\{host\?\.restartRequest \?\? null\} \/>/, "seeded from H1's host status");
 });

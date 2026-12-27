@@ -459,3 +459,49 @@ test('backgroundWork: a coarse (etimes) child dated up to its tolerance before i
   assert.deepEqual(backgroundWork([procs[0], { ...procs[1], createdMs: 5000 }], 100), [], 'a real pid-reuse gap still drops it');
   assert.deepEqual(backgroundWork([{ ...procs[0], createdTolMs: undefined }, { ...procs[1], createdTolMs: undefined, createdMs: 9900 }], 100), [], 'precise dates keep the 50 ms rule');
 });
+
+test('idea-4011 r3 H1: scanDetached skips kill when request drain id changes or clears during scan', async () => {
+  const kills = [];
+  let onScan = null;
+  let found = [];
+  const probe = {
+    scan: async () => { if (onScan) await onScan(); return found.map((e) => ({ ...e })); },
+    kill: async (entries) => { kills.push(entries.map((e) => e.root)); return { killed: entries, skipped: [] }; },
+    reapLedger: async () => ({ reaped: [], gone: [], skipped: [], left: [] }),
+  };
+  const h = harness({ detachedProbe: probe, detachedFile: path.join(tmp(), DETACHED_FILE) });
+  try {
+    const id = h.create();
+    const dA = h.runner.setRequestDrain({ id: 'rr-A', tip: 'abc1234', ttlMs: 60_000, reason: 'req A' });
+    await h.runner._detachedScan;
+    found = [{ agentId: id, tokenSha: 'x', root: 777, pgid: 777, createdMs: dA.since + 5000, cmd: 'nohup work', pids: [{ pid: 777 }] }];
+
+    // Case 1: drain A replaced by drain B mid-scan -> nothing killed.
+    onScan = () => {
+      h.runner.clearRequestDrain({ id: 'rr-A' });
+      h.runner.setRequestDrain({ id: 'rr-B', tip: 'def5678', ttlMs: 60_000, reason: 'req B' });
+    };
+    const r1 = await h.runner.scanDetached({ why: 'drain' });
+    assert.deepEqual(kills, [], 'must not kill when drain id changed from rr-A to rr-B during scan');
+    assert.deepEqual(r1.refused, []);
+    assert.equal(h.runner.timeline(id).find((e) => e.type === 'park-drain-refused'), undefined);
+
+    // Case 2: drain B cleared mid-scan -> nothing killed.
+    onScan = () => { h.runner.clearRequestDrain({ id: 'rr-B' }); };
+    const r2 = await h.runner.scanDetached({ why: 'drain' });
+    assert.deepEqual(kills, [], 'must not kill when drain cleared during scan');
+    assert.deepEqual(r2.refused, []);
+
+    // Case 3: no drain at scan start, stale A POST lands mid-scan -> nothing killed.
+    onScan = () => { h.runner.setRequestDrain({ id: 'rr-A', tip: 'abc1234', ttlMs: 60_000, reason: 'stale A' }); };
+    const r3 = await h.runner.scanDetached({ why: 'drain' });
+    assert.deepEqual(kills, [], 'must not kill when drain appeared mid-scan');
+    assert.deepEqual(r3.refused, []);
+
+    // Case 4: drain stays rr-A throughout scan -> killed normally.
+    onScan = null;
+    const r4 = await h.runner.scanDetached({ why: 'drain' });
+    assert.deepEqual(kills, [[777]]);
+    assert.deepEqual(r4.refused.map((e) => e.root), [777]);
+  } finally { h.runner.shutdown(); }
+});

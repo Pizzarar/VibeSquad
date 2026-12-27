@@ -1824,3 +1824,110 @@ test("u10-followups: runSyncAsync resolves hex-looking branch names via refs/hea
   assert.equal(literalSha.ok, true, literalSha.reason);
   assert.equal(literalSha.commit, tip1Sha);
 });
+
+test("idea-4011 M1: cancelled request A replaced by B never retries drain.set(A) or sends drain ask for A", async () => {
+  // Case 1: drain.set(A) returns 409, A is cancelled and B is queued before retry -> no second set(A), no send(A).
+  {
+    const home = tmp();
+    const events = [];
+    const reqA = request(home, { tip: "aaaa1111" });
+    let reqB = null;
+    const loop = createRestartRequestLoop({
+      home,
+      teams: () => TEAMS,
+      now: () => T0,
+      sleep: async () => {},
+      drainAdmitTimeoutMs: 5000,
+      drainAdmitIntervalMs: 10,
+      listAgents: async () => [OVE, BUG, UI],
+      heldList: async () => null,
+      runVs: async (args) => {
+        if (args[0] === "send") events.push(`send(${args[2].includes(reqA.id) ? "A" : "B"})`);
+        return { ok: true };
+      },
+      drain: {
+        set: async (r) => {
+          events.push(`set(${r.id === reqA.id ? "A" : "B"})`);
+          if (r.id === reqA.id && !reqB) {
+            abortRestartRequest(home, { by: "owner", reason: "superseded", now: T0 + 100 });
+            reqB = createRestartRequest(home, { tip: "bbbb2222", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", window: true, now: T0 + 200 });
+            events.push("B queued");
+          }
+          return { status: 409, body: { error: "restart gate closed", until: T0 + 30_000 } };
+        },
+        clear: async (id) => { events.push(`clear(${id === reqA.id ? "A" : id})`); },
+      },
+    });
+    const res = await loop.tick();
+    assert.equal(res.dropped, true);
+    assert.deepEqual(events, ["set(A)", "B queued"], "no retry set(A) and no send(A) after B takes over");
+    assert.equal(readRestartRequest(home).id, reqB.id);
+    assert.equal(readRestartRequest(home).state, "queued");
+  }
+
+  // Case 2: drain.set(A) returns 200 while A is cancelled and B is queued in-flight -> clear(A) runs, no send(A).
+  {
+    const home = tmp();
+    const events = [];
+    const reqA = request(home, { tip: "aaaa1111" });
+    let reqB = null;
+    const loop = createRestartRequestLoop({
+      home,
+      teams: () => TEAMS,
+      now: () => T0,
+      sleep: async () => {},
+      listAgents: async () => [OVE, BUG, UI],
+      heldList: async () => null,
+      runVs: async (args) => {
+        if (args[0] === "send") events.push(`send(${args[2].includes(reqA.id) ? "A" : "B"})`);
+        return { ok: true };
+      },
+      drain: {
+        set: async (r) => {
+          events.push(`set(${r.id === reqA.id ? "A" : "B"})`);
+          if (r.id === reqA.id && !reqB) {
+            abortRestartRequest(home, { by: "owner", reason: "superseded", now: T0 + 100 });
+            reqB = createRestartRequest(home, { tip: "bbbb2222", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", window: true, now: T0 + 200 });
+            events.push("B queued");
+          }
+          return { status: 200 };
+        },
+        clear: async (id) => { events.push(`clear(${id === reqA.id ? "A" : id})`); },
+      },
+    });
+    const res = await loop.tick();
+    assert.equal(res.dropped, true);
+    assert.deepEqual(events, ["set(A)", "B queued", "clear(A)"], "stale accepted drain is cleared and no send(A) is emitted");
+  }
+
+  // Case 3: A is cancelled and B queued between two queued drain asks -> second send(A) is dropped.
+  {
+    const home = tmp();
+    const events = [];
+    const reqA = request(home, { tip: "aaaa1111" });
+    let reqB = null;
+    let firstSend = true;
+    const loop = createRestartRequestLoop({
+      home,
+      teams: () => TEAMS,
+      now: () => T0,
+      listAgents: async () => [OVE, BUG, UI],
+      heldList: async () => null,
+      runVs: async (args) => {
+        if (args[0] === "send") {
+          events.push(`send(${args[2].includes(reqA.id) ? "A" : "B"})`);
+          if (firstSend) {
+            firstSend = false;
+            abortRestartRequest(home, { by: "owner", reason: "superseded", now: T0 + 100 });
+            reqB = createRestartRequest(home, { tip: "bbbb2222", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", window: true, now: T0 + 200 });
+            events.push("B queued");
+          }
+        }
+        return { ok: true };
+      },
+    });
+    await loop.tick();
+    assert.deepEqual(events, ["send(A)", "B queued"], "queued drain ask send(A) is dropped after B replaces A");
+    assert.equal(readRestartRequest(home).id, reqB.id);
+  }
+});

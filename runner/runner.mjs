@@ -1119,17 +1119,19 @@ export class Runner {
     const since = prev?.id === rid ? prev.since : now; // a refresh of the same request keeps its window
     this._reqDrain = { id: rid, tip: String(tip ?? '').slice(0, 64), since, until: now + ttl, reason: String(reason ?? '').slice(0, 200) };
     clearTimeout(this._reqDrainTimer);
-    this._reqDrainTimer = setTimeout(() => this.clearRequestDrain(), ttl);
+    this._reqDrainTimer = setTimeout(() => this.clearRequestDrain({ id: rid }), ttl);
     this._reqDrainTimer.unref?.();
     this._writeDrainFile();
     this._armDetachedScan();
     return this.drainState();
   }
 
-  /** Ends the restart request's drain; with `id`, only that request's. True when one was active and ended. */
+  /** Ends the restart request's drain; with `id`, only that request's; with no `id`, only an id-less legacy drain. True when one was active and ended. */
   clearRequestDrain({ id = null } = {}) {
     const cur = this._reqDrain;
-    if (!cur || (id && cur.id !== String(id))) return false;
+    if (!cur) return false;
+    const target = typeof id === 'string' && id.trim() ? id.trim() : null;
+    if (target ? cur.id !== target : Boolean(cur.id)) return false;
     const was = Date.now() < cur.until;
     clearTimeout(this._reqDrainTimer);
     this._reqDrainTimer = null;
@@ -1145,7 +1147,7 @@ export class Runner {
   }
 
   _requestDrainState() {
-    if (this._reqDrain && Date.now() >= this._reqDrain.until) this.clearRequestDrain();
+    if (this._reqDrain && Date.now() >= this._reqDrain.until) this.clearRequestDrain({ id: this._reqDrain.id || null });
     return this._reqDrain;
   }
 
@@ -1226,7 +1228,13 @@ export class Runner {
   async scanDetached({ why = 'drain' } = {}) {
     if (!this.detachedProbe) return null;
     if (this._detachedScan) return this._detachedScan;
-    const run = (async () => {
+    const doScan = async () => {
+      const startDrain = why === 'drain' && !this._shutDown ? this.drainState() : null;
+      const sameDrain = (a, b) => {
+        if (!a || !b) return false;
+        if (a.kind === 'restart' || b.kind === 'restart') return a.kind === 'restart' && b.kind === 'restart';
+        return Boolean(a.request?.id && b.request?.id && a.request.id === b.request.id);
+      };
       const agents = new Map();
       let since = Infinity;
       for (const [id, tok] of this.tokensById) { agents.set(sha256(tok), id); since = Math.min(since, this._tokenAt.get(id) ?? 0); }
@@ -1234,21 +1242,26 @@ export class Runner {
       const rawFound = await this.detachedProbe.scan({ agents, cliPids: this._liveCliPids(), protectedPids: [process.pid, process.ppid], selfPid: process.pid, since: Number.isFinite(since) ? since : 0 });
       const found = Array.isArray(rawFound) ? rawFound.map((w) => (w && typeof w.cmd === 'string' ? { ...w, cmd: maskCommandSecrets(w.cmd) } : w)) : [];
       const d = why === 'drain' && !this._shutDown ? this.drainState() : null;
-      const late = d ? found.filter((w) => Number.isFinite(w.createdMs) && w.createdMs >= d.since + 1000) : [];
+      const drainActive = Boolean(d && startDrain && sameDrain(startDrain, d));
+      const late = drainActive ? found.filter((w) => Number.isFinite(w.createdMs) && w.createdMs >= d.since + 1000) : [];
       let refused = [];
       let skipped = [];
-      if (late.length) ({ killed: refused, skipped } = await this.detachedProbe.kill(late));
-      for (const e of refused) this._noticeDetachedRefused(e, d);
+      if (late.length && sameDrain(d, this.drainState())) ({ killed: refused, skipped } = await this.detachedProbe.kill(late));
+      const reportDrain = refused.length || drainActive ? d : null;
+      for (const e of refused) this._noticeDetachedRefused(e, reportDrain);
       const keep = found.filter((w) => !refused.includes(w));
       this.detached = keep;
       try { await writeDetachedLedger(this.detachedFile, keep); this._ledgerWritten = true; } catch (err) { console.error('detached ledger write failed', err); }
       const fresh = keep.filter((w) => !this._detachedSeen.has(`${w.root}:${w.createdMs}`));
       for (const w of fresh) this._detachedSeen.add(`${w.root}:${w.createdMs}`);
       const tag = (w) => ({ ...w, ...this._teamLane(w.agentId) });
-      if (refused.length || skipped.length || fresh.length) this._reportDetached({ why, refused: refused.map(tag), found: fresh.map(tag), skipped, ...(d ? { drain: d } : {}) });
+      if (refused.length || skipped.length || fresh.length) this._reportDetached({ why, refused: refused.map(tag), found: fresh.map(tag), skipped, ...(reportDrain ? { drain: reportDrain } : {}) });
       return { why, found: keep, refused, skipped };
-    })();
+    };
+    let start;
+    const run = new Promise((resolve, reject) => { start = () => doScan().then(resolve, reject); });
     this._detachedScan = run;
+    start();
     try { return await run; } finally { if (this._detachedScan === run) this._detachedScan = null; }
   }
 
@@ -4297,7 +4310,7 @@ export class Runner {
       clearTimeout(this._reqDrainTimer);
       this._reqDrainTimer = null;
       this._reqDrain = null;
-    } else { this.clearDrain(); this.clearRequestDrain(); } // the drains end with this runner (their timers and the hook's file)
+    } else { this.clearDrain(); if (this._reqDrain) this.clearRequestDrain({ id: this._reqDrain.id || null }); } // the drains end with this runner (their timers and the hook's file)
     const waiting = new Set(this.queue.map((j) => j.id)); // agents with a queued, unstarted input: their log must keep ending in `queued` so the next boot re-enqueues them
     this.queue.length = 0;
     for (const e of this.live.values()) {
