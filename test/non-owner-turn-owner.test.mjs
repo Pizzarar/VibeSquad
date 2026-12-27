@@ -587,11 +587,12 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     });
     await compactor.run({ id: leadId, provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "bug-chaser" } });
 
-    // 5. server/token-watch.mjs (Buddy warn nudge)
+    // 5. server/token-watch.mjs (Buddy 150k compaction sends /compact with serverPing: true; no 80k warning after r5 H3)
     const tw = startTokenWatcher({
       runner: backend,
       rootDir: root,
       baseHome: home,
+      compactor,
       pollMs: 60_000,
     });
     try {
@@ -600,8 +601,8 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
         provider: "claude",
         status: "idle",
         cwd,
-        labels: { team: "vibesquad", lane: "bug-chaser", role: "brainstorm", "vs.token-warned": "" },
-        lastUsage: { contextWindowUsedTokens: 100_000, contextWindowTokens: 200_000 },
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "brainstorm" },
+        lastUsage: { contextWindowUsedTokens: 160_000, contextWindowTokens: 200_000 },
       }, { source: "test" });
 
       // 6. server/lead-handoff.mjs (coordinator evaluateLead -> sendMessage wraps with serverPing: true)
@@ -633,7 +634,7 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     assertServerTurn(buddyTimeline, "idea-3070-test", "inbox");
     assertServerTurn(leadTimeline, "[site:idle-kick] open item", "idle-lane-kick");
     assertServerTurn(leadTimeline, "/compact", "compact-step");
-    assertServerTurn(buddyTimeline, "Context check: you are past the warn threshold.", "token-watch");
+    assertServerTurn(buddyTimeline, "/compact", "token-watch");
     assertServerTurn(leadTimeline, "handoff", "lead-handoff");
   } finally {
     await boot.close().catch(() => {});
