@@ -587,7 +587,11 @@ const WAKE_TYPES = new Set(["done", "blocker", "decision", "needs-you", "you", L
 // - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
 // - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded)
 // - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
-export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
+// idea-4045: permanent cert/authority errors (idea-1428: unknown CA/authority, cert verify failed, wrong TLS version) are never
+// transient, same tokens as src/antigravity.ts TLS_TRANSIENT_RE and runner/adapters/acp.mjs UPSTREAM_FAILURE_RE. handleFailure also
+// checks PERMANENT_TLS_ERROR first, so a message that carries another transient token (googleapis, EOF) is not retried either.
+export const PERMANENT_TLS_ERROR = /unknown\s+(?:ca\b|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number/i;
+export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown\s+(?:ca\b|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
 const MAX_RETRIES = 2;
 const MAX_TEXT = 240;
 const REPO_ROOT = path.resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta?.dirname === "string" ? path.join(import.meta.dirname, "..", "..") : path.join(os.homedir(), "projects", "VibeSquad")));
@@ -4865,8 +4869,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 1: before agent.create ---------------------------------------
 
     type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void | Promise<void> };
+    /** idea-2728: who holds this dispatch lease token. `id`: a live agent; `archived`: an archived one; `unknown`: no roster
+     * API or an unreadable roster (Solid859 M1: never read as "not created"). Empty object: the roster has no such agent. */
+    const dispatchLeaseHolder = async (token: string): Promise<{ id?: string; archived?: string; unknown?: boolean }> => {
+      if (!token || !paseoApi?.agents?.list) return { unknown: true };
+      try {
+        // Solid867 M2: the runner roster facade (runner-hooks.mjs agents.list) drops archived agents unless
+        // filter.includeArchived is set; the archived-holder branch below needs them.
+        const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true } } as any);
+        const hits = ((res?.entries ?? []) as any[]).map(e => e?.agent)
+          .filter(a => a?.id && a.labels?.["vs.dispatch-lease"] === token);
+        const live = hits.find(a => !a.archivedAt);
+        if (live) return { id: String(live.id) };
+        return hits.length ? { archived: String(hits[0].id) } : {};
+      } catch (err) {
+        log(`dispatch lease lookup failed: ${err}`);
+        return { unknown: true };
+      }
+    };
+    // Solid859 M1: a waiver whose dispatch outcome is uncertain (the runner request went out, no id came back, no live holder
+    // found) stays reserved here until agent.created binds it by vs.dispatch-lease. It is never released for reuse while the
+    // runner may still create the reviewer; after the slot TTL the entry is dropped and the waiver stays charged.
+    const pendingWaivers = new Map<string, (id?: string) => void | Promise<void>>();
+    // agent.created can land before the id-less settlement (the agent was made, the POST response was lost): remember it.
+    const createdByLease = new Map<string, string>();
+    const holdPendingWaiver = (token: string, settle: (id?: string) => void | Promise<void>) => {
+      pendingWaivers.set(token, settle);
+      const timer = setTimeout(() => { if (pendingWaivers.get(token) === settle) pendingWaivers.delete(token); }, 30 * 60_000);
+      (timer as any).unref?.();
+    };
     stops.push(
-      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
+      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string, opts?: { uncertain?: boolean }) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
         const st = stepTimer() as StepTimer & { team?: string; lane?: string };
         const dispatch: Dispatch = {};
@@ -4874,21 +4907,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const out = await beforeAgentCreate(ctx, st, dispatch);
           const { lease, settleWaiver } = dispatch;
           if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
-          if (lease || settleWaiver) ctx.onDispatch?.(async id => {
-            try { await settleWaiver?.(id); }
+          // uncertain: the runner request went out but no id came back (POST timeout, lost response), so the runner may
+          // still create the agent. Without it, an id-less settlement is a confirmed non-creation (failed before the request).
+          if (lease || settleWaiver) ctx.onDispatch?.(async (dispatchedId, { uncertain = false } = {}) => {
+            // idea-2728: an "aborted" dispatch (no id: the create call failed or timed out) may still have created the agent.
+            // Reconcile by its vs.dispatch-lease label first, so the waiver and slot follow the live agent instead of being
+            // released (which let a second waived-stamped reviewer start and queue a second spot-check card).
+            const holder = !dispatchedId && lease ? await dispatchLeaseHolder(lease.token) : {};
+            const id = dispatchedId || holder.id || (lease && createdByLease.get(lease.token)) || undefined;
+            if (id && !dispatchedId) log(`dispatch settlement: aborted dispatch reconciled to ${id} by vs.dispatch-lease`);
+            // Solid859 M1/M2: no live holder yet but the runner outcome is uncertain: keep the waiver reserved for a late
+            // agent.created bind and keep the slot counted (short grace); never free either for reuse.
+            const hold = !id && !holder.archived && uncertain && !!lease;
+            if (hold) log(`dispatch settlement: outcome uncertain for lease ${lease.token}${holder.unknown ? " (roster unreadable)" : ""}; waiver and slot stay reserved for a late agent.created`);
+            try {
+              if (hold) { if (settleWaiver) holdPendingWaiver(lease.token, settleWaiver); }
+              else await settleWaiver?.(id || holder.archived);
+            }
             catch (err) {
               log(`review-waiver settlement failed for ${id || "aborted dispatch"}: ${err}`);
               throw Object.assign(new Error("Review waiver settlement failed"), { code: "WAIVER_SETTLEMENT_FAILED" });
             }
             finally {
-              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token))
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token, { tombstone: hold }))
                 .catch(e => log(`dispatch slot settlement failed: ${e}`));
             }
           }, lease?.token);
           return out;
         } catch (err) {
           try { await dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
-          if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
+          // The hook refused before any runner request: confirmed non-creation, release outright.
+          if (dispatch.lease) await slots.releasePending(dispatch.lease.token, { tombstone: false }).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
             const labels = ctx.request.labels ?? ctx.request.config?.labels ?? {};
@@ -7371,6 +7420,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         try {
           const token = agent.labels?.["vs.dispatch-lease"];
           if (token) await slots.bind(token, agent.id).catch(e => log(`dispatch bind failed: ${e}`));
+          if (token) {
+            createdByLease.set(token, agent.id);
+            setTimeout(() => createdByLease.delete(token), 30 * 60_000).unref?.();
+          }
+          // Solid859 M1: a waiver held on an uncertain settlement binds to the late-created reviewer.
+          const heldWaiver = token ? pendingWaivers.get(token) : undefined;
+          if (heldWaiver) {
+            pendingWaivers.delete(token);
+            try { await heldWaiver(agent.id); } catch (e) { log(`late review-waiver bind failed for ${agent.id}: ${e}`); }
+          }
           const { snap: me, labels, fromPayload } = await labelsFor(paseo, agent);
           st.mark("labels-for");
           if (fromPayload && Object.keys(labels).length === 0) {
@@ -8133,6 +8192,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const message = String(error.message ?? "");
       const rateLimited = error.kind === "transient-rate-limit";
       if (regionBlocked || REGION_BLOCKED_RE.test(message)) return false;
+      if (PERMANENT_TLS_ERROR.test(message)) {
+        log(`TLS cert/authority error on ${agent.id}: not transient, no A4 retry (idea-4045)`);
+        return false;
+      }
       if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return false;
       const metric = (detail: string) => {
         if (rateLimited) logProfileMetric(agent.labels ?? {}, agent.cwd, `fallback=transient kind=transient-rate-limit agent=${agent.id} provider=${agent.provider} pool=${spawnFamily(agent.provider, agent.model)} ${detail}`, [agent.id]);

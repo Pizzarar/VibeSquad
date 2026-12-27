@@ -575,6 +575,14 @@ export function maxLiveFromEnv(env = process.env) {
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_LIVE;
 }
 
+// Solid867 M1: a create that failed after its `created` record was (or may have been) written: the agent exists, so the
+// answer is a 5xx (the server's dispatch settlement reads 4xx as "nothing was created"). Code and message are kept.
+const postCreateFailure = (err) => {
+  try {
+    if (err && typeof err === 'object' && !Object.isFrozen(err)) { err.status = 500; return err; }
+  } catch { /* fall through to a wrapper */ }
+  return Object.assign(new Error(err?.message ?? String(err), { cause: err }), { status: 500, ...(err?.code ? { code: err.code } : {}) });
+};
 const adapterProvider = (provider) => PROVIDER_ALIASES[provider] ?? provider;
 
 // Concurrent RUNNING TURNS per provider family. Over the cap a send/create is queued (FIFO), never refused.
@@ -1347,12 +1355,28 @@ export class Runner {
       const parentRes = parentId ? this._resolveRetiredLeadTarget(parentId) : null;
       if (parentRes?.targetId) cleanMeta.labels['vs.parent'] = parentRes.targetId;
     }
-    this._registerWorktreeRun(() => {
-      validateCreate({ model, cwd, meta: cleanMeta });
-      cwd = path.resolve(cwd);
-      this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
-      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
-    });
+    let createdWrite = false;
+    try {
+      this._registerWorktreeRun(() => {
+        validateCreate({ model, cwd, meta: cleanMeta });
+        cwd = path.resolve(cwd);
+        this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
+        createdWrite = true;
+        this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+      });
+    } catch (err) {
+      throw createdWrite ? postCreateFailure(err) : err;
+    }
+    try {
+      return this._createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId });
+    } catch (err) {
+      throw postCreateFailure(err);
+    }
+  }
+
+  // Solid867 M1: everything after the `created` record. A failure here answers 500 (postCreateFailure), never the 4xx a
+  // pre-record refusal gets, so the VS server keeps the dispatch's waiver and slot reserved for the agent that may exist.
+  _createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId }) {
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
     const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
     if (serverPing === true) createProvenance.serverPing = true;

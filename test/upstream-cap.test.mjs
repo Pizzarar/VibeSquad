@@ -6,7 +6,7 @@ import path from 'node:path';
 import { capProviderOnUpstreamExit, UPSTREAM_CAP_TTL_MS, toTimeline } from '../server/backend/runner-backend.mjs';
 import { lastAssistantText } from '../server/mcp/tools.mjs';
 import { UPSTREAM_FAILURE_RE } from '../runner/adapters/acp.mjs';
-import { TRANSIENT_ERROR } from '../server/hooks/agent-duties.ts';
+import { PERMANENT_TLS_ERROR, TRANSIENT_ERROR } from '../server/hooks/agent-duties.ts';
 import { isTransientErrorText } from '../src/transientBlip.ts';
 import { readCappedProviders, setProviderCapped, isProviderOverQuota } from '../server/provider-failover.mjs';
 
@@ -92,7 +92,18 @@ test('TLS/cert transient errors stay in parity across UPSTREAM_FAILURE_RE, TRANS
   ]) {
     assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, `UPSTREAM_FAILURE_RE permanent TLS non-match: ${m}`);
     assert.equal(isTransientErrorText(m), false, `isTransientErrorText permanent TLS non-match: ${m}`);
+    // idea-4045: the A4 retry classifier agrees.
+    assert.doesNotMatch(m, TRANSIENT_ERROR, `TRANSIENT_ERROR permanent TLS non-match: ${m}`);
+    assert.match(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR: ${m}`);
   }
+  for (const m of tlsCases) assert.doesNotMatch(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR transient non-match: ${m}`);
+  // Solid859 L1: "unknown CA" is word-bounded, so "unknown cause" stays a transient EOF.
+  for (const m of ['EOF: unknown cause', 'TLS handshake: unknown cause', 'unexpected EOF (unknown caller)']) {
+    assert.doesNotMatch(m, PERMANENT_TLS_ERROR, `PERMANENT_TLS_ERROR unknown-cause non-match: ${m}`);
+    assert.match(m, TRANSIENT_ERROR, `TRANSIENT_ERROR unknown-cause match: ${m}`);
+  }
+  assert.match('x509: unknown CA', PERMANENT_TLS_ERROR);
+  assert.doesNotMatch('TLS handshake: x509: unknown CA', TRANSIENT_ERROR);
 });
 
 test('exit.error reaches lastMessage (vs status / digest) instead of an empty string', () => {

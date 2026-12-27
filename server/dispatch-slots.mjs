@@ -11,7 +11,8 @@ function validateLedger(doc) {
     if (!lease || typeof lease.token !== "string" || !lease.token
       || typeof lease.pool !== "string" || !lease.pool || typeof lease.role !== "string" || !lease.role
       || typeof lease.unknown !== "boolean" || !Number.isFinite(lease.until)
-      || (lease.id != null && typeof lease.id !== "string")) {
+      || (lease.id != null && typeof lease.id !== "string")
+      || (lease.released != null && typeof lease.released !== "boolean")) {
       throw new Error("Invalid dispatch ledger: malformed lease");
     }
   }
@@ -23,6 +24,12 @@ function validateLedger(doc) {
 
 // Runner creation can be in a CLI process and completion in the server. Read
 // once for ranking and recheck under the shared file lock at admission.
+// idea-2728 / Solid859 M2: a pending lease whose runner outcome is uncertain (the create request went out, no id came back)
+// stays COUNTED for this short grace, so a late agent.created bind (the runner created the agent after the spawn call gave
+// up) takes it over and no replacement can take its slot or its unknown-quota canary meanwhile. A confirmed non-creation
+// (tombstone: false) frees the slot at once.
+export const RELEASED_LEASE_GRACE_MS = 5 * 60_000;
+
 export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.now } = {}) {
   const empty = () => ({ leases: [], stopped: [], notices: [] });
   let data = empty();
@@ -56,6 +63,7 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   function state(pool, role, known) {
     prune();
     if (!known && data.stopped.includes(pool)) return { blocked: "canary-failed" };
+    // Uncertain (released) leases still count until bound or expired (Solid859 M2).
     if (!known && data.leases.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
     return { count: data.leases.filter(l => l.pool === pool).length };
   }
@@ -82,13 +90,31 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
       });
       return lease;
     },
-    releasePending(token) {
-      return change(() => { data.leases = data.leases.filter(l => l.token !== token || l.id); });
+    // tombstone=false: confirmed non-creation (a tools-off guest call, a refusal before the runner request): drop it outright.
+    // Otherwise the outcome is uncertain: keep it counted, bounded to the short grace, until a late bind or expiry.
+    releasePending(token, { tombstone = true } = {}) {
+      return change(() => {
+        const lease = data.leases.find(l => l.token === token && !l.id);
+        if (!lease) return;
+        if (!tombstone) {
+          data.leases = data.leases.filter(l => l !== lease);
+          return;
+        }
+        lease.released = true;
+        lease.until = Math.min(lease.until, clock() + RELEASED_LEASE_GRACE_MS);
+      });
     },
     bind(token, id) {
       return change(() => {
         const lease = data.leases.find(l => l.token === token);
-        if (lease && !lease.id) lease.id = id;
+        if (!lease || lease.id) return;
+        lease.id = id;
+        // idea-2728: the agent exists after all: the (still counted) lease gets its full TTL back. It never adds a lease, so a
+        // late bind cannot push the pool over its limit or start a second canary.
+        if (lease.released) {
+          delete lease.released;
+          lease.until = clock() + ttlMs;
+        }
       });
     },
     async finish(id, failed = false) {

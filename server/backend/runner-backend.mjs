@@ -120,6 +120,20 @@ async function retryWorktreeCleanup(request, budgetMs = 10_000) {
   }
 }
 
+// Solid867 M1: transport codes raised before the create request reached the runner (no socket, no route, no listener).
+const PRE_CONNECT_CODES = new Set(["ECONNREFUSED", "ENOENT", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT"]);
+/**
+ * Solid867 M1: may a failed POST /agents still have created the agent? Uncertain: a timeout, a mid-flight reset or hang-up
+ * (any transport code but a pre-connect one, from fetch's `cause.code`) or a 5xx (the runner answers 500 for any failure
+ * after its `created` record). Confirmed not created: never sent, a pre-connect refusal (ECONNREFUSED & co), a 4xx (the
+ * runner refuses before that record), status 0 (no runner) or a status-less local error (raised before the socket is used).
+ */
+export function createOutcomeUncertain(err, posted) {
+  if (!posted || !err) return false;
+  if (err.transport === true) return err.timedOut === true || !PRE_CONNECT_CODES.has(err.code);
+  return Number.isInteger(err.status) && err.status >= 500;
+}
+
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
 /** The runner-client request option for a backend call's opts: only when the caller was given explicitly (null = admin). */
@@ -1745,6 +1759,9 @@ export class RunnerBackend {
     };
     let settleDispatch;
     let dispatchToken;
+    // Solid859 M1/M2: set once the create request leaves. A failure after that is classified by createOutcomeUncertain
+    // (Solid867 M1); a reply without an id is uncertain; a failure before it is a confirmed non-creation.
+    let posted = false;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       if (seat) {
@@ -1891,6 +1908,7 @@ export class RunnerBackend {
         // during setup (hooks, prefix, a retry) never sends the request that would start Claude.
         created = await retryWorktreeCleanup(() => {
           if (signal?.aborted) throw Object.assign(new Error("create cancelled before the runner request"), { code: "SPAWN_CANCELLED", status: 499 });
+          posted = true;
           return this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
@@ -1914,7 +1932,7 @@ export class RunnerBackend {
       if (settleDispatch) {
         const settle = settleDispatch;
         settleDispatch = undefined;
-        await settle(id).catch(err => {
+        await settle(id, { uncertain: !id }).catch(err => {
           if (err?.code === "WAIVER_SETTLEMENT_FAILED") throw err;
           console.warn(`dispatch bind: ${err}`);
         });
@@ -1925,7 +1943,7 @@ export class RunnerBackend {
       Object.defineProperty(agent, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
       return agent;
     } catch (err) {
-      if (settleDispatch) await settleDispatch().catch(e => console.warn(`dispatch release: ${e}`));
+      if (settleDispatch) await settleDispatch(undefined, { uncertain: createOutcomeUncertain(err, posted) }).catch(e => console.warn(`dispatch release: ${e}`));
       try {
         if (err && (typeof err === "object" || typeof err === "function")) {
           Object.defineProperty(err, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
