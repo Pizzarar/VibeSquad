@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import * as council from "./council-ask.mjs";
 import { cleanSlateItemText, formatSlateCardTitle, parseSlateItems } from "./conference-slate-items.mjs";
 import { spawnFamily } from "./provider-failover.mjs";
+import { LOCAL_MODEL_ROUTES, localRouteOf } from "./provider-registry.mjs";
 
 export const ALLOWED_MARKS = new Set(["keep", "talk", "cut"]);
 export const ALLOWED_SIZES = new Set(["S", "M", "L"]);
@@ -1705,24 +1706,57 @@ function isToolsOffSeat(seat) {
   return Boolean(seat && Array.isArray(seat.toolsAllowed) && seat.toolsAllowed.length === 0);
 }
 
-/** Pick the fastest available tools-off model for card extraction. Never returns a tool-capable guest. */
+/**
+ * Identify the data-destination backend key for a seat so card extraction stays bound to room.lineup.
+ * Local model routes (e.g. ollama/*) map to a distinct `local:<id>` key so a local-only lineup can never
+ * authorize a hosted provider even if they share a CLI wrapper. Unresolvable entries return "" (fail closed).
+ */
+function seatAuthBackend(seat, localRoutes = LOCAL_MODEL_ROUTES) {
+  if (!seat || typeof seat !== "object") return "";
+  const provider = typeof seat.provider === "string" ? seat.provider.trim().toLowerCase() : "";
+  const model = typeof seat.model === "string" ? seat.model.trim() : "";
+  if (!provider && !model) return "";
+  const routes = localRoutes && typeof localRoutes === "object" ? localRoutes : LOCAL_MODEL_ROUTES;
+  const localRoute = model ? localRouteOf(model, routes) : null;
+  if (localRoute) return `local:${localRoute.id}`;
+  if (provider && Object.hasOwn(routes, provider)) return `local:${provider}`;
+  if (!provider) return "";
+  return spawnFamily(provider, model).trim().toLowerCase();
+}
+
+function authorizedBackendsForRoom(room, localRoutes = LOCAL_MODEL_ROUTES) {
+  const backends = new Set();
+  for (const seat of Array.isArray(room?.lineup) ? room.lineup : []) {
+    const backend = seatAuthBackend(seat, localRoutes);
+    if (backend) backends.add(backend);
+  }
+  return backends;
+}
+
+/** Pick the fastest available tools-off model authorized by room.lineup for card extraction. Never returns a tool-capable or unseated-backend guest. */
 export function pickExtractorSeat(room, capOpts = {}) {
-  const available = council.guestSeats(council.withLastQuota(capOpts)).filter(s => s.available && isToolsOffSeat(s));
-  if (!available.length) return null;
+  const localRoutes = capOpts?.localRoutes && typeof capOpts.localRoutes === "object" ? capOpts.localRoutes : LOCAL_MODEL_ROUTES;
+  const authorizedBackends = authorizedBackendsForRoom(room, localRoutes);
+  if (!authorizedBackends.size) return null;
+
+  const authorizedAvailable = council.guestSeats(council.withLastQuota(capOpts)).filter(
+    s => s.available && isToolsOffSeat(s) && authorizedBackends.has(seatAuthBackend(s, localRoutes)),
+  );
+  if (!authorizedAvailable.length) return null;
 
   for (const modelId of PREFERRED_EXTRACTOR_MODELS) {
-    const match = available.find(s => s.model === modelId);
+    const match = authorizedAvailable.find(s => s.model === modelId);
     if (match) return match;
   }
 
   const lineupKeys = new Set((room?.lineup ?? []).map(s => `${s?.provider}:${s?.model}`.toLowerCase()));
-  const lineupNoTools = available.find(s => lineupKeys.has(`${s.provider}:${s.model}`.toLowerCase()));
+  const lineupNoTools = authorizedAvailable.find(s => lineupKeys.has(`${s.provider}:${s.model}`.toLowerCase()));
   if (lineupNoTools) return lineupNoTools;
 
-  const nonOllamaNoTools = available.find(s => !s.model.startsWith("ollama/"));
-  if (nonOllamaNoTools) return nonOllamaNoTools;
+  const nonLocalNoTools = authorizedAvailable.find(s => !seatAuthBackend(s, localRoutes).startsWith("local:"));
+  if (nonLocalNoTools) return nonLocalNoTools;
 
-  return available[0];
+  return authorizedAvailable[0];
 }
 
 /**

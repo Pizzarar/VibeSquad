@@ -4808,3 +4808,161 @@ test("Conf118 M1: stale legacy sourceRevision is retired to non-matching v2 sent
     }
   }
 });
+
+test("Conf120 H1: pickExtractorSeat binds extraction strictly to room.lineup backends (local-only, single hosted, empty)", async () => {
+  // 1. Real provider registry: local-only ollama/qwen3-coder:30b must NEVER select claude-sonnet-5-5.
+  const realRegistryCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+  };
+  const localOnlyRoom = {
+    title: "Local Only",
+    lineup: [{ provider: "opencode", model: "ollama/qwen3-coder:30b" }],
+    slate: "## Plan\n- Keep everything local",
+    rounds: [],
+  };
+  const pickedLocalReal = pickExtractorSeat(localOnlyRoom, realRegistryCaps);
+  assert.ok(pickedLocalReal, "expected local ollama seat to be selected when available");
+  assert.equal(pickedLocalReal.model, "ollama/qwen3-coder:30b");
+  assert.notEqual(pickedLocalReal.provider, "claude");
+
+  // 2. Local-only lineup with hosted opencode-go (same CLI wrapper!) and claude-sonnet-5-5 available:
+  //    must pick only ollama/qwen3-coder:30b, never opencode-go/* or claude-sonnet-5-5.
+  const mockGuestSpec = { kind: "http", path: "/api/chat", parserKind: "plain-text" };
+  const mockToolsOff = { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: [] };
+  const mixedProvidersCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: {
+        models: [{ id: "claude-sonnet-5-5", label: "Sonnet", family: "claude", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      codex: {
+        models: [{ id: "gpt-6.2-sol", label: "Sol", family: "codex", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      "antigravity-cli": {
+        models: [
+          { id: "gemini-helium", label: "Helium", family: "gemini", status: "active" },
+          { id: "claude-sonnet-5-5-medium", label: "AGY Sonnet", family: "claude", status: "active" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+      opencode: {
+        models: [
+          { id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" },
+          { id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" },
+        ],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, mixedProvidersCaps)?.model, "ollama/qwen3-coder:30b");
+
+  // 3. Hosted opencode-go lineup must NOT cross into local ollama or claude.
+  const opencodeGoRoom = {
+    title: "OpenCode Go Only",
+    lineup: [{ provider: "opencode", model: "opencode-go/deepseek-v4.1-flash" }],
+    slate: "## Plan\n- Stay on opencode-go",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(opencodeGoRoom, mixedProvidersCaps)?.model, "opencode-go/deepseek-v4.1-flash");
+
+  // 4. Local-only lineup when NO authorized tools-off local seat is available:
+  //    must return null and extractRoomChanges must fall back without dispatching to hosted models.
+  const hostedOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: mixedProvidersCaps.providers.claude,
+      opencode: {
+        models: [{ id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek", family: "deepseek", status: "active" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, hostedOnlyCaps), null);
+  const localToolsOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: {
+      claude: mixedProvidersCaps.providers.claude,
+      opencode: {
+        models: [{ id: "ollama/qwen3-coder:30b", label: "Qwen Local", family: "qwen", status: "trial" }],
+        oneShotToolsOff: mockToolsOff,
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+    localRoutes: {
+      ollama: {
+        runner: "opencode",
+        label: "Ollama (local)",
+        npm: "@ai-sdk/openai-compatible",
+        baseUrlEnv: "VS_OLLAMA_BASE_URL",
+        defaultBaseUrl: "http://127.0.0.1:11434/v1",
+        oneShotToolsOff: { probedAt: "2026-12-20", transcriptRef: "test-proof", toolsAllowed: ["search_web"] },
+        oneShotGuest: mockGuestSpec,
+      },
+    },
+  };
+  assert.equal(pickExtractorSeat(localOnlyRoom, localToolsOnlyCaps), null);
+  const localFallback = await extractRoomChanges(localOnlyRoom, { capOpts: hostedOnlyCaps });
+  assert.equal(localFallback.source, "fallback");
+  assert.match(localFallback.error, /no available/i);
+
+  // 5. Single hosted-provider lineup (codex / openai) must NEVER select claude-sonnet-5-5.
+  const codexRoom = {
+    title: "Codex Only",
+    lineup: [{ provider: "codex", model: "gpt-5.4" }],
+    slate: "## Plan\n- Keep on codex",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(codexRoom, mixedProvidersCaps)?.model, "gpt-6.2-sol");
+  assert.equal(pickExtractorSeat({ ...codexRoom, lineup: [{ provider: "openai", model: "gpt-5.4" }] }, mixedProvidersCaps)?.model, "gpt-6.2-sol");
+  const claudeOnlyCaps = {
+    disabledProviders: [],
+    cappedProviders: [],
+    ignoreDiskCaps: true,
+    guestCliVersion: () => "cli 1.0.0",
+    providers: { claude: mixedProvidersCaps.providers.claude },
+  };
+  assert.equal(pickExtractorSeat(codexRoom, claudeOnlyCaps), null);
+  const codexFallback = await extractRoomChanges(codexRoom, { capOpts: claudeOnlyCaps });
+  assert.equal(codexFallback.source, "fallback");
+  assert.match(codexFallback.error, /no available/i);
+
+  // 6. antigravity-cli gemini lineup must NOT select direct claude or agy-claude.
+  const geminiRoom = {
+    title: "Gemini Only",
+    lineup: [{ provider: "antigravity-cli", model: "gemini-helium" }],
+    slate: "## Plan\n- Keep on gemini",
+    rounds: [],
+  };
+  assert.equal(pickExtractorSeat(geminiRoom, mixedProvidersCaps)?.model, "gemini-helium");
+
+  // 7. Empty / unresolvable lineup fails closed -> null -> plain fallback.
+  for (const lineup of [[], undefined, null, [{ model: "claude-sonnet-5-5" }], [{}]]) {
+    const emptyRoom = { title: "Empty", lineup, slate: "## Plan\n- Empty", rounds: [] };
+    assert.equal(pickExtractorSeat(emptyRoom, mixedProvidersCaps), null);
+  }
+  const emptyFallback = await extractRoomChanges(
+    { title: "Empty", lineup: [], slate: "## Plan\n- Empty", rounds: [] },
+    { capOpts: mixedProvidersCaps },
+  );
+  assert.equal(emptyFallback.source, "fallback");
+  assert.match(emptyFallback.error, /no available/i);
+});
