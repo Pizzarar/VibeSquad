@@ -2211,10 +2211,10 @@ export function createRestartRequestLoop({
             if (rs && !rs.present && rs.state === "absent") {
               preDisqualify = "runner is not running (absent)";
             } else {
-              const pid = Number.isInteger(rs?.pid) && rs.pid > 0
-                ? rs.pid
-                : (Number.isInteger(rs?.lockPid) && rs.lockPid > 0 ? rs.lockPid : null);
               const state = rs?.state ?? "unknown";
+              const pid = (state === "booting" || state === "wedged"
+                ? [rs?.lockPid, rs?.pid]
+                : [rs?.pid, rs?.lockPid]).find((p) => Number.isInteger(p) && p > 0) ?? null;
               let outcome = null;
               await mutateAsync(home, (doc) => {
                 const dcur = doc.current;

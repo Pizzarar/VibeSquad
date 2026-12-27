@@ -46,6 +46,7 @@ async function createHelperWorld({
   bootCommit = BOOT_SHA,
   targetCommit = TARGET_SHA,
   onSyncLock = null,
+  onHealthAttempt = null,
 } = {}) {
   const root = tmp("vs-4004-helper-");
   const home = path.join(root, "runner");
@@ -153,6 +154,7 @@ async function createHelperWorld({
     httpCall: async (url, reqOpts) => {
       if (url.includes(`:${w.runnerPort}/health`)) {
         w.healthAttempts += 1;
+        if (typeof onHealthAttempt === "function") await onHealthAttempt(w, w.healthAttempts);
         if (w.healthMode === "timeout") {
           if (Number.isFinite(reqOpts?.timeoutMs)) w.nowMs += reqOpts.timeoutMs;
           const err = new Error("request timed out");
@@ -826,4 +828,72 @@ test("(q) R3 M2: default runnerState treats live non-runner pid as recycled (ful
   } finally {
     await stopChild(fakeRunner);
   }
+});
+
+// (r) R4 M1: runner exits during the locked /health probe -> promotes to full.
+test("(r) R4 M1: runner exits during the locked probe -> full", async () => {
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+    onHealthAttempt: (world, attempt) => {
+      if (attempt === 4) {
+        world.alive.delete(world.runnerPid);
+        world.cmds.delete(world.runnerPid);
+      }
+    },
+  });
+  try {
+    const res = await run({ serverOnly: true });
+    assert.equal(w.healthAttempts, 4, "expected 3 initial probes + 1 locked probe");
+    assert.equal(res.mode, "full");
+    assert.equal(res.promotedFrom, "server-only");
+    assert.match(res.promotionReason ?? "", /exited during the health check/i);
+    assert.equal(res.runnerHealthTimeout, undefined);
+  } finally {
+    await stop();
+  }
+});
+
+// (s) R4 L1: dead discovery pid 5001 with live booting lock holder 5002 -> refused with pid 5002 (not full), in helper and coordinator.
+test("(s) R4 L1: dead discovery pid 5001 with live booting lock holder 5002 -> refused, reports pid 5002, not full", async () => {
+  const bootPid = 5002;
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: false,
+    healthMode: "timeout",
+  });
+  try {
+    w.alive.add(bootPid);
+    w.cmds.set(bootPid, `node ${path.join(w.runtimeDir, "runner", "server.mjs")} --home ${w.home}`);
+    writeFileSync(path.join(w.home, "runner.lock"), JSON.stringify({ pid: bootPid, startedAt: w.nowMs - 5_000 }));
+    const res = await run({ serverOnly: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "server-only");
+    assert.equal(res.promotedFrom, undefined, "live booting lock holder must not promote to full");
+    assert.equal(res.runnerHealthTimeout?.state, "booting");
+    assert.equal(res.runnerHealthTimeout?.pid, bootPid);
+    assert.match(res.errors.join("\n"), /pid 5002, state booting/);
+    assert.doesNotMatch(res.errors.join("\n"), /pid 5001/);
+  } finally {
+    await stop();
+  }
+
+  // Coordinator records lockPid 5002 on deferral and abort when state is booting with dead discovery pid 5001.
+  const cw = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: timeoutHealth,
+    runnerStateFn: async () => ({ alive: false, present: true, state: "booting", pid: 5001, lockPid: bootPid }),
+  });
+  const r1 = await cw.loop.tick();
+  assert.equal(r1.deferred, "runner-health-timeout");
+  const req1 = readRestartRequest(cw.home);
+  assert.equal(req1.mode, undefined);
+  assert.match(req1.events.at(-1)?.text ?? "", /pid 5002, state booting/);
+  assert.doesNotMatch(req1.events.at(-1)?.text ?? "", /pid 5001/);
+
+  patchRequestDoc(cw.home, (doc) => { doc.current.healthTimeoutDefers = MAX_HEALTH_TIMEOUT_DEFERS; });
+  const r2 = await cw.loop.tick();
+  assert.equal(r2.state, "aborted");
+  const req2 = readRestartRequest(cw.home);
+  assert.match(req2.abortReason ?? "", /pid 5002, state booting/);
+  assert.doesNotMatch(req2.abortReason ?? "", /pid 5001/);
 });

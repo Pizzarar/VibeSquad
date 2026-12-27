@@ -1660,9 +1660,13 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
               promoteToFull('runner is not running (absent)');
               return;
             }
-            const pid = Number.isInteger(det.runner.pid) && det.runner.pid > 0
-              ? det.runner.pid
-              : (Number.isInteger(det.runner.lockPid) && det.runner.lockPid > 0 ? det.runner.lockPid : null);
+            const pid = (det.runner.state === 'booting' || det.runner.state === 'wedged'
+              ? [det.runner.lockPid, det.runner.pid]
+              : [det.runner.pid, det.runner.lockPid]).find((p) => Number.isInteger(p) && p > 0) ?? null;
+            if (typeof pid === 'number' && !d.pidAlive(pid)) {
+              promoteToFull('runner is not running (exited during the health check)');
+              return;
+            }
             const outcomes = [...firstOutcomes, ...(det.runner.healthOutcomes ?? [])];
             const attempts = outcomes.length;
             result.mode = 'server-only';
