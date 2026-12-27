@@ -62,7 +62,6 @@ export function compactMissMetric(opts: { id: string; provider?: string; count: 
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
 export const LEAD_TURN_HANDOFF_DEFAULT: number;
-export const TURN_ROTATION_LABEL: string;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
 export const HANDOFF_NO_HOLD_LINE: string;

@@ -137,7 +137,7 @@ export function isTeamAsleep(
   return Boolean(foldersOf(cfg).find((f) => f?.name === name)?.asleep);
 }
 
-export const BRAINSTORM_WARN_DEFAULT = 80_000;
+const OLD_BRAINSTORM_RESTART_DEFAULT = 150_000;
 export const BRAINSTORM_RESTART_DEFAULT = 250_000;
 
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs, shared with the server and the lead notes).
@@ -145,12 +145,11 @@ import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } f
 export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
 
 export function getBrainstormThresholds(
-  team?: { brainstormWarnTokens?: number; brainstormRestartTokens?: number } | null,
-): { warnTokens: number; restartTokens: number } {
-  return {
-    warnTokens: team?.brainstormWarnTokens ?? BRAINSTORM_WARN_DEFAULT,
-    restartTokens: team?.brainstormRestartTokens ?? BRAINSTORM_RESTART_DEFAULT,
-  };
+  team?: { brainstormRestartTokens?: number } | null,
+): { restartTokens: number } {
+  const raw = team?.brainstormRestartTokens;
+  const restartTokens = raw === OLD_BRAINSTORM_RESTART_DEFAULT ? BRAINSTORM_RESTART_DEFAULT : (raw ?? BRAINSTORM_RESTART_DEFAULT);
+  return { restartTokens };
 }
 
 export function getLeadThresholds(
@@ -1540,14 +1539,15 @@ export function ordOf(a: PaseoAgent): number {
   return identityOrdOf({ labels: labelsOf(a) });
 }
 
-/** Lead is due a successor if handoff-flagged or handoff-ready is set, or context reached autoHandoffTokens (250k).
- *  Retired handoff-nudged stamps no longer show Spawn successor. */
-export const successorDue = (m: Member): boolean =>
-  m.kind === "lead" &&
-  !m.agent.archivedAt &&
-  (usedTokens(m) >= getLeadThresholds(m.team).autoHandoffTokens ||
-    !!labelsOf(m.agent)["handoff-flagged"] ||
-    !!labelsOf(m.agent)["handoff-ready"]);
+/** Lead is due a successor if a current handoff marker is set, or context reached autoHandoffTokens (250k).
+ *  The old 150k nudge wrote handoff-nudged + handoff-flagged together; ignore that pair unless a current marker is set. */
+export const successorDue = (m: Member): boolean => {
+  if (m.kind !== "lead" || m.agent.archivedAt) return false;
+  if (usedTokens(m) >= getLeadThresholds(m.team).autoHandoffTokens) return true;
+  const l = labelsOf(m.agent);
+  if (l["handoff-ready"] || l["handoff-write-prompted"] || l["handoff-auto-250"]) return true;
+  return Boolean(l["handoff-flagged"]) && !l["handoff-nudged"];
+};
 
 /** Lane ordinal across every team (0-based), used as the lead's look bucket. */
 export function laneOrdinal(laneId: string | null | undefined): number | undefined {

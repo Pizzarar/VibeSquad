@@ -745,7 +745,6 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
     leadFlagTokens,
     leadAutoHandoffTokens,
     leadHardCapTokens,
-    ...(typeof parsed.brainstormWarnTokens === "number" ? { brainstormWarnTokens: parsed.brainstormWarnTokens } : {}),
     ...(typeof parsed.brainstormRestartTokens === "number" ? { brainstormRestartTokens: parsed.brainstormRestartTokens } : {}),
     teams: teams.map(team => {
       const prevTeam = curById.get(team.id);

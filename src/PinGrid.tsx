@@ -127,10 +127,10 @@ export function openPinOr(pin: Pin, onOpenAgent: (id: string) => void, onQuickSt
 function PinCtx({ pin, showLabel }: { pin: Pin; showLabel?: boolean }) {
   if (!pin.brainstorm) return null;
   if (!showLabel && (pin.brainstorm.agent.status === "closed" || pin.contextUsed <= 0)) return null;
-  const { warnTokens, restartTokens } = getBrainstormThresholds(pin.squad);
+  const { restartTokens } = getBrainstormThresholds(pin.squad);
   const used = pin.contextUsed;
   const pct = Math.min(100, Math.max(0, (used / Math.max(1, restartTokens)) * 100));
-  const tone = used >= restartTokens ? "red" : used >= warnTokens ? "amber" : "ok";
+  const tone = used >= restartTokens ? "red" : "ok";
   return (
     <span
       className={`pin-ctx tone-${tone}`}

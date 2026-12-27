@@ -24,19 +24,23 @@ import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
-export const BRAINSTORM_WARN_DEFAULT = 80_000;
+const OLD_BRAINSTORM_RESTART_DEFAULT = 150_000;
 export const BRAINSTORM_COMPACT_DEFAULT = LEAD_FLAG_DEFAULT;
 export const BRAINSTORM_RESTART_DEFAULT = LEAD_AUTO_HANDOFF_DEFAULT;
 export const BRIEF_WAIT_MS = 300_000;
-export const WARN_LABEL = "vs.token-warned";
+
+function readBrainstormRestartTokens(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n === OLD_BRAINSTORM_RESTART_DEFAULT ? BRAINSTORM_RESTART_DEFAULT : n;
+}
 
 export function loadBrainstormThresholds(agent, rootDir = REPO_ROOT) {
   const cfg = loadTeamsConfig(rootDir);
   const team = resolveTeamAndLane(agent, rootDir).teamDef;
   return {
-    warnTokens: Number(team?.brainstormWarnTokens) || Number(cfg.brainstormWarnTokens) || BRAINSTORM_WARN_DEFAULT,
     compactTokens: Number(team?.leadFlagTokens) || Number(cfg.leadFlagTokens) || BRAINSTORM_COMPACT_DEFAULT,
-    restartTokens: Number(team?.brainstormRestartTokens) || Number(cfg.brainstormRestartTokens) || BRAINSTORM_RESTART_DEFAULT,
+    restartTokens: readBrainstormRestartTokens(team?.brainstormRestartTokens) ?? readBrainstormRestartTokens(cfg.brainstormRestartTokens) ?? BRAINSTORM_RESTART_DEFAULT,
   };
 }
 

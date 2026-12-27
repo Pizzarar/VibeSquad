@@ -69,7 +69,6 @@ import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LE
 // idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs; flag 150k = the installed registry).
 export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, LEAD_TURN_HANDOFF_DEFAULT };
 // idea-3051 / idea-3850: stamp of a lead rotated at the turn-count threshold (default 0 = off, env VS_LEAD_TURN_HANDOFF).
-export const TURN_ROTATION_LABEL = "handoff-turn-rotation";
 // idea-3849: healthy leads (all lanes, not just pilot lanes) compact indefinitely in place with no life cap.
 // Crossing hysteresis, one-attempt-per-crossing, 300k hard cap, failed/still-over compaction, dead leads and capped providers still hand off.
 export const LEAD_COMPACT_LIFE_CAP = Infinity;
@@ -537,7 +536,6 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
     lead.labels["handoff-write-prompted"] === "1" ||
     lead.labels["handoff-auto-250"] === "1" ||
     lead.labels["handoff-hard-300"] === "1" ||
-    lead.labels[TURN_ROTATION_LABEL] === "1" ||
     lead.labels[CAPPED_HANDOFF_LABEL] === "1";
   if (vsAsked) {
     return { refuse: false, allowReason: "vs-requested", logReason: "vs-requested" };
@@ -4310,8 +4308,17 @@ export function createLeadHandoffCoordinator(deps = {}) {
           };
         }
         writePrompted250.add(lead.id);
+        const promptAttemptKey = [
+          lead.id,
+          labels[COMPACT_COUNT_LABEL] ?? "",
+          labels[COMPACT_ATTEMPT_AT_LABEL] ?? "",
+          labels[COMPACTED_AT] ?? "",
+          labels[COMPACT_OUTCOME_LABEL] ?? "",
+          labels[AUTO_250_AT_LABEL] ?? "",
+        ].join("\0");
+        const clientMsgId = `p250-${sha256Hex(promptAttemptKey).slice(0, 24)}`;
         try {
-          await sendMessage(lead.id, WRITE_HANDOFF_PROMPT);
+          await sendMessage(lead.id, WRITE_HANDOFF_PROMPT, { serverPing: true, clientMsgId });
         } catch (err) {
           writePrompted250.delete(lead.id);
           throw err;
