@@ -223,6 +223,73 @@ html[data-theme="light"] .pv-win {
   box-shadow: inset 0 -2px 0 var(--pv-ready, var(--emerald, var(--tl-mint, #79dfa8)));
 }
 
+.pv-other-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pv-other-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+
+.pv-other-caret {
+  font-size: 9px;
+  opacity: 0.78;
+}
+
+.pv-other-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 132px;
+  padding: 4px;
+  background: var(--pv-panel, var(--panel, var(--surface-1, #21163d)));
+  border: 2px solid var(--pv-line, var(--line, var(--border-strong, #54428a)));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pv-other-item {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pv-text, var(--text, var(--text-1, #f7f0ff)));
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pv-other-item:hover,
+.pv-other-item:focus-visible {
+  background: var(--pv-panel-hi, var(--panel-hi, var(--surface-2, #33255c)));
+  border-color: var(--pv-line, var(--line, var(--border-strong, #54428a)));
+  outline: none;
+}
+
+.pv-other-item[aria-checked="true"] {
+  background: var(--pv-panel-hi, var(--panel-hi, var(--surface-2, #33255c)));
+  box-shadow: inset 3px 0 0 var(--pv-ready, var(--emerald, var(--tl-mint, #79dfa8)));
+  font-weight: 700;
+}
+
+.pv-other-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--pv-line, var(--line, var(--border, #54428a)));
+  opacity: 0.6;
+}
+
 /* Loading & error states */
 .pv-placeholder-body {
   display: flex;

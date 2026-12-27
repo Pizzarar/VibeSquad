@@ -869,9 +869,21 @@ export function attestedVerdict({ worker, workerText }) {
     : {};
   // idea-3177: the stamped reviewed base, so a later delta Review can tell whether this PASS covers the whole branch.
   const reviewBase = cleanStr(worker?.labels?.["vs.review-base"]);
+  const unit = cleanStr(worker?.labels?.unit);
+  const assignedTip = cleanStr(worker?.labels?.["vs.review-tip"]);
+  const attempt = cleanStr(worker?.labels?.["vs.scheduler-attempt"]);
+  const rawStarted = worker?.createdAt;
+  const startedMs = typeof rawStarted === "number" && Number.isFinite(rawStarted) && rawStarted >= 0
+    ? rawStarted
+    : (typeof rawStarted === "string" ? Date.parse(rawStarted) : NaN);
+  const startedAt = Number.isFinite(startedMs) && startedMs >= 0 ? new Date(startedMs).toISOString() : null;
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...(unit && { unit }),
+    ...(assignedTip && { assigned_tip: assignedTip }),
+    ...(attempt && { attempt }),
+    ...(startedAt && { started_at: startedAt }),
     ...(reviewBase && { review_base: reviewBase }),
     ...pairMeta,
     findings: reviewFindings(workerText, match.verdict),
@@ -893,8 +905,21 @@ export function entryVerdict(entry) {
   if (v?.verdict === "PASS" && !typedReview({ line, verdict: v })) return null;
   if (!v) return null;
   const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const unit = text(att.unit);
+  const assignedTip = text(att.assigned_tip).toLowerCase();
+  const attempt = text(att.attempt);
+  const rawStartedAt = att.started_at;
+  const startedMs = typeof rawStartedAt === "number" && Number.isFinite(rawStartedAt) && rawStartedAt >= 0
+    ? rawStartedAt
+    : (typeof rawStartedAt === "string" ? Date.parse(rawStartedAt) : NaN);
+  const startedAt = Number.isFinite(startedMs) && startedMs >= 0 ? new Date(startedMs).toISOString() : "";
   const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v,
-    ...(text(att.branch) && { branch: text(att.branch) }), ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
+    ...(text(att.branch) && { branch: text(att.branch) }),
+    ...(unit && { unit }),
+    ...(assignedTip && { assignedTip }),
+    ...(attempt && { attempt }),
+    ...(startedAt && { startedAt }),
+    ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
   if (att.mode !== "pair") return base;
   const writers = typeof att.review_writers === "string" && att.review_writers.trim()
     ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)

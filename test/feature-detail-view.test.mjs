@@ -442,7 +442,7 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked","1");
-        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
         localStorage.setItem("vs.skin","final-mock");
@@ -608,7 +608,7 @@ test("B3 Feature page browser: spreads sections across two columns when no plan 
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked","1");
-        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
         localStorage.setItem("vs.skin","final-mock");
@@ -699,7 +699,7 @@ test("B3 Feature page browser: renders The plan on the left when distinct plan d
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked","1");
-        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
         localStorage.setItem("vs.skin","final-mock");
@@ -780,7 +780,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked","1");
-        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
         localStorage.setItem("vs.skin","final-mock");
@@ -920,7 +920,7 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health, p
     contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
     initScript: `
       localStorage.setItem("vs.vibePicked","1");
-      localStorage.setItem("vs.shell","v2");
+      localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
       localStorage.setItem("vs.firstRunDone","1");
       localStorage.setItem("vs.theme","dark");
       localStorage.setItem("vs.skin","final-mock");
@@ -1564,7 +1564,7 @@ async function openFeaturePicturePage(t, openPage, baseUrl, { fixture, status, g
     contextOptions: { viewport, colorScheme: theme, reducedMotion: "reduce" },
     initScript: `
       localStorage.setItem("vs.vibePicked","1");
-      localStorage.setItem("vs.shell","v2");
+      localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
       localStorage.setItem("vs.firstRunDone","1");
       localStorage.setItem("vs.theme",${JSON.stringify(theme)});
       localStorage.setItem("vs.skin","final-mock");

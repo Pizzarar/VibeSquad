@@ -1,14 +1,16 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { getJudgingSession, getVersion, pinJudgingSession, registerVersion, updateReviewPosition } from "../server/playable-versions.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
+import { attestedVerdict, entryVerdict } from "../server/verdict.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
+import { applyReviewVerdictsResponse, emptyReviewVerdictCache } from "../src/shellV2Logic.ts";
 import { applyFolderOp } from "../server/teams-file.mjs";
 import { startRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
 
@@ -404,4 +406,526 @@ test("wake checks tolerate malformed labels and corrupt state while writes stay 
   assert.deepEqual(scheduler.wakeState(opts), { projects: {}, work: {} });
   await assert.rejects(scheduler.createWork(input, opts), /Unreadable/);
   assert.equal(readFileSync(file, "utf8"), "{bad");
+});
+
+test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per reviewer, scoped to Squads, with no message text", () => {
+  const opts = setup();
+  const cfg = {
+    teams: [
+      { id: "site", lanes: [{ id: "art" }], folder: "Studio" },
+      { id: "other", lanes: [{ id: "core" }], folder: "Other" },
+    ],
+    folders: [{ name: "Studio", asleep: false }, { name: "Other", asleep: false }],
+  };
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  mkdirSync(join(opts.homeDir, "teams", "other"), { recursive: true });
+
+  const tip1 = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip2 = "2222bbbb3333cccc4444dddd5555eeee6666ffff";
+  const secretMsg = "SECRET_BODY_TEXT_SHOULD_NEVER_APPEAR";
+
+  const siteEntries = [
+    // Older attested FAIL for rv-a
+    { ts: "2026-12-27T10:00:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1} ${secretMsg}` } },
+    // Newer attested PASS for rv-a
+    { ts: "2026-12-27T10:05:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `PASS 0/0/0 ${tip1}` } },
+    // Out-of-order timestamps: rv-b has newer ts earlier in file, older ts later in file
+    { ts: "2026-12-27T10:10:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-b", line: `FAIL 2/0/0 ${tip2}` } },
+    { ts: "2026-12-27T10:02:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-b", line: `PASS 0/0/0 ${tip2}` } },
+    // Unattested done entry whose text looks like a verdict
+    { ts: "2026-12-27T10:20:00.000Z", agent: "rv-unattested", type: "done", text: `PASS 0/0/0 ${tip1}` },
+    // Non-done entry with a verdict object must be ignored
+    { ts: "2026-12-27T10:21:00.000Z", agent: "rv-nondone", type: "note", text: secretMsg, verdict: { reviewer: "rv-nondone", line: `PASS 0/0/0 ${tip1}` } },
+  ];
+  const otherEntries = [
+    { ts: "2026-12-27T10:15:00.000Z", agent: "dg-2", type: "done", text: secretMsg, verdict: { reviewer: "rv-other", line: `PASS 0/0/0 ${tip1}` } },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), siteEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
+  writeFileSync(join(opts.homeDir, "teams", "other", "log.jsonl"), otherEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
+
+  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.ok(st.reviewVerdicts, "expected reviewVerdicts map on schedulerStatus");
+  assert.equal(typeof st.reviewVerdictsRev, "string", "expected reviewVerdictsRev on schedulerStatus");
+  assert.deepEqual(st.reviewVerdicts["rv-a"], { line: `PASS 0/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:05:00.000Z") });
+  assert.deepEqual(st.reviewVerdicts["rv-b"], { line: `FAIL 2/0/0 ${tip2}`, at: Date.parse("2026-12-27T10:10:00.000Z") });
+  assert.equal(st.reviewVerdicts["rv-unattested"], undefined, "unattested text must give nothing");
+  assert.equal(st.reviewVerdicts["rv-nondone"], undefined, "non-done entry must give nothing");
+  assert.equal(st.reviewVerdicts["rv-other"], undefined, "another Squad's entry must not appear");
+  assert.equal(JSON.stringify(st.reviewVerdicts).includes(secretMsg), false, "no message text in reviewVerdicts payload");
+
+  // Unscoped status includes both registered Squads when verdictsRev="" is requested.
+  const all = scheduler.schedulerStatus({ ...opts, verdictsRev: "" });
+  assert.equal(all.reviewVerdicts?.["rv-a"]?.line, `PASS 0/0/0 ${tip1}`);
+  assert.equal(all.reviewVerdicts?.["rv-other"]?.line, `PASS 0/0/0 ${tip1}`);
+
+  // Appending a newer verdict updates the incremental cache and result.
+  const updatedSite = [
+    ...siteEntries,
+    { ts: "2026-12-27T10:30:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1}` } },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), updatedSite.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const st2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(st2.reviewVerdicts["rv-a"], { line: `FAIL 1/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:30:00.000Z") });
+});
+
+test("round 14 M1 / round 17 M2: reviewVerdicts carries optional branch, profile, and unit when present", () => {
+  const opts = setup();
+  const cfg = {
+    teams: [{ id: "site", lanes: [{ id: "art" }], folder: "Studio" }],
+    folders: [{ name: "Studio", asleep: false }],
+  };
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const entries = [
+    {
+      ts: "2026-12-27T11:00:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-full", profile: "Review - Gemini", branch: "feat/keep", unit: "  unit-a  ", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: "2026-12-27T11:01:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-ux", profile: "UX Review", branch: "feat/keep", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: "2026-12-27T11:02:00.000Z",
+      agent: "dg-1",
+      type: "done",
+      text: "done",
+      verdict: { reviewer: "rv-bare", profile: null, branch: "  ", unit: "   ", line: `PASS 0/0/0 ${tip}` },
+    },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const st = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(st.reviewVerdicts["rv-full"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:00:00.000Z"),
+    branch: "feat/keep",
+    profile: "Review - Gemini",
+    unit: "unit-a",
+  });
+  assert.deepEqual(st.reviewVerdicts["rv-ux"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:01:00.000Z"),
+    branch: "feat/keep",
+    profile: "UX Review",
+  });
+  assert.deepEqual(st.reviewVerdicts["rv-bare"], {
+    line: `PASS 0/0/0 ${tip}`,
+    at: Date.parse("2026-12-27T11:02:00.000Z"),
+  });
+});
+
+test("round 13b / round 17 M1: incremental append reader, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsRev gating", () => {
+  const opts = setup();
+  const teamDir = join(opts.homeDir, "teams", "site");
+  mkdirSync(teamDir, { recursive: true });
+  const logFile = join(teamDir, "log.jsonl");
+  const tip1 = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip2 = "2222bbbb3333cccc4444dddd5555eeee6666ffff";
+  const t1 = Date.parse("2026-12-27T10:00:00.000Z");
+  const t2 = Date.parse("2026-12-27T10:05:00.000Z");
+  const t3 = Date.parse("2026-12-27T10:10:00.000Z");
+  const t4 = Date.parse("2026-12-27T10:15:00.000Z");
+  const lineOf = (obj) => JSON.stringify(obj) + "\n";
+
+  const spyReads = (fn, { failOnReadCall = 0 } = {}) => {
+    const origOpen = fs.openSync;
+    const origRead = fs.readSync;
+    let opens = 0;
+    let bytes = 0;
+    let readCalls = 0;
+    fs.openSync = function (...a) {
+      if (a[0] === logFile) opens++;
+      return origOpen.apply(this, a);
+    };
+    fs.readSync = function (...a) {
+      readCalls++;
+      if (failOnReadCall && readCalls === failOnReadCall) throw new Error("simulated EIO");
+      const n = origRead.apply(this, a);
+      bytes += n;
+      return n;
+    };
+    try {
+      return { result: fn(), opens, bytes, readCalls };
+    } finally {
+      fs.openSync = origOpen;
+      fs.readSync = origRead;
+    }
+  };
+
+  // Build > 64 KB initial file with a multibyte UTF-8 character straddling the 65536-byte chunk boundary.
+  const fillerBase = lineOf({ ts: "2026-12-27T09:00:00.000Z", type: "note", text: "a".repeat(200) });
+  let initial = lineOf({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-1", line: `PASS 0/0/0 ${tip1}` } });
+  // Equal-timestamp tie: later line must win.
+  initial += lineOf({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-tie", line: `FAIL 1/0/0 ${tip1}` } });
+  initial += lineOf({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-tie", line: `PASS 0/0/0 ${tip1}` } });
+  while (Buffer.byteLength(initial) < 65000) initial += fillerBase;
+  const prefixLen = Buffer.byteLength(JSON.stringify({ ts: new Date(t2).toISOString(), type: "done", text: "" }));
+  // Position a 4-byte emoji ("🚀" = F0 9F 9A 80) right across byte 65536.
+  const padBytes = Math.max(0, 65536 - Buffer.byteLength(initial) - (prefixLen - 2) - 2);
+  const crossLine = lineOf({
+    ts: new Date(t2).toISOString(),
+    type: "done",
+    text: "x".repeat(padBytes) + "🚀é日本語",
+    verdict: { reviewer: "rv-mb", line: `PASS 0/0/0 ${tip2}` },
+  });
+  // Sanity: confirm a multibyte char is genuinely split across the 65536-byte boundary.
+  const crossBuf = Buffer.from(initial + crossLine);
+  assert.ok(crossBuf[65535] >= 0x80 && crossBuf[65536] >= 0x80, `expected UTF-8 multibyte byte across 65536 boundary`);
+  writeFileSync(logFile, crossBuf);
+
+  // Without verdictsRev (or with non-string values): fields omitted and log is never opened or read.
+  for (const bad of [undefined, null, -5, Number.NaN, Number.POSITIVE_INFINITY, true, {}]) {
+    const r = spyReads(() => scheduler.schedulerStatus({
+      ...opts,
+      project: "site",
+      ...(bad === undefined ? {} : { verdictsRev: bad }),
+    }));
+    assert.equal(r.result.reviewVerdicts, undefined, `verdictsRev=${String(bad)} must omit reviewVerdicts`);
+    assert.equal(r.result.reviewVerdictsRev, undefined, `verdictsRev=${String(bad)} must omit reviewVerdictsRev`);
+    assert.equal(r.opens, 0, `verdictsRev=${String(bad)} must not open log`);
+    assert.equal(r.bytes, 0, `verdictsRev=${String(bad)} must not read log`);
+  }
+
+  // First read with verdictsRev="": full read, multibyte line decoded, equal-ts tie resolved to later line.
+  const first = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
+  assert.ok(first.bytes >= crossBuf.length, "initial read should read the file");
+  assert.equal(typeof first.result.reviewVerdictsRev, "string");
+  assert.deepEqual(first.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
+  assert.deepEqual(first.result.reviewVerdicts["rv-tie"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
+  assert.deepEqual(first.result.reviewVerdicts["rv-mb"], { line: `PASS 0/0/0 ${tip2}`, at: t2 });
+
+  // Unchanged file with matching rev: opened for fstat, zero readSync calls, zero bytes read, no map sent.
+  const warm = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
+  assert.equal(warm.opens, 1);
+  assert.equal(warm.readCalls, 0);
+  assert.equal(warm.bytes, 0);
+  assert.equal(warm.result.reviewVerdicts, undefined);
+  assert.equal(warm.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
+
+  // Unknown rev returns full map and current rev.
+  const unknownRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "stale-rev" });
+  assert.equal(unknownRev.reviewVerdictsRev, first.result.reviewVerdictsRev);
+  assert.deepEqual(Object.keys(unknownRev.reviewVerdicts).sort(), ["rv-1", "rv-mb", "rv-tie"]);
+
+  // Append a non-verdict line: rev stays identical and no map is sent for matching rev.
+  appendFileSync(logFile, lineOf({ ts: new Date(t2 + 1000).toISOString(), type: "note", text: "quiet note" }));
+  const nonVerdict = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev });
+  assert.equal(nonVerdict.reviewVerdicts, undefined);
+  assert.equal(nonVerdict.reviewVerdictsRev, first.result.reviewVerdictsRev);
+
+  // Append a single verdict line: bytes read should be ~size of the append, rev changes, full map sent.
+  const appended = lineOf({ ts: new Date(t3).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `FAIL 2/0/0 ${tip1}` } });
+  const appBytes = Buffer.byteLength(appended);
+  appendFileSync(logFile, appended);
+  const inc = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
+  assert.equal(inc.bytes, appBytes, `expected incremental read of ${appBytes}B, got ${inc.bytes}B`);
+  assert.notEqual(inc.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
+  assert.deepEqual(inc.result.reviewVerdicts["rv-app"], { line: `FAIL 2/0/0 ${tip1}`, at: t3 });
+  assert.deepEqual(inc.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
+
+  // Equal-timestamp tie across append boundary: appended line wins.
+  const tieAppend = lineOf({ ts: new Date(t3).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `PASS 0/0/0 ${tip1}` } });
+  appendFileSync(logFile, tieAppend);
+  const incTie = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: inc.result.reviewVerdictsRev });
+  assert.notEqual(incTie.reviewVerdictsRev, inc.result.reviewVerdictsRev);
+  assert.deepEqual(incTie.reviewVerdicts["rv-app"], { line: `PASS 0/0/0 ${tip1}`, at: t3 });
+
+  // Failed read during append omits both verdict fields (never returns cached snapshot) and preserves offset for retry.
+  const failAppend = lineOf({ ts: new Date(t4).toISOString(), type: "done", verdict: { reviewer: "rv-after-fail", line: `PASS 0/0/0 ${tip2}` } });
+  appendFileSync(logFile, failAppend);
+  const failed = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }), { failOnReadCall: 1 });
+  assert.equal("reviewVerdicts" in failed.result, false);
+  assert.equal("reviewVerdictsRev" in failed.result, false);
+  const retried = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
+  assert.equal(retried.bytes, Buffer.byteLength(failAppend), "retry reads from preserved offset");
+  assert.deepEqual(retried.result.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
+
+  // Partial line (no trailing newline) stays unread until its newline arrives.
+  const partFull = JSON.stringify({ ts: new Date(t4 + 1000).toISOString(), type: "done", verdict: { reviewer: "rv-part", line: `PASS 0/0/0 ${tip2}` } });
+  const splitAt = Math.floor(partFull.length / 2);
+  appendFileSync(logFile, partFull.slice(0, splitAt));
+  const part1 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.equal(part1.reviewVerdicts["rv-part"], undefined, "partial line must not be emitted");
+  assert.deepEqual(part1.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
+  appendFileSync(logFile, partFull.slice(splitAt) + "\n");
+  const part2 = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(part2.reviewVerdicts["rv-part"], { line: `PASS 0/0/0 ${tip2}`, at: t4 + 1000 });
+
+  // Truncation (size < offset) triggers full rebuild and removes old verdicts.
+  const truncLine = lineOf({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-trunc", line: `PASS 0/0/0 ${tip1}` } });
+  writeFileSync(logFile, truncLine);
+  const truncRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: part2.reviewVerdictsRev }));
+  assert.equal(truncRes.bytes, Buffer.byteLength(truncLine));
+  assert.notEqual(truncRes.result.reviewVerdictsRev, part2.reviewVerdictsRev);
+  assert.deepEqual(Object.keys(truncRes.result.reviewVerdicts), ["rv-trunc"]);
+
+  // Truncating to empty log sends empty map with a new rev so client clears removed verdicts.
+  writeFileSync(logFile, "");
+  const emptyRes = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: truncRes.result.reviewVerdictsRev });
+  assert.notEqual(emptyRes.reviewVerdictsRev, truncRes.result.reviewVerdictsRev);
+  assert.deepEqual(emptyRes.reviewVerdicts, {});
+
+  // Replacement with a new inode triggers full rebuild even when new file is >= old offset.
+  writeFileSync(logFile, truncLine);
+  const beforeRot = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  const tmpFile = join(teamDir, "log.jsonl.new");
+  const rotContent = fillerBase + lineOf({ ts: new Date(t2).toISOString(), type: "done", verdict: { reviewer: "rv-rot", line: `FAIL 1/0/0 ${tip2}` } });
+  assert.ok(Buffer.byteLength(rotContent) >= Buffer.byteLength(truncLine));
+  writeFileSync(tmpFile, rotContent);
+  renameSync(tmpFile, logFile);
+  const rotRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: beforeRot.reviewVerdictsRev }));
+  assert.equal(rotRes.bytes, Buffer.byteLength(rotContent));
+  assert.deepEqual(Object.keys(rotRes.result.reviewVerdicts), ["rv-rot"]);
+});
+
+test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when completedAt differs, ranks by completion time", () => {
+  const opts = setup();
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  const tip = "4444dddd5555eeee6666ffff7777000088881111";
+  const t105 = Date.parse("2026-12-27T18:05:00.000Z");
+  const t108 = Date.parse("2026-12-27T18:08:00.000Z");
+  const t109 = Date.parse("2026-12-27T18:09:00.000Z");
+  const t110 = Date.parse("2026-12-27T18:10:00.000Z");
+  const entries = [
+    {
+      ts: new Date(t108).toISOString(),
+      agent: "dg-1",
+      type: "done",
+      text: "fail 1:08",
+      verdict: { reviewer: "rv-fail", profile: "Review", branch: "feat/m2", line: `FAIL 0/1/0 ${tip}` },
+    },
+    {
+      ts: new Date(t110).toISOString(),
+      completedAt: new Date(t105).toISOString(),
+      agent: "dg-2",
+      type: "done",
+      text: "late pass",
+      verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+    // Same reviewer: newer verdict at 1:08, then older recovered verdict completed 1:05 appended at 1:10
+    {
+      ts: new Date(t108).toISOString(),
+      agent: "dg-3",
+      type: "done",
+      text: "newer fail",
+      verdict: { reviewer: "rv-same", profile: "Review", branch: "feat/m2", line: `FAIL 1/0/0 ${tip}` },
+    },
+    {
+      ts: new Date(t110).toISOString(),
+      completedAt: new Date(t105).toISOString(),
+      agent: "dg-4",
+      type: "done",
+      text: "older recovered pass",
+      verdict: { reviewer: "rv-same", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+    // completedAt equals ts: doneAt omitted
+    {
+      ts: new Date(t108).toISOString(),
+      completedAt: new Date(t108).toISOString(),
+      agent: "dg-5",
+      type: "done",
+      text: "same ts",
+      verdict: { reviewer: "rv-eq", profile: "Review", branch: "feat/m2", line: `PASS 0/0/0 ${tip}` },
+    },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+
+  const full = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(full.reviewVerdicts["rv-fail"], {
+    line: `FAIL 0/1/0 ${tip}`,
+    at: t108,
+    branch: "feat/m2",
+    profile: "Review",
+  });
+  assert.deepEqual(full.reviewVerdicts["rv-pass"], {
+    line: `PASS 0/0/0 ${tip}`,
+    at: t110,
+    doneAt: t105,
+    branch: "feat/m2",
+    profile: "Review",
+  });
+  assert.deepEqual(full.reviewVerdicts["rv-same"], {
+    line: `FAIL 1/0/0 ${tip}`,
+    at: t108,
+    branch: "feat/m2",
+    profile: "Review",
+  }, "older recovered line appended after newer verdict must not replace it");
+  assert.equal("doneAt" in full.reviewVerdicts["rv-eq"], false, "doneAt omitted when completedAt === ts");
+
+  // Matching rev returns rev only and no map; stale rev returns full map.
+  const same = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: full.reviewVerdictsRev });
+  assert.equal(same.reviewVerdicts, undefined);
+  assert.equal(same.reviewVerdictsRev, full.reviewVerdictsRev);
+  const stale = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "stale" });
+  assert.equal(stale.reviewVerdictsRev, full.reviewVerdictsRev);
+  assert.equal(stale.reviewVerdicts["rv-pass"].doneAt, t105);
+});
+
+test("round 18 M1 & fields: attestedVerdict/entryVerdict/schedulerStatus carry assigned_tip, attempt, started_at; EACCES keeps warm or omits cold; multi-Squad unavailable if any fails; ENOENT empty", () => {
+  const opts = setup();
+  const cfg = JSON.parse(readFileSync(join(opts.homeDir, "teams.json"), "utf8"));
+  cfg.teams.push({ id: "app", lanes: [{ id: "core" }], folder: "Studio" });
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip0 = "0000aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const t1 = Date.parse("2026-12-27T10:00:00.000Z");
+  const startedIso = "2026-12-27T09:50:00.000Z";
+  const siteDir = join(opts.homeDir, "teams", "site");
+  const appDir = join(opts.homeDir, "teams", "app");
+  mkdirSync(siteDir, { recursive: true });
+  mkdirSync(appDir, { recursive: true });
+
+  // Missing file (ENOENT) = real empty map + rev.
+  const enoent = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(enoent.reviewVerdicts, {});
+  assert.equal(typeof enoent.reviewVerdictsRev, "string");
+  assert.ok(enoent.reviewVerdictsRev.length > 0);
+
+  // attestedVerdict + entryVerdict carry assigned_tip, attempt, started_at (and leave existing callers unchanged when absent).
+  const att = attestedVerdict({
+    worker: {
+      id: "rv-fields",
+      profile: "Review",
+      createdAt: startedIso,
+      labels: { profile: "Review", unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip, "vs.scheduler-attempt": "att-42" },
+    },
+    workerText: `FAIL 1/0/0 ${tip}`,
+  });
+  assert.equal(att.unit, "crane");
+  assert.equal(att.assigned_tip, tip);
+  assert.equal(att.attempt, "att-42");
+  assert.equal(att.started_at, startedIso);
+  const ev = entryVerdict({ type: "done", verdict: att });
+  assert.equal(ev.unit, "crane");
+  assert.equal(ev.assignedTip, tip);
+  assert.equal(ev.attempt, "att-42");
+  assert.equal(ev.startedAt, startedIso);
+
+  // Cold EACCES on app (never cached): omits both reviewVerdicts and reviewVerdictsRev, never throws.
+  writeFileSync(join(appDir, "log.jsonl"), JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `FAIL 1/0/0 ${tip}` } }) + "\n");
+  chmodSync(appDir, 0o000);
+  try {
+    const coldErr = scheduler.schedulerStatus({ ...opts, project: "app", verdictsRev: "" });
+    assert.equal("reviewVerdicts" in coldErr, false);
+    assert.equal("reviewVerdictsRev" in coldErr, false);
+  } finally {
+    chmodSync(appDir, 0o755);
+  }
+
+  // Write attested entry to site; verify schedulerStatus carries fields and hashes them.
+  const siteLog = join(siteDir, "log.jsonl");
+  writeFileSync(siteLog, JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: att }) + "\n");
+  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.deepEqual(warm.reviewVerdicts["rv-fields"], {
+    line: `FAIL 1/0/0 ${tip}`,
+    at: t1,
+    branch: "feat/r18",
+    profile: "Review",
+    unit: "crane",
+    assignedTip: tip,
+    attempt: "att-42",
+    startedAt: Date.parse(startedIso),
+  });
+
+  // Warm EACCES on site omits both reviewVerdicts and reviewVerdictsRev (never serves stale cached snapshot); multi-Squad query with EACCES is also unavailable.
+  chmodSync(siteDir, 0o000);
+  chmodSync(appDir, 0o000);
+  try {
+    const warmErr = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+    assert.equal("reviewVerdicts" in warmErr, false);
+    assert.equal("reviewVerdictsRev" in warmErr, false);
+    const warmErrWithRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: warm.reviewVerdictsRev });
+    assert.equal("reviewVerdicts" in warmErrWithRev, false);
+    assert.equal("reviewVerdictsRev" in warmErrWithRev, false);
+    const multiErr = scheduler.schedulerStatus({ ...opts, verdictsRev: "" });
+    assert.equal("reviewVerdicts" in multiErr, false);
+    assert.equal("reviewVerdictsRev" in multiErr, false);
+  } finally {
+    chmodSync(siteDir, 0o755);
+    chmodSync(appDir, 0o755);
+  }
+
+  // Recovery works and changing assigned_tip changes rev.
+  writeFileSync(siteLog, JSON.stringify({ ts: new Date(t1).toISOString(), type: "done", verdict: { ...att, assigned_tip: tip0 } }) + "\n");
+  const recovered = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: warm.reviewVerdictsRev });
+  assert.notEqual(recovered.reviewVerdictsRev, warm.reviewVerdictsRev);
+  assert.equal(recovered.reviewVerdicts["rv-fields"].assignedTip, tip0);
+});
+
+test("round 20 M2: chmod 000 on warm log file itself returns unavailable and client stale; restore recovers; unchanged cache has zero readSync calls", {
+  skip: typeof process.getuid === "function" && process.getuid() === 0 ? "running as root ignores chmod 000" : false,
+}, () => {
+  const opts = setup();
+  const teamDir = join(opts.homeDir, "teams", "site");
+  const logFile = join(teamDir, "log.jsonl");
+  mkdirSync(teamDir, { recursive: true });
+  const tip = "2222aaaa3333bbbb4444cccc5555dddd6666eeee";
+  const t1 = Date.parse("2026-12-27T11:00:00.000Z");
+  writeFileSync(logFile, JSON.stringify({
+    ts: new Date(t1).toISOString(),
+    type: "done",
+    verdict: { reviewer: "rv-r20", profile: "Review", branch: "feat/r20", unit: "crane", line: `PASS 0/0/0 ${tip}` },
+  }) + "\n");
+
+  const warm = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+  assert.equal(warm.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
+  let applied = applyReviewVerdictsResponse(emptyReviewVerdictCache("site"), "site", warm);
+  assert.equal(applied.statusPatch.reviewVerdictsStale, false);
+  let clientCache = applied.cache;
+
+  // Unchanged file: must open to verify access via fstat, with zero readSync calls.
+  const origOpen = fs.openSync;
+  const origRead = fs.readSync;
+  let opens = 0;
+  let readCalls = 0;
+  fs.openSync = function (...a) {
+    if (a[0] === logFile) opens++;
+    return origOpen.apply(this, a);
+  };
+  fs.readSync = function (...a) {
+    readCalls++;
+    return origRead.apply(this, a);
+  };
+  let unchanged;
+  try {
+    unchanged = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+  } finally {
+    fs.openSync = origOpen;
+    fs.readSync = origRead;
+  }
+  assert.equal(opens, 1, "unchanged file must still be opened before confirming cache");
+  assert.equal(readCalls, 0, "unchanged file must perform zero readSync calls");
+  assert.equal(unchanged.reviewVerdicts, undefined);
+  assert.equal(unchanged.reviewVerdictsRev, clientCache.rev);
+
+  // chmod 000 on the log file itself while parent directory remains searchable/readable.
+  chmodSync(logFile, 0o000);
+  try {
+    const deniedRev = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+    assert.equal("reviewVerdicts" in deniedRev, false, "chmod 000 must omit reviewVerdicts");
+    assert.equal("reviewVerdictsRev" in deniedRev, false, "chmod 000 must omit reviewVerdictsRev");
+    const deniedFull = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" });
+    assert.equal("reviewVerdicts" in deniedFull, false, "chmod 000 with empty rev must omit reviewVerdicts");
+    assert.equal("reviewVerdictsRev" in deniedFull, false, "chmod 000 with empty rev must omit reviewVerdictsRev");
+    applied = applyReviewVerdictsResponse(clientCache, "site", deniedRev);
+    assert.equal(applied.statusPatch.reviewVerdictsStale, true, "client must mark verdicts stale");
+    clientCache = applied.cache;
+  } finally {
+    chmodSync(logFile, 0o600);
+  }
+
+  // Restore permission: PASS is confirmed again and client clears stale flag.
+  const recovered = scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: clientCache.rev });
+  assert.equal(recovered.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
+  applied = applyReviewVerdictsResponse(clientCache, "site", recovered);
+  assert.equal(applied.statusPatch.reviewVerdictsStale, false);
+  assert.equal(applied.statusPatch.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
 });

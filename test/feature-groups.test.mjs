@@ -1028,3 +1028,23 @@ test("idea-3685: stale-parked never supersedes live work; blocked/queued age out
     assert.notEqual(g.statusLine, "All built, not live yet");
   }
 });
+
+test("round 10 M2: idle worker matching multiple aliases attaches to the earliest draft", () => {
+  const { out } = build({
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "a", status: "running", goal: "Piece A", feature: "Multi Alias" },
+        { id: "b", status: "running", goal: "Piece B", feature: "Multi Alias" },
+      ],
+    },
+    members: [
+      worker("idle-multi", { unit: "b", branch: "a", feature: "Multi Alias" }, { status: "idle", updatedAt: iso(ago(1)) }),
+    ],
+  });
+  const allPieces = [...out.groups, ...out.live].flatMap((g) => g.pieces);
+  const pieceA = allPieces.find((p) => p.title === "Piece A");
+  const pieceB = allPieces.find((p) => p.title === "Piece B");
+  assert.ok(pieceA && pieceB);
+  assert.equal(pieceA.agentIds.includes("idle-multi"), true, "worker labeled unit=b branch=a must attach to earlier draft a");
+  assert.equal(pieceB.agentIds.includes("idle-multi"), false, "worker must not attach to later draft b when earlier draft a matches");
+});

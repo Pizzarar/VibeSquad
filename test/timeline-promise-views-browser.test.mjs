@@ -5,7 +5,13 @@ import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { formatEasternTime, PROMISE_SORT_KEY, PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { formatEasternTime, PROMISE_SORT_KEY, PROMISE_VIEW_KEY, PROMISE_VIEW_KEY_V2 } from "../src/timelinePromiseLogic.ts";
+
+async function openOtherAndSelect(page, mode, action = "click") {
+  await page.getByTestId("pv-other-views-btn")[action]();
+  await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
+  await page.getByTestId(`pv-switch-${mode}`)[action]();
+}
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -249,16 +255,20 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`;
 
-    // 1. Populated promises: Map default, drawer doesn't move map, Donut switching, Other promises, remember choice
+    // 1. Populated promises: Floor default (ignoring legacy v1), switch via Other views to Map, drawer doesn't move map, Donut switching, Other promises, remember choice
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(),
+        initScript: makeInitScript(`if (!sessionStorage.getItem("__pv_init")) { sessionStorage.setItem("__pv_init", "1"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}); }`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
         url,
       });
 
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
+      await openOtherAndSelect(page, "map");
       await page.getByTestId("pv-map-view").waitFor({ state: "visible", timeout: 20_000 });
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "map");
       assert.match(await page.getByTestId("pv-promise-count").innerText(), /9 of 15/);
       assert.equal(await page.getByTestId("pv-map-worker-timeline").count(), 1);
       assert.equal(await page.getByTestId("pv-map-worker-home").count(), 0);
@@ -283,7 +293,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       assert.match((await page.getByTestId("pv-map-worker-timeline").getAttribute("title")) ?? "", /Hub UI builder/);
 
       // Switch to Donut; first selection is working part ("timeline")
-      await page.getByTestId("pv-switch-donut").click();
+      await openOtherAndSelect(page, "donut");
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       assert.match(await page.getByTestId("pv-donut-center").innerText(), /9 of 15/);
       assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("aria-pressed"), "true");
@@ -328,41 +338,47 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       // Reload remembers Donut and sort choice
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
-      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "donut");
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "donut");
       assert.equal(await page.getByTestId("pv-donut-sort").inputValue(), "closest");
 
-      // Switch to Timeline shows existing bar view unchanged and remembers it
-      await page.getByTestId("pv-switch-timeline").click();
+      // Switch to Timeline via Other views shows existing bar view unchanged and remembers it
+      await openOtherAndSelect(page, "timeline");
       await page.getByTestId("feature-gantt").waitFor({ state: "visible" });
-      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY), "timeline");
+      assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "timeline");
       await context.close();
     }
 
-    // 2. Empty promises -> bar view, NO switch, and NO flash of Map or Timeline during slow load
+    // 2. Empty promises -> bar view when Timeline selected, NO Map/Donut options, and NO flash during slow load
     {
       let release;
       const gate = new Promise((res) => { release = res; });
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes(async (r) => {
           await gate;
           await r.fulfill({ json: { promises: [] } });
         }),
         url,
       });
-      // L2 + H1: During initial load, quiet placeholder shows (neither FeatureGantt nor Map view flashes) and the switch stays reachable so Timeline is not blocked
+      // L2 + H1: During initial load, quiet placeholder shows (neither FeatureGantt nor Map view flashes) and Other views stays reachable
       await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
       assert.equal(await page.getByTestId("feature-gantt").count(), 0);
       assert.equal(await page.getByTestId("pv-map-view").count(), 0);
+      assert.equal(await page.getByTestId("pv-switch-floor").isVisible(), true);
+      await page.getByTestId("pv-other-views-btn").click();
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
       assert.equal(await page.getByTestId("pv-switch-timeline").isVisible(), true);
+      await page.keyboard.press("Escape");
       release();
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(250);
+      assert.equal(await page.getByTestId("pv-switch-floor").isVisible(), true);
+      await page.getByTestId("pv-other-views-btn").click();
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
       assert.equal(await page.getByTestId("pv-switch-map").count(), 0);
       assert.equal(await page.getByTestId("pv-switch-donut").count(), 0);
       assert.equal(await page.getByTestId("pv-switch-timeline").isVisible(), true);
-      assert.equal(await page.getByTestId("pv-switch-floor").isVisible(), true);
       await context.close();
     }
 
@@ -370,7 +386,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ status: 500, json: { error: "boom" } })),
         url,
       });
@@ -385,7 +401,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({
           status: 200,
           contentType: "application/json",
@@ -425,7 +441,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       {
         const { page, context } = await openPage({
           contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("zero", "Zero parts", 0) })),
           url,
         });
@@ -439,7 +455,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       {
         const { page, context } = await openPage({
           contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("one", "One part", 1) })),
           url,
         });
@@ -453,7 +469,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       {
         const { page, context } = await openPage({
           contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: makePartsPromise("many", "Many parts", 42) })),
           url,
         });
@@ -472,7 +488,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => {
           const team = new URL(r.request().url()).searchParams.get("team");
           if (team === "playlab") {
@@ -507,7 +523,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
     // 7. Phone backdrop closes drawer (U6), wrapped Other promises (U5), donut detail scrollIntoView (U4)
     {
       const phoneInit = makeInitScript(`
-        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
         Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });
       `);
       const { page, context } = await openPage({
@@ -538,7 +554,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
     for (const vp of [{ width: 2560, height: 1440 }, { width: 3840, height: 2160 }]) {
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
         url,
       });
@@ -548,7 +564,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
         return el ? el.scrollHeight - el.clientHeight : 999;
       });
       assert.ok(mapOverflow <= 2, `Map scrolled by ${mapOverflow}px at ${vp.width}x${vp.height}`);
-      await page.getByTestId("pv-switch-donut").click();
+      await openOtherAndSelect(page, "donut");
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       const donutOverflow = await page.evaluate(() => {
         const el = document.querySelector(".pv-donut-wrap");
@@ -576,7 +592,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       `;
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});\n${timeoutHook}`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");\n${timeoutHook}`),
         routeHandlers: makeRoutes(async (r) => {
           calls += 1;
           if (calls === 1) {
@@ -595,8 +611,8 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       });
 
       await page.getByTestId("pv-loading-placeholder").waitFor({ state: "visible", timeout: 20_000 });
-      // Timeline is reachable immediately even while the first promises GET is hung
-      await page.getByTestId("pv-switch-timeline").click();
+      // Timeline is reachable immediately via Other views even while the first promises GET is hung
+      await openOtherAndSelect(page, "timeline");
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
 
       // Trigger the FIRST_LOAD_MS abort timer registered by useTimelinePromises
@@ -610,6 +626,8 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       });
       assert.equal(firedCount, 1, "Expected exactly one FIRST_LOAD_MS timeout timer for timeline-promises");
 
+      await page.getByTestId("pv-other-views-btn").click();
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
       await page.getByTestId("pv-switch-map").waitFor({ state: "visible", timeout: 20_000 });
       assert.ok(aborted.length >= 1, `Expected hung request to abort, got ${JSON.stringify(aborted)}`);
 
@@ -629,7 +647,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       let calls = 0;
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => {
           calls += 1;
           if (calls === 2) {
@@ -662,7 +680,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       const abortedTeams = [];
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes(async (r) => {
           const team = new URL(r.request().url()).searchParams.get("team");
           if (team === "vibesquad") {
@@ -708,7 +726,7 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
         initScript: makeInitScript(`
           localStorage.setItem("vs.skin", "off");
           localStorage.setItem("vs.timeline.view.v2", "waves");
-          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "timeline");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "timeline");
         `),
         routeHandlers: makeRoutes((r) => {
           calls += 1;
@@ -760,7 +778,7 @@ test("Real vibesquad-ui promise fits all desktop/narrow viewports and passes scr
           contextOptions: { viewport: vp, colorScheme: theme },
           initScript: makeInitScript(`
             localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
           `),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
           url,
@@ -852,7 +870,7 @@ test("Real vibesquad-ui promise fits all desktop/narrow viewports and passes scr
         }
 
         // Switch to Donut and check items 2 & 3.
-        await page.getByTestId("pv-switch-donut").click();
+        await openOtherAndSelect(page, "donut");
         await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
 
         const donutCheck = await page.evaluate(() => {
@@ -1077,7 +1095,7 @@ test("Map and Donut fit cleanly at 1920x1200, 3200x1440, and widths 1100/1150/12
           contextOptions: { viewport: vp, colorScheme: theme },
           initScript: makeInitScript(`
             localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
           `),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
           url,
@@ -1229,7 +1247,7 @@ test("Map and Donut fit cleanly at 1920x1200, 3200x1440, and widths 1100/1150/12
         check(mapReport.readabilityIssues.length === 0, `Map ${tag}: readability issues: ${mapReport.readabilityIssues.join("; ")}`);
 
         // Switch to Donut and measure everything
-        await page.getByTestId("pv-switch-donut").click();
+        await openOtherAndSelect(page, "donut");
         await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
         await page.evaluate(() => document.fonts?.ready);
         await page.waitForTimeout(150);
@@ -1395,7 +1413,7 @@ test("Map drawer traps keyboard focus away from content behind backdrop, closes 
     for (const vp of [{ width: 900, height: 900 }, { width: 390, height: 844 }]) {
       const isPhone = vp.width <= 390;
       const init = makeInitScript(`
-        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
         ${isPhone ? 'Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });' : ""}
       `);
       const { page, context } = await openPage({
@@ -1477,7 +1495,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1200, height: 900 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
         url,
       });
@@ -1536,7 +1554,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
       assert.equal(afterComposerShiftTab.isTextarea, false, "Shift+Tab from chat composer did not move focus");
 
       // Covered map content behind backdrop is not reachable by Tab from either side.
-      await page.getByTestId("pv-switch-floor").focus();
+      await page.getByTestId("pv-other-views-btn").focus();
       await page.keyboard.press("Tab");
       const fromBeforeMap = await page.evaluate(() => {
         const sc = document.querySelector(".pv-map-scroll");
@@ -1586,7 +1604,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 900, height: 900 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
         url,
       });
@@ -1646,7 +1664,7 @@ test("Map drawer Tab trap ignores chat, top bar, rail, and wide layout while blo
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1500, height: 812 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
         url,
       });
@@ -1722,7 +1740,7 @@ test("Map drawer at container widths 701-820px fits cleanly, traps focus in draw
     for (const vp of [{ width: 1100, height: 900 }, { width: 1200, height: 900 }]) {
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: demoPayload })),
         url,
       });
@@ -1797,7 +1815,7 @@ test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers aft
           contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
           initScript: makeInitScript(`
             localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-            localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY)});
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
           `),
           routeHandlers: makeRoutes((r) => {
             calls += 1;
@@ -1858,7 +1876,7 @@ test("Error state Retry is visible, has >= 4.5:1 text contrast, and recovers aft
           contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
           initScript: makeInitScript(`
             localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
           `),
           routeHandlers: makeRoutes((r) => {
             calls += 1;
@@ -1947,7 +1965,7 @@ test("Map becomes interactive again after drawer closes, resizes, or switches vi
 
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 900, height: 900 }, colorScheme: "dark" },
-      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
       routeHandlers: makeRoutes((r) => {
         fetchCount += 1;
         return r.fulfill({ json: payload });
@@ -2029,9 +2047,9 @@ test("Map becomes interactive again after drawer closes, resizes, or switches vi
     await clickMapPartToOpen(page, "decide", "Decide", "after resize cycle and close");
 
     // Case 4: switch to Donut and back to Map -> map not inert, real mouse click opens a map part.
-    await page.getByTestId("pv-switch-donut").click();
+    await openOtherAndSelect(page, "donut");
     await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
-    await page.getByTestId("pv-switch-map").click();
+    await openOtherAndSelect(page, "map");
     await page.getByTestId("pv-map-view").waitFor({ state: "visible" });
     await waitForInert(page, false, "after switching to Donut and back to Map");
     assert.equal(await drawer.count(), 0, "Expected Map drawer to be closed after switching to Donut and back to Map");
@@ -2170,7 +2188,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
     ]) {
       const { page, context } = await openPage({
         contextOptions: { viewport: seq.from, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
         url,
       });
@@ -2200,7 +2218,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
         url,
       });
@@ -2222,7 +2240,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: makeDemoPromisesPayload() })),
         url,
       });
@@ -2263,7 +2281,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
       };
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: stalePayload })),
         url,
       });
@@ -2330,7 +2348,7 @@ test("Map SVG shrinks on viewport shrink, connectors stay attached, and 15 parts
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
         url,
       });
@@ -2520,7 +2538,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
 
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes(async (r) => {
           calls += 1;
           inFlight.current += 1;
@@ -2688,7 +2706,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       mode = "working";
       await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
       await page.getByTestId("pv-map-worker-timeline").waitFor({ state: "visible", timeout: 10_000 });
-      await page.getByTestId("pv-switch-donut").click();
+      await openOtherAndSelect(page, "donut");
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       assert.equal(await page.getByTestId("pv-donut-label-timeline").getAttribute("data-working"), "true");
       await page.getByTestId("pv-donut-label-timeline").click();
@@ -2703,7 +2721,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 2 }) })),
         url,
       });
@@ -2725,7 +2743,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       let failRefresh = false;
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: scheme },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) =>
           failRefresh
             ? r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) })
@@ -2788,7 +2806,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       await checkNoticeNoOverlap(page, `1280x620 ${scheme} Map drawer closed`);
 
       // Switch to Donut while still failing: no overlap on Donut
-      await page.getByTestId("pv-switch-donut").click();
+      await openOtherAndSelect(page, "donut");
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       await waitForSettle(page);
       await checkNoticeNoOverlap(page, `1280x620 ${scheme} Donut`);
@@ -2831,7 +2849,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1280, height: 620 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: makeLivePromisesPayload({ working: true, extraPieces: 16 }) })),
         url,
       });
@@ -2854,7 +2872,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
     for (const scheme of ["dark", "light"]) {
       let failRefresh = false;
       const phoneInit = makeInitScript(`
-        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");
+        localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");
         Object.defineProperty(window, "innerWidth", { get: () => 1200, configurable: true });
       `);
       const { page, context } = await openPage({
@@ -2889,7 +2907,7 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
       await page.getByTestId("pv-map-drawer").waitFor({ state: "hidden" });
 
       // Switch to Donut while failing
-      await page.getByTestId("pv-switch-donut").click();
+      await openOtherAndSelect(page, "donut");
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       await waitForSettle(page);
       await checkNoticeNoOverlap(page, `phone 390x844 ${scheme} Donut`);
@@ -2909,7 +2927,7 @@ test("Donut preview at 2000x1070 with chat open fills right column without cropp
         contextOptions: { viewport: { width: 2000, height: 1070 }, colorScheme: theme },
         initScript: makeInitScript(`
           localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");
         `),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: realPayload })),
         url,
@@ -3009,7 +3027,7 @@ test("Donut preview at 2000x1070 with chat open fills right column without cropp
 
       // 4. Map view drawer large picture opens lightbox and Escape closes only the lightbox (leaving drawer open).
       if (theme === "dark") {
-        await page.getByTestId("pv-switch-map").click();
+        await openOtherAndSelect(page, "map");
         await page.getByTestId("pv-map-view").waitFor({ state: "visible" });
         await page.getByTestId("pv-map-part-timeline").click();
         await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
@@ -3143,7 +3161,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
           contextOptions: { viewport: vp, colorScheme: theme },
           initScript: makeInitScript(`
             localStorage.setItem("vs.theme", ${JSON.stringify(theme)});
-            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+            localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");
             localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
           `),
           routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
@@ -3320,7 +3338,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, colorScheme: "dark" },
         initScript: makeInitScript(`
-          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");
           localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
         `),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: twelvePayload })),
@@ -3365,7 +3383,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
     {
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: singlePayload })),
         url,
       });
@@ -3392,7 +3410,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
       const tag = `fallback ${vp.width}x${vp.height}`;
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
         url,
       });
@@ -3416,7 +3434,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
       const tag = `phone 390x844 ${theme}`;
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme },
-        initScript: makeInitScript(`localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`),
+        initScript: makeInitScript(`localStorage.setItem("vs.theme", ${JSON.stringify(theme)}); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: threePayload })),
         url: `${baseUrl}/?team=vibesquad`,
       });
@@ -3466,7 +3484,7 @@ test("Donut promise list, sorting, switching, 12-promise scroll, 1-promise cente
       };
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" },
-        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
         routeHandlers: [
           ["**/ui/promise/ratio-4x3.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: svg4x3 })],
           ...makeRoutes((r) => r.fulfill({ json: customPayload })),
@@ -3520,7 +3538,7 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1366, height: 768 }, colorScheme: "dark" },
         initScript: makeInitScript(`
-          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");
           localStorage.removeItem(${JSON.stringify(PROMISE_SORT_KEY)});
         `),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: longTitlePayload })),
@@ -3603,7 +3621,7 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
         initScript: makeInitScript(`
-          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");
+          localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");
           localStorage.setItem(${JSON.stringify(PROMISE_SORT_KEY)}, "working");
         `),
         routeHandlers: makeRoutes((r) => r.fulfill({ json: { ...threePayload, workingUnavailable: true } })),
@@ -3651,7 +3669,7 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
       {
         const { page, context } = await openPage({
           contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
           routeHandlers: [
             ["**/ui/promise/tall-400x1600.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: tallSvg })],
             ...makeRoutes((r) => r.fulfill({ json: tallPayload })),
@@ -3685,7 +3703,7 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
       {
         const { page, context } = await openPage({
           contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "dark" },
-          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`),
+          initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`),
           routeHandlers: [
             ["**/ui/promise/tall-400x1600.svg", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: tallSvg })],
             ...makeRoutes((r) => r.fulfill({ json: tallPayload })),
@@ -3695,7 +3713,7 @@ test("Donut list search, one-line short-window rows, hover titles, arrow keys, w
         const tlTab = page.locator("#shell-v2-phone-tab-timeline");
         await tlTab.waitFor({ state: "visible", timeout: 20_000 });
         await tlTab.tap();
-        await page.getByTestId("pv-switch-map").tap();
+        await openOtherAndSelect(page, "map", "tap");
         await page.getByTestId("pv-map-part-tall-shot").tap();
         await page.getByTestId("pv-map-drawer").waitFor({ state: "visible", timeout: 20_000 });
         await page.waitForFunction(() => {
@@ -3725,7 +3743,7 @@ test("Donut preview renders picture cleanly at 390x844 and ImageLightbox shows f
 
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "dark" },
-      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`),
+      initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
       routeHandlers: [
         ["**/ui/promise/*.webp", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: svgImg })],
         ...makeRoutes((r) => r.fulfill({ json: payload })),

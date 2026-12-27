@@ -39,7 +39,7 @@ async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?t
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width, height }, colorScheme: theme },
-      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");localStorage.setItem("vs.timeline.promiseView.v2","features");${init}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         // Catch-all first (Playwright tries the last registered route first): any write the test did not stub is recorded and refused.
@@ -248,7 +248,7 @@ test("Coming row Open opens the lane lead's chat; a row whose lane has no live l
 });
 
 test("a card picked on the Timeline becomes the cockpit's selected card (Hold card targets it), the route the track column was", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");' }, async page => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async page => {
     const holdCard = page.getByTestId("shell-v2-hold-card");
     await holdCard.waitFor({ state: "attached" });
     const card = page.locator('[data-timeline-card="work:w-palette"]').first();

@@ -1502,6 +1502,7 @@ export interface InlineDigestWorker {
   profile?: string | null;
   role?: string | null;
   model?: string | null;
+  createdAt?: string | null;
   labels?: Labels;
 }
 
@@ -8020,6 +8021,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const rawVerdict = isRev ? attestedVerdict({ worker: workerDesc, workerText: entry.rawLast }) : null;
       const verdict = rawVerdict && entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL" ? rawVerdict : null;
       const teamId = teamIdOf(entry.where.team, currentTeams());
+      const now = Date.now();
+      const completedField = Number.isFinite(entry.createdAt) && entry.createdAt > 0 && entry.createdAt < now
+        ? { completedAt: new Date(entry.createdAt).toISOString() }
+        : {};
       try {
         appendLog(teamId, {
           agent: entry.deadId,
@@ -8028,6 +8033,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           text,
           refs: [entry.deadId],
           ...(verdict ? { verdict } : {}),
+          ...completedField,
         }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid) persistDigestedTurn(entry.deadId, tid);
       } catch (e) {
@@ -9006,6 +9012,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           profile: fresh?.profile ?? worker.profile ?? null,
           role: fresh?.role ?? worker.role ?? null,
           model: fresh?.model ?? worker.model ?? null,
+          createdAt: fresh?.createdAt ?? worker.createdAt ?? null,
           labels,
         };
         const isRev = isReviewerAgent(workerDesc);

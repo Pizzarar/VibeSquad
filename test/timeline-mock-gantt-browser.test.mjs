@@ -298,7 +298,7 @@ async function openFixturePage(t, fixture, opts, body) {
       contextOptions: { viewport: { width, height }, colorScheme: "dark", reducedMotion },
       initScript: `
         localStorage.setItem("vs.vibePicked","1");
-        localStorage.setItem("vs.shell","v2");
+        localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone","1");
         localStorage.setItem("vs.theme","dark");
         localStorage.setItem(${JSON.stringify(CALM_TIMELINE_KEY)}, ${JSON.stringify(CALM_TIMELINE_OFF)});

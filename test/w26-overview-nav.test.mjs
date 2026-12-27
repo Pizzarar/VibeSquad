@@ -182,7 +182,7 @@ async function withApp(t, { skin = "off", agents, scheduler, decisions = [], ans
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport, colorScheme: "dark" },
-      initScript: `${skinInit}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");
+      initScript: `${skinInit}localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         ["**/__vibesquad/**", r => r.request().method() === "GET" ? r.fallback() : r.fulfill({ status: 403, json: { ok: false } })],

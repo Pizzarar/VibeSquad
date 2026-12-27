@@ -1927,6 +1927,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               <PhoneTimeline
                 project={view?.team.id}
                 projectName={view?.team.name || view?.team.id || ""}
+                onOpenAgent={view?.team.id ? (id) => openWorker(id, view.team.id) : undefined}
                 onAskOverlord={() => pick("overlord")}
               />
             </div>

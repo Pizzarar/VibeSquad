@@ -3,16 +3,30 @@
 // Zero Try buttons, zero jump-button rows, zero per-feature spend.
 // One shared clock runs while mounted and visible; activity cues freeze when disconnected.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   buildFloorModel,
   diffStateSignatures,
   formatAccountFuelLine,
+  formatLastActiveLabel,
   formatSyncAge,
+  formatUnblockAgeLabel,
   mapColsCount,
   type FloorChunk,
   type FloorInspectorTarget,
+  type FloorMapTile,
+  type FloorStripChip,
+  type FloorTileTone,
+  type FloorUnblockItem,
 } from "./floorLogic";
+import {
+  SESSION_ONLY_DISMISS_NOTICE,
+  dismissManyLocal,
+  isLocallyHidden,
+  subscribeAttentionLocal,
+  undismissLocal,
+} from "./attentionLocal";
+import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
 import { formatDurationShort, type FeatureTimelineTiming } from "./featureTimelineTiming";
@@ -54,7 +68,7 @@ export type FloorViewProps = {
   onAskOverlord?: (text?: string) => void;
 };
 
-type ListDrawerKind = "moving" | "next" | "done" | null;
+type ListDrawerKind = "moving" | "next" | "done" | "checking" | "ready" | null;
 
 function useAccountFuel(minuteBucket: number) {
   const [limits, setLimits] = useState<UsageLimits | null>(null);
@@ -115,30 +129,42 @@ function useElementSize<T extends HTMLElement>() {
   return [ref, size] as const;
 }
 
+function decideTargetForItem(insp: FloorInspectorTarget, item: ActionableItem): TimelineDecideTarget {
+  if (item.kind === "held-work") {
+    return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: insp.rowKey ?? item.id };
+  }
+  if (item.kind === "blocked-unit") {
+    return { kind: "blocked-work", workId: item.id, askId: `blocked:${item.id}`, key: insp.rowKey ?? item.id };
+  }
+  return { askId: item.id, key: insp.rowKey ?? item.id };
+}
+
 function decideTargetFor(insp: FloorInspectorTarget): TimelineDecideTarget | undefined {
   if (insp.decideKind === "proposal" && insp.rowKey) {
     return { kind: "proposal", askId: insp.rowKey, key: insp.rowKey };
   }
-  const item = insp.actionableItem;
-  if (item?.kind === "held-work") {
-    return { kind: "held-work", workId: item.id, askId: `held:${item.id}`, key: insp.rowKey ?? item.id };
-  }
-  if (item?.kind === "blocked-unit") {
-    return { kind: "blocked-work", workId: item.id, askId: `blocked:${item.id}`, key: insp.rowKey ?? item.id };
-  }
-  if (item?.kind === "ask-agent") {
-    return { askId: item.id, key: insp.rowKey ?? item.id };
-  }
+  if (insp.actionableItem) return decideTargetForItem(insp, insp.actionableItem);
   if (insp.workId) return { workId: insp.workId, key: insp.rowKey ?? insp.workId };
   return undefined;
 }
 
-function ChunkStrip({ chunks }: { chunks: readonly FloorChunk[] }) {
+function shortChoiceLabel(item: ActionableItem): string {
+  const raw = item.text.trim().replace(/\s+/g, " ");
+  const label = raw || item.id;
+  return label.length > 28 ? `${label.slice(0, 27).trimEnd()}…` : label;
+}
+
+function ChunkStrip({ chunks, title }: { chunks: readonly FloorChunk[]; title?: string | null }) {
   if (!chunks.length) return null;
   return (
-    <div className="floor-chunks" aria-hidden="true">
+    <div className="floor-chunks" title={title ?? undefined} aria-label={title ?? undefined} aria-hidden={!title}>
       {chunks.map(ch => (
-        <span key={ch.key} className={`floor-chunk state-${ch.state}`} title={ch.label}>
+        <span
+          key={ch.key}
+          className={`floor-chunk state-${ch.state}`}
+          title={title ?? ch.label}
+          style={ch.weight ? { flexGrow: ch.weight, flexBasis: 0 } : undefined}
+        >
           {ch.state === "rework" && (
             <span className="floor-rework-badge">{`r${ch.reworkCount ?? 2}`}</span>
           )}
@@ -170,19 +196,255 @@ function signatureKey(sigs: Readonly<Record<string, string>>): string {
     .join("\n");
 }
 
+function computeChipFit(
+  chipWidths: readonly number[],
+  availableWidth: number,
+  gap = 5,
+  moreBtnReserve = 94,
+): { visibleCount: number; hiddenCount: number; truncateFirst: boolean } {
+  const total = chipWidths.length;
+  if (total === 0) return { visibleCount: 0, hiddenCount: 0, truncateFirst: false };
+  if (availableWidth <= 0) return { visibleCount: total, hiddenCount: 0, truncateFirst: false };
+
+  let fullWidth = 0;
+  for (let i = 0; i < total; i++) {
+    fullWidth += chipWidths[i] + (i > 0 ? gap : 0);
+  }
+  if (fullWidth <= availableWidth) {
+    return { visibleCount: total, hiddenCount: 0, truncateFirst: false };
+  }
+
+  const budget = Math.max(0, availableWidth - moreBtnReserve - gap);
+  let used = 0;
+  let count = 0;
+  for (let i = 0; i < total; i++) {
+    const needed = chipWidths[i] + (count > 0 ? gap : 0);
+    if (used + needed <= budget) {
+      used += needed;
+      count++;
+    } else {
+      break;
+    }
+  }
+  if (count === 0) {
+    // Either truncate the first chip cleanly beside "+N more", or show only "+N more" if ultra-narrow.
+    if (budget >= 96) {
+      return { visibleCount: 1, hiddenCount: total - 1, truncateFirst: true };
+    }
+    return { visibleCount: 0, hiddenCount: total, truncateFirst: false };
+  }
+  return { visibleCount: count, hiddenCount: total - count, truncateFirst: false };
+}
+
+function FinishStrip({
+  checking,
+  ready,
+  onOpenInspector,
+  onOpenMore,
+}: {
+  checking: readonly FloorStripChip[];
+  ready: readonly FloorStripChip[];
+  onOpenInspector: (targetKey: string) => void;
+  onOpenMore: (kind: "checking" | "ready") => void;
+}) {
+  const [stripRef, stripSize] = useElementSize<HTMLElement>();
+  const chkMeasureRef = useRef<HTMLDivElement | null>(null);
+  const rdyMeasureRef = useRef<HTMLDivElement | null>(null);
+  const chkLabelRef = useRef<HTMLSpanElement | null>(null);
+  const rdyLabelRef = useRef<HTMLSpanElement | null>(null);
+  const [widths, setWidths] = useState<{
+    chk: number[];
+    rdy: number[];
+    chkLbl: number;
+    rdyLbl: number;
+  }>({ chk: [], rdy: [], chkLbl: 74, rdyLbl: 54 });
+
+  useLayoutEffect(() => {
+    const measure = (el: HTMLElement | null) =>
+      el ? Array.from(el.children).map(c => Math.ceil((c as HTMLElement).getBoundingClientRect().width)) : [];
+    const next = {
+      chk: measure(chkMeasureRef.current),
+      rdy: measure(rdyMeasureRef.current),
+      chkLbl: Math.ceil(chkLabelRef.current?.getBoundingClientRect().width ?? 74),
+      rdyLbl: Math.ceil(rdyLabelRef.current?.getBoundingClientRect().width ?? 54),
+    };
+    setWidths(prev => {
+      if (
+        prev.chkLbl === next.chkLbl
+        && prev.rdyLbl === next.rdyLbl
+        && prev.chk.length === next.chk.length
+        && prev.rdy.length === next.rdy.length
+        && prev.chk.every((w, i) => w === next.chk[i])
+        && prev.rdy.every((w, i) => w === next.rdy[i])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [checking, ready, stripSize.w]);
+
+  const w = stripSize.w;
+  const stacked = w > 0 && w < 620;
+  const showNote = w >= 1220;
+  const padX = 24; // left+right padding + border
+  const noteReserve = showNote ? 310 : 0;
+  const arrowReserve = 34; // arrow + gaps
+  const emptyChipW = 46;
+  const stageGap = 7;
+
+  let chkBudget = 0;
+  let rdyBudget = 0;
+  if (w > 0) {
+    if (stacked) {
+      chkBudget = Math.max(0, w - padX - widths.chkLbl - stageGap - 8);
+      rdyBudget = Math.max(0, w - padX - widths.rdyLbl - stageGap - 8);
+    } else {
+      const totalChipsSpace = Math.max(
+        0,
+        w - padX - widths.chkLbl - widths.rdyLbl - stageGap * 2 - arrowReserve - noteReserve - 36,
+      );
+      if (checking.length === 0 && ready.length === 0) {
+        chkBudget = emptyChipW;
+        rdyBudget = emptyChipW;
+      } else if (checking.length === 0) {
+        chkBudget = emptyChipW;
+        rdyBudget = Math.max(0, totalChipsSpace - emptyChipW);
+      } else if (ready.length === 0) {
+        rdyBudget = emptyChipW;
+        chkBudget = Math.max(0, totalChipsSpace - emptyChipW);
+      } else {
+        // Split proportionally to demand while giving each side a fair floor.
+        const chkNeed = widths.chk.reduce((s, x) => s + x + 5, 0);
+        const rdyNeed = widths.rdy.reduce((s, x) => s + x + 5, 0);
+        const half = totalChipsSpace / 2;
+        if (chkNeed <= half) {
+          chkBudget = chkNeed;
+          rdyBudget = Math.max(0, totalChipsSpace - chkNeed);
+        } else if (rdyNeed <= half) {
+          rdyBudget = rdyNeed;
+          chkBudget = Math.max(0, totalChipsSpace - rdyNeed);
+        } else {
+          chkBudget = half;
+          rdyBudget = half;
+        }
+      }
+    }
+  }
+
+  const chkFit = computeChipFit(widths.chk, chkBudget);
+  const rdyFit = computeChipFit(widths.rdy, rdyBudget);
+  const visibleChk = checking.slice(0, chkFit.visibleCount);
+  const visibleRdy = ready.slice(0, rdyFit.visibleCount);
+
+  return (
+    <footer
+      ref={stripRef}
+      className={`floor-finish-strip${stacked ? " is-stacked" : ""}`}
+      aria-label="Finish strip"
+      data-testid="floor-finish-strip"
+    >
+      {/* Hidden measurement row (zero height, never affects layout) */}
+      <div className="floor-fs-measure" aria-hidden="true">
+        <div ref={chkMeasureRef} className="floor-fs-measure-row">
+          {checking.map(chip => (
+            <span key={chip.key} className="floor-fs-chip is-chk">{chip.title}</span>
+          ))}
+        </div>
+        <div ref={rdyMeasureRef} className="floor-fs-measure-row">
+          {ready.map(chip => (
+            <span key={chip.key} className="floor-fs-chip is-rdy">{chip.title}</span>
+          ))}
+        </div>
+      </div>
+
+      <div className={`floor-fs-stage${checking.length === 0 ? " is-empty" : ""}`}>
+        <span ref={chkLabelRef} className="floor-fs-label is-chk">Checking</span>
+        <div className="floor-fs-chips">
+          {checking.length > 0 ? (
+            <>
+              {visibleChk.map((chip, i) => (
+                <button
+                  type="button"
+                  key={chip.key}
+                  className={`floor-fs-chip is-chk${i === 0 && chkFit.truncateFirst ? " is-trunc" : ""}`}
+                  title={chip.title}
+                  onClick={() => onOpenInspector(chip.targetKey)}
+                >
+                  {chip.title}
+                </button>
+              ))}
+              {chkFit.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="floor-fs-more is-chk"
+                  data-testid="floor-fs-checking-more"
+                  onClick={() => onOpenMore("checking")}
+                >
+                  {`+${chkFit.hiddenCount} more`}
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="floor-fs-empty">none</span>
+          )}
+        </div>
+      </div>
+
+      {!stacked && <span className="floor-fs-arrow" aria-hidden="true">→</span>}
+
+      <div className={`floor-fs-stage${ready.length === 0 ? " is-empty" : ""}`}>
+        <span ref={rdyLabelRef} className="floor-fs-label is-rdy">Ready</span>
+        <div className="floor-fs-chips">
+          {ready.length > 0 ? (
+            <>
+              {visibleRdy.map((chip, i) => (
+                <button
+                  type="button"
+                  key={chip.key}
+                  className={`floor-fs-chip is-rdy${i === 0 && rdyFit.truncateFirst ? " is-trunc" : ""}`}
+                  title={chip.title}
+                  onClick={() => onOpenInspector(chip.targetKey)}
+                >
+                  {chip.title}
+                </button>
+              ))}
+              {rdyFit.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="floor-fs-more is-rdy"
+                  data-testid="floor-fs-ready-more"
+                  onClick={() => onOpenMore("ready")}
+                >
+                  {`+${rdyFit.hiddenCount} more`}
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="floor-fs-empty">none</span>
+          )}
+        </div>
+      </div>
+
+      {showNote && <span className="floor-fs-note">Live work appears in What finished above</span>}
+    </footer>
+  );
+}
+
 /** Compute how many moving cards fit as full cards vs compact 1-row cards (never half-cut). */
 function computeMovingFit(
   total: number,
   containerH: number,
   isWide: boolean,
+  is4k = false,
 ): { fullCount: number; visibleCount: number; allFull: boolean } {
   if (total === 0) return { fullCount: 0, visibleCount: 0, allFull: true };
+  if (total === 1) return { fullCount: 1, visibleCount: 1, allFull: true };
   if (containerH <= 0) return { fullCount: total, visibleCount: total, allFull: true };
 
-  const pad = isWide ? 18 : 14;
+  const pad = is4k ? 22 : isWide ? 18 : 14;
   const gap = isWide ? 10 : 6;
-  const fullMin = total === 1 ? 180 : isWide ? 168 : 124;
-  const compactRow = isWide ? 44 : 36;
+  const fullMin = total === 1 ? 180 : is4k ? 220 : isWide ? 176 : 132;
+  const compactRow = is4k ? 48 : isWide ? 44 : 36;
   const moreBtnReserve = isWide ? 36 : 30;
   const usable = Math.max(0, containerH - pad);
 
@@ -258,6 +520,28 @@ export function FloorView({
   const [feedOpen, setFeedOpen] = useState(false);
   const [listDrawer, setListDrawer] = useState<ListDrawerKind>(null);
   const [unblockExpanded, setUnblockExpanded] = useState(false);
+  const [dismissTick, setDismissTick] = useState(0);
+  const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
+  const [lastDismissed, setLastDismissed] = useState<{ dismissIds: string[]; ubKey: string; title: string; scrollTop: number } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+  const pendingDismissFocusRef = useRef<{ rowIdx: number } | null>(null);
+
+  useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
+  useEffect(() => () => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+  }, []);
+  const [liveGroupExpanded, setLiveGroupExpanded] = useState(false);
+  const liveGridRef = useRef<HTMLDivElement | null>(null);
+  const mapScrollRef = useRef<HTMLDivElement | null>(null);
+  const [mapHiddenCount, setMapHiddenCount] = useState(0);
+  useEffect(() => {
+    if (liveGroupExpanded) {
+      liveGridRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [liveGroupExpanded]);
 
   const [rootRef, rootSize] = useElementSize<HTMLElement>();
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -269,9 +553,21 @@ export function FloorView({
   const drawerOpenerRef = useRef<unknown>(null);
   const prevDrawerKeyRef = useRef<string | null>(null);
   const [movingBoxRef, movingSize] = useElementSize<HTMLDivElement>();
-  const [nextBoxRef, nextSize] = useElementSize<HTMLDivElement>();
-  const [doneBoxRef, doneSize] = useElementSize<HTMLDivElement>();
+  const [rightColRef, rightColSize] = useElementSize<HTMLDivElement>();
+  const [leftColRef, leftColSize] = useElementSize<HTMLDivElement>();
+  const [unblockSecRef, unblockSecSize] = useElementSize<HTMLElement>();
+  const workScrollRef = useRef<HTMLDivElement | null>(null);
+  const belowNextRef = useRef<HTMLElement | null>(null);
+  const belowDoneRef = useRef<HTMLElement | null>(null);
+  const [showBelowCue, setShowBelowCue] = useState(false);
+  const [phoneMovingExpanded, setPhoneMovingExpanded] = useState(false);
+  const [phoneCapState, setPhoneCapState] = useState<{ key: string; cap: number } | null>(null);
   const isWide = rootSize.w >= 1750;
+  const is4k = rootSize.w >= 2400;
+  const isStackedWork = rootSize.w > 0 && rootSize.w <= 760;
+  const isPhone = rootSize.w > 0 && rootSize.w <= 480;
+  const secHeadH = 26;
+  const colGap = isWide ? 10 : 8;
 
   // Build model ONLY when data changes (NOT on every 1s clock tick).
   const model = useMemo(
@@ -286,8 +582,9 @@ export function FloorView({
         now: Date.now(),
         disconnected,
         lastSyncedMs,
+        isHidden: isLocallyHidden,
       }),
-    [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs],
+    [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs, dismissTick],
   );
 
   // Brief highlight on real state change ONLY — never on first load or project switch.
@@ -345,6 +642,11 @@ export function FloorView({
     setFeedOpen(false);
     setListDrawer(null);
     setUnblockExpanded(false);
+    setLastDismissed(null);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
   }, [projectId]);
 
   const minuteBucket = Math.floor(now / 60_000);
@@ -432,10 +734,155 @@ export function FloorView({
     setFeedOpen(o => !o);
   };
 
+  useLayoutEffect(() => {
+    const pending = pendingDismissFocusRef.current;
+    if (!pending) return;
+    pendingDismissFocusRef.current = null;
+    const root = sectionRef.current;
+    if (!root?.isConnected) return;
+    const rows = root.querySelectorAll<HTMLElement>('.floor-unblock-row[data-testid^="floor-ub-"]');
+    if (rows.length > 0) {
+      const nextRow = rows[Math.min(Math.max(0, pending.rowIdx), rows.length - 1)];
+      const target = nextRow?.querySelector<HTMLElement>("button:not(:disabled)") ?? (nextRow?.getAttribute("tabindex") === "0" ? nextRow : null);
+      target?.focus();
+      return;
+    }
+    const restoreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-restore"]');
+    if (restoreBtn) {
+      restoreBtn.focus();
+      return;
+    }
+    root.focus();
+  }, [dismissTick]);
+
+  const handleDismissUnblock = (
+    dismissEntries: readonly { id: string; signature: string }[],
+    ubKey: string,
+    title: string,
+    rowIdx: number,
+    fromDrawer: boolean,
+  ) => {
+    if (dismissEntries.length === 0) return;
+    const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
+    const newlyDismissedIds = dismissEntries
+      .filter(e => !isLocallyHidden(e.id, e.signature))
+      .map(e => e.id);
+    const persisted = dismissManyLocal(dismissEntries).persisted;
+    if (!persisted) setSessionOnlyDismissNotice(true);
+    setLastDismissed(newlyDismissedIds.length ? { dismissIds: newlyDismissedIds, ubKey, title, scrollTop: savedScrollTop } : null);
+    if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    undoTimerRef.current = newlyDismissedIds.length ? window.setTimeout(() => {
+      undoTimerRef.current = null;
+      setLastDismissed(null);
+    }, 12_000) : null;
+    pendingDismissFocusRef.current = { rowIdx };
+    setDismissTick(t => t + 1);
+    if (fromDrawer) setSelectedKey(null);
+  };
+
+  const handleUndoDismiss = () => {
+    if (!lastDismissed) return;
+    const { dismissIds, ubKey, scrollTop } = lastDismissed;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setLastDismissed(null);
+    undismissLocal(dismissIds);
+    setDismissTick(t => t + 1);
+    const restoreAfterUndo = () => {
+      if (workScrollRef.current) workScrollRef.current.scrollTop = scrollTop;
+      const root = sectionRef.current;
+      if (!root?.isConnected) return;
+      const esc = (v: string) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&");
+      const dismissBtn = root.querySelector<HTMLElement>(`[data-testid="floor-dismiss-${esc(ubKey)}"]`);
+      if (dismissBtn) {
+        dismissBtn.focus();
+        return;
+      }
+      const moreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-more"]');
+      moreBtn?.focus();
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(restoreAfterUndo));
+    } else {
+      restoreAfterUndo();
+    }
+  };
+
+  const handleRestoreDismissed = () => {
+    const ids = model.dismissedUnblock.flatMap(u =>
+      u.dismissEntries?.length
+        ? u.dismissEntries.map(e => e.id)
+        : u.dismissId
+          ? [u.dismissId]
+          : [],
+    );
+    if (ids.length === 0) return;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setLastDismissed(null);
+    undismissLocal(ids);
+    setDismissTick(t => t + 1);
+  };
+
   const titleText = projectName ? `${projectName} · Floor` : "Floor";
-  const cols = mapColsCount(model.mapTiles.length);
-  const isDenseMap = model.mapTiles.length > 12;
-  const isUltraDenseMap = model.mapTiles.length > 24;
+  const tilePriority = (tone: FloorTileTone): number => {
+    switch (tone) {
+      case "blocked": return 0;
+      case "needs": return 1;
+      case "rework":
+      case "checking":
+      case "building": return 2;
+      case "built": return 3;
+      case "approved": return 4;
+      case "planned": return 5;
+      case "live": return 6;
+    }
+  };
+  const { activeMapTiles, liveMapTiles } = useMemo(() => {
+    const active: FloorMapTile[] = [];
+    const live: FloorMapTile[] = [];
+    model.mapTiles.forEach((tile) => {
+      if (tile.tone === "live") live.push(tile);
+      else active.push(tile);
+    });
+    active.sort((a, b) => {
+      if (a.isUnmapped !== b.isUnmapped) return a.isUnmapped ? 1 : -1;
+      const pa = tilePriority(a.tone);
+      const pb = tilePriority(b.tone);
+      if (pa !== pb) return pa - pb;
+      return a.title.localeCompare(b.title);
+    });
+    live.sort((a, b) => a.title.localeCompare(b.title));
+    return { activeMapTiles: active, liveMapTiles: live };
+  }, [model.mapTiles]);
+  const cols = mapColsCount(Math.max(1, activeMapTiles.length));
+  const isDenseMap = activeMapTiles.length > 12;
+  const isUltraDenseMap = activeMapTiles.length > 24;
+  const liveCols = mapColsCount(Math.max(1, liveMapTiles.length));
+  const isDenseLiveMap = liveMapTiles.length > 12;
+  const isUltraDenseLiveMap = liveMapTiles.length > 24;
+  const updateMapHidden = useCallback(() => {
+    const el = mapScrollRef.current;
+    if (!el) { setMapHiddenCount(0); return; }
+    const activeGrid = el.querySelector<HTMLElement>("[data-testid='floor-active-map-grid']");
+    if (!activeGrid) { setMapHiddenCount(0); return; }
+    const bar = el.querySelector<HTMLElement>("[data-testid='floor-live-group']");
+    const barH = bar ? bar.getBoundingClientRect().height : 0;
+    const viewBottom = el.getBoundingClientRect().bottom - barH;
+    let hidden = 0;
+    for (const tile of activeGrid.children) {
+      if (tile.getBoundingClientRect().bottom > viewBottom + 2) hidden += 1;
+    }
+    setMapHiddenCount(prev => (prev === hidden ? prev : hidden));
+  }, []);
+  useEffect(() => {
+    updateMapHidden();
+  }, [activeMapTiles.length, liveMapTiles.length, liveGroupExpanded, rootSize.w, rootSize.h, updateMapHidden]);
   const showUnblock = model.unblock.length > 0;
   const showApprovedBand = model.approved.length > 0;
   const linkedTileCount = model.counts.total - (model.counts.unmapped > 0 ? 1 : 0);
@@ -443,18 +890,65 @@ export function FloorView({
     ? `Project map · ${linkedTileCount} ${linkedTileCount === 1 ? "feature" : "features"} + Unmapped`
     : `Project map · ${model.counts.total} ${model.counts.total === 1 ? "feature" : "features"}`;
 
-  // Unblock first: show all items when <= 5 or expanded; otherwise show 4 + "+N more".
-  const unblockCap = unblockExpanded || model.unblock.length <= 5 ? model.unblock.length : 4;
-  const visibleUnblock = model.unblock.slice(0, unblockCap);
+  // Unblock first: follow model.unblock order so failed/stalled rows stay visible ahead of the 6th question.
+  // When no failed/stalled rows exist, never hide real owner questions behind "+N more".
+  const isOwnerQuestion = (ub: FloorUnblockItem) => ub.kind === "needs-you" || ub.kind === "waiting";
+  const hasUrgentUb = model.unblock.some(ub => ub.kind === "failed" || ub.kind === "stalled");
+  const questionUnblock = model.unblock.filter(isOwnerQuestion);
+  const otherUnblock = model.unblock.filter(ub => !isOwnerQuestion(ub));
+  const visibleUnblock = unblockExpanded || model.unblock.length <= 5
+    ? model.unblock
+    : hasUrgentUb
+      ? model.unblock.slice(0, 5)
+      : [...questionUnblock, ...otherUnblock.slice(0, Math.max(0, 4 - questionUnblock.length))];
   const hiddenUnblockCount = Math.max(0, model.unblock.length - visibleUnblock.length);
 
   // Moving now fit calculation (never half-cut; overflowing cards collapse to 1 row).
-  const movingFit = computeMovingFit(model.moving.length, movingSize.h, isWide);
-  const visibleMoving = model.moving.slice(0, movingFit.visibleCount);
+  // Use the stable column container height (not the shrink-wrapped stations box) to prevent resize oscillation.
+  const movingAvailH = isStackedWork
+    ? 0
+    : Math.max(0, leftColSize.h - (showUnblock ? unblockSecSize.h + colGap : 0) - secHeadH);
+  const movingFit = computeMovingFit(model.moving.length, movingAvailH, isWide, is4k);
+  const phoneCapKey = `${rootSize.w}x${rootSize.h}:${model.unblock.length}:${model.moving.length}:${dismissTick}:${Math.round(unblockSecSize.h)}`;
+  const activePhoneCap = isPhone && !phoneMovingExpanded && phoneCapState?.key === phoneCapKey ? phoneCapState.cap : null;
+  const visibleMoving = activePhoneCap !== null
+    ? model.moving.slice(0, activePhoneCap)
+    : model.moving.slice(0, movingFit.visibleCount);
   const hiddenMovingCount = Math.max(0, model.moving.length - visibleMoving.length);
 
+  useEffect(() => {
+    if (!isPhone || phoneMovingExpanded || model.moving.length === 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      const scroller = workScrollRef.current;
+      const movingBox = sectionRef.current?.querySelector<HTMLElement>(".floor-moving .floor-stations-box");
+      if (!scroller || !movingBox) return;
+      const wr = scroller.getBoundingClientRect();
+      const cards = [...movingBox.querySelectorAll<HTMLElement>(".floor-station")];
+      if (cards.length === 0) return;
+      const reserve = 52;
+      let cap = cards.length;
+      for (let i = 0; i < cards.length; i++) {
+        const cr = cards[i].getBoundingClientRect();
+        if (cr.bottom > wr.bottom - 2) {
+          cap = i;
+          while (cap > 0 && cards[cap - 1].getBoundingClientRect().bottom + reserve > wr.bottom - 2) {
+            cap -= 1;
+          }
+          break;
+        }
+      }
+      if (cap < cards.length) {
+        setPhoneCapState(prev => (prev?.key === phoneCapKey && prev.cap === cap ? prev : { key: phoneCapKey, cap }));
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isPhone, phoneMovingExpanded, phoneCapKey, model.moving.length]);
+  const oneMovingFillLeft = model.moving.length === 1 && !showUnblock && model.nextUp.length > 0 && model.finished.length > 0;
+  const soloHasDetails = model.moving.length === 1 && (model.moving[0].pieces.length >= 2 || model.moving[0].waitsOn.length > 0 || model.moving[0].unblocks.length > 0);
+  const soloCompactBox = model.moving.length === 1 && !soloHasDetails;
+
   // Next up & What finished columns (avoid orphan lone items where possible).
-  const nextCols = model.nextUp.length >= 2 && (model.isQuiet || model.nextUp.length >= 5) ? 2 : 1;
+  const nextCols = model.nextUp.length >= 2 && (model.isQuiet || oneMovingFillLeft || model.nextUp.length >= 5) ? 2 : 1;
   const doneCols =
     model.finished.length >= 12 && (isWide || model.finished.length >= 15)
       ? 3
@@ -466,46 +960,77 @@ export function FloorView({
   const nextDensity = densityClass(model.nextUp.length, nextCols);
   const doneDensity = densityClass(model.finished.length, doneCols);
 
-  const nextGap = isWide ? 8 : 6;
-  const nextPad = isWide ? 18 : 14;
-  const nextRowMin = nextDensity === "is-compact" ? (isWide ? 48 : 42) : (isWide ? 62 : 50);
-  const nextVisibleCount = computeGridFit(
-    model.nextUp.length,
-    nextCols,
-    nextSize.h,
-    nextRowMin,
-    nextGap,
-    nextPad,
-    30,
-  );
+  const nextGap = is4k ? 10 : 6;
+  const nextPad = is4k ? 24 : 18;
+  const nextStackedHead = !isStackedWork && rootSize.w > 0 && rootSize.w <= 1200;
+  const nextRowMin = nextStackedHead
+    ? 66
+    : nextDensity === "is-compact" ? (is4k ? 44 : 34) : (isWide ? 56 : 48);
+  const doneGap = is4k ? 10 : 5;
+  const donePad = is4k ? 24 : 18;
+  const doneRowMin = model.finished.length >= 12 ? (is4k ? 52 : isWide ? 44 : 42) : (is4k ? 60 : isWide ? 50 : 44);
+
+  // Derive available heights from the STABLE column containers (never from shrink-wrapped boxes) to avoid resize feedback loops.
+  const nextRowsTotal = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
+  const doneRowsTotal = Math.max(1, Math.ceil(model.finished.length / doneCols));
+  const nextNeedH = model.nextUp.length > 0 ? secHeadH + nextPad + nextRowsTotal * nextRowMin + Math.max(0, nextRowsTotal - 1) * nextGap : 0;
+  const doneNeedH = model.finished.length > 0 ? secHeadH + donePad + doneRowsTotal * doneRowMin + Math.max(0, doneRowsTotal - 1) * doneGap : 0;
+
+  let nextAvailH = 0;
+  let doneAvailH = 0;
+  if (!isStackedWork) {
+    if (model.isQuiet) {
+      nextAvailH = Math.max(0, leftColSize.h - secHeadH);
+      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
+    } else if (oneMovingFillLeft) {
+      nextAvailH = Math.max(0, leftColSize.h - unblockSecSize.h - movingSize.h - secHeadH * 2 - colGap);
+      doneAvailH = Math.max(0, rightColSize.h - secHeadH);
+    } else if (rightColSize.h > 0) {
+      const avail = Math.max(0, rightColSize.h - (model.nextUp.length > 0 && model.finished.length > 0 ? colGap : 0));
+      if (model.nextUp.length === 0) {
+        doneAvailH = Math.max(0, avail - secHeadH);
+      } else if (model.finished.length === 0) {
+        nextAvailH = Math.max(0, avail - secHeadH);
+      } else if (nextNeedH + doneNeedH <= avail) {
+        nextAvailH = nextNeedH - secHeadH;
+        doneAvailH = doneNeedH - secHeadH;
+      } else if (doneNeedH <= avail / 2) {
+        doneAvailH = Math.max(0, doneNeedH - secHeadH);
+        nextAvailH = Math.max(0, avail - doneNeedH - secHeadH);
+      } else if (nextNeedH <= avail / 2) {
+        nextAvailH = Math.max(0, nextNeedH - secHeadH);
+        doneAvailH = Math.max(0, avail - nextNeedH - secHeadH);
+      } else {
+        // Split evenly, then pass any leftover row slack from Next up to What finished so real finished items use the spare room.
+        const nextShare = Math.max(0, Math.floor(avail / 2) - secHeadH);
+        const estNextCount = computeGridFit(model.nextUp.length, nextCols, nextShare, nextRowMin, nextGap, nextPad, 30);
+        const estNextRows = Math.max(1, Math.ceil(estNextCount / nextCols));
+        const estNextMore = estNextCount < model.nextUp.length ? 30 + nextGap : 0;
+        const estNextUsedH = secHeadH + nextPad + estNextRows * nextRowMin + Math.max(0, estNextRows - 1) * nextGap + estNextMore;
+        nextAvailH = nextShare;
+        doneAvailH = Math.max(0, avail - Math.min(avail / 2, estNextUsedH) - secHeadH);
+      }
+    }
+  }
+
+  const nextVisibleCount = isStackedWork
+    ? Math.min(model.nextUp.length, 6)
+    : computeGridFit(model.nextUp.length, nextCols, nextAvailH, nextRowMin, nextGap, nextPad, 30);
   const visibleNext = model.nextUp.slice(0, nextVisibleCount);
   const hiddenNextCount = Math.max(0, model.nextUp.length - visibleNext.length);
 
-  const doneGap = isWide ? 8 : 5;
-  const donePad = isWide ? 18 : 14;
-  const doneRowMin = model.finished.length >= 12 ? (isWide ? 48 : 42) : (isWide ? 56 : 44);
-  const doneVisibleCount = computeGridFit(
-    model.finished.length,
-    doneCols,
-    doneSize.h,
-    doneRowMin,
-    doneGap,
-    donePad,
-    30,
-  );
+  const doneVisibleCount = isStackedWork
+    ? Math.min(model.finished.length, 6)
+    : computeGridFit(model.finished.length, doneCols, doneAvailH, doneRowMin, doneGap, donePad, 30);
   const visibleDone = model.finished.slice(0, doneVisibleCount);
   const hiddenDoneCount = Math.max(0, model.finished.length - visibleDone.length);
-
-  // Proportional column shares so sparse regions donate space to busy neighbors.
-  const nextRows = Math.max(1, Math.ceil(model.nextUp.length / nextCols));
-  const doneRows = Math.max(1, Math.ceil(model.finished.length / doneCols));
-  const rightTotalRows = nextRows + doneRows;
-  const nextGrow = model.nextUp.length > 0 && model.finished.length > 0
-    ? Math.max(1, Math.min(4, nextRows / Math.max(1, rightTotalRows) * 4))
-    : 1;
-  const doneGrow = model.nextUp.length > 0 && model.finished.length > 0
-    ? Math.max(1, Math.min(4, doneRows / Math.max(1, rightTotalRows) * 4))
-    : 1;
+  const doneHeaderMeta = model.finished.length === 0
+    ? "0 finished today"
+    : model.finishedTodayCount === model.finished.length
+      ? `${model.finishedTodayCount} finished today`
+      : model.finishedTodayCount > 0
+        ? `${model.finishedTodayCount} today · ${model.finished.length} total`
+        : `${model.finished.length} finished earlier`;
 
   // Quiet-day band weighting: give Approved more height than Next up since Approved carries detail/chips.
   const approvedGrow = model.approved.length > 0 ? Math.min(1.25, 0.72 + model.approved.length * 0.14) : 0;
@@ -519,6 +1044,39 @@ export function FloorView({
         : "";
 
   const blockedTileTotal = model.counts.blocked + model.counts.needs;
+
+  const hasBelowSections = model.nextUp.length > 0 || model.finished.length > 0;
+  const belowCueLabel = model.nextUp.length > 0 && model.finished.length > 0
+    ? "↓ Next up / What finished below"
+    : model.nextUp.length > 0
+      ? "↓ Next up below"
+      : "↓ What finished below";
+
+  const updateBelowCue = useCallback(() => {
+    const scroller = workScrollRef.current;
+    if (!isStackedWork || !scroller || !hasBelowSections) {
+      setShowBelowCue(false);
+      return;
+    }
+    const scrollerRect = scroller.getBoundingClientRect();
+    const canScrollMore = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 16;
+    const cueTarget = belowNextRef.current ?? belowDoneRef.current;
+    const targetHidden = cueTarget ? cueTarget.getBoundingClientRect().top > scrollerRect.bottom - 72 : false;
+    setShowBelowCue(canScrollMore && targetHidden);
+  }, [isStackedWork, hasBelowSections]);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(updateBelowCue);
+    return () => window.cancelAnimationFrame(id);
+  }, [updateBelowCue, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.unblock.length, model.moving.length]);
+
+  const scrollToBelow = () => {
+    const scroller = workScrollRef.current;
+    const target = belowNextRef.current ?? belowDoneRef.current;
+    if (!scroller || !target) return;
+    const top = Math.max(0, target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
+    scroller.scrollTo({ top, behavior: "smooth" });
+  };
 
   return (
     <section
@@ -618,7 +1176,7 @@ export function FloorView({
               <div
                 className="floor-map-counts"
                 data-testid="floor-map-counts"
-                title="Tile counts match the visible Project Map tiles"
+                title="Tile counts reflect each Project Map tile's state"
               >
                 <span className="floor-cnt-live">{`${model.counts.live} Live`}</span>
                 <span className="floor-cnt-moving">{`${model.counts.moving} Moving`}</span>
@@ -633,46 +1191,114 @@ export function FloorView({
               </div>
             </div>
 
-            <div className={`floor-map-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}>
-              {model.mapTiles.map(tile => {
-                const isSelected = selectedKey === tile.key;
-                const isChanged = changedKeys.has(`tile:${tile.key}`);
-                return (
-                  <button
-                    type="button"
-                    key={tile.key}
-                    data-testid={`floor-tile-${tile.key}`}
-                    data-tile-tone={tile.tone}
-                    data-changed={isChanged ? "true" : undefined}
-                    className={`floor-tile tone-${tile.tone}${tile.isUnmapped ? " is-unmapped" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
-                    aria-pressed={isSelected}
-                    onClick={() => openInspector(tile.key)}
-                  >
-                    <span className="floor-tile-top">
-                      <span className="floor-tile-name" title={tile.title}>{tile.title}</span>
-                      {tile.isLive && <span className="floor-tile-live-tag">LIVE</span>}
-                    </span>
-                    {!isUltraDenseMap && tile.stepText && (
-                      <span className="floor-tile-step" title={tile.stepText}>{tile.stepText}</span>
-                    )}
-                    {!isUltraDenseMap && (
-                      <span className="floor-tile-bot">
-                        <span className={`floor-tile-status tone-${tile.tone}`} title={tile.statusText || undefined}>
-                          {tile.statusText}
-                        </span>
-                        {tile.progress !== null && (
-                          <span className="floor-mini-bar" aria-hidden="true">
-                            <span
-                              className={`floor-mini-fill tone-${tile.tone}`}
-                              style={{ width: `${Math.round(tile.progress * 100)}%` }}
-                            />
-                          </span>
-                        )}
+            <div
+              ref={mapScrollRef}
+              className="floor-map-scroll"
+              onScroll={updateMapHidden}
+            >
+              {(() => {
+                const renderMapTile = (tile: FloorMapTile, ultra: boolean) => {
+                  const isSelected = selectedKey === tile.key;
+                  const isChanged = changedKeys.has(`tile:${tile.key}`);
+                  return (
+                    <button
+                      type="button"
+                      key={tile.key}
+                      data-testid={`floor-tile-${tile.key}`}
+                      data-tile-tone={tile.tone}
+                      data-changed={isChanged ? "true" : undefined}
+                      className={`floor-tile tone-${tile.tone}${tile.isUnmapped ? " is-unmapped" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
+                      aria-pressed={isSelected}
+                      onClick={() => openInspector(tile.key)}
+                    >
+                      <span className="floor-tile-top">
+                        <span className="floor-tile-name" title={tile.title}>{tile.title}</span>
+                        {tile.isLive && <span className="floor-tile-live-tag">LIVE</span>}
                       </span>
+                      {!ultra && tile.stepText && (
+                        <span className="floor-tile-step" title={tile.stepText}>{tile.stepText}</span>
+                      )}
+                      {ultra && tile.stepRatio && (
+                        <span className="floor-tile-bot is-ultra-ratio">
+                          <span className={`floor-tile-status tone-${tile.tone}`} title={tile.stepRatio}>
+                            {tile.stepRatio}
+                          </span>
+                        </span>
+                      )}
+                      {!ultra && (
+                        <span className="floor-tile-bot">
+                          <span className={`floor-tile-status tone-${tile.tone}`} title={tile.statusText || undefined}>
+                            {tile.statusText}
+                          </span>
+                          {tile.progress !== null && (
+                            <span className="floor-mini-bar" aria-hidden="true">
+                              <span
+                                className={`floor-mini-fill tone-${tile.tone}`}
+                                style={{ width: `${Math.round(tile.progress * 100)}%` }}
+                              />
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </button>
+                  );
+                };
+                return (
+                  <>
+                    {activeMapTiles.length > 0 && (
+                      <div
+                        data-testid="floor-active-map-grid"
+                        className={`floor-map-grid is-active-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}
+                      >
+                        {activeMapTiles.map(tile => renderMapTile(tile, isUltraDenseMap))}
+                      </div>
                     )}
-                  </button>
+
+                    {(liveMapTiles.length > 0 || mapHiddenCount > 0) && (
+                      <div className={`floor-live-group${liveMapTiles.length === 0 ? " is-cue-only" : ""}`} data-testid="floor-live-group">
+                        {liveMapTiles.length > 0 && (
+                          <button
+                            type="button"
+                            className={`floor-live-group-toggle${liveGroupExpanded ? " is-open" : ""}`}
+                            data-testid="floor-live-group-toggle"
+                            aria-expanded={liveGroupExpanded}
+                            aria-controls="floor-live-group-grid"
+                            onClick={() => setLiveGroupExpanded(open => !open)}
+                          >
+                            <span className="floor-live-group-caret" aria-hidden="true">{liveGroupExpanded ? "▾" : "▸"}</span>
+                            <span>{`${liveMapTiles.length} live`}</span>
+                            <span className="floor-live-group-hint">{liveGroupExpanded ? "Hide" : "Show"}</span>
+                          </button>
+                        )}
+                        {mapHiddenCount > 0 && (
+                          <button
+                            type="button"
+                            className="floor-map-more-cue"
+                            data-testid="floor-map-more-cue"
+                            onClick={() => {
+                              const el = mapScrollRef.current;
+                              if (el) el.scrollBy({ top: Math.max(48, el.clientHeight - 36), behavior: "smooth" });
+                            }}
+                          >
+                            {`+${mapHiddenCount} more`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {liveMapTiles.length > 0 && liveGroupExpanded && (
+                      <div
+                        ref={liveGridRef}
+                        id="floor-live-group-grid"
+                        data-testid="floor-live-group-grid"
+                        className={`floor-map-grid is-live-grid cols-${liveCols}${isDenseLiveMap ? " is-dense" : ""}${isUltraDenseLiveMap ? " is-ultra" : ""}`}
+                      >
+                        {liveMapTiles.map(tile => renderMapTile(tile, isUltraDenseLiveMap))}
+                      </div>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
           </section>
         )}
@@ -744,37 +1370,73 @@ export function FloorView({
         )}
 
         {/* Zone B: Work area */}
-        {!model.isEmpty && (
-          <div className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}`}>
-            {!model.isQuiet ? (
-              <>
-                <div className="floor-work-col is-left">
-                  {/* Unblock first — takes zero space when empty */}
-                  {showUnblock && (
-                    <section className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
-                      <div className="floor-sec-head">
-                        <span className="floor-sec-label is-alert">Unblock first</span>
-                        <span className="floor-sec-meta">{`${model.unblock.length} open`}</span>
-                      </div>
+        {(() => {
+          const restoreDismissedBtn = model.dismissedUnblock.length > 0 ? (
+            <button
+              type="button"
+              className="floor-ub-restore"
+              data-testid="floor-unblock-restore"
+              onClick={handleRestoreDismissed}
+            >
+              {`${model.dismissedUnblock.length} dismissed · Show`}
+            </button>
+          ) : null;
+          const sessionDismissNoticeEl = sessionOnlyDismissNotice ? (
+            <div className="floor-ub-dismiss-notice" role="status" data-testid="floor-dismiss-session-notice">
+              {SESSION_ONLY_DISMISS_NOTICE}
+            </div>
+          ) : null;
+          return (
+            <>
+              {(model.isEmpty || model.isQuiet) && (restoreDismissedBtn || sessionDismissNoticeEl) && (
+                <div className="floor-quiet-dismissed" data-testid="floor-unblock-quiet-bar">
+                  {restoreDismissedBtn}
+                  {sessionDismissNoticeEl}
+                </div>
+              )}
+              {!model.isEmpty && (
+                <div
+                  ref={workScrollRef}
+                  onScroll={updateBelowCue}
+                  className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}${isStackedWork && showBelowCue ? " has-below-cue" : ""}`}
+                >
+                  {!model.isQuiet ? (
+                    <>
+                      <div ref={leftColRef} className="floor-work-col is-left">
+                        {/* Unblock first — takes zero space when empty */}
+                        {(showUnblock || restoreDismissedBtn || sessionDismissNoticeEl) && (
+                          <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
+                            <div className="floor-sec-head">
+                              <span className={`floor-sec-label${showUnblock ? " is-alert" : ""}`}>Unblock first</span>
+                              <span className="floor-sec-meta">
+                                {showUnblock && `${model.unblock.length} open`}
+                                {showUnblock && restoreDismissedBtn && " · "}
+                                {restoreDismissedBtn}
+                              </span>
+                            </div>
+                            {sessionDismissNoticeEl}
+                      {showUnblock && (
                       <div className="floor-unblock-box">
-                        {visibleUnblock.map(ub => {
+                        {visibleUnblock.map((ub, ubIdx) => {
                           const ageText = ub.kind === "stalled"
                             ? ub.ageText
-                            : formatLiveDuration(ub.ageSinceAt, ub.ageText, activityNow);
+                            : (formatUnblockAgeLabel(ub.kind, formatLiveDuration(ub.ageSinceAt, null, activityNow)) ?? ub.ageText);
+                          const rowNeedsOwnTabStop = ub.actionKind === "decide";
                           return (
                             <div
                               key={ub.key}
-                              role="button"
-                              tabIndex={0}
+                              role={rowNeedsOwnTabStop ? "button" : undefined}
+                              tabIndex={rowNeedsOwnTabStop ? 0 : undefined}
                               className={`floor-unblock-row kind-${ub.kind}${model.unblock.length >= 4 ? " is-compact" : ""}`}
                               data-testid={`floor-ub-${ub.key}`}
                               onClick={() => openInspector(ub.key)}
-                              onKeyDown={e => {
+                              onKeyDown={rowNeedsOwnTabStop ? (e => {
+                                if (e.target !== e.currentTarget) return;
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   openInspector(ub.key);
                                 }
-                              }}
+                              }) : undefined}
                             >
                               <div className="floor-unblock-left">
                                 <span className="floor-unblock-title">
@@ -791,6 +1453,10 @@ export function FloorView({
                                     className="floor-btn floor-btn-primary"
                                     onClick={e => {
                                       e.stopPropagation();
+                                      if ((ub.actionableItems?.length ?? 0) > 1) {
+                                        openInspector(ub.key);
+                                        return;
+                                      }
                                       const target = model.inspectors[ub.key];
                                       onOpenDecide(target ? decideTargetFor(target) : undefined);
                                     }}
@@ -809,6 +1475,23 @@ export function FloorView({
                                     Inspect
                                   </button>
                                 )}
+                                {(ub.dismissEntries?.length || (ub.dismissId && ub.dismissSignature)) && (
+                                  <button
+                                    type="button"
+                                    className="floor-btn floor-btn-dismiss"
+                                    data-testid={`floor-dismiss-${ub.key}`}
+                                    aria-label={`Dismiss ${ub.title}`}
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      const entries = ub.dismissEntries?.length
+                                        ? ub.dismissEntries
+                                        : [{ id: ub.dismissId!, signature: ub.dismissSignature! }];
+                                      handleDismissUnblock(entries, ub.key, ub.title, ubIdx, false);
+                                    }}
+                                  >
+                                    Dismiss
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -825,11 +1508,16 @@ export function FloorView({
                           </button>
                         )}
                       </div>
+                      )}
                     </section>
                   )}
 
                   {/* Moving now */}
-                  <section className="floor-moving" aria-label="Moving now" data-testid="floor-moving">
+                  <section
+                    className={`floor-moving${soloCompactBox && oneMovingFillLeft ? " is-solo-tight" : ""}`}
+                    aria-label="Moving now"
+                    data-testid="floor-moving"
+                  >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">Moving now</span>
                       <span className="floor-sec-meta">
@@ -839,7 +1527,7 @@ export function FloorView({
                     {model.moving.length > 0 ? (
                       <div
                         ref={movingBoxRef}
-                        className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}`}
+                        className={`floor-stations-box${model.moving.length === 1 ? " is-solo" : model.moving.length === 2 ? " is-spacious" : ""}${soloCompactBox ? " is-solo-sparse" : ""}`}
                       >
                         {visibleMoving.map((card, idx) => {
                           const isSelected = selectedKey === card.key;
@@ -847,9 +1535,21 @@ export function FloorView({
                           const isCompact = idx >= movingFit.fullCount;
                           const isSolo = !isCompact && model.moving.length === 1;
                           const isSpacious = !isCompact && model.moving.length === 2;
-                          const elapsedText = formatLiveDuration(card.startedAt, card.elapsedText, activityNow);
+                          const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
 
                           if (isCompact) {
+                            const countText = card.stepRatio ?? card.stepText ?? card.pillLabel;
+                            const showFeat = Boolean(
+                              card.stepRatio
+                              && card.featureTitle
+                              && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
+                            );
+                            const metaPrefix = [card.checkLoopLabel, countText, showFeat ? card.featureTitle : null]
+                              .filter(Boolean)
+                              .join(" · ");
+                            const compactMeta = card.stalled && card.reason
+                              ? (metaPrefix ? `${metaPrefix} · ${card.reason}` : card.reason)
+                              : metaPrefix;
                             return (
                               <div
                                 key={card.key}
@@ -869,12 +1569,19 @@ export function FloorView({
                                 }}
                               >
                                 <span className="floor-st-compact-name" title={card.title}>{card.title}</span>
-                                <span className="floor-st-compact-step" title={card.stepText ?? card.pillLabel}>
-                                  {card.stepText ?? card.pillLabel}
+                                <span className="floor-st-compact-step" title={compactMeta}>
+                                  {metaPrefix}
+                                  {card.stalled && card.reason && (
+                                    <span data-testid="floor-st-reason" title={card.reason}>
+                                      {metaPrefix ? ` · ${card.reason}` : card.reason}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="floor-st-right">
-                                  {elapsedText && (
-                                    <span className={`floor-st-elapsed state-${card.state}`}>{elapsedText}</span>
+                                  {lastActiveText && (
+                                    <span className={`floor-st-last-active is-compact state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                      {lastActiveText}
+                                    </span>
                                   )}
                                   <span
                                     className={`floor-hb is-sm state-${card.state}${card.stalled ? " is-flat" : ""}`}
@@ -890,8 +1597,9 @@ export function FloorView({
                             );
                           }
 
-                          const showPieces = (isSolo || isSpacious) && card.pieces.length >= 2;
+                          const showPieces = card.pieces.length >= 2;
                           const showDeps = (isSolo || isSpacious) && (card.waitsOn.length > 0 || card.unblocks.length > 0);
+                          const hasSparseSoloContent = isSolo && !showPieces && !showDeps;
 
                           return (
                             <div
@@ -900,7 +1608,7 @@ export function FloorView({
                               tabIndex={0}
                               data-testid={`floor-station-${card.rowKey}`}
                               data-changed={isChanged ? "true" : undefined}
-                              className={`floor-station state-${card.state}${isSolo ? " is-solo" : isSpacious ? " is-spacious" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
+                              className={`floor-station state-${card.state}${isSolo ? " is-solo" : isSpacious ? " is-spacious" : ""}${hasSparseSoloContent ? " is-sparse" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
                               aria-pressed={isSelected}
                               onClick={() => openInspector(card.key)}
                               onKeyDown={e => {
@@ -914,10 +1622,17 @@ export function FloorView({
                                 <span className="floor-st-title-wrap">
                                   <span className="floor-st-name" title={card.title}>{card.title}</span>
                                   <span className={`floor-st-pill state-${card.state}`}>{card.pillLabel}</span>
+                                  {card.checkLoopLabel && (
+                                    <span className="floor-st-checkloop" data-testid="floor-st-checkloop" title="Repeated review checks on this job">
+                                      {card.checkLoopLabel}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="floor-st-right">
-                                  {elapsedText && (
-                                    <span className={`floor-st-elapsed state-${card.state}`}>{elapsedText}</span>
+                                  {lastActiveText && (
+                                    <span className={`floor-st-last-active state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                      {lastActiveText}
+                                    </span>
                                   )}
                                   <span
                                     className={`floor-hb state-${card.state}${card.stalled ? " is-flat" : ""}`}
@@ -931,20 +1646,40 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText) && (
+                              {(card.workerLabel || card.stepText) && (() => {
+                                const showFeat = Boolean(
+                                  card.stepRatio
+                                  && card.featureTitle
+                                  && card.featureTitle.trim().toLowerCase() !== card.title.trim().toLowerCase(),
+                                );
+                                const stepWithFeat = card.stepText && showFeat
+                                  ? `${card.stepText} · ${card.featureTitle}`
+                                  : card.stepText;
+                                return (
                                 <div className="floor-st-meta">
-                                  <span className="floor-st-worker" title={card.workerLabel ?? undefined}>{card.workerLabel ?? ""}</span>
-                                  {card.stepText && <span className="floor-st-step" title={card.stepText}>{card.stepText}</span>}
+                                  <span className="floor-st-meta-left">
+                                    {card.workerLabel && (
+                                      <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
+                                    )}
+                                  </span>
+                                  {stepWithFeat && <span className="floor-st-step" title={stepWithFeat}>{stepWithFeat}</span>}
+                                </div>
+                                );
+                              })()}
+
+                              <ChunkStrip chunks={card.chunks} title={card.chunksTitle} />
+
+                              {card.stalled && !showPieces && card.reason && (
+                                <div className="floor-st-reason" data-testid="floor-st-reason" title={card.reason}>
+                                  {card.reason}
                                 </div>
                               )}
 
-                              <ChunkStrip chunks={card.chunks} />
-
                               {showPieces && (
                                 <div className="floor-st-pieces">
-                                  {card.pieces.slice(0, isSolo ? 6 : 4).map((p, i) => (
+                                  {card.pieces.slice(0, isSolo ? 9 : 4).map((p, i) => (
                                     <span key={p.key} className={`floor-st-piece state-${p.state}`} title={p.title}>
-                                      {`${i + 1}. ${p.title}`}
+                                      {card.pieces.length > 4 ? p.title : `${i + 1}. ${p.title}`}
                                     </span>
                                   ))}
                                 </div>
@@ -994,14 +1729,32 @@ export function FloorView({
                             </div>
                           );
                         })}
-                        {hiddenMovingCount > 0 && (
+                        {hiddenMovingCount > 0 && (() => {
+                          const firstRatio = model.moving.find(c => c.stepRatio)?.stepRatio ?? null;
+                          const phoneCollapsedLabel = firstRatio
+                            ? `Show ${model.moving.length} active · ${firstRatio}`
+                            : `Show ${model.moving.length} active`;
+                          return (
                           <button
                             type="button"
                             className="floor-more-btn"
                             data-testid="floor-moving-more"
-                            onClick={() => openListDrawer("moving")}
+                            onClick={() => (isPhone ? setPhoneMovingExpanded(true) : openListDrawer("moving"))}
                           >
-                            {`+${hiddenMovingCount} more moving`}
+                            {isPhone
+                              ? (visibleMoving.length === 0 ? phoneCollapsedLabel : `+${hiddenMovingCount} more active`)
+                              : `+${hiddenMovingCount} more moving`}
+                          </button>
+                          );
+                        })()}
+                        {isPhone && phoneMovingExpanded && model.moving.length > 0 && (
+                          <button
+                            type="button"
+                            className="floor-more-btn"
+                            data-testid="floor-moving-collapse"
+                            onClick={() => setPhoneMovingExpanded(false)}
+                          >
+                            Collapse active list
                           </button>
                         )}
                       </div>
@@ -1011,14 +1764,11 @@ export function FloorView({
                       </div>
                     )}
                   </section>
-                </div>
 
-                {/* Right column: Next up + What finished */}
-                <div className="floor-work-col is-right">
-                  {model.nextUp.length > 0 && (
+                  {oneMovingFillLeft && (
                     <section
+                      ref={belowNextRef}
                       className="floor-next"
-                      style={{ flexGrow: nextGrow }}
                       aria-label="Next up"
                       data-testid="floor-next"
                     >
@@ -1027,7 +1777,59 @@ export function FloorView({
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
                       <div
-                        ref={nextBoxRef}
+                        className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
+                      >
+                        {visibleNext.map(item => (
+                          <button
+                            type="button"
+                            key={item.key}
+                            className={`floor-next-item${item.isApproved ? " is-approved" : ""}`}
+                            data-testid={`floor-next-${item.rowKey}`}
+                            onClick={() => openInspector(item.key)}
+                          >
+                            <span className="floor-next-head">
+                              <span className="floor-next-name" title={item.title}>{item.title}</span>
+                              {item.waitLabel && item.waitKind && (
+                                <span className={`floor-wait-tag kind-${item.waitKind}`}>{item.waitLabel}</span>
+                              )}
+                            </span>
+                            {item.detail && <span className="floor-next-detail" title={item.detail}>{item.detail}</span>}
+                            {(item.unlocksText || item.waitsOnText) && (
+                              <span className="floor-next-foot">
+                                {item.unlocksText ?? item.waitsOnText}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                        {hiddenNextCount > 0 && (
+                          <button
+                            type="button"
+                            className="floor-more-btn is-span-all"
+                            data-testid="floor-next-more"
+                            onClick={() => openListDrawer("next")}
+                          >
+                            {`+${hiddenNextCount} more queued`}
+                          </button>
+                        )}
+                      </div>
+                    </section>
+                  )}
+                </div>
+
+                {/* Right column: Next up (unless stacked under solo moving card) + What finished */}
+                <div ref={rightColRef} className="floor-work-col is-right">
+                  {!oneMovingFillLeft && model.nextUp.length > 0 && (
+                    <section
+                      ref={belowNextRef}
+                      className="floor-next"
+                      aria-label="Next up"
+                      data-testid="floor-next"
+                    >
+                      <div className="floor-sec-head">
+                        <span className="floor-sec-label">Next up</span>
+                        <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
+                      </div>
+                      <div
                         className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
@@ -1067,18 +1869,17 @@ export function FloorView({
                   )}
 
                   <section
+                    ref={belowDoneRef}
                     className="floor-done"
-                    style={{ flexGrow: doneGrow }}
                     aria-label="What finished"
                     data-testid="floor-done"
                   >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
-                      <span className="floor-sec-meta">{`${model.finishedTodayCount} finished today`}</span>
+                      <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
                       <div
-                        ref={doneBoxRef}
                         className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
@@ -1138,15 +1939,14 @@ export function FloorView({
             ) : (
               /* Quiet layout: balanced full-height Next up | What finished */
               <>
-                <div className="floor-work-col">
+                <div ref={leftColRef} className="floor-work-col">
                   {model.nextUp.length > 0 ? (
-                    <section className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
+                    <section ref={belowNextRef} className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
                         <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
                       </div>
                       <div
-                        ref={nextBoxRef}
                         className={["floor-next-box", `cols-${nextCols}`, nextDensity].filter(Boolean).join(" ")}
                       >
                         {visibleNext.map(item => (
@@ -1198,15 +1998,14 @@ export function FloorView({
                   )}
                 </div>
 
-                <div className="floor-work-col">
-                  <section className="floor-done" aria-label="What finished" data-testid="floor-done">
+                <div ref={rightColRef} className="floor-work-col">
+                  <section ref={belowDoneRef} className="floor-done" aria-label="What finished" data-testid="floor-done">
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">What finished</span>
-                      <span className="floor-sec-meta">{`${model.finishedTodayCount} finished today`}</span>
+                      <span className="floor-sec-meta">{doneHeaderMeta}</span>
                     </div>
                     {model.finished.length > 0 ? (
                       <div
-                        ref={doneBoxRef}
                         className={["floor-done-box", `cols-${doneCols}`, doneDensity].filter(Boolean).join(" ")}
                       >
                         {visibleDone.map(fn => (
@@ -1265,53 +2064,46 @@ export function FloorView({
               </>
             )}
           </div>
+              )}
+            </>
+          );
+        })()}
+
+        {!model.isEmpty && isStackedWork && showBelowCue && (
+          <button
+            type="button"
+            className="floor-below-cue"
+            data-testid="floor-below-cue"
+            onClick={scrollToBelow}
+          >
+            {belowCueLabel}
+          </button>
+        )}
+
+        {/* Transient Undo bar after Dismiss (within thumb reach on phone, visible at every size) */}
+        {lastDismissed && (
+          <div className="floor-undo-bar" role="status" aria-live="polite" data-testid="floor-undo-bar">
+            <span className="floor-undo-text" title={`Dismissed ${lastDismissed.title}`}>
+              {`Dismissed ${lastDismissed.title}`}
+            </span>
+            <button
+              type="button"
+              className="floor-btn floor-btn-primary floor-undo-btn"
+              data-testid="floor-undo-btn"
+              onClick={handleUndoDismiss}
+            >
+              Undo
+            </button>
+          </div>
         )}
 
         {/* Zone C: Slim Finish Strip (Checking -> Ready) */}
-        <footer className="floor-finish-strip" aria-label="Finish strip" data-testid="floor-finish-strip">
-          <div className="floor-fs-stage">
-            <span className="floor-fs-label is-chk">Checking</span>
-            <div className="floor-fs-chips">
-              {model.checkingStrip.length > 0 ? (
-                model.checkingStrip.map(chip => (
-                  <button
-                    type="button"
-                    key={chip.key}
-                    className="floor-fs-chip is-chk"
-                    title={chip.title}
-                    onClick={() => openInspector(chip.targetKey)}
-                  >
-                    {chip.title}
-                  </button>
-                ))
-              ) : (
-                <span className="floor-fs-empty">none</span>
-              )}
-            </div>
-          </div>
-          <span className="floor-fs-arrow" aria-hidden="true">→</span>
-          <div className="floor-fs-stage">
-            <span className="floor-fs-label is-rdy">Ready</span>
-            <div className="floor-fs-chips">
-              {model.readyStrip.length > 0 ? (
-                model.readyStrip.map(chip => (
-                  <button
-                    type="button"
-                    key={chip.key}
-                    className="floor-fs-chip is-rdy"
-                    title={chip.title}
-                    onClick={() => openInspector(chip.targetKey)}
-                  >
-                    {chip.title}
-                  </button>
-                ))
-              ) : (
-                <span className="floor-fs-empty">none</span>
-              )}
-            </div>
-          </div>
-          <span className="floor-fs-note">Live work appears in What finished above</span>
-        </footer>
+        <FinishStrip
+          checking={model.checkingStrip}
+          ready={model.readyStrip}
+          onOpenInspector={openInspector}
+          onOpenMore={(kind) => openListDrawer(kind)}
+        />
       </div>
 
       {/* Overlay Inspector drawer — ~320px wide, never moves the Project Map */}
@@ -1328,14 +2120,32 @@ export function FloorView({
               <span className="floor-insp-lbl">Status</span>
               <span>{inspector.badge}</span>
               {inspector.workerLabel && <span>{inspector.workerLabel}</span>}
+              {inspector.stepRatio && inspector.stepRatio !== inspector.badge && inspector.stepRatio !== inspector.stepText && (
+                <span>{inspector.stepRatio}</span>
+              )}
               {inspector.stepText && inspector.stepText !== inspector.reason && <span>{inspector.stepText}</span>}
+              {inspector.checkLoopLabel && <span>{inspector.checkLoopLabel}</span>}
               {(() => {
-                const liveElapsed = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
-                return liveElapsed ? <span>{`Elapsed: ${liveElapsed}`}</span> : null;
+                const lastActive = inspector.lastActiveAt !== undefined
+                  ? formatLastActiveLabel(inspector.lastActiveAt ?? null, activityNow, inspector.tone === "blocked")
+                  : null;
+                const liveTurn = inspector.turnStartedAt !== undefined
+                  ? formatLiveDuration(inspector.turnStartedAt ?? null, inspector.turnElapsedText ?? null, activityNow)
+                  : null;
+                const liveTotal = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
+                return (
+                  <>
+                    {lastActive && <span>{`Last active: ${lastActive === "active now" ? "now" : lastActive.replace(/^last active\s+/i, "")}`}</span>}
+                    {liveTurn && <span>{`Current turn age: ${liveTurn}`}</span>}
+                    {liveTotal && (
+                      <span>{`${inspector.startedLabel ? `${inspector.startedLabel} · ` : ""}Total age: ${liveTotal}`}</span>
+                    )}
+                  </>
+                );
               })()}
             </div>
 
-            {inspector.chunks.length > 0 && <ChunkStrip chunks={inspector.chunks} />}
+            {inspector.chunks.length > 0 && <ChunkStrip chunks={inspector.chunks} title={inspector.chunksTitle} />}
 
             {inspector.reason && (
               <div className="floor-insp-kv">
@@ -1361,16 +2171,29 @@ export function FloorView({
             {inspector.pieces.length > 0 && (
               <div className="floor-insp-kv">
                 <span className="floor-insp-lbl">{`Pieces (${inspector.pieces.length})`}</span>
-                <div className="floor-insp-pieces">
+                <div className="floor-insp-pieces" data-testid="floor-insp-pieces">
                   {inspector.pieces.slice(0, 12).map(p => (
-                    <span key={p.key} className="floor-insp-piece">
-                      <span title={p.title}>{p.title}</span>
-                      <span>{p.state}</span>
-                    </span>
+                    <div key={p.key} className="floor-insp-piece" data-piece-tone={p.displayTone}>
+                      <span className="floor-insp-piece-title" title={p.title}>{p.displayTitle}</span>
+                      {p.displayGoal && (
+                        <span className="floor-insp-piece-goal" data-testid="floor-insp-piece-goal" title={p.title}>
+                          {p.displayGoal}
+                        </span>
+                      )}
+                      <span className={`floor-insp-piece-state tone-${p.displayTone}`}>{p.displayState}</span>
+                    </div>
                   ))}
-                  {inspector.pieces.length > 12 && (
-                    <span className="floor-insp-piece">{`+${inspector.pieces.length - 12} more`}</span>
-                  )}
+                  {inspector.pieces.length > 12 && (() => {
+                    const rest = inspector.pieces.slice(12);
+                    const byState = new Map<string, number>();
+                    for (const p of rest) byState.set(p.displayState, (byState.get(p.displayState) ?? 0) + 1);
+                    const summary = [...byState.entries()].map(([state, count]) => `${count} ${state.toLowerCase()}`).join(" · ");
+                    return (
+                      <div className="floor-insp-piece-more" data-testid="floor-insp-pieces-more">
+                        {`+${rest.length} more: ${summary}`}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -1382,17 +2205,33 @@ export function FloorView({
                 {inspector.unblocks.length > 0 && <span>{`Unblocks: ${inspector.unblocks.join(", ")}`}</span>}
               </div>
             )}
-
-            <div className="floor-insp-actions">
+          </div>
+          <div className="floor-insp-actions">
               {inspector.canDecide && onOpenDecide && (
-                <button
-                  type="button"
-                  className="floor-btn floor-btn-primary"
-                  data-testid="floor-insp-decide"
-                  onClick={() => onOpenDecide(decideTargetFor(inspector))}
-                >
-                  {canEdit ? "Decide" : "View decision"}
-                </button>
+                (inspector.actionableItems?.length ?? 0) > 1 ? (
+                  inspector.actionableItems!.map(item => (
+                    <button
+                      key={`${item.kind}:${item.id}`}
+                      type="button"
+                      className="floor-btn floor-btn-primary"
+                      data-actionable-kind={item.kind}
+                      data-actionable-id={item.id}
+                      title={item.text}
+                      onClick={() => onOpenDecide(decideTargetForItem(inspector, item))}
+                    >
+                      {`Go to Decide: ${shortChoiceLabel(item)}`}
+                    </button>
+                  ))
+                ) : (
+                  <button
+                    type="button"
+                    className="floor-btn floor-btn-primary"
+                    data-testid="floor-insp-decide"
+                    onClick={() => onOpenDecide(decideTargetFor(inspector))}
+                  >
+                    {canEdit ? "Decide" : "View decision"}
+                  </button>
+                )
               )}
               {inspector.featureKey && onOpenFeature && (
                 <button
@@ -1414,6 +2253,22 @@ export function FloorView({
                   Open worker chat
                 </button>
               )}
+              {(inspector.dismissEntries?.length || (inspector.dismissId && inspector.dismissSignature)) && (
+                <button
+                  type="button"
+                  className="floor-btn floor-btn-dismiss"
+                  data-testid="floor-insp-dismiss"
+                  onClick={() => {
+                    const idx = model.unblock.findIndex(u => u.key === inspector.key);
+                    const entries = inspector.dismissEntries?.length
+                      ? inspector.dismissEntries
+                      : [{ id: inspector.dismissId!, signature: inspector.dismissSignature! }];
+                    handleDismissUnblock(entries, inspector.key, inspector.title, idx >= 0 ? idx : 0, true);
+                  }}
+                >
+                  Dismiss
+                </button>
+              )}
               {onAskOverlord && (
                 <button
                   type="button"
@@ -1421,55 +2276,82 @@ export function FloorView({
                   data-testid="floor-insp-ask"
                   onClick={() =>
                     onAskOverlord(
-                      [
-                        `Floor item: ${inspector.title} (${projectName || projectId})`,
-                        `Status: ${inspector.badge}`,
-                        inspector.reason ? `Reason: ${inspector.reason}` : "",
-                        inspector.lastLine ? `Last: ${inspector.lastLine}` : "",
-                      ]
-                        .filter(Boolean)
-                        .join("\n"),
+                      !inspector.canDecide && (inspector.tone === "blocked" || inspector.badge === "Failed" || inspector.badge === "Paused" || inspector.badge === "Stalled")
+                        ? `What happened with "${inspector.title}"? ${inspector.reason ?? ""}`.trim()
+                        : [
+                            `Floor item: ${inspector.title} (${projectName || projectId})`,
+                            `Status: ${inspector.badge}`,
+                            inspector.reason ? `Reason: ${inspector.reason}` : "",
+                            inspector.lastLine ? `Last: ${inspector.lastLine}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join("\n"),
                     )
                   }
                 >
-                  Ask Overlord
+                  {!inspector.canDecide && (inspector.tone === "blocked" || inspector.badge === "Failed" || inspector.badge === "Paused" || inspector.badge === "Stalled")
+                    ? "Ask what happened"
+                    : "Ask Overlord"}
                 </button>
               )}
-            </div>
           </div>
         </aside>
       )}
 
-      {/* Overflow list drawer (+N more for Moving, Next up, or What finished) */}
+      {/* Overflow list drawer (+N more for Moving, Next up, What finished, Checking, or Ready) */}
       {listDrawer && (
-        <aside ref={drawerRef} tabIndex={-1} className="floor-drawer" role="dialog" aria-label={listDrawer === "moving" ? "All moving work" : listDrawer === "next" ? "All queued items" : "All finished items"} data-testid="floor-list-drawer">
+        <aside
+          ref={drawerRef}
+          tabIndex={-1}
+          className="floor-drawer"
+          role="dialog"
+          aria-label={
+            listDrawer === "moving"
+              ? "All moving work"
+              : listDrawer === "next"
+                ? "All queued items"
+                : listDrawer === "done"
+                  ? "All finished items"
+                  : listDrawer === "checking"
+                    ? "All checking items"
+                    : "All ready items"
+          }
+          data-testid="floor-list-drawer"
+        >
           <div className="floor-drawer-head">
             <span className="floor-drawer-title">
               {listDrawer === "moving"
                 ? `Moving now (${model.moving.length})`
                 : listDrawer === "next"
                   ? `Next up (${model.nextUp.length})`
-                  : `What finished (${model.finished.length})`}
+                  : listDrawer === "done"
+                    ? `What finished (${model.finished.length})`
+                    : listDrawer === "checking"
+                      ? `Checking (${model.checkingStrip.length})`
+                      : `Ready (${model.readyStrip.length})`}
             </span>
             <button type="button" className="floor-btn" data-testid="floor-list-close" onClick={() => setListDrawer(null)}>
               Close
             </button>
           </div>
           <div className="floor-feed-list">
-            {listDrawer === "moving" && model.moving.map(m => (
-              <button
-                type="button"
-                key={m.key}
-                className="floor-feed-row"
-                onClick={() => openInspector(m.key)}
-              >
-                <span className="floor-feed-top">
-                  <span title={m.title}>{m.title}</span>
-                  <span className="floor-feed-time">{formatLiveDuration(m.startedAt, m.elapsedText, activityNow) ?? ""}</span>
-                </span>
-                <span className="floor-feed-detail">{[m.pillLabel, m.stepText].filter(Boolean).join(" · ")}</span>
-              </button>
-            ))}
+            {listDrawer === "moving" && model.moving.map(m => {
+              const lastActive = formatLastActiveLabel(m.lastActiveAt ?? null, activityNow, m.stalled);
+              return (
+                <button
+                  type="button"
+                  key={m.key}
+                  className="floor-feed-row"
+                  onClick={() => openInspector(m.key)}
+                >
+                  <span className="floor-feed-top">
+                    <span title={m.title}>{m.title}</span>
+                    <span className="floor-feed-time">{lastActive ?? ""}</span>
+                  </span>
+                  <span className="floor-feed-detail">{[m.pillLabel, m.checkLoopLabel, m.stepText].filter(Boolean).join(" · ")}</span>
+                </button>
+              );
+            })}
             {listDrawer === "next" && model.nextUp.map(item => (
               <button
                 type="button"
@@ -1498,6 +2380,32 @@ export function FloorView({
                   <span className="floor-feed-time">{fn.timeLabel ?? ""}</span>
                 </span>
                 <span className="floor-feed-detail">{[fn.subLabel, fn.detailText].filter(Boolean).join(" · ")}</span>
+              </button>
+            ))}
+            {listDrawer === "checking" && model.checkingStrip.map(chip => (
+              <button
+                type="button"
+                key={chip.key}
+                className="floor-feed-row"
+                onClick={() => openInspector(chip.targetKey)}
+              >
+                <span className="floor-feed-top">
+                  <span title={chip.title}>{chip.title}</span>
+                  <span className="floor-feed-time">Checking</span>
+                </span>
+              </button>
+            ))}
+            {listDrawer === "ready" && model.readyStrip.map(chip => (
+              <button
+                type="button"
+                key={chip.key}
+                className="floor-feed-row"
+                onClick={() => openInspector(chip.targetKey)}
+              >
+                <span className="floor-feed-top">
+                  <span title={chip.title}>{chip.title}</span>
+                  <span className="floor-feed-time">Ready</span>
+                </span>
               </button>
             ))}
           </div>

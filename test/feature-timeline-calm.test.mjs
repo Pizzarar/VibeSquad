@@ -878,7 +878,7 @@ test("browser: calm view opens a feature, toggles finished pieces, filters count
       contextOptions: { viewport: { width: 1440, height: 780 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked", "1");
-        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.skin", "final-mock");
@@ -1054,7 +1054,7 @@ test("browser: 7 waiting items order oldest first, show '2 more waiting on you',
       contextOptions: { viewport: { width: 1440, height: 780 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked", "1");
-        localStorage.setItem("vs.shell", "v2");
+        localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.timeline.promiseView.v2", "timeline");
         localStorage.setItem("vs.firstRunDone", "1");
         localStorage.setItem("vs.theme", "dark");
         localStorage.setItem("vs.skin", "final-mock");

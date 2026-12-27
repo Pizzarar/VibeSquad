@@ -9,6 +9,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { ImageLightbox } from "./ImageLightbox";
@@ -38,9 +39,11 @@ import {
   writePromiseSortMode,
   type PromiseGitStatus,
   type PromisePart,
+  type TimelineOtherViewMode,
   type TimelinePromise,
   type TimelinePromiseSortMode,
   type TimelinePromiseViewMode,
+  type TimelineViewSelection,
 } from "./timelinePromiseLogic";
 import "./timelinePromiseViews.css";
 
@@ -66,37 +69,241 @@ function workerSpriteSrc(light: boolean): string {
     : "/ui/shell-v2/mascot-implementer-dark@2x.png";
 }
 
+const OTHER_VIEW_LABELS: Record<TimelineViewSelection, string> = {
+  floor: "Floor",
+  map: "Map",
+  donut: "Donut",
+  timeline: "Timeline",
+  features: "Features",
+  board: "Board",
+  waves: "Waves",
+};
+
 export function PromiseViewSwitch({
   mode,
   onChange,
   modes = ["map", "donut", "timeline", "floor"],
+  activeSelection,
+  onSelectOther,
 }: {
   mode: TimelinePromiseViewMode;
   onChange: (next: TimelinePromiseViewMode) => void;
   modes?: readonly TimelinePromiseViewMode[];
+  activeSelection?: TimelineViewSelection;
+  onSelectOther?: (next: TimelineOtherViewMode) => void;
 }) {
-  const allItems: { id: TimelinePromiseViewMode; label: string }[] = [
-    { id: "map", label: "Map" },
-    { id: "donut", label: "Donut" },
-    { id: "timeline", label: "Timeline" },
-    { id: "floor", label: "Floor" },
-  ];
-  const items = allItems.filter((item) => modes.includes(item.id));
+  const showMenu = modes.includes("floor");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRef = useRef<"checked" | "first" | "last" | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+    if (buttons.length > 0) {
+      const intent = pendingFocusRef.current ?? "checked";
+      pendingFocusRef.current = null;
+      if (intent === "first") {
+        buttons[0]?.focus();
+      } else if (intent === "last") {
+        buttons[buttons.length - 1]?.focus();
+      } else {
+        const checked = buttons.find((b) => b.getAttribute("aria-checked") === "true");
+        (checked ?? buttons[0])?.focus();
+      }
+    }
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  // Phone mode (["map", "donut"]): keep compact segmented toggle unchanged.
+  if (!showMenu) {
+    const allItems: { id: TimelinePromiseViewMode; label: string }[] = [
+      { id: "map", label: "Map" },
+      { id: "donut", label: "Donut" },
+      { id: "timeline", label: "Timeline" },
+      { id: "floor", label: "Floor" },
+    ];
+    const items = allItems.filter((item) => modes.includes(item.id));
+    return (
+      <div className="pv-switch" role="group" aria-label="Timeline view mode" data-testid="pv-switch">
+        {items.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className="pv-switch-btn"
+            data-mode={item.id}
+            data-testid={`pv-switch-${item.id}`}
+            aria-pressed={mode === item.id}
+            onClick={() => onChange(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
+  const currentSelection: TimelineViewSelection = activeSelection ?? mode;
+  const isFloor = currentSelection === "floor";
+  const primaryOtherItems: { id: TimelinePromiseViewMode; label: string }[] = (
+    [
+      { id: "map", label: "Map" },
+      { id: "donut", label: "Donut" },
+      { id: "timeline", label: "Timeline" },
+    ] as const
+  ).filter((item) => modes.includes(item.id));
+  const secondaryOtherItems: { id: TimelineOtherViewMode; label: string }[] = onSelectOther
+    ? [
+        { id: "features", label: "Features" },
+        { id: "board", label: "Board" },
+        { id: "waves", label: "Waves" },
+      ]
+    : [];
+
+  const handleMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+    if (!buttons.length) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      buttons[(idx + 1) % buttons.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      buttons[(idx - 1 + buttons.length) % buttons.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      buttons[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      buttons[buttons.length - 1]?.focus();
+    }
+  };
+
   return (
-    <div className="pv-switch" role="group" aria-label="Timeline view mode" data-testid="pv-switch">
-      {items.map((item) => (
+    <div
+      ref={wrapRef}
+      className="pv-switch"
+      role="group"
+      aria-label="Timeline view mode"
+      data-testid="pv-switch"
+      onBlur={(e) => {
+        if (!menuOpen) return;
+        const next = e.relatedTarget as Node | null;
+        if (next && !wrapRef.current?.contains(next)) {
+          setMenuOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        className="pv-switch-btn"
+        data-mode="floor"
+        data-testid="pv-switch-floor"
+        aria-pressed={isFloor}
+        onClick={() => {
+          setMenuOpen(false);
+          onChange("floor");
+        }}
+      >
+        Floor
+      </button>
+      <div className="pv-other-wrap">
         <button
-          key={item.id}
+          ref={triggerRef}
           type="button"
-          className="pv-switch-btn"
-          data-mode={item.id}
-          data-testid={`pv-switch-${item.id}`}
-          aria-pressed={mode === item.id}
-          onClick={() => onChange(item.id)}
+          className="pv-switch-btn pv-other-btn"
+          data-testid="pv-other-views-btn"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-pressed={!isFloor}
+          onClick={() => {
+            if (!menuOpen) pendingFocusRef.current = "checked";
+            setMenuOpen((o) => !o);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              pendingFocusRef.current = "checked";
+              setMenuOpen(true);
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              pendingFocusRef.current = "last";
+              setMenuOpen(true);
+            }
+          }}
         >
-          {item.label}
+          <span>{isFloor ? "Other views" : `Other views · ${OTHER_VIEW_LABELS[currentSelection]}`}</span>
+          <span className="pv-other-caret" aria-hidden="true">▾</span>
         </button>
-      ))}
+        {menuOpen && (
+          <div
+            ref={menuRef}
+            className="pv-other-menu"
+            role="menu"
+            aria-label="Other Timeline views"
+            data-testid="pv-other-views-menu"
+            onKeyDown={handleMenuKeyDown}
+          >
+            {primaryOtherItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={currentSelection === item.id}
+                className="pv-other-item"
+                data-mode={item.id}
+                data-testid={`pv-switch-${item.id}`}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onChange(item.id);
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+            {secondaryOtherItems.length > 0 && primaryOtherItems.length > 0 && (
+              <div className="pv-other-sep" role="separator" />
+            )}
+            {secondaryOtherItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={currentSelection === item.id}
+                className="pv-other-item"
+                data-mode={item.id}
+                data-testid={`pv-switch-${item.id}`}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onSelectOther?.(item.id);
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -2342,6 +2549,7 @@ export function TimelinePromiseView({
   updatedAtMs = null,
   onRetry,
   phone = false,
+  promiseSwitch,
 }: {
   promises: readonly TimelinePromise[];
   mode: "map" | "donut";
@@ -2355,6 +2563,7 @@ export function TimelinePromiseView({
   updatedAtMs?: number | null;
   onRetry: () => void;
   phone?: boolean;
+  promiseSwitch?: ReactNode;
 }) {
   const light = useThemeLight();
   const [sortMode, setSortMode] = useState<TimelinePromiseSortMode>(() =>
@@ -2541,7 +2750,7 @@ export function TimelinePromiseView({
         aria-label="Timeline promises"
       >
         <div className="pv-phone-bar">
-          <PromiseViewSwitch mode={mode} onChange={onModeChange} modes={["map", "donut"]} />
+          {promiseSwitch ?? <PromiseViewSwitch mode={mode} onChange={onModeChange} modes={["map", "donut"]} />}
           {promises.length > 1 && activePromise ? (
             <label className="pv-phone-promise-picker">
               <span className="pv-sr-only">Choose promise</span>
@@ -2736,7 +2945,7 @@ export function TimelinePromiseView({
               {countLabel}
             </span>
           )}
-          <PromiseViewSwitch mode={mode} onChange={onModeChange} />
+          {promiseSwitch ?? <PromiseViewSwitch mode={mode} onChange={onModeChange} />}
         </div>
       </div>
 
@@ -2802,11 +3011,13 @@ export function TimelinePromisePlaceholder({
   slow,
   mode,
   onModeChange,
+  promiseSwitch,
 }: {
   projectName: string;
   slow: boolean;
   mode: TimelinePromiseViewMode;
   onModeChange: (next: TimelinePromiseViewMode) => void;
+  promiseSwitch?: ReactNode;
 }) {
   return (
     <section
@@ -2829,7 +3040,7 @@ export function TimelinePromisePlaceholder({
       <div className="pv-subbar">
         <span />
         <div className="pv-subbar-right">
-          <PromiseViewSwitch mode={mode} onChange={onModeChange} />
+          {promiseSwitch ?? <PromiseViewSwitch mode={mode} onChange={onModeChange} />}
         </div>
       </div>
       <div className="pv-placeholder-body">

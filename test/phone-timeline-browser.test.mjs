@@ -9,7 +9,7 @@ import test, { after, before } from "node:test";
 import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, REPO_ROOT } from "../scripts/ui-overlap/env.mjs";
-import { PROMISE_VIEW_KEY } from "../src/timelinePromiseLogic.ts";
+import { PROMISE_VIEW_KEY, PROMISE_VIEW_KEY_V2 } from "../src/timelinePromiseLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
@@ -282,12 +282,33 @@ after(async () => {
   if (sharedHarness) await sharedHarness.close();
 });
 
+test("M4: phone Timeline defaults to Floor (ignoring legacy v1), reaches Donut/Map via Other views, and persists v2", { skip, timeout: 120_000 }, async (t) => {
+  await withHarness(t, async ({ baseUrl, openPage }) => {
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `if (!sessionStorage.getItem("__ph_init")) { sessionStorage.setItem("__ph_init", "1"); localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut"); localStorage.removeItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}); }`,
+      routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
+      url: `${baseUrl}/?project=vibesquad`,
+    });
+    await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+    assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible" });
+    await page.getByTestId("pv-switch-donut").click();
+    await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "donut");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("pv-donut-view").waitFor({ state: "visible", timeout: 20_000 });
+    await context.close();
+  });
+});
+
 test("fit at 390x844 and 360x640 with real fonts, no horizontal overflow, >=44px targets", { skip, timeout: 120_000 }, async (t) => {
   await withHarness(t, async ({ baseUrl, openPage }) => {
     for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" },
-        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`,
+        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`,
         routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
         url: `${baseUrl}/?project=vibesquad`,
       });
@@ -366,7 +387,7 @@ test("Map opens readable on work in progress and keeps text >= 11px without Full
     for (const vp of [{ width: 390, height: 844 }, { width: 360, height: 640 }]) {
       const { page, context } = await openPage({
         contextOptions: { viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" },
-        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
         routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
         url: `${baseUrl}/?project=vibesquad`,
       });
@@ -448,7 +469,7 @@ test("one-finger drag pans without re-render per move or selecting text", { skip
   await withHarness(t, async ({ baseUrl, openPage }) => {
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -498,7 +519,7 @@ test("two-finger pinch keeps focal point and handles mid-drag 2nd finger, lift, 
   await withHarness(t, async ({ baseUrl, openPage }) => {
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -669,7 +690,7 @@ test("tap vs drag, no text selected, open a part and return to exact place", { s
   await withHarness(t, async ({ baseUrl, openPage }) => {
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -757,7 +778,7 @@ test("two promises switch cleanly and keyboard/reduced motion work", { skip, tim
   await withHarness(t, async ({ baseUrl, openPage }) => {
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, reducedMotion: "reduce", colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -821,6 +842,7 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     // Empty
     const { page: emptyPage, context: emptyCtx } = await openPage({
       contextOptions: { viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: { promises: [] } })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -834,6 +856,7 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     const loadGate = new Promise((res) => { releaseLoad = res; });
     const { page: loadPage, context: loadCtx } = await openPage({
       contextOptions: { viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`,
       routeHandlers: makeRoutes(async (r) => { await loadGate; await r.fulfill({ json: payload }); }),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -847,6 +870,7 @@ test("loading, empty, and failed-to-load states read plainly with >=44px retry",
     let errCalls = 0;
     const { page: errPage, context: errCtx } = await openPage({
       contextOptions: { viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
+      initScript: `localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`,
       routeHandlers: makeRoutes((r) => {
         errCalls += 1;
         if (errCalls === 1) return r.fulfill({ status: 500, json: { error: "down" } });
@@ -891,7 +915,7 @@ test("refresh removing opened part closes sheet and clears flags on Map and Donu
     let current = payload;
     const { page: mapPage, context: mapCtx } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -918,7 +942,7 @@ test("refresh removing opened part closes sheet and clears flags on Map and Donu
     current = payload;
     const { page: donutPage, context: donutCtx } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "donut");`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -963,7 +987,7 @@ test("Android Back closes open sheet and other closes leave no stray history ent
 
     const openPhone = async (mode) => openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, ${JSON.stringify(mode)});`,
+      initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, ${JSON.stringify(mode)});`,
       routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
       url: `${baseUrl}/?project=vibesquad`,
     });
@@ -1031,6 +1055,8 @@ test("Android Back closes open sheet and other closes leave no stray history ent
       await seedSentinels(page);
       await page.getByTestId("pv-map-part-timeline").click();
       await page.getByTestId("pv-map-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("pv-other-views-btn").click();
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible" });
       await page.getByTestId("pv-switch-donut").click();
       await page.getByTestId("pv-donut-view").waitFor({ state: "visible" });
       await assertNoStrayEntry(page, "View switch");
@@ -1055,7 +1081,7 @@ test("Android Back closes open sheet and other closes leave no stray history ent
       let current = payload;
       const { page, context } = await openPage({
         contextOptions: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: "dark" },
-        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY)}, "map");`,
+        initScript: `localStorage.setItem("vs.skin", "final-mock"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "map");`,
         routeHandlers: makeRoutes((r) => r.fulfill({ json: current })),
         url: `${baseUrl}/?project=vibesquad`,
       });

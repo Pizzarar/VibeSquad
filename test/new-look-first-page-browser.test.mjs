@@ -14,12 +14,13 @@ const teams = [["vibesquad", "VibeSquad"], ["pixelforge", "PixelForge"]].map(([i
 const agents = teams.map(({ id, name }) => ({ id: `rn-${id}`, title: "Overlord", status: "idle", model: "claude-opus-5-6", cwd: `/workspace/${name}`, provider: "claude", labels: { team: id, lane: id, role: "lead" } }));
 const card = { id: "card-1", teamId: "vibesquad", laneId: "vibesquad", title: "Quieter chat", text: "Fewer pings.", status: "proposed", createdAt: "2026-12-23T20:00:00Z" };
 
-async function visit(t, { access = "owner", skin = "final-mock", path = "/", viewport = { width: 1440, height: 900 } }, run) {
+async function visit(t, { access = "owner", skin = "final-mock", path = "/", viewport = { width: 1440, height: 900 }, timelineView = null }, run) {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: null, defaultTimeout: 10_000, contextOptions: { viewport, colorScheme: "dark" },
       initScript: `
         for (const [key, value] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"]]) localStorage.setItem(key, value);
+        ${timelineView ? `localStorage.setItem("vs.timeline.promiseView.v2", ${JSON.stringify(timelineView)});` : ""}
         if (!localStorage.getItem("vs.skin")) localStorage.setItem("vs.skin", ${JSON.stringify(skin)});
         window.EventSource = class { constructor() { setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 0); } close() {} };`,
       routeHandlers: [
@@ -175,7 +176,7 @@ test("Project overview stays in More, and the old look keeps its tabs", { skip }
 });
 
 test("the drawn window icons show no pointer and do not react to the mouse", { skip }, async t => {
-  await visit(t, { path: "/?team=vibesquad", viewport: { width: 1920, height: 1000 } }, async (page, at) => {
+  await visit(t, { path: "/?team=vibesquad", viewport: { width: 1920, height: 1000 }, timelineView: "timeline" }, async (page, at) => {
     await at.timeline();
     const icons = page.locator(".mock-win-btns:visible");
     assert.ok(await icons.count() >= 2, "the page's and the chat's");

@@ -41,7 +41,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");localStorage.setItem("vs.skin","off");${init}
+      initScript: `localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","dark");localStorage.setItem("vs.skin","off");localStorage.setItem("vs.timeline.promiseView.v2","timeline");${init}
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},50);} close(){} addEventListener(){} };`,
       routeHandlers: [
         [url => new URL(url).pathname.startsWith("/api/") || new URL(url).pathname.startsWith("/__vibesquad/"), r => {
@@ -94,7 +94,7 @@ async function visit(t, { init = "", work = WORK, promises = [], laneNext = {}, 
 }
 
 test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gantt holds w-tile", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: `localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
+  await visit(t, { init: `localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","timeline");localStorage.setItem("vs.skin","final-mock");${CALM_OFF_INIT}` }, async (page, holds) => {
     const gantt = page.getByTestId("feature-gantt");
     await gantt.waitFor();
     const tileRow = gantt.locator('.fg-row[data-feature="single:work:w-tile"]');
@@ -131,7 +131,7 @@ test("H1: with Waves saved and final-mock skin on, selecting tile-sizing in Gant
 });
 
 test("H1 (skin off): Waves pick does not override a later Features pick", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");' }, async (page, holds) => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async (page, holds) => {
     const quietCard = page.locator('[data-timeline-card="work:w-quiet"]').first();
     await quietCard.waitFor();
     await quietCard.click();
@@ -142,7 +142,8 @@ test("H1 (skin off): Waves pick does not override a later Features pick", { skip
     await page.waitForFunction(() => /quiet-fold-rule/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""));
     await menu.click();
 
-    await page.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Features" }).click();
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-features").click();
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     await fx.locator('.fx-row[data-feature="work:w-tile"] .fx-name').click();
@@ -158,12 +159,13 @@ test("H1 (skin off): Waves pick does not override a later Features pick", { skip
 });
 
 test("H1 (skin off): Waves pick does not override a later Board pick", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");' }, async (page, holds) => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async (page, holds) => {
     const quietCard = page.locator('[data-timeline-card="work:w-quiet"]').first();
     await quietCard.waitFor();
     await quietCard.click();
 
-    await page.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Board" }).click();
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-board").click();
     const board = page.getByTestId("timeline-board");
     await board.waitFor();
     await board.locator('[data-item="work:w-palette"]').click();
@@ -341,7 +343,7 @@ test("hub132 (final-mock): lift single held feature, hold & lift lane, Escape re
 });
 
 test("hub114 (skin off): switching from Waves with a picked card to Board clears Hold target", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");' }, async (page, holds) => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async (page, holds) => {
     const quietCard = page.locator('[data-timeline-card="work:w-quiet"]').first();
     await quietCard.waitFor();
     await quietCard.click();
@@ -352,7 +354,8 @@ test("hub114 (skin off): switching from Waves with a picked card to Board clears
     await page.waitForFunction(() => /quiet-fold-rule/.test(document.querySelector('[data-testid="shell-v2-hold-card-name"]')?.textContent ?? ""));
     await menu.click();
 
-    await page.getByRole("group", { name: "Timeline view" }).getByRole("button", { name: "Board" }).click();
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-board").click();
     await page.getByTestId("timeline-board").waitFor();
 
     await menu.click();
@@ -478,7 +481,7 @@ test("calm view (other jobs): H1, unpick, refresh, Escape focus, lift/lane, and 
   const decisions = [
     { id: "dec-1", squad: "vibesquad", lane: "desk", ask: "Ship tile sizing?", kind: "yesno", decides: "Unblocks preview", lean: "Yes", alts: ["Yes", "No"], ts: Date.now() - 60_000 },
   ];
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
+  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","timeline");localStorage.setItem("vs.skin","final-mock");' }, async (page, holds, _state, unholds) => {
     await page.route("**/__vibesquad/decisions", r => r.fulfill({ json: { items: decisions } }));
 
     const gantt = page.getByTestId("feature-gantt");

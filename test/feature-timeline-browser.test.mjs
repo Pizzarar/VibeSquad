@@ -26,13 +26,13 @@ const WORK = [
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list", status: "todo" }, { id: "unit-b", goal: "Ideas footer polish", state: "ready" }] };
 const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail pane", status: "pending", createdAt: new Date(NOW - 3600_000).toISOString() }];
 
-async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", shot = "", coming = true, promises = [], work = [], find = [], agents = [], extraTeams = [] }, body) {
+async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", seedFeatures = true, shot = "", coming = true, promises = [], work = [], find = [], agents = [], extraTeams = [] }, body) {
   const events = link === "none" ? [] : [{ kind: link }];
   const status = { projects: { vibesquad: { waveNumber: 1 }, ...Object.fromEntries(extraTeams.map(x => [x.id, { waveNumber: 1 }])) }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
-      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${init}
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${seedFeatures ? 'localStorage.setItem("vs.timeline.promiseView.v2","features");' : ""}${init}
         window.EventSource = class { constructor(){ window.__fxEs = this; setTimeout(()=>{this.onopen&&this.onopen(); ${JSON.stringify(events)}.forEach(e => this.onmessage({data:JSON.stringify(e)})); this.onmessage({data:JSON.stringify({kind:"roster",agents:JSON.parse(sessionStorage.getItem("__fxRoster") || "null") || ${JSON.stringify([...AGENTS, ...agents])}})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams: [...teams, ...extraTeams], folders: [] } })],
@@ -53,24 +53,29 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
       ],
       url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
     });
-    await page.getByTestId("feature-timeline").waitFor();
+    await (seedFeatures ? page.getByTestId("feature-timeline") : page.getByTestId("floor-view")).waitFor();
     await page.waitForTimeout(2000);
     await body(page, baseUrl);
     if (shot) await page.screenshot({ path: shot });
   });
 }
 
-test("Features is the default view, also over an old saved v1 'board'; Board/Waves stay reachable and a pick is remembered", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v1","board");' }, async page => {
-    const fx = page.getByTestId("feature-timeline");
+test("Floor is the default view over an old saved v1 'board'; Features/Board/Waves stay reachable via Other views and a pick is remembered", { skip, timeout: 90_000 }, async t => {
+  await visit(t, { seedFeatures: false, init: 'localStorage.setItem("vs.timeline.view.v1","board");' }, async page => {
+    await page.getByTestId("floor-view").waitFor();
     assert.equal(await page.getByTestId("timeline-board").count(), 0, "lane board is not the default");
-    await fx.getByRole("button", { name: "Board", exact: true }).click();
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-board").click();
     await page.getByTestId("timeline-board").waitFor();
-    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.view.v2")), "board");
-    await page.getByRole("button", { name: "Waves", exact: true }).click();
-    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.view.v2")), "waves");
-    await page.getByRole("button", { name: "Features", exact: true }).click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v2")), "board");
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-waves").click();
+    await page.locator(".tl-top").waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v2")), "waves");
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-features").click();
     await page.getByTestId("feature-timeline").waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem("vs.timeline.promiseView.v2")), "features");
   });
 });
 
@@ -526,19 +531,20 @@ test("idea-3563 & idea-3657: open Features detail pane at 1440x900 clears the vi
     const res = await page.evaluate(() => {
       const detail = document.querySelector(".fx-detail");
       const toggle = document.querySelector(".tb-viewtoggle");
-      const boardBtn = [...document.querySelectorAll(".tb-viewtoggle button")].find(b => b.textContent?.trim() === "Board");
+      const otherBtn = document.querySelector('[data-testid="pv-other-views-btn"]');
       const dr = detail.getBoundingClientRect();
       const tr = toggle.getBoundingClientRect();
-      const br = boardBtn.getBoundingClientRect();
+      const br = otherBtn.getBoundingClientRect();
       const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
       return {
         overlap: dr.left < tr.right - 0.5 && dr.right > tr.left + 0.5 && dr.top < tr.bottom - 0.5 && dr.bottom > tr.top + 0.5,
-        boardBtnClickable: Boolean(hit && (hit === boardBtn || boardBtn.contains(hit))),
+        otherBtnClickable: Boolean(hit && (hit === otherBtn || otherBtn.contains(hit))),
       };
     });
-    assert.equal(res.overlap, false, "detail pane must not overlap the Features/Board/Waves switch");
-    assert.equal(res.boardBtnClickable, true, "Board switch button must remain clickable while detail pane is open");
-    await fx.getByRole("button", { name: "Board", exact: true }).click();
+    assert.equal(res.overlap, false, "detail pane must not overlap the Timeline view switch");
+    assert.equal(res.otherBtnClickable, true, "Other views switch button must remain clickable while detail pane is open");
+    await fx.getByTestId("pv-other-views-btn").click();
+    await fx.getByTestId("pv-switch-board").click();
     const board = page.getByTestId("timeline-board");
     await board.waitFor();
     const card = board.locator('.tb-it[data-item*="half"]');

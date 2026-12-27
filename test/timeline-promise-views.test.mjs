@@ -26,6 +26,7 @@ import {
   PROMISE_SORT_KEY,
   PROMISE_SORT_OPTIONS,
   PROMISE_VIEW_KEY,
+  PROMISE_VIEW_KEY_V2,
   promiseCompletionRatio,
   promiseGroupsWithParts,
   promiseLastChangedMs,
@@ -91,20 +92,22 @@ function sampleParts() {
   ];
 }
 
-test("view mode storage defaults to map and remembers explicit choices", () => {
+test("view mode storage defaults to floor, ignores legacy v1, and remembers explicit choices", () => {
   const store = makeMemoryStorage();
-  assert.equal(readPromiseViewMode(store), "map");
+  assert.equal(readPromiseViewMode(store), "floor");
+  store.setItem(PROMISE_VIEW_KEY, "map");
+  assert.equal(readPromiseViewMode(store), "floor");
   writePromiseViewMode(store, "donut");
   assert.equal(readPromiseViewMode(store), "donut");
-  assert.equal(store.raw.get(PROMISE_VIEW_KEY), "donut");
+  assert.equal(store.raw.get(PROMISE_VIEW_KEY_V2), "donut");
   writePromiseViewMode(store, "timeline");
   assert.equal(readPromiseViewMode(store), "timeline");
   writePromiseViewMode(store, "floor");
   assert.equal(readPromiseViewMode(store), "floor");
-  assert.equal(store.raw.get(PROMISE_VIEW_KEY), "floor");
-  store.setItem(PROMISE_VIEW_KEY, "bogus");
-  assert.equal(readPromiseViewMode(store), "map");
-  assert.equal(readPromiseViewMode(null), "map");
+  assert.equal(store.raw.get(PROMISE_VIEW_KEY_V2), "floor");
+  store.setItem(PROMISE_VIEW_KEY_V2, "bogus");
+  assert.equal(readPromiseViewMode(store), "floor");
+  assert.equal(readPromiseViewMode(null), "floor");
 });
 
 test("parseTimelinePromisesResponse handles ok, sorting, empty, absent, and error states", () => {

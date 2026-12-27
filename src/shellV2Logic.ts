@@ -182,6 +182,31 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
+export type SchedulerReviewVerdict = {
+  line: string;
+  at: number;
+  doneAt?: number;
+  branch?: string;
+  profile?: string;
+  unit?: string;
+  assignedTip?: string;
+  attempt?: string;
+  startedAt?: number;
+};
+
+export type ReviewVerdictCache = {
+  projectId: string;
+  rev: string;
+  map: Record<string, SchedulerReviewVerdict> | undefined;
+};
+
+export function emptyReviewVerdictCache(projectId = ""): ReviewVerdictCache {
+  return { projectId, rev: "", map: undefined };
+}
+
+export function reviewVerdictDoneAt(rec: Pick<SchedulerReviewVerdict, "at" | "doneAt">): number {
+  return typeof rec.doneAt === "number" && Number.isFinite(rec.doneAt) && rec.doneAt >= 0 ? rec.doneAt : rec.at;
+}
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -189,6 +214,12 @@ export type SchedulerStatus = {
   laneFeatureUnits?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
+  /** Optional read model: newest attested verdict line per reviewer agent id from the Squad log. */
+  reviewVerdicts?: Record<string, SchedulerReviewVerdict>;
+  /** Content hash of the project's merged reviewVerdicts map when verdictsRev was requested. */
+  reviewVerdictsRev?: string;
+  /** True on the client when the latest verdicts poll did not return a usable map or matching rev. */
+  reviewVerdictsStale?: boolean;
   history?: TimelineHistory | null;
   /** The Overlord ignored two nudges with recorded work open: when work stopped (ISO) and what is left. */
   workStopped?: { since: string; left: string[] };
@@ -254,6 +285,45 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
   return out;
 }
 
+/** Apply a /scheduler/status verdict response to the per-project cache without losing state on older/partial responses. */
+export function applyReviewVerdictsResponse(
+  prev: ReviewVerdictCache,
+  projectId: string,
+  status: Pick<SchedulerStatus, "reviewVerdicts" | "reviewVerdictsRev">,
+): { cache: ReviewVerdictCache; statusPatch: { reviewVerdicts?: Record<string, SchedulerReviewVerdict>; reviewVerdictsStale: boolean } } {
+  const base = prev.projectId === projectId ? prev : emptyReviewVerdictCache(projectId);
+  if (status.reviewVerdicts !== undefined) {
+    const rev = typeof status.reviewVerdictsRev === "string" ? status.reviewVerdictsRev : "";
+    const cache: ReviewVerdictCache = { projectId, rev, map: status.reviewVerdicts };
+    return { cache, statusPatch: { reviewVerdicts: cache.map, reviewVerdictsStale: false } };
+  }
+  if (base.rev && status.reviewVerdictsRev === base.rev && base.map !== undefined) {
+    return { cache: base, statusPatch: { reviewVerdicts: base.map, reviewVerdictsStale: false } };
+  }
+  // Missing map with missing or mismatched rev (e.g. older server or failed read): keep existing map (undefined if never received), mark stale, and ask for full map next time.
+  const cache: ReviewVerdictCache = base.rev ? { projectId, rev: "", map: base.map } : base;
+  return { cache, statusPatch: { reviewVerdicts: cache.map, reviewVerdictsStale: true } };
+}
+
+/** Build the /scheduler/status URL; never sends verdictsRev without a scoped project. */
+export function timelineSchedulerQuery(opts: {
+  projectId: string;
+  includeProjectParam: boolean;
+  includeVerdicts: boolean;
+  verdictsRev?: string;
+}): { query: string; url: string; sendVerdicts: boolean } {
+  const sendProject = opts.includeProjectParam && Boolean(opts.projectId);
+  const sendVerdicts = opts.includeVerdicts && sendProject;
+  const qs = new URLSearchParams();
+  if (sendProject) qs.set("project", opts.projectId);
+  if (sendVerdicts) {
+    const rev = typeof opts.verdictsRev === "string" ? opts.verdictsRev.trim() : "";
+    qs.set("verdictsRev", rev);
+  }
+  const query = qs.toString();
+  return { query, url: query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH, sendVerdicts };
+}
+
 /** Tolerant read of a /scheduler/status body; null when it is not one. */
 export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   const b = body as { projects?: unknown; work?: unknown } | null;
@@ -286,6 +356,40 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
+  const rawReviewVerdicts = (body as { reviewVerdicts?: unknown }).reviewVerdicts;
+  const hasReviewVerdicts = rawReviewVerdicts !== null && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts);
+  const reviewVerdicts: Record<string, SchedulerReviewVerdict> = {};
+  let droppedAllInvalidVerdicts = false;
+  if (hasReviewVerdicts) {
+    const rawEntries = Object.entries(rawReviewVerdicts);
+    for (const [id, entry] of rawEntries) {
+      if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown; assignedTip?: unknown; attempt?: unknown; startedAt?: unknown };
+      if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
+      if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
+      const doneAt = typeof e.doneAt === "number" && Number.isFinite(e.doneAt) && e.doneAt >= 0 && e.doneAt !== e.at ? e.doneAt : undefined;
+      const branch = typeof e.branch === "string" && e.branch.trim() ? e.branch.trim() : undefined;
+      const profile = typeof e.profile === "string" && e.profile.trim() ? e.profile.trim() : undefined;
+      const unit = typeof e.unit === "string" && e.unit.trim() ? e.unit.trim() : undefined;
+      const assignedTip = typeof e.assignedTip === "string" && e.assignedTip.trim() ? e.assignedTip.trim().toLowerCase() : undefined;
+      const attempt = typeof e.attempt === "string" && e.attempt.trim() ? e.attempt.trim() : undefined;
+      const startedAt = typeof e.startedAt === "number" && Number.isFinite(e.startedAt) && e.startedAt >= 0 ? e.startedAt : undefined;
+      reviewVerdicts[id] = {
+        line: e.line,
+        at: e.at,
+        ...(doneAt !== undefined ? { doneAt } : {}),
+        ...(branch ? { branch } : {}),
+        ...(profile ? { profile } : {}),
+        ...(unit ? { unit } : {}),
+        ...(assignedTip ? { assignedTip } : {}),
+        ...(attempt ? { attempt } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+      };
+    }
+    if (rawEntries.length > 0 && Object.keys(reviewVerdicts).length === 0) droppedAllInvalidVerdicts = true;
+  }
+  const rawReviewVerdictsRev = (body as { reviewVerdictsRev?: unknown }).reviewVerdictsRev;
+  const reviewVerdictsRev = typeof rawReviewVerdictsRev === "string" && rawReviewVerdictsRev.trim() ? rawReviewVerdictsRev.trim() : undefined;
   const rawHistory = (body as { history?: unknown }).history;
   const history = parseTimelineHistory(rawHistory);
   return {
@@ -295,6 +399,8 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    ...(hasReviewVerdicts && !droppedAllInvalidVerdicts ? { reviewVerdicts } : {}),
+    ...(reviewVerdictsRev ? { reviewVerdictsRev } : {}),
     ...(history !== undefined ? { history } : {}),
     ...(typeof stopped?.since === "string" && Array.isArray(stopped.left)
       ? { workStopped: { since: stopped.since, left: stopped.left.filter((x): x is string => typeof x === "string" && !!x) } } : {}),

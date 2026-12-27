@@ -63,7 +63,7 @@ for (const theme of ["dark", "light"]) {
           ],
           url: baseUrl + "/?demo=1&riff=1",
           contextOptions: { viewport, colorScheme: theme },
-          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+          initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.timeline.view.v2", "waves"); localStorage.setItem("vs.timeline.promiseView.v2", "waves"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
           defaultTimeout: 8_000,
         });
         // Every request that can change something. GET and HEAD are reads (the app probes /api/storybook/<project> with HEAD).

@@ -16,7 +16,7 @@ async function visit(t, { width = 1440, height = 900, asks = 0, down = true, url
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: "dark" },
-      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");
+      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.timeline.view.v2","board");localStorage.setItem("vs.timeline.promiseView.v2","board");
         window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen(); this.onmessage({data:JSON.stringify({kind:"roster",agents:[${JSON.stringify(agent)}]})});},0);} close(){} };`,
       routeHandlers: [
         ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
@@ -59,7 +59,7 @@ test("Active / Ready shows no number while status is unknown", { skip }, async t
 test("1024: Board/Waves toggle and every count tile stay inside the board", { skip }, async t => {
   await visit(t, { width: 1024, height: 800, asks: 2 }, async page => {
     const board = await page.getByTestId("timeline-board").boundingBox();
-    for (const loc of [page.getByRole("button", { name: "Board", exact: true }), page.getByRole("button", { name: "Waves", exact: true }), ...(await page.locator(".tb-tile").all())]) {
+    for (const loc of [page.getByTestId("pv-switch-floor"), page.getByTestId("pv-other-views-btn"), ...(await page.locator(".tb-tile").all())]) {
       const box = await loc.boundingBox();
       assert.ok(box && box.x >= board.x - 1 && box.x + box.width <= board.x + board.width + 1, `outside the board: ${JSON.stringify({ box, board })}`);
     }

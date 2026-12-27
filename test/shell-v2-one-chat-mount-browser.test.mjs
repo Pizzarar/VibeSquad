@@ -126,7 +126,7 @@ test("asking for a page puts a full-size chat back at the side, also for the pag
       assert.equal(await toggle.innerText(), "Back to side", where);
       await go(where);
       assert.equal(await toggle.innerText(), "Full size", where);
-      await page.locator(".mock-ramp:visible").first().waitFor();
+      await page.locator(".mock-ramp:visible, .floor-win:visible").first().waitFor();
       if (where === "project") assert.equal(await page.locator("#station-tab-timeline").getAttribute("aria-pressed"), "true", "a project opens on its Timeline");
     }
   });
@@ -156,7 +156,7 @@ for (const width of [1090, 900, 700]) test(`narrow window (${width}px): the page
     const pageOnly = async where => {
       assert.equal(await flip.innerText(), "Open Overlord chat", where);
       assert.equal(await box.isVisible(), false, where);
-      assert.ok((await page.locator(".mock-ramp:visible").first().boundingBox()).width > width - 120, where);
+      assert.ok((await page.locator(".mock-ramp:visible, .floor-win:visible").first().boundingBox()).width > width - 120, where);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), where);
     };
     await pageOnly("start");
@@ -234,6 +234,8 @@ test("narrow window: Ask Overlord on the Timeline, with no text to hand over, br
     const { page } = await open(openPage, baseUrl, { width: 1000, height: 800 }, { narrow: true });
     const box = page.locator("#shell-v2-overlord-chat textarea");
     assert.equal(await box.isVisible(), false);
+    await page.getByTestId("pv-other-views-btn").click();
+    await page.getByTestId("pv-switch-timeline").click();
     await page.getByTestId("fg-ask-overlord").click();
     await page.waitForFunction(() => document.activeElement?.matches("#shell-v2-overlord-chat textarea"), null, { timeout: 5_000 });
     assert.equal(await page.getByTestId("shell-v2-chat-switch").innerText(), "Back to page");

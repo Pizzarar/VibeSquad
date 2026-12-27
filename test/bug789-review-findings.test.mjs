@@ -610,6 +610,113 @@ test("H1: context-resume fallback never records PASS or files a Mediums card for
   assert.equal(recordedVerdictsForTip(logEntries, failTip).length, 1, "FAIL verdict is still counted");
 });
 
+test("round 16 M3: context-resume fallback stamps completedAt from entry.createdAt so earlier FAIL loses to later PASS", async () => {
+  clearTeamLog();
+  const { schedulerStatus } = await import("../server/studio-scheduler.mjs");
+  const { evaluateUnitTruth, indexReviewEvidence } = await import("../src/floorLogic.ts");
+  const { parseSchedulerStatus } = await import("../src/shellV2Logic.ts");
+  const pendingPath = path.join(VS_HOME, CONTEXT_RESUME_PENDING_FILE);
+  const tip = "6666aaaa7777bbbb8888cccc9999dddd0000eeee";
+  const failRevId = "rn-rev-r16-m3-fail";
+  const passRevId = "rn-rev-r16-m3-pass";
+  const savedAt = Date.now() - 5 * 60_000; // 5m ago
+  const passAt = Date.now() - 2 * 60_000; // 2m ago (after savedAt, before fallback write now)
+  const savedIso = new Date(savedAt).toISOString();
+  const passIso = new Date(passAt).toISOString();
+  const failWrap = [
+    `FAIL 1/0/0 ${tip}`,
+    "",
+    "Findings:",
+    "- H1 [auth] server/auth.mjs:42 missing check",
+    "",
+    "CONTINUE: finish remaining files",
+  ].join("\n");
+
+  const teamLogPath = path.join(VS_HOME, "teams", "vibesquad", "log.jsonl");
+  writeFileSync(teamLogPath, JSON.stringify({
+    ts: passIso,
+    agent: "dg-pass",
+    lane: "bug-chaser",
+    type: "done",
+    text: "later pass",
+    verdict: { reviewer: passRevId, profile: "Review", branch: "feat/r16-m3", line: `PASS 0/0/0 ${tip}` },
+  }) + "\n", "utf8");
+
+  const f = makeFakeBackend({ reviewerId: failRevId, reviewerText: failWrap });
+  f.agents.get(failRevId).archivedAt = new Date().toISOString();
+  writeFileSync(
+    pendingPath,
+    JSON.stringify({
+      [failRevId]: {
+        deadId: failRevId,
+        title: "Floor · review feat/r16-m3",
+        cwd: CWD,
+        worktreePath: CWD,
+        where: { team: "vibesquad", lane: "bug-chaser" },
+        profileName: "Review",
+        fromProvider: "antigravity-cli",
+        fromModel: "gemini-4-pro",
+        modeId: "bypassPermissions",
+        thinkingOptionId: "medium",
+        labels: {
+          team: "vibesquad",
+          lane: "bug-chaser",
+          role: "worker",
+          job: "review",
+          profile: "Review",
+          "vs.model": "gemini-4-pro",
+          "vs.review-branch": "feat/r16-m3",
+          "vs.review-tip": tip,
+          unit: "  u-r16-m3  ",
+          "vs.parent": "lead-1",
+        },
+        depth: 0,
+        nextStep: "finish remaining files",
+        rawLast: failWrap,
+        originalPrompt: "Review the branch.",
+        createdAt: savedAt,
+      },
+    }),
+    "utf8",
+  );
+
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host.dispose.recoverPendingContextResumes();
+  } finally {
+    host.dispose();
+  }
+
+  const failDone = readTeamLog().find((e) => e.type === "done" && e.agent === failRevId);
+  assert.ok(failDone, "fallback writes a done log entry for the FAIL+CONTINUE wrap-up");
+  assert.equal(failDone.completedAt, savedIso, "fallback FAIL must stamp completedAt from entry.createdAt");
+  assert.equal(failDone.verdict?.unit, "u-r16-m3", "fallback FAIL verdict must carry trimmed unit");
+  assert.ok(Date.parse(failDone.ts) > passAt, "log ts stays newer than the later PASS");
+
+  const parsed = parseSchedulerStatus(schedulerStatus({ homeDir: VS_HOME, project: "vibesquad", verdictsRev: "" }));
+  assert.equal(parsed?.reviewVerdicts?.[failRevId]?.unit, "u-r16-m3");
+  const matchedWorks = [{
+    workId: "u-r16-m3",
+    project: "vibesquad",
+    lane: "bug-chaser",
+    state: "done",
+    writerProvenance: [{ sha: tip }],
+    dispatch: { branch: "feat/r16-m3", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(savedAt - 5 * 60_000).toISOString() }] },
+  }];
+  const truth = evaluateUnitTruth({
+    pieceKey: "next:bug-chaser:u-r16-m3",
+    planUnit: { id: "u-r16-m3", status: "done", branch: "feat/r16-m3", inRunningVersion: false },
+    matchedWorks,
+    historyUnits: [{ unit: "u-r16-m3", builtAt: savedAt - 5 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [],
+    branchUnitCount: 1,
+    reviewVerdicts: parsed?.reviewVerdicts,
+    evidenceIndex: indexReviewEvidence({ matchedWorks, allMembers: [], reviewVerdicts: parsed?.reviewVerdicts }),
+  });
+  assert.equal(truth.state, "ready", "earlier fallback FAIL logged after later PASS on a one-unit branch must stay ready");
+  assert.equal(truth.isReady, true);
+});
+
 // --- M1: buildReviewMediumsCard caps the Mediums block (~1800 chars) and appends (+N more; vs status <reviewer>) ---
 
 test("M1: buildReviewMediumsCard caps 300 Mediums to ~1800 chars and ends with (+N more; vs status <reviewer>)", () => {
