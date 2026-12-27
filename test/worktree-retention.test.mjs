@@ -5,7 +5,7 @@
 import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -561,4 +561,63 @@ test("idea-2468 restore: pnpmInstall runs only after verification passes (never 
     assert.equal(ok.nodeModules, "pnpm-installing");
     assert.equal(order.at(-1), "pnpmInstall", `pnpmInstall must run after verification: ${JSON.stringify(order)}`);
     assert.ok(order.filter((e) => e === "write-tree").length >= 2, `expected verification write-tree calls before pnpmInstall: ${JSON.stringify(order)}`);
+  }));
+
+test("idea-3840: CLI gates worktree retention --apply and cleanup-projects --apply to owner shells", () =>
+  withTmp((root) => {
+    const cli = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const { repo, sanctuary } = setup(root);
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(join(home, "runner", "agents"), { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const wt = addUnit(repo, sanctuary, "unit-3840");
+    writeFile(wt, "notes/wip.md", "keep me\n");
+
+    const ownerEnv = {
+      ...process.env,
+      VIBESQUAD_WORKTREES_DIR: sanctuary,
+      VIBESQUAD_SCRATCH_DIR: scratch,
+      VIBESQUAD_HOME: home,
+    };
+    for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VIBESQUAD_AGENT_ID", "VIBESQUAD_AGENT_TOKEN"]) delete ownerEnv[k];
+    const agentEnv = { ...ownerEnv, VS_AGENT_ID: "rn-worker-3840" };
+    const run = (args, env) => spawnSync(process.execPath, [cli, ...args], { cwd: repo, env, encoding: "utf8", timeout: 60_000 });
+
+    // 1. Agent shell refused on retention --apply; tree and archive refs untouched.
+    const refused = run(["worktree", "retention", "--apply", "--here", "--days", "1"], agentEnv);
+    assert.equal(refused.status, 1, `expected exit 1, got ${refused.status}: ${refused.stderr}`);
+    assert.match(refused.stderr, /vs worktree retention --apply is an owner verb.*VS_AGENT_ID=rn-worker-3840/);
+    assert.ok(existsSync(wt), "worktree untouched after refused retention --apply");
+    assert.equal(archiveRefOf(repo, "unit-3840"), null, "no archive ref created after refused retention --apply");
+    assert.ok(!existsSync(join(sanctuary, SWEEP_LOCK_FILE)), "no sweep lock created after refused retention --apply");
+
+    // 2. Dry-run retention without --apply still works from an agent shell.
+    const dryRun = run(["worktree", "retention", "--here", "--days", "1"], agentEnv);
+    assert.equal(dryRun.status, 0, `expected exit 0, got ${dryRun.status}: ${dryRun.stderr}`);
+    const dryJson = JSON.parse(dryRun.stdout);
+    assert.equal(dryJson.apply, false);
+    assert.ok(existsSync(wt), "dry-run left worktree intact");
+
+    // 3. Owner shell (no VS_AGENT_ID) is permitted to run retention --apply.
+    const allowed = run(["worktree", "retention", "--apply", "--here", "--days", "1"], ownerEnv);
+    assert.equal(allowed.status, 0, `expected exit 0, got ${allowed.status}: ${allowed.stderr}`);
+    assert.doesNotMatch(allowed.stderr, /owner verb/);
+    const allowedJson = JSON.parse(allowed.stdout);
+    assert.equal(allowedJson.apply, true);
+
+    // 4. Same owner-shell gate for cleanup-projects --apply (dry-run stays allowed in agent shell).
+    const projectsDir = join(root, "projects");
+    const strayRepo = join(projectsDir, "stray-repo");
+    initRepo(strayRepo);
+    const strayWt = join(projectsDir, "stray-merged-wt");
+    git(["worktree", "add", "-q", "-b", "merged-branch", strayWt, "master"], strayRepo);
+    const cleanRefused = run(["worktree", "cleanup-projects", "--apply", "--projects-dir", projectsDir], agentEnv);
+    assert.equal(cleanRefused.status, 1, `expected exit 1, got ${cleanRefused.status}: ${cleanRefused.stderr}`);
+    assert.match(cleanRefused.stderr, /vs worktree cleanup-projects --apply is an owner verb.*VS_AGENT_ID=rn-worker-3840/);
+    assert.ok(existsSync(strayWt), "stray worktree untouched after refused cleanup-projects --apply");
+    const cleanDry = run(["worktree", "cleanup-projects", "--projects-dir", projectsDir], agentEnv);
+    assert.equal(cleanDry.status, 0, `expected exit 0, got ${cleanDry.status}: ${cleanDry.stderr}`);
+    assert.equal(JSON.parse(cleanDry.stdout).apply, false);
+    assert.ok(existsSync(strayWt), "dry-run left stray worktree intact");
   }));

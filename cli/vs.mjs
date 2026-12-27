@@ -5529,6 +5529,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "retention") {
+    if (apply) assertOwnerShell("vs worktree retention --apply");
     // R1 (PLAN_DISK_LIFECYCLE_1121): unmerged worktrees whose owner is archived or lost and untouched for --days (7).
     // Dry run by default (report only). --apply archives WIP to refs/vs-archive/<unit> (branch kept) and removes the tree;
     // the first real apply needs the owner's OK. The roster includes archived agents; unreadable roster = nothing archived.
@@ -5561,6 +5562,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "cleanup-projects") {
+    if (apply) assertOwnerShell("vs worktree cleanup-projects --apply");
     const projectsDir = flags.projectsDir ? path.resolve(String(flags.projectsDir)) : path.dirname(repoRoot);
     const res = cleanupProjectsFolder(projectsDir, { apply });
     process.stdout.write(JSON.stringify(res, null, 2) + "\n");
