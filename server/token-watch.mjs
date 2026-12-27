@@ -233,7 +233,7 @@ export function startTokenWatcher({
       restartWaiting.delete(agent.id);
       return;
     }
-    if (isBusyForRestart(agent) || isBusyForRestart(nowSnap)) {
+    if (isBusyForRestart(agent) || isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) {
       restartWaiting.add(agent.id);
       return;
     }
@@ -253,6 +253,10 @@ export function startTokenWatcher({
       if (otherLive) {
         restarted.add(agent.id);
         restartWaiting.delete(agent.id);
+        return;
+      }
+      if (isBusyForRestart(live.get(agent.id))) {
+        restartWaiting.add(agent.id);
         return;
       }
     }
@@ -423,7 +427,7 @@ export function startTokenWatcher({
           laneId,
           agent: id,
           type: "metric",
-          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${compactTokens} ms=${ms} reason=${trig} attempts=1${outcome === "ok" || outcome === "unknown" ? "" : " -> falling through to handoff"}`,
+          text: `compact-step buddy agent=${id} outcome=${outcome} before=${beforeTokens || "?"} after=${afterTokens ?? "?"} cap=${compactTokens} ms=${ms} reason=${trig} attempts=1`,
         }, baseHome);
       } catch { /* logging never blocks */ }
     }

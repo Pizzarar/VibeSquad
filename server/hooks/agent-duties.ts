@@ -10671,20 +10671,82 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).confirmTakeover = handoffCoordinator.confirmTakeover;
     (dispose as any).sendAgentPrompt = (req: any, ctx?: any) =>
       handleSendAgentPrompt(req, ctx ?? { paseo: paseoApi });
-    function logLegacyPendingContextResumes(): void {
+    function handOverLegacyPendingContextResumes(): void {
       const file = path.join(baseDir(), "context-resume-pending.json");
+      let text: string;
       try {
-        if (!fs.existsSync(file)) return;
-        const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-        const count = Object.keys(raw).length;
-        if (count > 0) log(`${file} has ${count} legacy pending context-resume entr${count === 1 ? "y" : "ies"} (left untouched)`);
-      } catch {}
+        text = fs.readFileSync(file, "utf8");
+      } catch (e: any) {
+        if (e?.code === "ENOENT") return;
+        log(`context-resume-pending.json at ${file} is corrupt (left untouched): ${e?.message ?? e}`);
+        return;
+      }
+      if (!text.trim()) return;
+      let raw: any;
+      try {
+        raw = JSON.parse(text);
+      } catch (e: any) {
+        log(`context-resume-pending.json at ${file} is corrupt (left untouched): ${e?.message ?? e}`);
+        return;
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        log(`context-resume-pending.json at ${file} is corrupt (left untouched): not a JSON object`);
+        return;
+      }
+      const entries = Object.entries(raw);
+      if (entries.length === 0) return;
+      const remaining: Record<string, any> = { ...raw };
+      for (const [key, entry] of entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          log(`context-resume-pending.json entry ${key} is not an object (kept)`);
+          continue;
+        }
+        const e = entry as Record<string, any>;
+        if (e.fallbackPingSent === true) continue;
+        const workerId = String(e.deadId ?? key ?? "").trim() || key;
+        const nextStep = String(e.nextStep ?? "").trim();
+        const rawLast = String(e.rawLast ?? "").trim();
+        const dropped = Array.isArray(e.droppedInputs)
+          ? e.droppedInputs.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+          : [];
+        const parts: string[] = [];
+        if (nextStep) parts.push(`Follow-up: ${nextStep}`);
+        if (dropped.length) parts.push(`Late message(s):\n${dropped.join("\n\n")}`);
+        if (rawLast && rawLast !== nextStep) parts.push(`Final note:\n${rawLast}`);
+        if (e.interruptedTurn === true && !dropped.length) {
+          parts.push("Note: had an in-flight turn interrupted during archive.");
+        }
+        if (parts.length === 0) continue;
+        const team = String(e.where?.team ?? e.labels?.team ?? "").trim();
+        const lane = String(e.where?.lane ?? e.labels?.lane ?? "").trim() || "vibesquad";
+        if (!team) {
+          log(`context-resume-pending.json entry ${workerId} has no team (kept)`);
+          continue;
+        }
+        const title = String(e.title ?? "").trim();
+        const head = `Legacy pending worker follow-up for ${title && title !== workerId ? `${title} (${workerId})` : workerId} (from context-resume-pending.json; auto-resume retired)`;
+        const body = `${head}\n\n${parts.join("\n\n")}`;
+        try {
+          appendLog(team, { agent: "plugin", lane, type: "blocker", text: body, refs: [workerId] }, { maxText: body.length });
+        } catch (err: any) {
+          log(`context-resume-pending.json log write failed for ${workerId} (kept): ${err?.message ?? err}`);
+          continue;
+        }
+        delete remaining[key];
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          const tmp = `${file}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(remaining), "utf8");
+          fs.renameSync(tmp, file);
+        } catch (err: any) {
+          log(`context-resume-pending.json update failed after logging ${workerId}: ${err?.message ?? err}`);
+        }
+      }
     }
 
     (dispose as any).setPaseo = (p: Paseo) => {
       paseoApi = p;
-      logLegacyPendingContextResumes();
+      handOverLegacyPendingContextResumes();
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {
           if (lifetime.signal.aborted) return;

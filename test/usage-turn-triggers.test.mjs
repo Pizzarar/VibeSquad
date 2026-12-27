@@ -67,10 +67,10 @@ test('classifyTurnTrigger: structured runner fields and anchored server headers 
   assert.equal(classifyTurnTrigger({ serverPing: true, text: "Verdicts (read in code from each agent's own `PASS|FAIL H/M/L <hash>` line; a FAIL anywhere wins; merge gate: vs verdict):\n- agent rn-a: PASS" }), 'watch');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: 'New team log event in lane usage: [done] merged' }), 'log-event');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: `${doneText('2026-11-25T13:00:00Z')} (restart-request rr-1, tip abc1234)` }), 'restart-done');
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_SOFT_FLAG_NUDGE }), 'wrap-up');
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: 'Wrap up: stop dispatching new blocks' }), 'wrap-up');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: WRITE_HANDOFF_PROMPT }), 'wrap-up');
-  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_BUDDY_WARN_NUDGE }), 'wrap-up');
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_SOFT_FLAG_NUDGE }), 'none');
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: 'Wrap up: stop dispatching new blocks' }), 'none');
+  assert.equal(classifyTurnTrigger({ serverPing: true, text: LEGACY_BUDDY_WARN_NUDGE }), 'none');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: kickText('usa-63') }), 'idle-kick');
   assert.equal(classifyTurnTrigger({ serverPing: true, text: escalateText('usage', 'usa-63', 30) }), 'idle-kick');
 
@@ -91,9 +91,7 @@ test('classifyTurnTrigger: structured runner fields and anchored server headers 
     [rr, 'restart-request'],
     [kickText('usa-63'), 'idle-kick'],
     ['/compact keep the plan', 'compact'],
-    [LEGACY_SOFT_FLAG_NUDGE, 'wrap-up'],
     [WRITE_HANDOFF_PROMPT, 'wrap-up'],
-    [LEGACY_BUDDY_WARN_NUDGE, 'wrap-up'],
   ]) {
     assert.equal(classifyTurnTrigger({ owner: true, serverPing: true, text }), trigger);
   }
@@ -128,7 +126,7 @@ test('turnTriggers: tags all 7 trigger kinds, ignores mid-turn steerOnly overwri
     done(0.10),
     // 2. watch ping + mid-turn steerOnly wrap-up -> stays watch ($0.20)
     { ts: nextTs(), type: 'input', serverPing: true, text: 'Watch w-1234abcd complete: all 1 item done.' },
-    { ts: nextTs(), type: 'input', serverPing: true, text: LEGACY_SOFT_FLAG_NUDGE, steerOnly: true },
+    { ts: nextTs(), type: 'input', serverPing: true, text: WRITE_HANDOFF_PROMPT, steerOnly: true },
     done(0.20),
     // 3. send from another agent -> send ($0.30)
     { ts: nextTs(), type: 'input', text: 'status update', senderId: 'rn-buddy1' },

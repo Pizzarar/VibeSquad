@@ -21,7 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { inputSender, isOwnerInputRow, isRetiredLeadNudgeRow } from '../server/input-provenance.mjs';
+import { isOwnerInputRow } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
@@ -72,25 +72,6 @@ export function droppedSteerSeqs(events) {
 // prompt's first token. Joined to other text (either side) it reaches the model as plain text. A path ("/home/x") is not one.
 const SLASH_RE = /^\s*\/[A-Za-z][\w:.-]*(?=\s|$)/;
 export const isSlashText = (text) => typeof text === 'string' && SLASH_RE.test(text);
-export const SERVER_PING_PREFIX = '[VibeSquad automatic message, not from the owner]';
-const SERVER_PING_PREFIX_RE = /\[VibeSquad automatic message, not from the owner\]/gi;
-export function formatServerPingForModel(text) {
-  if (typeof text !== 'string' || !text.trim() || isSlashText(text)) return text;
-  if (text.startsWith(SERVER_PING_PREFIX)) return text;
-  return `${SERVER_PING_PREFIX} ${text}`;
-}
-export function neutralizeServerPingMarker(text) {
-  if (typeof text !== 'string' || !text) return text;
-  return text.replace(SERVER_PING_PREFIX_RE, '[quoted: VibeSquad automatic message, not from the owner]');
-}
-export function formatInputForModel(text, { serverPing = false, senderId = '', owner = false } = {}) {
-  if (serverPing === true) return formatServerPingForModel(text);
-  if (typeof senderId === 'string' && senderId) return neutralizeServerPingMarker(text);
-  if (owner === true && typeof text === 'string' && text.startsWith(SERVER_PING_PREFIX)) {
-    return `The owner wrote:\n${text}`;
-  }
-  return text;
-}
 
 // idea-869: texts (in order) grouped into turns: plain texts join with a blank line (one turn, as a coalesced queue job always
 // did), a slash command is always a turn of its own. Returns [{ text, slash }]. An item may be { text, seq, own, resume } (a
@@ -1352,12 +1333,10 @@ export class Runner {
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
     const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
     if (serverPing === true) createProvenance.serverPing = true;
-    const isCreateServerPing = createProvenance.serverPing === true;
     if (prompt) this._appendInput(id, prompt, [], {}, createProvenance);
-    const modelPrompt = prompt ? formatInputForModel(prompt, { serverPing: isCreateServerPing, senderId: createProvenance.senderId }) : prompt;
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
-      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: modelPrompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
+      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
         const launchModel = cur.model ?? model;
@@ -1875,31 +1854,16 @@ export class Runner {
     const dropped = droppedSteerSeqs(events);
     const turns = [];
     for (const e of events) {
-      if (e.type === 'input' && typeof e.text === 'string') {
-        if (!dropped.has(e.seq) && !isRetiredLeadNudgeRow(e)) {
-          const sender = inputSender(e);
-          const isSys = sender === 'server' || sender === 'resume';
-          const isAgent = !isSys && sender !== 'owner';
-          turns.push({
-            who: isSys ? 'System' : isAgent ? sender : 'User',
-            text: isSys ? formatServerPingForModel(e.text) : isAgent ? neutralizeServerPingMarker(e.text) : e.text,
-          });
-        }
-      }
+      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
       else if (e.type === 'output' && typeof e.text === 'string') {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
     }
-    if (turns.length && turns.at(-1).who !== 'Assistant') turns.pop(); // the prompt that triggered this resume: it is sent right after the primer
+    if (turns.at(-1)?.who === 'User') turns.pop(); // the prompt that triggered this resume: it is sent right after the primer
     const kept = [];
     let size = 0;
     for (const t of turns.reverse()) {
-      const budget = Math.max(200, maxChars - size);
-      const isSys = t.who === 'System';
-      const body = isSys && t.text.startsWith(SERVER_PING_PREFIX) ? t.text.slice(SERVER_PING_PREFIX.length).trimStart() : t.text;
-      const head = isSys ? `${t.who}: ${SERVER_PING_PREFIX} ` : `${t.who}: `;
-      const full = `${head}${body}`;
-      const line = full.length <= budget ? full : `${head}[…] ${body.slice(-Math.max(0, budget - head.length - 4))}`;
+      const line = `${t.who}: ${t.text}`.slice(-Math.max(200, maxChars - size));
       if (size + line.length > maxChars) break;
       kept.unshift(line);
       size += line.length + 2;
@@ -2657,7 +2621,7 @@ export class Runner {
     const c = f?.created;
     if (c?.type !== 'created' || !this.adapters[c.provider]) return null;
     if (f.lastState !== 'queued' || f.archived) return null;
-    const inputs = f.pending.filter((e) => !isRetiredLeadNudgeRow(e));
+    const inputs = f.pending;
     if (!inputs.length) return null;
     const meta = Runner._metaCopy(f);
     if (isRetiredMeta(meta)) return null; // retirePredecessors / confirmTakeover only relabel the role (never archive): a former-lead stays dead
@@ -2682,23 +2646,9 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs)
-      ? inputs.filter((e) => !isRetiredLeadNudgeRow(e)).map((e) => ({
-          text: e.text,
-          seq: e.seq,
-          own: e.own === true,
-          ...(e.resume === true ? { resume: true } : {}),
-          ...(e.serverPing === true ? { serverPing: true } : {}),
-          ...(e.owner === true ? { owner: true } : {}),
-          ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
-          ...(typeof e.origin === 'string' && e.origin ? { origin: e.origin } : {}),
-        }))
-      : [];
+    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
-    return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)].map((it) => ({
-      ...it,
-      text: formatInputForModel(it.text, { serverPing: it.serverPing === true, senderId: it.senderId, owner: isOwnerInputRow({ ...it, type: 'input' }) }),
-    }));
+    return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)];
   }
 
   // idea-869: the delivery bookkeeping of one turn group's job. A job that is a turn of its own (ownTurn), or that carries an
@@ -2732,19 +2682,12 @@ export class Runner {
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
-    const active = own.filter((p) => !isRetiredLeadNudgeRow(p));
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
-    const upTo = Math.max(...own.map((p) => p.seq));
-    if (!active.length) return { items: [], upTo, owner: false, deliverable: false };
     return {
-      items: active.map((p) => ({
-        text: formatInputForModel(p.text, { serverPing: p.serverPing === true, senderId: p.senderId, owner: isOwnerInputRow({ ...p, type: 'input' }) }),
-        seq: p.seq,
-        own: true,
-      })),
-      upTo,
-      owner: active.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
+      items: own.map((p) => ({ text: p.text, seq: p.seq, own: true })),
+      upTo: Math.max(...own.map((p) => p.seq)),
+      owner: own.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
     };
   }
@@ -3376,7 +3319,6 @@ export class Runner {
     if (canInterrupt) this.cancel(id);
     const isServerPing = provenance.serverPing === true;
     const owner = !isServerPing && opts.owner === true;
-    const modelText = formatInputForModel(text, { serverPing: isServerPing, senderId: provenance.senderId, owner });
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
@@ -3385,7 +3327,7 @@ export class Runner {
       const tracked = queued.ownTurn === true || queued.upTo !== undefined;
       const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
-      queued.text = queued.text ? `${queued.text}\n\n${modelText}` : modelText;
+      queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
       queued.needsTurn = true; // a create without a prompt now has one
       queued.images = [...(queued.images ?? []), ...images];
       if (owner && !queued.owner) {
@@ -3404,7 +3346,7 @@ export class Runner {
     // idea-869: one job per turn: plain texts join as always, a slash command is a job of its own (images ride with this text).
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
-    const groups = turnGroups([...lead, modelText]);
+    const groups = turnGroups([...lead, text]);
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
@@ -3463,9 +3405,8 @@ export class Runner {
     const images = (Array.isArray(opts.images) ? opts.images : []).filter((i) => i && typeof i.data === 'string' && typeof i.mimeType === 'string');
     // The input's seq rides along (inputSeq) so every steer_dropped names the input it drops; the fresh-session primer skips those.
     const input = this._appendInput(id, text, images, opts, provenance, { steerOnly: true }).seq;
-    const modelText = formatInputForModel(text, { serverPing: provenance.serverPing === true, senderId: provenance.senderId, owner: provenance.serverPing !== true && opts.owner === true });
     let joined;
-    try { joined = live.handle.send(modelText, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
+    try { joined = live.handle.send(text, { ...(images.length ? { images } : {}), steerOnly: true, inputSeq: input }); } catch (err) {
       this.store.append(id, 'steer_dropped', { reason: 'send-failed', input, message: String(err?.message ?? err) });
       return drop('send-failed');
     }

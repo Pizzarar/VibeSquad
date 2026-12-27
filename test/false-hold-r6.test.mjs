@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { Runner } from "../runner/runner.mjs";
-import { isRetiredLeadNudgeRow } from "../server/input-provenance.mjs";
 import { createLeadHandoffCoordinator, isAgentNotFoundError, resetLeadHandoffState, selfHandoffVerdict } from "../server/lead-handoff.mjs";
 import * as leadHandoffMod from "../server/lead-handoff.mjs";
 import { loadBrainstormThresholds, startTokenWatcher } from "../server/token-watch.mjs";
@@ -249,10 +248,10 @@ test("r8 H3: Buddy at 260k defers while queued, starting, or mid-turn (event or 
   assert.ok(restarts.includes("rn-b-err"), "errored Buddy still restarts at 260k");
 });
 
-// r8 H4/M2: legacy context-resume-pending.json is logged once on startup and left untouched.
-test("r8 H4/M2: legacy context-resume-pending.json is logged once on startup and left untouched", async (t) => {
-  const rootDir = mkTmp("r8-h4-root-");
-  const homeDir = mkTmp("r8-h4-home-");
+// r9 H1: legacy context-resume-pending.json hands off undelivered follow-ups locally to team log once.
+test("r9 H1: legacy context-resume-pending.json writes blocker log once per undelivered entry, skips fallbackPingSent, keeps failed writes, ignores corrupt/empty", async (t) => {
+  const rootDir = mkTmp("r9-h1-root-");
+  const homeDir = mkTmp("r9-h1-home-");
   const prevHome = process.env.VIBESQUAD_HOME;
   const prevRoot = process.env.VIBESQUAD_ROOT;
   process.env.VIBESQUAD_HOME = homeDir;
@@ -263,29 +262,148 @@ test("r8 H4/M2: legacy context-resume-pending.json is logged once on startup and
     rmSync(rootDir, { recursive: true, force: true });
     rmSync(homeDir, { recursive: true, force: true });
   });
-  const pendingFile = join(homeDir, "context-resume-pending.json");
-  const raw = JSON.stringify({ "rn-old-1": { deadId: "rn-old-1" }, "rn-old-2": { deadId: "rn-old-2" } });
-  writeFileSync(pendingFile, raw);
   const logs = [];
   const origConsoleLog = console.log;
   console.log = (...args) => logs.push(args.map(String).join(" "));
   t.after(() => { console.log = origConsoleLog; });
-  let listCalls = 0;
-  let sends = 0;
-  const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
-  const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
-  t.after(() => dispose());
-  dispose.setPaseo({
-    agents: {
-      list: async () => { listCalls += 1; return { entries: [] }; },
-      ref: () => ({ refresh: async () => ({ agent: null }), send: async () => { sends += 1; } }),
+
+  const startOnce = async () => {
+    let listCalls = 0;
+    let sends = 0;
+    const plugin = createPlugin({ startWatcher: false, doneSweepOnStart: false });
+    const dispose = plugin({ before: () => () => {}, on: () => () => {}, log: () => {} });
+    dispose.setPaseo({
+      agents: {
+        list: async () => { listCalls += 1; return { entries: [] }; },
+        ref: () => ({ refresh: async () => ({ agent: null }), send: async () => { sends += 1; } }),
+      },
+    });
+    await tick(30);
+    dispose();
+    assert.equal(listCalls, 0, "must not list agents");
+    assert.equal(sends, 0, "must not send any message");
+  };
+
+  const pendingFile = join(homeDir, "context-resume-pending.json");
+  const longFollowUp = "Continue unit X: " + "verify full text is never truncated. ".repeat(10);
+  // Make log.jsonl for fail-team a directory so appendFileSync fails with EISDIR.
+  mkdirSync(join(homeDir, "teams", "fail-team", "log.jsonl"), { recursive: true });
+  writeFileSync(pendingFile, JSON.stringify({
+    "rn-undelivered": {
+      deadId: "rn-undelivered",
+      where: { team: "alpha", lane: "feat" },
+      title: "Worker1",
+      nextStep: longFollowUp,
+      rawLast: "last note",
     },
+    "rn-sent": {
+      deadId: "rn-sent",
+      where: { team: "alpha", lane: "feat" },
+      nextStep: "already sent",
+      fallbackPingSent: true,
+    },
+    "rn-nolane": {
+      deadId: "rn-nolane",
+      where: { team: "alpha" },
+      rawLast: "no-lane follow-up",
+    },
+    "rn-noteam": {
+      deadId: "rn-noteam",
+      rawLast: "no-team follow-up",
+    },
+    "rn-fail": {
+      deadId: "rn-fail",
+      where: { team: "fail-team", lane: "hub" },
+      nextStep: "should stay on disk",
+    },
+  }));
+
+  await startOnce();
+  const logFile = join(homeDir, "teams", "alpha", "log.jsonl");
+  const rows = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 2, "exactly two entries logged (undelivered + no-lane); fallbackPingSent/no-team/failed skipped");
+  assert.equal(rows[0].type, "blocker");
+  assert.equal(rows[0].lane, "feat");
+  assert.ok(rows[0].text.includes("rn-undelivered"), "worker id included");
+  assert.ok(rows[0].text.includes(longFollowUp.trim()), "full follow-up text included without truncation");
+  assert.equal(rows[1].type, "blocker");
+  assert.equal(rows[1].lane, "vibesquad", "missing lane defaults to vibesquad hub lane");
+  assert.ok(rows[1].text.includes("rn-nolane") && rows[1].text.includes("no-lane follow-up"));
+
+  const after = JSON.parse(readFileSync(pendingFile, "utf8"));
+  assert.equal("rn-undelivered" in after, false, "delivered entry removed from file");
+  assert.equal("rn-nolane" in after, false, "delivered no-lane entry removed from file");
+  assert.equal("rn-sent" in after, true, "fallbackPingSent entry untouched");
+  assert.equal("rn-noteam" in after, true, "no-team entry kept");
+  assert.equal("rn-fail" in after, true, "failed log write entry kept for next start");
+
+  // Second start adds nothing.
+  await startOnce();
+  const rowsAfterSecond = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rowsAfterSecond.length, 2, "second start adds nothing");
+
+  // Corrupt file is left untouched and named in one log line.
+  logs.length = 0;
+  writeFileSync(pendingFile, "{not-json");
+  await startOnce();
+  assert.equal(readFileSync(pendingFile, "utf8"), "{not-json", "corrupt file untouched");
+  assert.equal(logs.filter((l) => l.includes("context-resume-pending.json")).length, 1, "corrupt file named in one log line");
+
+  // Empty file does nothing.
+  logs.length = 0;
+  writeFileSync(pendingFile, "");
+  await startOnce();
+  assert.equal(logs.filter((l) => l.includes("context-resume-pending.json")).length, 0, "empty file does nothing");
+});
+
+// r9 H3: older idle fetchAgent lookup released after newer queued event makes zero restart calls; restarts once idle.
+test("r9 H3: newer queued event wins over older idle fetchAgent snapshot; restarts once Buddy is idle", async (t) => {
+  const rootDir = mkTmp("r9-h3-root-");
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const r = makeFakeRunner();
+  let releaseFetch = null;
+  const fetchStarted = new Promise((resolve) => {
+    r.fetchAgent = async (id) => {
+      const snap = { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } };
+      resolve();
+      await new Promise((res) => { releaseFetch = res; });
+      return { agent: snap };
+    };
   });
-  await tick(50);
-  assert.equal(listCalls, 0, "must not list agents");
-  assert.equal(sends, 0, "must not send any message");
-  assert.equal(readFileSync(pendingFile, "utf8"), raw, "file must be left untouched");
-  assert.ok(logs.some((l) => l.includes("context-resume-pending.json") && l.includes("2")), `expected startup log with filename and count, got: ${JSON.stringify(logs)}`);
+  const restarts = [];
+  const w = startTokenWatcher({
+    runner: r,
+    rootDir,
+    restartBuddy: async (b) => { restarts.push(b.agentId); },
+  });
+  t.after(() => w.stop());
+
+  r.agents.set("rn-b-race", {
+    id: "rn-b-race",
+    provider: "claude",
+    status: "idle",
+    queued: false,
+    labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+  });
+  r.usage("rn-b-race", 260_000, "idle");
+  await fetchStarted;
+
+  // Newer queued owner-turn event arrives while older idle lookup is still in flight.
+  r.agents.set("rn-b-race", { ...r.agents.get("rn-b-race"), status: "running", queued: true });
+  r.emit({ kind: "agent", agent: { ...r.agents.get("rn-b-race") } });
+  await tick();
+
+  // Release the older idle lookup result.
+  releaseFetch();
+  await tick(40);
+  assert.equal(restarts.length, 0, "older idle lookup must not trigger restart when newer event is queued");
+
+  // Once the Buddy becomes idle, restart fires once.
+  r.fetchAgent = async (id) => ({ agent: { ...r.agents.get(id), labels: { ...(r.agents.get(id)?.labels ?? {}) } } });
+  r.agents.set("rn-b-race", { ...r.agents.get("rn-b-race"), status: "idle", queued: false });
+  r.emit({ kind: "agent", agent: { ...r.agents.get("rn-b-race") } });
+  await tick(40);
+  assert.deepEqual(restarts, ["rn-b-race"], "restarts once Buddy is idle");
 });
 
 // L1: turn rotation stamp removed from vsAsked and constant deleted.
@@ -319,14 +437,4 @@ test("r7 H5: isAgentNotFoundError rejects 503 even with discovery-file not-found
   assert.equal(isAgentNotFoundError(new Error("agent rn-1 not found")), true);
   assert.equal(isAgentNotFoundError(new Error("unknown agent")), true);
   assert.equal(isAgentNotFoundError(new Error("agent not found")), true);
-});
-
-// L2: retired-notice filtering applies only to server rows, never agent rows.
-test("r6 L2: isRetiredLeadNudgeRow keeps agent rows quoting retired notice openings", () => {
-  const retiredText = "Wrap up: stop dispatching new blocks, let in-flight workers finish";
-  assert.equal(isRetiredLeadNudgeRow({ type: "input", senderId: "rn-worker1", text: retiredText }), false, "agent relay must NOT be dropped");
-  assert.equal(isRetiredLeadNudgeRow({ type: "input", senderId: "rn-worker1", serverPing: true, text: retiredText }), false, "agent senderId wins over serverPing");
-  assert.equal(isRetiredLeadNudgeRow({ type: "input", serverPing: true, text: retiredText }), true, "serverPing row MUST be dropped");
-  assert.equal(isRetiredLeadNudgeRow({ type: "input", owner: false, text: retiredText }), true, "owner:false server row MUST be dropped");
-  assert.equal(isRetiredLeadNudgeRow({ type: "input", origin: "bg-wake", text: retiredText }), false, "non-server origin must NOT be dropped");
 });
