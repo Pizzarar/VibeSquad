@@ -1008,3 +1008,133 @@ test("Bug894 M1: ACP config_option_update model switch updates activeModel for l
   runner.shutdown?.();
   await tick(20);
 });
+
+test("Bug894 M2: ACP unmeasured turn leaves ctxPrev baseline untouched for delta estimate and /compact before", async () => {
+  // Case 1: unmeasured turn followed by 126,000 usage_update (no PromptResponse.usage) must not compute outputTokens: 125999.
+  {
+    let promptTurn = 0;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-m2-delta",
+                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-delta", update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            } else if (promptTurn === 2) {
+              // Unmeasured turn: no usage_update, no PromptResponse.usage.
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            } else {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-delta", update: { sessionUpdate: "usage_update", used: 126_000, size: 200_000 } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "turn 1");
+    await tick(80);
+    assert.equal(runner.status(id).usage.contextTokens, 125_000);
+
+    const logCountBefore = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").filter((l) => JSON.parse(l).type === "usage").length;
+    runner.send(id, "turn 2");
+    await tick(80);
+    const logCountAfter = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").filter((l) => JSON.parse(l).type === "usage").length;
+    assert.equal(logCountAfter, logCountBefore, "unmeasured turn emits no usage event");
+    assert.equal(runner.status(id).usage.contextTokens, 125_000);
+
+    runner.send(id, "hi"); // promptTokens = ceil(2/4) = 1
+    await tick(80);
+    const st = runner.status(id);
+    assert.equal(st.usage.contextTokens, 126_000);
+    assert.equal(st.usage.outputTokens, 999, "delta from preserved 125k baseline, not 125999 from reset 0");
+    const usageEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "usage");
+    assert.equal(usageEvents.at(-1).estimated, true);
+    assert.equal(usageEvents.at(-1).outputTokens, 999);
+    runner.shutdown?.();
+    await tick(20);
+  }
+
+  // Case 2: unmeasured turn followed by /compact keeps before: 125000.
+  {
+    let promptTurn = 0;
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId: "acp-m2-compact",
+                models: { currentModelId: "custom/unlisted", availableModels: [{ modelId: "custom/unlisted" }] },
+              },
+            });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "usage_update", used: 125_000, size: 200_000 } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            } else if (promptTurn === 2) {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            } else {
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } } } });
+              child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m2-compact", update: { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } } } });
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const home = tmp();
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "opencode", model: "custom/unlisted", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "turn 1");
+    await tick(80);
+    runner.send(id, "turn 2");
+    await tick(80);
+    runner.send(id, "/compact");
+    await tick(80);
+
+    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const compacted = logEvents.find((e) => e.type === "compacted");
+    assert.ok(compacted, "compacted event emitted");
+    assert.equal(compacted.before, 125_000, "/compact before preserves last measured 125k across unmeasured turn");
+    runner.shutdown?.();
+    await tick(20);
+  }
+});

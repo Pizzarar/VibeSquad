@@ -1163,7 +1163,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               tok = { inputTokens: ctxStart + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
               estimated = true;
             }
-            ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
+            if (ctxNow > 0) ctxPrev = ctxNow;
+            else if (postCompact) ctxPrev = null;
             // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
             // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
             const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId), transcriptStart ?? 0);
