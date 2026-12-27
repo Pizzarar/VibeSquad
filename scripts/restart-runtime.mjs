@@ -1114,23 +1114,17 @@ export function takeRestartName(outDir, platform = process.platform, onError = n
     let settled = false;
     const done = (v) => { if (!settled) { settled = true; resolve(v); } };
     try {
-      const name = 'vs-restart-' + createHash('sha256').update(realpathSync(outDir)).digest('hex').slice(0, 32);
+      const key = platform === 'win32' ? realpathSync.native(outDir).toLowerCase() : realpathSync(outDir);
+      const name = 'vs-restart-' + createHash('sha256').update(key).digest('hex').slice(0, 32);
       const sockPath = platform === 'linux' ? '\0' + name : '\\\\.\\pipe\\' + name;
       const srv = net.createServer((sock) => sock.destroy());
-      srv.once('error', (e) => { if (e?.code === 'EADDRINUSE') return done('busy'); onError?.(e); done(null); });
+      srv.once('error', (e) => { onError?.(e); done('busy'); });
       srv.listen({ path: sockPath, exclusive: true }, () => { srv.removeAllListeners('error'); srv.on('error', () => {}); srv.unref(); done(srv); });
-    } catch (e) { onError?.(e); done(null); }
+    } catch (e) { onError?.(e); done('busy'); }
   });
 }
 const releaseRestartName = (srv) => srv ? new Promise((r) => { try { srv.close(() => r()); } catch { r(); } }) : Promise.resolve();
-function lockSnapshot(file, now) {
-  let raw;
-  try { raw = readFileSync(file, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') return { exists: false, holder: null, ageMs: Infinity }; throw e; }
-  let holder = null;
-  try { holder = JSON.parse(raw); } catch { /* empty or torn */ }
-  if (typeof holder?.at === 'number' && Number.isFinite(holder.at)) return { exists: true, holder, ageMs: now - holder.at };
-  try { return { exists: true, holder, ageMs: now - statSync(file).mtimeMs }; } catch (e) { if (e?.code === 'ENOENT') return { exists: false, holder: null, ageMs: Infinity }; throw e; }
-}
+const lockSnapshot = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 
 // ---- the run -------------------------------------------------------------------------------------------------------
 export async function restartRuntime(opts, deps = {}, env = process.env, log = (line) => console.log(line)) {
@@ -1214,6 +1208,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   // Idempotence: one restart at a time. A second run while the first is alive exits; a dead holder's lock is taken over.
   mkdirSync(outDir, { recursive: true });
   const lockFile = path.join(outDir, 'restart-runtime.lock');
+  const markerFile = path.join(configDir, 'server.restarting');
   const takeLock = () => {
     try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: d.now() }), { flag: 'wx' }); return true; } catch { return false; }
   };
@@ -1222,31 +1217,32 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   };
 
   const LOCK_STALE_MS = 45 * 60000;
-  const onNameError = (e) => step('restart mutex unavailable', { code: e?.code ?? null, error: e?.message ?? String(e) });
+  let lastCode = null;
+  const onNameError = (e) => { lastCode = e?.code ?? null; };
   const refuseBusy = (holder) => {
     const who = holder?.pid ? ` (pid ${holder.pid})` : '';
     step('abort', { reason: `another restart is running${who}` });
     emitGuardOutcome({ ok: false, reason: 'already-running', message: `vs restart: another restart is already running${who}` });
     result.errors.push('already running'); result.alreadyRunning = true; return result;
   };
-  let restartName = await takeRestartName(outDir, d.platform, onNameError);
-  if (restartName === 'busy') {
-    const waitStart = d.now(), deadline = waitStart + 2000;
-    while (restartName === 'busy' && d.now() < deadline) { await d.sleep(100); restartName = await takeRestartName(outDir, d.platform, onNameError); }
-    if (restartName === 'busy') {
-      const snap = lockSnapshot(lockFile, d.now());
-      if (snap.ageMs < LOCK_STALE_MS) return refuseBusy(snap.holder);
-      step('restart mutex busy without lock file', { waitedMs: d.now() - waitStart });
-    }
-  }
-  const busyNameless = restartName === 'busy', nameServer = restartName && restartName !== 'busy' ? restartName : null;
-  // Accepted: once a holder has hung for 45 min, contenders have only the base's file protection against each other.
+  const refuseName = (holder) => {
+    if (lastCode === 'EADDRINUSE') return refuseBusy(holder);
+    const suffix = lastCode ? ` (${lastCode})` : '';
+    step('restart mutex unavailable', { code: lastCode });
+    emitGuardOutcome({ ok: false, reason: 'lock-failed', message: `vs restart: could not take restart lock${suffix}` });
+    result.errors.push(`could not take restart lock${suffix}`); return result;
+  };
+  let name = await takeRestartName(outDir, d.platform, onNameError);
+  for (let i = 0; name === 'busy' && i < 20; i++) { await d.sleep(100); name = await takeRestartName(outDir, d.platform, onNameError); }
+  const staleOk = (h) => typeof h?.at === 'number' && Number.isFinite(h.at) && d.now() - h.at >= LOCK_STALE_MS;
+  if (name === 'busy') { const holder = lockSnapshot(lockFile); if (!staleOk(holder)) return refuseName(holder); }
+  const nameServer = name && name !== 'busy' ? name : null;
   let lockTaken = false;
   try {
     if (!takeLock()) {
-      const snap = busyNameless ? lockSnapshot(lockFile, d.now()) : { exists: false, holder: readJson(lockFile), ageMs: Infinity };
-      if (busyNameless && snap.exists && !snap.holder && snap.ageMs < LOCK_STALE_MS) return refuseBusy(null);
-      if (snap.holder && d.pidAlive(snap.holder.pid) && snap.holder.pid !== process.pid && d.now() - snap.holder.at < LOCK_STALE_MS) return refuseBusy(snap.holder);
+      const holder = name === 'busy' ? lockSnapshot(lockFile) : readJson(lockFile);
+      if (name === 'busy' && !staleOk(holder)) return refuseName(holder);
+      if (holder && d.pidAlive(holder.pid) && holder.pid !== process.pid && d.now() - holder.at < LOCK_STALE_MS) return refuseBusy(holder);
       rmSync(lockFile, { force: true });
       if (!takeLock()) { emitGuardOutcome({ ok: false, reason: 'lock-failed', message: 'vs restart: could not take restart lock' }); result.errors.push('could not take restart lock'); return result; }
     }
@@ -1255,7 +1251,6 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   // idea-653 / Calm Restarts S2: progress for vs restart status and the request loop (best effort: a write failure never fails the restart).
   const progress = (phase, extra = {}) => writeProgress(outDir, { pid: process.pid, startedAt: result.startedAt, ...(opts.requestId ? { requestId: opts.requestId } : {}), phase, at: new Date(d.now()).toISOString(), ...extra });
   let lastControl = null; // idea-673: the last control read (its nonce is the CLI's acknowledgement; kept on 'finished')
-  const markerFile = path.join(configDir, 'server.restarting');
   const touchMarker = () => {
     try { mkdirSync(configDir, { recursive: true }); if (existsSync(markerFile)) utimesSync(markerFile, new Date(), new Date()); else writeFileSync(markerFile, String(process.pid)); } catch (e) { result.errors.push(`marker: ${e.message}`); }
   };

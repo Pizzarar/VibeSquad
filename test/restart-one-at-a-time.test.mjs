@@ -4,7 +4,7 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -376,38 +376,7 @@ test("holder alive with lock `at` 44 minutes old is refused; 46 minutes old does
   }
 });
 
-test("listen fails with non-EADDRINUSE error: logs one step and runs base path", async () => {
-  const dirs = makeWorldDirs();
-  const { restartRuntime } = await import(SCRIPT_URL);
-  const origCreateServer = net.createServer;
-  let entered = 0;
-
-  net.createServer = () => {
-    const ee = new EventEmitter();
-    ee.listen = () => {
-      setImmediate(() => ee.emit("error", Object.assign(new Error("permission denied"), { code: "EACCES" })));
-      return ee;
-    };
-    ee.unref = () => ee;
-    ee.close = (cb) => cb?.();
-    return ee;
-  };
-  try {
-    const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
-    const r = await restartRuntime(
-      { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 },
-      { ...stubDeps({ onEnter: () => { entered += 1; } }), platform: "linux" },
-      env,
-      () => {}
-    );
-    assert.equal(r.alreadyRunning, undefined);
-    assert.equal(entered, 1, "base path ran");
-    assert.equal(r.steps.filter((s) => s.step === "restart mutex unavailable").length, 1, "logged one step");
-    assert.equal(r.steps.find((s) => s.step === "restart mutex unavailable").code, "EACCES");
-  } finally {
-    net.createServer = origCreateServer;
-  }
-});
+// Replaced in round 7 by R7 table case "bind error EACCES refuses with lock-failed and never touches lock file".
 
 test("in-process sequential runs: name is free after success, exception under lock, already-running, and lock-failed", { skip: skipWithoutOsName }, async () => {
   const { restartRuntime } = await import(SCRIPT_URL);
@@ -511,7 +480,7 @@ test("grandchild process started by holder does not keep the name after holder e
   }
 });
 
-test("hung holder keeps the name; 46-minute-old lock file is taken over; taker finishes and removes file; next run enters", { skip: skipWithoutOsName }, async () => {
+test("hung holder keeps the name; 46-minute-old lock file is taken over; taker finishes and removes file; next run with no lock file refuses", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
   const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
@@ -539,14 +508,13 @@ test("hung holder keeps the name; 46-minute-old lock file is taken over; taker f
     assert.equal(existsSync(dirs.lockFile), false, "taker removed lock file");
     assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s before snapshotting stale lock file");
 
-    // Hung holder still holds the OS name, and there is no lock file now.
+    // Hung holder still holds the OS name, and there is no lock file now -> must refuse (round 7 H2).
     sleepCalls = 0;
     const next = await restartRuntime(opts, deps, env, () => {});
-    assert.equal(next.alreadyRunning, undefined, "next run must enter after 2s busy-no-file wait");
-    assert.equal(entered, 2, "next run entered");
-    assert.equal(existsSync(dirs.lockFile), false, "next run removed lock file");
-    assert.equal(next.steps.filter((s) => s.step === "restart mutex busy without lock file").length, 1, "logged one step after 2s wait");
-    assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s using injected clock/sleep");
+    assert.equal(next.alreadyRunning, true, "next run with missing lock file must refuse");
+    assert.equal(entered, 1, "next run must not enter");
+    assert.equal(existsSync(dirs.lockFile), false, "next run must not create lock file");
+    assert.equal(sleepCalls, 20, "waited 20 x 100ms = 2s");
   } finally {
     await new Promise((r) => hungSrv.close(() => r()));
   }
@@ -621,77 +589,185 @@ test("H1: name busy, file exists at first and is removed right after; name freed
   }
 });
 
-test("H2: name held, empty lock file: fresh mtime refused; 24 h old mtime goes through", { skip: skipWithoutOsName }, async () => {
-  const dirs = makeWorldDirs();
+// Replaced in round 7 by R7 table cases:
+// - "busy + empty file with 24h old mtime refuses"
+// - "busy + missing file refuses"
+test("R7 lock table: missing, empty-old-mtime, unreadable, stale-46m, EACCES, busy-then-EACCES", async (t) => {
   const { restartRuntime } = await import(SCRIPT_URL);
-  const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
-  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
-  const srv = net.createServer((s) => s.destroy());
-  await new Promise((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen({ path: osSocketPath(dirs.outDir), exclusive: true }, resolve);
-  });
-  try {
-    let clock = Date.now();
-    let entered = 0;
-    const deps = stubDeps({
-      onEnter: () => { entered += 1; },
-      now: () => clock,
-      sleep: (ms) => { clock += ms; return Promise.resolve(); },
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+
+  const cases = [
+    { name: "busy + missing file refuses", setup: "missing", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20 } },
+    { name: "busy + empty file with 24h old mtime refuses", setup: "empty-old", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
+    { name: "busy + unreadable file refuses", setup: "unreadable", codes: ["EADDRINUSE"], expect: { reason: "already-running", entered: 0, sleeps: 20, preserveFile: true } },
+    { name: "busy + recorded holder 46 min old goes on", setup: "stale-46m", codes: ["EADDRINUSE"], expect: { enter: true, entered: 1, sleeps: 20 } },
+    { name: "bind error EACCES refuses with lock-failed and never touches the lock file", setup: "young", codes: ["EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 20, preserveFile: true } },
+    { name: "busy then EACCES refuses with lock-failed", setup: "missing", codes: ["EADDRINUSE", "EACCES"], expect: { reason: "lock-failed", codeInMsg: "EACCES", entered: 0, sleeps: 20 } },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.name, async () => {
+      const dirs = makeWorldDirs();
+      const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
+      const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
+      const origCreateServer = net.createServer;
+      const origReadFileSync = fs.default.readFileSync;
+      let clock = Date.now();
+      let entered = 0;
+      let sleeps = 0;
+      let attempt = 0;
+      let beforeContent = null;
+      let beforeMtime = null;
+
+      if (row.setup === "empty-old") {
+        writeFileSync(dirs.lockFile, "");
+        const oldTime = new Date(clock - 24 * 60 * 60 * 1000);
+        utimesSync(dirs.lockFile, oldTime, oldTime);
+        beforeContent = "";
+        beforeMtime = statSync(dirs.lockFile).mtimeMs;
+      } else if (row.setup === "unreadable") {
+        writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
+        beforeContent = origReadFileSync(dirs.lockFile, "utf8");
+        beforeMtime = statSync(dirs.lockFile).mtimeMs;
+        fs.default.readFileSync = function patchedRead(file, enc) {
+          if (String(file) === dirs.lockFile) {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return origReadFileSync.apply(this, arguments);
+        };
+        syncBuiltinESMExports();
+      } else if (row.setup === "stale-46m") {
+        writeFileSync(dirs.lockFile, JSON.stringify({ pid: 555555, at: clock - 46 * 60000 }));
+      } else if (row.setup === "young") {
+        beforeContent = JSON.stringify({ pid: 555555, at: clock });
+        writeFileSync(dirs.lockFile, beforeContent);
+        beforeMtime = statSync(dirs.lockFile).mtimeMs;
+      }
+
+      net.createServer = () => {
+        const ee = new EventEmitter();
+        ee.listen = () => {
+          const code = row.codes[Math.min(attempt, row.codes.length - 1)];
+          attempt += 1;
+          setImmediate(() => ee.emit("error", Object.assign(new Error(`err ${code}`), { code })));
+          return ee;
+        };
+        ee.unref = () => ee;
+        ee.close = (cb) => cb?.();
+        return ee;
+      };
+
+      const logs = [];
+      let r;
+      try {
+        r = await restartRuntime(
+          opts,
+          {
+            ...stubDeps({
+              onEnter: () => { entered += 1; },
+              now: () => clock,
+              sleep: (ms) => { clock += ms; sleeps += 1; return Promise.resolve(); },
+              pidAlive: (p) => p === 555555,
+            }),
+            platform: "linux",
+          },
+          env,
+          (line) => logs.push(line)
+        );
+      } finally {
+        net.createServer = origCreateServer;
+        fs.default.readFileSync = origReadFileSync;
+        syncBuiltinESMExports();
+      }
+
+      assert.equal(entered, row.expect.entered, "entered count");
+      assert.equal(sleeps, row.expect.sleeps, "sleep count");
+
+      if (row.expect.enter) {
+        assert.equal(r.alreadyRunning, undefined, "stale 46m holder must go on");
+        assert.equal(existsSync(dirs.lockFile), false, "lock file removed after run");
+      } else {
+        const guardLine = logs.find((l) => l.includes("restart-runtime guard: "));
+        assert.ok(guardLine, `expected guard outcome log; logs=${JSON.stringify(logs)}`);
+        assert.ok(guardLine.includes(`"reason":"${row.expect.reason}"`), `expected reason ${row.expect.reason} in ${guardLine}`);
+        if (row.expect.reason === "already-running") {
+          assert.equal(r.alreadyRunning, true);
+        } else {
+          assert.equal(r.alreadyRunning, undefined);
+          assert.equal(r.ok, false);
+        }
+        if (row.expect.codeInMsg) {
+          assert.ok(guardLine.includes(row.expect.codeInMsg), `expected ${row.expect.codeInMsg} in ${guardLine}`);
+        }
+        if (row.expect.preserveFile) {
+          assert.equal(existsSync(dirs.lockFile), true, "lock file must remain untouched");
+          assert.equal(readFileSync(dirs.lockFile, "utf8"), beforeContent, "lock file contents unchanged");
+          assert.equal(statSync(dirs.lockFile).mtimeMs, beforeMtime, "lock file mtime unchanged");
+        } else {
+          assert.equal(existsSync(dirs.lockFile), false, "missing lock file must not be created");
+        }
+      }
     });
-
-    // Fresh empty lock file -> refused, file untouched
-    writeFileSync(dirs.lockFile, "");
-    const fresh = await restartRuntime(opts, deps, env, () => {});
-    assert.equal(fresh.alreadyRunning, true, "fresh empty lock file must be refused");
-    assert.equal(entered, 0, "must not enter on fresh empty lock file");
-    assert.equal(existsSync(dirs.lockFile), true, "fresh empty lock file left untouched");
-
-    // 24 h old empty lock file -> goes through
-    const oldTime = new Date(clock - 24 * 60 * 60 * 1000);
-    utimesSync(dirs.lockFile, oldTime, oldTime);
-    const stale = await restartRuntime(opts, deps, env, () => {});
-    assert.equal(stale.alreadyRunning, undefined, "24 h old empty lock file must go through");
-    assert.equal(entered, 1, "entered after stale empty lock file");
-    assert.equal(existsSync(dirs.lockFile), false, "stale empty lock file removed after run");
-  } finally {
-    await new Promise((r) => srv.close(() => r()));
   }
 });
 
-test("nameless after missing file, and an empty young file appears before takeLock: refused, file untouched", { skip: skipWithoutOsName }, async () => {
+test("R7 H1: two Windows spellings give the same pipe name", async () => {
+  const { takeRestartName } = await import(SCRIPT_URL);
+  const fs = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origCreateServer = net.createServer;
+  const origRealpath = fs.default.realpathSync;
+  const origNative = origRealpath.native;
+  const heard = [];
+  let nativeCalls = 0;
+
+  const mapPath = (p) => (String(p).includes("upper") ? "C:\\VSData" : "C:\\vsdata");
+  const patchedRealpath = Object.assign(
+    (p) => mapPath(p),
+    { native: (p) => { nativeCalls += 1; return mapPath(p); } }
+  );
+  fs.default.realpathSync = patchedRealpath;
+  syncBuiltinESMExports();
+
+  net.createServer = () => {
+    const ee = new EventEmitter();
+    ee.listen = (o, cb) => {
+      heard.push(o.path);
+      setImmediate(() => cb?.());
+      return ee;
+    };
+    ee.unref = () => ee;
+    ee.close = (cb) => cb?.();
+    return ee;
+  };
+  try {
+    const s1 = await takeRestartName("C:\\upper-dir", "win32");
+    const s2 = await takeRestartName("C:\\lower-dir", "win32");
+    assert.ok(s1 && s1 !== "busy");
+    assert.ok(s2 && s2 !== "busy");
+    assert.equal(nativeCalls, 2, "win32 must use realpathSync.native");
+    const expected = "\\\\.\\pipe\\vs-restart-" + createHash("sha256").update("c:\\vsdata").digest("hex").slice(0, 32);
+    assert.equal(heard[0], expected);
+    assert.equal(heard[1], expected);
+    assert.equal(heard[0], heard[1], "two Windows spellings must produce the same pipe name");
+  } finally {
+    net.createServer = origCreateServer;
+    origRealpath.native = origNative;
+    fs.default.realpathSync = origRealpath;
+    syncBuiltinESMExports();
+  }
+});
+
+test("R7 M2: a non-string configDir throws before taking the OS name and leaves the name free", { skip: skipWithoutOsName }, async () => {
   const dirs = makeWorldDirs();
   const { restartRuntime } = await import(SCRIPT_URL);
   const env = { ...process.env, VIBESQUAD_HOME: dirs.outDir, VIBESQUAD_SYSTEMD_UNIT: "off" };
-  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: dirs.configDir, wait: false, resume: false, port: 49999 };
-  const srv = net.createServer((s) => s.destroy());
-  await new Promise((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen({ path: osSocketPath(dirs.outDir), exclusive: true }, resolve);
-  });
-  try {
-    let clock = Date.now();
-    let entered = 0;
-    let injected = false;
-    const deps = stubDeps({
-      onEnter: () => { entered += 1; },
-      now: () => clock,
-      sleep: (ms) => { clock += ms; return Promise.resolve(); },
-    });
-    const r = await restartRuntime(opts, deps, env, (line) => {
-      if (!injected && line.includes("restart mutex busy without lock file")) {
-        injected = true;
-        writeFileSync(dirs.lockFile, "");
-      }
-    });
-    assert.equal(injected, true, "injected empty young lock file right before takeLock");
-    assert.equal(r.alreadyRunning, true, "must refuse when empty young file appears before takeLock");
-    assert.equal(entered, 0, "must not enter");
-    assert.equal(existsSync(dirs.lockFile), true, "empty young lock file must stay untouched");
-    assert.equal(readFileSync(dirs.lockFile, "utf8"), "", "empty young lock file contents untouched");
-  } finally {
-    await new Promise((r) => srv.close(() => r()));
-  }
+  const opts = { home: dirs.home, outDir: dirs.outDir, configDir: 123, wait: false, resume: false, port: 49999 };
+
+  await assert.rejects(() => restartRuntime(opts, stubDeps(), env, () => {}), TypeError);
+  assert.equal((await tryBindSocket(dirs.outDir)).ok, true, "OS name must remain free when configDir is non-string");
+  assert.equal(existsSync(dirs.lockFile), false, "lock file must not be created when configDir is non-string");
 });
 
 test("M1: cleanup throws (directory at marker path): rejects as on base and name can be taken again at once in same process", { skip: skipWithoutOsName }, async () => {
