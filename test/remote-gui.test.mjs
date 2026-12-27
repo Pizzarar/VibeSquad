@@ -273,21 +273,29 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.names(), ["query", "setup", "unstage"]);
   });
 
-  test("idea-4050: success, preflight-fail and server-refusal paths emit metrics with only host, mode and outcome", async () => {
+  test("idea-4050: success, preflight-fail, session-unavailable and server-refusal paths emit metrics with only host, mode and outcome", async () => {
     const urlArg = "https://example.com/launch?token=querysecret999&sig=abc";
     const emojiArg = "C:\\tmp\\📷 shots\\a.png";
+    const forbidden = /exit=|secs=|viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/;
 
     const hOk = harness();
     assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hOk.deps), 0);
     assert.equal(hOk.metrics.length, 1);
     assert.equal(hOk.metrics[0], "remote: host=winbox mode=gui outcome=ok");
-    assert.doesNotMatch(hOk.metrics[0], /exit=|secs=|viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
+    assert.doesNotMatch(hOk.metrics[0], forbidden);
 
-    const hPreflight = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
-    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hPreflight.deps), EXIT_GUI_NO_SESSION);
+    const hPreflight = harness({ wrapperPath: path.join(tmpRoot, "does-not-exist-metric-wrapper.ps1") });
+    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hPreflight.deps), 1);
     assert.equal(hPreflight.metrics.length, 1);
     assert.equal(hPreflight.metrics[0], "remote: host=winbox mode=gui outcome=preflight-failed");
-    assert.doesNotMatch(hPreflight.metrics[0], /exit=|secs=|viewer|arg|querysecret999|example\.com|café|📷|Program Files|cmd=|agent=/);
+    assert.doesNotMatch(hPreflight.metrics[0], forbidden);
+
+    const hSession = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
+    assert.equal(await runRemote(gui("--", "C:\\Program Files\\Viewer\\viewer.exe", urlArg, "café.txt", emojiArg), hSession.deps), EXIT_GUI_NO_SESSION);
+    assert.equal(hSession.metrics.length, 1);
+    assert.equal(hSession.metrics[0], "remote: host=winbox mode=gui outcome=session-unavailable");
+    assert.doesNotMatch(hSession.metrics[0], forbidden);
+    assert.notEqual(hPreflight.metrics[0], hSession.metrics[0]);
 
     const h400 = harness({ requestError: Object.assign(new Error("400: bad argv"), { status: 400 }) });
     assert.equal(await runRemote(gui("--", "C:\\Tools\\app.exe", urlArg), h400.deps), EXIT_GUI_NOT_APPROVED);
@@ -320,6 +328,7 @@ describe("remote --gui flow", () => {
     const h = harness({ answers: { query: (n) => ({ stdout: n === 1 ? QUERY_ACTIVE : "VSGUI_USER winuser\n winuser   2  Disc  none x\n" }) } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
     assert.deepEqual(h.names(), ["query", "setup", "query", "unstage"]);
+    assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=session-unavailable"]);
   });
 
   test("consume refused (409 binding/expiry): exit 77, nothing launched, staged folder removed", async () => {

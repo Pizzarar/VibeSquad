@@ -531,7 +531,7 @@ export async function runRemoteGui(
     // 1b. the owner must be at the desktop before staging or posting a card.
     let sess = await checkSession();
     if (!sess.ok) {
-      state.outcome = "preflight-failed";
+      state.outcome = "session-unavailable";
       say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
       return EXIT_GUI_NO_SESSION;
     }
@@ -632,7 +632,7 @@ export async function runRemoteGui(
       if (state.aborted) return 130;
       sess = await checkSession();
       if (!sess.ok) {
-        state.outcome = "preflight-failed";
+        state.outcome = "session-unavailable";
         say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
         return EXIT_GUI_NO_SESSION;
       }
