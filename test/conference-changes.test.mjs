@@ -6393,3 +6393,177 @@ test("Conf128 L1 (idea-4001): A->B->A mutation while write is queued aborts insi
     }
   }
 });
+
+test("Conf130 M1: 11,707-char History body + short ### Refueling fits in full and validates quote", () => {
+  const refuelingFact = "Fuel swaps every day.";
+  const historyBody = ("### History\n" + "Old turbine log entry. ").padEnd(11_707, "x");
+  assert.equal(historyBody.length, 11_707);
+
+  const slate = [
+    "## Existing material",
+    "",
+    historyBody,
+    "",
+    "### Refueling",
+    refuelingFact,
+  ].join("\n");
+
+  const room = { title: "Conf130 M1", lineup, slate, docs: [], rounds: [] };
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must include trailing ### Refueling in full");
+  assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), "baselineCorpus must include trailing ### Refueling");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Refueling cadence",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: "Switch to automated daily swaps.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact, "trailing short subsection fitting in full must not be dropped");
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf130 M2: 100-subsection attachment with 120-char filename deduplicates label and validates refueling fact", () => {
+  const longName = `${"a".repeat(117)}.md`;
+  assert.equal(longName.length, 120);
+  const refuelingFact = "Fuel swaps every day.";
+
+  const docLines = ["## Existing material"];
+  for (let i = 1; i <= 99; i++) {
+    docLines.push("", `### Section ${i}`, `Note ${i} describes depot wiring.`);
+  }
+  docLines.push("", "### Refueling", refuelingFact);
+
+  const room = {
+    title: "Conf130 M2",
+    lineup,
+    slate: "",
+    docs: [{ name: longName, text: docLines.join("\n") }],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(
+    packetWithBaseline.packetText.length < 5500,
+    `deduplicated doc header packet should stay compact, got ${packetWithBaseline.packetText.length}`,
+  );
+
+  const label = `[Doc baseline: ${longName}]`;
+  const labelOccurrences = packetWithBaseline.packetText.split(label).length - 1;
+  assert.equal(labelOccurrences, 1, `source label must appear once, found ${labelOccurrences}`);
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must retain trailing refueling fact");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Refueling cadence",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: "Automate depot refueling.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact);
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf130 M3: 10 long baseline sections + 1 proposal preserves proposal and baseline facts without starving non-priority sections", () => {
+  const proposalLine = "Install automated solar battery swap bays at the north depot.";
+  const refuelingFact = "Fuel swaps every day.";
+  const replyLine = "REPLY_MARKER: Sol agrees battery swaps reduce night shifts.";
+  const slateParts = ["## Existing material"];
+  for (let i = 1; i <= 9; i++) {
+    slateParts.push(
+      "",
+      `### Baseline section ${i}`,
+      `Baseline_${i}_start: ` + `Detailed existing camp logistics entry for sector ${i}. `.repeat(32),
+    );
+  }
+  slateParts.push(
+    "",
+    "### Refueling",
+    refuelingFact,
+    "",
+    "## Proposals",
+    `- ${proposalLine}`,
+  );
+
+  const room = {
+    title: "Conf130 M3",
+    lineup,
+    slate: slateParts.join("\n"),
+    docs: [],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(proposalLine), "Slate proposal must never be starved out by baseline sections");
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "### Refueling baseline subsection must be preserved");
+  for (let i = 1; i <= 9; i++) {
+    assert.ok(packetWithBaseline.packetText.includes(`Baseline_${i}_start:`), `baseline section ${i} must keep budgeted room`);
+  }
+  const slateLabelCount = packetWithBaseline.packetText.split("[Slate baseline]").length - 1;
+  assert.equal(slateLabelCount, 1, "consecutive Slate baseline subsections should share one [Slate baseline] label");
+  assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalLine), "proposal must never enter baselineCorpus");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Daily refueling",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: proposalLine,
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Depot",
+        title: "Proposal cannot ground Today",
+        today: proposalLine,
+        todayQuote: proposalLine,
+        change: "Reject proposal spoof.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact);
+  assert.equal(parsed.cards[1].today, "Not stated");
+
+  // Also ensure round replies are not starved when 10 long baseline sections + proposal are present.
+  const roomWithReply = {
+    ...room,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: replyLine }],
+    }],
+  };
+  const packetWithReply = buildChangesPacketWithBaseline(roomWithReply);
+  assert.ok(packetWithReply.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(packetWithReply.packetText.includes(proposalLine), "proposal must be preserved with replies present");
+  assert.ok(packetWithReply.packetText.includes(replyLine), "round reply must be preserved with 10 long baseline sections");
+  assert.ok(packetWithReply.packetText.includes(refuelingFact), "### Refueling must be preserved with replies present");
+});

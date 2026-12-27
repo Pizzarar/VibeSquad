@@ -1543,65 +1543,6 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
     ...splitFn(d.text),
   }));
 
-  // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
-  const priorityPieces = [];
-  for (const sec of slateSplit.priority) {
-    priorityPieces.push({ label: "[Slate baseline]", text: sec });
-  }
-  for (const d of docSplits) {
-    for (const sec of d.priority) {
-      priorityPieces.push({ label: `[Doc baseline: ${d.name}]`, text: sec });
-    }
-  }
-  if (priorityPieces.length && remaining > 80) {
-    const header = "Baseline context (existing state — ground 'today' here):\n";
-    const availForPriority = Math.max(0, remaining - 2 - header.length);
-    const kept = [];
-    const keptBodies = [];
-    let usedInPriority = 0;
-    if (useLegacyPriorityBudget) {
-      const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
-      for (const piece of priorityPieces) {
-        const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
-        if (pieceAvail < 60) break;
-        const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
-        if (!body) continue;
-        const entry = `${piece.label}\n${body}`;
-        kept.push(entry);
-        keptBodies.push(body);
-        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
-      }
-    } else {
-      const overheads = priorityPieces.map((p, i) => p.label.length + 1 + (i ? 2 : 0));
-      const overheadSum = overheads.reduce((sum, n) => sum + n, 0);
-      const maxPerPriority = Math.min(2400, Math.floor(Math.max(0, availForPriority - overheadSum) / priorityPieces.length));
-      const reserves = priorityPieces.map(p => Math.min(p.text.length, maxPerPriority));
-      const suffixReserve = new Array(priorityPieces.length).fill(0);
-      for (let i = priorityPieces.length - 2; i >= 0; i--) {
-        suffixReserve[i] = suffixReserve[i + 1] + reserves[i + 1] + overheads[i + 1];
-      }
-      for (let i = 0; i < priorityPieces.length; i++) {
-        const piece = priorityPieces[i];
-        const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
-        if (pieceAvail < 60) break;
-        const pieceBudget = Math.max(0, pieceAvail - suffixReserve[i]);
-        const targetLimit = piece.text.length <= pieceBudget
-          ? piece.text.length
-          : Math.min(maxPerPriority, pieceAvail);
-        const body = clipForPrompt(piece.text, Math.min(piece.text.length, targetLimit), true);
-        if (!body) continue;
-        const entry = `${piece.label}\n${body}`;
-        kept.push(entry);
-        keptBodies.push(body);
-        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
-      }
-    }
-    if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
-      priorityBaselineParts.push(...keptBodies);
-    }
-  }
-
-  // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
   const slateRest = slateSplit.rest;
   const docRests = docSplits.filter(d => d.rest);
   const slateHeader = "Slate:\n";
@@ -1619,6 +1560,117 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
     const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length, 0) + headerLen + perOverhead;
     sections.push({ key: "replies", cap: 2600, headerLen, rawLen: rawRepliesLen });
   }
+
+  // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
+  const priorityPieces = [];
+  for (const sec of slateSplit.priority) {
+    priorityPieces.push({ sourceKey: "slate", label: "[Slate baseline]", text: sec });
+  }
+  for (let di = 0; di < docSplits.length; di++) {
+    const d = docSplits[di];
+    for (const sec of d.priority) {
+      priorityPieces.push({ sourceKey: `doc:${di}`, label: `[Doc baseline: ${d.name}]`, text: sec });
+    }
+  }
+  if (priorityPieces.length && remaining > 80) {
+    const header = "Baseline context (existing state — ground 'today' here):\n";
+    const maxAvailForPriority = Math.max(0, remaining - 2 - header.length);
+    const kept = [];
+    const keptBodies = [];
+    let usedInPriority = 0;
+    if (useLegacyPriorityBudget) {
+      const maxPerPriority = Math.min(2400, Math.floor(maxAvailForPriority / priorityPieces.length));
+      for (const piece of priorityPieces) {
+        const pieceAvail = maxAvailForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
+        if (pieceAvail < 60) break;
+        const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
+        if (!body) continue;
+        const entry = `${piece.label}\n${body}`;
+        kept.push(entry);
+        keptBodies.push(body);
+        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+      }
+    } else {
+      // M2: deduplicate source label headers across consecutive pieces from the same source.
+      const overheads = priorityPieces.map((p, i) => {
+        const sameSource = i > 0 && p.sourceKey === priorityPieces[i - 1].sourceKey;
+        if (sameSource) return 2; // "\n\n" between subsections in the same source group
+        return (i > 0 ? 2 : 0) + p.label.length + 1;
+      });
+      const overheadSum = overheads.reduce((sum, n) => sum + n, 0);
+      const rawPriorityTotalLen = overheadSum + priorityPieces.reduce((sum, p) => sum + p.text.length, 0);
+
+      // M3: reserve packet budget for non-priority sections (proposals/remaining Slate, docs, replies)
+      // before allocating the priority-baseline pool, while preserving up to 2400 chars for baseline when needed.
+      const nonPriorityReserve = sections.reduce((sum, s) => sum + Math.min(s.rawLen, s.cap) + 2, 0);
+      const priorityFloor = Math.min(rawPriorityTotalLen, 2400);
+      const effectiveReserve = Math.min(nonPriorityReserve, Math.max(0, maxAvailForPriority - priorityFloor));
+      const availForPriority = Math.max(0, maxAvailForPriority - effectiveReserve);
+
+      // Allocate priority bodies fairly (max-min water-filling) so short subsections fit in full.
+      const bodyAvail = availForPriority - overheadSum;
+      const alloc = new Array(priorityPieces.length).fill(0);
+      if (bodyAvail >= 0) {
+        const order = priorityPieces.map((p, i) => ({ i, len: p.text.length }))
+          .sort((a, b) => a.len - b.len || a.i - b.i);
+        let remBody = bodyAvail;
+        let remCount = order.length;
+        for (const item of order) {
+          const share = Math.floor(remBody / remCount);
+          const take = Math.min(item.len, share);
+          alloc[item.i] = take;
+          remBody -= take;
+          remCount -= 1;
+        }
+      }
+      const suffixReserve = new Array(priorityPieces.length).fill(0);
+      for (let i = priorityPieces.length - 2; i >= 0; i--) {
+        suffixReserve[i] = suffixReserve[i + 1] + alloc[i + 1] + overheads[i + 1];
+      }
+
+      const maxPerPriorityFallback = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
+      let lastEmittedSource = null;
+      for (let i = 0; i < priorityPieces.length; i++) {
+        const piece = priorityPieces[i];
+        const sameSource = lastEmittedSource === piece.sourceKey;
+        const sep = kept.length ? 2 : 0;
+        const pieceOverhead = sameSource ? 2 : sep + piece.label.length + 1;
+        const pieceAvail = availForPriority - usedInPriority - pieceOverhead;
+        if (pieceAvail <= 0) {
+          if (bodyAvail >= 0) continue;
+          break;
+        }
+        let targetLimit;
+        if (bodyAvail >= 0) {
+          const pieceBudget = Math.max(0, pieceAvail - suffixReserve[i]);
+          targetLimit = Math.min(piece.text.length, Math.max(alloc[i], pieceBudget), pieceAvail);
+        } else {
+          targetLimit = piece.text.length <= pieceAvail
+            ? piece.text.length
+            : Math.min(piece.text.length, maxPerPriorityFallback, pieceAvail);
+        }
+        // M1: Never drop a subsection when it fits in full; only skip unusable truncated stubs.
+        if (piece.text.length > targetLimit && targetLimit < 60) continue;
+        const body = clipForPrompt(piece.text, targetLimit, true);
+        if (!body) continue;
+        if (sameSource) {
+          kept[kept.length - 1] += `\n\n${body}`;
+          usedInPriority += 2 + body.length;
+        } else {
+          const entry = `${piece.label}\n${body}`;
+          kept.push(entry);
+          usedInPriority += sep + entry.length;
+          lastEmittedSource = piece.sourceKey;
+        }
+        keptBodies.push(body);
+      }
+    }
+    if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
+      priorityBaselineParts.push(...keptBodies);
+    }
+  }
+
+  // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
 
   const sepBudget = sections.length * 2;
   const usable = Math.max(0, remaining - sepBudget);
