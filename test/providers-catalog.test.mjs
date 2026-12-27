@@ -3623,9 +3623,9 @@ test('usa-38: successor first-turn + predecessor wrap-up costs fold into handoff
     { ts: T0, type: 'created', provider: 'claude', model: 'm', meta: { lane: 'usage', role: 'lead' } },
     { ts: T0 + 1, type: 'input', text: 'work' },
     { ts: T0 + 2, type: 'turn_done', costUsd: 1.0 },
-    { ts: T0 + 3, type: 'input', text: 'Wrap up: stop dispatching new blocks, let in-flight workers finish' },
+    { ts: T0 + 3, type: 'input', serverPing: true, text: 'Wrap up: stop dispatching new blocks, let in-flight workers finish' },
     { ts: T0 + 4, type: 'turn_done', costUsd: 1.3 },
-    { ts: T0 + 5, type: 'input', text: 'Wrap up: stop dispatching new blocks, run vs handoff' },
+    { ts: T0 + 5, type: 'input', serverPing: true, text: 'Wrap up: stop dispatching new blocks, run vs handoff' },
     { ts: T0 + 6, type: 'turn_done', costUsd: 1.8 },
   ]);
   writeAgent(home, 'rn-succ1', [
@@ -3778,7 +3778,7 @@ test('usa-38: WRITE_HANDOFF_PROMPT ("Write handoff now: ...") also counts as a p
     { ts: T0, type: 'created', provider: 'claude', model: 'm', meta: { lane: 'usage', role: 'lead' } },
     { ts: T0 + 1, type: 'input', text: 'work' },
     { ts: T0 + 2, type: 'turn_done', costUsd: 1.0 },
-    { ts: T0 + 3, type: 'input', text: 'Write handoff now: run vs handoff --judgment-file f and finish your turn' },
+    { ts: T0 + 3, type: 'input', serverPing: true, text: 'Write handoff now: run vs handoff --judgment-file f and finish your turn' },
     { ts: T0 + 4, type: 'turn_done', costUsd: 1.2 },
   ]);
   const cp = getUsage({ home, git: noGit }).compaction;
