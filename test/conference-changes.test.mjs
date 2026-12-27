@@ -6858,12 +6858,13 @@ test("Conf137 M1: cut headings always carry …(cut) marker in ATX and Setext fo
         const nl = part.lastIndexOf("\nMax dose");
         assert.ok(nl > 0, `${format}/${count}: expected heading + Max dose body, got ${JSON.stringify(part)}`);
         const emittedHeading = part.slice(0, nl);
-        if (emittedHeading.endsWith(CUT)) {
+        const coreHeading = emittedHeading.replace(/\n(?:---|===)$/, "");
+        if (coreHeading.endsWith(CUT)) {
           assert.ok(
             emittedHeading.length >= 39,
             `${format}/${count}: clipped heading shorter than 40-char budget: ${JSON.stringify(emittedHeading)}`,
           );
-          const prefix = emittedHeading.slice(0, -CUT.length);
+          const prefix = coreHeading.slice(0, -CUT.length);
           assert.ok(
             headings.some(h => h.startsWith(prefix)),
             `${format}/${count}: clipped heading prefix not from source: ${JSON.stringify(emittedHeading)}`,
@@ -6910,15 +6911,16 @@ test("Conf137 M1: cut headings always carry …(cut) marker in ATX and Setext fo
             const src = sources[Number(idxStr)];
             assert.ok(src, `unknown source index ${idxStr}`);
             if (emittedHeading !== src.heading) {
+              const coreHeading = emittedHeading.replace(/\n(?:---|===)$/, "");
               assert.ok(
-                emittedHeading.endsWith(CUT),
+                coreHeading.endsWith(CUT),
                 `${format}/${count}/${hPad}/${bodyLen}: unmarked heading cut ${JSON.stringify(emittedHeading)} of ${JSON.stringify(src.heading)}`,
               );
               assert.ok(
                 emittedHeading.length >= 39,
                 `${format}/${count}/${hPad}/${bodyLen}: clipped heading below 40-char budget: ${emittedHeading.length}`,
               );
-              assert.ok(src.heading.startsWith(emittedHeading.slice(0, -CUT.length)));
+              assert.ok(src.heading.startsWith(coreHeading.slice(0, -CUT.length)));
             }
             if (emittedBody !== src.body) {
               assert.ok(
@@ -7685,8 +7687,10 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
                   assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
                   if (ancBody !== fullBody && ancBody !== "…(cut)") {
                     const closedMatch = /^(.*) …\(cut\)(?:\n(`{3,}|~{3,}))?$/s.exec(ancBody);
-                    assert.ok(closedMatch, `${tag}: ancestor ${ancId} fenced body must end with cut marker (plus optional closing fence), got ${JSON.stringify(ancBody.slice(-30))}`);
-                    assert.ok(fullBody.startsWith(closedMatch[1]), `${tag}: ancestor ${ancId} fenced body must match prefix`);
+                    const beforeFenceMatch = /^(.*)\n…\(cut\)$/s.exec(ancBody);
+                    const m = closedMatch || beforeFenceMatch;
+                    assert.ok(m, `${tag}: ancestor ${ancId} fenced body must end with cut marker (plus optional closing fence), got ${JSON.stringify(ancBody.slice(-30))}`);
+                    assert.ok(fullBody.startsWith(m[1]), `${tag}: ancestor ${ancId} fenced body must match prefix`);
                   }
                 } else if (parentBodyLen <= 160) {
                   assert.equal(ancBody, fullBody, `${tag}: ancestor ${ancId} body <=160 must be whole`);
@@ -7699,6 +7703,289 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
               }
               lastPos = ancIdx;
             }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("Conf149 M1: when re-clipped fence plus closing line does not fit, lines before the first clip's open fence and warning stay", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const rootHeading = "## Existing material";
+  const pumpHeading = "### Archived pump";
+  const warning = "The archived pump is retired. Never operate it.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 6 mL.";
+  const dosingPiece = `${dosingHeading}\n${dosingQuote}`;
+  const label = "[Slate baseline]\n";
+  // Baseline budget is capped at priorityFloor = 2400 when non-priority sections are large.
+  // root (no body) + dosing (whole) + pump (all remaining space) + 2 separators of "\n\n".
+  const pumpShare = 2400 - label.length - rootHeading.length - 2 - dosingPiece.length - 2;
+  const bodyBudget = pumpShare - pumpHeading.length - 1;
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+  const longLog = "Archived reading.\n".repeat(40);
+
+  let sawFallback = false;
+  for (const between of ["\n", "\nLog follows.\n"]) {
+    // Vary the length inside the closed 5-backtick example so the cut point sweeps 1 char at a time
+    // across the closing line of the 5-backtick fence and the opening line of the 3-backtick fence.
+    const fixedPrefix = `${warning}\n\`\`\`\`\`markdown\n`;
+    const closeAndOpen = `\n\`\`\`\`\`${between}\`\`\`text\n`;
+    const target = bodyBudget - 8;
+    const minPad = Math.max(0, target - fixedPrefix.length - closeAndOpen.length - 6);
+    const maxPad = Math.max(minPad, target - fixedPrefix.length + 2);
+    for (let pad = minPad; pad <= maxPad; pad++) {
+      const exampleBody = "x".repeat(pad);
+      const pumpBody = `${fixedPrefix}${exampleBody}${closeAndOpen}${longLog}\`\`\``;
+      assert.ok(pumpBody.length > bodyBudget, `pad=${pad}: pump body must exceed bodyBudget`);
+      const firstClip = pumpBody.slice(0, bodyBudget - 8) + " …(cut)";
+      const firstClipHadWarning = firstClip.includes(warning);
+      const room = {
+        title: "Pump Sweep",
+        lineup: [seat],
+        slate: [rootHeading, `${pumpHeading}\n${pumpBody}`, dosingPiece].join("\n\n") + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      };
+      const out = buildChangesPacketWithBaseline(room);
+      const tag = `between=${JSON.stringify(between)} pad=${pad}`;
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+      const corpus = out.baselineCorpus;
+      const dIdx = corpus.indexOf(dosingHeading);
+      if (dIdx === -1) continue;
+      assert.ok(corpus.includes(dosingQuote), `${tag}: Dosing quote must stay with Dosing heading`);
+      const pIdx = corpus.indexOf(pumpHeading);
+      assert.ok(pIdx >= 0 && pIdx < dIdx, `${tag}: Archived pump heading must precede Dosing`);
+      const pumpPart = corpus.slice(pIdx, dIdx).trimEnd();
+      assert.ok(pumpPart.length <= pumpShare, `${tag}: len=${pumpPart.length} > share=${pumpShare}`);
+      assert.equal(hasOpenFence(pumpPart), false, `${tag}: open fence left before Dosing: ${JSON.stringify(pumpPart.slice(-60))}`);
+      if (firstClipHadWarning) {
+        assert.ok(pumpPart.includes(warning), `${tag}: warning erased from kept Archived pump: ${JSON.stringify(pumpPart)}`);
+      }
+      if (pumpPart.endsWith("\n…(cut)")) sawFallback = true;
+    }
+  }
+  assert.ok(sawFallback, "sweep must actually exercise the before-fence fallback");
+});
+
+test("Conf149 M2: shortened Setext (=== and ---) headings still parse as headings of the same level", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  // Black-box heading level check using the module's own splitter via buildChangesPacketWithBaseline.
+  const parseLevelViaModule = (part) => {
+    const underL1 = buildChangesPacketWithBaseline({
+      title: "Probe1",
+      lineup: [seat],
+      slate: `# Proposals\n\n${part}`,
+      docs: [],
+      rounds: [],
+    });
+    const underL2 = buildChangesPacketWithBaseline({
+      title: "Probe2",
+      lineup: [seat],
+      slate: `## Proposals\n\n${part}`,
+      docs: [],
+      rounds: [],
+    });
+    const firstLine = part.split("\n")[0];
+    if (underL1.baselineCorpus.includes(firstLine)) return 1;
+    if (underL2.baselineCorpus.includes(firstLine)) return 2;
+    return 0;
+  };
+
+  // Put 20 level-2 (---) subsections before 20 level-1 (===) subsections so none has children
+  // and all 40 headings are eligible to be clipped under a tight baseline budget.
+  const subsections = [];
+  const expectedLevel = new Map();
+  for (let i = 0; i < 20; i++) {
+    const prefix = `Baseline L2 Sub ${String(i).padStart(2, "0")}`;
+    const title = `${prefix} with a deliberately long descriptive heading title about pump valves and pressure limits`;
+    const body = `Details for L2 subsection ${i}. `.repeat(6).trimEnd();
+    subsections.push(`${title}\n${"-".repeat(title.length)}\n${body}`);
+    expectedLevel.set(prefix, 2);
+  }
+  for (let i = 0; i < 20; i++) {
+    const prefix = `Baseline L1 Sub ${String(i).padStart(2, "0")}`;
+    const title = `${prefix} with a deliberately long descriptive heading title about archive boilers and safety checks`;
+    const body = `Details for L1 subsection ${i}. `.repeat(6).trimEnd();
+    subsections.push(`${title}\n${"=".repeat(title.length)}\n${body}`);
+    expectedLevel.set(prefix, 1);
+  }
+
+  const out = buildChangesPacketWithBaseline({
+    title: "Setext 40",
+    lineup: [seat],
+    slate: subsections.join("\n\n") + proposals,
+    docs: fillerDocs,
+    rounds: fillerReplies,
+  });
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const slateParts = out.baselineParts.filter(p => p.startsWith("Baseline L"));
+  assert.ok(slateParts.length > 0, "expected kept baseline subsections");
+  let sawClippedSetext = false;
+  for (const part of slateParts) {
+    const m = /^(Baseline L([12]) Sub \d{2})/.exec(part);
+    assert.ok(m, `unexpected baseline part: ${JSON.stringify(part.slice(0, 80))}`);
+    const wantLevel = expectedLevel.get(m[1]);
+    const gotLevel = parseLevelViaModule(part);
+    assert.equal(gotLevel, wantLevel, `${m[1]} lost heading level: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part)}`);
+    if (part.includes("…(cut)")) sawClippedSetext = true;
+  }
+  assert.ok(sawClippedSetext, "expected at least one clipped Setext heading in the 40-subsection Slate");
+
+  // Sweep varying title lengths, underline lengths, and body lengths across tight shares
+  // (including cases where a long underline alone forces clipping, and both === and ---).
+  for (const [mark, wantLevel] of [["=", 1], ["-", 2]]) {
+    for (const titleLen of [20, 35, 45, 70, 120]) {
+      for (const underlineLen of [3, 10, 40, 80]) {
+        const prefix = `Baseline ${wantLevel}x`;
+        const title = `${prefix} ${"T".repeat(Math.max(0, titleLen - prefix.length - 1))}`;
+        const body = "Detail. ".repeat(350);
+        const h = `${title}\n${mark.repeat(underlineLen)}`;
+        const res = buildChangesPacketWithBaseline({
+          title: "SetextSweep",
+          lineup: [seat],
+          slate: `${h}\n${body}` + proposals,
+          docs: fillerDocs,
+          rounds: fillerReplies,
+        });
+        assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+        const part = res.baselineParts[0];
+        assert.ok(part, `missing part for mark=${mark} t=${titleLen} u=${underlineLen}`);
+        assert.ok(part.length <= 2400, `part exceeded 2400`);
+        const gotLevel = parseLevelViaModule(part);
+        assert.equal(gotLevel, wantLevel, `mark=${mark} t=${titleLen} u=${underlineLen}: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part.slice(0, 100))}`);
+      }
+    }
+  }
+
+  // Also test clipped Setext headings when body fits but heading is squeezed by a tight total share
+  // (20+ siblings sharing 2400 chars).
+  for (const count of [18, 22, 26, 30, 34]) {
+    const tightSubs = Array.from({ length: count }, (_, i) => {
+      const mark = i < Math.floor(count / 2) ? "-" : "=";
+      const prefix = `Baseline T${mark === "=" ? 1 : 2} #${String(i).padStart(2, "0")}`;
+      const title = `${prefix} ${"H".repeat(60)}`;
+      return `${title}\n${mark.repeat(3)}\nBody ${i}.`;
+    });
+    const res = buildChangesPacketWithBaseline({
+      title: "SetextTight",
+      lineup: [seat],
+      slate: tightSubs.join("\n\n") + proposals,
+      docs: fillerDocs,
+      rounds: fillerReplies,
+    });
+    assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+    const tightParts = res.baselineParts.filter(p => p.startsWith("Baseline T"));
+    assert.ok(tightParts.length > 0);
+    for (const part of tightParts) {
+      const m = /^Baseline T([12]) #\d{2}/.exec(part);
+      assert.ok(m, `count=${count}: unexpected part ${JSON.stringify(part.slice(0, 80))}`);
+      const wantLevel = Number(m[1]);
+      const gotLevel = parseLevelViaModule(part);
+      assert.equal(gotLevel, wantLevel, `count=${count}: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part)}`);
+    }
+  }
+});
+
+test("Conf149 property: depth 2-5 with mixed fence lengths and Setext headings (levels 1 and 2 only)", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(400) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(400) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(800);
+
+  const mixedBody = (id, mode) => {
+    const warn = `Warn_${id}: retired equipment.`;
+    const filler = "Archived reading. ".repeat(22);
+    if (mode === "5bt-then-3bt") {
+      return `${warn}\n\`\`\`\`\`md\nClosed example.\n\`\`\`\`\`\n\`\`\`text\n${filler}\n\`\`\``;
+    }
+    if (mode === "3bt-then-5bt") {
+      return `${warn}\n\`\`\`text\nClosed example.\n\`\`\`\n\`\`\`\`\`md\n${filler}\n\`\`\`\`\``;
+    }
+    if (mode === "4tilde-then-3bt") {
+      return `${warn}\n~~~~text\nClosed tilde.\n~~~~\n\`\`\`text\n${filler}\n\`\`\``;
+    }
+    return `${warn}\nDetail. `.repeat(10).trimEnd();
+  };
+
+  for (const depth of [2, 3, 4, 5]) {
+    for (const headingStyle of ["setext-l1-root", "setext-l2-root"]) {
+      for (const fenceMode of ["none", "5bt-then-3bt", "3bt-then-5bt", "4tilde-then-3bt"]) {
+        const nodeHeading = new Map();
+        const nodeAncestors = new Map();
+        const nodeLevel = new Map();
+        const lines = [];
+        const rootId = "root";
+        const rootTitle = "Existing material archive root";
+        const rootLevel = headingStyle === "setext-l1-root" ? 1 : 2;
+        const rootMark = rootLevel === 1 ? "=" : "-";
+        const rootHeading = `${rootTitle}\n${rootMark.repeat(3)}`;
+        nodeHeading.set(rootId, rootHeading);
+        nodeAncestors.set(rootId, []);
+        nodeLevel.set(rootId, rootLevel);
+        lines.push(`${rootHeading}\n${mixedBody(rootId, fenceMode)}`);
+
+        let chain = [rootId];
+        for (let d = 2; d <= depth; d++) {
+          const id = `chain_d${d}`;
+          const lvl = Math.min(6, rootLevel + d - 1);
+          const h = (lvl === 2 && headingStyle === "setext-l1-root")
+            ? `Ancestor ${d} setext level two heading\n---`
+            : `${"#".repeat(lvl)} Ancestor ${d}`;
+          nodeHeading.set(id, h);
+          nodeAncestors.set(id, [...chain]);
+          nodeLevel.set(id, lvl);
+          const isLeaf = d === depth;
+          lines.push(`${h}\n${isLeaf ? `Fact_${id}: verified.` : mixedBody(id, fenceMode)}`);
+          chain.push(id);
+        }
+
+        const room = {
+          title: "MixProp",
+          lineup: [seat],
+          slate: [...lines, proposals].join("\n\n"),
+          docs: fillerDocs,
+          rounds: fillerReplies,
+        };
+        const out = buildChangesPacketWithBaseline(room);
+        const tag = `depth=${depth} style=${headingStyle} fence=${fenceMode}`;
+        assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+        const corpus = out.baselineCorpus;
+        const parts = corpus.split("\n\n");
+        for (let i = 0; i < parts.length; i++) {
+          assert.equal(hasOpenFence(parts[i]), false, `${tag}: part ${i} leaves an open fence`);
+        }
+
+        for (const [id, ancestors] of nodeAncestors.entries()) {
+          const h = nodeHeading.get(id);
+          const partIdx = parts.findIndex(p => p.includes(`Fact_${id}:`) || p === h || p.startsWith(`${h}\n`));
+          if (partIdx === -1) continue;
+          let lastPos = -1;
+          for (const ancId of ancestors) {
+            const ancH = nodeHeading.get(ancId);
+            const ancIdx = parts.findIndex((p, idx) => idx < partIdx && (p === ancH || p.startsWith(`${ancH}\n`)));
+            assert.ok(ancIdx > lastPos, `${tag}: kept ${id} missing ancestor ${ancId}`);
+            assert.equal(hasOpenFence(parts[ancIdx]), false, `${tag}: ancestor ${ancId} leaves an open fence`);
+            const ancBody = parts[ancIdx].slice(ancH.length + 1);
+            const fullBody = mixedBody(ancId, fenceMode);
+            if (fenceMode !== "none") {
+              assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
+              if (ancBody !== fullBody && ancBody !== "…(cut)") {
+                const closedMatch = /^(.*) …\(cut\)(?:\n(`{3,}|~{3,}))?$/s.exec(ancBody);
+                const beforeFenceMatch = /^(.*)\n…\(cut\)$/s.exec(ancBody);
+                const m = closedMatch || beforeFenceMatch;
+                assert.ok(m, `${tag}: ancestor ${ancId} unexpected cut ending: ${JSON.stringify(ancBody.slice(-40))}`);
+                assert.ok(fullBody.startsWith(m[1]), `${tag}: ancestor ${ancId} cut text must be a prefix of full body`);
+              }
+            }
+            lastPos = ancIdx;
           }
         }
       }

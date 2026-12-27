@@ -1559,7 +1559,20 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     : Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
-  const hPart = clipFn(piece.heading, hLimit, true);
+  const clipHeading = (heading, limit) => {
+    if (heading.length <= limit) return heading;
+    const hLines = heading.split("\n");
+    const setext = hLines.length >= 2 ? SETEXT_UNDERLINE_RE.exec(hLines.at(-1)) : null;
+    if (!setext) return clipFn(heading, limit, true);
+    const title = hLines.slice(0, -1).join("\n").trimEnd();
+    const mark = setext[1][0];
+    const clipped = clipFn(title, limit - 4, true);
+    if (clipped) return `${clipped}\n${mark.repeat(3)}`;
+    const atxPrefix = mark === "=" ? "# " : "## ";
+    const atxTitle = clipFn(title.replace(/\s*\n\s*/g, " "), limit - atxPrefix.length, true);
+    return atxTitle ? `${atxPrefix}${atxTitle}` : "";
+  };
+  const hPart = clipHeading(piece.heading, hLimit);
   if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   const clipBody = (limit) => {
@@ -1567,13 +1580,15 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     return !s || !s.replace(/ …\(cut\)$/, "").trim() ? clipFn(piece.body, limit, false) : s;
   };
   const findOpenFence = (text) => {
+    const lines = text.split("\n");
     let fence = null;
-    for (const line of text.split("\n")) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (fence) {
         if (isFenceClose(line, fence)) fence = null;
       } else {
         const m = FENCE_OPEN_RE.exec(line);
-        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length };
+        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
       }
     }
     return fence;
@@ -1586,9 +1601,13 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     const closed = reclipped && stillOpen
       ? `${reclipped}\n${stillOpen.char.repeat(stillOpen.len)}`
       : reclipped;
-    bPart = closed && closed.length <= bodyBudget
-      ? closed
-      : (bodyBudget >= 6 ? "…(cut)" : "");
+    if (closed && closed.length <= bodyBudget) {
+      bPart = closed;
+    } else {
+      const before = bPart.split("\n").slice(0, openFence.idx).join("\n").trimEnd();
+      const kept = before ? `${before}\n…(cut)` : "…(cut)";
+      bPart = kept.length <= bodyBudget ? kept : (bodyBudget >= 6 ? "…(cut)" : "");
+    }
   }
   return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
 }
