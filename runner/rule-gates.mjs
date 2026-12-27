@@ -115,13 +115,19 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
+/** R19 for worker shell gates: mktemp -d targeting ~/.vibesquad / $VIBESQUAD_HOME internal state (R0). */
+export function mktempStateRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
+  const src = String(command ?? '');
+  if (!/\bmktemp\b/i.test(src)) return null;
+  const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(p, { env }));
+  return badState ? dirGuardRefusal(badState, { reason: 'vibesquad-state' }) : null;
+}
+
 /** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and mktemp -d targeting ~/.vibesquad internal state (R0). */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
+  const badState = mktempStateRefusal(command, { cwd, env, powershell });
+  if (badState) return badState;
   const src = String(command ?? '');
-  if (/\bmktemp\b/i.test(src)) {
-    const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(p, { env }));
-    if (badState) return dirGuardRefusal(badState, { reason: 'vibesquad-state' });
-  }
   if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(src)) return null;
   const bad = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' }).find((p) => !isWorkerAllowedDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
@@ -146,7 +152,7 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
 export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd = process.cwd(), env = process.env } = {}) {
   const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
   return drainHookDecision(tool, drain, now)
-    ?? (worker ? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
+    ?? (worker ? mktempStateRefusal(command, { cwd, env }) ?? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
 }
 
 /**

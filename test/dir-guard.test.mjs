@@ -380,3 +380,57 @@ test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp a
   });
   assert.equal(rTmp.status, 0, rTmp.stderr);
 });
+
+test("Solid602 M1: root symlink chains > 2 hops resolve completely in isManagedDir and isVibesquadInternalPath", { skip: process.platform === "win32" }, () => {
+  const makeChain = (label, target, hops = 4) => {
+    let prev = target;
+    for (let i = hops; i >= 1; i--) {
+      const link = join(root, `${label}-hop-${i}`);
+      symlinkSync(prev, link);
+      prev = link;
+    }
+    return prev;
+  };
+
+  const realBase = join(root, "m1-real-base");
+  const realVs = join(root, "m1-real-vs");
+  const realTmp = join(root, "m1-real-tmp");
+  const realHome = join(root, "m1-real-home");
+  mkdirSync(join(realBase, "worktrees", "P", "u"), { recursive: true });
+  mkdirSync(join(realBase, "scratch", "P", "u"), { recursive: true });
+  mkdirSync(join(realBase, "cache", "P"), { recursive: true });
+  mkdirSync(join(realVs, "runner"), { recursive: true });
+  mkdirSync(realTmp, { recursive: true });
+  mkdirSync(join(realHome, ".vibesquad"), { recursive: true });
+
+  const baseLink = makeChain("base", realBase, 4);
+  const vsLink = makeChain("vs", realVs, 4);
+  const tmpLink = makeChain("tmp", realTmp, 4);
+  const homeLink = makeChain("home", realHome, 4);
+
+  const chainEnv = {
+    HOME: homeLink,
+    TMPDIR: tmpLink,
+    VIBESQUAD_HOME: vsLink,
+    VIBESQUAD_WORKTREES_DIR: join(baseLink, "worktrees"),
+    VIBESQUAD_SCRATCH_DIR: join(baseLink, "scratch"),
+  };
+
+  // All 3 managed roots (indices 0, 1, 2) stay allowed through a 4-hop symlink chain
+  assert.equal(isVibesquadInternalPath(join(realBase, "worktrees", "P", "u", "a.ts"), { env: chainEnv }), false);
+  assert.equal(isVibesquadInternalPath(join(realBase, "scratch", "P", "u", "a.md"), { env: chainEnv }), false);
+  assert.equal(isVibesquadInternalPath(join(realBase, "cache", "P", "a"), { env: chainEnv }), false);
+  assert.equal(isVibesquadInternalPath(join(baseLink, "worktrees", "P", "u", "a.ts"), { env: chainEnv }), false);
+  assert.equal(isVibesquadInternalPath(join(baseLink, "scratch", "P", "u", "a.md"), { env: chainEnv }), false);
+  assert.equal(isVibesquadInternalPath(join(baseLink, "cache", "P", "a"), { env: chainEnv }), false);
+
+  // Both VIBESQUAD_HOME (index 0) and HOME/.vibesquad (index 1) remain detected as internal state through 4-hop chains
+  assert.equal(isVibesquadInternalPath(join(realVs, "runner", "runner.json"), { env: chainEnv }), true);
+  assert.equal(isVibesquadInternalPath(join(vsLink, "runner", "runner.json"), { env: chainEnv }), true);
+  assert.equal(isVibesquadInternalPath(join(realHome, ".vibesquad", "server.json"), { env: chainEnv }), true);
+  assert.equal(isVibesquadInternalPath(join(homeLink, ".vibesquad", "server.json"), { env: chainEnv }), true);
+
+  // scratchRootsOf(env) (index 0) resolves a 4-hop symlinked TMPDIR in isManagedDir
+  assert.equal(isManagedDir(join(realTmp, "vs-chain", "d"), { env: chainEnv }), true);
+  assert.equal(isManagedDir(join(tmpLink, "vs-chain", "d"), { env: chainEnv }), true);
+});

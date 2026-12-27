@@ -20,7 +20,7 @@ import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
 import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
-import { writeGuardRefusal } from '../dir-guard.mjs';
+import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -249,14 +249,33 @@ function guardEditPermissions(env, key, cwd, worker) {
   const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
   const permission = rules(config.permission);
   const edit = rules(permission.edit);
+  const setRule = (target, action) => {
+    const pattern = target.replaceAll('\\', '/');
+    delete edit[pattern]; // last matching rule wins
+    edit[pattern] = action;
+  };
+  if (worker) {
+    const baseAction = typeof edit['*'] === 'string' ? edit['*'] : typeof permission['*'] === 'string' ? permission['*'] : 'allow';
+    const priorRules = Object.entries(edit);
+    const { deniedVs, allowedSubroots } = vibesquadBoundaryRoots(env);
+    const normPrefix = (p) => p.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+    for (const vs of deniedVs) setRule(path.join(vs, '*'), 'deny');
+    for (const m of allowedSubroots) setRule(path.join(m, '*'), baseAction);
+    if (deniedVs.length && allowedSubroots.length) {
+      for (const [pattern, action] of priorRules) {
+        if (pattern === '*') continue;
+        const normPattern = pattern.replaceAll('\\', '/');
+        if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
+          delete edit[pattern];
+          edit[pattern] = action;
+        }
+      }
+    }
+  }
   const { files, dirs } = worker ? workerRecords(env) : { files: [], dirs: [] };
   const targets = worker ? [...files, ...dirs.map(d => path.join(d, '*'))]
     : [...roots].flatMap(root => SOURCE_DIRS.map(dir => path.join(root, dir, '*')));
-  for (const target of targets) {
-    const pattern = target.replaceAll('\\', '/');
-    delete edit[pattern]; // last matching rule wins
-    edit[pattern] = 'deny';
-  }
+  for (const target of targets) setRule(target, 'deny');
   env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
 }
 

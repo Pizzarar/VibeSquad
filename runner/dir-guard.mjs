@@ -291,7 +291,7 @@ export function isManagedDir(target, { env = process.env } = {}) {
   // R19 test temp: this also covers a $TMPDIR that resolves under it.
   const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), testTempRoot(home)];
   if (roots.some((r) => within(at, real(r)))) return true;
-  if (scratchRootsOf(env).map(real).filter((r) => path.dirname(r) !== r).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
+  if (scratchRootsOf(env).map((r) => real(r)).filter((r) => path.dirname(r) !== r).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
     if (d !== realHome && exists(path.join(d, '.git'))) return true;
@@ -335,13 +335,25 @@ export function isWorkerAllowedDir(target, { env = process.env } = {}) {
   return isManagedDir(target, { env }) || isToolStateDir(target, { env });
 }
 
+/** Lexical and resolved VibeSquad internal-state roots and managed worktree/scratch/cache subroots inside them. */
+export function vibesquadBoundaryRoots(env = process.env) {
+  const home = path.resolve(env.HOME || env.USERPROFILE || os.homedir());
+  const managedRaw = [resolveManagedWorktreeRoot(env, home), resolveManagedScratchRoot(env, home), resolveManagedCacheRoot(env, home)];
+  const vsRaw = [env.VIBESQUAD_HOME, path.join(home, '.vibesquad')].filter(Boolean);
+  const managed = [...new Set(managedRaw.flatMap((r) => [path.resolve(r), real(r)]))];
+  const vsHomes = [...new Set(vsRaw.flatMap((r) => [path.resolve(r), real(r)]))];
+  const deniedVs = vsHomes.filter((vs) => !managed.some((m) => within(vs, m)));
+  const allowedSubroots = managed.filter((m) => deniedVs.some((vs) => within(m, vs)));
+  return { deniedVs, allowedSubroots };
+}
+
 /** True when `target` is inside ~/.vibesquad (or VIBESQUAD_HOME) outside the managed worktree/scratch/cache roots. */
 export function isVibesquadInternalPath(target, { env = process.env } = {}) {
   const at = real(target);
   const home = path.resolve(env.HOME || os.homedir());
-  const managed = [resolveManagedWorktreeRoot(env, home), resolveManagedScratchRoot(env, home), resolveManagedCacheRoot(env, home)].map(real);
+  const managed = [resolveManagedWorktreeRoot(env, home), resolveManagedScratchRoot(env, home), resolveManagedCacheRoot(env, home)].map((r) => real(r));
   if (managed.some((r) => within(at, r))) return false;
-  const vsHomes = [env.VIBESQUAD_HOME, path.join(home, '.vibesquad')].filter(Boolean).map(real);
+  const vsHomes = [env.VIBESQUAD_HOME, path.join(home, '.vibesquad')].filter(Boolean).map((r) => real(r));
   return vsHomes.some((vs) => within(at, vs));
 }
 

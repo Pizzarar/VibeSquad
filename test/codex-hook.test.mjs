@@ -356,6 +356,13 @@ test("idea-2049: worker native write/edit hooks refuse ~/.vibesquad internal sta
   assert.equal(edit("Write", { file_path: "/tmp/codex-ordinary.txt" }), null);
   assert.equal(edit("Write", { file_path: scratchNote }), null);
   assert.equal(edit("Write", { file_path: vsState }, leadEnv), null);
+
+  // Solid602 H1: codex shell hook shares state-only mktemp -d check via acpGateRefusal
+  const shell = (command, env = workerEnv) =>
+    codexHookDecision({ cwd: root, tool_name: "Bash", tool_input: { command } }, { env: { ...env, TMPDIR: "/tmp" } });
+  assert.match(shell("mktemp -d ~/.vibesquad/codex-state.XXXXXX")?.hookSpecificOutput?.permissionDecisionReason ?? "", /VibeSquad internal state/);
+  assert.equal(shell("mktemp -d /tmp/codex-ok.XXXXXX"), null);
+  assert.equal(shell("mktemp -d ~/.vibesquad/codex-lead.XXXXXX", leadEnv), null);
 });
 
 test("isolated trust probe rejects and cleans up when spawn emits error without close", { timeout: 2_000 }, async () => {

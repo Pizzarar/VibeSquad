@@ -517,6 +517,88 @@ test('idea-2049: ACP worker permission gate enforces ~/.vibesquad internal-state
   assert.equal(byId.get(105)?.outcome?.optionId, 'ao');
 });
 
+test('Solid602 H2: ACP worker provider-side permission.edit rules deny ~/.vibesquad internal state without blocking managed subroots', (t) => {
+  const dir = makeTempDir(t, 'vs-acp-edit-rules-');
+  const home = path.join(dir, 'home');
+  const vsDir = path.join(home, '.vibesquad');
+  const vsHome = path.join(dir, 'vs-home');
+  const worktree = path.join(vsDir, 'worktrees', 'P', 'u');
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+
+  const captureEditRules = (role, extraEnv = {}) => {
+    let captured;
+    const spawnImpl = (file, args, opts) => {
+      captured = opts.env;
+      const child = new EventEmitter();
+      for (const k of ['stdin', 'stdout', 'stderr']) child[k] = new PassThrough();
+      child.kill = () => child.emit('exit', null, 'SIGTERM');
+      return child;
+    };
+    const adapter = createAcpAdapter({
+      provider: 'opencode', spawnImpl, command: process.execPath, args: [], mcp: false, resolved: { file: process.execPath, args: [] },
+    });
+    const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, VIBESQUAD_HOME: vsHome, ...extraEnv };
+    const handle = adapter.start({ id: 'fix', cwd: worktree, env, meta: { role }, emit() {}, onExit() {} });
+    handle.kill?.();
+    return JSON.parse(captured.OPENCODE_CONFIG_CONTENT || '{}').permission?.edit ?? {};
+  };
+
+  // Last-matching-rule-wins wildcard matcher matching opencode's permission.edit semantics
+  const evalEdit = (rules, target) => {
+    const norm = target.replaceAll('\\', '/');
+    let verdict = 'allow';
+    for (const [pattern, action] of Object.entries(rules)) {
+      const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      if (re.test(norm)) verdict = action;
+    }
+    return verdict;
+  };
+
+  // Default worker config: internal state denied, managed subroots allowed, workerRecords stay denied, ordinary paths allowed
+  const workerRules = captureEditRules('worker', {
+    VIBESQUAD_PROFILES_PATH: path.join(worktree, 'profiles.json'),
+  });
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'runner', 'runner.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsHome, 'state.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'worktrees', 'P', 'u', 'src', 'a.ts')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'cache', 'P', 'x')), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(worktree, 'profiles.json')), 'deny');
+  assert.equal(evalEdit(workerRules, path.join(vsDir, 'profiles.json')), 'deny');
+  assert.equal(evalEdit(workerRules, '/tmp/acp-ordinary.txt'), 'allow');
+  assert.equal(evalEdit(workerRules, path.join(dir, 'repo', 'src', 'ok.ts')), 'allow');
+
+  // Existing permission.edit: 'ask' is NOT escalated to 'allow' on managed subroots
+  const askRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: 'ask' } }),
+  });
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'worktrees', 'P', 'u', 'a.ts')), 'ask');
+  assert.equal(evalEdit(askRules, path.join(vsDir, 'scratch', 'P', 'u', 'note.md')), 'ask');
+
+  // Existing top-level permission: 'ask' is NOT escalated to 'allow' on managed subroots
+  const topAskRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: 'ask' }),
+  });
+  assert.equal(evalEdit(topAskRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(topAskRules, path.join(vsDir, 'worktrees', 'P', 'u', 'a.ts')), 'ask');
+
+  // Existing user-supplied rule inside a managed root is preserved after the managed-root carve-out
+  const roRulePath = path.join(vsDir, 'worktrees', 'ro', '*');
+  const scopedRules = captureEditRules('worker', {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: { '*': 'allow', [roRulePath.replaceAll('\\', '/')]: 'deny' } } }),
+  });
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'server.json')), 'deny');
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'worktrees', 'ro', 'file.ts')), 'deny');
+  assert.equal(evalEdit(scopedRules, path.join(vsDir, 'worktrees', 'P', 'u', 'file.ts')), 'allow');
+
+  // Non-worker role does not receive internal-state deny rules
+  const leadRules = captureEditRules('lead');
+  assert.equal(evalEdit(leadRules, path.join(vsDir, 'server.json')), 'allow');
+});
+
 // idea-3372: Grok ends the turn (stopReason cancelled) on its own right after our reject_once; the runner re-prompts.
 const NPX_REQ = { toolCall: { toolCallId: 'c1', kind: 'execute', title: 'Execute `npx vite build --outDir /x/dist`' } };
 const grokRun = (t, o) => runAcpPermissions(t, { provider: 'grok', requests: [NPX_REQ], requestsEveryPrompt: false, ...o });

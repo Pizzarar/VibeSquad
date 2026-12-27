@@ -257,6 +257,10 @@ test("idea-2049: agy command hook does not hard-refuse mktemp -d (R0); edit hook
   assert.equal(agyHookDecision(payload(`TMPDIR="${safeTmp}" bash -c 'mktemp -d'`), { env: workerEnv }), null);
   assert.equal(agyHookDecision(payload("mktemp -d /tmp/agy-lead.XXXXXX"), { env: envFor("lead", { withDrain: false }) }), null);
 
+  assert.match(agyHookDecision(payload("mktemp -d ~/.vibesquad/agy-state.XXXXXX"), { env: workerEnv })?.reason ?? "", /VibeSquad internal state/);
+  assert.match(agyHookDecision(task("send_input", "mktemp -d ~/.vibesquad/agy-in.XXXXXX\n"), { env: workerEnv })?.reason ?? "", /VibeSquad internal state/);
+  assert.equal(agyHookDecision(payload("mktemp -d ~/.vibesquad/agy-lead.XXXXXX"), { env: envFor("lead", { withDrain: false }) }), null);
+
   assert.match(agyHookDecision(payload(null, "write_file", { Path: vsState }), { env: workerEnv })?.reason ?? "", /VibeSquad internal state/);
   assert.equal(agyHookDecision(payload(null, "write_file", { Path: "/tmp/agy-ordinary.txt" }), { env: workerEnv }), null);
 });
