@@ -78,7 +78,7 @@ async function runAcpPermissions(t, {
           prompts.push(msg.params.prompt?.[0]?.text);
           for (let i = 0; i < requests.length && (requestsEveryPrompt || promptNo === 0); i++) {
             const req = requests[i];
-            child.stdout.write(JSON.stringify({
+            child.stdout.write((req.rawLine ? req.rawLine(100 + i, sessionId) : JSON.stringify({
               jsonrpc: '2.0',
               id: 100 + i,
               method: 'session/request_permission',
@@ -91,7 +91,7 @@ async function runAcpPermissions(t, {
                   { optionId: 'ro', kind: 'reject_once' },
                 ],
               },
-            }) + '\n');
+            })) + '\n');
           }
           setTimeout(() => {
             child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: stopReasons[Math.min(promptNo, stopReasons.length - 1)] } }) + '\n');
@@ -1635,4 +1635,53 @@ test('idea-4003: agy lead with MCP registered allows structured VibeSquad MCP ex
     assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `must refuse for ${label}`);
     assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', reasonRe, `denyReason for ${label}`);
   }
+});
+
+test('idea-4003 r3: deeply nested equal Arguments refuses without throwing and leaves the adapter alive for the next call', async (t) => {
+  // Build nested JSON with a loop deep enough that JSON.parse succeeds while isDeepStrictEqual throws RangeError
+  // even after V8 optimizes it (JSON.stringify overflows sooner than JSON.parse, so emit raw JSON on the wire).
+  let deepArgs = '{"leaf":1}';
+  for (let i = 0; i < 10_000; i++) deepArgs = `{"a":${deepArgs}}`;
+  const deepInput = `{"Arguments":${deepArgs},"ServerName":"vibesquad","ToolName":"spawn_worker"}`;
+  const deepFrame = (id, sessionId) => JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_mcp_deep',
+        name: 'call_mcp_tool',
+        args: '__ARGS__',
+        status: 'pending',
+        kind: 'execute',
+        title: 'MCP Tool spawn_worker',
+        rawInput: '__RAWINPUT__',
+      },
+      options: [
+        { optionId: 'aa', kind: 'allow_always' },
+        { optionId: 'ao', kind: 'allow_once' },
+        { optionId: 'ro', kind: 'reject_once' },
+      ],
+    },
+  }).replace('"__ARGS__"', () => deepInput).replace('"__RAWINPUT__"', () => deepInput);
+
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-deep-4003' },
+    requests: [
+      { rawLine: deepFrame },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+
+  assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'deeply nested Arguments must be denied');
+  assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
+  assert.equal(res.byId.get(101)?.outcome?.optionId, 'ao', 'subsequent normal list call must still be allowed once');
+  assert.equal(res.turnDones.length, 1, 'adapter must stay up and finish the turn');
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /no readable command/);
 });

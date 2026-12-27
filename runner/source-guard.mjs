@@ -955,7 +955,10 @@ export function isVibesquadMcpToolCall(tool) {
   if (!Object.hasOwn(first, 'ServerName') || first.ServerName !== 'vibesquad') return false;
   if (!Object.hasOwn(first, 'ToolName') || typeof first.ToolName !== 'string' || !MCP_TOOL_NAME_RE.test(first.ToolName)) return false;
   if (Object.hasOwn(first, 'Arguments') && first.Arguments !== undefined && !isPlainObj(first.Arguments)) return false;
-  return slots.slice(1).every((s) => isPlainObj(s) && isDeepStrictEqual(first, s));
+  return slots.slice(1).every((s) => {
+    if (!isPlainObj(s)) return false;
+    try { return isDeepStrictEqual(first, s); } catch { return false; }
+  });
 }
 
 export const MOVE_SOURCE_FIELDS = Object.freeze([
