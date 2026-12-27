@@ -2713,10 +2713,12 @@ export class Runner {
   // are tagged now with one `inputs-held` line, so the turn before them does not read as their delivery.
   _turnJob(id, g, ownTurn) {
     const inputs = g.inputs ?? [];
-    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return {};
+    const inputSeqs = inputs.map((i) => i.seq).filter(Number.isSafeInteger);
+    const base = inputSeqs.length ? { inputSeqs } : {};
+    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return base;
     const untagged = ownTurn ? inputs.filter((i) => !i.own).map((i) => i.seq) : [];
     if (untagged.length) this.store.append(id, 'inputs-held', { seqs: untagged });
-    return { upTo: Math.max(...inputs.map((i) => i.seq)) };
+    return { ...base, upTo: Math.max(...inputs.map((i) => i.seq)) };
   }
 
   // idea-869: logs that the job's inputs left the queue (delivered, failed or dropped), for the fold's pending (_turnJob).
@@ -3425,7 +3427,6 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
-        ...(Number.isSafeInteger(g.inputs?.[0]?.seq) ? { inputSeqs: g.inputs.map((inp) => inp.seq).filter(Number.isSafeInteger) } : {}),
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only

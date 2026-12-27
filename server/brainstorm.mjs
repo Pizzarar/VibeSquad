@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -360,10 +361,20 @@ const CARRY_MAX_CHARS = 8_000;
  * turn_done for a failed turn; ACP logs only the error), a cancel / error stopReason, or no turn_done at all (killed mid-turn).
  * `afterSeq` keeps only owner inputs newer than an earlier scan. Returns { text ("" = nothing unanswered), lastSeq }.
  */
-export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
+function carryClientMsgId(oldAgentId, msg) {
+  if (typeof msg?.clientMsgId === "string" && /^bc-[0-9a-f]{24}$/.test(msg.clientMsgId)) {
+    return msg.clientMsgId;
+  }
+  const sourceId = typeof msg?.clientMsgId === "string" && msg.clientMsgId
+    ? `c:${msg.clientMsgId}`
+    : `${oldAgentId}:${msg?.seq ?? ""}`;
+  return `bc-${createHash("sha256").update(`buddy-carry:${sourceId}`).digest("hex").slice(0, 24)}`;
+}
+
+export function unansweredOwnerMessageList(events, { afterSeq = -1 } = {}) {
   const list = Array.isArray(events) ? events : [];
   let lastSeq = afterSeq;
-  let pending = []; // { seq, text } owner inputs not yet answered
+  let pending = []; // { seq, text, clientMsgId? } owner inputs not yet answered
   const queued = []; // seqs logged with ownTurn:true while a turn was open; delivered only by inputs-consumed
   let turnOpen = false;
   let activeOwnerSeqs = new Set(); // owner input seqs delivered in the currently open turn
@@ -377,7 +388,11 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
       turnErrored = false; // a new turn starts: an error before it (e.g. a failed spawn) is not this turn's
     } else if (e.type === "input") {
       if (isOwnerInputRow(e) && typeof e.text === "string" && e.text.trim()) {
-        pending.push({ seq, text: e.text.trim() });
+        pending.push({
+          seq,
+          text: e.text,
+          ...(typeof e.clientMsgId === "string" && e.clientMsgId ? { clientMsgId: e.clientMsgId } : {}),
+        });
         if (e.ownTurn === true && turnOpen) {
           queued.push(seq);
         } else {
@@ -405,8 +420,13 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
       turnErrored = false;
     }
   }
-  const texts = pending.filter((p) => !(p.seq <= afterSeq)).map((p) => p.text);
-  let text = texts.join("\n\n");
+  const messages = pending.filter((p) => !(p.seq <= afterSeq));
+  return { messages, lastSeq };
+}
+
+export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
+  const { messages, lastSeq } = unansweredOwnerMessageList(events, { afterSeq });
+  let text = messages.map((p) => p.text.trim()).join("\n\n");
   if (text.length > CARRY_MAX_CHARS) text = `[...]\n${text.slice(-CARRY_MAX_CHARS)}`; // the newest words matter most
   return { text, lastSeq };
 }
@@ -415,9 +435,13 @@ const FIRST_BUDDY_TAIL = (laneId) =>
   `Summary loaded from docs/brainstorm/${laneId}.md. This is a fresh lane and you are its first Buddy: do not just confirm you are ready. Using the brief and the lane scan above, open with 3 proposed units. For each give: goal · likely files (from the scan) · done-check · stakes (normal | tierA-security | tierA-invariant | mechanical). Mark your lean, then ask one question: which unit to start. Keep it short.`;
 
 export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, summaryContent, latestPlan, pendingPrompt, inFlight, vibeMode = false, hubTeams = "", autoRetire = false, standing = false, firstScan = "" }) {
+  const trimmedPending = pendingPrompt && String(pendingPrompt).trim() ? String(pendingPrompt).trim() : "";
+  const isSwitchRecap = trimmedPending.startsWith("Recent conversation before provider switch:");
   const tail =
-    pendingPrompt && String(pendingPrompt).trim()
-      ? `Pending message from the user to answer now:\n${defangPromptFences(String(pendingPrompt).trim())}`
+    trimmedPending
+      ? isSwitchRecap
+        ? defangPromptFences(trimmedPending)
+        : `Pending message from the user to answer now:\n${defangPromptFences(trimmedPending)}`
       : autoRetire
         ? `Summary loaded from docs/brainstorm/${laneId}.md. Keep this first turn small: read the brief above, then wait for the user.`
         : firstScan
@@ -438,7 +462,7 @@ export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, sum
         ]),
     `- To find your current lead for handoff: run \`vs who lead\`.`,
     `- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (\`vs --help\`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section.`,
-    `- At >=80k context tokens, update the brief now. At the hard limit VibeSquad retires you; the next click on the pin starts a fresh Brainstorm from the brief.`,
+    `- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VibeSquad restarts you from the brief.`,
     ...(vibeMode ? [VIBE_HEARTBEAT_LINE] : []),
     ...(hubTeams ? HUB_BOOT_RULES : []),
     `- Latest plan file: \`${latestPlan}\``,
@@ -1207,10 +1231,11 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         return [];
       }
     };
-    const carry = carryFromLog ? unansweredOwnerMessages(readOldLog()) : { text: "", lastSeq: -1 };
-    if (carry.text) {
+    const carry = carryFromLog ? unansweredOwnerMessageList(readOldLog()) : { messages: [], lastSeq: -1 };
+    const carryChars = carry.messages.reduce((sum, m) => sum + m.text.length, 0);
+    if (carry.messages.length) {
       try {
-        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: owner message carried to the successor chars=${carry.text.length}` });
+        appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: owner message carried to the successor count=${carry.messages.length} chars=${carryChars}` });
       } catch {}
     }
     // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
@@ -1227,7 +1252,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       buddyName: newTitle,
       summaryContent: summary.content,
       latestPlan,
-      pendingPrompt: pendingPrompt.trim() ? pendingPrompt : carry.text,
+      pendingPrompt: pendingPrompt.trim() ? pendingPrompt : "",
       vibeMode: effectiveCrunch(bootTeam, bootLane?.id || resolved.laneId || laneId),
       autoRetire: reason.startsWith("auto"),
     });
@@ -1340,6 +1365,33 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     }
 
     if (agentId !== "start-brainstorm") {
+      const sendCarriedMessages = async (messages, label) => {
+        if (!messages.length) return;
+        if (typeof backend.sendAgentPrompt !== "function") {
+          throw new Error(`buddy-carry ${label}: sendAgentPrompt unavailable for ${created.id}`);
+        }
+        for (const msg of messages) {
+          const res = await backend.sendAgentPrompt(created.id, msg.text, {
+            owner: true,
+            clientMsgId: carryClientMsgId(agentId, msg),
+          });
+          if (res?.ok === false) {
+            throw new Error(res.error || `buddy-carry ${label}: send rejected for ${created.id}`);
+          }
+        }
+        try {
+          const chars = messages.reduce((sum, m) => sum + m.text.length, 0);
+          appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: ${label} owner message forwarded to ${created.id} count=${messages.length} chars=${chars}` });
+        } catch {}
+      };
+      // H3: send carried owner messages as their own owner-marked inputs BEFORE retiring the old Buddy;
+      // if any send fails, the old Buddy stays live/unarchived so the source remains available for retry.
+      if (reason.startsWith("auto") && carryFromLog && spawned && connected && client) {
+        await sendCarriedMessages(carry.messages, "initial");
+        await backend.cancelAgent?.(agentId)?.catch?.(() => {});
+        const late = unansweredOwnerMessageList(readOldLog(), { afterSeq: carry.lastSeq });
+        await sendCarriedMessages(late.messages, "late");
+      }
       const retiredLabels = {
         ...oldLabels,
         role: "former-brainstorm",
@@ -1364,17 +1416,6 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         if (reason.startsWith("auto")) {
           await retireDone;
           retireDone = null;
-          // G1: an owner message that reached the old Buddy while its successor spawned (createAgent can take minutes) went into a
-          // turn the retire just cancelled: hand it to the successor as the owner's own send.
-          if (carryFromLog && spawned && typeof backend.sendAgentPrompt === "function") {
-            const late = unansweredOwnerMessages(readOldLog(), { afterSeq: carry.lastSeq });
-            if (late.text) {
-              await backend.sendAgentPrompt(created.id, late.text, { owner: true }).catch((e) => console.warn(`[vibesquad] buddy-carry late ${agentId} -> ${created.id}: ${e?.message ?? e}`));
-              try {
-                appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: late owner message forwarded to ${created.id} chars=${late.text.length}` });
-              } catch {}
-            }
-          }
         }
       }
     }

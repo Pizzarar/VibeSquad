@@ -649,7 +649,7 @@ export const BRAINSTORM_PACK = [
   "- You may write `vs log decision \"...\"`, `vs log needs-you \"<ask>\" --decides \"...\" --lean \"...\" [--alt \"...\"] [--kind yesno|answer|offscreen]`, `vs log handoff \"...\"`, and `vs log metric \"...\"` (240 chars max). Hand build work to a lead (if your lane has no live lead, you may spawn one — or several in parallel across lanes that have none); do not implement. Lead at budget -> `handoff_lead` (MCP, or `vs lead handoff`), never raw archive.",
   "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Every plan lists its blocks in a `| Block | Touches | Clashes with |` table (files/areas each touches, what it clashes with). Each block is marked Root cause or Workaround; a Workaround names the follow-up that replaces it (a block in the same plan or a `vs task` / Open item). A plan with an unnamed workaround is not ready to hand off. Whenever designing parity or plugin-inspired features, record the original plugin/project creator in the plan, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
   "- Never complete a Team yourself. When the lead reported PASS on the last plan block and nothing is Open, post: \"<Team> looks done. ✓ Mark complete · Not yet\" followed by a fenced block containing the single line `vs:looks-done` (VS offers `✓ Goal shipped` on standing teams and `✓ Mark complete` on disposable teams). Only the user's click completes a Team.",
-  "- At >=80k tokens, update the brief now. At the hard limit VS retires you; the next click on the pin starts a fresh Brainstorm from the brief.",
+  "- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VS restarts you from the brief.",
   "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
   "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
@@ -3907,7 +3907,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ...(typeof deps.clearLabelsIf === "function"
         ? { clearLabelsIf: (agentId: string, op: { labels: Labels; ifLabels: Record<string, string[]>; ifArchived?: boolean; ifClosed?: boolean }) => deps.clearLabelsIf!(agentId, op) }
         : {}),
-      sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
+      sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean; clientMsgId?: string; serverPing?: boolean }) => {
         if (!paseoApi) return;
         await paseoApi.agents.ref(agentId).send(text, { ...opts, serverPing: true }).catch((e: unknown) => log(`handoff message failed: ${e}`));
       },
@@ -10700,16 +10700,52 @@ ${detail}` : text, refs: [d.setId] };
         log(`legacy context-resume-pending list failed: ${err}`);
         return;
       }
-      const remaining: Record<string, any> = {};
+      const savePending = (map: Record<string, any>) => {
+        if (Object.keys(map).length === 0) {
+          try { fs.unlinkSync(file); } catch {}
+        } else {
+          const tmp = `${file}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(map), "utf8");
+          fs.renameSync(tmp, file);
+        }
+      };
+      const current: Record<string, any> = { ...parsed };
+      let dirty = false;
       for (const [key, entry] of entries) {
         const deadId = String(entry?.deadId ?? key).trim();
-        if (!deadId) continue;
-        const a = all.find((x: any) => x?.id === deadId) ?? await snap(paseo, deadId).catch(() => null);
+        if (!deadId) {
+          delete current[key];
+          dirty = true;
+          continue;
+        }
+        let a: any = all.find((x: any) => x?.id === deadId);
+        if (!a) {
+          try {
+            const r = await paseo.agents.ref(deadId).refresh();
+            a = r?.agent ? ({ ...r.agent, labels: r.agent.labels ?? {} } as AgentSnap) : null;
+          } catch (err: any) {
+            if (err?.status === 404 || isAgentNotFoundError(err)) {
+              delete current[key];
+              dirty = true;
+              continue;
+            }
+            log(`legacy context-resume-pending lookup failed for ${deadId}: ${err}; keeping pending record`);
+            continue;
+          }
+        }
+        if (!a) {
+          log(`legacy context-resume-pending lookup returned empty for ${deadId}; keeping pending record`);
+          continue;
+        }
         const archived = Boolean(a?.archivedAt || a?.archived);
         const hasSuccessor =
           Boolean(String(a?.labels?.[RESPAWNED_AS_LABEL] ?? "").trim()) ||
           all.some((x: any) => x?.labels?.[RESPAWN_OF_LABEL] === deadId);
-        if (!a || !archived || hasSuccessor) continue;
+        if (!archived || hasSuccessor) {
+          delete current[key];
+          dirty = true;
+          continue;
+        }
         const labels: Labels = { ...(a.labels ?? {}), ...(entry?.labels ?? {}) };
         const where = entry?.where?.team && entry?.where?.lane ? entry.where : teamOf(labels, a.cwd || entry?.cwd);
         const title = String(entry?.title || a.title || deadId).trim();
@@ -10731,7 +10767,6 @@ ${detail}` : text, refs: [d.setId] };
               followUpDetail = `Never-delivered follow-up(s) (${fullFollowUpText.length} chars, saved in full): ${outPath}`;
             } catch (err) {
               log(`legacy context-resume-pending save failed for ${deadId}: ${err}`);
-              remaining[key] = entry;
               continue;
             }
           }
@@ -10755,16 +10790,17 @@ ${detail}` : text, refs: [d.setId] };
         }
         if (!lead || lead.id === deadId || typeof paseo?.agents?.ref !== "function") {
           log(`legacy context-resume-pending no live coordinator for ${deadId}; keeping pending record`);
-          remaining[key] = entry;
           continue;
         }
         try {
           await paseo.agents.ref(lead.id).send(notice, { serverPing: true });
         } catch (err) {
           log(`legacy context-resume-pending lead ping failed for ${deadId}: ${err}`);
-          remaining[key] = entry;
           continue;
         }
+        delete current[key];
+        savePending(current);
+        dirty = false;
         if (where?.team && where?.lane) {
           try {
             appendLog(where.team, { agent: deadId, lane: where.lane, type: "blocker", text: notice, refs: [deadId] });
@@ -10773,13 +10809,7 @@ ${detail}` : text, refs: [d.setId] };
           }
         }
       }
-      if (Object.keys(remaining).length === 0) {
-        try { fs.unlinkSync(file); } catch {}
-      } else {
-        const tmp = `${file}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(remaining), "utf8");
-        fs.renameSync(tmp, file);
-      }
+      if (dirty) savePending(current);
     }
 
     (dispose as any).setPaseo = (p: Paseo) => {

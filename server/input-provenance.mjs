@@ -48,10 +48,10 @@ export function isOwnerInputRow(row) {
 }
 
 // The one use of wording left: drop leftover retired 150k lead nudges and retired worker size notices
-// only when the row is already proven not to be the owner's.
+// only when the row is already proven to be from the server (never owner or agent rows).
 export function isRetiredLeadNudgeRow(row) {
   if (!row || typeof row !== "object") return false;
   if (row.type !== undefined && row.type !== "input") return false;
-  if (inputSender(row) === "owner") return false;
+  if (inputSender(row) !== "server") return false;
   return isRetiredLeadNudgeText(row.text) || isRetiredWorkerSizeNoticeText(row.text);
 }

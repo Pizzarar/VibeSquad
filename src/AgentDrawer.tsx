@@ -104,8 +104,9 @@ export async function triggerBrainstormRestart(opts: {
   model?: string;
   modeId?: string;
   thinkingOptionId?: string | null;
-}): Promise<{ newAgentId: string | null; title?: string; retired?: boolean; pendingPrompt?: string }> {
-  const { agent, teamId, laneId, reason, usedTokens: ut, pendingPrompt, summaryUpdate, profileName, model, modeId, thinkingOptionId } = opts;
+  deferOpenTab?: boolean;
+}): Promise<{ newAgentId: string | null; title?: string; retired?: boolean; pendingPrompt?: string; pane?: ReturnType<typeof paneOfAgent> }> {
+  const { agent, teamId, laneId, reason, usedTokens: ut, pendingPrompt, summaryUpdate, profileName, model, modeId, thinkingOptionId, deferOpenTab } = opts;
   const pane = paneOfAgent(agent.id);
   const res = await fetch("/__vibesquad/brainstorm-restart", {
     method: "POST",
@@ -157,12 +158,12 @@ export async function triggerBrainstormRestart(opts: {
       },
     } as unknown as PaseoAgent);
   upsertLocalAgent(createdAgent, agent.id);
-  openAgentInTab(newAgentId, pane, agent.id);
+  if (!deferOpenTab) openAgentInTab(newAgentId, pane, agent.id);
   // Remotely the server never saw pendingPrompt, so hand it to the fresh Buddy over the relay instead.
   if (pendingPrompt && isRemote() && body.newAgentId) {
     await sendMessage(newAgentId, pendingPrompt).catch(() => undefined);
   }
-  return { newAgentId, title };
+  return { newAgentId, title, pane };
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
@@ -347,7 +348,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const isBs = isBrainstormAgent(agent);
   const isTopicBs = isTopicBrainstorm(agent);
   const { team, laneId: resolvedLaneId } = teamForAgent(agent);
-  const { warnTokens, restartTokens } = getBrainstormThresholds(team);
+  const { restartTokens } = getBrainstormThresholds(team);
   const bsUsedTokens = isBs ? brainstormUsedTokens(agent) : 0;
   const used = usedTokens(agent);
   const budget = budgetFor(agent);
@@ -381,11 +382,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const planHandedOff = isBs && PLAN_HANDOFF_RE.test(lastAssistantMsg);
 
   const usedK = Math.round(bsUsedTokens / 1000);
-  const warnK = Math.round(warnTokens / 1000);
   const restartK = Math.round(restartTokens / 1000);
   const bsPct = Math.min(100, Math.max(0, (bsUsedTokens / Math.max(1, restartTokens)) * 100));
-  const warnPct = Math.min(100, Math.max(0, (warnTokens / Math.max(1, restartTokens)) * 100));
-  const bsTone = bsUsedTokens >= restartTokens ? "red" : bsUsedTokens >= warnTokens ? "amber" : "ok";
+  const bsTone = bsUsedTokens >= restartTokens ? "red" : "ok";
 
   useEffect(() => {
     setFeedbackDismissed(localStorage.getItem(feedbackKey) === "1");
@@ -851,20 +850,38 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
             })
             .filter((line): line is string => typeof line === "string")
             .join("\n");
-          const recentTurnsAndMessage = turnsText
-            ? `Recent conversation before provider switch:\n\n${turnsText}\n\nUser message to answer now:\n${text}`
-            : text;
-          setStagedSwitch(null);
+          const recap = turnsText ? `Recent conversation before provider switch:\n\n${turnsText}` : "";
           const nextLabels = {
             ...labels,
             ...(switchTarget.profile ? { profile: switchTarget.profile } : {}),
           };
           // A Lead's live labels.profile must stay intact: the successor is spawned, this agent isn't flipped in place.
           if (kindOf(agent) !== "lead") await updateAgent(agent.id, { labels: nextLabels });
+          const payload = imgs.images.length ? await blobsToPaseoImages(imgs.images) : undefined;
           if (isBs) {
             if (switchTarget.profile) setLastBrainstormProfile(switchTarget.profile);
-            await doRestart("provider-switch", recentTurnsAndMessage, switchTarget.profile, switchTarget.model, switchTarget.modeId, switchTarget.thinkingOptionId);
-          } else {
+            const r = await triggerBrainstormRestart({
+              agent,
+              teamId,
+              laneId,
+              reason: "provider-switch",
+              usedTokens: bsUsedTokens,
+              pendingPrompt: recap || undefined,
+              profileName: switchTarget.profile,
+              model: switchTarget.model,
+              modeId: switchTarget.modeId,
+              thinkingOptionId: switchTarget.thinkingOptionId,
+              deferOpenTab: true,
+            });
+            if (r.newAgentId && !r.retired) {
+              pendingBubble = true;
+              await sendMessage(r.newAgentId, text, payload, { activeTurnBehavior: behavior });
+              setStagedSwitch(null);
+              openAgentInTab(r.newAgentId, r.pane ?? paneOfAgent(agent.id), agent.id);
+            } else {
+              setStagedSwitch(null);
+            }
+          } else if (recap) {
             // Never copy the previous lead's vs.handoff-from onto a provider-switch successor:
             // its actual immediate predecessor is vs.restarted-from (this agent).
             const spawned = await runnerSpawn({
@@ -873,7 +890,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
                 cwd: agent.cwd,
                 title: agent.title ?? agent.id,
               },
-              initialPrompt: recentTurnsAndMessage,
+              initialPrompt: recap,
               serverPing: true,
               labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
               // Keep the staged model/mode/thinking against the plugin's profile enforcement.
@@ -884,6 +901,32 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
             });
             const newId = spawned.id;
             if (spawned) upsertLocalAgent(spawned);
+            if (newId) {
+              pendingBubble = true;
+              await sendMessage(newId, text, payload, { activeTurnBehavior: behavior });
+              setStagedSwitch(null);
+              openAgentInTab(newId, paneOfAgent(agent.id), agent.id);
+            } else {
+              setStagedSwitch(null);
+            }
+          } else {
+            const spawned = await runnerSpawn({
+              config: {
+                ...providerSwitchConfig(switchTarget),
+                cwd: agent.cwd,
+                title: agent.title ?? agent.id,
+              },
+              initialPrompt: text,
+              owner: true,
+              labels: providerSwitchLabels(nextLabels, agent.id, { modelDerived: Boolean(switchTarget.model && !switchTarget.modelPicked) }),
+              env: {
+                VS_PROFILE_OVERRIDE: "1",
+                ...(switchTarget.model && !switchTarget.modelPicked ? { VS_PROFILE_DERIVED: "model" } : {}),
+              },
+            });
+            const newId = spawned.id;
+            if (spawned) upsertLocalAgent(spawned);
+            setStagedSwitch(null);
             if (newId) openAgentInTab(newId, paneOfAgent(agent.id), agent.id);
           }
           if (agentGenRef.current === opGen) {
@@ -1107,7 +1150,6 @@ ${draft}`);
           budget={budget}
           isBs={isBs}
           bsPct={bsPct}
-          warnTokens={warnTokens}
           bsUsedTokens={bsUsedTokens}
           restarting={restarting}
           planHandedOff={planHandedOff}
@@ -1158,13 +1200,10 @@ ${draft}`);
         isBs={isBs}
         isTopicBs={isTopicBs}
         bsUsedTokens={bsUsedTokens}
-        warnTokens={warnTokens}
         restartTokens={restartTokens}
         bsTone={bsTone}
         bsPct={bsPct}
-        warnPct={warnPct}
         usedK={usedK}
-        warnK={warnK}
         restartK={restartK}
         restarting={restarting}
         planHandedOff={planHandedOff}
