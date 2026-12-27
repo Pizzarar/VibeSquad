@@ -1355,7 +1355,7 @@ test("One Decide pills: chat ask + proposal shows 2; suppressed mirror with no p
     await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-beta"] .boring-decision-pill-count')?.textContent === "0", { timeout: 10_000 });
-    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you", "heading matches pills: chat ask + waiting proposal, excluding suppressed mirrors");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 items need you (1 ask, 1 proposal)", "heading matches pills: chat ask + waiting proposal, excluding suppressed mirrors");
     const alphaPill = page.getByTestId("boring-decision-pill-alpha");
     const betaPill = page.getByTestId("boring-decision-pill-beta");
     assert.equal(await alphaPill.locator(".boring-decision-pill-count").innerText(), "2", "chat ask + waiting proposal");
@@ -1608,7 +1608,7 @@ test("One Decide R2 fix 1: page total, top tab, rail badge, Home badge, Home pro
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-decision-pill-alpha"] .boring-decision-pill-count')?.textContent === "2", { timeout: 10_000 });
 
     // 1 ask + 1 waiting proposal = 2 everywhere (worker attention row without card is outside total)
-    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 asks need you", "page total includes waiting proposal");
+    assert.equal(await page.getByTestId("one-decide-count").innerText(), "2 items need you (1 ask, 1 proposal)", "page total includes waiting proposal");
     assert.match(await page.getByTestId("shell-v2-decide-open").innerText(), /(?<!\d)2(?!\d)/, "top tab badge includes waiting proposal");
     assert.match(await page.getByTestId("shell-v2-rail-decide").innerText(), /(?<!\d)2(?!\d)/, "sidebar badge includes waiting proposal");
     assert.equal(await page.getByTestId("boring-decision-pill-alpha").locator(".boring-decision-pill-count").innerText(), "2", "pill does not double-count proposal");

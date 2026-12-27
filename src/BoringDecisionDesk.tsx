@@ -9,7 +9,7 @@ import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
-import { computeDecideCounts, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "./decideCounts";
+import { computeDecideCounts, decideHeadingLabel, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "./decideCounts";
 import { resetServerChatAsksForTest, setServerChatAsks, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks, type ServerChatAsk } from "./chatAskStore";
 import type { DecideFeatureResult } from "./DecideFeatureWatch";
 import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
@@ -4748,13 +4748,13 @@ export function BoringDecisionDesk({
       ? (decideCounts.byProject.get(squadKey) ?? pills.all.find((p) => p.squadId.toLowerCase() === squadKey)?.openCount)
       : undefined;
     let countLabel = `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
-    if (pillCount !== undefined && pillCount > grp.items.length) {
+    const nonOlderHere = grp.items.filter((i) => !i.older).length;
+    if (pillCount !== undefined && pillCount > nonOlderHere) {
       const otherDeferred = isDeferredList ? 0 : deferred.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
       const otherShown = isDeferredList ? prominent.filter((i) => i.squad.toLowerCase() === squadKey).length : 0;
       const otherChat = visibleChatAsks.filter((c) => c.projectId.toLowerCase() === squadKey).length;
       const otherOffscreen = offscreenItems.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
       const otherProposals = Object.entries(proposalCounts).reduce((n, [k, v]) => n + (k.toLowerCase() === squadKey ? v : 0), 0);
-      const nonOlderHere = grp.items.filter((i) => !i.older).length;
       const otherSum = otherDeferred + otherShown + otherChat + otherOffscreen + otherProposals;
       const otherParts = [
         ...(otherShown > 0 ? [`${otherShown} shown`] : []),
@@ -4765,12 +4765,12 @@ export function BoringDecisionDesk({
       ];
       countLabel = nonOlderHere === grp.items.length && grp.items.length + otherSum === pillCount && otherParts.length > 0
         ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total: ${otherParts.join(", ")})`
-        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total)`;
+        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total in this project, ${pillCount - nonOlderHere} listed elsewhere)`;
     }
     return (
     <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
       <div className="boring-decision-squad-label">
-        <span>{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
+        <span className="boring-decision-squad-name">{views.find(view => view.team.id.toLowerCase() === grp.squad.toLowerCase())?.team.name?.trim() || grp.squadName}</span>
         <span className="boring-decision-squad-count">{countLabel}</span>
       </div>
       <div className="boring-decision-cards">
@@ -6600,8 +6600,8 @@ export function BoringDecisionDesk({
                   : decideCounts.unreadableCount > 0
                     ? decideCounts.total === 0
                       ? "Count unavailable"
-                      : `${decideCounts.total}+ asks need you`
-                    : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+                      : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal, true)
+                    : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal)}
             </span>
             <div className="boring-one-decide-actions">
               {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}
@@ -6752,8 +6752,8 @@ export function BoringDecisionDesk({
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : "in view"}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred"];
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (waitingProposals > 0 ? (activeFeedTotal === 1 ? "item" : "items") : (activeFeedTotal === 1 ? "ask" : "asks")) : `in view of ${decideCounts.total} total`}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total} total in all projects`] : [])];
           return (
             <div className="boring-decision-section-head">
               {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}

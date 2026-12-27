@@ -557,7 +557,7 @@ export function IdeaBox({
           {mode === "new" && (
             <div className="pin-idea-field">
               <label className="muted small">Buddy</label>
-              <div className="pin-profile-chips" data-testid="pin-idea-profile-chips">
+              <div className="pin-profile-chips idea-box-chips" data-testid="pin-idea-profile-chips">
                 {bsProfiles.map((p) => (
                   <button
                     key={p.name}

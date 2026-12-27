@@ -318,7 +318,7 @@ export function PinFocusHeader(props: {
               </span>
               {pin && (
                 <>
-                  <div className="pin-profile-chips" data-testid="pin-spin-up-profile-chips">
+                  <div className="pin-profile-chips idea-box-chips" data-testid="pin-spin-up-profile-chips">
                     {brainstormProfiles.map(({ name, disabled, label, status, title }) => {
                       const active = selectedProfile === name;
                       return (

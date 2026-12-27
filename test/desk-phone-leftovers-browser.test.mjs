@@ -248,14 +248,14 @@ test("idea-3603: Decide counts wording names shown, deferred, and proposals summ
       initScript: initScript("dark"),
     });
     await page.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
-    await page.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("9 asks"), null, { timeout: 10_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("9 items"), null, { timeout: 10_000 });
 
     const heading = (await page.getByTestId("one-decide-count").innerText()).trim();
     const meta = (await page.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
     const squadCount = (await page.getByTestId("boring-decision-squad-vibesquad").locator(".boring-decision-squad-count").innerText()).trim();
 
-    assert.equal(heading, "9 asks need you");
-    assert.match(meta, /9 asks: 3 shown, 2 deferred, 4 proposals/, `feed meta must name all parts summing to 9 (got: ${meta})`);
+    assert.equal(heading, "9 items need you (5 asks, 4 proposals)");
+    assert.match(meta, /9 items: 3 shown, 2 deferred, 4 proposals/, `feed meta must name all parts summing to 9 (got: ${meta})`);
     assert.match(squadCount, /3 decisions here \(9 total: 2 deferred, 4 proposals\)/, `project line must name deferred and proposals (got: ${squadCount})`);
     await page.close();
   });
@@ -298,9 +298,9 @@ test("m3: Decide feed line uses singular '1 ask' for one and keeps 'in view' whe
       initScript: initScript("dark"),
     });
     await p1.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
-    await p1.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("1 ask"), null, { timeout: 10_000 });
+    await p1.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("1 proposal"), null, { timeout: 10_000 });
     const meta1 = (await p1.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
-    assert.match(meta1, /1 ask: 0 shown, 1 proposal/, `single ask must use singular '1 ask' (got: ${meta1})`);
+    assert.match(meta1, /1 item: 0 shown, 1 proposal/, `single item must use singular "1 item" (got: ${meta1})`);
     await p1.close();
 
     const twoDecisions = [
@@ -325,11 +325,11 @@ test("m3: Decide feed line uses singular '1 ask' for one and keeps 'in view' whe
       initScript: initScript("dark"),
     });
     await p2.getByTestId("one-decide-count").waitFor({ timeout: 10_000 });
-    await p2.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("3 asks"), null, { timeout: 10_000 });
+    await p2.waitForFunction(() => document.querySelector('[data-testid="one-decide-count"]')?.textContent?.includes("3 items"), null, { timeout: 10_000 });
     await p2.getByTestId("boring-decision-pill-other").click();
     await p2.waitForFunction(() => document.querySelector('[data-testid="boring-decision-feed"] .boring-decision-section-meta')?.textContent?.includes("in view"), null, { timeout: 10_000 });
     const filteredMeta = (await p2.locator('[data-testid="boring-decision-feed"] .boring-decision-section-meta').first().innerText()).trim();
-    assert.match(filteredMeta, /2 in view: 1 shown, 1 proposal/, `filtered list must keep 'in view' (got: ${filteredMeta})`);
+    assert.match(filteredMeta, /2 in view of 3 total: 1 shown, 1 proposal/, `filtered list must keep 'in view' (got: ${filteredMeta})`);
     await p2.close();
   });
 });
