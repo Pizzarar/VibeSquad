@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isAndroidUserAgent, isRemote } from "./remoteSession.ts";
+import { requestFailureText } from "./requestFailureCopy.ts";
 
 declare const __VS_APP_VERSION__: string | undefined;
 
@@ -319,7 +320,7 @@ export async function loadUserName(): Promise<void> {
 
 /** Surface a refused/failed POST /__vibesquad/settings in the config-warnings banner (replaced by the next successful response). */
 async function reportSettingsSaveFailure(r: Response | null, err?: unknown): Promise<void> {
-  let msg = err ? String((err as any)?.message ?? err) : `HTTP ${r?.status}`;
+  let msg = err ? String((err as any)?.message ?? err) : requestFailureText(r?.status);
   if (r) {
     try {
       const data = await r.json();

@@ -217,3 +217,23 @@ test("trimIndex never evicts a decision draft that is locked mid-send", async ()
   assert.ok(storage.getItem("vs.draft:decide.draft:ask-0"), "locked draft still preserved");
   assert.ok(storage.getItem("vs.draft:decide.draft:ask-101"), "new draft also preserved");
 });
+
+test("idea-3541(5): shown-notice keys are pruned once their notices are gone", async () => {
+  const d = await loadDecisionDrafts(makeStorage(), makeWindow());
+  d.resetDecisionDraftsForTest?.();
+  for (let i = 0; i < 5; i++) {
+    d.pushAnswerNotice(`n${i}`, "text");
+    d.takeUnshownNotices(d.getAnswerNotices());
+  }
+  const first = d.getAnswerNotices()[0];
+  d.dismissAnswerNotice(first.key);
+  // Replacing a notice (same id, new key) must not leave the old key behind either.
+  d.pushAnswerNotice("n1", "again");
+  const live = d.getAnswerNotices();
+  assert.equal(d.takeUnshownNotices(live).length, 1, "only the replacement is new");
+  assert.equal(d.takeUnshownNotices(live).length, 0, "nothing is shown twice");
+  d.pushAnswerNotice("n9", "x");
+  for (const n of d.getAnswerNotices()) d.dismissAnswerNotice(n.key);
+  assert.equal(d.getAnswerNotices().length, 0);
+  assert.equal(d.takeUnshownNotices([first]).length, 1, "a pruned key is forgotten");
+});

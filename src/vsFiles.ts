@@ -2,6 +2,7 @@
 // under the runner the daemon is not running, and a dead daemon must not look like "File not found".
 
 import { OWNER_ONLY_READ, refusalText } from "./ownerOnly.ts";
+import { requestFailureText } from "./requestFailureCopy.ts";
 
 export type VsEntry = { name: string; path: string; kind: "file" | "directory"; size?: number };
 export type VsRead = { bytes: Uint8Array; mime: string; size: number; modifiedAt: string };
@@ -28,7 +29,7 @@ async function call(kind: "list" | "read", cwd: string, path: string, extra = ""
   }
   if (r.ok) return r;
   const j = await r.json().catch(() => ({}) as { error?: string; size?: number; readOnly?: boolean });
-  const why = j.error || `HTTP ${r.status}`;
+  const why = j.error || requestFailureText(r.status);
   if (refusalText(r.status, j) === OWNER_ONLY_READ) throw new VsFilesError(OWNER_ONLY_READ);
   if (r.status === 404 && j.error === "not found") throw new VsFilesError(`File not found: ${path}`, true);
   throw new VsFilesError(r.status === 413 ? why : `Can't read files: ${why}`, false, r.status === 413, typeof j.size === "number" ? j.size : undefined);
@@ -74,7 +75,7 @@ export async function vsWriteFile(cwd: string, path: string, content: string, ex
     const { status, json } = await post("write", { cwd, path, content, ...(expectedModifiedAt ? { expectedModifiedAt } : {}) });
     if (json.ok) return { status: "ok", modifiedAt: json.modifiedAt };
     if (json.conflict) return { status: "conflict", error: json.error };
-    return { status: "error", error: json.error || `HTTP ${status}` };
+    return { status: "error", error: json.error || requestFailureText(status) };
   } catch (e) {
     return { status: "error", error: e instanceof Error ? e.message : String(e) };
   }
@@ -82,7 +83,7 @@ export async function vsWriteFile(cwd: string, path: string, content: string, ex
 
 async function entryOp(op: "create" | "rename" | "delete" | "duplicate", body: Record<string, unknown>): Promise<string> {
   const { status, json } = await post(op, body);
-  if (!json.ok) throw new VsFilesError(json.error || `HTTP ${status}`, status === 404);
+  if (!json.ok) throw new VsFilesError(json.error || requestFailureText(status), status === 404);
   return json.entryPath ?? "";
 }
 export const vsCreateEntry = (cwd: string, parentPath: string, name: string, kind: "file" | "directory") => entryOp("create", { cwd, parentPath, name, kind });
@@ -104,7 +105,7 @@ export function vsWatchFile(cwd: string, path: string, onChange: () => void): ()
     while (!ac.signal.aborted) {
       try {
         const r = await fetch(url(since), { signal: ac.signal });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        if (!r.ok) throw new Error(requestFailureText(r.status));
         const j = (await r.json()) as { seq?: string; changed?: boolean };
         if (ac.signal.aborted) return;
         const first = since === undefined;
