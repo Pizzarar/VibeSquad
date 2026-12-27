@@ -944,6 +944,7 @@ export function handleDrainAdmission(adm, { onAccepted, onDeferred, onGateExpire
 export async function admitRunnerDrain({
   attempt,
   rediscover = null,
+  shouldContinue = null,
   sleep = defaultSleep,
   now = () => Date.now(),
   timeoutMs = DRAIN_ADMIT_TIMEOUT_MS,
@@ -967,6 +968,9 @@ export async function admitRunnerDrain({
   let lastError = "";
 
   for (;;) {
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil };
+    }
     attempts += 1;
     let status = null;
     let body = null;
@@ -1046,7 +1050,13 @@ export async function admitRunnerDrain({
         attempts,
       };
     }
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil: effectiveUntil };
+    }
     await sleep(Math.min(stepMs, left));
+    if (shouldContinue && !shouldContinue()) {
+      return { status: "cancelled", reason: "stale", attempts, gateClosed, gateUntil: effectiveUntil };
+    }
     if (rediscover) {
       try { await rediscover(); } catch { /* rediscovery failure retries until deadline */ }
     }
