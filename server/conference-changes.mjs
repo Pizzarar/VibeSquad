@@ -704,7 +704,7 @@ function scanMarkdownSections(rawText) {
   if (!cleaned.trim()) return [];
   const lines = cleaned.split("\n");
   const sections = [];
-  let current = { level: 0, title: "", lines: [] };
+  let current = { level: 0, title: "", lines: [], bodyStart: 0 };
   let bodyStart = 0;
   let fence = null;
   let canBeSetext = false;
@@ -734,7 +734,7 @@ function scanMarkdownSections(rawText) {
     const atx = parseAtxHeading(line);
     if (atx) {
       flush();
-      current = { level: atx.level, title: atx.title, lines: [line] };
+      current = { level: atx.level, title: atx.title, lines: [line], bodyStart: 1 };
       bodyStart = 1;
       canBeSetext = false;
       continue;
@@ -761,7 +761,7 @@ function scanMarkdownSections(rawText) {
           flush();
           const level = setextMatch[1][0] === "=" ? 1 : 2;
           const title = headingLines.map(l => l.trim()).join(" ");
-          current = { level, title, lines: [...headingLines, line] };
+          current = { level, title, lines: [...headingLines, line], bodyStart: headingLines.length + 1 };
           bodyStart = current.lines.length;
           canBeSetext = false;
           continue;
@@ -1351,13 +1351,13 @@ function trimMarkdownEdges(text) {
   return String(text ?? "").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
 }
 
-function clipForPrompt(text, limit, preserveLeadingIndent = false) {
+function clipForPrompt(text, limit, preserveLeadingIndent = false, { allowUnmarkedShortClip = false } = {}) {
   if (limit <= 0) return "";
   const stripped = council.stripFrameTags(String(text ?? "")).replace(/\r\n?/g, "\n");
   const s = preserveLeadingIndent ? trimMarkdownEdges(stripped) : stripped.trim();
   if (!s.trim()) return "";
   if (s.length <= limit) return s;
-  if (limit <= 10) return clipSurrogateSafe(s, limit);
+  if (limit <= 10) return allowUnmarkedShortClip ? clipSurrogateSafe(s, limit) : "";
   return clipSurrogateSafe(s, limit - 8) + " …(cut)";
 }
 
@@ -1369,7 +1369,7 @@ const BASELINE_HEADING_RE = /existing material|today'?s game|current state|as-is
  * subheadings under a baseline section stay grouped with it instead of being
  * re-parented under a preceding proposal heading.
  */
-function splitBaselineSections(rawText) {
+function splitBaselineSections(rawText, { groupNested = false } = {}) {
   const sections = scanMarkdownSections(rawText);
   if (!sections.length) return { priority: [], rest: "" };
   const priority = [];
@@ -1380,7 +1380,8 @@ function splitBaselineSections(rawText) {
     if (!body.trim()) continue;
     if (sec.level > 0) {
       while (stack.length && stack.at(-1).level >= sec.level) stack.pop();
-      const parentKind = stack.at(-1)?.kind ?? "neutral";
+      const parentEntry = stack.at(-1);
+      const parentKind = parentEntry?.kind ?? "neutral";
       let kind;
       if (PROPOSAL_HEADING_RE.test(sec.title)) {
         kind = "proposal";
@@ -1389,12 +1390,18 @@ function splitBaselineSections(rawText) {
       } else {
         kind = parentKind;
       }
-      stack.push({ level: sec.level, kind });
+      const parent = kind === "baseline" && parentKind === "baseline" ? parentEntry.priorityIdx : null;
+      const priorityIdx = kind === "baseline" && !groupNested ? priority.length : null;
+      stack.push({ level: sec.level, kind, priorityIdx });
       if (kind === "baseline") {
-        if (parentKind === "baseline" && priority.length) {
+        if (groupNested && parentKind === "baseline" && priority.length) {
           priority[priority.length - 1] += `\n\n${body}`;
-        } else {
+        } else if (groupNested) {
           priority.push(body);
+        } else {
+          const heading = trimMarkdownEdges(sec.lines.slice(0, sec.bodyStart).join("\n"));
+          const content = trimMarkdownEdges(sec.lines.slice(sec.bodyStart).join("\n"));
+          priority.push({ text: body, heading, body: content, parent });
         }
       } else {
         restParts.push(body);
@@ -1437,8 +1444,130 @@ function splitBaselineSectionsLegacy(rawText) {
   return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
 }
 
-function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, omitSlateWhenPriorityOrDocs = false } = {}) {
-  const splitFn = legacyHeadingSplit ? splitBaselineSectionsLegacy : splitBaselineSections;
+const MIN_CLIPPED_BODY_BUDGET = 30;
+const MIN_PARENT_BODY_BUDGET = 160;
+const MIN_CLIPPED_HEADING_BUDGET = 40;
+const HEADING_SHARE_RATIO = 0.4;
+
+function allocateFairly(items, budget, minOf, maxOf, prioOf = minOf) {
+  const picked = [];
+  const pickedSet = new Set();
+  let used = 0;
+  for (const item of [...items].sort((a, b) => prioOf(a) - prioOf(b) || a.order - b.order)) {
+    if (pickedSet.has(item)) continue;
+    const toTake = [item];
+    const chainSeen = new Set([item]);
+    let cur = item;
+    while (cur.parent !== null && cur.parent !== undefined) {
+      const parent = items[cur.parent];
+      if (!parent || pickedSet.has(parent) || chainSeen.has(parent)) break;
+      chainSeen.add(parent);
+      toTake.push(parent);
+      cur = parent;
+    }
+    const sepCount = picked.length ? toTake.length : toTake.length - 1;
+    const add = sepCount * 2 + toTake.reduce((sum, t) => sum + minOf(t), 0);
+    if (used + add > budget) continue;
+    for (const t of toTake) {
+      picked.push(t);
+      pickedSet.add(t);
+    }
+    used += add;
+  }
+  if (!picked.length) return [];
+  picked.sort((a, b) => a.order - b.order);
+  const extra = new Array(picked.length).fill(0);
+  const order = picked.map((p, i) => ({ i, need: Math.max(0, maxOf(p) - minOf(p)) }))
+    .sort((a, b) => a.need - b.need || a.i - b.i);
+  let pool = Math.max(0, budget - used);
+  let left = order.length;
+  for (const o of order) {
+    const take = Math.min(o.need, Math.floor(pool / left--));
+    extra[o.i] = take;
+    pool -= take;
+  }
+  return picked.map((item, i) => ({ item, share: minOf(item) + extra[i] }));
+}
+
+function minUsablePieceShare(piece) {
+  if (!piece.hasBody) return piece.heading.length;
+  const headingNeed = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
+  const bodyNeed = Math.min(piece.body.length, piece.hasChildren ? MIN_PARENT_BODY_BUDGET : MIN_CLIPPED_BODY_BUDGET);
+  return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
+}
+
+function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
+  if (piece.text.length <= share) return piece.text;
+  const headingNeed = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
+  const headingCap = piece.hasChildren
+    ? piece.heading.length
+    : Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
+  const bodyFits = piece.body.length <= share - headingCap - 1;
+  const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
+  const clipHeading = (heading, limit) => {
+    if (heading.length <= limit) return heading;
+    const hLines = heading.split("\n");
+    const setext = hLines.length >= 2 ? SETEXT_UNDERLINE_RE.exec(hLines.at(-1)) : null;
+    if (!setext) return clipFn(heading, limit, true);
+    const title = hLines.slice(0, -1).join("\n").trimEnd();
+    const mark = setext[1][0];
+    const clipped = clipFn(title, limit - 4, true);
+    if (clipped) return `${clipped}\n${mark.repeat(3)}`;
+    const atxPrefix = mark === "=" ? "# " : "## ";
+    const atxTitle = clipFn(title.replace(/\s*\n\s*/g, " "), limit - atxPrefix.length, true);
+    return atxTitle ? `${atxPrefix}${atxTitle}` : "";
+  };
+  const hPart = clipHeading(piece.heading, hLimit);
+  if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
+  const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
+  const clipBody = (limit) => {
+    const s = clipFn(piece.body, limit, true);
+    return !s || !s.replace(/ …\(cut\)$/, "").trim() ? clipFn(piece.body, limit, false) : s;
+  };
+  const findOpenFence = (text) => {
+    const lines = text.split("\n");
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (fence) {
+        if (isFenceClose(line, fence)) fence = null;
+      } else {
+        const m = FENCE_OPEN_RE.exec(line);
+        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
+      }
+    }
+    return fence;
+  };
+  let bPart = clipBody(bodyBudget);
+  const openFence = bPart ? findOpenFence(bPart) : null;
+  if (openFence) {
+    const reclipped = clipBody(bodyBudget - (openFence.len + 1));
+    const stillOpen = reclipped ? findOpenFence(reclipped) : null;
+    const closed = reclipped && stillOpen
+      ? `${reclipped}\n${stillOpen.char.repeat(stillOpen.len)}`
+      : reclipped;
+    if (closed && closed.length <= bodyBudget) {
+      bPart = closed;
+    } else {
+      const before = bPart.split("\n").slice(0, openFence.idx).join("\n").trimEnd();
+      const kept = before ? `${before}\n…(cut)` : "…(cut)";
+      bPart = kept.length <= bodyBudget ? kept : (bodyBudget >= 6 ? "…(cut)" : "");
+    }
+  }
+  return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
+}
+
+function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, groupNestedBaseline = false, omitSlateWhenPriorityOrDocs = false } = {}) {
+  const splitFn = legacyHeadingSplit
+    ? splitBaselineSectionsLegacy
+    : (text) => splitBaselineSections(text, { groupNested: groupNestedBaseline });
+  const useLegacyPriorityBudget = legacyHeadingSplit || groupNestedBaseline;
+  const clip = (text, limit, preserveLeadingIndent = false) =>
+    clipForPrompt(text, limit, preserveLeadingIndent, { allowUnmarkedShortClip: useLegacyPriorityBudget });
   const blocks = [];
   const priorityBaselineParts = [];
   const docBaselineParts = [];
@@ -1456,7 +1585,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
 
   // Header metadata (Room title, lineup legend, room images)
   const titleLine = `Room title: ${effectiveRoomTitle(room)}`;
-  pushBlock(clipForPrompt(titleLine, Math.min(titleLine.length, remaining)), true);
+  pushBlock(clip(titleLine, Math.min(titleLine.length, remaining)), true);
 
   const seats = seatNameMap(room);
   if (seats.size && remaining > 40) {
@@ -1465,13 +1594,13 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
         .sort((a, b) => a[0] - b[0])
         .map(([num, name]) => `- Seat ${num} = ${name}`)
         .join("\n");
-    pushBlock(clipForPrompt(legend, Math.min(legend.length, Math.max(0, remaining - 2))), true);
+    pushBlock(clip(legend, Math.min(legend.length, Math.max(0, remaining - 2))), true);
   }
 
   const images = collectRoomImages(room);
   if (images.length && remaining > 40) {
     const imgBlock = "Room images (only valid imageId values):\n" + images.map(img => `- ${img.id}: ${img.name}`).join("\n");
-    pushBlock(clipForPrompt(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
+    pushBlock(clip(imgBlock, Math.min(imgBlock.length, Math.max(0, remaining - 2))), true);
   }
 
   const slate = typeof room?.slate === "string" && room.slate.trim()
@@ -1489,39 +1618,6 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
     ...splitFn(d.text),
   }));
 
-  // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
-  const priorityPieces = [];
-  for (const sec of slateSplit.priority) {
-    priorityPieces.push({ label: "[Slate baseline]", text: sec });
-  }
-  for (const d of docSplits) {
-    for (const sec of d.priority) {
-      priorityPieces.push({ label: `[Doc baseline: ${d.name}]`, text: sec });
-    }
-  }
-  if (priorityPieces.length && remaining > 80) {
-    const header = "Baseline context (existing state — ground 'today' here):\n";
-    const availForPriority = Math.max(0, remaining - 2 - header.length);
-    const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
-    const kept = [];
-    const keptBodies = [];
-    let usedInPriority = 0;
-    for (const piece of priorityPieces) {
-      const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
-      if (pieceAvail < 60) break;
-      const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
-      if (!body) continue;
-      const entry = `${piece.label}\n${body}`;
-      kept.push(entry);
-      keptBodies.push(body);
-      usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
-    }
-    if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
-      priorityBaselineParts.push(...keptBodies);
-    }
-  }
-
-  // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
   const slateRest = slateSplit.rest;
   const docRests = docSplits.filter(d => d.rest);
   const slateHeader = "Slate:\n";
@@ -1539,6 +1635,114 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
     const rawRepliesLen = okReplies.reduce((sum, r) => sum + r.text.length, 0) + headerLen + perOverhead;
     sections.push({ key: "replies", cap: 2600, headerLen, rawLen: rawRepliesLen });
   }
+
+  // 1. Prioritize baseline / "Existing material" / "Today's game" sections from BOTH Slate and docs intact.
+  const priorityPieces = [];
+  const pushPriority = (sourceKey, label, sec) => {
+    priorityPieces.push(typeof sec === "string"
+      ? { sourceKey, label, text: sec }
+      : { sourceKey, label, ...sec });
+  };
+  for (const sec of slateSplit.priority) pushPriority("slate", "[Slate baseline]", sec);
+  for (let di = 0; di < docSplits.length; di++) {
+    const d = docSplits[di];
+    for (const sec of d.priority) pushPriority(`doc:${di}`, `[Doc baseline: ${d.name}]`, sec);
+  }
+  if (priorityPieces.length && remaining > 80) {
+    const header = "Baseline context (existing state — ground 'today' here):\n";
+    const maxAvailForPriority = Math.max(0, remaining - 2 - header.length);
+    const kept = [];
+    const keptBodies = [];
+    let usedInPriority = 0;
+    if (useLegacyPriorityBudget) {
+      const maxPerPriority = Math.min(2400, Math.floor(maxAvailForPriority / priorityPieces.length));
+      for (const piece of priorityPieces) {
+        const pieceAvail = maxAvailForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
+        if (pieceAvail < 60) break;
+        const body = clip(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
+        if (!body) continue;
+        const entry = `${piece.label}\n${body}`;
+        kept.push(entry);
+        keptBodies.push(body);
+        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+      }
+    } else {
+      // Group consecutive pieces by source so each source label appears once and sources share budget fairly.
+      const groups = [];
+      let rawPriorityTotalLen = 0;
+      for (let i = 0; i < priorityPieces.length; i++) {
+        const p = priorityPieces[i];
+        const hasBody = Boolean(p.body && p.body.trim());
+        const item = { ...p, hasBody, hasChildren: false, order: i };
+        let g = groups.at(-1);
+        if (!g || g.sourceKey !== p.sourceKey) {
+          g = { sourceKey: p.sourceKey, label: p.label, pieces: [], rawLen: p.label.length + 1, order: groups.length };
+          groups.push(g);
+          rawPriorityTotalLen += (groups.length > 1 ? 2 : 0) + p.label.length + 1;
+        } else {
+          g.rawLen += 2;
+          rawPriorityTotalLen += 2;
+        }
+        g.pieces.push(item);
+        g.rawLen += p.text.length;
+        rawPriorityTotalLen += p.text.length;
+      }
+      for (const g of groups) {
+        for (const p of g.pieces) {
+          if (p.parent !== null && p.parent !== undefined && g.pieces[p.parent]) {
+            g.pieces[p.parent].hasChildren = true;
+          }
+        }
+        for (const p of g.pieces) {
+          p.minShare = minUsablePieceShare(p);
+        }
+        const chainCost = (p) => {
+          let total = 0;
+          let count = 0;
+          const seen = new Set();
+          let cur = p;
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            total += cur.minShare;
+            count += 1;
+            cur = cur.parent !== null && cur.parent !== undefined ? g.pieces[cur.parent] : null;
+          }
+          return total + (count - 1) * 2;
+        };
+        const bodyPieces = g.pieces.filter(p => p.hasBody);
+        const pool = bodyPieces.length ? bodyPieces : g.pieces;
+        g.minCost = g.label.length + 1 + Math.min(...pool.map(chainCost));
+      }
+
+      // M3: reserve packet budget for non-priority sections (proposals/remaining Slate, docs, replies)
+      // before allocating the priority-baseline pool, while preserving up to 2400 chars for baseline when needed.
+      const nonPriorityReserve = sections.reduce((sum, s) => sum + Math.min(s.rawLen, s.cap) + 2, 0);
+      const minGroupsTotalLen = groups.reduce((sum, g, i) => sum + (i ? 2 : 0) + g.minCost, 0);
+      const priorityFloor = Math.min(maxAvailForPriority, rawPriorityTotalLen, Math.max(2400, minGroupsTotalLen));
+      const effectiveReserve = Math.min(nonPriorityReserve, Math.max(0, maxAvailForPriority - priorityFloor));
+      const availForPriority = Math.max(0, maxAvailForPriority - effectiveReserve);
+
+      for (const { item: g, share: gShare } of allocateFairly(groups, availForPriority, g => g.minCost, g => g.rawLen)) {
+        const contentBudget = gShare - g.label.length - 1;
+        const allocatedPieces = allocateFairly(
+          g.pieces,
+          contentBudget,
+          p => p.minShare,
+          p => p.text.length,
+          p => (p.hasBody ? 0 : 1e9) + p.minShare,
+        );
+        const formatted = allocatedPieces.map(({ item, share }) => formatBaselinePiece(item, share, clip)).filter(Boolean);
+        if (!formatted.length) continue;
+        kept.push(`${g.label}\n${formatted.join("\n\n")}`);
+        keptBodies.push(...formatted);
+      }
+    }
+    if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
+      priorityBaselineParts.push(...keptBodies);
+    }
+  }
+
+  // 2. Allocate remaining budget across Slate head, non-priority doc excerpts, and completed replies.
 
   const sepBudget = sections.length * 2;
   const usable = Math.max(0, remaining - sepBudget);
@@ -1565,7 +1769,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
 
   const slateBudget = allocated.get("slate") ?? 0;
   if (slateRest && slateBudget > slateHeader.length) {
-    const body = clipForPrompt(slateRest, slateBudget - slateHeader.length, true);
+    const body = clip(slateRest, slateBudget - slateHeader.length, true);
     if (body && pushBlock(slateHeader + body)) {
       emittedSlateBaseline = stripProposalSlateSections(body);
     }
@@ -1585,7 +1789,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       const slot = Math.floor((docRem - sepLen) / left);
       const bodyBudget = slot - label.length;
       if (bodyBudget < 10) continue;
-      const body = clipForPrompt(d.rest, bodyBudget, true);
+      const body = clip(d.rest, bodyBudget, true);
       if (!body) continue;
       const entry = label + body;
       docLines.push(entry);
@@ -1611,7 +1815,7 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
       const slot = Math.floor((repRem - sepLen) / left);
       const bodyBudget = slot - label.length;
       if (bodyBudget < 10) continue;
-      const body = clipForPrompt(r.text, bodyBudget);
+      const body = clip(r.text, bodyBudget);
       if (!body) continue;
       const entry = label + body;
       lines.push(entry);
@@ -1647,13 +1851,15 @@ export function buildChangesPacketWithBaseline(room) {
 }
 
 /**
- * Compute exact prior v2 packet/baseline inputs (pre-3090de571 and pre-M2 heading-split)
- * so unchanged rooms saved with those exact non-lossy v2 revisions keep their marks and notes.
+ * Compute exact prior v2 packet/baseline inputs (pre-3090de571, pre-M2 heading-split,
+ * and 5d5cf3e36 grouped nested baseline) so unchanged rooms saved with those exact
+ * non-lossy v2 revisions keep their marks and notes.
  */
 export function buildPriorV2PacketVariants(room) {
   return [
     buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: true }),
     buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: false }),
+    buildChangesPacketWithBaselineInternal(room, { groupNestedBaseline: true, omitSlateWhenPriorityOrDocs: false }),
   ].map(({ packetText, baselineParts }) => ({ packetText, baselineParts }));
 }
 

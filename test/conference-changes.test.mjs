@@ -5636,11 +5636,9 @@ test("Conf124 M1: preserve marks and notes for unchanged rooms saved with prior 
     });
     const current = buildChangesPacketWithBaseline(room);
     const currentRev = hashV2(room, current.packetText, current.baselineParts);
-    const [pre3090, preM2] = buildPriorV2PacketVariants(room);
-    const priorRevs = [
-      hashV2(room, pre3090.packetText, pre3090.baselineParts),
-      hashV2(room, preM2.packetText, preM2.baselineParts),
-    ];
+    const priorVariants = buildPriorV2PacketVariants(room);
+    assert.equal(priorVariants.length, 3, `${tc.name}: expected pre-3090de571, pre-M2, and grouped-nested prior v2 variants`);
+    const priorRevs = priorVariants.map(v => hashV2(room, v.packetText, v.baselineParts));
     assert.ok(priorRevs.some(r => r !== currentRev), `${tc.name}: expected at least one distinct prior v2 revision`);
 
     for (const savedRev of new Set(priorRevs)) {
@@ -6171,5 +6169,1926 @@ test("shared conference model name rules preserve exact display names for friend
       clientInline = clientInline.replace(pattern, friendly);
     }
     assert.equal(clientInline, expectedInline, `INLINE_MODEL_RULES(${JSON.stringify(id)})`);
+  }
+});
+
+test("Conf126 M2 (idea-3997): budget nested baseline subsections individually, keep Refueling quote valid, and migrate grouped v2 revision", async () => {
+  const refuelingFact = "Fuel cells are replaced every twelve hours at the north depot.";
+  const nestedProposalChild = "Proposed drone bay doubles daily fuel usage.";
+  const proposalCurrentState = "Proposed current state note must never ground Today.";
+
+  const scenarios = [
+    {
+      name: "single very long subsection before Refueling (>12k grouped block)",
+      subsections: [
+        "### Long Generator History\n" + "Old turbine maintenance log entry describing bearings and gaskets. ".repeat(200),
+      ],
+    },
+    {
+      name: "multiple long subsections totaling near packet budget before Refueling",
+      subsections: [
+        "### Subsection Alpha\n" + "Alpha shelter power routing stays wired across both corridors. ".repeat(100),
+        "### Subsection Beta\n" + "Beta battery banks charge off solar arrays during clear afternoons. ".repeat(100),
+      ],
+    },
+  ];
+
+  const hashV2 = (room, packetText, baselineParts) => {
+    const latest = [...(room.rounds ?? [])].reverse().find(r => r.status === "done");
+    const activeDocs = (room.docs ?? [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => [d.id ?? "", d.name ?? "", d.text]);
+    const contributingReplies = (latest?.replies ?? [])
+      .filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
+      .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text]);
+    const payload = JSON.stringify([
+      latest?.roundId ?? null,
+      packetText,
+      baselineParts,
+      effectiveRoomTitle(room),
+      effectiveSeatLegendKey(room),
+      effectiveRoomImagesKey(room),
+      typeof room?.slate === "string" ? room.slate : "",
+      activeDocs,
+      contributingReplies,
+    ]);
+    return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
+  };
+
+  for (const sc of scenarios) {
+    const slate = [
+      "## Proposals",
+      "- Switch depots to automated refueling arms.",
+      "",
+      "### Current state",
+      `- ${proposalCurrentState}`,
+      "",
+      "## Existing material",
+      "- Camp fires burn for six hours.",
+      "",
+      ...sc.subsections,
+      "",
+      "### Proposed tweaks inside baseline",
+      "- Move the fuel depot closer to the gate.",
+      "",
+      "#### Nested detail under proposed tweaks",
+      `- ${nestedProposalChild}`,
+      "",
+      "### Refueling",
+      `- ${refuelingFact}`,
+    ].join("\n");
+
+    const room = { title: sc.name, lineup, slate, docs: [], rounds: [] };
+    const packetWithBaseline = buildChangesPacketWithBaseline(room);
+    assert.ok(
+      packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+      `${sc.name}: packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+    );
+    assert.ok(packetWithBaseline.packetText.includes(refuelingFact), `${sc.name}: packet must keep ### Refueling fact`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), `${sc.name}: baselineCorpus must keep ### Refueling fact`);
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(nestedProposalChild), `${sc.name}: nested proposal child must be excluded`);
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalCurrentState), `${sc.name}: ### Current state under ## Proposals must be excluded`);
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Depot",
+          title: "Refueling cadence",
+          today: refuelingFact,
+          todayQuote: refuelingFact,
+          change: "Extend replacement cadence to sixteen hours.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Depot",
+          title: "Nested proposal child rejected",
+          today: nestedProposalChild,
+          todayQuote: nestedProposalChild,
+          change: "Adjust drone bay fuel.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Depot",
+          title: "Proposal current state rejected",
+          today: proposalCurrentState,
+          todayQuote: proposalCurrentState,
+          change: "Reject spoofed baseline under proposals.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packetWithBaseline);
+
+    assert.equal(parsed.cards[0].today, refuelingFact, `${sc.name}: Refueling fact must validate as Today quote`);
+    assert.equal(parsed.cards[0].todayQuote, refuelingFact, `${sc.name}: Refueling todayQuote must be preserved`);
+    assert.equal(parsed.cards[1].today, "Not stated", `${sc.name}: child of nested proposal must stay rejected`);
+    assert.equal(parsed.cards[2].today, "Not stated", `${sc.name}: ### Current state under ## Proposals must stay rejected`);
+  }
+
+  // Unchanged room saved with 5d5cf3e36's grouped nested v2 revision stays final with marks and notes preserved.
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const migrationSlate = [
+    "## Existing material",
+    "- Camp fires burn for six hours.",
+    "",
+    "### Long Subsection",
+    "Routine camp supply inventory note. ".repeat(120),
+    "",
+    "### Refueling",
+    `- ${refuelingFact}`,
+  ].join("\n");
+  const room = await service.create({
+    title: "Grouped V2 Migration",
+    squad: "efi",
+    lineup,
+    slate: migrationSlate,
+  });
+  const current = buildChangesPacketWithBaseline(room);
+  const currentRev = hashV2(room, current.packetText, current.baselineParts);
+  const priorVariants = buildPriorV2PacketVariants(room);
+  const groupedVariant = priorVariants[2];
+  const groupedRev = hashV2(room, groupedVariant.packetText, groupedVariant.baselineParts);
+  assert.notEqual(groupedRev, currentRev, "5d5cf3e36 grouped nested v2 revision must differ from individual subsection v2 revision");
+
+  const card = {
+    id: "refuel-001",
+    section: "Depot",
+    title: "Refueling cadence",
+    today: refuelingFact,
+    todayQuote: refuelingFact,
+    change: "Extend to sixteen hours.",
+    why: "Fewer depot runs",
+    size: "S",
+    modelsFor: [seatA.label],
+    modelsAgainst: [],
+    split: false,
+    picture: { kind: "swap", before: refuelingFact, after: "Sixteen hours" },
+  };
+  card.fingerprint = cardProposalFingerprint(card);
+
+  const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const target = disk.rooms.find(r => r.id === room.id);
+  target.changes = {
+    roundId: null,
+    sourceRoundId: null,
+    sourceRevision: groupedRev,
+    generatedAt: "2026-12-27T12:40:00.000Z",
+    source: "model",
+    final: true,
+    cards: [card],
+    questions: [],
+    marks: {
+      cards: { [card.id]: { mark: "keep", note: "Keep refueling note", fingerprint: card.fingerprint } },
+      questions: {},
+      roomNote: "Grouped v2 room note stays intact",
+    },
+  };
+  writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+  const fetched = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.changes.final, true, "grouped 5d5cf3e36 v2 revision must remain final");
+  assert.equal(Boolean(fetched.needsGenerate), false, "grouped 5d5cf3e36 v2 revision must not require regenerate");
+  assert.equal(fetched.changes.sourceRevision, currentRev, "migrated room must pin to new v2 revision");
+  assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card.id]?.note, "Keep refueling note");
+  assert.equal(fetched.changes.marks.roomNote, "Grouped v2 room note stays intact");
+
+  await service.patch(room.id, { slate: `${migrationSlate}\n- Real edit.` });
+  const afterEdit = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterEdit.changes.final, false, "real edit must still invalidate migrated grouped revision");
+  assert.equal(afterEdit.needsGenerate, true);
+});
+
+test("Conf128 L1 (idea-4001): A->B->A mutation while write is queued aborts inside lock with store byte-for-byte unchanged", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const lockFile = `${roomsFile}.lock`;
+  let extractCalls = 0;
+  let capturedSignal = null;
+  let extractorEntered;
+  let releaseExtractor;
+  opts.runExtractor = async (runOpts) => {
+    extractCalls += 1;
+    if (extractCalls === 1) {
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Saved initial card",
+          today: "Camp fires burn for six hours.",
+          todayQuote: "Camp fires burn for six hours.",
+          change: "Keep initial card intact",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    }
+    capturedSignal = runOpts?.signal ?? null;
+    extractorEntered?.();
+    await new Promise(resolve => { releaseExtractor = resolve; });
+    return JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Stale cancelled A->B->A card",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Must never overwrite after A->B->A abort",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const slateA = "## Existing material\n- Camp fires burn for six hours.";
+  const slateB = "## Existing material\n- Camp fires burn for nine hours.";
+  const room = await service.create({
+    title: "ABA Lock Cancel Race",
+    squad: "efi",
+    lineup,
+    slate: slateA,
+  });
+  const initialGen = await service.generateChanges(room.id);
+  assert.equal(initialGen.final, true);
+  assert.equal(initialGen.source, "model");
+  assert.equal(initialGen.cards[0].title, "Saved initial card");
+
+  const markRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: revOf(initialGen),
+    cardId: initialGen.cards[0].id,
+    fingerprint: initialGen.cards[0].fingerprint,
+    mark: "keep",
+    note: "Preserve across A->B->A",
+    roomNote: "Owner note stays intact",
+  });
+  assert.equal(markRes.status, 200);
+
+  // Advance sourceRevision so extraction #2 runs cleanly with no running round.
+  await service.changeDoc(room.id, { input: { name: "notes.md", text: "Lanterns stay lit until dawn.", enabled: true } });
+  const targetRevision = service.getChanges(room.id).changes.sourceRevision;
+  const beforeChangesSnapshot = structuredClone(stored().find(r => r.id === room.id).changes);
+  const beforeHistorySnapshot = structuredClone(stored().find(r => r.id === room.id).changesHistory);
+
+  const enteredPromise = new Promise(resolve => { extractorEntered = resolve; });
+  const genPromise = service.generateChanges(room.id);
+  await enteredPromise;
+  assert.ok(capturedSignal, "expected AbortSignal to be passed into runExtractor");
+  assert.equal(capturedSignal.aborted, false);
+
+  const origSetTimeout = globalThis.setTimeout;
+  let capturedRetry = null;
+  let acquired = false;
+  try {
+    acquired = tryCreateLock(lockFile, process.pid, { budgetMs: 0 });
+    assert.equal(acquired, true, "expected to acquire conference-rooms.json.lock");
+
+    // Capture the first 10ms withFileLock retry timer so genPromise stays deterministically queued
+    // right after passing the pre-lock abort check and before executing its write callback.
+    let retryCaught;
+    const retryCaughtPromise = new Promise(resolve => { retryCaught = resolve; });
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (!capturedRetry && ms === 10) {
+        capturedRetry = () => fn(...args);
+        retryCaught();
+        return { unref() {}, ref() {} };
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+
+    releaseExtractor();
+    await retryCaughtPromise;
+    globalThis.setTimeout = origSetTimeout;
+    assert.equal(capturedSignal.aborted, false, "job must pass the pre-lock check before A->B mutation");
+
+    // Release lock so A->B and B->A patches execute cleanly while genPromise's retry is still paused.
+    rmSync(lockFile, { force: true });
+    acquired = false;
+
+    await service.patch(room.id, { slate: slateB });
+    assert.equal(capturedSignal.aborted, true, "A->B mutation must abort the queued extraction controller");
+
+    await service.patch(room.id, { slate: slateA });
+    assert.equal(service.getChanges(room.id).changes.sourceRevision, targetRevision, "B->A must restore exact targetRevision");
+    assert.equal(stored().find(r => r.id === room.id).rounds.some(r => r.status === "running"), false, "no round must be running");
+
+    const beforeRawBytes = readFileSync(roomsFile);
+
+    // Resume genPromise's queued lock attempt: only abortController.signal.aborted can stop the write.
+    const retry = capturedRetry;
+    capturedRetry = null;
+    retry();
+    const genResult = await genPromise;
+
+    assert.equal(extractCalls, 2);
+    assert.equal(genResult.final, false, "aborted queued write must not return final model cards");
+    assert.notEqual(genResult.cards?.[0]?.title, "Stale cancelled A->B->A card");
+    assert.equal(readFileSync(roomsFile).equals(beforeRawBytes), true, "store must remain byte-for-byte unchanged");
+
+    const afterRoom = stored().find(r => r.id === room.id);
+    assert.deepEqual(afterRoom.changes, beforeChangesSnapshot, "saved cards and marks must remain untouched");
+    assert.deepEqual(afterRoom.changesHistory, beforeHistorySnapshot, "changesHistory must remain untouched");
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    if (acquired) rmSync(lockFile, { force: true });
+    if (capturedRetry) {
+      const retry = capturedRetry;
+      capturedRetry = null;
+      retry();
+    }
+  }
+});
+
+test("Conf130 M1: 11,707-char History body + short ### Refueling fits in full and validates quote", () => {
+  const refuelingFact = "Fuel swaps every day.";
+  const historyBody = ("### History\n" + "Old turbine log entry. ").padEnd(11_707, "x");
+  assert.equal(historyBody.length, 11_707);
+
+  const slate = [
+    "## Existing material",
+    "",
+    historyBody,
+    "",
+    "### Refueling",
+    refuelingFact,
+  ].join("\n");
+
+  const room = { title: "Conf130 M1", lineup, slate, docs: [], rounds: [] };
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must include trailing ### Refueling in full");
+  assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), "baselineCorpus must include trailing ### Refueling");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Refueling cadence",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: "Switch to automated daily swaps.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact, "trailing short subsection fitting in full must not be dropped");
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf130 M2: 100-subsection attachment with 120-char filename deduplicates label and validates refueling fact", () => {
+  const longName = `${"a".repeat(117)}.md`;
+  assert.equal(longName.length, 120);
+  const refuelingFact = "Fuel swaps every day.";
+
+  const docLines = ["## Existing material"];
+  for (let i = 1; i <= 99; i++) {
+    docLines.push("", `### Section ${i}`, `Note ${i} describes depot wiring.`);
+  }
+  docLines.push("", "### Refueling", refuelingFact);
+
+  const room = {
+    title: "Conf130 M2",
+    lineup,
+    slate: "",
+    docs: [{ name: longName, text: docLines.join("\n") }],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(
+    packetWithBaseline.packetText.length < 5500,
+    `deduplicated doc header packet should stay compact, got ${packetWithBaseline.packetText.length}`,
+  );
+
+  const label = `[Doc baseline: ${longName}]`;
+  const labelOccurrences = packetWithBaseline.packetText.split(label).length - 1;
+  assert.equal(labelOccurrences, 1, `source label must appear once, found ${labelOccurrences}`);
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must retain trailing refueling fact");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Refueling cadence",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: "Automate depot refueling.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact);
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf130 M3: 10 long baseline sections + 1 proposal preserves proposal and baseline facts without starving non-priority sections", () => {
+  const proposalLine = "Install automated solar battery swap bays at the north depot.";
+  const refuelingFact = "Fuel swaps every day.";
+  const replyLine = "REPLY_MARKER: Sol agrees battery swaps reduce night shifts.";
+  const slateParts = ["## Existing material"];
+  for (let i = 1; i <= 9; i++) {
+    slateParts.push(
+      "",
+      `### Baseline section ${i}`,
+      `Baseline_${i}_start: ` + `Detailed existing camp logistics entry for sector ${i}. `.repeat(32),
+    );
+  }
+  slateParts.push(
+    "",
+    "### Refueling",
+    refuelingFact,
+    "",
+    "## Proposals",
+    `- ${proposalLine}`,
+  );
+
+  const room = {
+    title: "Conf130 M3",
+    lineup,
+    slate: slateParts.join("\n"),
+    docs: [],
+    rounds: [],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(proposalLine), "Slate proposal must never be starved out by baseline sections");
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "### Refueling baseline subsection must be preserved");
+  for (let i = 1; i <= 9; i++) {
+    assert.ok(packetWithBaseline.packetText.includes(`Baseline_${i}_start:`), `baseline section ${i} must keep budgeted room`);
+  }
+  const slateLabelCount = packetWithBaseline.packetText.split("[Slate baseline]").length - 1;
+  assert.equal(slateLabelCount, 1, "consecutive Slate baseline subsections should share one [Slate baseline] label");
+  assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalLine), "proposal must never enter baselineCorpus");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Daily refueling",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: proposalLine,
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Depot",
+        title: "Proposal cannot ground Today",
+        today: proposalLine,
+        todayQuote: proposalLine,
+        change: "Reject proposal spoof.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact);
+  assert.equal(parsed.cards[1].today, "Not stated");
+
+  // Also ensure round replies are not starved when 10 long baseline sections + proposal are present.
+  const roomWithReply = {
+    ...room,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: replyLine }],
+    }],
+  };
+  const packetWithReply = buildChangesPacketWithBaseline(roomWithReply);
+  assert.ok(packetWithReply.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(packetWithReply.packetText.includes(proposalLine), "proposal must be preserved with replies present");
+  assert.ok(packetWithReply.packetText.includes(replyLine), "round reply must be preserved with 10 long baseline sections");
+  assert.ok(packetWithReply.packetText.includes(refuelingFact), "### Refueling must be preserved with replies present");
+});
+
+test("Conf132 M1: 40 baseline subsections + Refueling (<60-char allocation) + proposal + doc + reply grounds fact", () => {
+  const refuelingFact = "Fuel swaps every day.";
+  const proposalLine = "Install automated solar battery swap bays at the north depot.";
+  const replyLine = "REPLY_MARKER: Sol agrees battery swaps reduce night shifts.";
+  const docMarker = "DOC_MARKER: Legacy tank pressure logs.";
+
+  const slateParts = ["## Existing material"];
+  for (let i = 1; i <= 40; i++) {
+    slateParts.push(
+      "",
+      `### Baseline section ${i}`,
+      `Baseline_${i}_start: ` + `Detailed existing camp logistics entry for sector ${i}. `.repeat(6),
+    );
+  }
+  slateParts.push(
+    "",
+    "### Refueling",
+    `${refuelingFact} ` + "Additional routine refueling bay notes for operators. ".repeat(3),
+    "",
+    "## Proposals",
+    `- ${proposalLine} ` + "Longer proposal detail describing rollout phases and wiring. ".repeat(80),
+  );
+
+  const room = {
+    title: "Conf132 M1",
+    lineup,
+    slate: slateParts.join("\n"),
+    docs: [{ name: "tanks.md", text: `${docMarker} ` + "Attachment note for legacy tanks. ".repeat(120) }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: `${replyLine} ` + "Detailed seat rationale. ".repeat(120) }],
+    }],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  const lines = packetWithBaseline.packetText.split("\n");
+  const refuelIdx = lines.findIndex(line => line.startsWith("### Refueling"));
+  assert.ok(refuelIdx >= 0, "packet must emit ### Refueling subsection even when allocated < 60 chars");
+  const refuelExcerpt = lines.slice(refuelIdx, refuelIdx + 2).join("\n");
+  assert.ok(
+    refuelExcerpt.length > 0 && refuelExcerpt.length < 60,
+    `test must exercise sub-60-char allocation, got ${refuelExcerpt.length}: ${refuelExcerpt}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must retain refueling fact in sub-60-char excerpt");
+  assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), "baselineCorpus must retain refueling fact");
+  assert.ok(packetWithBaseline.packetText.includes(proposalLine), "proposal must remain present");
+  assert.ok(packetWithBaseline.packetText.includes(docMarker), "attachment must remain present");
+  assert.ok(packetWithBaseline.packetText.includes(replyLine), "completed reply must remain present");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Daily refueling",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: proposalLine,
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact, "sub-60-char Refueling excerpt must ground Today");
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
+
+test("Conf134 M1: 40 nested Slate subsections with long headings preserve body facts and quote grounding", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fact = "Fuel swaps every day.";
+  const proposal = "Install automated battery swaps.";
+  const slate = [
+    "## Existing material",
+    ...Array.from({ length: 40 }, (_, n) =>
+      "### Depot sector " + n + " existing equipment inventory and maintenance notes for operators\n"
+      + (n === 0 ? fact : "The access rail closes each evening.") + " "
+      + "Supporting text for this sector. ".repeat(5)),
+    "## Proposals\n" + proposal + " " + "Detailed rollout plan. ".repeat(220),
+  ].join("\n\n");
+  const room = {
+    title: "Depot",
+    lineup: [seat],
+    slate,
+    docs: [{ name: "notes.md", text: "Legacy tanks. ".repeat(240) }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat, status: "ok", text: "Detailed seat rationale. ".repeat(130) }],
+    }],
+  };
+
+  const packet = buildChangesPacketWithBaseline(room);
+  assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.equal(packet.packetText.includes(fact), true, "fact must be present in packet");
+  assert.equal(packet.baselineCorpus.includes(fact), true, "fact must be present in baseline corpus");
+  assert.equal(packet.packetText.includes(proposal), true, "proposal must remain present");
+
+  const { cards: [card] } = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Depot",
+      title: "Daily refueling",
+      today: fact,
+      todayQuote: fact,
+      change: proposal,
+      modelsFor: [seat.label],
+    }],
+  }), room, packet);
+  assert.equal(card.today, fact);
+  assert.equal(card.todayQuote, fact);
+
+  const subParts = packet.baselineParts.filter(p => p.startsWith("### "));
+  assert.ok(subParts.length > 0, "must emit baseline subsections");
+  assert.equal(subParts.filter(p => !p.includes("\n")).length, 0, "no body-bearing subsection may be heading-only");
+});
+
+test("Conf134 M1: no heading-only excerpt across heading lengths and subsection counts", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const proposal = "Install automated battery swaps.";
+  for (const hLen of [20, 60, 120, 250]) {
+    for (const count of [10, 40, 80]) {
+      const heading = ("### " + "H".repeat(hLen)).slice(0, hLen);
+      const slate = [
+        "## Existing material",
+        ...Array.from({ length: count }, (_, i) => `${heading} ${i}\nBody_${i}_fact: operational note. ` + "Detail. ".repeat(10)),
+        "## Proposals\n" + proposal + " " + "Rollout plan. ".repeat(220),
+      ].join("\n\n");
+      const room = {
+        title: "Matrix",
+        lineup: [seat],
+        slate,
+        docs: [{ name: "d.md", text: "Legacy. ".repeat(300) }],
+        rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+      };
+      const packet = buildChangesPacketWithBaseline(room);
+      assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `hLen=${hLen} count=${count}`);
+      const subParts = packet.baselineParts.filter(p => p.startsWith("### "));
+      const headingOnly = subParts.filter(p => !p.includes("\n"));
+      assert.ok(subParts.length > 0, `hLen=${hLen} count=${count}: must emit subsections`);
+      assert.equal(headingOnly.length, 0, `hLen=${hLen} count=${count}: emitted ${headingOnly.length} heading-only excerpts`);
+    }
+  }
+});
+
+test("Conf134 M1: long Slate and attachment baseline are both represented under tight pressure", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const proposal = "Install automated battery swaps.";
+  const slate = [
+    "## Existing material",
+    ...Array.from({ length: 60 }, (_, i) => `### Slate sector ${i} long inventory heading name for operators\nSlateFact_${i}: steady. ` + "Detail. ".repeat(10)),
+    "## Proposals\n" + proposal + " " + "Rollout plan. ".repeat(500),
+  ].join("\n\n");
+  const docText = [
+    "## Existing material",
+    ...Array.from({ length: 5 }, (_, i) => `### Attachment rule ${i} long safety heading name for operators\nDocFact_${i}: intact. ` + "Detail. ".repeat(10)),
+    "## Notes\n" + "Extra. ".repeat(600),
+  ].join("\n\n");
+  const room = {
+    title: "Fairness",
+    lineup: [seat],
+    slate,
+    docs: [{ name: "rules.md", text: docText }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }],
+  };
+
+  const packet = buildChangesPacketWithBaseline(room);
+  assert.ok(packet.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.equal(packet.packetText.includes("[Slate baseline]"), true);
+  assert.equal(packet.packetText.includes("[Doc baseline: rules.md]"), true);
+  assert.equal(packet.packetText.includes("SlateFact_0:"), true, "Slate baseline must carry body facts");
+  assert.equal(packet.packetText.includes("DocFact_0:"), true, "attachment baseline must carry body facts");
+  assert.equal(packet.packetText.includes(proposal), true, "proposal reserve must remain intact");
+  const headingOnly = packet.baselineParts.filter(p => p.startsWith("### ") && !p.includes("\n"));
+  assert.equal(headingOnly.length, 0, "no body-bearing subsection may be heading-only");
+});
+
+test("Conf134 M1: prior v2 packet variants 1 and 2 remain byte-for-byte identical to 153b08d67", () => {
+  // Fixed SHA-256 digests computed directly from 153b08d67:server/conference-changes.mjs (no git call at test time).
+  const expected = [
+    ["9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8", "9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8", "9d01e7d94f3359409193c4621bb86bffaf2b5caa7d9d1fe4a5f0ca807a484ae8"],
+    ["8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b", "8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b", "8f72b7fffd2e7ec1337b5eb63b187a8b8c68c77c0d629e720c68cf54d552505b"],
+    ["7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187", "7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187", "7705e8e55247dd097eb08332a101140ae6e655b3d9398b278ce94b499a297187"],
+    ["3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11", "3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11", "3da9e220ae5cbd89f5afb45a2a70923b2820041adfd5bdf8aa38addc1fa66f11"],
+    ["bb7a66613628d57d15579c0a51d672ef499fb1f92865e6e17514a7f4f54b8f1f", "bb7a66613628d57d15579c0a51d672ef499fb1f92865e6e17514a7f4f54b8f1f", "5137d158678c59ae2cc67907c61904a87272a011dd8f1d9487fc3165a61f153b"],
+    ["bb89d8426244bbbef25a08af925febc94a93e09696fa39490c60df023cfe09e5", "bb89d8426244bbbef25a08af925febc94a93e09696fa39490c60df023cfe09e5", "47addcd2caed36991ab1c469191acf2c163f62fb57e7bf8495217f70530c1ffb"],
+    ["d0aa1089f8fb97034d0f5e4b42714406a316d2ed564cd62d2ba0dd6af5e68e71", "cfb249c3614459d806a44a996cb503000af600a2ee0cc41b92fdc79c5502b94d", "74cd2f9ed519189d03f3c2dbdfd0c8248b214a99b6fdd3d6aa4910973551d732"],
+    ["9a22165b2e0a89faec57a31b7c7a8edeb35dcd16bf6a0d51122740456860343f", "39c56c82e5af3e2471454b8a32376aa1e446ba04b9b7d3d7e654869e70db41e8", "4c9cd0859dc6e766031aa937e5bc8756fcace4df166107743c569b4509892d1a"],
+    ["c44bf2eee39c13b6a8e7695fde19078cd8fa32f5c451893328b18c97e33108a3", "4dfda3d195726159ae7ed63bb9b66e71fdc2724db37bdec980b729c4c8ae5e2e", "2e95ec5f6561c6ff4aa665cd1551cdce98d8a2e2701eeafd32ed91787e5a24d9"],
+    ["e40d8e1c434236d5b1289d18d2e6f4d049aaf5265d98858fefb0202c15138ce9", "64dcc8af4edf548a21e7a859f815568e4faeb2d5eb539b21ee0b7149bdbe8723", "ca164f7602cbf337e29467eba63b087ab5256817e92bad31e2a096d7e45e5e12"],
+    ["f8bd56e32fa1570912a5819bc96cc99ca500cccfa886e2eddfbfe60f0173d027", "09328d65f693daaeecfeb01e4f548aced75befcd7aee6d491c225117d2d4edd7", "d123ee73ad184a8564e6ab9f6bf2bc7f31099c74d55379386db0982382df1015"],
+    ["dcd0a1143a22f9e2c98492c0cc970db31eb3a5aeb6790f63efa95287acd59f9c", "1f2d28b01fd77c4840a972aedfca48eada9068b7f0e959970bb9138b07057599", "9b71bdb3da5526fd69506466cb22b7ca759a27194e463a4af777c18831669f0d"],
+    ["2ec7b35bbf21a4e11c1e9cac51d42fcf9a4d80e265efe05d9a457d8a09cc8efa", "12e2ee8c8f99311fda1205c76a2973d74ac47a8946213a3e41d45771e9437c9f", "dda3e7d763d837600572aa59b05a8f9626f903ddd353f39412fd05b0e802eeb3"],
+    ["6f9bb2df5d928f240ef03acc74f310cf68bcdfe746fe89850486fb6719c13a56", "5be1fefe033cda2532e05c51bd6c4b2b38eaf1fb79fe6a466ded4851dab7d411", "2e95709b266b9add2cfd3bbb3a6264efcfecad1f9fe8c5b8afb2355d1a5e923b"],
+    ["972d812d07854a5605e59fc7681695866ff70436f32b154824f98daf71a14319", "42b1e9d65f0b7297a1b19b001560a3b61e7ce2d6de461cbf2077e545266a4ba0", "26dabe20597af1ec39c0cf46399b5f423365efcacfa93a6c440852545040a38d"],
+    ["745b001677f4c2443aeb4be1b5474c5710404df8526822b915133aee10ff8aea", "173e1051b78a92fd2d508747f6f2618c4eada5e78f67c6087623b8d9b4c93eba", "5445473f7ba7ddbce5b9739918161e91b0fe2d4f6d276499930ed8d259597e9c"],
+    ["fd38a526ea9929ef18a0b934f56e1b702086f2679b225c75e743041e01e55350", "bd63bd828da2b03e9b76cfa364390e762e4634786d64c6eade429d8a61b77ccf", "70ac04bcccaa32d157d772ab74b55294ca4f1402a333ddaaa779d58d4ba9cdf8"],
+    ["aeda05f26d5dba1ccee40b92b661d31d8edbde9dd4bb1d9f2bbdb42847528d4a", "549551c8632f685f3b9599581c5d6e637724e51dc315791eefabd191656a1d8e", "e869942e48c88dd1cb467630c6fc0e7d4d2e9477a651ac0fa12cb298fb1ca6b2"],
+    ["bba63baebb2217fab9715fc423af2aca0a1854bf9384358c1034c874b64fe705", "f82c4704c03d9d7cf1b73e2aeae1b56d2cf42acc9956feea59b0518cffb6b484", "f82c4704c03d9d7cf1b73e2aeae1b56d2cf42acc9956feea59b0518cffb6b484"],
+    ["a1efaa989d8554ccf88a45bde1ab37535b338fd39e07a8bd983a0f5b4629bb8a", "5e1caa45b1192fbe5775068287cedf0ff63876e0c77ab129b722350b58c6d2bc", "5e1caa45b1192fbe5775068287cedf0ff63876e0c77ab129b722350b58c6d2bc"],
+    ["70f56600fd39bad3c683c24f051c041b813c1fbf2da0463463fa0f659ee4ed30", "4856780549d2a695cec595364384c2999898ce61d761ddcdd5217d5f6a15ffe0", "4856780549d2a695cec595364384c2999898ce61d761ddcdd5217d5f6a15ffe0"],
+    ["d44d49dcbbc93a4116e8284a6094b117e3ac9b9a6135de3cc290a4b300893a73", "85229ee85d3bd579a6d0af32df2a51734fd81d66b4e77ea4dfc6cc28a6db3eb1", "85229ee85d3bd579a6d0af32df2a51734fd81d66b4e77ea4dfc6cc28a6db3eb1"],
+    ["fd5b64aee6c66fccb68d7ea3d6c37266527ed1ee9f3fee27729a315146f051c9", "80abb9b7a78db8c23347bf42c9d267c8c3a21dfc32f6ae3797343917e33be334", "1ffcc20c162763adf366af24ef1efd5f4a7d8fe12e9f3df328a74a832c58f9ed"],
+    ["fce7617873afea0086e34f543f7cf2d67c111504541a611628ffe8271ee917fe", "835712cf756d6d59119d0d7f54d0b52b5be2997f6cdee7db544f6402c2b25f64", "6e2e645b9d874a02760a8628b111578c619fc19acdb30676f0c912462b62eed7"],
+    ["b5b0dcff758ea0fc630124af56de746ec85ed4b397351a388e84829685afba01", "908f643f543685313a81eec996484890d84bdcf1a9bb223e5a98e56d6c12f4af", "c18af973577a68998263446e93590d2bbd0cd95931a17066c0abc4f937a2a624"],
+    ["baf48e3ecfabb0fa5ce78cdbca39dd7744febc3261c84b3405899f5ab72dfd0b", "60a0b6cc92c50b3c14cd3857f0676007adad7ca6595b5c70821883cb0f3e009a", "a44b38774ec969b5772e2815d10d813804c149a4e11f57adad4f6d9e57714db5"],
+    ["f2c4ea95d1b524b73a420efd3dbb4409feaacf5bbdaf4a157c25a844d5526e32", "9f7cc3abb010cf72e1c7006ba8c6eb7f7de61a4c95a019fa1a6440160fdd7fb6", "c5e4a2f36edad42fd830cba299edd52aa2e09fdada095c91a24957b302ac25d5"],
+    ["0a59c33af096bda192212881ba2a084421cb536535695dfa3d8d0bedcc067e69", "d1f41eb59def4fa27302a3de82f7adcaa4c82e5652113c8496b03038bf76b9c8", "17cd70eac6d5521d2c4dfd03ec52500c0e7a23089f118f1e633a353efe14e4ce"],
+    ["bd3065266d2dede7b28df1a579a1430480d98aecde88ec0dfd384c096cef733e", "0932c1428cd51277eb154bdc9d5f2a148ef2b1a7efaee6b25437159cea34e930", "c93686a1b4266f23e7edeb08cefb2ae2d832746d695c47ff00f65314ca804f4c"],
+    ["5c4650be82bd154092acf495cd1c6364c8e211e047fe7699fd0433090abebd19", "29db986b5f6038018fc5c30310faf1c744d654ca523f803f5ef4482f3867a389", "6bcfb9ee0aee2dc1e2ab5b76558f84515808d37223961cca2cae42ca712cda98"],
+  ];
+  const sha = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const longSlate = [
+    "## Existing material",
+    ...Array.from({ length: 40 }, (_, i) => `### Depot sector ${i} long inventory heading\nFact_${i}: operational. ` + "Detail. ".repeat(6)),
+    "## Proposals\nSwitch to batteries. " + "Rollout. ".repeat(200),
+  ].join("\n\n");
+  const slates = [
+    "",
+    longSlate,
+    "## Existing material\r\n\r\n### Child\r\nFact.\r\n\r\n## Proposals\r\n### Fake baseline\r\nNope.",
+    "   Indented intro.\n\nExisting material\n===\nLine.\n\n    code block",
+    "## Existing material\n### 😀\n" + "🚀".repeat(8000),
+  ];
+  const docSets = [
+    [],
+    [{ name: "notes.md", text: "Legacy tanks. ".repeat(100) }],
+    [{ name: "base.md", text: "## Existing material\n### D1\nDoc fact.\n\n## Proposals\n### P\nNo." }],
+  ];
+  const roundSets = [
+    [],
+    [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Seat note. ".repeat(100) }] }],
+  ];
+
+  let idx = 0;
+  for (const slate of slates) {
+    for (const docs of docSets) {
+      for (const rounds of roundSets) {
+        const room = { title: "Parity", lineup: [seat], slate, docs, rounds };
+        const tipVariants = buildPriorV2PacketVariants(room);
+        const exp = expected[idx];
+        assert.equal(sha(tipVariants[0]), exp[0], `fixture ${idx} variant 1 must stay byte-for-byte identical`);
+        assert.equal(sha(tipVariants[1]), exp[1], `fixture ${idx} variant 2 must stay byte-for-byte identical`);
+        assert.equal(sha(tipVariants[2]), exp[2], `fixture ${idx} variant 3 must stay byte-for-byte identical`);
+        idx++;
+      }
+    }
+  }
+  assert.equal(idx, expected.length);
+});
+
+test("Conf137 M1: cut headings always carry …(cut) marker in ATX and Setext forms and across matrix", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const baseRoom = {
+    title: "Dose",
+    lineup: [seat],
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const CUT = " …(cut)";
+
+  // Exact reviewer M1 input in ATX (nested) and Setext forms.
+  for (const count of [140, 160, 800]) {
+    for (const format of ["nested", "setext"]) {
+      const headings = Array.from({ length: count }, (_, i) =>
+        format === "nested"
+          ? `### 100000 mg only in the old equipment ${i}`
+          : `100000 mg only in the old equipment ${i}\n---`,
+      );
+      const room = {
+        ...baseRoom,
+        slate: [
+          format === "nested" ? "## Existing material" : "# Existing material",
+          ...headings.map(h => `${h}\nMax dose`),
+          "## Proposals\n" + "Plan. ".repeat(1000),
+        ].join("\n\n"),
+      };
+      const result = buildChangesPacketWithBaseline(room);
+      assert.ok(result.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${format}/${count} exceeded cap`);
+      assert.ok(result.baselineParts.length > 0, `${format}/${count} must emit baseline parts`);
+      const slateParts = result.baselineParts.filter(p => p.includes("100000") || p.startsWith("### ") || p.endsWith("\nMax dose"));
+      assert.ok(slateParts.length > 0, `${format}/${count} must emit Slate baseline parts`);
+      for (const part of slateParts) {
+        const nl = part.lastIndexOf("\nMax dose");
+        assert.ok(nl > 0, `${format}/${count}: expected heading + Max dose body, got ${JSON.stringify(part)}`);
+        const emittedHeading = part.slice(0, nl);
+        const coreHeading = emittedHeading.replace(/\n(?:---|===)$/, "");
+        if (coreHeading.endsWith(CUT)) {
+          assert.ok(
+            emittedHeading.length >= 39,
+            `${format}/${count}: clipped heading shorter than 40-char budget: ${JSON.stringify(emittedHeading)}`,
+          );
+          const prefix = coreHeading.slice(0, -CUT.length);
+          assert.ok(
+            headings.some(h => h.startsWith(prefix)),
+            `${format}/${count}: clipped heading prefix not from source: ${JSON.stringify(emittedHeading)}`,
+          );
+        } else {
+          assert.ok(
+            headings.includes(emittedHeading),
+            `${format}/${count}: unmarked cut heading emitted: ${JSON.stringify(emittedHeading)}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Matrix over format, heading length, body length, and count: never emit an unmarked heading or body prefix.
+  const formats = {
+    atx: { root: "## Existing material", heading: (h) => `### ${h}` },
+    setext: { root: "# Existing material", heading: (h) => `${h}\n---` },
+    mixed: { root: "Existing material\n===", heading: (h) => `### ${h}` },
+  };
+  for (const [format, spec] of Object.entries(formats)) {
+    for (const count of [1, 10, 40, 80, 150]) {
+      for (const hPad of [0, 10, 20, 40, 60, 120, 250]) {
+        for (const bodyLen of [4, 8, 12, 30, 95, 600]) {
+          const sources = Array.from({ length: count }, (_, i) => ({
+            heading: spec.heading(hPad ? `Slot ${i} ${"h".repeat(hPad)}` : `Slot ${i}`),
+            body: `S_${i} fact. ${"b".repeat(bodyLen)}`.slice(0, bodyLen).trimEnd(),
+          }));
+          const room = {
+            ...baseRoom,
+            slate: [
+              spec.root,
+              ...sources.map(s => `${s.heading}\n${s.body}`),
+              "## Proposals\n" + "Plan. ".repeat(1000),
+            ].join("\n\n"),
+          };
+          const result = buildChangesPacketWithBaseline(room);
+          assert.ok(result.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${format}/${count}/${hPad}/${bodyLen}`);
+          const emitted = result.baselineParts.filter(p => p.startsWith("### Slot ") || p.startsWith("Slot "));
+          for (const part of emitted) {
+            const match = /^((?:### )?Slot (\d+)[\s\S]*?)\n(S_[\s\S]*)$/.exec(part);
+            assert.ok(match, `${format}/${count}/${hPad}/${bodyLen}: unexpected emitted part ${JSON.stringify(part)}`);
+            const [, emittedHeading, idxStr, emittedBody] = match;
+            const src = sources[Number(idxStr)];
+            assert.ok(src, `unknown source index ${idxStr}`);
+            if (emittedHeading !== src.heading) {
+              const coreHeading = emittedHeading.replace(/\n(?:---|===)$/, "");
+              assert.ok(
+                coreHeading.endsWith(CUT),
+                `${format}/${count}/${hPad}/${bodyLen}: unmarked heading cut ${JSON.stringify(emittedHeading)} of ${JSON.stringify(src.heading)}`,
+              );
+              assert.ok(
+                emittedHeading.length >= 39,
+                `${format}/${count}/${hPad}/${bodyLen}: clipped heading below 40-char budget: ${emittedHeading.length}`,
+              );
+              assert.ok(src.heading.startsWith(coreHeading.slice(0, -CUT.length)));
+            }
+            if (emittedBody !== src.body) {
+              assert.ok(
+                emittedBody.endsWith(CUT),
+                `${format}/${count}/${hPad}/${bodyLen}: unmarked body cut ${JSON.stringify(emittedBody)} of ${JSON.stringify(src.body)}`,
+              );
+              assert.ok(src.body.startsWith(emittedBody.slice(0, -CUT.length)));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Indented body fallback never emits an unmarked cut of a fact.
+  const indentedRoom = {
+    ...baseRoom,
+    slate: [
+      "## Existing material",
+      ...Array.from({ length: 60 }, (_, i) => `### Indented section ${i} with long heading padding here\n${" ".repeat(50)}IndentedFact_${i}: steady operational note for sector ${i}.`),
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+  };
+  const indentedResult = buildChangesPacketWithBaseline(indentedRoom);
+  assert.ok(indentedResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  for (const part of indentedResult.baselineParts.filter(p => p.startsWith("### Indented "))) {
+    const nl = part.indexOf("\n");
+    const emittedBody = part.slice(nl + 1);
+    if (!emittedBody.endsWith(CUT)) {
+      assert.ok(
+        emittedBody.includes("steady operational note"),
+        `unmarked cut of indented body: ${JSON.stringify(emittedBody)}`,
+      );
+    }
+  }
+});
+
+test("Conf137 M2: every baseline source gets one usable excerpt before non-priority sections reserve room", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const baseRoom = {
+    title: "Dose",
+    lineup: [seat],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const docs = [
+    { name: "notes.md", text: "Notes. ".repeat(500) },
+    ...Array.from({ length: 23 }, (_, i) => ({
+      name: `rules-${i}-${"x".repeat(105)}.md`,
+      text: `## Existing material\nAttachment fact ${i} holds. ` + "Extra. ".repeat(10),
+    })),
+  ];
+  const slateLead = "## Existing material\n### Slate basics\nSite is stable. ";
+
+  // Exact reviewer M2 input with short Slate: all 23 full facts survive.
+  const shortResult = buildChangesPacketWithBaseline({ ...baseRoom, docs, slate: slateLead });
+  assert.ok(shortResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  for (let i = 0; i < 23; i++) {
+    assert.ok(shortResult.baselineCorpus.includes(`Attachment fact ${i} holds.`), `short Slate missing full fact ${i}`);
+  }
+
+  // Exact reviewer M2 input with large Slate: all 23 attachments keep one usable excerpt (none dropped).
+  // Note: with MIN_CLIPPED_BODY_BUDGET = 30 and clipForPrompt reserving 8 chars for " …(cut)",
+  // each minimum-budget excerpt carries 22 body chars + " …(cut)" (e.g. "Attachment fact 0 hold …(cut)").
+  const largeResult = buildChangesPacketWithBaseline({
+    ...baseRoom,
+    docs,
+    slate: `${slateLead}${"Extra. ".repeat(5000)}\n\n## Proposals\n${"Plan. ".repeat(1000)}`,
+  });
+  assert.ok(largeResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(largeResult.packetText.includes("[Slate baseline]"), "Slate baseline must remain present");
+  for (let i = 0; i < 23; i++) {
+    assert.ok(
+      largeResult.packetText.includes(`[Doc baseline: rules-${i}-`),
+      `large Slate dropped attachment ${i}`,
+    );
+    assert.ok(
+      largeResult.baselineCorpus.includes(`Attachment fact ${i} `),
+      `large Slate dropped body excerpt for attachment ${i}`,
+    );
+    const part = largeResult.baselineParts.find(p => p.includes(`Attachment fact ${i} `));
+    assert.ok(part, `missing baseline part for attachment ${i}`);
+    assert.ok(
+      part.includes(`Attachment fact ${i} holds.`) || part.endsWith(" …(cut)"),
+      `attachment ${i} emitted unmarked cut: ${JSON.stringify(part)}`,
+    );
+  }
+
+  // When even the sum of all groups' minCost exceeds available packet space, cap is still respected.
+  const overflowDocs = Array.from({ length: 100 }, (_, i) => ({
+    name: `rules-${i}-${"x".repeat(105)}.md`,
+    text: `## Existing material\nOverflow fact ${i} holds. ` + "Extra. ".repeat(10),
+  }));
+  const overflowResult = buildChangesPacketWithBaseline({
+    ...baseRoom,
+    docs: overflowDocs,
+    slate: `${slateLead}${"Extra. ".repeat(5000)}\n\n## Proposals\n${"Plan. ".repeat(1000)}`,
+  });
+  assert.ok(overflowResult.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(overflowResult.baselineParts.length > 0);
+});
+
+test("Conf138: clipForPrompt drops text with <=10 chars of room instead of emitting unmarked cuts", () => {
+  const CUT = " …(cut)";
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fact = "Dose is 100000 mg per load.";
+  const wrongFact = "Dose is 10";
+  const makeRoom = (n, width, { replyText = "Reply. ".repeat(500), seats = [seat] } = {}) => ({
+    title: "Depot",
+    lineup: seats,
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: seats.map((s, seatIndex) => ({ seatIndex, seat: s, status: "ok", text: replyText })),
+    }],
+    slate: "## Existing material\n### Slate basics\nSite is stable. \n\n## Proposals\n" + "Plan. ".repeat(1000),
+    docs: Array.from({ length: n }, (_, i) => ({
+      name: "d" + i + "-".padEnd(width - String(i).length - 1, "x"),
+      text: fact + " " + "Extra. ".repeat(20) + "\n\n## Existing material\nStable. " + "Extra. ".repeat(20),
+    })),
+  });
+
+  // Exact reviewer reproduction (23 attachments, 117-char names).
+  const room = makeRoom(23, 117);
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(!out.baselineParts.includes(wrongFact), "must not emit unmarked cut 'Dose is 10'");
+  for (const part of out.baselineParts) {
+    if (part.includes("Dose is")) {
+      assert.ok(
+        part.startsWith(fact) || part.endsWith(CUT),
+        `unmarked cut in baselineParts: ${JSON.stringify(part)}`,
+      );
+    }
+  }
+  const cardInput = { section: "Loads", title: "Load limit", today: wrongFact, todayQuote: wrongFact, change: "Plan." };
+  const { cards: [card] } = validateChangesPayload(JSON.stringify({ cards: [cardInput] }), room, out);
+  assert.notEqual(card.today, wrongFact, "card with unmarked cut today must be refused");
+  assert.notEqual(card.todayQuote, wrongFact, "card with unmarked cut todayQuote must be refused");
+  assert.equal(card.today, "Not stated");
+  assert.equal(card.todayQuote, undefined);
+
+  // Sweep over attachment counts, name widths, and long replies (varying seat count/labels).
+  const expectedDocRest = (fact + " " + "Extra. ".repeat(20)).trimEnd();
+  const expectedSlateRest = ("## Proposals\n" + "Plan. ".repeat(1000)).trimEnd();
+  const replyText = "Reply detail 100000 mg per load. " + "More. ".repeat(400);
+  const expectedReply = replyText.trim();
+  const longLabelSeats = [
+    { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" },
+    { label: "Reviewer Seat Alpha " + "L".repeat(40), model: "gpt-6.2-sol" },
+    { label: "Reviewer Seat Beta " + "M".repeat(60), model: "gemini-3-pro" },
+  ];
+  const extractSection = (packet, header, nextHeaders) => {
+    const start = packet.indexOf(header);
+    if (start === -1) return null;
+    const bodyStart = start + header.length;
+    let end = packet.length;
+    for (const nh of nextHeaders) {
+      const idx = packet.indexOf(`\n\n${nh}`, bodyStart);
+      if (idx !== -1 && idx < end) end = idx;
+    }
+    return packet.slice(bodyStart, end);
+  };
+
+  for (const n of [1, 5, 10, 18, 22, 23, 24, 25, 30]) {
+    for (const width of [20, 80, 114, 115, 116, 117, 118, 119, 120]) {
+      const r = makeRoom(n, width, { replyText, seats: n === 23 ? longLabelSeats : [seat] });
+      const res = buildChangesPacketWithBaseline(r);
+      const tag = `n=${n} w=${width}`;
+      assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+
+      // Check every baseline part is either full text or ends with the cut mark.
+      for (const part of res.baselineParts) {
+        if (part.includes("Dose is")) {
+          assert.ok(
+            part === expectedDocRest || (part.endsWith(CUT) && expectedDocRest.startsWith(part.slice(0, -CUT.length))),
+            `${tag}: unmarked doc rest cut in baselineParts: ${JSON.stringify(part)}`,
+          );
+        } else if (part.includes("Site is stable") || part.includes("Stable.")) {
+          const nl = part.indexOf("\n");
+          const body = nl === -1 ? part : part.slice(nl + 1);
+          assert.ok(
+            body.includes("Extra. ".repeat(20).trimEnd()) || body === "Site is stable." || body.endsWith(CUT),
+            `${tag}: unmarked priority baseline cut: ${JSON.stringify(part)}`,
+          );
+        }
+      }
+
+      // Check Slate excerpt.
+      const slateSection = extractSection(res.packetText, "Slate:\n", ["Attached docs (excerpts):\n", "Completed round replies (excerpts):\n"]);
+      if (slateSection !== null) {
+        assert.ok(slateSection.trim().length > 0, `${tag}: empty Slate section`);
+        assert.ok(
+          slateSection === expectedSlateRest || (slateSection.endsWith(CUT) && expectedSlateRest.startsWith(slateSection.slice(0, -CUT.length))),
+          `${tag}: unmarked Slate cut: ${JSON.stringify(slateSection)}`,
+        );
+      }
+
+      // Check attached doc excerpts (no empty label, no stray separator, no unmarked cut).
+      const docsSection = extractSection(res.packetText, "Attached docs (excerpts):\n", ["Completed round replies (excerpts):\n"]);
+      if (docsSection !== null) {
+        const entries = docsSection.split("\n\n");
+        assert.ok(entries.length > 0, `${tag}: empty Attached docs section`);
+        for (const entry of entries) {
+          assert.ok(entry.startsWith("[Doc: "), `${tag}: stray doc entry: ${JSON.stringify(entry)}`);
+          const nl = entry.indexOf("\n");
+          assert.ok(nl !== -1, `${tag}: doc label missing newline: ${JSON.stringify(entry)}`);
+          const body = entry.slice(nl + 1);
+          assert.ok(body.trim().length > 0, `${tag}: empty doc excerpt for ${entry.slice(0, nl)}`);
+          assert.ok(
+            body === expectedDocRest || (body.endsWith(CUT) && expectedDocRest.startsWith(body.slice(0, -CUT.length))),
+            `${tag}: unmarked doc cut: ${JSON.stringify(body)}`,
+          );
+        }
+      }
+
+      // Check completed reply excerpts (no empty label, no stray separator, no unmarked cut).
+      const repliesSection = extractSection(res.packetText, "Completed round replies (excerpts):\n", []);
+      if (repliesSection !== null) {
+        const lines = repliesSection.split("\n");
+        assert.ok(lines.length > 0, `${tag}: empty replies section`);
+        for (const line of lines) {
+          assert.ok(line.startsWith("- "), `${tag}: stray reply line: ${JSON.stringify(line)}`);
+          const colon = line.indexOf(": ");
+          assert.ok(colon !== -1, `${tag}: reply label missing ': ': ${JSON.stringify(line)}`);
+          const body = line.slice(colon + 2);
+          assert.ok(body.trim().length > 0, `${tag}: empty reply excerpt for ${line.slice(0, colon)}`);
+          assert.ok(
+            body === expectedReply || (body.endsWith(CUT) && expectedReply.startsWith(body.slice(0, -CUT.length))),
+            `${tag}: unmarked reply cut: ${JSON.stringify(body)}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test("Conf141: prior v2 variants rebuild pre-2294496dc packets byte-for-byte so saved reviews keep marks and notes", async () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const slate = "Depot operates daily. ".repeat(500);
+  const makeDocs = (n, width, withId = false) => Array.from({ length: n }, (_, i) => ({
+    ...(withId ? { id: `doc-${i}`, enabled: true } : {}),
+    name: `d${i}-`.padEnd(width, "x"),
+    text: "Dose is 100000 mg per load. " + "Extra. ".repeat(20),
+  }));
+
+  // 1. Failing case from Conf140 review: 23 attachments with 111-char names.
+  // Fixed expected values computed directly from base commit 5d5cf3e36 (no git call at test time).
+  const expectedBaseRev = "v2:24afcff77487e8267a1a1276";
+  const expectedBasePacketSha = "dc61c80d9c53f39e42921d113f063a9aa479bcde52bc5b4c0a5f6147b78656ff";
+  const expectedBasePartsSha = "d62f107ce570ba61cb1aca7ea0331b3c20a75c97ce21abde3656bdd5f4b3f0a4";
+  const docs = makeDocs(23, 111, true);
+
+  const created = await service.create({
+    title: "Depot",
+    squad: "efi",
+    lineup: [seatA],
+    slate,
+    docs: [],
+  });
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const target = disk.rooms.find(r => r.id === created.id);
+  target.lineup = [seat];
+  target.docs = docs;
+
+  const current = buildChangesPacketWithBaseline(target);
+  const priorVariants = buildPriorV2PacketVariants(target);
+  assert.equal(
+    createHash("sha256").update(priorVariants[2].packetText).digest("hex"),
+    expectedBasePacketSha,
+    "variant 3 packetText must equal 5d5cf3e36 byte-for-byte",
+  );
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(priorVariants[2].baselineParts)).digest("hex"),
+    expectedBasePartsSha,
+    "variant 3 baselineParts must equal 5d5cf3e36 byte-for-byte",
+  );
+  assert.equal(priorVariants[2].baselineParts.includes("Dose is 10"), true, "prior variant rebuilds original 10-char cut");
+  assert.equal(current.baselineParts.includes("Dose is 10"), false, "current packet must still drop unmarked 10-char cut");
+
+  const card = {
+    id: "dose-001",
+    section: "Loads",
+    title: "Load limit",
+    today: "Depot operates daily.",
+    todayQuote: "Depot operates daily.",
+    change: "Keep daily schedule.",
+    why: "Saved review before 2294496dc",
+    size: "S",
+    modelsFor: [seat.label],
+    modelsAgainst: [],
+    split: false,
+    picture: { kind: "swap", before: "Depot operates daily.", after: "Depot operates daily." },
+  };
+  card.fingerprint = cardProposalFingerprint(card);
+
+  target.changes = {
+    roundId: null,
+    sourceRoundId: null,
+    sourceRevision: expectedBaseRev,
+    generatedAt: "2026-12-27T12:40:00.000Z",
+    source: "model",
+    final: true,
+    cards: [card],
+    questions: [],
+    marks: {
+      cards: { [card.id]: { mark: "keep", note: "Keep dose review note", fingerprint: card.fingerprint } },
+      questions: {},
+      roomNote: "Saved room note stays intact",
+    },
+  };
+  writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+  const fetched = await call("GET", `rooms/${created.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.changes.final, true, "room saved with 5d5cf3e36 revision must stay final");
+  assert.equal(Boolean(fetched.needsGenerate), false, "room saved with 5d5cf3e36 revision must not need regenerate");
+  assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card.id]?.note, "Keep dose review note");
+  assert.equal(fetched.changes.marks.roomNote, "Saved room note stays intact");
+
+  // Safety: newly generated cards are validated against the current packet, so "Dose is 10" stays refused.
+  const { cards: [validated] } = validateChangesPayload(
+    JSON.stringify({
+      cards: [{ section: "Loads", title: "Bad cut", today: "Dose is 10", todayQuote: "Dose is 10", change: "Plan." }],
+    }),
+    target,
+    current,
+  );
+  assert.equal(validated.today, "Not stated");
+  assert.equal(validated.todayQuote, undefined);
+
+  // 2. Sweep name widths 105-125 and 18-26 attachments (189 cases) against fixed 5d5cf3e36 SHA-256.
+  const sweepHash = createHash("sha256");
+  for (let n = 18; n <= 26; n++) {
+    for (let width = 105; width <= 125; width++) {
+      const room = { title: "Depot", lineup: [seat], rounds: [], slate, docs: makeDocs(n, width) };
+      const v3 = buildPriorV2PacketVariants(room)[2];
+      sweepHash.update(JSON.stringify([n, width, v3.packetText, v3.baselineParts]));
+    }
+  }
+  assert.equal(
+    sweepHash.digest("hex"),
+    "5565a81157a9ce75936833b8edd80c8117c668a842bef714b30c240870eaa22e",
+    "sweep of widths 105-125 x 18-26 attachments must match 5d5cf3e36 byte-for-byte",
+  );
+});
+
+test("Conf142 M1: Dosing subsection is never kept without its retired parent heading and out-of-service sentence", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const archiveHeading = "## Existing material archive";
+  const retiredHeading = "### Retired equipment at the North Depot";
+  const retiredSentence = "This equipment is permanently out of service and must not be used.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const cardPayload = JSON.stringify({
+    cards: [{ section: "Dosing", title: "Dose", today: dosingQuote, todayQuote: dosingQuote, change: "Update." }],
+  });
+
+  // Case 1: 200 short sibling subsections fill most of the baseline budget (leaving room for Dosing alone,
+  // not Retired + Dosing). On e9dfe9dd2 Dosing is emitted alone and the Today quote passes.
+  const tightRoom = {
+    title: "North Depot",
+    lineup: [seat],
+    slate: [
+      archiveHeading,
+      ...Array.from({ length: 200 }, (_, i) => `### S${i}\nX`),
+      `${retiredHeading}\n${retiredSentence}`,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const tightOut = buildChangesPacketWithBaseline(tightRoom);
+  assert.ok(tightOut.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  const tightHasDosing = tightOut.baselineCorpus.includes(dosingHeading) || tightOut.baselineCorpus.includes(dosingQuote);
+  if (tightHasDosing) {
+    assert.ok(tightOut.baselineCorpus.includes(archiveHeading), "tight: archive ancestor heading must be present");
+    assert.ok(tightOut.baselineCorpus.includes(retiredHeading), "tight: retired heading must be present with Dosing");
+    assert.ok(tightOut.baselineCorpus.includes(retiredSentence), "tight: retired sentence must be present with Dosing");
+  }
+  const { cards: [tightCard] } = validateChangesPayload(cardPayload, tightRoom, tightOut);
+  if (!tightHasDosing) {
+    assert.equal(tightCard.today, "Not stated", "tight: Today quote must be refused when Dosing chain is dropped");
+    assert.equal(tightCard.todayQuote, undefined);
+  }
+
+  // Case 2: 200 slightly longer siblings where Dosing has higher priority than siblings, so on e9dfe9dd2
+  // Dosing is kept while Retired is dropped. With parent chains, Dosing is in the packet with all its
+  // ancestors (Retired heading + out-of-service sentence appear first), so the quote is accepted.
+  const prioRoom = {
+    title: "North Depot",
+    lineup: [seat],
+    slate: [
+      archiveHeading,
+      ...Array.from({ length: 200 }, (_, i) => `### Active unit ${i} operating summary\nStatus: active in bay ${i}. ` + "Note. ".repeat(8)),
+      `${retiredHeading}\n${retiredSentence}`,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(1000),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(500) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(500) }] }],
+  };
+  const prioOut = buildChangesPacketWithBaseline(prioRoom);
+  assert.ok(prioOut.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  assert.ok(prioOut.baselineCorpus.includes(dosingHeading), "prio: Dosing heading must be in the packet");
+  assert.ok(prioOut.baselineCorpus.includes(dosingQuote), "prio: Dosing quote must be in the packet");
+  const aIdx = prioOut.baselineCorpus.indexOf(archiveHeading);
+  const rIdx = prioOut.baselineCorpus.indexOf(retiredHeading);
+  const sIdx = prioOut.baselineCorpus.indexOf(retiredSentence);
+  const dIdx = prioOut.baselineCorpus.indexOf(dosingHeading);
+  assert.ok(aIdx >= 0, "prio: archive ancestor heading must be present");
+  assert.ok(rIdx > aIdx, "prio: retired heading must be present in full after archive heading");
+  assert.ok(sIdx > rIdx, "prio: out-of-service sentence must be present after retired heading");
+  assert.ok(dIdx > sIdx, "prio: Dosing must appear after retired heading and sentence");
+  const { cards: [prioCard] } = validateChangesPayload(cardPayload, prioRoom, prioOut);
+  assert.equal(prioCard.today, dosingQuote, "prio: Today quote must be accepted when Dosing and its ancestors are in the packet");
+  assert.equal(prioCard.todayQuote, dosingQuote);
+});
+
+function hasOpenFence(text) {
+  const lines = String(text ?? "").split("\n");
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      const close = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) fence = null;
+    } else {
+      const open = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fence = { char: open[1][0], len: open[1].length };
+      }
+    }
+  }
+  return Boolean(fence);
+}
+
+test("Conf144 M1: cut parent body never leaves an open fence that swallows a kept child heading", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const rootHeading = "## Existing material";
+  const retiredHeading = "### Retired equipment";
+  const retiredSentence = "This equipment is permanently out of service and must not be used.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const archivedLines = (n) => Array.from({ length: n }, () => "Archived reading.").join("\n");
+
+  const cases = [
+    {
+      name: "backtick text fence",
+      body: `${retiredSentence}\n\`\`\`text\n${archivedLines(700)}\n\`\`\``,
+      expectSentence: true,
+      expectClosedLead: null,
+      expectCloseFence: "```",
+    },
+    {
+      name: "tilde fence",
+      body: `${retiredSentence}\n~~~\n\`\`\`\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: null,
+      expectCloseFence: "~~~",
+    },
+    {
+      name: "four-backtick fence",
+      body: `${retiredSentence}\n\`\`\`\`text\n\`\`\`\n${archivedLines(700)}\n\`\`\`\``,
+      expectSentence: true,
+      expectClosedLead: null,
+      expectCloseFence: "````",
+    },
+    {
+      name: "fence as first body line",
+      body: `\`\`\`text\n${archivedLines(700)}\n\`\`\``,
+      expectSentence: false,
+      expectClosedLead: null,
+      expectCloseFence: "```",
+    },
+    {
+      name: "closed fence followed by open fence",
+      body: `${retiredSentence}\n\`\`\`text\nClosed archive note.\n\`\`\`\nStill out of service.\n~~~\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: "```text\nClosed archive note.\n```\nStill out of service.",
+      expectCloseFence: "~~~",
+    },
+    {
+      name: "closed fence followed by open fence (consecutive)",
+      body: `${retiredSentence}\n\`\`\`text\nClosed archive note.\n\`\`\`\n~~~\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: "```text\nClosed archive note.\n```",
+      expectCloseFence: "~~~",
+    },
+  ];
+
+  for (const c of cases) {
+    const room = {
+      title: `North Depot (${c.name})`,
+      lineup: [seat],
+      slate: [
+        rootHeading,
+        `${retiredHeading}\n${c.body}`,
+        `${dosingHeading}\n${dosingQuote}`,
+        "## Proposals\n" + "Plan. ".repeat(500),
+      ].join("\n\n"),
+      docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+    };
+    const out = buildChangesPacketWithBaseline(room);
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${c.name}: packet exceeded cap`);
+    const corpus = out.baselineCorpus;
+    const dIdx = corpus.indexOf(dosingHeading);
+    assert.ok(dIdx >= 0, `${c.name}: Dosing heading must be in the packet`);
+    assert.ok(corpus.includes(dosingQuote), `${c.name}: Dosing quote must be in the packet`);
+
+    const rootIdx = corpus.indexOf(rootHeading);
+    const rIdx = corpus.indexOf(retiredHeading);
+    assert.ok(rootIdx >= 0, `${c.name}: root heading must be present`);
+    assert.ok(rIdx > rootIdx, `${c.name}: retired heading must precede Dosing`);
+    assert.ok(dIdx > rIdx, `${c.name}: Dosing must appear after retired heading`);
+
+    const beforeDosing = corpus.slice(rIdx, dIdx);
+    assert.equal(hasOpenFence(beforeDosing), false, `${c.name}: Dosing heading must be outside any open fence`);
+    assert.ok(beforeDosing.trimEnd().endsWith(`…(cut)\n${c.expectCloseFence}`), `${c.name}: cut fenced parent body must close its fence after the cut marker`);
+    if (c.expectSentence) {
+      assert.ok(beforeDosing.includes(retiredSentence), `${c.name}: out-of-service sentence must stay before Dosing`);
+    } else {
+      assert.ok(beforeDosing.includes("Archived reading."), `${c.name}: fence-first body keeps visible fenced text`);
+    }
+    if (c.expectClosedLead) {
+      assert.ok(beforeDosing.includes(c.expectClosedLead), `${c.name}: closed fence and text before second open fence must stay`);
+    }
+  }
+});
+
+test("Conf147 M2: cut leaf with fenced body never leaves an open fence over its sibling Dosing heading", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const retiredHeading = "### Retired equipment";
+  const archivedHeading = "#### Archived telemetry";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const archivedLines = Array.from({ length: 700 }, () => "Archived reading.").join("\n");
+  const room = {
+    title: "North Depot (M2)",
+    lineup: [seat],
+    slate: [
+      "## Existing material",
+      `${retiredHeading}\nThis equipment is permanently out of service and must not be used.`,
+      `${archivedHeading}\n\`\`\`text\n${archivedLines}\n\`\`\``,
+      `${dosingHeading}\n${dosingQuote}`,
+      "## Proposals\n" + "Plan. ".repeat(500),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+  };
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const corpus = out.baselineCorpus;
+  const aIdx = corpus.indexOf(archivedHeading);
+  const dIdx = corpus.indexOf(dosingHeading);
+  assert.ok(aIdx >= 0, "Archived telemetry heading must be in the packet");
+  assert.ok(dIdx > aIdx, "Dosing heading must appear after Archived telemetry");
+  assert.ok(corpus.includes(dosingQuote), "Dosing quote must be in the packet");
+  const archivedPart = corpus.slice(aIdx, dIdx);
+  assert.equal(hasOpenFence(archivedPart), false, "Dosing heading must be outside any fence opened by Archived telemetry");
+  assert.equal(hasOpenFence(corpus.slice(0, dIdx)), false, "Dosing heading must be outside any open fence");
+  assert.ok(archivedPart.includes("Archived reading."), "cut leaf keeps visible fenced text");
+  assert.ok(archivedPart.trimEnd().endsWith("…(cut)\n```"), "cut leaf closes its fence after the cut marker");
+});
+
+test("Conf147: leaf whose only facts are inside a long fence keeps the first facts and closes the fence", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const factA = "Fact A: initial baseline is 42 mg.";
+  const factB = "Fact B: max dwell time is 18 minutes.";
+  const archivedLines = Array.from({ length: 700 }, () => "Archived reading.").join("\n");
+  const leafHeading = "### Lab protocol";
+  const room = {
+    title: "North Depot (leaf facts)",
+    lineup: [seat],
+    slate: [
+      "## Existing material",
+      `${leafHeading}\n\`\`\`text\n${factA}\n${factB}\n${archivedLines}\n\`\`\``,
+      "## Proposals\n" + "Plan. ".repeat(500),
+    ].join("\n\n"),
+    docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+    rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+  };
+  const out = buildChangesPacketWithBaseline(room);
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const leafPart = out.baselineParts.find(p => p.startsWith(leafHeading));
+  assert.ok(leafPart, "Lab protocol heading must be in the packet");
+  assert.ok(leafPart.includes(factA), "first fact inside long fence must stay visible");
+  assert.ok(leafPart.includes(factB), "second fact inside long fence must stay visible");
+  assert.equal(hasOpenFence(leafPart), false, "leaf fence must be closed");
+  assert.ok(leafPart.trimEnd().endsWith("…(cut)\n```"), "leaf fence closes after cut marker");
+});
+
+test("Conf147 sweep: cut landing on every position around opening and closing fence lines leaves no open fence and stays within share", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const heading = "## Existing material";
+  const label = "[Slate baseline]\n";
+  const expectedShare = 2400 - label.length;
+  const tail = "\n" + "Archived reading.\n".repeat(40);
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  const patterns = [
+    { name: "backtick open", body: "```text\nInside line.", closeTail: "```" },
+    { name: "tilde open", body: "~~~yaml\nInside line.", closeTail: "~~~" },
+    { name: "four-backtick open", body: "````text\n```\nInside line.", closeTail: "````" },
+    { name: "backtick close then consecutive tilde open", body: "```text\nInside.\n```\n~~~\nAfter.", closeTail: "~~~" },
+    { name: "tilde close then consecutive backtick open", body: "~~~\nInside.\n~~~\n```text\nAfter.", closeTail: "```" },
+    { name: "four-backtick close then consecutive backtick open", body: "````text\n```\nInside.\n````\n```text\nAfter.", closeTail: "```" },
+    { name: "three-backtick close then five-backtick open", body: "```text\nInside.\n```\n`````\nAfter.", closeTail: "`````" },
+    { name: "five-backtick close then three-backtick open", body: "`````\nInside.\n`````\n```text\nAfter.", closeTail: "```" },
+  ];
+
+  // Put target near expectedShare so `cutLimit = bodyBudget - 8` lands on every position across `pattern.body`.
+  const bodyBudget = expectedShare - heading.length - 1;
+  const cutTarget = bodyBudget - 8;
+  for (const pat of patterns) {
+    const startPad = Math.max(0, cutTarget - pat.body.length - 4);
+    const endPad = cutTarget + 4;
+    for (let pad = startPad; pad <= endPad; pad++) {
+      const prefix = `${"p".repeat(pad)}\n`;
+      const pieceText = `${heading}\n${prefix}${pat.body}${tail}${pat.closeTail}`;
+      assert.ok(pieceText.length > expectedShare, `${pat.name} pad=${pad}: piece must exceed share`);
+      const room = {
+        title: "Sweep",
+        lineup: [seat],
+        slate: pieceText + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      };
+      const out = buildChangesPacketWithBaseline(room);
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${pat.name} pad=${pad}: packet exceeded cap`);
+      const targetPart = out.baselineParts[0];
+      assert.ok(targetPart, `${pat.name} pad=${pad}: baseline piece missing`);
+      assert.ok(targetPart.length <= expectedShare, `${pat.name} pad=${pad}: len=${targetPart.length} > share=${expectedShare}`);
+      assert.equal(hasOpenFence(targetPart), false, `${pat.name} pad=${pad}: open fence left at end: ${JSON.stringify(targetPart.slice(-60))}`);
+    }
+  }
+});
+
+test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece carries all whole ancestor headings in order", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const bodyFor = (id, len, fenceMode = "none") => {
+    const lead = `Fact_${id}: verified. `;
+    if (fenceMode === "backtick") {
+      return `${lead}\n\`\`\`text\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\``;
+    }
+    if (fenceMode === "tilde") {
+      return `${lead}\n~~~\n\`\`\`\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n~~~`;
+    }
+    if (fenceMode === "four-backtick") {
+      return `${lead}\n\`\`\`\`text\n\`\`\`\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\`\``;
+    }
+    if (fenceMode === "first-line") {
+      return `\`\`\`text\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\``;
+    }
+    if (fenceMode === "closed-then-open") {
+      return `${lead}\n\`\`\`text\nClosed.\n\`\`\`\nAfter_${id}.\n~~~\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n~~~`;
+    }
+    return len <= lead.length ? lead.trimEnd() : (lead + "Detail. ".repeat(Math.ceil((len - lead.length) / 8))).slice(0, len).trimEnd();
+  };
+
+  for (const depth of [2, 3, 4, 5]) {
+    for (const siblings of [5, 25, 80]) {
+      for (const [parentBodyLen, fenceMode] of [
+        [0, "none"],
+        [40, "none"],
+        [140, "none"],
+        [260, "none"],
+        [260, "backtick"],
+        [260, "tilde"],
+        [260, "four-backtick"],
+        [260, "first-line"],
+        [260, "closed-then-open"],
+      ]) {
+        for (const headingPad of [0, 40, 90]) {
+          // Build a nested tree rooted at "## Existing material" (level 2) down to depth (level 2 + depth - 1).
+          const nodeHeading = new Map();
+          const nodeAncestors = new Map();
+          const lines = [];
+          const rootId = "root";
+          const rootHeading = `## Existing material${headingPad ? " " + "r".repeat(headingPad) : ""}`;
+          nodeHeading.set(rootId, rootHeading);
+          nodeAncestors.set(rootId, []);
+          lines.push(parentBodyLen ? `${rootHeading}\n${bodyFor(rootId, parentBodyLen, fenceMode)}` : rootHeading);
+
+          // Primary deep chain down to `depth`.
+          let chain = [rootId];
+          for (let d = 2; d <= depth; d++) {
+            const id = `chain_d${d}`;
+            const hashes = "#".repeat(Math.min(6, d + 1));
+            const h = `${hashes} Ancestor ${d}${headingPad ? " " + "p".repeat(headingPad) : ""}`;
+            nodeHeading.set(id, h);
+            nodeAncestors.set(id, [...chain]);
+            const isLeaf = d === depth;
+            lines.push(isLeaf || parentBodyLen
+              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen, fenceMode)}`
+              : h);
+            chain.push(id);
+          }
+
+          // Siblings at level 3 (and short leaves so allocation pressure varies).
+          for (let s = 0; s < siblings; s++) {
+            const id = `sib_${s}`;
+            const h = `### Sibling ${s}`;
+            nodeHeading.set(id, h);
+            nodeAncestors.set(id, [rootId]);
+            lines.push(`${h}\n${bodyFor(id, 45)}`);
+          }
+
+          const room = {
+            title: "NestProp",
+            lineup: [seat],
+            slate: [...lines, "## Proposals\n" + "Plan. ".repeat(800)].join("\n\n"),
+            docs: [{ name: "notes.md", text: "Notes. ".repeat(400) }],
+            rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(400) }] }],
+          };
+          const out = buildChangesPacketWithBaseline(room);
+          const tag = `depth=${depth} sib=${siblings} pBody=${parentBodyLen} fence=${fenceMode} hPad=${headingPad}`;
+          assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+
+          // Inspect emitted slate baseline block (between "[Slate baseline]\n" and the next "\n\n").
+          const slateStart = out.packetText.indexOf("[Slate baseline]\n");
+          if (slateStart === -1) continue;
+          const bodyStart = slateStart + "[Slate baseline]\n".length;
+          const nextBlock = out.packetText.indexOf("\n\nSlate:\n", bodyStart);
+          const nextDoc = out.packetText.indexOf("\n\n[Doc baseline:", bodyStart);
+          const nextDocs = out.packetText.indexOf("\n\nAttached docs", bodyStart);
+          const nextReplies = out.packetText.indexOf("\n\nCompleted round", bodyStart);
+          const ends = [nextBlock, nextDoc, nextDocs, nextReplies].filter(x => x !== -1);
+          const block = out.packetText.slice(bodyStart, ends.length ? Math.min(...ends) : out.packetText.length);
+          const parts = block.split("\n\n");
+          for (let i = 0; i < parts.length; i++) {
+            assert.equal(hasOpenFence(parts[i]), false, `${tag}: part ${i} leaves an open fence`);
+          }
+
+          for (const [id, ancestors] of nodeAncestors.entries()) {
+            const partIdx = parts.findIndex(p => p.includes(`Fact_${id}:`) || p === nodeHeading.get(id) || p.startsWith(`${nodeHeading.get(id)}\n`));
+            if (partIdx === -1) continue;
+            let lastPos = -1;
+            for (const ancId of ancestors) {
+              const ancH = nodeHeading.get(ancId);
+              const ancIdx = parts.findIndex((p, idx) => idx < partIdx && (p === ancH || p.startsWith(`${ancH}\n`)));
+              assert.ok(
+                ancIdx > lastPos,
+                `${tag}: kept piece ${id} missing whole ancestor heading ${JSON.stringify(ancH)} in order before it`,
+              );
+              // No kept child heading may appear inside an open fence left by an ancestor.
+              assert.equal(
+                hasOpenFence(parts[ancIdx]),
+                false,
+                `${tag}: ancestor ${ancId} leaves an open fence before kept child ${id}`,
+              );
+              // When parent has a body, verify up to 160 chars of body are present (or fence-trimmed with cut marker).
+              if (parentBodyLen > 0) {
+                const ancPart = parts[ancIdx];
+                const nl = ancPart.indexOf("\n");
+                assert.ok(nl !== -1, `${tag}: ancestor ${ancId} missing body`);
+                const ancBody = ancPart.slice(nl + 1);
+                const fullBody = bodyFor(ancId, parentBodyLen, fenceMode);
+                if (fenceMode !== "none") {
+                  assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
+                  if (ancBody !== fullBody && ancBody !== "…(cut)") {
+                    const closedMatch = /^(.*) …\(cut\)(?:\n(`{3,}|~{3,}))?$/s.exec(ancBody);
+                    const beforeFenceMatch = /^(.*)\n…\(cut\)$/s.exec(ancBody);
+                    const m = closedMatch || beforeFenceMatch;
+                    assert.ok(m, `${tag}: ancestor ${ancId} fenced body must end with cut marker (plus optional closing fence), got ${JSON.stringify(ancBody.slice(-30))}`);
+                    assert.ok(fullBody.startsWith(m[1]), `${tag}: ancestor ${ancId} fenced body must match prefix`);
+                  }
+                } else if (parentBodyLen <= 160) {
+                  assert.equal(ancBody, fullBody, `${tag}: ancestor ${ancId} body <=160 must be whole`);
+                } else {
+                  assert.ok(
+                    ancBody === fullBody || (ancBody.endsWith(" …(cut)") && ancBody.length >= 160 && fullBody.startsWith(ancBody.slice(0, -7))),
+                    `${tag}: ancestor ${ancId} body >160 must keep >=160 chars with …(cut), got len=${ancBody.length}`,
+                  );
+                }
+              }
+              lastPos = ancIdx;
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("Conf149 M1: when re-clipped fence plus closing line does not fit, lines before the first clip's open fence and warning stay", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const rootHeading = "## Existing material";
+  const pumpHeading = "### Archived pump";
+  const warning = "The archived pump is retired. Never operate it.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 6 mL.";
+  const dosingPiece = `${dosingHeading}\n${dosingQuote}`;
+  const label = "[Slate baseline]\n";
+  // Baseline budget is capped at priorityFloor = 2400 when non-priority sections are large.
+  // root (no body) + dosing (whole) + pump (all remaining space) + 2 separators of "\n\n".
+  const pumpShare = 2400 - label.length - rootHeading.length - 2 - dosingPiece.length - 2;
+  const bodyBudget = pumpShare - pumpHeading.length - 1;
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+  const longLog = "Archived reading.\n".repeat(40);
+
+  let sawFallback = false;
+  for (const between of ["\n", "\nLog follows.\n"]) {
+    // Vary the length inside the closed 5-backtick example so the cut point sweeps 1 char at a time
+    // across the closing line of the 5-backtick fence and the opening line of the 3-backtick fence.
+    const fixedPrefix = `${warning}\n\`\`\`\`\`markdown\n`;
+    const closeAndOpen = `\n\`\`\`\`\`${between}\`\`\`text\n`;
+    const target = bodyBudget - 8;
+    const minPad = Math.max(0, target - fixedPrefix.length - closeAndOpen.length - 6);
+    const maxPad = Math.max(minPad, target - fixedPrefix.length + 2);
+    for (let pad = minPad; pad <= maxPad; pad++) {
+      const exampleBody = "x".repeat(pad);
+      const pumpBody = `${fixedPrefix}${exampleBody}${closeAndOpen}${longLog}\`\`\``;
+      assert.ok(pumpBody.length > bodyBudget, `pad=${pad}: pump body must exceed bodyBudget`);
+      const firstClip = pumpBody.slice(0, bodyBudget - 8) + " …(cut)";
+      const firstClipHadWarning = firstClip.includes(warning);
+      const room = {
+        title: "Pump Sweep",
+        lineup: [seat],
+        slate: [rootHeading, `${pumpHeading}\n${pumpBody}`, dosingPiece].join("\n\n") + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      };
+      const out = buildChangesPacketWithBaseline(room);
+      const tag = `between=${JSON.stringify(between)} pad=${pad}`;
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+      const corpus = out.baselineCorpus;
+      const dIdx = corpus.indexOf(dosingHeading);
+      if (dIdx === -1) continue;
+      assert.ok(corpus.includes(dosingQuote), `${tag}: Dosing quote must stay with Dosing heading`);
+      const pIdx = corpus.indexOf(pumpHeading);
+      assert.ok(pIdx >= 0 && pIdx < dIdx, `${tag}: Archived pump heading must precede Dosing`);
+      const pumpPart = corpus.slice(pIdx, dIdx).trimEnd();
+      assert.ok(pumpPart.length <= pumpShare, `${tag}: len=${pumpPart.length} > share=${pumpShare}`);
+      assert.equal(hasOpenFence(pumpPart), false, `${tag}: open fence left before Dosing: ${JSON.stringify(pumpPart.slice(-60))}`);
+      if (firstClipHadWarning) {
+        assert.ok(pumpPart.includes(warning), `${tag}: warning erased from kept Archived pump: ${JSON.stringify(pumpPart)}`);
+      }
+      if (pumpPart.endsWith("\n…(cut)")) sawFallback = true;
+    }
+  }
+  assert.ok(sawFallback, "sweep must actually exercise the before-fence fallback");
+});
+
+test("Conf149 M2: shortened Setext (=== and ---) headings still parse as headings of the same level", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  // Black-box heading level check using the module's own splitter via buildChangesPacketWithBaseline.
+  const parseLevelViaModule = (part) => {
+    const underL1 = buildChangesPacketWithBaseline({
+      title: "Probe1",
+      lineup: [seat],
+      slate: `# Proposals\n\n${part}`,
+      docs: [],
+      rounds: [],
+    });
+    const underL2 = buildChangesPacketWithBaseline({
+      title: "Probe2",
+      lineup: [seat],
+      slate: `## Proposals\n\n${part}`,
+      docs: [],
+      rounds: [],
+    });
+    const firstLine = part.split("\n")[0];
+    if (underL1.baselineCorpus.includes(firstLine)) return 1;
+    if (underL2.baselineCorpus.includes(firstLine)) return 2;
+    return 0;
+  };
+
+  // Put 20 level-2 (---) subsections before 20 level-1 (===) subsections so none has children
+  // and all 40 headings are eligible to be clipped under a tight baseline budget.
+  const subsections = [];
+  const expectedLevel = new Map();
+  for (let i = 0; i < 20; i++) {
+    const prefix = `Baseline L2 Sub ${String(i).padStart(2, "0")}`;
+    const title = `${prefix} with a deliberately long descriptive heading title about pump valves and pressure limits`;
+    const body = `Details for L2 subsection ${i}. `.repeat(6).trimEnd();
+    subsections.push(`${title}\n${"-".repeat(title.length)}\n${body}`);
+    expectedLevel.set(prefix, 2);
+  }
+  for (let i = 0; i < 20; i++) {
+    const prefix = `Baseline L1 Sub ${String(i).padStart(2, "0")}`;
+    const title = `${prefix} with a deliberately long descriptive heading title about archive boilers and safety checks`;
+    const body = `Details for L1 subsection ${i}. `.repeat(6).trimEnd();
+    subsections.push(`${title}\n${"=".repeat(title.length)}\n${body}`);
+    expectedLevel.set(prefix, 1);
+  }
+
+  const out = buildChangesPacketWithBaseline({
+    title: "Setext 40",
+    lineup: [seat],
+    slate: subsections.join("\n\n") + proposals,
+    docs: fillerDocs,
+    rounds: fillerReplies,
+  });
+  assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, "packet exceeded cap");
+  const slateParts = out.baselineParts.filter(p => p.startsWith("Baseline L"));
+  assert.ok(slateParts.length > 0, "expected kept baseline subsections");
+  let sawClippedSetext = false;
+  for (const part of slateParts) {
+    const m = /^(Baseline L([12]) Sub \d{2})/.exec(part);
+    assert.ok(m, `unexpected baseline part: ${JSON.stringify(part.slice(0, 80))}`);
+    const wantLevel = expectedLevel.get(m[1]);
+    const gotLevel = parseLevelViaModule(part);
+    assert.equal(gotLevel, wantLevel, `${m[1]} lost heading level: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part)}`);
+    if (part.includes("…(cut)")) sawClippedSetext = true;
+  }
+  assert.ok(sawClippedSetext, "expected at least one clipped Setext heading in the 40-subsection Slate");
+
+  // Sweep varying title lengths, underline lengths, and body lengths across tight shares
+  // (including cases where a long underline alone forces clipping, and both === and ---).
+  for (const [mark, wantLevel] of [["=", 1], ["-", 2]]) {
+    for (const titleLen of [20, 35, 45, 70, 120]) {
+      for (const underlineLen of [3, 10, 40, 80]) {
+        const prefix = `Baseline ${wantLevel}x`;
+        const title = `${prefix} ${"T".repeat(Math.max(0, titleLen - prefix.length - 1))}`;
+        const body = "Detail. ".repeat(350);
+        const h = `${title}\n${mark.repeat(underlineLen)}`;
+        const res = buildChangesPacketWithBaseline({
+          title: "SetextSweep",
+          lineup: [seat],
+          slate: `${h}\n${body}` + proposals,
+          docs: fillerDocs,
+          rounds: fillerReplies,
+        });
+        assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+        const part = res.baselineParts[0];
+        assert.ok(part, `missing part for mark=${mark} t=${titleLen} u=${underlineLen}`);
+        assert.ok(part.length <= 2400, `part exceeded 2400`);
+        const gotLevel = parseLevelViaModule(part);
+        assert.equal(gotLevel, wantLevel, `mark=${mark} t=${titleLen} u=${underlineLen}: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part.slice(0, 100))}`);
+      }
+    }
+  }
+
+  // Also test clipped Setext headings when body fits but heading is squeezed by a tight total share
+  // (20+ siblings sharing 2400 chars).
+  for (const count of [18, 22, 26, 30, 34]) {
+    const tightSubs = Array.from({ length: count }, (_, i) => {
+      const mark = i < Math.floor(count / 2) ? "-" : "=";
+      const prefix = `Baseline T${mark === "=" ? 1 : 2} #${String(i).padStart(2, "0")}`;
+      const title = `${prefix} ${"H".repeat(60)}`;
+      return `${title}\n${mark.repeat(3)}\nBody ${i}.`;
+    });
+    const res = buildChangesPacketWithBaseline({
+      title: "SetextTight",
+      lineup: [seat],
+      slate: tightSubs.join("\n\n") + proposals,
+      docs: fillerDocs,
+      rounds: fillerReplies,
+    });
+    assert.ok(res.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+    const tightParts = res.baselineParts.filter(p => p.startsWith("Baseline T"));
+    assert.ok(tightParts.length > 0);
+    for (const part of tightParts) {
+      const m = /^Baseline T([12]) #\d{2}/.exec(part);
+      assert.ok(m, `count=${count}: unexpected part ${JSON.stringify(part.slice(0, 80))}`);
+      const wantLevel = Number(m[1]);
+      const gotLevel = parseLevelViaModule(part);
+      assert.equal(gotLevel, wantLevel, `count=${count}: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part)}`);
+    }
+  }
+});
+
+test("Conf149 property: depth 2-5 with mixed fence lengths and Setext headings (levels 1 and 2 only)", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(400) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(400) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(800);
+
+  const mixedBody = (id, mode) => {
+    const warn = `Warn_${id}: retired equipment.`;
+    const filler = "Archived reading. ".repeat(22);
+    if (mode === "5bt-then-3bt") {
+      return `${warn}\n\`\`\`\`\`md\nClosed example.\n\`\`\`\`\`\n\`\`\`text\n${filler}\n\`\`\``;
+    }
+    if (mode === "3bt-then-5bt") {
+      return `${warn}\n\`\`\`text\nClosed example.\n\`\`\`\n\`\`\`\`\`md\n${filler}\n\`\`\`\`\``;
+    }
+    if (mode === "4tilde-then-3bt") {
+      return `${warn}\n~~~~text\nClosed tilde.\n~~~~\n\`\`\`text\n${filler}\n\`\`\``;
+    }
+    return `${warn}\nDetail. `.repeat(10).trimEnd();
+  };
+
+  for (const depth of [2, 3, 4, 5]) {
+    for (const headingStyle of ["setext-l1-root", "setext-l2-root"]) {
+      for (const fenceMode of ["none", "5bt-then-3bt", "3bt-then-5bt", "4tilde-then-3bt"]) {
+        const nodeHeading = new Map();
+        const nodeAncestors = new Map();
+        const nodeLevel = new Map();
+        const lines = [];
+        const rootId = "root";
+        const rootTitle = "Existing material archive root";
+        const rootLevel = headingStyle === "setext-l1-root" ? 1 : 2;
+        const rootMark = rootLevel === 1 ? "=" : "-";
+        const rootHeading = `${rootTitle}\n${rootMark.repeat(3)}`;
+        nodeHeading.set(rootId, rootHeading);
+        nodeAncestors.set(rootId, []);
+        nodeLevel.set(rootId, rootLevel);
+        lines.push(`${rootHeading}\n${mixedBody(rootId, fenceMode)}`);
+
+        let chain = [rootId];
+        for (let d = 2; d <= depth; d++) {
+          const id = `chain_d${d}`;
+          const lvl = Math.min(6, rootLevel + d - 1);
+          const h = (lvl === 2 && headingStyle === "setext-l1-root")
+            ? `Ancestor ${d} setext level two heading\n---`
+            : `${"#".repeat(lvl)} Ancestor ${d}`;
+          nodeHeading.set(id, h);
+          nodeAncestors.set(id, [...chain]);
+          nodeLevel.set(id, lvl);
+          const isLeaf = d === depth;
+          lines.push(`${h}\n${isLeaf ? `Fact_${id}: verified.` : mixedBody(id, fenceMode)}`);
+          chain.push(id);
+        }
+
+        const room = {
+          title: "MixProp",
+          lineup: [seat],
+          slate: [...lines, proposals].join("\n\n"),
+          docs: fillerDocs,
+          rounds: fillerReplies,
+        };
+        const out = buildChangesPacketWithBaseline(room);
+        const tag = `depth=${depth} style=${headingStyle} fence=${fenceMode}`;
+        assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
+        const corpus = out.baselineCorpus;
+        const parts = corpus.split("\n\n");
+        for (let i = 0; i < parts.length; i++) {
+          assert.equal(hasOpenFence(parts[i]), false, `${tag}: part ${i} leaves an open fence`);
+        }
+
+        for (const [id, ancestors] of nodeAncestors.entries()) {
+          const h = nodeHeading.get(id);
+          const partIdx = parts.findIndex(p => p.includes(`Fact_${id}:`) || p === h || p.startsWith(`${h}\n`));
+          if (partIdx === -1) continue;
+          let lastPos = -1;
+          for (const ancId of ancestors) {
+            const ancH = nodeHeading.get(ancId);
+            const ancIdx = parts.findIndex((p, idx) => idx < partIdx && (p === ancH || p.startsWith(`${ancH}\n`)));
+            assert.ok(ancIdx > lastPos, `${tag}: kept ${id} missing ancestor ${ancId}`);
+            assert.equal(hasOpenFence(parts[ancIdx]), false, `${tag}: ancestor ${ancId} leaves an open fence`);
+            const ancBody = parts[ancIdx].slice(ancH.length + 1);
+            const fullBody = mixedBody(ancId, fenceMode);
+            if (fenceMode !== "none") {
+              assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
+              if (ancBody !== fullBody && ancBody !== "…(cut)") {
+                const closedMatch = /^(.*) …\(cut\)(?:\n(`{3,}|~{3,}))?$/s.exec(ancBody);
+                const beforeFenceMatch = /^(.*)\n…\(cut\)$/s.exec(ancBody);
+                const m = closedMatch || beforeFenceMatch;
+                assert.ok(m, `${tag}: ancestor ${ancId} unexpected cut ending: ${JSON.stringify(ancBody.slice(-40))}`);
+                assert.ok(fullBody.startsWith(m[1]), `${tag}: ancestor ${ancId} cut text must be a prefix of full body`);
+              }
+            }
+            lastPos = ancIdx;
+          }
+        }
+      }
+    }
   }
 });
