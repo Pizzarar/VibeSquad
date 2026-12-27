@@ -9,6 +9,62 @@ export type Seat = {
 };
 
 export type RoomImage = { id: string; name: string; mime: string; bytes: number; sha256?: string };
+export type ChangeMark = "keep" | "talk" | "cut";
+export type ChangeSize = "S" | "M" | "L";
+export type ChangePicture =
+  | { kind: "swap"; before: string; after: string }
+  | { kind: "steps"; items: string[] }
+  | { kind: "split"; leftLabel: string; leftText: string; rightLabel: string; rightText: string }
+  | { kind: "map"; nodes: string[] }
+  | { kind: "image"; imageId: string; caption?: string };
+
+export type ChangeCard = {
+  id: string;
+  section: string;
+  title: string;
+  today: string;
+  change: string;
+  why: string;
+  size: ChangeSize;
+  modelsFor: string[];
+  modelsAgainst?: string[];
+  split?: boolean;
+  picture: ChangePicture;
+};
+
+export type ChangeQuestion = {
+  id: string;
+  prompt: string;
+  choices: string[];
+  cardId?: string;
+};
+
+export type OwnerChangeMarks = {
+  cards: Record<string, { mark?: ChangeMark; note?: string }>;
+  questions: Record<string, { choice?: string; answer?: string }>;
+  roomNote?: string;
+  updatedAt?: string;
+};
+
+export type RoomChangesState = {
+  roundId: string | null;
+  generatedAt: string;
+  source: "model" | "fallback";
+  error?: string;
+  cards: ChangeCard[];
+  questions: ChangeQuestion[];
+  marks: OwnerChangeMarks;
+};
+
+export type SaveChangeMarksInput = {
+  cardId?: string;
+  mark?: ChangeMark | null;
+  note?: string;
+  questionId?: string;
+  choice?: string | null;
+  answer?: string;
+  roomNote?: string;
+};
 /** Set by the server relay: images this seat got, or why it did not. */
 export type ReplyImages = { sent: number } | { sent?: 0; skipped: number; reason: string };
 
@@ -411,7 +467,14 @@ export const conference = {
   removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   retryFinalizer: (id: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/retry-finalizer`, "POST"),
-  graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
+  graduate: (id: string, options?: { fromChanges?: boolean }) =>
+    request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST", options?.fromChanges ? { fromChanges: true } : undefined),
+  getChanges: (id: string, signal?: AbortSignal) =>
+    request<{ changes: RoomChangesState; generating?: boolean; needsGenerate?: boolean }>(`${roomPath(id)}/changes`, "GET", undefined, signal),
+  generateChanges: (id: string, signal?: AbortSignal) =>
+    request<{ changes: RoomChangesState }>(`${roomPath(id)}/changes/generate`, "POST", {}, signal),
+  saveChangeMarks: (id: string, patch: SaveChangeMarksInput) =>
+    request<{ marks: OwnerChangeMarks }>(`${roomPath(id)}/changes/marks`, "PATCH", patch),
   toInbox: (id: string, batch?: "first" | "rest") =>
     request<ToInboxResult>(`${roomPath(id)}/to-inbox`, "POST", batch === "rest" ? { batch: "rest" } : {}),
   markInterrupted: (id: string, roundId: string) => request<{ room: Room; changed: boolean }>(`${roomPath(id)}/interrupt`, "POST", { roundId }),

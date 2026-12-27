@@ -16,6 +16,7 @@ import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, hasCo
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
+import { ConferenceChanges, ConferenceViewSwitch, readConferenceViewMode, writeConferenceViewMode, type ConferenceViewMode } from "./ConferenceChanges";
 import { useStationProject } from "./stations/project";
 import { skyZonesFor } from "./skyZonesLogic";
 import "./ConferenceRoom.css";
@@ -834,6 +835,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<ConferenceViewMode>(readConferenceViewMode);
   const [dockedChatTarget, setDockedChatTarget] = useState<string | undefined>(() =>
     typeof document !== "undefined"
       ? document.querySelector<HTMLElement>("#shell-v2-overlord-chat [data-target-id]")?.dataset.targetId
@@ -1078,17 +1080,30 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     }
   }
 
-  async function graduate() {
+  async function graduate(options?: { fromChanges?: boolean }) {
     if (!canGraduate || lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");
     setGraduated(false);
     try {
-      await conference.graduate(id);
+      await conference.graduate(id, options);
       setGraduated(true);
     } catch (error) { setError(errorText(error)); }
     finally { setBusy(false); lock.current = false; }
+  }
+
+  function changeViewMode(next: ConferenceViewMode) {
+    setViewMode(next);
+    writeConferenceViewMode(next);
+  }
+
+  function handleAnotherRound(pitchText: string) {
+    const key = conferenceDraftKey(id);
+    markDraftTouched(key);
+    setDraft(key, pitchText);
+    setComposerOpen(true);
+    changeViewMode("classic");
   }
 
   async function edit(patch: RoomEdit) {
@@ -1632,6 +1647,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
         <button type="button" className="mock-t" data-testid="conf-ask-overlord" onClick={askOverlord}>
           Ask Overlord
         </button>
+        <ConferenceViewSwitch mode={viewMode} onChange={changeViewMode} mock />
         <span className="conf-mock-subbar-desc">The models answer in turn, then one of them writes the outcome</span>
       </>
     );
@@ -1680,6 +1696,18 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           </div>
         )}
 
+        {viewMode === "changes" ? (
+          <ConferenceChanges
+            room={room}
+            locked={locked}
+            canGraduate={canGraduate}
+            graduated={graduated}
+            busy={busy}
+            mock
+            onAnotherRound={handleAnotherRound}
+            onBuildIt={() => void graduate({ fromChanges: true })}
+          />
+        ) : (
         <div className="conf-mock-body" data-pinning={pinning || undefined} onClickCapture={event => {
           if (!pinning || !(event.target instanceof Element)) return;
           event.preventDefault();
@@ -1933,6 +1961,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             </footer>
           </div>
         </div>
+        )}
       </section>
     );
   }
@@ -1958,8 +1987,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           if (inboxPreview) closeInboxPreview(false);
           else { setInboxPreview(true); setShowPreviewList(false); setCardsError(""); }
         }}>Make Inbox to-dos</button>
-        <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
+        <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={() => void graduate()}>Graduate to RiffBot</button>
         {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
+        <ConferenceViewSwitch mode={viewMode} onChange={changeViewMode} />
       </div>
       {room.archived && (
         <div className="conf-archived-banner" data-testid="conf-archived-banner" role="status">
@@ -1970,6 +2000,17 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
       {inboxCardsPanel}
       {archiveAsk}
       {error && <p className="conf-warning" role="alert">{error}</p>}
+      {viewMode === "changes" ? (
+        <ConferenceChanges
+          room={room}
+          locked={locked}
+          canGraduate={canGraduate}
+          graduated={graduated}
+          busy={busy}
+          onAnotherRound={handleAnotherRound}
+          onBuildIt={() => void graduate({ fromChanges: true })}
+        />
+      ) : (
       <div className="conf-layout">
         <aside className="conf-panel conf-tray">
           <h2>Seat Tray</h2>
@@ -2068,6 +2109,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
           </footer>
         </div>
       </div>
+      )}
     </>
   );
 }
