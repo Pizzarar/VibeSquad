@@ -797,3 +797,86 @@ test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap wi
     await context.close();
   });
 });
+
+test("Floor followup M1: single Moving now card with sentence and piece chips stays whole at 1244x450", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeReachFixtures(1, 15, 22);
+    const worker = fx.agents.find((a) => a.labels?.role === "worker");
+    assert.ok(worker, "expected single moving worker");
+    worker.labels = {
+      ...worker.labels,
+      doing: "Checking the gate scroll layout across every desktop window size and both themes so nothing gets clipped off screen.",
+    };
+    const unit = worker.labels.unit;
+    const feat = worker.labels.feature;
+    fx.status.laneNext[`${P}/dock`].unshift(
+      ...Array.from({ length: 8 }, (_, p) => ({
+        id: `${unit}-p${p + 1}`,
+        status: p < 2 ? "done" : p === 2 ? "running" : "todo",
+        goal: `Part ${p + 1} of ${feat} layout verification`,
+        feature: feat,
+      })),
+    );
+
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1244, height: 450 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, "dark"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(250);
+    await maybeShot(page, "1244x450-dark.png");
+
+    const metrics = await page.evaluate(() => {
+      const box = document.querySelector(".floor-stations-box");
+      const item = box?.querySelector(".floor-station");
+      const moving = document.querySelector(".floor-moving");
+      const nextBox = document.querySelector(".floor-next-box");
+      const nextItem = nextBox?.querySelector(".floor-next-item");
+      const doneBox = document.querySelector(".floor-done-box");
+      const doneItem = doneBox?.querySelector(".floor-fin-item");
+      const body = document.querySelector(".floor-body");
+      const innerOf = (el) => {
+        if (!el) return 0;
+        const cs = getComputedStyle(el);
+        const padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        return Math.round(el.clientHeight - padV);
+      };
+      return {
+        soloLeftShare: moving?.classList.contains("is-solo-left-share") ?? false,
+        movingH: moving ? Math.round(moving.getBoundingClientRect().height) : 0,
+        movingInnerH: innerOf(box),
+        cardH: item ? Math.round(item.getBoundingClientRect().height) : 0,
+        chipsCount: item?.querySelectorAll(".floor-st-piece").length ?? 0,
+        nextInnerH: innerOf(nextBox),
+        nextItemH: nextItem ? Math.round(nextItem.getBoundingClientRect().height) : 0,
+        doneInnerH: innerOf(doneBox),
+        doneItemH: doneItem ? Math.round(doneItem.getBoundingClientRect().height) : 0,
+        bodyScrollH: body ? Math.round(body.scrollHeight) : 0,
+        bodyClientH: body ? Math.round(body.clientHeight) : 0,
+      };
+    });
+
+    assert.equal(metrics.soloLeftShare, true, `expected solo left share layout (${JSON.stringify(metrics)})`);
+    assert.ok(metrics.chipsCount >= 2, `expected piece chips on moving card (${JSON.stringify(metrics)})`);
+    assert.ok(
+      metrics.movingInnerH >= metrics.cardH - 1,
+      `M1: single Moving now card (${metrics.cardH}px) must not be clipped by 50% cap (${metrics.movingInnerH}px inner) (${JSON.stringify(metrics)})`,
+    );
+    assert.ok(
+      metrics.nextInnerH >= metrics.nextItemH - 1,
+      `M1: Next up must still fit 1 whole row (${JSON.stringify(metrics)})`,
+    );
+    assert.ok(
+      metrics.doneInnerH >= metrics.doneItemH - 1,
+      `M1: Done must still fit 1 whole row (${JSON.stringify(metrics)})`,
+    );
+    assert.ok(
+      metrics.bodyScrollH > metrics.bodyClientH + 1,
+      `M1: .floor-body must scroll when short (${JSON.stringify(metrics)})`,
+    );
+    await context.close();
+  });
+});

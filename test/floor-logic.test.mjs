@@ -5883,3 +5883,120 @@ test("Floor M5: week-numbered duplicate moving cards stay distinct without touch
     assert.equal(res.inspectors[m.key]?.title, m.title);
   }
 });
+
+test("Floor followup M2: newest message or checkpoint by time wins, never older than newest running worker start", () => {
+  const runFallbackCase = ({ id, prevAt, cpAt, newStartAt, prevMsg = "Working on the earlier layout", cpSummary = "Checking the current work." }) => {
+    const res = build({
+      views: [makeView([{
+        id: "dock",
+        name: "Dock",
+        members: [
+          makeMember(makeAgent(`w-${id}-old`, {
+            status: "idle",
+            createdAt: new Date(prevAt - 10 * 60_000).toISOString(),
+            updatedAt: new Date(prevAt).toISOString(),
+            lastActivityAt: new Date(prevAt).toISOString(),
+            lastMessage: prevMsg,
+            labels: { team: P, lane: "dock", role: "worker", unit: `floor-f-m2-${id}`, feature: `Followup M2 ${id}` },
+          })),
+          makeMember(makeAgent(`w-${id}-new`, {
+            status: "running",
+            createdAt: new Date(newStartAt).toISOString(),
+            updatedAt: new Date(NOW - 30_000).toISOString(),
+            lastActivityAt: new Date(NOW - 30_000).toISOString(),
+            activeTurn: { turnId: `t-${id}`, startedAt: new Date(newStartAt).toISOString() },
+            labels: { team: P, lane: "dock", role: "worker", unit: `floor-f-m2-${id}`, feature: `Followup M2 ${id}` },
+          })),
+        ],
+      }])],
+      status: makeStatus({
+        work: [{
+          workId: `floor-f-m2-${id}`,
+          project: P,
+          lane: "dock",
+          state: "active",
+          nextAction: `Followup M2 ${id}`,
+          checkpoints: cpAt === null ? [] : [{ ts: new Date(cpAt).toISOString(), summary: cpSummary }],
+          dispatch: {
+            attempts: [
+              { agentId: `w-${id}-old`, ts: new Date(prevAt - 10 * 60_000).toISOString() },
+              { agentId: `w-${id}-new`, ts: new Date(newStartAt).toISOString() },
+            ],
+          },
+        }],
+      }),
+    });
+    return res.moving.find(m => m.title === `Followup M2 ${id}`)?.doing ?? null;
+  };
+
+  // Newer checkpoint beats older previous-worker message.
+  assert.equal(
+    runFallbackCase({
+      id: "cp-newer",
+      prevAt: NOW - 15 * 60_000,
+      newStartAt: NOW - 2 * 60_000,
+      cpAt: NOW - 1 * 60_000,
+    }),
+    "Checking the current work.",
+  );
+
+  // Newer previous-worker message (after newest start) beats older checkpoint.
+  assert.equal(
+    runFallbackCase({
+      id: "msg-newer",
+      prevAt: NOW - 45_000,
+      newStartAt: NOW - 2 * 60_000,
+      cpAt: NOW - 90_000,
+    }),
+    "Working on the earlier layout",
+  );
+
+  // Neither candidate is allowed if both are older than newest running worker's start.
+  assert.equal(
+    runFallbackCase({
+      id: "both-stale",
+      prevAt: NOW - 15 * 60_000,
+      cpAt: NOW - 10 * 60_000,
+      newStartAt: NOW - 2 * 60_000,
+    }),
+    null,
+  );
+});
+
+test("Floor followup L1: bold/italic Markdown verdict line before sentence drops verdict and hash", () => {
+  const cases = [
+    ["**PASS 0/0/0 deadbeef**\nChecking the scroll position.", "Checking the scroll position."],
+    ["**PASS L deadbeef**\nChecking the scroll position.", "Checking the scroll position."],
+    ["*FAIL 1/0/0 deadbeef*\nFixing the scroll position.", "Fixing the scroll position."],
+    ["__PASS deadbeef__\nChecking the scroll position.", "Checking the scroll position."],
+    ["**PASS 0/0/0** deadbeef\nChecking the scroll position.", "Checking the scroll position."],
+  ];
+  for (const [i, [input, expected]] of cases.entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-l1-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: input } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-f-l1-${via}-${i}`, feature: `Followup L1 ${via} ${i}`,
+              ...(via === "label" ? { doing: input } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{
+            workId: `floor-f-l1-${via}-${i}`, project: P, lane: "dock", state: "active",
+            nextAction: `Followup L1 ${via} ${i}`,
+            dispatch: { attempts: [{ agentId: `w-l1-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] },
+          }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-l1-${via}-${i}`);
+      assert.equal(card?.doing, expected, `L1 ${via} ${JSON.stringify(input)}`);
+    }
+  }
+});
