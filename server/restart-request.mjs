@@ -1944,7 +1944,14 @@ export function createRestartRequestLoop({
   slotPressure, warmSessionMinIdleMs,
   heldList = async () => null,
   runnerHealth = async () => null,
-  runnerState = () => detectRunnerState(runnerHomeOf(home), { alive: pidAlive, now: now() }),
+  runnerState = async () => {
+    const { procInfo } = await import("../scripts/restart-runtime.mjs");
+    return detectRunnerState(runnerHomeOf(home), {
+      alive: pidAlive,
+      procInfo: (pid) => procInfo(pid, { attempts: 1 }),
+      now: now(),
+    });
+  },
   runnerCheck = runnerRestartNeeded,
   platform = process.platform,
   runVs = (args) => runVsAsync(args),

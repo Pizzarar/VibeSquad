@@ -745,7 +745,7 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
 /** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
-export async function detectRunner(home, d = defaultDeps) {
+export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS } = {}) {
   let coord = null;
   try { coord = await d.coord(); } catch { coord = null; }
   const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
@@ -757,7 +757,7 @@ export async function detectRunner(home, d = defaultDeps) {
   return detectFn(home, {
     alive: d.pidAlive,
     procInfo: d.procInfo,
-    probeHealth: (r) => probeRunnerHealth(r, d),
+    probeHealth: (r) => probeRunnerHealth(r, d, healthTimeouts),
     now: d.now(),
     ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
   });
@@ -1643,11 +1643,13 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           stampVerified = true;
 
           // Re-detect runner under sync.lock + restart-runtime.lock so bootCommit/pid/health cannot be stale from lock wait.
-          // idea-4004: when the initial detectRunner round already saw a live/present runner fail /health, do not spend a
-          // second 16s round past the CLI's 30s guard wait before refusing.
-          if (det.runner.health || !det.runner.present) {
-            det.runner = await detectRunner(det.home, d);
-          }
+          // idea-4004: if the first look already saw a present runner fail /health, re-check with one 3000ms probe so a
+          // runner that exited, recovered, or was replaced is handled accurately while staying inside the CLI's 30s guard wait.
+          const firstLookMissed = !det.runner.health && det.runner.present;
+          const firstOutcomes = firstLookMissed ? (det.runner.healthOutcomes ?? []) : [];
+          det.runner = firstLookMissed
+            ? await detectRunner(det.home, d, { healthTimeouts: [3000] })
+            : await detectRunner(det.home, d);
           if (det.runner.health?.hash) result.oldHash = det.runner.health.hash;
 
           // Fail-closed eligibility checks for staying in server-only:
@@ -1661,7 +1663,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
             const pid = Number.isInteger(det.runner.pid) && det.runner.pid > 0
               ? det.runner.pid
               : (Number.isInteger(det.runner.lockPid) && det.runner.lockPid > 0 ? det.runner.lockPid : null);
-            const outcomes = det.runner.healthOutcomes ?? [];
+            const outcomes = [...firstOutcomes, ...(det.runner.healthOutcomes ?? [])];
             const attempts = outcomes.length;
             result.mode = 'server-only';
             result.ok = false;
