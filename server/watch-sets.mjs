@@ -606,15 +606,18 @@ export function classifyItem(item, set, ctx) {
     // The one record newerSuite picked, if it is full, else the full run it carries as `lastFull` (idea-3088). A finished one counts
     // if it finished after arming; a died one if its run started after arming or is the run this item already tracks.
     const last = ctx.suite?.result;
-    const cand = [last, last?.lastFull].find(mine) ?? null;
-    const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || timeOf(item.phaseSince) === timeOf(cand.startedAt) : timeOf(cand.finishedAt) >= created);
-    // A saved verdict is replaced only by the same run or a run that started later (an older run's record never overwrites it).
-    const replaces = !item.run || sameRun(item.run, cand ?? {}) || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
+    const full = last?.full === true ? last : last?.lastFull;
+    const cand = mine(full) ? full : null;
+    // The run this item tracks (item.tracked, stored when a live full lock of ours was seen; survives a queued phase and a restart).
+    const isTracked = (x) => Boolean(item.tracked) && sameRun(item.tracked, x);
+    const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || isTracked(cand) : timeOf(cand.finishedAt) >= created);
+    // A saved verdict is replaced only by a run that started strictly later (never by a record of the same or an older run).
+    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
     const rec = counts && replaces ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
     // already published its record.
     const lock = ctx.suite?.lock;
-    const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || timeOf(item.phaseSince) === timeOf(lock.startedAt) || ctx.alive(Number(lock.pid))) ? lock : null;
+    const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || isTracked(lock) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
       const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
@@ -627,9 +630,10 @@ export function classifyItem(item, set, ctx) {
     if (item.run) return { phase: item.phase, state: item.state, ...(item.reason ? { reason: item.reason } : {}), report: item.report };
     if (liveLock) {
       const lock = liveLock;
-      if (!ctx.alive(Number(lock.pid))) return { phase: "running", state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
+      const tracked = { pid: lock.pid, startedAt: lock.startedAt };
+      if (!ctx.alive(Number(lock.pid))) return { phase: "running", tracked, state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
       const lockAt = timeOf(lock.startedAt);
-      return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, state: "waiting" };
+      return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, tracked, state: "waiting" };
     }
     const ps = since("queued");
     return t - ps > stallMs ? { phase: "queued", state: "stalled", reason: "not-started" } : { phase: "queued", state: "waiting" };
@@ -1058,6 +1062,7 @@ export function stepSet(set, ctx) {
     if (c.report !== undefined && c.report !== item.report) item.report = c.report;
     if (c.verdictLine !== undefined) item.verdictLine = c.verdictLine;
     if (c.final && c.final !== item.final) item.final = c.final;
+    if (c.tracked) item.tracked = c.tracked;
     if (c.run && JSON.stringify(c.run) !== JSON.stringify(item.run)) item.run = c.run;
   }
   set.pings ??= [];

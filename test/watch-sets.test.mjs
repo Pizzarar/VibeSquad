@@ -5239,3 +5239,47 @@ test("solid794 M1: the lock is read before the record, so a death published duri
     sb.cleanup();
   }
 });
+
+test("solid810 H1: the tracked run survives a queued phase; its later death is still reported", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const run = FULL(111);
+    writeFileSync(paths.lock, JSON.stringify(run));
+    const w = await suiteWatch(sb, NOW);
+    assert.equal(w.item().phase, "running");
+    assert.ok(w.item().tracked, "the live full lock of ours is stored on the item");
+    rmSync(paths.lock, { force: true }); // a temporary claim hides the lock: the item reads queued, overwriting phaseSince
+    w.clock.t += MIN;
+    await w.engine.tick();
+    assert.equal(w.item().phase, "queued");
+    recordDied(paths, run);
+    w.clock.t += MIN;
+    await w.engine.tick();
+    assert.equal(w.item().phase, "died");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("solid810 H2: a saved died verdict is not replaced by a record of the same run", () => {
+  const created = NOW - 10 * MIN;
+  const startedAt = new Date(NOW - 4 * MIN).toISOString();
+  const item = { kind: "suite", ref: "rn-a", phase: "died", state: "stalled", reason: "died", report: "suite holder pid 22 died with no result", run: { agentId: "rn-a", pid: 22, startedAt } };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const ctx = { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false,
+    suite: { result: FULL(22, { startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] }), lock: null } };
+  const r = classifyItem(item, set, ctx);
+  assert.equal(r.state, "stalled");
+  assert.equal(r.reason, "died");
+});
+
+test("solid810 L1: an agent-scoped watch does not read the nested lastFull of a full record of another agent", () => {
+  const created = NOW - 10 * MIN;
+  const item = { kind: "suite", ref: "rn-a", phase: "queued", state: "waiting" };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const nested = FULL(11, { agentId: "rn-a", startedAt: NOW - 3 * MIN, finishedAt: NOW - 2 * MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  const outer = FULL(12, { agentId: "rn-other", startedAt: NOW - MIN, finishedAt: NOW - 30000, tests: 5, pass: 5, fail: 0, failingFiles: [], lastFull: nested });
+  const r = classifyItem(item, set, { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false, suite: { result: outer, lock: null } });
+  assert.notEqual(r.state, "done");
+});
