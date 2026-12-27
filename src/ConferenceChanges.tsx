@@ -528,19 +528,22 @@ function roomSourceInputsKey(
     .filter(d => d && d.enabled !== false && (typeof d.text === "string" ? d.text.trim().length > 0 : d.chars > 0))
     .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.chars ?? 0}:${typeof d.text === "string" ? d.text : ""}`)
     .join("\0");
-  const pendingImageIds = (Array.isArray(pendingImages) ? pendingImages : [])
-    .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
-    .filter(Boolean)
-    .join(",");
-  const roundImageIds = (Array.isArray(rounds) ? rounds : [])
-    .flatMap(r => (Array.isArray(r?.images) ? r.images : []))
-    .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
-    .filter(Boolean)
-    .join(",");
+  const imageIdSet = new Set<string>();
+  for (const img of Array.isArray(pendingImages) ? pendingImages : []) {
+    const id = typeof img?.id === "string" ? img.id.trim() : "";
+    if (id) imageIdSet.add(id);
+  }
+  for (const r of Array.isArray(rounds) ? rounds : []) {
+    for (const img of Array.isArray(r?.images) ? r.images : []) {
+      const id = typeof img?.id === "string" ? img.id.trim() : "";
+      if (id) imageIdSet.add(id);
+    }
+  }
+  const imageIds = Array.from(imageIdSet).sort().join(",");
   const roundPart = latest
     ? `${latest.roundId || "round"}:${latest.completedAt || latest.updatedAt || latest.ts || ""}:${Array.isArray(latest.replies) ? latest.replies.filter(rep => rep?.status === "ok").length : 0}`
     : "none";
-  return JSON.stringify([roundPart, slateText, activeDocs, pendingImageIds, roundImageIds]);
+  return JSON.stringify([roundPart, slateText, activeDocs, imageIds]);
 }
 
 function hasExtractableRoomContent(room: Room): boolean {
@@ -598,7 +601,6 @@ export function ConferenceChanges({
   const failedKeysRef = useRef<Map<string, string>>(new Map());
   const failedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const roomIdRef = useRef(room.id);
-  roomIdRef.current = room.id;
   const sourceInputsKey = useMemo(
     () => roomSourceInputsKey(room.rounds, room.slate, room.docs, room.pendingImages),
     [room.rounds, room.slate, room.docs, room.pendingImages],
@@ -608,9 +610,19 @@ export function ConferenceChanges({
   const prevRoomIdRef = useRef(room.id);
   const prevSourceInputsKeyRef = useRef(sourceInputsKey);
   const sourceInputsKeyRef = useRef(sourceInputsKey);
+  const sourceEpochRef = useRef(0);
+  if (roomIdRef.current !== room.id || sourceInputsKeyRef.current !== sourceInputsKey) {
+    sourceEpochRef.current += 1;
+  }
+  roomIdRef.current = room.id;
   sourceInputsKeyRef.current = sourceInputsKey;
   const isSourceInputChange = prevRoomIdRef.current === room.id && prevSourceInputsKeyRef.current !== sourceInputsKey;
   const isSourceStale = loadedSourceRoomId !== room.id || loadedSourceInputsKey !== sourceInputsKey;
+  const isCurrentRequest = (reqRoomId: string, reqSourceKey: string, reqEpoch: number): boolean =>
+    mountedRef.current
+    && roomIdRef.current === reqRoomId
+    && sourceInputsKeyRef.current === reqSourceKey
+    && sourceEpochRef.current === reqEpoch;
 
   const syncInFlightCount = (roomId = roomIdRef.current): number => {
     let total = 0;
@@ -1131,34 +1143,32 @@ export function ConferenceChanges({
   useEffect(() => {
     if (!pollActive) return;
     const abort = new AbortController();
-    const activeRoomId = room.id;
-    const pollSourceInputsKey = sourceInputsKeyRef.current;
+    const reqRoomId = room.id;
+    const reqSourceKey = sourceInputsKeyRef.current;
+    const reqEpoch = sourceEpochRef.current;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let pollAttempts = 0;
 
     const markSourceLoaded = (loadedRoomId: string, loadedKey: string) => {
-      if (loadedRoomId === roomIdRef.current && loadedKey === sourceInputsKeyRef.current) {
-        setLoadedSourceRoomId(loadedRoomId);
-        setLoadedSourceInputsKey(loadedKey);
-      }
+      setLoadedSourceRoomId(loadedRoomId);
+      setLoadedSourceInputsKey(loadedKey);
     };
 
     const schedulePoll = () => {
-      if (abort.signal.aborted || pollAttempts >= POLL_MAX_ATTEMPTS) {
-        if (!abort.signal.aborted) {
-          setPollActive(false);
-          setGenerating(false);
-        }
+      if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+      if (pollAttempts >= POLL_MAX_ATTEMPTS) {
+        setPollActive(false);
+        setGenerating(false);
         return;
       }
       pollAttempts += 1;
       pollTimer = setTimeout(() => {
-        if (abort.signal.aborted) return;
-        void conference.getChanges(activeRoomId, abort.signal)
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
+        void conference.getChanges(reqRoomId, abort.signal)
           .then(pollRes => {
-            if (abort.signal.aborted) return;
+            if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
             applyServerState(pollRes.changes, undefined, { preserveConflictDrafts: true });
-            markSourceLoaded(activeRoomId, pollSourceInputsKey);
+            markSourceLoaded(reqRoomId, reqSourceKey);
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
@@ -1171,12 +1181,12 @@ export function ConferenceChanges({
               }
               setPollActive(false);
               setGenerating(true);
-              void conference.generateChanges(activeRoomId)
+              void conference.generateChanges(reqRoomId)
                 .then(genRes => {
-                  if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+                  if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
                   recoveryPollRef.current = false;
                   applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
-                  markSourceLoaded(activeRoomId, pollSourceInputsKey);
+                  markSourceLoaded(reqRoomId, reqSourceKey);
                   if (genRes.changes.final === false) {
                     setGenerating(true);
                     setPollActive(true);
@@ -1185,7 +1195,7 @@ export function ConferenceChanges({
                   setGenerating(false);
                 })
                 .catch(err => {
-                  if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+                  if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
                   if (isRecoverableGenerateError(err)) {
                     recoveryPollRef.current = true;
                     setGenerating(true);
@@ -1202,7 +1212,7 @@ export function ConferenceChanges({
             }
           })
           .catch(err => {
-            if (abort.signal.aborted) return;
+            if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
             if (isRecoverableGenerateError(err) && pollAttempts < POLL_MAX_ATTEMPTS) {
               setGenerating(true);
               schedulePoll();
@@ -1226,10 +1236,11 @@ export function ConferenceChanges({
 
   useEffect(() => {
     const abort = new AbortController();
-    const activeRoomId = room.id;
-    const requestSourceInputsKey = sourceInputsKey;
-    const isSourceReload = prevRoomIdRef.current === activeRoomId && prevSourceInputsKeyRef.current !== sourceInputsKey;
-    prevRoomIdRef.current = activeRoomId;
+    const reqRoomId = room.id;
+    const reqSourceKey = sourceInputsKey;
+    const reqEpoch = sourceEpochRef.current;
+    const isSourceReload = prevRoomIdRef.current === reqRoomId && prevSourceInputsKeyRef.current !== sourceInputsKey;
+    prevRoomIdRef.current = reqRoomId;
     prevSourceInputsKeyRef.current = sourceInputsKey;
 
     recoveryPollRef.current = false;
@@ -1238,19 +1249,17 @@ export function ConferenceChanges({
     setGenerating(isSourceReload);
     setPollActive(false);
 
-    const pendingSaves = (roomSaveQueue.get(activeRoomId) ?? Promise.resolve()).catch(() => {});
+    const pendingSaves = (roomSaveQueue.get(reqRoomId) ?? Promise.resolve()).catch(() => {});
     void pendingSaves
       .then(() => {
-        if (abort.signal.aborted) return null;
-        return conference.getChanges(activeRoomId, abort.signal);
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return null;
+        return conference.getChanges(reqRoomId, abort.signal);
       })
       .then(res => {
-        if (!res || abort.signal.aborted) return;
+        if (!res || abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
-        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
-          setLoadedSourceRoomId(activeRoomId);
-          setLoadedSourceInputsKey(requestSourceInputsKey);
-        }
+        setLoadedSourceRoomId(reqRoomId);
+        setLoadedSourceInputsKey(reqSourceKey);
         setLoading(false);
 
         if (res.generating) {
@@ -1258,15 +1267,13 @@ export function ConferenceChanges({
           setPollActive(true);
         } else if (res.needsGenerate) {
           setGenerating(true);
-          void conference.generateChanges(activeRoomId, abort.signal)
+          void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
-              if (abort.signal.aborted) return;
+              if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
-              if (requestSourceInputsKey === sourceInputsKeyRef.current) {
-                setLoadedSourceRoomId(activeRoomId);
-                setLoadedSourceInputsKey(requestSourceInputsKey);
-              }
+              setLoadedSourceRoomId(reqRoomId);
+              setLoadedSourceInputsKey(reqSourceKey);
               if (genRes.changes.final === false) {
                 setGenerating(true);
                 setPollActive(true);
@@ -1275,7 +1282,7 @@ export function ConferenceChanges({
               setGenerating(false);
             })
             .catch(err => {
-              if (abort.signal.aborted) return;
+              if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
                 setGenerating(true);
@@ -1291,7 +1298,7 @@ export function ConferenceChanges({
         }
       })
       .catch(err => {
-        if (abort.signal.aborted) return;
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         setLoadError(err instanceof Error ? err.message : String(err));
         setLoading(false);
         setGenerating(false);
@@ -1309,33 +1316,30 @@ export function ConferenceChanges({
     retryAbortRef.current?.abort();
     const abort = new AbortController();
     retryAbortRef.current = abort;
-    const activeRoomId = roomIdRef.current;
-    const requestSourceInputsKey = sourceInputsKeyRef.current;
+    const reqRoomId = roomIdRef.current;
+    const reqSourceKey = sourceInputsKeyRef.current;
+    const reqEpoch = sourceEpochRef.current;
     setLoading(true);
     setLoadError("");
-    void conference.getChanges(activeRoomId, abort.signal)
+    void conference.getChanges(reqRoomId, abort.signal)
       .then(res => {
-        if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
-        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
-          setLoadedSourceRoomId(activeRoomId);
-          setLoadedSourceInputsKey(requestSourceInputsKey);
-        }
+        setLoadedSourceRoomId(reqRoomId);
+        setLoadedSourceInputsKey(reqSourceKey);
         setLoading(false);
         if (res.generating) {
           setGenerating(true);
           setPollActive(true);
         } else if (res.needsGenerate) {
           setGenerating(true);
-          void conference.generateChanges(activeRoomId, abort.signal)
+          void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
-              if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+              if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
-              if (requestSourceInputsKey === sourceInputsKeyRef.current) {
-                setLoadedSourceRoomId(activeRoomId);
-                setLoadedSourceInputsKey(requestSourceInputsKey);
-              }
+              setLoadedSourceRoomId(reqRoomId);
+              setLoadedSourceInputsKey(reqSourceKey);
               if (genRes.changes.final === false) {
                 setGenerating(true);
                 setPollActive(true);
@@ -1344,7 +1348,7 @@ export function ConferenceChanges({
               setGenerating(false);
             })
             .catch(err => {
-              if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+              if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
                 setGenerating(true);
@@ -1361,7 +1365,7 @@ export function ConferenceChanges({
         }
       })
       .catch(err => {
-        if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         setLoadError(err instanceof Error ? err.message : String(err));
         setLoading(false);
         setGenerating(false);
@@ -1370,19 +1374,21 @@ export function ConferenceChanges({
 
   function retryGenerate() {
     if (generating) return;
+    retryAbortRef.current?.abort();
+    const abort = new AbortController();
+    retryAbortRef.current = abort;
+    const reqRoomId = roomIdRef.current;
+    const reqSourceKey = sourceInputsKeyRef.current;
+    const reqEpoch = sourceEpochRef.current;
     setGenerating(true);
     setLoadError("");
-    const activeRoomId = roomIdRef.current;
-    const requestSourceInputsKey = sourceInputsKeyRef.current;
-    void conference.generateChanges(activeRoomId)
+    void conference.generateChanges(reqRoomId, abort.signal)
       .then(res => {
-        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         recoveryPollRef.current = false;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
-        if (requestSourceInputsKey === sourceInputsKeyRef.current) {
-          setLoadedSourceRoomId(activeRoomId);
-          setLoadedSourceInputsKey(requestSourceInputsKey);
-        }
+        setLoadedSourceRoomId(reqRoomId);
+        setLoadedSourceInputsKey(reqSourceKey);
         if (res.changes.final === false) {
           setGenerating(true);
           setPollActive(true);
@@ -1391,7 +1397,7 @@ export function ConferenceChanges({
         setGenerating(false);
       })
       .catch(err => {
-        if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+        if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
         if (isRecoverableGenerateError(err)) {
           recoveryPollRef.current = true;
           setGenerating(true);

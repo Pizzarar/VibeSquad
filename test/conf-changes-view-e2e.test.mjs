@@ -4047,3 +4047,279 @@ test("Conf96 L1: POST /changes/generate HTTP 500 clears Making cards, displays e
     await ctx.close();
   }
 });
+
+test("Conf100 M1: delayed Retry and poll-triggered generate responses are discarded after Context doc save", { timeout: 60_000 }, async () => {
+  // Part A: Retry button POST /changes/generate held open while Context doc saves and v2 cards load.
+  {
+    let room = makeRoom();
+    let serverMarks = { cards: {}, questions: {} };
+    let docSaved = false;
+    let releaseRetry;
+    let retryStartedResolve;
+    const retryStarted = new Promise(resolve => { retryStartedResolve = resolve; });
+    const patchStatuses = [];
+
+    const makeV2 = () => {
+      const next = makeModelChanges(serverMarks);
+      next.generatedAt = "2026-12-27T09:40:00.000Z";
+      next.sourceRevision = "rev-v2-retry";
+      next.cards[0].change = "Fresh v2 card after Context save (Retry race).";
+      next.cards[0].fingerprint = "fp-card-camp-v2-retry";
+      next.final = true;
+      return next;
+    };
+    const makeStaleV1 = () => {
+      const stale = makeModelChanges({ cards: {}, questions: {} });
+      stale.generatedAt = "2026-12-27T09:30:00.000Z";
+      stale.sourceRevision = "rev-v1-retry";
+      stale.cards[0].change = "STALE_RETRY_V1_CARD";
+      stale.cards[0].fingerprint = "fp-card-camp-stale-v1-retry";
+      stale.final = true;
+      return stale;
+    };
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      await ctx.addInitScript(() => {
+        localStorage.setItem("vs.skin", "on");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.conf.viewMode", "changes");
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(8000);
+      await page.route("**/api/**", route => {
+        const path = new URL(route.request().url()).pathname;
+        return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+      });
+      await page.route("**/__vibesquad/**", async route => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        const method = req.method();
+        if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+        if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+          const { rounds, ...rest } = room;
+          return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+          return route.fulfill({ json: { ok: true, room } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/docs` && method === "POST") {
+          const body = JSON.parse(req.postData() || "{}");
+          const doc = {
+            id: "doc-m1-retry-race",
+            name: body.name,
+            text: body.text,
+            chars: String(body.text ?? "").length,
+            addedAt: "2026-12-27T09:39:00.000Z",
+            enabled: true,
+            pinned: false,
+            sentInRound: null,
+          };
+          room = { ...room, docs: [...room.docs, doc] };
+          docSaved = true;
+          return route.fulfill({ json: { ok: true, room, doc } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+          if (!docSaved) {
+            return route.fulfill({
+              json: { ok: true, generating: false, needsGenerate: false, changes: { ...makeFallbackChanges(), final: true } },
+            });
+          }
+          return route.fulfill({
+            json: { ok: true, generating: false, needsGenerate: false, changes: makeV2() },
+          });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+          retryStartedResolve();
+          await new Promise(resolve => { releaseRetry = resolve; });
+          try {
+            await route.fulfill({ json: { ok: true, changes: makeStaleV1() } });
+          } catch {
+            // Request may already be aborted by Retry cleanup on source change.
+          }
+          return;
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+          const body = JSON.parse(req.postData() || "{}");
+          if (body.fingerprint !== "fp-card-camp-v2-retry") {
+            patchStatuses.push(409);
+            return route.fulfill({ status: 409, json: { ok: false, error: "Stale card mark", changes: makeV2() } });
+          }
+          serverMarks = applyServerPatch(serverMarks, body);
+          patchStatuses.push(200);
+          return route.fulfill({ json: { ok: true, marks: serverMarks } });
+        }
+        return route.fulfill({ json: { ok: true } });
+      });
+
+      await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+      await page.getByTestId("conf-changes-fallback").waitFor();
+      await page.getByTestId("conf-changes-retry").click();
+      await retryStarted;
+
+      // Save Context doc while Retry POST /changes/generate is in flight.
+      await page.getByTestId("conf-context-toggle").click();
+      await page.getByLabel("Document name").fill("Retry Race.md");
+      await page.getByLabel("Document text").fill("Fresh doc text superseding held Retry.");
+      await page.getByRole("button", { name: "Add doc" }).click();
+
+      const campCard = page.locator('[data-card-id="card-camp"]');
+      await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Fresh v2 card after Context save (Retry race)."));
+      await campCard.getByTestId("conf-mark-keep").waitFor();
+
+      // Release the delayed stale v1 Retry response and confirm v2 stays intact and enabled.
+      releaseRetry();
+      await page.waitForTimeout(250);
+      assert.match(await campCard.innerText(), /Fresh v2 card after Context save \(Retry race\)\./);
+      assert.doesNotMatch(await page.getByTestId("conf-changes-view").innerText(), /STALE_RETRY_V1_CARD/);
+      assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+      assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+      await campCard.getByTestId("conf-mark-keep").click();
+      await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+      assert.deepEqual(patchStatuses, [200]);
+    } finally {
+      releaseRetry?.();
+      await ctx.close();
+    }
+  }
+
+  // Part B: Polling-triggered POST /changes/generate (no AbortController) held open while Context doc saves and v2 loads.
+  {
+    let room = makeRoom();
+    let serverMarks = { cards: {}, questions: {} };
+    let docSaved = false;
+    let pollGetCount = 0;
+    let releasePollGen;
+    let pollGenStartedResolve;
+    const pollGenStarted = new Promise(resolve => { pollGenStartedResolve = resolve; });
+    const patchStatuses = [];
+
+    const makeV2 = () => {
+      const next = makeModelChanges(serverMarks);
+      next.generatedAt = "2026-12-27T09:42:00.000Z";
+      next.sourceRevision = "rev-v2-poll";
+      next.cards[0].change = "Fresh v2 card after Context save (Poll race).";
+      next.cards[0].fingerprint = "fp-card-camp-v2-poll";
+      next.final = true;
+      return next;
+    };
+    const makeStaleV1 = () => {
+      const stale = makeModelChanges({ cards: {}, questions: {} });
+      stale.generatedAt = "2026-12-27T09:32:00.000Z";
+      stale.sourceRevision = "rev-v1-poll";
+      stale.cards[0].change = "STALE_POLL_GEN_V1_CARD";
+      stale.cards[0].fingerprint = "fp-card-camp-stale-v1-poll";
+      stale.final = true;
+      return stale;
+    };
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      await ctx.addInitScript(() => {
+        localStorage.setItem("vs.skin", "on");
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.conf.viewMode", "changes");
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(8000);
+      await page.route("**/api/**", route => {
+        const path = new URL(route.request().url()).pathname;
+        return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+      });
+      await page.route("**/__vibesquad/**", async route => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        const method = req.method();
+        if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+        if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+          const { rounds, ...rest } = room;
+          return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+          return route.fulfill({ json: { ok: true, room } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/docs` && method === "POST") {
+          const body = JSON.parse(req.postData() || "{}");
+          const doc = {
+            id: "doc-m1-poll-race",
+            name: body.name,
+            text: body.text,
+            chars: String(body.text ?? "").length,
+            addedAt: "2026-12-27T09:41:00.000Z",
+            enabled: true,
+            pinned: false,
+            sentInRound: null,
+          };
+          room = { ...room, docs: [...room.docs, doc] };
+          docSaved = true;
+          return route.fulfill({ json: { ok: true, room, doc } });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+          if (!docSaved) {
+            pollGetCount += 1;
+            if (pollGetCount === 1) {
+              return route.fulfill({
+                json: { ok: true, generating: true, needsGenerate: false, changes: { ...makeFallbackChanges(), final: false } },
+              });
+            }
+            return route.fulfill({
+              json: { ok: true, generating: false, needsGenerate: true, changes: { ...makeFallbackChanges(), final: false } },
+            });
+          }
+          return route.fulfill({
+            json: { ok: true, generating: false, needsGenerate: false, changes: makeV2() },
+          });
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+          pollGenStartedResolve();
+          await new Promise(resolve => { releasePollGen = resolve; });
+          await route.fulfill({ json: { ok: true, changes: makeStaleV1() } });
+          return;
+        }
+        if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+          const body = JSON.parse(req.postData() || "{}");
+          if (body.fingerprint !== "fp-card-camp-v2-poll") {
+            patchStatuses.push(409);
+            return route.fulfill({ status: 409, json: { ok: false, error: "Stale card mark", changes: makeV2() } });
+          }
+          serverMarks = applyServerPatch(serverMarks, body);
+          patchStatuses.push(200);
+          return route.fulfill({ json: { ok: true, marks: serverMarks } });
+        }
+        return route.fulfill({ json: { ok: true } });
+      });
+
+      await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+      await pollGenStarted;
+
+      // Save Context doc while poll-triggered POST /changes/generate is in flight.
+      await page.getByTestId("conf-context-toggle").click();
+      await page.getByLabel("Document name").fill("Poll Race.md");
+      await page.getByLabel("Document text").fill("Fresh doc text superseding poll-triggered generate.");
+      await page.getByRole("button", { name: "Add doc" }).click();
+
+      const campCard = page.locator('[data-card-id="card-camp"]');
+      await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Fresh v2 card after Context save (Poll race)."));
+      await campCard.getByTestId("conf-mark-keep").waitFor();
+
+      // Release delayed stale v1 response from poll-triggered generate (delivered over the wire!).
+      const staleResponsePromise = page.waitForResponse(
+        res => res.url().includes(`/rooms/${ROOM_ID}/changes/generate`) && res.status() === 200,
+      );
+      releasePollGen();
+      await staleResponsePromise;
+      await page.waitForTimeout(250);
+
+      assert.match(await campCard.innerText(), /Fresh v2 card after Context save \(Poll race\)\./);
+      assert.doesNotMatch(await page.getByTestId("conf-changes-view").innerText(), /STALE_POLL_GEN_V1_CARD/);
+      assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+      assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+      await campCard.getByTestId("conf-mark-keep").click();
+      await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+      assert.deepEqual(patchStatuses, [200]);
+    } finally {
+      releasePollGen?.();
+      await ctx.close();
+    }
+  }
+});

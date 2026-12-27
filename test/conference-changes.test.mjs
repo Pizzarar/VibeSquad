@@ -3499,3 +3499,96 @@ test("Conf96 M2: running rounds with ok replies do not change sourceRevision or 
   assert.equal(stoppedAfter.changes.sourceRoundId, "r-stopped-1");
   assert.equal(stoppedAfter.needsGenerate, true);
 });
+
+test("Conf100 M2: moving a staged image into a running round keeps sourceRevision unchanged and skips mid-round extraction", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 9),
+  ]);
+  let extractCalls = 0;
+  let releaseRound2Guest;
+  let round2GuestStarted;
+  let roundNumber = 0;
+  let round2Blocked = false;
+  const round2StartedPromise = new Promise(resolve => { round2GuestStarted = resolve; });
+
+  const liveOpts = {
+    baseHome: mkdtempSync(join(tmpdir(), "conf-changes-conf100-m2-")),
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => {
+      if (roundNumber === 2 && !round2Blocked) {
+        round2Blocked = true;
+        round2GuestStarted();
+        await new Promise(resolve => { releaseRound2Guest = resolve; });
+      }
+      return { ok: true, text: `${seat.label} reply for round ${roundNumber}` };
+    },
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Round ${roundNumber} card`,
+          today: "Not stated",
+          change: `Apply round ${roundNumber} changes.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  };
+  const liveService = createConferenceRoom(liveOpts);
+  const room = await liveService.create({ title: "Staged Image Round Start", squad: "efi", lineup });
+
+  // Complete round 1 and generate final cards.
+  roundNumber = 1;
+  await liveService.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const afterRound1 = liveService.getChanges(room.id);
+  assert.equal(afterRound1.changes.final, true);
+
+  // Stage an image on the room (this legitimately advances sourceRevision).
+  const { image } = await liveService.addImage(room.id, {
+    mime: "image/png",
+    name: "round2-sketch.png",
+    bytes: pngBytes,
+  });
+  const afterStage = liveService.getChanges(room.id);
+  assert.notEqual(afterStage.changes.sourceRevision, afterRound1.changes.sourceRevision, "staging an image must change sourceRevision");
+  const revWithStagedImage = afterStage.changes.sourceRevision;
+
+  // Generate final cards for the revision that includes the staged image.
+  const cardsWithImage = await liveService.generateChanges(room.id);
+  assert.equal(cardsWithImage.sourceRevision, revWithStagedImage);
+  assert.equal(cardsWithImage.final, true);
+  assert.equal(extractCalls, 2);
+
+  // Start round 2 (status: "running"), moving the staged image from pendingImages into round2.images.
+  roundNumber = 2;
+  const started = await liveService.startRound(room.id, { message: "Round 2 pitch with staged image" });
+  await round2StartedPromise;
+
+  const runningRoom = liveService.get(room.id);
+  assert.equal(runningRoom.pendingImages.length, 0, "staged image should have moved out of pendingImages");
+  assert.deepEqual(runningRoom.rounds.at(-1).images.map(img => img.id), [image.id], "staged image should now be on running round 2");
+  assert.equal(runningRoom.rounds.at(-1).status, "running");
+
+  const duringRound2 = liveService.getChanges(room.id);
+  assert.equal(duringRound2.changes.sourceRevision, revWithStagedImage, "moving staged image to running round must not change sourceRevision");
+  assert.equal(duringRound2.generating, false);
+  assert.notEqual(duringRound2.needsGenerate, true, "moving staged image to running round must not set needsGenerate");
+  assert.equal(duringRound2.changes.final, true);
+  assert.equal(extractCalls, 2, "no extraction may trigger while round 2 is running");
+
+  // Cleanly finish round 2 and settle its detached auto-extraction.
+  releaseRound2Guest();
+  await started.done;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 3, "round 2 should trigger extraction only once after finishing");
+  const afterRound2 = liveService.getChanges(room.id);
+  assert.notEqual(afterRound2.changes.sourceRevision, revWithStagedImage, "completed round 2 must advance sourceRevision");
+  assert.equal(afterRound2.changes.final, true);
+});
