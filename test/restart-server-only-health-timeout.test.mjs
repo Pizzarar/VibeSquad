@@ -1765,3 +1765,50 @@ test("idea-4011 M2: lock-wait marker fires from actual withFileLock contention (
     await stop();
   }
 });
+
+test("idea-4011 M3: owner cancels during runtimeLag() -> no sync-refused, no needs-you, no requester send", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    needs: "server-restart,build",
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  const vsCalls = [];
+  const logs = [];
+  let lagCalled = false;
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    sync: async () => ({ ok: false, reason: "dirty runtime checkout" }),
+    runtimeLag: async () => {
+      lagCalled = true;
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel during lag", now: w.nowMs });
+      return { sha: BOOT_SHA, behind: 1 };
+    },
+    stampOf: () => ({ commit: BOOT_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    runVs: async (args) => { vsCalls.push(args); return { ok: true, out: "" }; },
+    fire: async () => { throw new Error("must not fire"); },
+    log: (m) => logs.push(m),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const res = await loop.tick();
+  assert.equal(lagCalled, true);
+  assert.equal(res.state, "aborted");
+  const after = readRestartRequest(w.home);
+  assert.equal(after.id, reqA.id);
+  assert.equal(after.state, "aborted");
+  assert.match(after.abortReason ?? "", /cancel during lag/);
+  assert.equal(after.sync, undefined, "sync refusal must not overwrite cancelled request");
+  assert.deepEqual(vsCalls, [], `must emit no needs-you/sync-refused/send after cancel, got ${JSON.stringify(vsCalls)}`);
+  assert.ok(!logs.some((m) => /sync-skipped|sync-refused/.test(m)), JSON.stringify(logs));
+});

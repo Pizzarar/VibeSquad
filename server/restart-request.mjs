@@ -2100,6 +2100,10 @@ export function createRestartRequestLoop({
 
   /** Abort a request after a non-transient sync refusal, emitting sync-refused, needs-you, and lead/requester notices. */
   async function abortOnSyncRefusal(req, s, preStamp, asleep, leads) {
+    try {
+      const pre = readRestartRequest(home);
+      if (!pre || pre.id !== req.id || TERMINAL.has(pre.state)) return false;
+    } catch {}
     let lag = null;
     try { lag = await runtimeLag(req); } catch {}
     const failed = { ...s, ok: false, note: notUpdatedNote({ sha: lag?.sha ?? preStamp?.commit ?? null, behind: lag?.behind ?? null, tip: req.tip, reason: s?.reason ?? "unknown" }) };
@@ -2107,10 +2111,12 @@ export function createRestartRequestLoop({
     const gotSha = (lag?.sha ?? preStamp?.commit ?? null);
     const gotShort = gotSha ? String(gotSha).slice(0, 7) : "?";
     const wantShort = /^[0-9a-f]{13,40}$/i.test(String(req.tip ?? "")) ? String(req.tip).slice(0, 7) : String(req.tip ?? "?");
+    let abortedHere = false;
     let closeActions = [];
     let syncRequesters = [];
     await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== req.id || TERMINAL.has(doc.current.state)) return;
+      abortedHere = true;
       const nowMs = now();
       const at = iso(nowMs);
       const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(failed.reason ?? "unknown", 240)}`;
@@ -2123,6 +2129,7 @@ export function createRestartRequestLoop({
       }, { now: nowMs, actions: [], asleep, leads, requester: false }); // requesters get the needs-you below
       closeActions = fin.actions;
     });
+    if (!abortedHere) return false;
     log(text);
     const lr = await runVs(logArgs(req, text)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
     if (!lr?.ok) log(`restart-request ${req.id}: sync log failed: ${lr?.error}`);
@@ -2151,6 +2158,7 @@ export function createRestartRequestLoop({
       if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
     }
     await releaseDrain();
+    return true;
   }
 
   /** idea-871: the id a notice for asked lead `id` goes to: itself while it is a current lead; else its lane's current lead; else itself (no lead at all: today's behaviour). */
@@ -2370,8 +2378,10 @@ export function createRestartRequestLoop({
                     if (!canApplyModeCheck(latest)) refusedSkipped = true;
                   } catch {}
                   if (!refusedSkipped) {
-                    await abortOnSyncRefusal(cur, syncRes, preStamp, asleep, null);
-                    return { state: "aborted", actions: [] };
+                    const didAbort = await abortOnSyncRefusal(cur, syncRes, preStamp, asleep, null);
+                    if (didAbort) return { state: "aborted", actions: [] };
+                    const latestAfter = (() => { try { return readRestartRequest(home); } catch { return null; } })();
+                    return { state: latestAfter?.state ?? null, actions: [] };
                   }
                 }
               } else {
