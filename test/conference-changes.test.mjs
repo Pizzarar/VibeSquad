@@ -7308,7 +7308,8 @@ test("Conf142 M1: Dosing subsection is never kept without its retired parent hea
   }
 
   // Case 2: 200 slightly longer siblings where Dosing has higher priority than siblings, so on e9dfe9dd2
-  // Dosing is kept while Retired is dropped. With parent chains, Retired heading + sentence appear first.
+  // Dosing is kept while Retired is dropped. With parent chains, Dosing is in the packet with all its
+  // ancestors (Retired heading + out-of-service sentence appear first), so the quote is accepted.
   const prioRoom = {
     title: "North Depot",
     lineup: [seat],
@@ -7324,34 +7325,155 @@ test("Conf142 M1: Dosing subsection is never kept without its retired parent hea
   };
   const prioOut = buildChangesPacketWithBaseline(prioRoom);
   assert.ok(prioOut.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
-  const prioHasDosing = prioOut.baselineCorpus.includes(dosingHeading) || prioOut.baselineCorpus.includes(dosingQuote);
-  if (prioHasDosing) {
-    const aIdx = prioOut.baselineCorpus.indexOf(archiveHeading);
-    const rIdx = prioOut.baselineCorpus.indexOf(retiredHeading);
-    const sIdx = prioOut.baselineCorpus.indexOf(retiredSentence);
-    const dIdx = prioOut.baselineCorpus.indexOf(dosingHeading);
-    assert.ok(aIdx >= 0, "prio: archive ancestor heading must be present");
-    assert.ok(rIdx > aIdx, "prio: retired heading must be present in full after archive heading");
-    assert.ok(sIdx > rIdx, "prio: out-of-service sentence must be present after retired heading");
-    assert.ok(dIdx > sIdx, "prio: Dosing must appear after retired heading and sentence");
-  }
+  assert.ok(prioOut.baselineCorpus.includes(dosingHeading), "prio: Dosing heading must be in the packet");
+  assert.ok(prioOut.baselineCorpus.includes(dosingQuote), "prio: Dosing quote must be in the packet");
+  const aIdx = prioOut.baselineCorpus.indexOf(archiveHeading);
+  const rIdx = prioOut.baselineCorpus.indexOf(retiredHeading);
+  const sIdx = prioOut.baselineCorpus.indexOf(retiredSentence);
+  const dIdx = prioOut.baselineCorpus.indexOf(dosingHeading);
+  assert.ok(aIdx >= 0, "prio: archive ancestor heading must be present");
+  assert.ok(rIdx > aIdx, "prio: retired heading must be present in full after archive heading");
+  assert.ok(sIdx > rIdx, "prio: out-of-service sentence must be present after retired heading");
+  assert.ok(dIdx > sIdx, "prio: Dosing must appear after retired heading and sentence");
   const { cards: [prioCard] } = validateChangesPayload(cardPayload, prioRoom, prioOut);
-  if (!prioHasDosing) {
-    assert.equal(prioCard.today, "Not stated", "prio: Today quote must be refused when Dosing is dropped");
-    assert.equal(prioCard.todayQuote, undefined);
+  assert.equal(prioCard.today, dosingQuote, "prio: Today quote must be accepted when Dosing and its ancestors are in the packet");
+  assert.equal(prioCard.todayQuote, dosingQuote);
+});
+
+function hasOpenFence(text) {
+  const lines = String(text ?? "").split("\n");
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      const close = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) fence = null;
+    } else {
+      const open = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fence = { char: open[1][0], len: open[1].length };
+      }
+    }
+  }
+  return Boolean(fence);
+}
+
+test("Conf144 M1: cut parent body never leaves an open fence that swallows a kept child heading", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const rootHeading = "## Existing material";
+  const retiredHeading = "### Retired equipment";
+  const retiredSentence = "This equipment is permanently out of service and must not be used.";
+  const dosingHeading = "#### Dosing";
+  const dosingQuote = "Dose is 100000 mg per load.";
+  const archivedLines = (n) => Array.from({ length: n }, () => "Archived reading.").join("\n");
+
+  const cases = [
+    {
+      name: "backtick text fence",
+      body: `${retiredSentence}\n\`\`\`text\n${archivedLines(700)}\n\`\`\``,
+      expectSentence: true,
+      expectClosedLead: null,
+    },
+    {
+      name: "tilde fence",
+      body: `${retiredSentence}\n~~~\n\`\`\`\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: null,
+    },
+    {
+      name: "four-backtick fence",
+      body: `${retiredSentence}\n\`\`\`\`text\n\`\`\`\n${archivedLines(700)}\n\`\`\`\``,
+      expectSentence: true,
+      expectClosedLead: null,
+    },
+    {
+      name: "fence as first body line",
+      body: `\`\`\`text\n${archivedLines(700)}\n\`\`\``,
+      expectSentence: false,
+      expectClosedLead: null,
+    },
+    {
+      name: "closed fence followed by open fence",
+      body: `${retiredSentence}\n\`\`\`text\nClosed archive note.\n\`\`\`\nStill out of service.\n~~~\n${archivedLines(700)}\n~~~`,
+      expectSentence: true,
+      expectClosedLead: "```text\nClosed archive note.\n```\nStill out of service.",
+    },
+  ];
+
+  for (const c of cases) {
+    const room = {
+      title: `North Depot (${c.name})`,
+      lineup: [seat],
+      slate: [
+        rootHeading,
+        `${retiredHeading}\n${c.body}`,
+        `${dosingHeading}\n${dosingQuote}`,
+        "## Proposals\n" + "Plan. ".repeat(500),
+      ].join("\n\n"),
+      docs: [{ name: "notes.md", text: "Notes. ".repeat(300) }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(300) }] }],
+    };
+    const out = buildChangesPacketWithBaseline(room);
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${c.name}: packet exceeded cap`);
+    const corpus = out.baselineCorpus;
+    const dIdx = corpus.indexOf(dosingHeading);
+    assert.ok(dIdx >= 0, `${c.name}: Dosing heading must be in the packet`);
+    assert.ok(corpus.includes(dosingQuote), `${c.name}: Dosing quote must be in the packet`);
+
+    const rootIdx = corpus.indexOf(rootHeading);
+    const rIdx = corpus.indexOf(retiredHeading);
+    assert.ok(rootIdx >= 0, `${c.name}: root heading must be present`);
+    assert.ok(rIdx > rootIdx, `${c.name}: retired heading must precede Dosing`);
+    assert.ok(dIdx > rIdx, `${c.name}: Dosing must appear after retired heading`);
+
+    const beforeDosing = corpus.slice(rIdx, dIdx);
+    assert.equal(hasOpenFence(beforeDosing), false, `${c.name}: Dosing heading must be outside any open fence`);
+    assert.ok(beforeDosing.trimEnd().endsWith("…(cut)"), `${c.name}: cut parent body must end with cut marker`);
+    if (c.expectSentence) {
+      assert.ok(beforeDosing.includes(retiredSentence), `${c.name}: out-of-service sentence must stay before Dosing`);
+    } else {
+      assert.equal(beforeDosing.trimEnd(), `${retiredHeading}\n…(cut)`, `${c.name}: fence-first body keeps heading plus cut marker`);
+    }
+    if (c.expectClosedLead) {
+      assert.ok(beforeDosing.includes(c.expectClosedLead), `${c.name}: closed fence and text before second open fence must stay`);
+    }
   }
 });
 
 test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece carries all whole ancestor headings in order", () => {
   const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
-  const bodyFor = (id, len) => {
+  const bodyFor = (id, len, fenceMode = "none") => {
     const lead = `Fact_${id}: verified. `;
+    if (fenceMode === "backtick") {
+      return `${lead}\n\`\`\`text\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\``;
+    }
+    if (fenceMode === "tilde") {
+      return `${lead}\n~~~\n\`\`\`\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n~~~`;
+    }
+    if (fenceMode === "four-backtick") {
+      return `${lead}\n\`\`\`\`text\n\`\`\`\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\`\``;
+    }
+    if (fenceMode === "first-line") {
+      return `\`\`\`text\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n\`\`\``;
+    }
+    if (fenceMode === "closed-then-open") {
+      return `${lead}\n\`\`\`text\nClosed.\n\`\`\`\nAfter_${id}.\n~~~\n${"Archived reading. ".repeat(Math.max(15, Math.ceil(len / 18)))}\n~~~`;
+    }
     return len <= lead.length ? lead.trimEnd() : (lead + "Detail. ".repeat(Math.ceil((len - lead.length) / 8))).slice(0, len).trimEnd();
   };
 
   for (const depth of [2, 3, 4, 5]) {
     for (const siblings of [5, 25, 80]) {
-      for (const parentBodyLen of [0, 40, 140, 260]) {
+      for (const [parentBodyLen, fenceMode] of [
+        [0, "none"],
+        [40, "none"],
+        [140, "none"],
+        [260, "none"],
+        [260, "backtick"],
+        [260, "tilde"],
+        [260, "four-backtick"],
+        [260, "first-line"],
+        [260, "closed-then-open"],
+      ]) {
         for (const headingPad of [0, 40, 90]) {
           // Build a nested tree rooted at "## Existing material" (level 2) down to depth (level 2 + depth - 1).
           const nodeHeading = new Map();
@@ -7361,7 +7483,7 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
           const rootHeading = `## Existing material${headingPad ? " " + "r".repeat(headingPad) : ""}`;
           nodeHeading.set(rootId, rootHeading);
           nodeAncestors.set(rootId, []);
-          lines.push(parentBodyLen ? `${rootHeading}\n${bodyFor(rootId, parentBodyLen)}` : rootHeading);
+          lines.push(parentBodyLen ? `${rootHeading}\n${bodyFor(rootId, parentBodyLen, fenceMode)}` : rootHeading);
 
           // Primary deep chain down to `depth`.
           let chain = [rootId];
@@ -7373,7 +7495,7 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
             nodeAncestors.set(id, [...chain]);
             const isLeaf = d === depth;
             lines.push(isLeaf || parentBodyLen
-              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen)}`
+              ? `${h}\n${bodyFor(id, isLeaf ? 24 : parentBodyLen, isLeaf ? "none" : fenceMode)}`
               : h);
             chain.push(id);
           }
@@ -7395,7 +7517,7 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
             rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(400) }] }],
           };
           const out = buildChangesPacketWithBaseline(room);
-          const tag = `depth=${depth} sib=${siblings} pBody=${parentBodyLen} hPad=${headingPad}`;
+          const tag = `depth=${depth} sib=${siblings} pBody=${parentBodyLen} fence=${fenceMode} hPad=${headingPad}`;
           assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS, `${tag}: packet exceeded cap`);
 
           // Inspect emitted slate baseline block (between "[Slate baseline]\n" and the next "\n\n").
@@ -7421,14 +7543,32 @@ test("Conf142 M1 property: across sizes and nesting depths 2-5 every kept piece 
                 ancIdx > lastPos,
                 `${tag}: kept piece ${id} missing whole ancestor heading ${JSON.stringify(ancH)} in order before it`,
               );
-              // When parent has a body, verify up to 160 chars of body are present (with …(cut) if clipped).
+              // No kept child heading may appear inside an open fence left by an ancestor.
+              assert.equal(
+                hasOpenFence(parts[ancIdx]),
+                false,
+                `${tag}: ancestor ${ancId} leaves an open fence before kept child ${id}`,
+              );
+              // When parent has a body, verify up to 160 chars of body are present (or fence-trimmed with cut marker).
               if (parentBodyLen > 0) {
                 const ancPart = parts[ancIdx];
                 const nl = ancPart.indexOf("\n");
                 assert.ok(nl !== -1, `${tag}: ancestor ${ancId} missing body`);
                 const ancBody = ancPart.slice(nl + 1);
-                const fullBody = bodyFor(ancId, parentBodyLen);
-                if (parentBodyLen <= 160) {
+                const fullBody = bodyFor(ancId, parentBodyLen, fenceMode);
+                if (fenceMode !== "none") {
+                  assert.ok(ancBody.length <= fullBody.length, `${tag}: ancestor ${ancId} exceeded full body`);
+                  if (ancBody !== fullBody) {
+                    if (fenceMode === "first-line") {
+                      assert.equal(ancBody, "…(cut)", `${tag}: ancestor ${ancId} first-line fence keeps cut marker`);
+                    } else {
+                      assert.ok(
+                        ancBody.endsWith(" …(cut)") && fullBody.startsWith(ancBody.slice(0, -7)),
+                        `${tag}: ancestor ${ancId} fenced body must end with cut marker and match prefix`,
+                      );
+                    }
+                  }
+                } else if (parentBodyLen <= 160) {
                   assert.equal(ancBody, fullBody, `${tag}: ancestor ${ancId} body <=160 must be whole`);
                 } else {
                   assert.ok(

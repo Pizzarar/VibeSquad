@@ -1564,6 +1564,22 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   let bPart = clipFn(piece.body, bodyBudget, true);
   if (!bPart || !bPart.replace(/ …\(cut\)$/, "").trim()) bPart = clipFn(piece.body, bodyBudget, false);
+  if (piece.hasChildren && bPart) {
+    const lines = bPart.split("\n");
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      if (fence) {
+        if (isFenceClose(lines[i], fence)) fence = null;
+      } else {
+        const m = FENCE_OPEN_RE.exec(lines[i]);
+        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, start: i };
+      }
+    }
+    if (fence) {
+      const before = lines.slice(0, fence.start).join("\n").trimEnd();
+      bPart = before ? `${before} …(cut)` : "…(cut)";
+    }
+  }
   return bPart ? (hPart ? `${hPart}\n${bPart}` : bPart) : "";
 }
 
