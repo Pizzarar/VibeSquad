@@ -19,6 +19,7 @@ import { modelProbeCache } from "../server/model-advertisements.mjs";
 import { overlordProfile, spinUpOverlord } from "../src/skyZonesLogic.ts";
 import { spawnEnvFor } from "../src/spawn-env.ts";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
 
 const O56 = "claude-opus-5-6";
@@ -600,7 +601,8 @@ async function withHandoffHost(profiles, fn, hookOpts = {}) {
       async deleteHeartbeat() {},
       async createAgent(req) {
         const { labels, prompt: _p, ...rest } = req;
-        const out = await spawn(rest.config, labels, req.env, { kind: "agent", role: "brainstorm", team: "vibesquad", lane: "vibesquad" });
+        // Real runner admission (runner-backend.mjs:1681) has no caller on performLeadHandoffHttp -> { kind: "owner" }.
+        const out = await spawn(rest.config, labels, req.env, CALLERS.owner);
         const id = `succ-${++seq}`;
         const a = {
           id,
@@ -732,3 +734,137 @@ test("idea-3947 E: owner-marked Lead - Sonnet, custom profile, and legacy Codex/
     }
   });
 });
+
+test("idea-3947 M1: owner-marked Lead - Sonnet, custom Claude row, and Lead - Claude with customised mode stay on base at Tier A and normal", async () => {
+  const customClaude = { name: "Lead - Custom", role: "lead", provider: "claude", model: O55, modeId: "auto", thinkingOptionId: "high" };
+  const customModeStock = { name: "Lead - Claude", role: "lead", provider: "claude", model: O55, modeId: "plan", thinkingOptionId: "medium" };
+  const cases = [
+    ["Lead - Sonnet", [...USER_PROFILES, SONNET_LEAD], "claude-sonnet-5-5"],
+    ["Lead - Custom", [...USER_PROFILES, customClaude], O55],
+    ["Lead - Claude (custom mode)", [customModeStock, ...USER_PROFILES.filter((p) => p.name !== "Lead - Claude")], O55, "Lead - Claude"],
+  ];
+  for (const [label, profiles, normalModel, profileName = label] of cases) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const want = stakes === "normal" ? normalModel : O55;
+        const out = await spawn({ provider: "claude" }, { profile: profileName, role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
+        assert.equal(landedOn(out), `claude/${want}`, `${label} ${stakes}`);
+      }
+    });
+  }
+  // Sanity: stock Lead - Claude with owner mark still lifts to 5.6 at normal and both Tier A stakes.
+  await withHook(USER_PROFILES, async ({ spawn }) => {
+    for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+      const out = await spawn({ provider: "claude" }, { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
+      assert.equal(landedOn(out), `claude/${O56}`, `stock Lead - Claude ${stakes}`);
+    }
+  });
+});
+
+async function runM2ModeChange(mode) {
+  resetLeadHandoffState();
+  const dir = mkdtempSync(join(tmpdir(), "vs-opus56-m2-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(vsHome, { recursive: true });
+  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+  const teamsFile = join(vsHome, "teams.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
+  const profilesPath = join(vsHome, "profiles.json");
+  const cappedProvidersPath = join(vsHome, "capped-providers.json");
+  writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
+  const prev = Object.fromEntries(HOOK_ENV.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, {
+    VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: teamsFile,
+    VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_CAPPED_PROVIDERS_PATH: cappedProvidersPath,
+  });
+  let before;
+  let now = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }), startWatcher: false, cappedProviders: {},
+    setLabels: async () => {}, archiveAgent: async () => {}, applyAgentSettings: async () => {}, refuseAgent: async () => {},
+  })({ before: (name, f) => { if (name === "agent.create") before = f; return () => {}; }, on: () => () => {} });
+  try {
+    const agents = new Map([
+      ["lead-1", {
+        id: "lead-1", title: "★ lead-1", provider: "claude", model: O56, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", profile: "Lead - Claude", "vs.profile-owner": "1" },
+      }],
+      ["buddy", {
+        id: "buddy", title: "buddy", provider: "claude", model: O55, modeId: "auto", cwd: HOOK_CWD,
+        status: "idle", createdAt: "2026-12-22T00:00:00.000Z",
+        labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      }],
+    ]);
+    const posted = [];
+    const seenLabels = [];
+    let mutateOnAdmission = true;
+    const rc = {
+      vs: vsHome,
+      home: join(vsHome, "runner"),
+      requireRunning: async () => {},
+      async request(method, path, body) {
+        if (method === "POST" && path === "/agents") {
+          posted.push(body);
+          const a = {
+            id: `succ-${posted.length}`, title: body.meta?.title, provider: body.provider, model: body.model,
+            modeId: body.meta?.permissionMode ?? body.meta?.acpMode, cwd: body.cwd, status: "running", createdAt: new Date().toISOString(),
+            labels: { ...(body.meta?.labels ?? {}) },
+          };
+          agents.set(a.id, a);
+          return { id: a.id, agent: a };
+        }
+        throw new Error(`unexpected runner request: ${method} ${path}`);
+      },
+      stream: () => ({ close() {} }),
+    };
+    const backend = new RunnerBackend({ client: rc, buildPrefix: async () => "", whosHere: async () => {} });
+    backend.fetchAgents = async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } });
+    backend.fetchAgent = async (id) => ({ agent: agents.get(id) ?? null });
+    backend.updateAgent = async (id, { name, labels }) => {
+      const a = agents.get(id);
+      if (a) { a.labels = { ...a.labels, ...labels }; if (name) a.title = name; }
+    };
+    backend.sendAgentPrompt = async () => {};
+    backend.deleteHeartbeat = async () => {};
+    backend.hookHost = async () => ({
+      async before(name, ctx) {
+        now += 10;
+        seenLabels.push({ ...(ctx.request?.labels ?? {}) });
+        if (mutateOnAdmission) {
+          mutateOnAdmission = false;
+          writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+        }
+        return before(ctx);
+      },
+    });
+    const res = await performLeadHandoffHttp(
+      { agentId: "lead-1", trigger: "buddy", callerId: "buddy", agentClient: backend, profilesPath, cappedProvidersPath, force: true },
+      dir,
+      { baseHome: vsHome },
+    );
+    assert.ok(res.successorId, `${mode}: successor created`);
+    assert.equal(posted.length, 1, `${mode}: one runner POST /agents`);
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${O55}`, `${mode}: mode change restores 5.5`);
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model", `${mode}: handoff marks generated model profile-derived`);
+
+    // Direct explicit 5.5 pick (even while 5.6 is active) stays unmarked and launches 5.5.
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES }));
+    await backend.createAgent({
+      config: { provider: "claude", model: O55, cwd: HOOK_CWD, title: "★ explicit-55" },
+      initialPrompt: "hi",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", profile: "Lead - Claude", "vs.route-override": `provider=claude model=${O55}` },
+    });
+    assert.equal(`${posted[1].provider}/${posted[1].model}`, `claude/${O55}`, `${mode}: explicit 5.5 pick launches 5.5`);
+    assert.equal(seenLabels[1]?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 pick is never marked profile-derived`);
+    assert.equal(posted[1].meta?.labels?.["vs.profile-derived"], undefined, `${mode}: explicit 5.5 POST never marked profile-derived`);
+  } finally {
+    stop();
+    clearModelProbeCache();
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("idea-3947 M2 (manual-only): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("manual-only"));
+test("idea-3947 M2 (off): mode change between handoff pick and runner admission restores 5.5; explicit 5.5 pick stays 5.5", () => runM2ModeChange("off"));

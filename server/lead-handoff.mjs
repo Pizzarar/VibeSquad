@@ -4466,10 +4466,17 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       },
       async createAgent(payload) {
         if (connected && client && typeof backend.createAgent === "function") {
+          // The handoff's config.model comes from resolveLeadProfile unless an explicit override names a model;
+          // mark it profile-derived so runner admission re-checks routing modes instead of treating it as an owner pin.
+          const derived = String(payload.labels?.["vs.profile-derived"] ?? "").split(",").map((f) => f.trim()).filter(Boolean);
+          const explicitModel = /\bmodel=/.test(String(payload.labels?.["vs.route-override"] ?? payload.env?.VS_ROUTE_OVERRIDE ?? ""));
+          const labels = payload.config?.model && !explicitModel && !derived.includes("model")
+            ? { ...payload.labels, "vs.profile-derived": [...derived, "model"].join(",") }
+            : payload.labels;
           return await backend.createAgent({
             config: payload.config,
             initialPrompt: payload.initialPrompt || payload.prompt,
-            labels: payload.labels,
+            labels,
             ...(payload.env ? { env: payload.env } : {}),
           });
         }
