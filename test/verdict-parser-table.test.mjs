@@ -148,6 +148,18 @@ const TABLE = [
   ["### **Verdict:**_FAIL_1 blocks a PASS", "### **Verdict:**_FAIL_1\nPASS 0/1/3 abc1234", "none"],
   ["### **Verdict:****FAIL** blocks a PASS", "### **Verdict:****FAIL**\nPASS 0/1/3 abc1234", "none"],
   ["### **Verdict:** **FAIL_1** blocks a PASS", "### **Verdict:** **FAIL_1**\nPASS 0/1/3 abc1234", "none"],
+  // Solid703 H1: markdown heading/list leads with emphasized FAIL running directly into counts/tail still block.
+  ["heading _FAIL_1/0/0 blocks a PASS", "### _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["heading **FAIL**1/0/0 blocks a PASS", "### **FAIL**1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["heading __FAIL__1/0/0 blocks a PASS", "### __FAIL__1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["list _FAIL_1/0/0 blocks a PASS", "- _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["list **FAIL**1/0/0 blocks a PASS", "- **FAIL**1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["numbered _FAIL_1/0/0 blocks a PASS", "1. _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["heading _FAIL_crit=1 blocks a PASS", "### _FAIL_crit=1 abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["heading _FAIL_abc1234 blocks a PASS", "### _FAIL_abc1234\nPASS 0/1/3 abc1234", "none"],
+  ["heading FAIL_CODE stays prose", "### FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
+  ["heading unemphasized FAIL_1/0/0 stays prose", "### FAIL_1/0/0\nPASS 0/1/3 abc1234", "pass"],
+  ["quoted emphasized FAIL does not block (idea-2804)", "> _FAIL_1/0/0 abc1234\nPASS 0/1/3 abc1234", "pass"],
   // Exempt compounds and snake_case identifiers stay prose.
   ["### **Verdict:**FAIL_CODE is prose", "### **Verdict:**FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],
   ["**Verdict:**FAIL_CODE is prose", "**Verdict:**FAIL_CODE\nPASS 0/1/3 abc1234", "pass"],

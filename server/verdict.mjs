@@ -128,10 +128,14 @@ const FAIL_ATTEMPT_RE = new RegExp(`^[ \\t]*(?:${VERDICT_LABEL_COLON_SRC}|(?:${E
 // `VERDICT:` label, or followed by counts, a key=value count, a letter severity and sha, a sha, or nothing. A findings
 // bullet such as `- fail-closed when ...` stays prose.
 // Solid696 M1: use `[ \t]*(?:[.!][ \t]*)?$` (never `[ \t]*[.!]?[ \t]*$`) so trailing whitespace cannot split quadratically.
+// Solid703 H1: also match `FAIL_TOKEN` with optional trailing `EMPH_RUN` directly before `LEAD_FAIL_TAIL`, so emphasized
+// heading/list verdicts whose counts touch the closing marker (`### _FAIL_1/0/0 abc1234`, `- _FAIL_1/0/0 abc1234`,
+// `### **FAIL**1/0/0 abc1234`) block while unemphasized snake_case (`### FAIL_CODE`, `### FAIL_1/0/0`) stays prose.
+const LEAD_FAIL_TAIL = `(?:\\d+\\/\\d|[A-Za-z]+=\\d|[HhMmLl][ \\t]+[0-9a-fA-F]{7}|[0-9a-fA-F]{7,}\\b)`;
 const LEAD_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*(?=[-*+#\\d])" + LEAD_SRC +
   `(?:${VERDICT_LABEL_COLON_SRC}${FAIL_TOKEN}` +
-  `|(?:${EMPH_RUN}[ \\t]*)?${ci("fail")}(?:${EMPH_RUN})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)` +
-  `(?:\\d+\\/\\d|[A-Za-z]+=\\d|[HhMmLl][ \\t]+[0-9a-fA-F]{7}|[0-9a-fA-F]{7,}\\b)` +
+  `|(?:${EMPH_RUN}[ \\t]*)?${ci("fail")}(?:${EMPH_RUN})?(?:[ \\t]*[,:][ \\t]*|[ \\t]+)${LEAD_FAIL_TAIL}` +
+  `|${FAIL_TOKEN}(?:${EMPH_RUN})?${LEAD_FAIL_TAIL}` +
   `|(?:${EMPH_RUN}[ \\t]*)?${ci("fail")}(?:${EMPH_RUN})?[ \\t]*(?:[.!][ \\t]*)?$)`);
 // idea-3710: a leading PASS/FAIL word label before a nested verdict (`PASS: Verdict: FAIL 0/1/0 <sha>`).
 // Solid91/118 M1: closing emphasis may sit after the colon/dash (`**PASS:** Verdict: FAIL 0/1/0 <sha>`); match the opening marker
@@ -149,8 +153,10 @@ const KV_FAIL_TAIL = `[A-Za-z][A-Za-z0-9_-]*[ \\t]*[=:]|(?:${ci("crit")}|${ci("m
 // Solid62 M3 / Solid696 H2 / Solid700 H1/M1: the `Verdict` word may close its own emphasis (`**Verdict** FAIL`, `**Verdict:**FAIL`),
 // shares the label-emphasis rule above (single capture group `\1`), and uses `FAIL_TOKEN` so colonless `### Verdict _FAIL_1/0/0 abc1234`
 // blocks consistently with the colon form while `### **Verdict:**FAIL_CODE` stays prose. A markdown lead counts only with `Verdict`.
+// Solid703 M1: put `[ \t]*` only on the colon branch (`(?:[ \t]*:[ \t]*|[ \t]+)`), never `[ \t]*(?::[ \t]*|[ \t]+)`, so
+// `### **Verdict**` + 40k spaces + `x` cannot backtrack quadratically across adjacent whitespace quantifiers.
 const KV_VERDICT_AFTER = `(?:[ \\t]*:(?:\\1[ \\t]*|(?!\\1)[ \\t]*)|[ \\t]+)`;
-const KV_FAIL_PREFIX_SRC = `(?:${LEAD_SRC}(?:(${EMPH_RUN})[ \\t]*${ci("verdict")}(?:${EMPH_RUN}[ \\t]*(?::[ \\t]*|[ \\t]+)|${KV_VERDICT_AFTER})|${ci("verdict")}(?:${EMPH_RUN})?(?:[ \\t]*:[ \\t]*|[ \\t]+))|(?:${EMPH_RUN}[ \\t]+)?)`;
+const KV_FAIL_PREFIX_SRC = `(?:${LEAD_SRC}(?:(${EMPH_RUN})[ \\t]*${ci("verdict")}(?:${EMPH_RUN}(?:[ \\t]*:[ \\t]*|[ \\t]+)|${KV_VERDICT_AFTER})|${ci("verdict")}(?:${EMPH_RUN})?(?:[ \\t]*:[ \\t]*|[ \\t]+))|(?:${EMPH_RUN}[ \\t]+)?)`;
 const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_FAIL_PREFIX_SRC + FAIL_TOKEN + `(?:${EMPH_RUN})?` +
   `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${EMPH_RUN})?(?:${KV_FAIL_TAIL})|[ \\t]*\\([ \\t]*[^\\s)]|(?:[ \\t]+${EMPH_RUN})?[ \\t]*(?:[.!][ \\t]*(?:${EMPH_RUN}[ \\t]*)?)?$|${KV_FAIL_TAIL})`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);

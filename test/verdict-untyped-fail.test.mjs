@@ -74,6 +74,10 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "**Verdict:**FAIL_CODE",
     "### __Verdict:__FAIL_CODE",
     "### *Verdict:*FAIL_CODE",
+    "### FAIL_CODE",
+    "### FAIL_1/0/0",
+    "### FAIL_1/0/0 abc1234",
+    "> _FAIL_1/0/0 abc1234",
     "### Verdict: Fail-closed checks",
     "### **Verdict**: Fail-closed checks",
     "FAIL_CODE stays defined",
@@ -193,6 +197,19 @@ test("3848: hyphenated Fail-* headings/prose (fixed lowercase compounds only) ar
     "### **Verdict:**_FAIL_1",
     "### **Verdict:****FAIL**",
     "### **Verdict:** **FAIL_1**",
+    // Solid703 H1: markdown heading/list leads with emphasized FAIL running straight into counts/tail still block.
+    "### _FAIL_1/0/0 abc1234",
+    "### **FAIL**1/0/0 abc1234",
+    "### __FAIL__1/0/0 abc1234",
+    "### *FAIL*1/0/0 abc1234",
+    "- _FAIL_1/0/0 abc1234",
+    "- **FAIL**1/0/0 abc1234",
+    "1. _FAIL_1/0/0 abc1234",
+    "### _FAIL_crit=1 abc1234",
+    "### _FAIL_H abc1234",
+    "### _FAIL_abc1234",
+    "### FAIL**1/0/0 abc1234",
+    "### FAIL__1/0/0 abc1234",
   ]) {
     const mixed = `Notes\n${line}\n\nPASS 0/1/3 ${TIP}`;
     assert.equal(reviewVerdict(mixed), null, line);
@@ -230,6 +247,15 @@ test("3906: FAIL_END and FAIL_ATTEMPT_RE stay linear on long emphasis runs (no R
     `### Verdict ${underRun}FAIL${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
     `Verdict ${starRun}FAIL${starRun}1/0/0 abc1234\nPASS 0/1/3 ${TIP}`,
     `${starRun}FAIL${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    // Solid703 M1: emphasized colonless Verdict label followed by long whitespace + nonmatch (no adjacent [ \t]*[ \t]+).
+    `### **Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### **Verdict**${"\t".repeat(40_000)}x\nPASS 0/1/3 ${TIP}`,
+    `**Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `- **Verdict**${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### __Verdict__${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### *Verdict*${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${starRun}Verdict${starRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
+    `### ${underRun}Verdict${underRun}${spaceRun}x\nPASS 0/1/3 ${TIP}`,
   ];
   const t0 = performance.now();
   for (const s of inputs) {
