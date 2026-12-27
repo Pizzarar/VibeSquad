@@ -1930,21 +1930,24 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
   const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", profileOpts)];
   // Stock Lead - Claude is the default chain head; vs.profile-owner remembers the profile name, not the model, so lift it
-  // like an automatic pick unless the row was edited or the outgoing lead carries an explicit pick of the saved model.
+  // like an automatic pick unless the row was edited or the outgoing lead keeps a valid pick of the saved model.
   const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
-  const stockDef = !auto && !fallback?.custom && desiredKey.toLowerCase() === stockLeadName &&
-    String(fallbackProfileName).trim().toLowerCase() === stockLeadName
-    ? COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) : null;
-  const wantedRow = stockDef ? findProfile(desiredKey, profiles, lane) : null;
-  const isStockRow = Boolean(stockDef && wantedRow && wantedRow.provider === stockDef.provider &&
+  const stockDef = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) ?? null;
+  const stockModel = stockDef?.model ?? "";
+  const wantedRow = !auto && !fallback?.custom && stockDef && desiredKey.toLowerCase() === stockLeadName &&
+    String(fallbackProfileName).trim().toLowerCase() === stockLeadName ? findProfile(desiredKey, profiles, lane) : null;
+  const isStockRow = Boolean(wantedRow && wantedRow.provider === stockDef.provider &&
     (!wantedRow.role || wantedRow.role === "lead") &&
-    String(wantedRow.model ?? "").trim().split("/").pop() === stockDef.model &&
+    String(wantedRow.model ?? "").trim().split("/").pop() === stockModel &&
     (!wantedRow.modeId || !stockDef.modeId || wantedRow.modeId === stockDef.modeId));
-  const oldOverride = isStockRow && !requested ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
-  const leadModelPick = isStockRow && !requested && (
-    String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim().split("/").pop() === stockDef.model ||
-    Boolean(oldOverride?.model === stockDef.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)))
-  ) ? stockDef.model : "";
+  const validNote = stockModel && String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim() === stockModel ? stockModel : "";
+  const oldOnClaude = isLeadUpgradeProvider(oldLead?.provider);
+  const oldOverride = !requested && oldOnClaude ? parseRouteOverride(oldLabels[ROUTE_OVERRIDE_LABEL]) : null;
+  const overrideModel = oldOverride?.model && (!oldOverride.provider || isLeadUpgradeProvider(oldOverride.provider)) ? oldOverride.model : "";
+  const liveModel = String(oldLead?.model ?? "").trim().split("/").pop();
+  const leadModelPick = requested || !stockModel ? "" : !oldOnClaude ? validNote
+    : overrideModel ? (overrideModel === stockModel ? stockModel : "")
+    : liveModel && liveModel !== stockModel ? "" : validNote;
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -2016,7 +2019,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     spawnCfg,
     failover,
     auto,
-    leadModelPick: leadModelPick || (!requested ? String(oldLabels[LEAD_MODEL_PICK_LABEL] ?? "").trim() : ""),
+    leadModelPick,
   };
 }
 
