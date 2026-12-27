@@ -306,6 +306,10 @@ export function normalizeProfile(raw) {
   if (raw.id !== undefined) out.id = String(raw.id);
   out.name = name;
   out.role = deriveRole(name, raw.role);
+  if (raw.roleKey != null) {
+    const roleKey = String(raw.roleKey).trim().toLowerCase();
+    if (roleKey) out.roleKey = roleKey;
+  }
   if (raw.icon !== undefined) out.icon = String(raw.icon);
   if (raw.color !== undefined) out.color = String(raw.color);
   out.provider = String(raw.provider ?? "");

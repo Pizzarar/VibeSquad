@@ -134,9 +134,9 @@ export function execOffLoop(file, args, { cwd, env, timeoutMs = 5000, maxBuffer,
  * error, signal, wedged worker). Never rejects: a worker that errors, exits, or is terminated resolves ok:false.
  * `maxBuffer` (optional) raises execFile's 1 MiB stdout cap for big `git log` reads (idea-572).
  */
-export function gitExecOffLoop(cwd, args, timeoutMs, { maxBuffer, input } = {}) {
-  if (input != null) {
-    return execOffLoop("git", ["--no-optional-locks", ...(args ?? [])], { cwd, timeoutMs: timeoutMs ?? 5000, maxBuffer, input })
+export function gitExecOffLoop(cwd, args, timeoutMs, { maxBuffer, input, env } = {}) {
+  if (input != null || env != null) {
+    return execOffLoop("git", ["--no-optional-locks", ...(args ?? [])], { cwd, env, timeoutMs: timeoutMs ?? 5000, maxBuffer, input })
       .then((r) => ({ ok: r.ok, out: r.out, code: r.code }));
   }
   const key = keyFor(cwd, args, timeoutMs, maxBuffer);

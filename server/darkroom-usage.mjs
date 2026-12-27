@@ -50,7 +50,12 @@ export function safeGitEnv(baseEnv = process.env) {
   return env;
 }
 
-/** Safe git -c overrides preventing repo hooks, fsmonitor, pagers, and filters from executing. */
+/**
+ * Safe git -c overrides disabling hooks, fsmonitor, pagers, external diff, global attributes, and LFS filters.
+ * Note: `core.attributesFile=` only clears the user's global attributes file, and only `filter.lfs.*` is blanked.
+ * Repo-local `filter.<name>.{clean,smudge,process}` entries in `.git/config` (via `.gitattributes` or `.git/info/attributes`)
+ * can still run during commands that inspect working-tree contents (e.g. `git status`) unless the caller also blanks them.
+ */
 export const SAFE_GIT_CONFIG_ARGS = [
   "-c", "core.quotepath=off",
   "-c", "core.fsmonitor=false",

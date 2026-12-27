@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
+import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
@@ -890,16 +890,79 @@ export function toTimeline(events, opts = {}) {
   return entries;
 }
 
+let profilesCache = { key: "", profiles: undefined };
+export const _profilesCacheStatsForTest = { loads: 0, hits: 0 };
+/** Cached read-only profiles lookup keyed by path + stat stamp (ino/size/mtimeNs/ctimeNs). */
+async function loadProfilesCached() {
+  let targetPath;
+  try {
+    targetPath = getProfilesPath();
+  } catch {
+    return undefined;
+  }
+  let stamp = "missing";
+  try {
+    const st = await fs.promises.stat(targetPath, { bigint: true });
+    stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (e) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") return undefined;
+  }
+  const key = `${targetPath}\0${stamp}`;
+  if (profilesCache.key === key) {
+    _profilesCacheStatsForTest.hits++;
+    return profilesCache.profiles;
+  }
+  _profilesCacheStatsForTest.loads++;
+  const profiles = loadProfiles(targetPath, { autoSeed: false, readOnly: true }).profiles;
+  profilesCache = { key, profiles };
+  return profiles;
+}
+
+/** Test seam: drop the cached profiles lookup in runner-backend. */
+export function _resetProfilesCacheForTest() {
+  profilesCache = { key: "", profiles: undefined };
+  _profilesCacheStatsForTest.loads = 0;
+  _profilesCacheStatsForTest.hits = 0;
+}
+
 let promptModule;
-/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
-async function injectedPrefix(role, cwd, opts) {
-  if (!["lead", "brainstorm", "worker"].includes(role)) return "";
+/** Preload VS role prefix + project rule files using the same helpers as the create hook (backup path). */
+async function buildBackupPrefix(role, cwd, opts) {
+  if (!["lead", "brainstorm", "worker"].includes(role)) return { prefix: "", preloadedAgentsRule: undefined };
   try {
     promptModule ??= await import("../hooks/agent-duties.ts");
-    return promptModule.injectedPrefix(role, cwd, false, false, false, false, "", opts) || "";
+    let nextOpts = opts;
+    const provider = String(opts?.provider ?? "");
+    const root = cwd && typeof promptModule.findProjectRoot === "function" ? promptModule.findProjectRoot(cwd) : cwd;
+    const canRemote = typeof promptModule.readProjectRuleWithRemoteAsync === "function";
+    const needLeadRule = Boolean(role === "lead" && root && !opts?.preloadedLeadRule && canRemote);
+    const needAgentsRule = Boolean(
+      root && canRemote && (
+        typeof promptModule.needsAgentsRuleLookup === "function"
+          ? promptModule.needsAgentsRuleLookup(root, provider)
+          : true
+      ),
+    );
+    const deadlineAt = Date.now() + (promptModule.REMOTE_RULE_SPAWN_BUDGET_MS ?? 2_000);
+    const [preloadedLeadRule, preloadedAgentsRule] = await Promise.all([
+      needLeadRule ? promptModule.readProjectRuleWithRemoteAsync(root, "docs/LEAD_RULES.md", { deadlineAt }) : Promise.resolve(undefined),
+      needAgentsRule ? promptModule.readProjectRuleWithRemoteAsync(root, "AGENTS.md", { deadlineAt }) : Promise.resolve(undefined),
+    ]);
+    if (preloadedLeadRule) nextOpts = { ...(opts ?? {}), preloadedLeadRule };
+    const prefix = promptModule.injectedPrefix(role, cwd, false, false, false, false, "", nextOpts) || "";
+    return { prefix, preloadedAgentsRule };
   } catch {
-    return ""; // prompt layering is best effort: an agent without it is still usable
+    return { prefix: "", preloadedAgentsRule: undefined }; // prompt layering is best effort: an agent without it is still usable
   }
+}
+
+/** The Paseo plugin's own pure prompt builder (EVERYONE_LAYER + role pack), so both backends layer identically. */
+async function injectedPrefix(role, cwd, opts) {
+  const { prefix, preloadedAgentsRule } = await buildBackupPrefix(role, cwd, opts);
+  if (cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+    return promptModule.applyProjectRulesBlock(prefix, cwd, String(opts?.provider ?? ""), preloadedAgentsRule);
+  }
+  return prefix;
 }
 
 /**
@@ -1709,8 +1772,17 @@ export class RunnerBackend {
       }
       for (const [k, v] of Object.entries(labels)) if (!FIRST_CLASS.includes(k) && v !== undefined) meta.labels[k] = String(v);
       // Opt-in MCP extras (e.g. playwright for UI live checks) come from the profile; an explicit vs.mcp label wins.
+      let storedProfiles;
+      let storedProfilesLoaded = false;
+      const readStoredProfiles = async () => {
+        if (!storedProfilesLoaded) {
+          storedProfilesLoaded = true;
+          try { storedProfiles = await loadProfilesCached(); } catch { storedProfiles = undefined; }
+        }
+        return storedProfiles;
+      };
       if (meta.profile && meta.labels["vs.mcp"] === undefined) {
-        let stored; try { stored = loadProfiles(undefined, { autoSeed: false }).profiles; } catch { /* defaults only */ }
+        const stored = await readStoredProfiles();
         let extras = profileMcpExtras(meta.profile, stored);
         // P5c (idea-77): a ROLE-name spawn (profile=Implement / Review / Art Director, no stored profile of that name)
         // takes the role's tools for the provider it landed on.
@@ -1726,6 +1798,8 @@ export class RunnerBackend {
         else meta.acpMode = config.modeId;
       }
       let prefix;
+      let backupAgentsRule;
+      const useDefaultBackup = !host && this.buildPrefix === injectedPrefix;
       try {
         if (host) prefix = "";
         else {
@@ -1746,7 +1820,7 @@ export class RunnerBackend {
           let storedRoleKey = "";
           if (meta.profile) {
             try {
-              const stored = loadProfiles(undefined, { autoSeed: false }).profiles;
+              const stored = await readStoredProfiles();
               const want = String(meta.profile).trim().toLowerCase();
               storedRoleKey = stored?.find((p) => String(p?.name ?? "").trim().toLowerCase() === want)?.roleKey || "";
             } catch { /* fallback to lookupRole */ }
@@ -1756,11 +1830,21 @@ export class RunnerBackend {
             ...(teamId ? { teamId } : {}),
             ...(gameProject !== undefined ? { gameProject } : {}),
             ...(roleKey ? { roleKey } : {}),
+            ...(config.provider ? { provider: config.provider } : {}),
           };
-          prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          if (useDefaultBackup) {
+            const built = await buildBackupPrefix(meta.role || "", config.cwd, opts);
+            prefix = built.prefix;
+            backupAgentsRule = built.preloadedAgentsRule;
+          } else {
+            prefix = await this.buildPrefix(meta.role || "", config.cwd, Object.keys(opts).length ? opts : undefined);
+          }
         }
       } finally { mark("pfx"); }
-      const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      let systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
+      if (useDefaultBackup && config.cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
+        systemPrompt = promptModule.applyProjectRulesBlock(systemPrompt || "", config.cwd, config.provider || "", backupAgentsRule) || undefined;
+      }
       let id;
       let created;
       try {
