@@ -120,8 +120,8 @@ test("guard: vs.ctx=120 keeps today's ladder (WIP 120k, wrap-up 150k); vs.ctx=16
   assert.deepEqual(nudges(sent, "rn-t"), ["wrap"], "160 arm: no WIP rung before 160k, wrap-up at 160k");
   assert.deepEqual(logs, [
     "worker-context wip rn-c 125k (wip 120k) ctx=120 model=claude-sonnet-5-5 outcome=wip",
-    "worker-context soft rn-c 152k (soft 150k) lead=rn-lead ctx=120 model=claude-sonnet-5-5 outcome=handoff",
-    "worker-context soft rn-t 162k (soft 160k) lead=rn-lead ctx=160 model=claude-opus-5-5 outcome=handoff",
+    "worker-context soft rn-c 152k (soft 150k) lead=none (auto-resume) ctx=120 model=claude-sonnet-5-5 outcome=handoff",
+    "worker-context soft rn-t 162k (soft 160k) lead=none (auto-resume) ctx=160 model=claude-opus-5-5 outcome=handoff",
   ]);
 });
 
@@ -137,12 +137,12 @@ test("guard: hard rung logs outcome=fail with the arm; unarmed / gemini workers 
     await g.evaluateWorker(usageAt(a, 152_000));
   }
   assert.deepEqual(logs, [
-    "worker-context soft rn-t 165k (soft 160k) lead=rn-lead ctx=160 model=claude-sonnet-5-5 outcome=handoff",
+    "worker-context soft rn-t 165k (soft 160k) lead=none (auto-resume) ctx=160 model=claude-sonnet-5-5 outcome=handoff",
     "worker-context hard rn-t 255k (hard 250k) running lead=rn-lead ctx=160 model=claude-sonnet-5-5 outcome=fail",
     "worker-context wip rn-p 125k (wip 120k)",
-    "worker-context soft rn-p 152k (soft 150k) lead=rn-lead",
+    "worker-context soft rn-p 152k (soft 150k) lead=none (auto-resume)",
     "worker-context wip rn-g 125k (wip 120k)",
-    "worker-context soft rn-g 152k (soft 150k) lead=rn-lead",
+    "worker-context soft rn-g 152k (soft 150k) lead=none (auto-resume)",
   ]);
 });
 

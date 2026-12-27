@@ -16,6 +16,14 @@ import { LEAD_AUTO_HANDOFF_DEFAULT, hasRecentWorkerTurn, leadUsedTokens, loadTea
 import { defangPromptFences } from "./write-guards.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
 import { isReviewerAgent, parseContinueSignal } from "./verdict.mjs";
+import { canCompact } from "./compact-step.mjs";
+import {
+  COMPACT_COUNT_LABEL,
+  COMPACT_OUTCOME_LABEL,
+  autoCompactPending,
+  compactPending,
+  createCrossingTracker,
+} from "./compact-crossing.mjs";
 export { parseContinueSignal };
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -23,9 +31,15 @@ const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirn
 export const WORKER_WIP_DEFAULT = 120_000;
 export const WORKER_SOFT_DEFAULT = 150_000;
 export const WORKER_HARD_DEFAULT = LEAD_AUTO_HANDOFF_DEFAULT;
+export const WORKER_COMPACT_MAX = 3;
 export const WORKER_GUARD_FILE = "worker-context-guard.json";
 const MAX_MARKS = 2000;
 const LAST_MESSAGE_MAX = 2000;
+const WORKER_CONTINUE_BRIEF_MAX_CHARS = 12_000;
+const WORKER_COMPACT_FAILED_OUTCOMES = new Set(["failed", "timeout", "still-over"]);
+
+export const WORKER_COMPACT_FOCUS =
+  "keep the task brief, rules, branch/worktree, commits/diff done, remaining work or unchecked review items, findings so far, and the next CONTINUE step";
 
 export const WORKER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Commit WIP now (subject WIP, even if tests fail) and keep a short progress note; " +
@@ -34,17 +48,65 @@ export const WORKER_WIP_NUDGE =
 export const WORKER_REVIEWER_WIP_NUDGE =
   "Context check: you are past the worker WIP checkpoint. Read-only role: do NOT commit or edit files; keep your notes concise and prepare to finish your report at the soft limit.";
 
+export const WORKER_REVIEWER_COMPACT_WIP_NUDGE =
+  "[Automatic context check] Context is past the worker WIP checkpoint. Read-only role: do NOT commit or edit files; keep your notes concise so findings stay intact through compaction.";
+
+export const WORKER_COMPACT_SOFT_NUDGE =
+  "[Automatic context check] Context is past the soft limit. Commit progress on your branch and end this turn with CONTINUE: <next step>. VS compacts this chat and you carry on with your brief and rules.";
+
+export const WORKER_REVIEWER_COMPACT_SOFT_NUDGE =
+  "[Automatic context check] Context is past the soft limit. Read-only role: make NO commits. If review work remains, end this turn with CONTINUE: <next step>. VS compacts this chat and you carry on with your brief and rules; keep reviewing until you finish with one verdict.";
+
 export const WORKER_WRAP_NUDGE_NO_RESUME =
-  "Context check: you are past the worker soft limit. Wrap up now: start no new work, commit your WIP on your branch, then end your turn. " +
-  "Your final message is the handoff note for a fresh worker (Done / Left / Branch + commit hash / Next step).";
+  "[Automatic context check] Context is past the soft limit. Commit progress on your branch and note Done / Left / Branch + commit hash / Next step before ending this turn.";
 
 export const WORKER_REVIEWER_WRAP_NUDGE =
-  "Context check: you are past the worker soft limit. Wrap up now: start no new work, make NO commits (read-only role), " +
-  "finish your report with your findings and verdict (or what remains unchecked), then end your turn.";
+  "[Automatic context check] Context is past the soft limit. Read-only role: make NO commits. Finish your report with your findings and verdict (or list what remains unchecked), then end your turn.";
 
 export const WORKER_WRAP_NUDGE =
-  `${WORKER_WRAP_NUDGE_NO_RESUME} ` +
-  "If work is left, end your final message with one line of its own: CONTINUE: <next step> (otherwise end with your normal PASS/FAIL result).";
+  "[Automatic context check] Context is past the soft limit. Commit progress on your branch, note Done / Left / Branch + commit hash / Next step, and if work is left end your final message with one line of its own: CONTINUE: <next step>. VS will continue the work in a fresh worker.";
+
+/** Number of in-place compaction attempts recorded on this worker's labels. */
+export function workerCompactCount(worker) {
+  const n = Number(worker?.labels?.[COMPACT_COUNT_LABEL]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** True when a prior in-place compaction attempt on this worker ended in a non-ok outcome. */
+export function workerCompactFailed(worker) {
+  return WORKER_COMPACT_FAILED_OUTCOMES.has(String(worker?.labels?.[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase());
+}
+
+/** True when this worker's provider supports VS compaction and it has neither failed nor hit its compaction cap. */
+export function workerCanCompactNow(worker, maxCompacts = WORKER_COMPACT_MAX) {
+  return canCompact(worker) && !workerCompactFailed(worker) && workerCompactCount(worker) < maxCompacts;
+}
+
+/** True while a manual or provider-native auto-compaction is actively running for `agentId`. */
+export function isWorkerCompacting(agentId) {
+  const id = String(agentId ?? "").trim();
+  return Boolean(id && (compactPending.has(id) || autoCompactPending.has(id)));
+}
+
+/** Continuation prompt sent to the same chat after a successful in-place worker compaction. */
+export function formatWorkerContinuePrompt({ nextStep = "", originalPrompt = "", readOnlyReview = false } = {}) {
+  const step = String(nextStep ?? "").trim();
+  const orig = String(originalPrompt ?? "").trim();
+  const clippedOrig = orig.length > WORKER_CONTINUE_BRIEF_MAX_CHARS
+    ? `${orig.slice(0, WORKER_CONTINUE_BRIEF_MAX_CHARS)}\n...(original brief truncated)`
+    : orig;
+  const lines = [
+    "[Automatic continuation after compaction]",
+    `Your previous turn ended with: CONTINUE: ${step}`,
+    readOnlyReview
+      ? "Continue from that step in this same chat. Read-only role: make NO commits or edits; keep reviewing until you finish with one verdict."
+      : "Continue from that step in this same chat (same worktree and branch). Do not redo already-committed work; run the required checks and report your final result.",
+  ];
+  if (clippedOrig) {
+    lines.push("", "## Original task brief", clippedOrig);
+  }
+  return lines.join("\n");
+}
 
 /** idea-3282: read-only review/audit workers (code Review, UX Review, Pre-check, Audit) must never be told to commit WIP. */
 export function isReadOnlyReviewWorker(worker) {
@@ -162,6 +224,8 @@ export function createWorkerContextGuard(deps = {}) {
   const lastMessage = deps.lastMessage ?? (async () => "");
   const currentWorker = deps.currentWorker ?? (async id => ({ status: await deps.currentStatus?.(id) }));
   const getThresholds = deps.getThresholds ?? ((a) => loadWorkerThresholds(a, rootDir));
+  const updateLabels = deps.updateLabels ?? null;
+  const workerCrossing = deps.compactCrossing ?? createCrossingTracker({ lifeCap: WORKER_COMPACT_MAX });
   const log = deps.log ?? (({ teamId, laneId, agent, text }) => appendVsLogEntry({ teamId, laneId, agent, type: "metric", text }));
   const marks = readMarks(file); // id -> { wip?: iso, soft?: iso, hard?: iso, seen?: { at, tokens } }; loaded once, the file is the restart-safe copy
   const lastSeen = new Map(); // id -> last token count read (roster or upsert): an unchanged count is stale data, never a trigger
@@ -270,6 +334,24 @@ export function createWorkerContextGuard(deps = {}) {
     }
     if (!episodes.has(worker.id)) episodes.set(worker.id, { softFired: false });
     const episode = episodes.get(worker.id);
+    // While a manual or provider-native auto-compaction is running, never nudge or ping the lead.
+    if (isWorkerCompacting(worker.id)) return { stage: "compacting", usedTokens: used };
+    const compactNow = workerCanCompactNow(worker);
+    if (compactNow && prev !== used) {
+      const plan = workerCrossing.decide(worker, used, [softTokens]);
+      if (plan.action === "rearm") {
+        workerCrossing.rearm(worker.id, plan.count);
+        if (marks[worker.id]?.soft || marks[worker.id]?.hard) {
+          setMark(worker.id, "soft", null);
+          setMark(worker.id, "hard", null);
+        }
+        if (updateLabels) {
+          await updateLabels(worker.id, plan.labels).catch((e) =>
+            console.warn(`[vibesquad] worker compact re-arm ${worker.id}: ${e?.message ?? e}`),
+          );
+        }
+      }
+    }
     const hasPendingWip = pendingWip.has(worker.id) && !marks[worker.id]?.wip && !marks[worker.id]?.soft;
     if (prev !== undefined && prev === used && !hasPendingWip) return { stage: "stale", usedTokens: used }; // same count re-sent (label/meta upsert, replay)
     const fired = [];
@@ -283,7 +365,9 @@ export function createWorkerContextGuard(deps = {}) {
         return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "wip", new Date().toISOString());
-      const wipText = isReadOnlyReviewWorker(worker) ? WORKER_REVIEWER_WIP_NUDGE : WORKER_WIP_NUDGE;
+      const wipText = isReadOnlyReviewWorker(worker)
+        ? (compactNow ? WORKER_REVIEWER_COMPACT_WIP_NUDGE : WORKER_REVIEWER_WIP_NUDGE)
+        : WORKER_WIP_NUDGE;
       let sent;
       try {
         sent = await sendMessage(worker.id, wipText, { steerOnly: true });
@@ -301,11 +385,12 @@ export function createWorkerContextGuard(deps = {}) {
       fired.push("wip");
     }
 
-    // Soft: also covers a worker that jumped straight past hard (it still needs the wrap-up instruction).
+    // Soft: also covers a worker that jumped straight past hard (it still needs the soft-limit instruction).
     if (used >= softTokens && !marks[worker.id]?.soft) {
       pendingWip.delete(worker.id);
       const live = await currentWorker(worker.id).catch(() => null);
       if (live?.status !== "running") return { stage: "not-running", usedTokens: used };
+      if (isWorkerCompacting(worker.id)) return { stage: "compacting", usedTokens: used };
       const turn = { ...worker, ...live };
       // Unreadable logs omit both turn clocks. Creation alone cannot prove inactivity.
       const clocks = deps.currentWorker ? live : worker;
@@ -319,35 +404,45 @@ export function createWorkerContextGuard(deps = {}) {
       setMark(worker.id, "soft", new Date().toISOString());
       const readOnlyReview = isReadOnlyReviewWorker(worker);
       const canAutoResume = effectiveAgentRole(worker) === "worker" && !readOnlyReview && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
-      const wrapText = readOnlyReview ? WORKER_REVIEWER_WRAP_NUDGE : canAutoResume ? WORKER_WRAP_NUDGE : WORKER_WRAP_NUDGE_NO_RESUME;
+      const compactContinue = compactNow && effectiveAgentRole(worker) === "worker" && !worker?.labels?.["vs.scheduler-attempt"] && isWorkerAutoResumeEnabled(worker, rootDir);
+      const softText = compactContinue
+        ? (readOnlyReview ? WORKER_REVIEWER_COMPACT_SOFT_NUDGE : WORKER_COMPACT_SOFT_NUDGE)
+        : readOnlyReview
+          ? WORKER_REVIEWER_WRAP_NUDGE
+          : canAutoResume
+            ? WORKER_WRAP_NUDGE
+            : WORKER_WRAP_NUDGE_NO_RESUME;
       let sent;
       try {
         // steerOnly (idea-169): the runner joins the worker's open turn or drops the nudge; it can never start or resume one.
-        sent = await sendMessage(worker.id, wrapText, { steerOnly: true });
+        sent = await sendMessage(worker.id, softText, { steerOnly: true });
       } catch (e) {
         setMark(worker.id, "soft", null); // not delivered: the next fresh usage event retries
         throw e;
       }
-      // A dropped nudge (no open turn to join, e.g. its turn just ended) still counts as the soft rung: the mark stays and the
-      // lead is pinged (that ping goes to the lead, it never wakes the worker), so the hard rung can follow in this episode.
+      // A dropped nudge (no open turn to join, e.g. its turn just ended) still counts as the soft rung: the mark stays so the
+      // hard rung can follow in this episode.
       const dropped = sent?.delivered === false ? String(sent.reason ?? "dropped") : null;
       episode.softFired = true;
-      lead = await findLead(worker);
-      const autoResume = !dropped && canAutoResume;
-      const pinged = await notifyLead(
-        lead,
-        dropped
-          ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrap-up nudge not delivered (${dropped}); spawn a fresh worker from its final note.`
-          : autoResume
-            ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; VS will continue the work itself if it ends with CONTINUE:.`
-            : `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; spawn a fresh worker from its final note.`,
-      );
-      metric(worker, `worker-context soft ${worker.id} ${kTokens(used)} (soft ${kTokens(softTokens)}) lead=${lead?.id ?? "none"}${dropped ? ` (nudge dropped: ${dropped})` : ""}${lead && !pinged ? " (ping failed)" : ""}${ctxMetricSuffix(worker, thresholds.ctx, "handoff")}`);
+      // Rule 4: leads get NO ping when VS is compacting or continuing the worker by itself.
+      // Ping only when the lead must act: compaction unavailable and nobody will continue the work, or notice dropped without compact-continue.
+      const vsWillContinue = compactContinue || (!dropped && canAutoResume);
+      let pinged = false;
+      if (!vsWillContinue) {
+        lead = await findLead(worker);
+        pinged = await notifyLead(
+          lead,
+          dropped
+            ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: automatic context notice not delivered (${dropped}); spawn a fresh worker from its final note.`
+            : `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: compaction unavailable and auto-continue disabled; spawn a fresh worker from its final note.`,
+        );
+      }
+      metric(worker, `worker-context soft ${worker.id} ${kTokens(used)} (soft ${kTokens(softTokens)}) lead=${lead?.id ?? "none"}${compactContinue ? " (compact-continue)" : vsWillContinue ? " (auto-resume)" : ""}${dropped ? ` (nudge dropped: ${dropped})` : ""}${lead && !pinged ? " (ping failed)" : ""}${ctxMetricSuffix(worker, thresholds.ctx, "handoff")}`);
       fired.push("soft");
     }
 
-    // Hard: still running, in the same episode the soft rung fired in. One "respawn fresh now" to the lead; no cancel, no respawn.
-    if (used >= hardTokens && episode.softFired && !marks[worker.id]?.hard && (fired.length || (await runningNow(worker.id)))) {
+    // Hard: still running, in the same episode the soft rung fired in, with no compaction running. One ping to the lead; no cancel, no respawn.
+    if (used >= hardTokens && episode.softFired && !marks[worker.id]?.hard && !isWorkerCompacting(worker.id) && (fired.length || (await runningNow(worker.id)))) {
       lead = lead === undefined ? await findLead(worker) : lead;
       setMark(worker.id, "hard", new Date().toISOString());
       if (lead) {

@@ -220,14 +220,14 @@ function unitGuard(currentWorker) {
   return { guard, w, live, sent, git, land, home };
 }
 
-test("idea-2684: a fresh dirty branch at origin/master gets wrap-up and both lead pings at 400k", async () => {
+test("idea-2684: a fresh dirty branch at origin/master gets soft notice and hard lead ping at 400k (no soft ping when auto-resume runs)", async () => {
   const { guard, w, live, sent } = unitGuard();
   live.lastProgressAt = Date.now();
   writeFileSync(join(w.cwd, "work.txt"), "in progress");
   const result = await guard.evaluateWorker(w, { usedTokens: 400_000 });
   assert.deepEqual(result.fired, ["soft", "hard"]);
   assert.deepEqual(sent[0], [w.id, WORKER_WRAP_NUDGE]);
-  assert.deepEqual(sent.slice(1).map(([id]) => id), ["rn-lead", "rn-lead"]);
+  assert.deepEqual(sent.slice(1).map(([id]) => id), ["rn-lead"]);
 });
 
 test("idea-2684: even an old clean branch needs its own commit to suppress wrap-up", async () => {
@@ -281,15 +281,15 @@ test("idea-2684: a status-only reader cannot establish staleness from creation a
   });
   const w = worker("rn-w", {}, { createdAt: Date.now() - 2 * 86400_000 });
   assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
-  assert.deepEqual(sent, [w.id, "rn-lead"]);
+  assert.deepEqual(sent, [w.id]);
 });
 
-test("idea-2684: missing live turn clocks keep wrap-up enabled even on a clean landed unit", async () => {
+test("idea-2684: missing live turn clocks keep soft notice enabled even on a clean landed unit", async () => {
   const { guard, w, land, sent } = unitGuard(async () => ({ status: "running" }));
   land();
   w.createdAt = Date.now() - 2 * 86400_000;
   assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
-  assert.deepEqual(sent.map(([id]) => id), [w.id, "rn-lead"]);
+  assert.deepEqual(sent.map(([id]) => id), [w.id]);
 });
 
 test("idea-2684: an unknown branch skips only a known old turn, distinct from repeated usage", async () => {
@@ -306,10 +306,10 @@ test("idea-2684: an unknown branch skips only a known old turn, distinct from re
   assert.deepEqual(sent, []);
   delete live.lastPromptAt; // An unreadable log leaves both clocks absent.
   assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT + 1 })).stage, "soft");
-  assert.deepEqual(sent, [w.id, "rn-lead"]);
+  assert.deepEqual(sent, [w.id]);
 });
 
-test("P0: a running worker crossing 150k gets exactly one wrap-up and its lead exactly one ping, plus one metric line", async () => {
+test("P0: a running worker crossing 150k gets exactly one neutral soft notice, no lead ping when auto-resume runs, plus one metric line", async () => {
   const { rootDir, home } = makeEnv();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
@@ -322,9 +322,7 @@ test("P0: a running worker crossing 150k gets exactly one wrap-up and its lead e
   }
   w.stop();
   assert.deepEqual(to(r, "rn-w").map((s) => s.text), [WORKER_WRAP_NUDGE]);
-  const leadMsgs = to(r, "rn-lead").map((s) => s.text);
-  assert.equal(leadMsgs.length, 1);
-  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; VS will continue the work itself if it ends with CONTINUE:/);
+  assert.equal(to(r, "rn-lead").length, 0, "lead gets no ping when VS auto-continues");
   const m = metrics(home).filter((e) => /worker-context/.test(e.text));
   assert.equal(m.length, 1);
   assert.match(m[0].text, /worker-context soft rn-w 151k/);
@@ -359,10 +357,8 @@ test("P0: a worker woken by someone else, then running, crosses the line correct
   w.stop();
   assert.deepEqual(to(r, "rn-b").map((s) => s.text), [WORKER_WRAP_NUDGE]);
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
-  assert.equal(leadMsgs.length, 3, "rn-a wrapping; rn-b wrapping + respawn (running past hard in the episode its soft fired in)");
-  assert.match(leadMsgs[0], /rn-a\) at 152k: wrapping/);
-  assert.match(leadMsgs[1], /rn-b\) at 872k: wrapping/);
-  assert.match(leadMsgs[2], /rn-b\) at 872k and still running: respawn fresh now/);
+  assert.equal(leadMsgs.length, 1, "only rn-b hard ping (no soft pings when auto-resume runs)");
+  assert.match(leadMsgs[0], /rn-b\) at 872k and still running: respawn fresh now/);
 });
 
 test("hard while running, same episode: one 'respawn fresh now' to the lead carrying the last message; never cancels or respawns", async () => {
@@ -374,18 +370,18 @@ test("hard while running, same episode: one 'respawn fresh now' to the lead carr
   const w = startTokenWatcher({ runner: r, rootDir });
   r.usage("rn-w", WORKER_SOFT_DEFAULT + 1);
   await tick();
-  assert.equal(to(r, "rn-lead").length, 1);
+  assert.equal(to(r, "rn-lead").length, 0, "no lead ping at soft when auto-resume runs");
   r.usage("rn-w", WORKER_HARD_DEFAULT + 2_000);
   await tick();
   r.usage("rn-w", WORKER_HARD_DEFAULT + 4_000);
   await tick();
   w.stop();
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
-  assert.equal(leadMsgs.length, 2);
-  assert.match(leadMsgs[1], /W-rn-w \(rn-w\) at 252k and still running: respawn fresh now/);
-  assert.match(leadMsgs[1], /Branch unit-x @ abc123/);
-  assert.doesNotMatch(leadMsgs[1], /older note/);
-  assert.equal(to(r, "rn-w").length, 1, "the worker gets only the soft wrap-up");
+  assert.equal(leadMsgs.length, 1);
+  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 252k and still running: respawn fresh now/);
+  assert.match(leadMsgs[0], /Branch unit-x @ abc123/);
+  assert.doesNotMatch(leadMsgs[0], /older note/);
+  assert.equal(to(r, "rn-w").length, 1, "the worker gets only the soft notice");
   assert.deepEqual(r.cancelled, []);
 });
 
@@ -397,7 +393,7 @@ test("hard needs the soft rung in the SAME running episode: soft, idle, then a n
   const w = startTokenWatcher({ runner: r, rootDir });
   r.usage("rn-w", WORKER_SOFT_DEFAULT + 1);
   await tick();
-  assert.equal(r.sent.length, 2);
+  assert.equal(r.sent.length, 1);
   r.usage("rn-w", WORKER_SOFT_DEFAULT + 2, { status: "idle" });
   r.emit({ kind: "turn_ended", agentId: "rn-w", turnId: "9", outcome: { kind: "completed" } });
   await tick();
@@ -408,7 +404,7 @@ test("hard needs the soft rung in the SAME running episode: soft, idle, then a n
   r.usage("rn-w", WORKER_HARD_DEFAULT + 9_000);
   await tick();
   w.stop();
-  assert.equal(r.sent.length, 2, "no hard ping without a soft rung in this episode");
+  assert.equal(r.sent.length, 1, "no hard ping without a soft rung in this episode");
 });
 
 test("turn_ended ends the episode even when the idle upsert was dropped (busy): the next turn past hard pings nobody", async () => {
@@ -423,10 +419,10 @@ test("turn_ended ends the episode even when the idle upsert was dropped (busy): 
   r.usage("rn-w", WORKER_HARD_DEFAULT + 1);
   await tick();
   w.stop();
-  assert.equal(r.sent.length, 2);
+  assert.equal(r.sent.length, 1);
 });
 
-test("a worker that jumps straight past hard while running gets the soft wrap-up and the lead both pings, once", async () => {
+test("a worker that jumps straight past hard while running gets the soft notice and the lead one hard ping, once", async () => {
   const { rootDir } = makeEnv();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
@@ -439,9 +435,8 @@ test("a worker that jumps straight past hard while running gets the soft wrap-up
   w.stop();
   assert.equal(to(r, "rn-w").length, 1);
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
-  assert.equal(leadMsgs.length, 2);
-  assert.match(leadMsgs[0], /wrapping/);
-  assert.match(leadMsgs[1], /respawn fresh now/);
+  assert.equal(leadMsgs.length, 1);
+  assert.match(leadMsgs[0], /respawn fresh now/);
 });
 
 test("restart: fired marks persist under VIBESQUAD_HOME (temp+rename), so a new watcher never repeats a mark", async () => {
@@ -457,7 +452,7 @@ test("restart: fired marks persist under VIBESQUAD_HOME (temp+rename), so a new 
   r.usage("rn-w2", WORKER_HARD_DEFAULT + 1);
   await tick();
   w.stop();
-  assert.equal(r.sent.length, 5, "w: wrap + ping; w2: wrap + ping + hard ping");
+  assert.equal(r.sent.length, 3, "w: soft notice; w2: soft notice + hard ping");
   const file = workerGuardMarksPath(home);
   assert.equal(file, join(home, "worker-context-guard.json"));
   const marks = JSON.parse(readFileSync(file, "utf8"));
@@ -476,7 +471,7 @@ test("restart: fired marks persist under VIBESQUAD_HOME (temp+rename), so a new 
   r.usage("rn-w", WORKER_HARD_DEFAULT + 1);
   await tick();
   w.stop();
-  assert.equal(r.sent.length, 5, "no repeat of either mark after a restart");
+  assert.equal(r.sent.length, 3, "no repeat of either mark after a restart");
 });
 
 test("leads, Buddies and Overlords keep their own ladders (roster pass included); the worker guard never touches them", async () => {
@@ -580,13 +575,14 @@ test("lead lookup: parent when it is a live lead, else the lane's `vs who lead`;
     currentStatus: async () => "running",
   });
   const used = { lastUsage: { contextWindowUsedTokens: WORKER_SOFT_DEFAULT } };
-  await guard.evaluateWorker(worker("a", { "vs.parent": "rn-lead-m" }, used)); // parent lead wins (it may sit in another lane)
-  await guard.evaluateWorker(worker("b", { "vs.parent": "rn-old" }, used)); // retired parent -> lane lead
-  await guard.evaluateWorker(worker("c", { "vs.parent": "" }, used));
-  await guard.evaluateWorker(worker("d", { lane: "nolane", "vs.parent": "" }, used)); // no lead anywhere
-  const leadIds = sent.filter((s) => s.text !== WORKER_WRAP_NUDGE).map((s) => s.id);
+  // Use digest workers so lead lookup fires (auto-continuing workers stay silent at soft limit per Hub993 Rule 4).
+  await guard.evaluateWorker(worker("a", { role: "digest", "vs.parent": "rn-lead-m" }, used)); // parent lead wins (it may sit in another lane)
+  await guard.evaluateWorker(worker("b", { role: "digest", "vs.parent": "rn-old" }, used)); // retired parent -> lane lead
+  await guard.evaluateWorker(worker("c", { role: "digest", "vs.parent": "" }, used));
+  await guard.evaluateWorker(worker("d", { role: "digest", lane: "nolane", "vs.parent": "" }, used)); // no lead anywhere
+  const leadIds = sent.filter((s) => s.text !== WORKER_WRAP_NUDGE_NO_RESUME).map((s) => s.id);
   assert.deepEqual(leadIds, ["rn-lead-m", "rn-lead-l", "rn-lead-l"]);
-  assert.equal(sent.filter((s) => s.text === WORKER_WRAP_NUDGE).length, 4);
+  assert.equal(sent.filter((s) => s.text === WORKER_WRAP_NUDGE_NO_RESUME).length, 4);
   assert.ok(metrics(home).some((e) => /worker-context soft d 150k .*lead=none/.test(e.text)));
 });
 
@@ -625,11 +621,11 @@ test("idea-169: the wrap-up goes out steer-only (it can never start a turn); lea
   w.stop();
   assert.deepEqual(to(r, "rn-w"), [{ id: "rn-w", text: WORKER_WRAP_NUDGE, steerOnly: true }]);
   const pings = to(r, "rn-lead");
-  assert.equal(pings.length, 2, "soft + hard lead pings");
+  assert.equal(pings.length, 1, "hard lead ping only (no soft ping when auto-resume runs)");
   assert.ok(pings.every((p) => !p.steerOnly), "lead pings are plain sends");
 });
 
-test("idea-169: a dropped steer-only wrap-up still fires the soft rung: lead pinged (nudge not delivered), mark kept, no worker re-nudge", async () => {
+test("idea-169: a dropped steer-only soft notice still fires the soft rung: lead pinged (notice not delivered), mark kept, no worker re-nudge", async () => {
   const { rootDir, home } = makeEnv();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
@@ -642,7 +638,7 @@ test("idea-169: a dropped steer-only wrap-up still fires the soft rung: lead pin
   const pings = to(r, "rn-lead");
   assert.equal(pings.length, 1, "the lead still gets the soft ping");
   assert.ok(!pings[0].steerOnly, "the lead ping is a plain send");
-  assert.match(pings[0].text, /W-rn-w \(rn-w\) at 150k: wrap-up nudge not delivered \(idle\); spawn a fresh worker from its final note/);
+  assert.match(pings[0].text, /W-rn-w \(rn-w\) at 150k: automatic context notice not delivered \(idle\); spawn a fresh worker from its final note/);
   const file = workerGuardMarksPath(home);
   assert.ok(JSON.parse(readFileSync(file, "utf8"))["rn-w"]?.soft, "soft mark kept");
   const m = metrics(home).filter((e) => /worker-context/.test(e.text));
@@ -656,7 +652,7 @@ test("idea-169: a dropped steer-only wrap-up still fires the soft rung: lead pin
   assert.equal(to(r, "rn-lead").length, 1, "no second soft ping");
 });
 
-test("idea-169: soft nudge dropped, still running past hard in the same episode: the lead gets the hard ping too (ACP-style worker)", async () => {
+test("idea-169: soft notice dropped, still running past hard in the same episode: the lead gets the hard ping too (ACP-style worker)", async () => {
   const { rootDir } = makeEnv();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
@@ -672,7 +668,7 @@ test("idea-169: soft nudge dropped, still running past hard in the same episode:
   assert.deepEqual(to(r, "rn-w"), [], "the worker never got an input");
   const pings = to(r, "rn-lead").map((s) => s.text);
   assert.equal(pings.length, 2, "soft + hard");
-  assert.match(pings[0], /wrap-up nudge not delivered/);
+  assert.match(pings[0], /automatic context notice not delivered/);
   assert.match(pings[1], /and still running: respawn fresh now/);
 });
 
@@ -709,8 +705,7 @@ test("idea-1069: running worker crossing 120k gets one WIP nudge (steer-only, no
   w.stop();
   assert.deepEqual(to(r, "rn-w").map((s) => s.text), [WORKER_WIP_NUDGE, WORKER_WRAP_NUDGE]);
   const leadMsgs = to(r, "rn-lead").map((s) => s.text);
-  assert.equal(leadMsgs.length, 1, "lead ping still works at soft threshold");
-  assert.match(leadMsgs[0], /W-rn-w \(rn-w\) at 151k: wrapping; VS will continue the work itself if it ends with CONTINUE:/);
+  assert.equal(leadMsgs.length, 0, "no lead ping at soft when VS auto-continues");
 });
 
 test("idea-1069: WIP threshold is configurable via teams.json (team overrides top-level)", async () => {

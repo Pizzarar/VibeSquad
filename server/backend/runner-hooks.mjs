@@ -1,4 +1,6 @@
 import { createDispatchSlots } from "../dispatch-slots.mjs";
+import { appendVsLogEntry } from "../brainstorm.mjs";
+import { createCompactor } from "../compact-step.mjs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 // Hosts the Paseo plugin's hook closure (server/hooks/agent-duties.ts) for runner agents (docs/lanes/runner-pilot/B11-hook-inventory.md).
@@ -154,6 +156,14 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
     ...(startWatcher ? { subscribeRunnerEvents: (fn) => backend.subscribeEvents(fn) } : {}),
     startWatcher,
     dispatchSlots: createDispatchSlots({ file: join(process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), "dispatch-slots.json") }),
+    ...(typeof backend.subscribeEvents === "function"
+      ? {
+          workerCompactor: createCompactor({
+            runner: backend,
+            log: ({ agent, text, teamId, laneId }) => appendVsLogEntry({ teamId, laneId, agent, type: "metric", text }),
+          }),
+        }
+      : {}),
     ...deps,
   })(server);
   dispose.setPaseo(paseo);

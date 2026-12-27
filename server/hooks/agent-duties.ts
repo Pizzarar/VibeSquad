@@ -33,6 +33,7 @@ import {
   FAILOVER_FROM_LABEL,
   createLeadHandoffCoordinator,
   currentLeadModel,
+  leadUsedTokens,
 } from "../lead-handoff.mjs";
 import {
   UNASSIGNED_TEAM_ID,
@@ -63,7 +64,24 @@ import { isForbiddenRealHome } from "../test-guard.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
-import { hasWorkerContextMark, isWorkerAutoResumeEnabled, parseContinueSignal } from "../worker-context-guard.mjs";
+import { canCompact } from "../compact-step.mjs";
+import {
+  COMPACT_OUTCOME_LABEL,
+  compactNotAttempted,
+  createCrossingTracker,
+  lifeCapMetric,
+} from "../compact-crossing.mjs";
+import {
+  WORKER_COMPACT_FOCUS,
+  WORKER_COMPACT_MAX,
+  formatWorkerContinuePrompt,
+  hasWorkerContextMark,
+  isReadOnlyReviewWorker,
+  isWorkerAutoResumeEnabled,
+  loadWorkerThresholds,
+  parseContinueSignal,
+  workerCompactFailed,
+} from "../worker-context-guard.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
@@ -604,7 +622,7 @@ export function formatMidRunResumeBrief(spec: {
   const header = spec.mode === "context"
     ? [
         `[CONTEXT-LIMIT RESUME from ${spec.deadId} (${spec.fromFam})]`,
-        `The previous worker (${spec.deadId}) wrapped up at VibeSquad's context limit and requested continuation (${spec.why}).`,
+        `The previous worker (${spec.deadId}) reached VibeSquad's context limit and requested continuation (${spec.why}).`,
       ]
     : [
         `[MID-RUN QUOTA RESUME from ${spec.deadId} (${spec.fromFam} -> ${spec.toFam})]`,
@@ -3489,6 +3507,14 @@ export interface Deps {
   doneSweepOnStart?: boolean;
   /** Delay before the one-shot startup done-worker sweep (default 15s). */
   doneSweepBootDelayMs?: number;
+  /** Hub993: shared compactor (createCompactor) and optional crossing tracker for in-place worker compaction on CONTINUE. */
+  workerCompactor?: { run(agent: any, opts?: Record<string, any>): Promise<any>; tried?: Set<string> };
+  workerCompactCrossing?: {
+    decide(agent: any, used: number, stages: number[], opts?: Record<string, any>): any;
+    record(id: string, cap: number, count: number): void;
+    rearm(id: string, count: number): void;
+    state(agent: any, stages: number[]): { stage: number; count: number };
+  };
   /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
   modelDrift?: { probe?: () => Promise<any>; file?: string; team?: string; weeklyMs?: number; bootDelayMs?: number } | null;
   /** A worker is archived this long after its last `done` report (lead may still send a fix round meanwhile). */
@@ -7439,6 +7465,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     );
 
     // ---- Hook 2a: idea-2067 context-limit wrap-up auto-resume ---------------
+    const workerCompactCrossing = deps.workerCompactCrossing ?? createCrossingTracker({ lifeCap: WORKER_COMPACT_MAX });
     const contextResumeInFlight = new Set<string>();
     const contextResumeDone = new Set<string>();
     const contextResumeFallbackPinged = new Set<string>();
@@ -8153,7 +8180,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (me?.archivedAt || agent?.archivedAt || labels[AUTO_ARCHIVED_LABEL] === "1") return { handled: false };
       if (me?.status === "cancelled" || me?.status === "closed" || agent?.status === "cancelled" || agent?.status === "closed") return { handled: false };
       if (isWorkerBusy(agent) || isWorkerBusy(me)) return { handled: false };
-      if (!hasWorkerContextMark(deadId, baseDir())) return { handled: false };
+      const candidate = { ...agent, ...me, labels: { ...labels, ...(me?.labels ?? {}) } };
+      const usedTokens = leadUsedTokens(candidate);
+      const workerThresholds = loadWorkerThresholds(candidate, REPO_ROOT);
+      const pastSoft = Number.isFinite(usedTokens) && usedTokens >= workerThresholds.softTokens;
+      const compactableProvider = canCompact(candidate);
+      if (!hasWorkerContextMark(deadId, baseDir()) && !(compactableProvider && pastSoft)) return { handled: false };
       if (contextResumeDone.has(deadId) || labels[RESPAWNED_AS_LABEL]) return { handled: false };
 
       contextResumeInFlight.add(deadId);
@@ -8192,11 +8224,87 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return await fallbackToLead("scheduler-owned");
         }
         const profileName = String(labels.profile || (me as any)?.profile || agent?.profile || "").trim();
-        if (isReviewerAgent({ id: deadId, title, profile: profileName, role: labels.role, labels }) || isReviewRole(profileName)) {
-          return await fallbackToLead("reviewer");
-        }
+        const isReview = isReviewerAgent({ id: deadId, title, profile: profileName, role: labels.role, labels }) || isReviewRole(profileName);
+        const isReadOnlyReview = isReview || isReadOnlyReviewWorker({ id: deadId, title, profile: profileName, role: labels.role, labels });
         if (!isWorkerAutoResumeEnabled({ id: deadId, cwd, labels }, REPO_ROOT)) {
           return await fallbackToLead("disabled");
+        }
+
+        // Hub993: compact in place in the same chat when the provider supports VS compaction, bounded by WORKER_COMPACT_MAX.
+        // Reviewers get the same in-place compaction and continue until one final verdict. Any failure or cap falls through.
+        let compactFailReason: string | null = null;
+        if (compactableProvider && deps.workerCompactor && usedTokens >= workerThresholds.softTokens) {
+          const preFresh = await snap(paseo, deadId).catch(() => null);
+          if (preFresh?.archivedAt) return { handled: true };
+          if (preFresh?.labels?.[RESPAWNED_AS_LABEL]) return { handled: false };
+          if (isWorkerBusy(preFresh) || preFresh?.status === "cancelled" || preFresh?.status === "closed") return { handled: false };
+          const freshCandidate = { ...candidate, ...preFresh, labels: { ...candidate.labels, ...(preFresh?.labels ?? {}) } };
+          const freshUsed = Math.max(usedTokens, leadUsedTokens(freshCandidate));
+          const freshFam = spawnFamily(
+            String(freshCandidate.provider ?? "").trim(),
+            freshCandidate.model,
+          ) || String(freshCandidate.provider ?? "?");
+          const plan = workerCompactCrossing.decide(freshCandidate, freshUsed, [workerThresholds.softTokens]);
+          if (workerCompactFailed(freshCandidate)) {
+            compactFailReason = `compact-failed(${String(freshCandidate.labels?.[COMPACT_OUTCOME_LABEL] ?? "failed")})`;
+          } else if (plan.action === "life-cap") {
+            workerCompactCrossing.record(deadId, plan.cap, plan.count);
+            await deps.setLabels(deadId, plan.labels).catch(() => {});
+            try {
+              appendLog(where.team, {
+                agent: deadId,
+                lane: where.lane,
+                type: "metric",
+                text: lifeCapMetric({ kind: "worker", id: deadId, count: plan.count, cap: plan.cap, used: freshUsed }),
+              });
+            } catch {}
+            compactFailReason = `compact-life-cap(${plan.count}/${WORKER_COMPACT_MAX})`;
+          } else if (plan.action === "compact") {
+            const res = await deps.workerCompactor.run(freshCandidate, {
+              focus: WORKER_COMPACT_FOCUS,
+              cap: workerThresholds.softTokens,
+              kind: "worker",
+              teamId: where.team,
+              laneId: where.lane,
+              armed: true,
+              labels: plan.labels,
+            }).catch((err: unknown) => ({ outcome: "failed", reason: String((err as any)?.message ?? err).slice(0, 60) }));
+            if (res?.outcome === "ok") {
+              workerCompactCrossing.record(deadId, plan.cap, plan.count);
+              await deps.setLabels(deadId, { [COMPACT_OUTCOME_LABEL]: "ok" }).catch(() => {});
+              if (entries.length >= UPSTREAM_RESPAWN_TIMELINE_LIMIT && !extractOriginalPrompt(entries)) {
+                try { entries = (await paseo.agents.ref(deadId).timeline.refetch({ limit: 0 })).entries ?? entries; } catch {}
+              }
+              const originalPrompt = unwrapOriginalPrompt(extractOriginalPrompt(entries) || initialPromptsById.get(deadId) || "");
+              const continuePrompt = formatWorkerContinuePrompt({ nextStep, originalPrompt, readOnlyReview: isReadOnlyReview });
+              try {
+                await paseo.agents.ref(deadId).send(continuePrompt, { serverPing: true });
+                try {
+                  appendLog(where.team, {
+                    agent: deadId,
+                    lane: where.lane,
+                    type: "metric",
+                    text: `worker-compact-continue result=continued agent=${deadId} provider=${freshFam} count=${plan.count}/${WORKER_COMPACT_MAX} review=${isReadOnlyReview ? 1 : 0}`,
+                  });
+                } catch {}
+                return { handled: true };
+              } catch (err) {
+                await deps.setLabels(deadId, { [COMPACT_OUTCOME_LABEL]: "failed" }).catch(() => {});
+                compactFailReason = `continue-send-failed(${String((err as any)?.message ?? err).slice(0, 60)})`;
+              }
+            } else {
+              if (!compactNotAttempted(res)) {
+                workerCompactCrossing.record(deadId, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
+                await deps.setLabels(deadId, { [COMPACT_OUTCOME_LABEL]: String(res?.outcome ?? "failed") }).catch(() => {});
+              }
+              compactFailReason = `compact-${res?.outcome ?? "failed"}${res?.reason ? `(${res.reason})` : ""}`;
+            }
+          } else {
+            compactFailReason = "compact-already-tried";
+          }
+        }
+        if (isReview) {
+          return await fallbackToLead(compactFailReason ?? "reviewer");
         }
         let all: any[] = [];
         try {
