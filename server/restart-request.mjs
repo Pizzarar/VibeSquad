@@ -2586,8 +2586,9 @@ export function createRestartRequestLoop({
     if (reconcileFailed) {
       return { state: cur.state, actions: [], reconcileFailed: true };
     }
-    const { req: steppedReq, actions: steppedActions, successor } = await mutateAsync(home, (doc) => {
-      if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
+    const startReqId = cur.id;
+    const { req: steppedReq, actions: steppedActions, successor, idChanged } = await mutateAsync(home, (doc) => {
+      if (!doc.current || doc.current.id !== startReqId) return { req: null, actions: [], idChanged: true };
       const req = doc.current;
       const ms = now();
       const suite = open && queueDue(req, ms) ? liveFullSuite({ env, now: ms }) : null;
@@ -2603,9 +2604,10 @@ export function createRestartRequestLoop({
       });
       return promotedSuccessor ? { req, actions, successor: promotedSuccessor } : { req, actions };
     });
+    if (idChanged) return { state: null, actions: [], dropped: true };
     let req = steppedReq;
     const actions = [...steppedActions];
-    if (open && due) scanned = { id: cur.id, at: scanAt };
+    if (open && due) scanned = { id: startReqId, at: scanAt };
     // The drain follows the stepped state (requestHoldsDrain): held while the request is open and until its vs restart
     // launch is recorded, released once it launched, finished or was aborted. Always refresh when state changed (e.g.
     // requested -> draining) even after a pre-step admission so the runner holds the current state.
@@ -2620,13 +2622,14 @@ export function createRestartRequestLoop({
     } else await releaseDrain();
     if (drain && !drainDeferred && req?.state === "ready" && !activeGatePending(req.id, now())) {
       const fired = await mutateAsync(home, (doc) => {
-        if (!doc.current || doc.current.id !== req.id || doc.current.state !== "ready") return { req: doc.current, actions: [] };
+        if (!doc.current || doc.current.id !== startReqId || doc.current.state !== "ready") return { req: null, actions: [], idChanged: true };
         const ms = now();
         const suite = liveFullSuite({ env, now: ms });
         const conferences = conferencesOf(ms);
         const fireActions = stepRequest(doc.current, { suite, conferences, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched, autoDrainCap, autoDrainStaggerMs, deferFire: false });
         return { req: doc.current, actions: fireActions };
       });
+      if (fired.idChanged) return { state: null, actions: [], dropped: true };
       if (fired.req) req = fired.req;
       actions.push(...fired.actions);
     }

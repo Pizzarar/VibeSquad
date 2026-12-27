@@ -1812,3 +1812,49 @@ test("idea-4011 M3: owner cancels during runtimeLag() -> no sync-refused, no nee
   assert.deepEqual(vsCalls, [], `must emit no needs-you/sync-refused/send after cancel, got ${JSON.stringify(vsCalls)}`);
   assert.ok(!logs.some((m) => /sync-skipped|sync-refused/.test(m)), JSON.stringify(logs));
 });
+
+test("idea-4011 M4: A cancelled and B created during A's agent-list read -> stale tick drops without draining for B", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  const drainSetIds = [];
+  const drainClearIds = [];
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => {
+      // Cancel A and create B while A's agent-list read is in flight.
+      abortRestartRequest(w.home, { by: "owner", reason: "replace A", now: w.nowMs });
+      reqB = createRestartRequest(w.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w.nowMs + 10 });
+      return [];
+    },
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain: {
+      set: async (req) => { drainSetIds.push(req.id); return { ok: true, status: 200 }; },
+      clear: async (id) => { drainClearIds.push(id); return { ok: true, status: 200 }; },
+    },
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => { throw new Error("must not fire"); },
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  const res = await loop.tick();
+  assert.ok(reqB && reqB.id !== reqA.id);
+  assert.equal(res.dropped, true);
+  assert.ok(!drainSetIds.includes(reqB.id), `stale tick must not drain for B (${reqB.id}): ${JSON.stringify(drainSetIds)}`);
+  assert.equal(readRestartRequest(w.home).id, reqB.id);
+  assert.equal(readRestartRequest(w.home).state, "requested");
+  assert.equal(readRestartRequest(w.home).mode, undefined);
+});
