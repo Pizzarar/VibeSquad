@@ -61,6 +61,8 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   const canAnswer = role === "owner" && !readOnly;
   const applySlot = canAnswer && applyId && applyTeam && !notNow &&
     <div className="decision-apply-slot" data-testid="decision-apply-slot" data-proposal-id={applyId}><ChatProposalApplyCard key={applyId} teamId={applyTeam} proposalId={applyId} onDismiss={() => setNotNow(true)} /></div>;
+  // Keep the reopen host on both sticky-slot and full inline cards so View/Apply chips can reopen after "Not now".
+  const applyHost = applyId ? <div ref={setReopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
   const offerKey = chatAskDismissKey(offer.id, offer.sourceRef);
   const inStickyStack = stickyOfferKeys ? stickyOfferKeys.has(offerKey) : decisionStates?.has(offerKey);
   if (variant === "inline" && sticky && decisionStates?.has(offerKey)) {
@@ -72,7 +74,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
       </div>;
     }
     if (inStickyStack) {
-      return applyId ? <div ref={setReopenHost} style={{ display: "contents" }} data-proposal-id={applyId} data-reopen-apply={notNow || undefined}>{applySlot}</div> : null;
+      return applyHost;
     }
   }
   if (variant === "inline" && (answered || hidden)) {
@@ -123,7 +125,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
         Open in Decide ↗
       </button>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
-      {applySlot}
+      {applyHost}
     </section>
   );
 }
