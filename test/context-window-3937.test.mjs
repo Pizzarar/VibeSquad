@@ -1249,8 +1249,10 @@ test("Bug898 H1: ACP model switch drops buffered usage instead of relabeling it 
 
     const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const usages = logEvents.filter((e) => e.type === "usage");
-    assert.ok(usages.length >= 1, "Carbon compactHeld reading is emitted");
-    assert.ok(usages.every((e) => e.model === "gemini-4-carbon" && e.contextTokens === 20_000 && e.contextMax === 200_000));
+    assert.equal(usages.length, 1, "only Carbon compactHeld reading is emitted; no pre-switch delta estimate");
+    assert.equal(usages[0].model, "gemini-4-carbon");
+    assert.equal(usages[0].contextTokens, 20_000);
+    assert.equal(usages[0].contextMax, 200_000);
     runner.shutdown?.();
     await tick(20);
   }
@@ -1319,4 +1321,86 @@ test("Bug898 H1: ACP model switch drops buffered usage instead of relabeling it 
     runner.shutdown?.();
     await tick(20);
   }
+});
+
+test("Bug898 L1: mid-turn ACP model switch resets delta baseline instead of reusing prior model context", async () => {
+  let promptTurn = 0;
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", (buf) => {
+      for (const line of String(buf).split("\n").filter(Boolean)) {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "acp-l1-baseline",
+              configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+            },
+          });
+        } else if (m.method === "session/prompt") {
+          promptTurn += 1;
+          if (promptTurn === 1) {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 90_000, size: 100_000 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          } else if (promptTurn === 2) {
+            child.push({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-l1-baseline",
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+                },
+              },
+            });
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 15_000, size: 500_000 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          } else {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-l1-baseline", update: { sessionUpdate: "usage_update", used: 16_000, size: 500_000 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { opencode: createAcpAdapter({ spawnImpl, provider: "opencode", name: "opencode", command: "opencode", args: [] }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "opencode", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "turn 1");
+  await tick(80);
+  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
+  assert.equal(runner.status(id).usage.contextTokens, 90_000);
+
+  runner.send(id, "hi"); // promptTokens = 1
+  await tick(80);
+  const logAfterTurn2 = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const carbonTurn2 = logAfterTurn2.filter((e) => e.type === "usage" && e.model === "gemini-4-carbon");
+  assert.equal(carbonTurn2.length, 1, "only live Carbon 15k reading, no estimated delta using Neon 90k baseline");
+  assert.equal(carbonTurn2[0].contextTokens, 15_000);
+  assert.equal(carbonTurn2[0].contextMax, 500_000);
+  assert.equal(carbonTurn2[0].inputTokens, undefined);
+
+  runner.send(id, "hi"); // promptTokens = 1
+  await tick(80);
+  const logAfterTurn3 = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const lastUsage = logAfterTurn3.filter((e) => e.type === "usage").at(-1);
+  assert.equal(lastUsage.model, "gemini-4-carbon");
+  assert.equal(lastUsage.estimated, true);
+  assert.equal(lastUsage.inputTokens, 15_001, "uses Carbon's own 15k baseline on turn 3");
+  assert.equal(lastUsage.outputTokens, 999);
+
+  runner.shutdown?.();
+  await tick(20);
 });
