@@ -12,7 +12,7 @@ import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync 
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
-import { MOVE_PATH_FIELDS, isWriteToolName, toolPaths } from './source-guard.mjs';
+import { MOVE_DEST_FIELDS, MOVE_SOURCE_FIELDS, isWriteToolName, toolPaths } from './source-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
@@ -753,10 +753,11 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       .filter((t) => t.type === 'word')
       .map((t) => (rawExp ? { ...t, rawExp: true, raw } : { ...t, raw }));
   };
-  const initDir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
-  const initPwd = pwd === undefined ? path.resolve(initDir) : (pwd === null ? null : path.resolve(msysToWin(pwd)));
-  const initPhysical = real(initDir);
-  let succ = { states: [{ env, cwd: initPhysical, pwd: initPwd }], overflow: cloneOverflow(overflow) };
+  const initDir = cwd === null ? null : (path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd)));
+  const initPwd = cwd === null ? null : (pwd === undefined ? path.resolve(initDir) : (pwd === null ? null : path.resolve(msysToWin(pwd))));
+  const initPhysical = initDir === null ? null : real(initDir);
+  const initOverflow = initPhysical === null ? mergeOverflow(overflow, { cwd: true }) : cloneOverflow(overflow);
+  let succ = { states: [{ env, cwd: initPhysical, pwd: initPwd }], overflow: initOverflow };
   let fail = { states: [], overflow: emptyOverflow() };
   let prevOp = null;
   let uncertain = null;
@@ -814,12 +815,11 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
     const add = (p) => { if (p && !exists(p)) emit(p); };
     const scanSubs = (word, subDir, subPwd, subEnv) => {
       if (!word.subs?.length) return false;
-      if (subDir) {
-        for (const sub of word.subs) {
-          const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, pwd: subPwd, env: subEnv, depth: depth + 1, mktemp, overflow: inOv });
-          for (const p of subRes.dirs) emit(p);
-          if (subRes.uncertain) markUncertain(subRes.uncertain);
-        }
+      const subOv = subDir === null ? mergeOverflow(inOv, { cwd: true }) : inOv;
+      for (const sub of word.subs) {
+        const subRes = analyzeDirsCreatedBy(sub, { cwd: subDir, pwd: subPwd, env: subEnv, depth: depth + 1, mktemp, overflow: subOv });
+        for (const p of subRes.dirs) emit(p);
+        if (subRes.uncertain) markUncertain(subRes.uncertain);
       }
       return true;
     };
@@ -960,10 +960,11 @@ export function analyzeDirsCreatedBy(command, { cwd = process.cwd(), pwd, env = 
       } else if (SHELLS.has(name)) {
         const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
         if (i >= 0 && args[i + 1]) {
-          if (inOvAny && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
+          if ((inOvAny || curDir === null) && (cmdHasExp || isWordDynamic(args[i + 1]))) markUncertain(name);
           else if (depth >= 3) markUncertain('depth-limit');
-          else if (curDir) {
-            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, pwd: curPwd, env: segEnv, depth: depth + 1, mktemp, overflow: inOv });
+          else {
+            const subOv = curDir === null ? mergeOverflow(inOv, { cwd: true }) : inOv;
+            const subRes = analyzeDirsCreatedBy(args[i + 1].text, { cwd: curDir, pwd: curPwd, env: segEnv, depth: depth + 1, mktemp, overflow: subOv });
             for (const p of subRes.dirs) emit(p);
             if (subRes.uncertain) markUncertain(subRes.uncertain);
           }
@@ -1217,15 +1218,17 @@ function isMoveTool(tool) {
   return [tool.tool_name, tool.name, tool.title].some((n) => typeof n === 'string' && n.trim().toLowerCase() === 'move');
 }
 
-function writeToolPaths(tool) {
-  const paths = [...toolPaths(tool)];
-  if (isMoveTool(tool)) {
-    const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
-    if (input && typeof input === 'object' && !Array.isArray(input)) {
-      for (const field of MOVE_PATH_FIELDS) paths.push(input[field]);
-    }
-  }
-  return paths.filter((p) => typeof p === 'string' && p.trim());
+const nonEmptyStrings = (arr) => arr.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim());
+
+function moveToolPaths(tool) {
+  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
+  const obj = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const sources = nonEmptyStrings(MOVE_SOURCE_FIELDS.map((field) => obj[field]));
+  const dests = nonEmptyStrings(MOVE_DEST_FIELDS.map((field) => obj[field]));
+  const extra = nonEmptyStrings(toolPaths(tool));
+  const locations = [...new Set(nonEmptyStrings(Array.isArray(tool?.locations) ? tool.locations.map((l) => l?.path) : []))];
+  const paths = [...new Set([...extra, ...sources, ...dests])];
+  return { paths, hasBothEndpoints: (sources.length > 0 && dests.length > 0) || locations.length >= 2 };
 }
 
 function isWriteTool(tool) {
@@ -1244,14 +1247,15 @@ function isWriteTool(tool) {
  */
 export function writeGuardRefusal(tool, { cwd = tool?.cwd || process.cwd(), env = process.env } = {}) {
   if (!isWriteTool(tool)) return null;
-  const paths = writeToolPaths(tool);
-  if (!paths.length) return dirGuardRefusal('write target', { reason: 'missing-target' });
+  const move = isMoveTool(tool) ? moveToolPaths(tool) : null;
+  const paths = move ? move.paths : nonEmptyStrings(toolPaths(tool));
   const base = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
   for (const raw of paths) {
-    const expanded = msysToWin(expandHome(raw.trim(), env));
+    const expanded = msysToWin(expandHome(raw, env));
     const target = joinRaw(base, expanded);
     if (isVibesquadInternalPath(target, { env })) return dirGuardRefusal(target, { reason: 'vibesquad-state' });
   }
+  if (!paths.length || (move && !move.hasBothEndpoints)) return dirGuardRefusal('write target', { reason: 'missing-target' });
   return null;
 }
 

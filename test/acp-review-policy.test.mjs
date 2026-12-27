@@ -1066,3 +1066,38 @@ test('Solid644 H2: ACP refuses empty-target guarded writes and empty-command gua
   assert.match(gateRes.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
   assert.equal(gateRes.byId.get(101)?.outcome?.optionId, 'ao');
 });
+
+test('Solid647 H2: ACP refuses move permission requests missing either source or destination endpoint', async (t) => {
+  const vsHome = makeTempDir(t, 'vs-acp-move-647-');
+  const vsTarget = path.join(vsHome, 'profiles.json');
+  const { byId } = await runAcpPermissions(t, {
+    provider: 'opencode',
+    meta: { role: 'worker', profile: 'Implement' },
+    env: { TMPDIR: '/tmp', VIBESQUAD_HOME: vsHome },
+    requests: [
+      // 100-104: single-endpoint / duplicate-side / duplicate-location moves -> refused (missing-target)
+      { toolCall: { toolCallId: 'm0', kind: 'move', rawInput: { source: '/tmp/a' } } },
+      { toolCall: { toolCallId: 'm1', kind: 'move', rawInput: { destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm2', kind: 'move', rawInput: { source: '/tmp/a', from: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm3', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }] } },
+      { toolCall: { toolCallId: 'm4', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }, { path: '/tmp/a' }] } },
+      // 105-106: both safe -> allow_once
+      { toolCall: { toolCallId: 'm5', kind: 'move', rawInput: { source: '/tmp/a', destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm6', kind: 'move', rawInput: {}, locations: [{ path: '/tmp/a' }, { path: '/tmp/b' }] } },
+      // 107-108: one protected endpoint -> refused (internal state)
+      { toolCall: { toolCallId: 'm7', kind: 'move', rawInput: { source: vsTarget, destination: '/tmp/b' } } },
+      { toolCall: { toolCallId: 'm8', kind: 'move', rawInput: { source: '/tmp/a', destination: vsTarget } } },
+    ],
+  });
+
+  for (const id of [100, 101, 102, 103, 104]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `incomplete move ${id} must refuse`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /no target path could be verified/, `request ${id}`);
+  }
+  assert.equal(byId.get(105)?.outcome?.optionId, 'ao', 'move with safe source+destination must allow_once');
+  assert.equal(byId.get(106)?.outcome?.optionId, 'ao', 'move with two safe locations must allow_once');
+  for (const id of [107, 108]) {
+    assert.equal(byId.get(id)?.outcome?.optionId, 'ro', `protected move ${id} must refuse`);
+    assert.match(byId.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /internal state/, `request ${id}`);
+  }
+});

@@ -931,10 +931,13 @@ export function toolCommandText(tool) {
   return typeof raw === 'string' && raw.trim() ? raw : null;
 }
 
-export const MOVE_PATH_FIELDS = Object.freeze([
+export const MOVE_SOURCE_FIELDS = Object.freeze([
   'source', 'from', 'old_path', 'oldPath', 'src', 'source_path', 'sourcePath',
-  'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'target_path', 'targetPath',
 ]);
+export const MOVE_DEST_FIELDS = Object.freeze([
+  'destination', 'dest', 'to', 'new_path', 'newPath', 'dst', 'target', 'destination_path', 'destinationPath', 'dest_path', 'destPath', 'target_path', 'targetPath',
+]);
+export const MOVE_PATH_FIELDS = Object.freeze([...MOVE_SOURCE_FIELDS, ...MOVE_DEST_FIELDS]);
 
 export function toolPaths(tool) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};

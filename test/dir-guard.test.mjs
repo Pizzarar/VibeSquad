@@ -1436,3 +1436,130 @@ test("Solid644 H2: writeGuardRefusal fails closed when write/edit/delete/move to
   assert.equal(writeGuardRefusal({ kind: "read", rawInput: {} }, { cwd: repo, env: wEnv }), null);
   assert.equal(writeGuardRefusal({ kind: "edit", rawInput: { path: join(repo, "ok.txt") } }, { cwd: repo, env: wEnv }), null);
 });
+
+test("Solid647 H1: unknown cwd after cd does not skip command substitutions or nested shells", () => {
+  const sHome = join(root, "h647-h1");
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-647-h1", VS_ROLE: "worker" };
+  const vsTarget = fw(join(sHome, ".vibesquad", "x.XXXXXX"));
+  const checkMktemp = (cmd) => mktempStateRefusal(cmd, { cwd: repo, env: wEnv });
+  const checkHook = (cmd) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command: cmd } }, { env: wEnv });
+  const checkAcp = (cmd) => acpGateRefusal(cmd, { cwd: repo, env: wEnv });
+
+  // Relative mktemp -d directly, inside $(...), inside nested shells, or via prefix assignment must fail closed
+  for (const cmd of [
+    'cd "$UNKNOWN"; mktemp -d foo.XXXXXX',
+    'cd "$UNKNOWN"; $(mktemp -d foo.XXXXXX)',
+    'cd "$UNKNOWN"; bash -c \'mktemp -d foo.XXXXXX\'',
+    'cd "$UNKNOWN" && sh -c \'mktemp -d foo.XXXXXX\'',
+    'cd "$UNKNOWN"; foo=$(mktemp -d foo.XXXXXX)',
+    'cd "$(echo /somewhere)"; $(mktemp -d foo.XXXXXX)',
+    'cd "$UNKNOWN"; bash -c \'echo "$(mktemp -d foo.XXXXXX)"\'',
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: wEnv, mktemp: "only" });
+    assert.ok(res.uncertain, `expected uncertain for: ${cmd}`);
+    assert.match(checkMktemp(cmd) ?? "", /could not be checked safely/, `mktempStateRefusal: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /could not be checked safely/, `hookRuleRefusal: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /could not be checked safely/, `acpGateRefusal: ${cmd}`);
+  }
+
+  // Dynamic nested shell command under unknown cwd must fail closed
+  const dynShell = 'cd "$UNKNOWN"; bash -c "$DYN_CMD"';
+  assert.ok(analyzeDirsCreatedBy(dynShell, { cwd: repo, env: wEnv, mktemp: "only" }).uncertain);
+  assert.match(checkMktemp(dynShell) ?? "", /could not be checked safely/, dynShell);
+
+  // Absolute protected mktemp -d inside $(...) or bash -c under unknown cwd must be caught as vibesquad-state
+  for (const cmd of [
+    'cd "$UNKNOWN"; $(mktemp -d "$HOME/.vibesquad/x.XXXXXX")',
+    'cd "$UNKNOWN"; bash -c \'mktemp -d "$HOME/.vibesquad/x.XXXXXX"\'',
+    `cd "$UNKNOWN"; $(mktemp -d ${vsTarget})`,
+    `cd "$UNKNOWN"; bash -c 'mktemp -d ${vsTarget}'`,
+  ]) {
+    const res = analyzeDirsCreatedBy(cmd, { cwd: repo, env: wEnv, mktemp: "only" });
+    assert.ok(res.dirs.some((p) => isVibesquadInternalPath(p, { env: wEnv })), `expected protected dir in ${cmd}: ${JSON.stringify(res)}`);
+    assert.match(checkMktemp(cmd) ?? "", /internal state/, `mktempStateRefusal: ${cmd}`);
+    assert.match(checkHook(cmd) ?? "", /internal state/, `hookRuleRefusal: ${cmd}`);
+    assert.match(checkAcp(cmd) ?? "", /internal state/, `acpGateRefusal: ${cmd}`);
+  }
+
+  // Non-mktemp relative dir creation inside $(...) or bash -c under unknown cwd also reports uncertain
+  for (const cmd of [
+    'cd "$UNKNOWN"; $(mkdir foo)',
+    'cd "$UNKNOWN"; bash -c \'mkdir foo\'',
+  ]) {
+    assert.ok(analyzeDirsCreatedBy(cmd, { cwd: repo, env: wEnv }).uncertain, `expected uncertain for: ${cmd}`);
+  }
+
+  // Fixed literal safe absolute mktemp -d and harmless commands under unknown cwd remain allowed
+  for (const cmd of [
+    'cd "$UNKNOWN"; $(mktemp -d /tmp/foo.XXXXXX)',
+    'cd "$UNKNOWN"; bash -c \'mktemp -d /tmp/foo.XXXXXX\'',
+    'cd "$UNKNOWN"; $(echo hi)',
+    'cd "$UNKNOWN"; bash -c \'echo hi\'',
+    'cd "$UNKNOWN"; bash -c \'cd /tmp && mktemp -d foo.XXXXXX\'',
+    'cd "$UNKNOWN"; $(mkdir /tmp/foo)',
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `mktempStateRefusal should allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `hookRuleRefusal should allow: ${cmd}`);
+    assert.equal(checkAcp(cmd), null, `acpGateRefusal should allow: ${cmd}`);
+  }
+  assert.equal(analyzeDirsCreatedBy('cd "$UNKNOWN"; $(mkdir /tmp/foo)', { cwd: repo, env: wEnv }).uncertain, null);
+});
+
+test("Solid647 H2: writeGuardRefusal requires both usable source and destination endpoints for move tools", () => {
+  const sHome = join(root, "h647-h2");
+  const wEnv = { HOME: sHome, TMPDIR: tmp, VS_AGENT_ID: "rn-647-h2", VS_ROLE: "worker" };
+  const safeA = join(repo, "a.txt");
+  const safeB = join(repo, "b.txt");
+  const vsTarget = join(sHome, ".vibesquad", "profiles.json");
+
+  // Single-endpoint, duplicate-side, blank-side, or single-location moves must fail closed with missing-target
+  for (const [label, tool] of [
+    ["only source", { kind: "move", rawInput: { source: safeA } }],
+    ["only from", { kind: "move", rawInput: { from: safeA } }],
+    ["only old_path", { kind: "move", rawInput: { old_path: safeA } }],
+    ["only src", { kind: "move", rawInput: { src: safeA } }],
+    ["only destination", { kind: "move", rawInput: { destination: safeB } }],
+    ["only dest", { kind: "move", rawInput: { dest: safeB } }],
+    ["only to", { kind: "move", rawInput: { to: safeB } }],
+    ["only new_path", { kind: "move", rawInput: { new_path: safeB } }],
+    ["only dest_path", { kind: "move", rawInput: { dest_path: safeB } }],
+    ["only destPath", { kind: "move", rawInput: { destPath: safeB } }],
+    ["only target", { kind: "move", rawInput: { target: safeB } }],
+    ["two source aliases only", { kind: "move", rawInput: { source: safeA, from: safeB } }],
+    ["two dest aliases only", { kind: "move", rawInput: { destination: safeA, to: safeB } }],
+    ["blank destination", { kind: "move", rawInput: { source: safeA, destination: "   " } }],
+    ["blank source", { kind: "move", rawInput: { source: "", destination: safeB } }],
+    ["single generic path", { kind: "move", rawInput: { path: safeA } }],
+    ["single location", { kind: "move", rawInput: {}, locations: [{ path: safeA }] }],
+    ["duplicate locations", { kind: "move", rawInput: {}, locations: [{ path: safeA }, { path: safeA }] }],
+    ["name alias only source", { name: "move", rawInput: { source: safeA } }],
+    ["tool_name alias only dest", { tool_name: "move", tool_input: { destination: safeB } }],
+  ]) {
+    const refusal = writeGuardRefusal(tool, { cwd: repo, env: wEnv }) ?? "";
+    assert.match(refusal, /no target path could be verified/, label);
+  }
+
+  // Both safe endpoints remain allowed
+  for (const [label, tool] of [
+    ["source + destination", { kind: "move", rawInput: { source: safeA, destination: safeB } }],
+    ["from + to", { kind: "move", rawInput: { from: safeA, to: safeB } }],
+    ["old_path + new_path", { kind: "move", rawInput: { old_path: safeA, new_path: safeB } }],
+    ["src + dest_path", { kind: "move", rawInput: { src: safeA, dest_path: safeB } }],
+    ["sourcePath + destPath", { kind: "move", rawInput: { sourcePath: safeA, destPath: safeB } }],
+    ["two distinct locations", { kind: "move", rawInput: {}, locations: [{ path: safeA }, { path: safeB }] }],
+  ]) {
+    assert.equal(writeGuardRefusal(tool, { cwd: repo, env: wEnv }), null, label);
+  }
+
+  // Either endpoint protected -> refused with vibesquad-state
+  for (const [label, tool] of [
+    ["protected source + safe dest", { kind: "move", rawInput: { source: vsTarget, destination: safeB } }],
+    ["safe source + protected dest", { kind: "move", rawInput: { source: safeA, destination: vsTarget } }],
+    ["protected source only", { kind: "move", rawInput: { source: vsTarget } }],
+    ["protected dest only", { kind: "move", rawInput: { destination: vsTarget } }],
+    ["protected in locations", { kind: "move", rawInput: {}, locations: [{ path: safeA }, { path: vsTarget }] }],
+  ]) {
+    const refusal = writeGuardRefusal(tool, { cwd: repo, env: wEnv }) ?? "";
+    assert.match(refusal, /internal state/, label);
+  }
+});
