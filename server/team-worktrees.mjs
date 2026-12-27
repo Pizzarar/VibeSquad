@@ -2774,14 +2774,6 @@ function buildOutputTarget(wtPath, rel) {
   return abs;
 }
 
-/**
- * Remove one swept worktree and keep its branch. Under the runner lock, checks live cwds, `inUseProbe`, and
- * `approveRemoval`, then atomically moves the checkout to a sibling trash path (`git worktree move`) and releases the lock
- * right away so slow build-output deletes and `git worktree remove` never block unrelated spawns past the 10s retry window
- * (idea-2785 M1). On failure or leftover orphan dir, moves the checkout back to `wtPath` if nothing replaced it.
- * Falls back to in-place removal under the lock when `git worktree move` refuses submodules.
- * Returns { removed: true } or { removed: false, reason }.
- */
 const restoreSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 
 function acquireRestoreLock(agentsDir, waitMs = 2000) {
@@ -2795,6 +2787,14 @@ function acquireRestoreLock(agentsDir, waitMs = 2000) {
   }
 }
 
+/**
+ * Remove one swept worktree and keep its branch. Under the runner lock, checks live cwds, `inUseProbe`, and
+ * `approveRemoval`, then atomically moves the checkout to a sibling trash path (`git worktree move`) and releases the lock
+ * right away so slow build-output deletes and `git worktree remove` never block unrelated spawns past the 10s retry window
+ * (idea-2785 M1). On failure or leftover orphan dir, moves the checkout back to `wtPath` if nothing replaced it.
+ * Falls back to in-place removal under the lock when `git worktree move` refuses submodules.
+ * Returns { removed: true } or { removed: false, reason }.
+ */
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
@@ -3386,7 +3386,7 @@ export function sweepAllRepos(opts = {}) {
     } catch (e) {
       scratch = { error: String(e?.message ?? e), results: [], remote: [] };
     }
-    return { ...res, scratch, summary: { ...res.summary, scratch: scratchSummary(scratch) } };
+    return { ...res, scratch, summary: { ...res.summary, scratch: scratchSummary(scratch, { apply }) } };
   };
   if (!apply) return withScratch(sweepAllReposUnlocked(opts), null);
   // One remover at a time across processes (the auto-sweep holds the same lock).
@@ -3399,14 +3399,15 @@ export function sweepAllRepos(opts = {}) {
   }
 }
 
-/** Summarize merged scratch removal, report-only TTL eligibility, and kept reasons. */
-export function scratchSummary(scratch) {
-  const s = { remove: 0, bytes: 0, ttlEligible: 0, ttlBytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
+/** Summarize merged scratch removal, report-only TTL eligibility, and kept reasons. An apply skips the read-only TTL
+ * inventory, so `ttlEligible`/`ttlBytes` are omitted there (a 0 would claim "nothing eligible"). */
+export function scratchSummary(scratch, { apply = false } = {}) {
+  const s = { remove: 0, bytes: 0, ...(apply ? {} : { ttlEligible: 0, ttlBytes: 0 }), kept: {}, remotePending: (scratch?.remote ?? []).length };
   for (const x of scratch?.results ?? []) {
     if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
       s.remove++;
       s.bytes += x.bytes ?? 0;
-    } else if (x.action === "ttl-eligible") {
+    } else if (x.action === "ttl-eligible" && !apply) {
       s.ttlEligible++;
       s.ttlBytes += x.bytes ?? 0;
     } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
@@ -3414,7 +3415,67 @@ export function scratchSummary(scratch) {
   return s;
 }
 
+const TRASH_NAME = /^\.vs-trash-.+-(\d+)-(\d+)$/;
+
+/**
+ * idea-4019: a sweep that crashed after `removeSweptWorktree` moved a checkout to `<group>/.vs-trash-<unit>-<pid>-<ts>` can
+ * leave that folder behind once git has dropped the worktree entry. Apply only: remove such a folder when it sits directly in a
+ * repo folder of the managed root, matches the name exactly, is a real directory (never a link), its pid is dead and it is not
+ * a registered worktree any more (a registered one is judged by the normal sweep, which never loses unmerged work).
+ */
+export function cleanStaleTrash(root, { apply = false, alive = pidAlive, onBeat = null } = {}) {
+  const out = [];
+  if (!apply) return out;
+  const rootAbs = resolve(root);
+  const dirs = (dir) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name);
+    } catch {
+      return [];
+    }
+  };
+  for (const g of dirs(rootAbs)) {
+    const groupDir = join(rootAbs, g);
+    for (const name of dirs(groupDir)) {
+      const m = TRASH_NAME.exec(name);
+      if (!m) continue;
+      const path = join(groupDir, name);
+      const pid = Number(m[1]);
+      let st;
+      try {
+        st = lstatSync(path);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      if (alive(pid)) {
+        out.push({ path, action: "kept", reason: "trash-pid-alive" });
+        continue;
+      }
+      let dotGit = null;
+      try {
+        dotGit = lstatSync(join(path, ".git"));
+      } catch {}
+      if (dotGit?.isFile()) {
+        const gd = worktreeGitDir(path);
+        if (gd && existsSync(gd)) {
+          out.push({ path, action: "kept", reason: "trash-registered" });
+          continue;
+        }
+      }
+      try {
+        removeTreeNoFollow(path, rootAbs, undefined, Infinity, onBeat);
+        out.push({ path, action: "removed", reason: "stale-trash" });
+      } catch (e) {
+        out.push({ path, action: "kept", reason: `trash-remove-failed (${e?.code ?? "error"})` });
+      }
+    }
+  }
+  return out;
+}
+
 function sweepAllReposUnlocked({ root = resolveManagedWorktreeRoot(), apply = false, liveCwds, git = defaultGit, sizes = false, repoFilter = null, ...rest } = {}) {
+  const trash = cleanStaleTrash(root, { apply, onBeat: rest.heartbeat });
   const d = discoverSanctuaryRepos(root);
   const repos = [];
   for (const repo of d.repos) {
@@ -3441,7 +3502,7 @@ function sweepAllReposUnlocked({ root = resolveManagedWorktreeRoot(), apply = fa
     s.orphanFolders++;
     s.bytes += o.bytes ?? 0;
   }
-  return { root: d.root, apply, repos, orphans, dangling: d.dangling, summary };
+  return { root: d.root, apply, repos, orphans, dangling: d.dangling, ...(trash.length ? { trash } : {}), summary };
 }
 
 /**

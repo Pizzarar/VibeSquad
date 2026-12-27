@@ -44,6 +44,10 @@ export function indexStageLogEntries(entries) {
 }
 
 const RESTART_MIN_DONE_AT = Symbol("restartMinDoneAt");
+// Done restarts of this repo whose tip is not in the commitParents walk (older than the walk's depth): we cannot tell whether they contained a merge.
+const RESTART_UNRESOLVED = Symbol("restartUnresolved");
+/** A restart that really contains the merge sha cannot have finished before the merge; a doneAt that far early is clock skew between the log writers. */
+export const RESTART_CLOCK_SKEW_MS = 5 * 60_000;
 
 /** Done restart requests (restart-request.json `history` + `current`) -> [{ tips: string[], doneAtMs, repo? }].
  * Excludes aborted, failed (result.ok === false), and deferred restarts. */
@@ -65,6 +69,7 @@ export function restartDoneList(doc) {
 export function buildRestartAncestorMap(restarts, commitParents, { repo = null } = {}) {
   const out = new Map();
   out[RESTART_MIN_DONE_AT] = null;
+  out[RESTART_UNRESOLVED] = [];
   if (!Array.isArray(restarts) || !restarts.length || !(commitParents instanceof Map) || !commitParents.size) return out;
   const tipMatches = new Map(); // tip prefix -> matching full shas
   const keys = [...commitParents.keys()];
@@ -81,7 +86,7 @@ export function buildRestartAncestorMap(restarts, commitParents, { repo = null }
     const seen = new Set();
     const stack = [];
     for (const t of r.tips) for (const full of resolveTip(String(t).toLowerCase())) if (!seen.has(full)) { seen.add(full); stack.push(full); }
-    if (!stack.length) continue;
+    if (!stack.length) { out[RESTART_UNRESOLVED].push(r.doneAtMs); continue; }
     if (r.doneAtMs < minDoneAtMs) minDoneAtMs = r.doneAtMs;
     while (stack.length) {
       const cur = stack.pop();
@@ -92,6 +97,7 @@ export function buildRestartAncestorMap(restarts, commitParents, { repo = null }
     }
   }
   for (const list of out.values()) list.sort((a, b) => a - b);
+  out[RESTART_UNRESOLVED].sort((a, b) => a - b);
   out[RESTART_MIN_DONE_AT] = Number.isFinite(minDoneAtMs) ? minDoneAtMs : null;
   return out;
 }
@@ -132,7 +138,9 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = nul
   if (implementer?.ended && num(implementer.lastTs) !== null && (mergedAtMs === null || implementer.lastTs <= mergedAtMs)) impl = review !== null ? Math.min(implementer.lastTs, review) : implementer.lastTs;
   let live = null;
   const s = typeof sha === "string" ? sha.toLowerCase() : "";
-  const okTime = (ms) => Number.isFinite(ms) && ms >= mergedAtMs;
+  // A restart containing the merge sha (via the DAG) cannot predate it: within the skew window its doneAt is clamped to the merge time
+  // instead of being skipped (skipping it would hand the merge the NEXT restart's date).
+  const okTime = (ms) => Number.isFinite(ms) && ms >= mergedAtMs - RESTART_CLOCK_SKEW_MS;
   if (s && Number.isFinite(mergedAtMs)) {
     const repoMatches = (r) => {
       if (!r || !Number.isFinite(r.doneAtMs)) return false;
@@ -146,6 +154,10 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = nul
     if (hasPriorRestart) {
       if (hasAnc) {
         for (const ms of restartAncestors.get(s) ?? []) if (okTime(ms) && (live === null || ms < live)) live = ms;
+        // A restart whose tip fell outside the commit walk may have been the first to contain this merge: attributing a later
+        // restart would be a guess, so the stage stays null.
+        const unresolved = restartAncestors[RESTART_UNRESOLVED] ?? [];
+        if (live !== null && unresolved.some((ms) => okTime(ms) && ms < live)) live = null;
       } else {
         const ancHits = restartAncestors?.get(s) ?? [];
         for (const ms of ancHits) if (okTime(ms) && (live === null || ms < live)) live = ms;
@@ -155,6 +167,7 @@ export function buildUnitStageFields({ sha = null, mergedAtMs = null, repo = nul
       }
     }
   }
+  if (live !== null && Number.isFinite(mergedAtMs)) live = Math.max(live, mergedAtMs);
   const stageTimes = { plan_done: iso(plan), impl_done: iso(impl), review_done: iso(review), tests_done: null, tryable: null, live: iso(live) };
 
   const ordered = verdicts.slice().sort((a, b) => ((num(a.atMs) ?? num(a.tsMs) ?? Infinity) - (num(b.atMs) ?? num(b.tsMs) ?? Infinity)));

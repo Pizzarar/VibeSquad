@@ -5,7 +5,7 @@ import { briefRootFor } from "./brief-path.mjs";
 import { isLiveAgent, normalizeRoleLabel, resolveAgentIdentity } from "./identity.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
-import { proposalBuildAuthState, readLaneProposals } from "./proposals.mjs";
+import { proposalBuildAuthState, proposalHasAuthorizedPromise, readLaneProposals } from "./proposals.mjs";
 import * as allocator from "./studio-allocator.mjs";
 import { quietHoursActive, quietHoursSwitchedOff, readQuietHoursConfig } from "./quiet-hours.mjs";
 import { readSchedulerState, same } from "./studio-scheduler.mjs";
@@ -160,7 +160,7 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend, env 
       const laneWork = projectWork.filter(item => same(item.lane, lane.id));
       const proposals = readLaneProposals(team.id, lane.id, rootDir).proposals.flatMap(proposal => {
         const authorizationState = proposalBuildAuthState(proposal);
-        if (authorizationState !== "authorized" || ["rejected", "superseded"].includes(proposal.status)) return [];
+        if (authorizationState !== "authorized" || !proposalHasAuthorizedPromise(proposal)) return []; // no terms (old proposal) is never "Authorized"
         const { id, title, promise } = proposal;
         const promiseWork = laneWork.filter(item => item.promiseRef === "proposal:" + id);
         const active = promiseWork.some(item => item.state === "active");

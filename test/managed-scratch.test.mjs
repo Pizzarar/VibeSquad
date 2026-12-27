@@ -1186,6 +1186,7 @@ test("idea-2758: CLI vs worktree sweep --apply skips the read-only TTL inventory
     assert.equal(appliedUnits["ttl-old"].action, "kept");
     assert.equal(appliedUnits["ttl-old"].reason, "branch-missing");
     assert.equal(appliedUnits["unreg-old"], undefined, "unregistered TTL dir is not inventoried under the sweep lock");
-    assert.equal(appliedJson.summary.scratch.ttlEligible, 0);
+    assert.equal(appliedJson.summary.scratch.ttlEligible, undefined, "an apply skips the TTL inventory: no misleading 0");
+    assert.equal(appliedJson.summary.scratch.ttlBytes, undefined);
     assert.ok(existsSync(ttlOld) && existsSync(unreg));
   }));

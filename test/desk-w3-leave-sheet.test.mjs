@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { laneArtifactDir } from "../server/lane-spec.mjs";
 import { readLeaveDigest } from "../server/leave-digest.mjs";
 import { recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
 import { createWork } from "../server/studio-scheduler.mjs";
@@ -114,4 +115,18 @@ test("leave digest tracks environment caps without a saved cap", async t => {
     assert.deepEqual(studio.spendCap, { maxUsd });
     assert.equal(studio.spendLabel, label);
   }
+});
+
+test("idea-2603: an old authorized proposal with no terms is not listed as Authorized", async t => {
+  const { base, home, file } = await directionServer(t, { backend: { listAgents: async () => [lead] } });
+  writeFileSync(file, JSON.stringify({ teams: [team] }));
+  seedLeave(home);
+  seedLeavePromise(home);
+  const get = async () => (await (await fetch(base + "/__vibesquad/leave?project=studio", { headers: ownerHeaders() })).json()).projects[0].lanes[0].proposals;
+  assert.equal((await get()).length, 1, "control: a proposal with terms is listed");
+  const store = join(laneArtifactDir("studio", "design", undefined, home), "PROPOSALS.json");
+  const doc = JSON.parse(readFileSync(store, "utf8"));
+  for (const proposal of doc.proposals) delete proposal.promise;
+  writeFileSync(store, JSON.stringify(doc));
+  assert.deepEqual(await get(), [], "no terms, not Authorized");
 });
