@@ -876,10 +876,14 @@ export function resolveTimelineDecideTarget(
 export function PhoneTimeline({
   project,
   projectName = "",
+  onOpenAgent,
+  onOpenFeature,
   onAskOverlord,
 }: {
   project: string | undefined;
   projectName?: string;
+  onOpenAgent?: (agentId: string) => void;
+  onOpenFeature?: (featureKey: string) => void;
   onAskOverlord?: () => void;
 }) {
   const projectId = project ?? "";
@@ -989,8 +993,8 @@ export function PhoneTimeline({
           canEdit={canEdit}
           promiseSwitch={phoneSwitchNode}
           onRetry={() => { scheduler.refresh(); pending.refresh(); feed.refresh(); }}
-          onOpenFeature={key => openAgent(featureTabId(key))}
-          onOpenAgent={id => openAgent(id)}
+          onOpenFeature={onOpenFeature}
+          onOpenAgent={onOpenAgent}
           onOpenDecide={openDecide}
           onAskOverlord={onAskOverlord ? () => onAskOverlord() : undefined}
         />

@@ -17,6 +17,7 @@ import { GATE_EXIT, evaluateVerdictGate, reviewVerdict } from "../server/verdict
 import {
   groupCategory,
   groupFeatures,
+  pieceStateLabel,
   type FeatureGroup,
   type FeatureGroupsExtra,
   type FeaturePiece,
@@ -200,6 +201,13 @@ export type FloorFeedEntry = {
   targetKey: string | null;
 };
 
+export type FloorInspectorPiece = FeaturePiece & {
+  displayTitle: string;
+  displayState: string;
+  displayTone: FloorTileTone;
+  urgency: number;
+};
+
 export type FloorInspectorTarget = {
   key: string;
   title: string;
@@ -217,7 +225,7 @@ export type FloorInspectorTarget = {
   reason: string | null;
   detail: string | null;
   chunks: FloorChunk[];
-  pieces: FeaturePiece[];
+  pieces: FloorInspectorPiece[];
   waitsOn: string[];
   unblocks: string[];
   featureKey: string | null;
@@ -442,9 +450,15 @@ function memberBranchOf(m: Member): string {
 
 function verdictFromMember(m: Member, expectedTip: string, branch: string): "pass" | "fail" | null {
   if (m.agent.status === "error") return "fail";
-  const labels = (m.agent.labels ?? {}) as Record<string, string>;
   const tip = low(expectedTip);
   if (!tip) return null;
+  const rv = m.agent.reviewVerdict;
+  if (rv) {
+    if (!rv.validForStamp || !tipsMatch(rv.sha, tip)) return null;
+    return rv.verdict === "PASS" ? "pass" : "fail";
+  }
+  if (typeof m.agent.lastMessage !== "string" || !m.agent.lastMessage.trim()) return null;
+  const labels = (m.agent.labels ?? {}) as Record<string, string>;
   const res = evaluateVerdictGate({
     agent: {
       id: m.agent.id,
@@ -460,6 +474,12 @@ function verdictFromMember(m: Member, expectedTip: string, branch: string): "pas
   if (res.code === GATE_EXIT.pass) return "pass";
   if (res.code === GATE_EXIT.fail) return "fail";
   return null;
+}
+
+function memberFailedReview(m: Member): boolean {
+  if (m.agent.status === "error") return true;
+  if (m.agent.reviewVerdict) return m.agent.reviewVerdict.verdict === "FAIL";
+  return reviewVerdict(m.agent.lastMessage)?.verdict === "FAIL";
 }
 
 function hasBuildAttemptAfterReview(
@@ -753,17 +773,15 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       if (exactIds.has(low(k)) && (v === true || v === false || v === "unknown")) workRunValues.push(v);
     }
   }
-  const planRun = planUnit?.inRunningVersion;
-  const hasFalseRun = planRun === false || workRunValues.includes(false) || landingRecs.some(u => u.inRunningVersion === false);
-  const hasUnknownRun = planRun === "unknown" || workRunValues.includes("unknown") || landingRecs.some(u => u.inRunningVersion === "unknown");
-  const hasTrueWorkRun = workRunValues.length > 0 && workRunValues.every(v => v === true);
-  const runningState: true | false | "unknown" = hasFalseRun
+  const knownRunBools: boolean[] = [];
+  if (typeof planUnit?.inRunningVersion === "boolean") knownRunBools.push(planUnit.inRunningVersion);
+  for (const v of workRunValues) if (typeof v === "boolean") knownRunBools.push(v);
+  for (const u of landingRecs) if (typeof u.inRunningVersion === "boolean") knownRunBools.push(u.inRunningVersion);
+  const runningState: true | false | "unknown" = knownRunBools.includes(false)
     ? false
-    : hasUnknownRun
-      ? "unknown"
-      : planRun === true || hasTrueWorkRun || (landingRecs.length > 0 && landingRecs.every(u => u.inRunningVersion === true))
-        ? true
-        : "unknown";
+    : knownRunBools.includes(true)
+      ? true
+      : "unknown";
   const isLive = isLanded && runningState === true;
   const isWaitingRestart = isLanded && runningState === false;
   const inRunningUnknown = isLanded && runningState === "unknown";
@@ -882,17 +900,28 @@ function reviewLoopForRow(
   }
 
   if (reviewAttempts === 0) {
-    const widSet = new Set(workIds.map(low).filter(Boolean));
+    const matchKeys = new Set(workIds.map(low).filter(Boolean));
     const rowAgents = new Set(row.agentIds);
+    for (const wid of workIds) {
+      const wb = low((worksById.get(low(wid))?.dispatch as { branch?: string } | undefined)?.branch);
+      if (wb) matchKeys.add(wb);
+    }
+    for (const m of allMembers) {
+      if (!rowAgents.has(m.agent.id)) continue;
+      const mb = memberBranchOf(m);
+      if (mb) matchKeys.add(mb);
+    }
     const matchedReviewers = allMembers.filter(m => {
       if (!isReviewerMember(m)) return false;
       if (rowAgents.has(m.agent.id)) return true;
       const labels = (m.agent.labels ?? {}) as Record<string, string>;
-      return widSet.has(low(labels.unit)) || widSet.has(low(labels.branch));
+      return matchKeys.has(low(labels.unit))
+        || matchKeys.has(low(labels.branch))
+        || matchKeys.has(low(labels["vs.review-branch"]));
     });
     if (matchedReviewers.length > 0) {
       reviewAttempts = matchedReviewers.length;
-      failedReviews = matchedReviewers.filter(m => m.agent.status === "error" || reviewVerdict(m.agent.lastMessage)?.verdict === "FAIL").length;
+      failedReviews = matchedReviewers.filter(memberFailedReview).length;
     }
   }
 
@@ -1054,6 +1083,99 @@ function tileStatusText(
   const holdOnly = group.pieces.length > 0 && group.pieces.every(p => p.hold);
   if (holdOnly) return "On hold";
   return total >= 2 ? `${built}/${total} built` : "Not started";
+}
+
+const REPORT_LINE_TITLE_RE = /^(?:landed on\b|merged\b|pushed\b|ready\s+[0-9a-f]{7}|hold\b|held\b|pass\s+\d+\/\d+|fail\s+\d+\/\d+|(?:solid|bug|hub|rif|dra|sb|perf|art|des|ops|doc)\d+[\s:·-]|read-only census\b|after\s+[a-z0-9-]+.*\blands\b|plan ready\b|batch\s+\d+\s+candidate\b|idea-\d+\s+[a-z]:)/i;
+const REPORT_NOISE_RE = /\brn-[0-9a-f]{8,}\b|\borigin\/(?:master|main)\b|\b[0-9a-f]{9,40}\b|\b(?:pass|fail)\s+\d+\/\d+|\blive;|\bopus\s+(?:pass|fail)\b/i;
+
+function sentenceCase(s: string): string {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+function humanizeUnitId(unitKey: string): string {
+  const raw = clean(unitKey)
+    .replace(/^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)/i, "")
+    .replace(/^(?:bug|solid|hub|rif|dra|sb|perf|vs)-/i, "");
+  const words = raw.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+  return words ? sentenceCase(words) : unitKey;
+}
+
+function inspectorPieceTitle(p: FeaturePiece, work: SchedulerWork | undefined): string {
+  const workTitle = clean((work as { title?: string } | undefined)?.title);
+  if (workTitle && !REPORT_LINE_TITLE_RE.test(workTitle) && !REPORT_NOISE_RE.test(workTitle)) {
+    return workTitle;
+  }
+  const raw = clean(p.title);
+  const unitKey = extractUnitKey(p.key);
+  if (!raw || REPORT_LINE_TITLE_RE.test(raw) || REPORT_NOISE_RE.test(raw) || raw.length > 72) {
+    if (unitKey && !/^sha:/i.test(unitKey)) return humanizeUnitId(unitKey);
+  }
+  return raw || humanizeUnitId(unitKey);
+}
+
+function describeInspectorPiece(
+  p: FeaturePiece,
+  truth: UnitTruth,
+  row: FeatureRow | undefined,
+  worksById: ReadonlyMap<string, SchedulerWork>,
+): FloorInspectorPiece {
+  const unitKey = extractUnitKey(p.key);
+  const displayTitle = inspectorPieceTitle(p, worksById.get(unitKey));
+  const stoppedKind = row && (row.state === "errored" || row.stopped) ? classifyStoppedRow(row, worksById).kind : null;
+  let displayState: string;
+  let displayTone: FloorTileTone;
+  let urgency: number;
+  if (truth.state === "review-failed") {
+    displayState = "Review failed"; displayTone = "blocked"; urgency = 0;
+  } else if (truth.state === "blocked") {
+    if (stoppedKind === "waiting" || p.state === "waiting") {
+      displayState = "Waiting for you"; displayTone = "needs"; urgency = 2;
+    } else if (stoppedKind === "paused" || p.hold) {
+      displayState = "Paused"; displayTone = "blocked"; urgency = 3;
+    } else {
+      displayState = stoppedKind === "failed" || (row?.errors?.length ?? 0) > 0 ? "Failed" : "Blocked";
+      displayTone = "blocked"; urgency = 1;
+    }
+  } else if (p.state === "waiting") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "needs"; urgency = 2;
+  } else if (p.state === "frozen") {
+    displayState = stoppedKind === "paused" || p.hold ? "Paused" : sentenceCase(pieceStateLabel(p.state));
+    displayTone = "blocked"; urgency = 3;
+  } else if (p.state === "checking") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "checking"; urgency = 4;
+  } else if (p.state === "building") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "building"; urgency = 5;
+  } else if (truth.state === "ready") {
+    displayState = "Ready"; displayTone = "built"; urgency = 6;
+  } else if (truth.state === "waiting-restart") {
+    displayState = "Waiting for restart"; displayTone = "planned"; urgency = 7;
+  } else if (p.state === "idle") {
+    displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 8;
+  } else if (p.state === "neverStarted") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "planned"; urgency = 9;
+  } else if (p.state === "notStarted") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "planned"; urgency = 10;
+  } else if (p.state === "doneNoCode") {
+    displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "planned"; urgency = 11;
+  } else if (truth.state === "landed") {
+    displayState = "Landed"; displayTone = "planned"; urgency = 12;
+  } else if (truth.state === "live") {
+    displayState = "Live"; displayTone = "live"; urgency = 13;
+  } else {
+    displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 12;
+  }
+  return { ...p, displayTitle, displayState, displayTone, urgency };
+}
+
+function buildInspectorPieces(
+  pieces: readonly FeaturePiece[],
+  truths: readonly UnitTruth[],
+  rowByKey: ReadonlyMap<string, FeatureRow>,
+  worksById: ReadonlyMap<string, SchedulerWork>,
+): FloorInspectorPiece[] {
+  return pieces
+    .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById))
+    .sort((a, b) => a.urgency - b.urgency || a.displayTitle.localeCompare(b.displayTitle));
 }
 
 function isUnmappedGroup(g: FeatureGroup): boolean {
@@ -1531,7 +1653,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: firstRow ? (floorOwnerReason(firstRow.reason, firstRow.reasonCode, { askOpen: !!firstRow.ask }) || null) : null,
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
-      pieces: g.pieces,
+      pieces: buildInspectorPieces(g.pieces, unitTruths, rowByKey, worksById),
       waitsOn,
       unblocks,
       featureKey,
@@ -1661,7 +1783,11 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           reason,
           detail: null,
           chunks: [],
-          pieces: groupByRowKey.get(row.key)?.pieces ?? [],
+          pieces: (() => {
+            const g = groupByRowKey.get(row.key);
+            if (!g) return [];
+            return buildInspectorPieces(g.pieces, unitTruthsByGroup.get(g.key) ?? g.pieces.map(truthForPiece), rowByKey, worksById);
+          })(),
           waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
           unblocks: (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x),
           featureKey: item.featureKey,
@@ -1859,7 +1985,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: stalled ? (floorOwnerReason(row.reason, row.reasonCode) || "Worker has been quiet") : null,
       detail: null,
       chunks: hasStepList ? chunks : [],
-      pieces: hasStepList ? ownPiecesRaw : [],
+      pieces: hasStepList ? buildInspectorPieces(ownPiecesRaw, ownPiecesRaw.map(truthForPiece), rowByKey, worksById) : [],
       waitsOn,
       unblocks,
       featureKey,

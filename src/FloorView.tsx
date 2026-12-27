@@ -12,7 +12,9 @@ import {
   mapColsCount,
   type FloorChunk,
   type FloorInspectorTarget,
+  type FloorMapTile,
   type FloorStripChip,
+  type FloorTileTone,
 } from "./floorLogic";
 import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
@@ -503,6 +505,13 @@ export function FloorView({
   const [feedOpen, setFeedOpen] = useState(false);
   const [listDrawer, setListDrawer] = useState<ListDrawerKind>(null);
   const [unblockExpanded, setUnblockExpanded] = useState(false);
+  const [liveGroupExpanded, setLiveGroupExpanded] = useState(false);
+  const liveGridRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (liveGroupExpanded) {
+      liveGridRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [liveGroupExpanded]);
 
   const [rootRef, rootSize] = useElementSize<HTMLElement>();
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -687,9 +696,42 @@ export function FloorView({
   };
 
   const titleText = projectName ? `${projectName} · Floor` : "Floor";
-  const cols = mapColsCount(model.mapTiles.length);
-  const isDenseMap = model.mapTiles.length > 12;
-  const isUltraDenseMap = model.mapTiles.length > 24;
+  const tilePriority = (tone: FloorTileTone): number => {
+    switch (tone) {
+      case "blocked": return 0;
+      case "needs": return 1;
+      case "rework":
+      case "checking":
+      case "building": return 2;
+      case "built": return 3;
+      case "approved": return 4;
+      case "planned": return 5;
+      case "live": return 6;
+    }
+  };
+  const { activeMapTiles, liveMapTiles } = useMemo(() => {
+    const active: FloorMapTile[] = [];
+    const live: FloorMapTile[] = [];
+    model.mapTiles.forEach((tile) => {
+      if (tile.tone === "live") live.push(tile);
+      else active.push(tile);
+    });
+    active.sort((a, b) => {
+      if (a.isUnmapped !== b.isUnmapped) return a.isUnmapped ? 1 : -1;
+      const pa = tilePriority(a.tone);
+      const pb = tilePriority(b.tone);
+      if (pa !== pb) return pa - pb;
+      return a.title.localeCompare(b.title);
+    });
+    live.sort((a, b) => a.title.localeCompare(b.title));
+    return { activeMapTiles: active, liveMapTiles: live };
+  }, [model.mapTiles]);
+  const cols = mapColsCount(Math.max(1, activeMapTiles.length));
+  const isDenseMap = activeMapTiles.length > 12;
+  const isUltraDenseMap = activeMapTiles.length > 24;
+  const liveCols = mapColsCount(Math.max(1, liveMapTiles.length));
+  const isDenseLiveMap = liveMapTiles.length > 12;
+  const isUltraDenseLiveMap = liveMapTiles.length > 24;
   const showUnblock = model.unblock.length > 0;
   const showApprovedBand = model.approved.length > 0;
   const linkedTileCount = model.counts.total - (model.counts.unmapped > 0 ? 1 : 0);
@@ -958,47 +1000,86 @@ export function FloorView({
               </div>
             </div>
 
-            <div className={`floor-map-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}>
-              {model.mapTiles.map(tile => {
-                const isSelected = selectedKey === tile.key;
-                const isChanged = changedKeys.has(`tile:${tile.key}`);
-                return (
-                  <button
-                    type="button"
-                    key={tile.key}
-                    data-testid={`floor-tile-${tile.key}`}
-                    data-tile-tone={tile.tone}
-                    data-changed={isChanged ? "true" : undefined}
-                    className={`floor-tile tone-${tile.tone}${tile.isUnmapped ? " is-unmapped" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
-                    aria-pressed={isSelected}
-                    onClick={() => openInspector(tile.key)}
-                  >
-                    <span className="floor-tile-top">
-                      <span className="floor-tile-name" title={tile.title}>{tile.title}</span>
-                      {tile.isLive && <span className="floor-tile-live-tag">LIVE</span>}
-                    </span>
-                    {!isUltraDenseMap && tile.stepText && (
-                      <span className="floor-tile-step" title={tile.stepText}>{tile.stepText}</span>
-                    )}
-                    {!isUltraDenseMap && (
-                      <span className="floor-tile-bot">
-                        <span className={`floor-tile-status tone-${tile.tone}`} title={tile.statusText || undefined}>
-                          {tile.statusText}
-                        </span>
-                        {tile.progress !== null && (
-                          <span className="floor-mini-bar" aria-hidden="true">
-                            <span
-                              className={`floor-mini-fill tone-${tile.tone}`}
-                              style={{ width: `${Math.round(tile.progress * 100)}%` }}
-                            />
-                          </span>
-                        )}
+            <div className="floor-map-scroll">
+              {(() => {
+                const renderMapTile = (tile: FloorMapTile, ultra: boolean) => {
+                  const isSelected = selectedKey === tile.key;
+                  const isChanged = changedKeys.has(`tile:${tile.key}`);
+                  return (
+                    <button
+                      type="button"
+                      key={tile.key}
+                      data-testid={`floor-tile-${tile.key}`}
+                      data-tile-tone={tile.tone}
+                      data-changed={isChanged ? "true" : undefined}
+                      className={`floor-tile tone-${tile.tone}${tile.isUnmapped ? " is-unmapped" : ""}${isSelected ? " is-selected" : ""}${isChanged ? " is-changed" : ""}`}
+                      aria-pressed={isSelected}
+                      onClick={() => openInspector(tile.key)}
+                    >
+                      <span className="floor-tile-top">
+                        <span className="floor-tile-name" title={tile.title}>{tile.title}</span>
+                        {tile.isLive && <span className="floor-tile-live-tag">LIVE</span>}
                       </span>
+                      {!ultra && tile.stepText && (
+                        <span className="floor-tile-step" title={tile.stepText}>{tile.stepText}</span>
+                      )}
+                      {!ultra && (
+                        <span className="floor-tile-bot">
+                          <span className={`floor-tile-status tone-${tile.tone}`} title={tile.statusText || undefined}>
+                            {tile.statusText}
+                          </span>
+                          {tile.progress !== null && (
+                            <span className="floor-mini-bar" aria-hidden="true">
+                              <span
+                                className={`floor-mini-fill tone-${tile.tone}`}
+                                style={{ width: `${Math.round(tile.progress * 100)}%` }}
+                              />
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </button>
+                  );
+                };
+                return (
+                  <>
+                    {activeMapTiles.length > 0 && (
+                      <div className={`floor-map-grid cols-${cols}${isDenseMap ? " is-dense" : ""}${isUltraDenseMap ? " is-ultra" : ""}`}>
+                        {activeMapTiles.map(tile => renderMapTile(tile, isUltraDenseMap))}
+                      </div>
                     )}
-                  </button>
+
+                    {liveMapTiles.length > 0 && liveGroupExpanded && (
+                      <div
+                        ref={liveGridRef}
+                        id="floor-live-group-grid"
+                        data-testid="floor-live-group-grid"
+                        className={`floor-map-grid cols-${liveCols}${isDenseLiveMap ? " is-dense" : ""}${isUltraDenseLiveMap ? " is-ultra" : ""}`}
+                      >
+                        {liveMapTiles.map(tile => renderMapTile(tile, isUltraDenseLiveMap))}
+                      </div>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
+
+            {liveMapTiles.length > 0 && (
+              <div className="floor-live-group" data-testid="floor-live-group">
+                <button
+                  type="button"
+                  className={`floor-live-group-toggle${liveGroupExpanded ? " is-open" : ""}`}
+                  data-testid="floor-live-group-toggle"
+                  aria-expanded={liveGroupExpanded}
+                  aria-controls="floor-live-group-grid"
+                  onClick={() => setLiveGroupExpanded(open => !open)}
+                >
+                  <span className="floor-live-group-caret" aria-hidden="true">{liveGroupExpanded ? "▾" : "▸"}</span>
+                  <span>{`${liveMapTiles.length} live`}</span>
+                  <span className="floor-live-group-hint">{liveGroupExpanded ? "Hide" : "Show"}</span>
+                </button>
+              </div>
+            )}
           </section>
         )}
 
@@ -1751,16 +1832,24 @@ export function FloorView({
             {inspector.pieces.length > 0 && (
               <div className="floor-insp-kv">
                 <span className="floor-insp-lbl">{`Pieces (${inspector.pieces.length})`}</span>
-                <div className="floor-insp-pieces">
+                <div className="floor-insp-pieces" data-testid="floor-insp-pieces">
                   {inspector.pieces.slice(0, 12).map(p => (
-                    <span key={p.key} className="floor-insp-piece">
-                      <span title={p.title}>{p.title}</span>
-                      <span>{p.state}</span>
-                    </span>
+                    <div key={p.key} className="floor-insp-piece" data-piece-tone={p.displayTone}>
+                      <span className="floor-insp-piece-title" title={p.title}>{p.displayTitle}</span>
+                      <span className={`floor-insp-piece-state tone-${p.displayTone}`}>{p.displayState}</span>
+                    </div>
                   ))}
-                  {inspector.pieces.length > 12 && (
-                    <span className="floor-insp-piece">{`+${inspector.pieces.length - 12} more`}</span>
-                  )}
+                  {inspector.pieces.length > 12 && (() => {
+                    const rest = inspector.pieces.slice(12);
+                    const byState = new Map<string, number>();
+                    for (const p of rest) byState.set(p.displayState, (byState.get(p.displayState) ?? 0) + 1);
+                    const summary = [...byState.entries()].map(([state, count]) => `${count} ${state.toLowerCase()}`).join(" · ");
+                    return (
+                      <div className="floor-insp-piece-more" data-testid="floor-insp-pieces-more">
+                        {`+${rest.length} more: ${summary}`}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}

@@ -87,10 +87,23 @@ export const pieceStateOf = (row: FeatureRow, t: FeatureRowTiming | undefined): 
   return "idle";
 };
 
-const WORDS: [PieceState, string][] = [
-  ["waiting", "waiting on you"], ["frozen", "frozen"], ["checking", "checking"], ["building", "building"], ["idle", "idle"],
-  ["neverStarted", "never started"], ["notStarted", "not started"], ["built", "built"], ["doneNoCode", "marked done, no code recorded"], ["live", "live"],
-];
+export const PIECE_STATE_LABELS: Record<PieceState, string> = {
+  waiting: "waiting on you",
+  frozen: "frozen",
+  checking: "checking",
+  building: "building",
+  idle: "idle",
+  neverStarted: "never started",
+  notStarted: "not started",
+  built: "built",
+  doneNoCode: "marked done, no code recorded",
+  live: "live",
+};
+export const pieceStateLabel = (state: PieceState, hold?: boolean): string =>
+  state === "idle" && hold ? "on hold" : PIECE_STATE_LABELS[state];
+const WORDS: [PieceState, string][] = (
+  ["waiting", "frozen", "checking", "building", "idle", "neverStarted", "notStarted", "built", "doneNoCode", "live"] as PieceState[]
+).map(s => [s, PIECE_STATE_LABELS[s]]);
 export function groupStatusLine(pieces: readonly FeaturePiece[]): string {
   if (pieces.length && pieces.every(p => p.state === "live")) return "Live";
   if (pieces.length && pieces.every(p => p.state === "built" || p.state === "live")) return "All built, not live yet";
