@@ -4175,12 +4175,12 @@ html, body, #root { overflow-x: hidden; }
 .pin-profile-chips button:disabled small { font-weight: 600; }
 .idea-box-profile-chip {
   background: var(--panel-alt);
-  border: 1px solid var(--line);
-  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 55%, var(--line));
+  color: var(--text);
   padding: 4px 10px;
   font-size: 11px;
   cursor: pointer;
-  border-radius: 3px;
+  border-radius: 999px;
   transition: border-color 0.12s, background 0.12s, color 0.12s;
 }
 .idea-box-profile-chip:hover {
@@ -4189,9 +4189,10 @@ html, body, #root { overflow-x: hidden; }
 }
 .idea-box-profile-chip.is-active {
   border-color: var(--cyan);
-  background: color-mix(in srgb, var(--cyan) 9%, transparent);
+  background: color-mix(in srgb, var(--cyan) 24%, transparent);
+  box-shadow: inset 0 0 0 1px var(--cyan);
   color: var(--cyan-t);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 /* ── Sidebar + New squad button ────────────────────────────────────────────── */
