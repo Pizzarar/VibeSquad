@@ -4405,7 +4405,11 @@ test("round 14 M4: timelineSchedulerQuery sends verdictsSince only when project 
 
   const withProj = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 42 });
   assert.equal(withProj.sendVerdicts, true);
-  assert.equal(withProj.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=42");
+  assert.equal(withProj.url, "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0");
+
+  const withLater = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 1_000_000 });
+  assert.equal(withLater.sendVerdicts, true);
+  assert.equal(withLater.url, `/__vibesquad/scheduler/status?project=proj-a&verdictsSince=${1_000_000 - shellV2.VERDICTS_LOOKBACK_MS}`);
 
   const noVerdicts = shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: false, verdictsSince: 42 });
   assert.equal(noVerdicts.sendVerdicts, false);
@@ -4626,4 +4630,212 @@ test("round 15 M2: recovered verdict ranks by doneAt while paging/cursor use at 
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("round 16 M1: timelineSchedulerQuery lookback catches recovered FAIL behind cursor and merge keeps equal records", async () => {
+  const { schedulerStatus } = await import("../server/studio-scheduler.mjs");
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "vs-floor-r16-m1-"));
+  try {
+    const tip = "4444aaaa5555bbbb6666cccc7777dddd8888eeee";
+    // 1:05, 1:07, 1:08, 1:09 PM ET (EST = UTC-5) on 2026-12-27
+    const t105 = Date.parse("2026-12-27T18:05:00.000Z");
+    const t107 = Date.parse("2026-12-27T18:07:00.000Z");
+    const t108 = Date.parse("2026-12-27T18:08:00.000Z");
+    const t109 = Date.parse("2026-12-27T18:09:00.000Z");
+    const t110 = Date.parse("2026-12-27T18:10:00.000Z");
+
+    // 0 stays 0; values smaller than lookback clamp to 0; larger subtract 10 minutes
+    assert.equal(
+      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 0 }).url,
+      "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0",
+    );
+    assert.equal(
+      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: 42 }).url,
+      "/__vibesquad/scheduler/status?project=proj-a&verdictsSince=0",
+    );
+    assert.equal(
+      shellV2.timelineSchedulerQuery({ projectId: "proj-a", includeProjectParam: true, includeVerdicts: true, verdictsSince: t109 }).url,
+      `/__vibesquad/scheduler/status?project=proj-a&verdictsSince=${t109 - 10 * 60_000}`,
+    );
+
+    fs.mkdirSync(path.join(tmpHome, "teams", P), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, "teams.json"), JSON.stringify({
+      teams: [{ id: P, name: P, lanes: [{ id: "core" }] }],
+    }));
+    const logPath = path.join(tmpHome, "teams", P, "log.jsonl");
+    // Initial: earlier PASS at 1:05 puts unit in Ready; unrelated verdict advances cursor to 1:09
+    fs.writeFileSync(logPath, [
+      {
+        ts: new Date(t105).toISOString(),
+        agent: "dg-1",
+        type: "done",
+        text: "pass",
+        verdict: { reviewer: "rv-pass", profile: "Review", branch: "feat/r16-m1", line: `PASS 0/0/0 ${tip}` },
+      },
+      {
+        ts: new Date(t109).toISOString(),
+        agent: "dg-2",
+        type: "done",
+        text: "other",
+        verdict: { reviewer: "rv-other", profile: "Review", branch: "feat/other", line: `PASS 0/0/0 ${tip}` },
+      },
+    ].map(e => JSON.stringify(e)).join("\n") + "\n");
+
+    const mkRev = (id, br, createdAtMs) => makeMember(
+      makeAgent(id, {
+        status: "idle",
+        agentType: "review",
+        createdAt: new Date(createdAtMs).toISOString(),
+        updatedAt: new Date(createdAtMs).toISOString(),
+        lastUserMessageAt: new Date(createdAtMs).toISOString(),
+        labels: { profile: "Review", unit: "u-r16-m1", "vs.review-branch": br, "vs.review-tip": tip },
+      }),
+      { agentType: "review" },
+    );
+    const evalWith = (reviewVerdicts, members) => evaluateUnitTruth({
+      pieceKey: "next:core:u-r16-m1",
+      planUnit: { id: "u-r16-m1", status: "done", branch: "feat/r16-m1", inRunningVersion: false },
+      matchedWorks: [{
+        workId: "u-r16-m1",
+        project: P,
+        lane: "core",
+        state: "done",
+        writerProvenance: [{ sha: tip }],
+        dispatch: { branch: "feat/r16-m1", attempts: [{ profile: "Implement", outcome: "written", ts: new Date(t105 - 10 * 60_000).toISOString() }] },
+      }],
+      historyUnits: [{ unit: "u-r16-m1", builtAt: t105 - 10 * 60_000, landedAt: null, inRunningVersion: false }],
+      allMembers: members,
+      branchUnitCount: 1,
+      reviewVerdicts,
+    });
+
+    const passRev = mkRev("rv-pass", "feat/r16-m1", t105 - 60_000);
+    const failRev = mkRev("rv-fail", "feat/r16-m1", t107 - 60_000);
+    const initialParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: 0 }));
+    const warmMap1 = mergeReviewVerdicts({}, initialParsed.reviewVerdicts);
+    assert.equal(evalWith(warmMap1, [passRev]).state, "ready", "initial warm tab should be Ready");
+    assert.equal(maxReviewVerdictAt(warmMap1), t109);
+
+    // Repeating unchanged records returns the exact same map object (no rebuild on every poll)
+    const noopMerge = mergeReviewVerdicts(warmMap1, initialParsed.reviewVerdicts);
+    assert.equal(noopMerge, warmMap1, "equal repeated records must keep previous map reference");
+
+    // Sweep began at 1:08 and appends recovered FAIL completed at 1:07 behind the 1:09 cursor
+    fs.appendFileSync(logPath, JSON.stringify({
+      ts: new Date(t108).toISOString(),
+      completedAt: new Date(t107).toISOString(),
+      agent: "dg-3",
+      type: "done",
+      text: "recovered fail",
+      verdict: { reviewer: "rv-fail", profile: "Review", branch: "feat/r16-m1", line: `FAIL 0/1/0 ${tip}` },
+    }) + "\n");
+
+    const q = shellV2.timelineSchedulerQuery({
+      projectId: P,
+      includeProjectParam: true,
+      includeVerdicts: true,
+      verdictsSince: maxReviewVerdictAt(warmMap1),
+    });
+    const warmSince = Number(new URLSearchParams(q.query).get("verdictsSince"));
+    const warmDelta = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: warmSince }));
+    const warmMap2 = mergeReviewVerdicts(warmMap1, warmDelta?.reviewVerdicts);
+    assert.equal(evalWith(warmMap2, [passRev, failRev]).state, "review-failed", "warm tab must see recovered FAIL behind cursor");
+    assert.equal(evalWith(warmMap2, [passRev]).state, "review-failed", "warm tab sees recovered FAIL even after reviewer archived");
+
+    const freshParsed = parseSchedulerStatus(schedulerStatus({ homeDir: tmpHome, project: P, verdictsSince: 0 }));
+    assert.equal(evalWith(freshParsed?.reviewVerdicts, [passRev, failRev]).state, "review-failed", "fresh read must agree with warm tab");
+
+    // Beyond 10-minute lookback, repeated unchanged map is still preserved with newer record added
+    const t111 = t110 + 60_000;
+    const warmMap3 = mergeReviewVerdicts(warmMap2, { "rv-late": { line: `PASS 0/0/0 ${tip}`, at: t111, branch: "feat/x", profile: "Review" } });
+    assert.notEqual(warmMap3, warmMap2);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("round 16 M2: live branch-only FAIL matches archived behavior on shared branch; unit-labeled stays scoped; no-tip fallback avoids double count", () => {
+  const tip = "5555aaaa6666bbbb7777cccc8888dddd9999eeee";
+  const mkRev = (id, labels, ageMin) => makeMember(
+    makeAgent(id, {
+      status: "idle",
+      agentType: "review",
+      createdAt: new Date(NOW - (ageMin + 5) * 60_000).toISOString(),
+      updatedAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      lastUserMessageAt: new Date(NOW - ageMin * 60_000).toISOString(),
+      labels: { profile: "Review", ...labels },
+    }),
+    { agentType: "review" },
+  );
+  const baseWork = (id, br, sha) => ({
+    workId: id,
+    project: P,
+    lane: "core",
+    state: "done",
+    writerProvenance: sha ? [{ sha }] : [],
+    dispatch: { branch: br, attempts: [{ profile: "Implement", outcome: "written", ts: new Date(NOW - 30 * 60_000).toISOString() }] },
+  });
+
+  const livePass = mkRev("r-unit-pass", { unit: "u-r16-m2-a", "vs.review-branch": "feat/r16-shared", "vs.review-tip": tip }, 10);
+  const liveBranchOnlyFail = mkRev("r-branch-fail", { "vs.review-branch": "feat/r16-shared", "vs.review-tip": tip }, 4);
+  const verdicts = {
+    "r-unit-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r16-shared", profile: "Review" },
+    "r-branch-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 4 * 60_000, branch: "feat/r16-shared", profile: "Review" },
+  };
+
+  // Shared branch: live branch-only FAIL must produce same result as after archiving
+  const beforeArchive = evaluateUnitTruth({
+    pieceKey: "next:core:u-r16-m2-a",
+    planUnit: { id: "u-r16-m2-a", status: "done", branch: "feat/r16-shared", inRunningVersion: false },
+    matchedWorks: [baseWork("u-r16-m2-a", "feat/r16-shared", tip)],
+    historyUnits: [{ unit: "u-r16-m2-a", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [livePass, liveBranchOnlyFail],
+    branchUnitCount: 2,
+    reviewVerdicts: verdicts,
+  });
+  const afterArchive = evaluateUnitTruth({
+    pieceKey: "next:core:u-r16-m2-a",
+    planUnit: { id: "u-r16-m2-a", status: "done", branch: "feat/r16-shared", inRunningVersion: false },
+    matchedWorks: [baseWork("u-r16-m2-a", "feat/r16-shared", tip)],
+    historyUnits: [{ unit: "u-r16-m2-a", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [livePass],
+    branchUnitCount: 2,
+    reviewVerdicts: verdicts,
+  });
+  assert.equal(beforeArchive.isReady, false, "live branch-only FAIL on shared branch must not be Ready");
+  assert.equal(beforeArchive.state, afterArchive.state, "archiving branch-only reviewer must not change state");
+  assert.equal(beforeArchive.reviewNote, afterArchive.reviewNote, "archiving branch-only reviewer must not change reviewNote");
+
+  // A live unit-labeled reviewer for sibling unit B must still NOT affect unit A
+  const siblingUnitFail = mkRev("r-unit-b-fail", { unit: "u-r16-m2-b", "vs.review-branch": "feat/r16-shared", "vs.review-tip": tip }, 2);
+  const unitLabelScoped = evaluateUnitTruth({
+    pieceKey: "next:core:u-r16-m2-a",
+    planUnit: { id: "u-r16-m2-a", status: "done", branch: "feat/r16-shared", inRunningVersion: false },
+    matchedWorks: [baseWork("u-r16-m2-a", "feat/r16-shared", tip)],
+    historyUnits: [{ unit: "u-r16-m2-a", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [livePass, siblingUnitFail],
+    branchUnitCount: 2,
+    reviewVerdicts: {
+      "r-unit-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r16-shared", profile: "Review" },
+      "r-unit-b-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 2 * 60_000, branch: "feat/r16-shared", profile: "Review" },
+    },
+  });
+  assert.equal(unitLabelScoped.isReady, true, "live unit-labeled reviewer for sibling unit stays scoped");
+  assert.equal(unitLabelScoped.state, "ready");
+
+  // No-writer-tip fallback on a 1-unit branch: live branch-only FAIL is reported once via live path (review-failed), not shadowed by fallback unknown
+  const noTipLiveFail = mkRev("r-notip-fail", { "vs.review-branch": "feat/r16-notip", "vs.review-tip": tip }, 5);
+  const noTip = evaluateUnitTruth({
+    pieceKey: "next:core:u-r16-notip",
+    planUnit: { id: "u-r16-notip", status: "done", branch: "feat/r16-notip", inRunningVersion: false },
+    matchedWorks: [baseWork("u-r16-notip", "feat/r16-notip", null)],
+    historyUnits: [{ unit: "u-r16-notip", builtAt: NOW - 25 * 60_000, landedAt: null, inRunningVersion: false }],
+    allMembers: [noTipLiveFail],
+    branchUnitCount: 1,
+    reviewVerdicts: {
+      "r-notip-fail": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/r16-notip", profile: "Review" },
+    },
+  });
+  assert.equal(noTip.state, "review-failed");
+  assert.equal(noTip.reviewNote, undefined, "live branch-only reviewer must not be counted twice by off-roster fallback");
 });

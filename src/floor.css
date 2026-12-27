@@ -926,6 +926,19 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   margin-bottom: 4px;
 }
 
+.floor-quiet-dismissed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.floor-quiet-dismissed .floor-ub-dismiss-notice {
+  margin-bottom: 0;
+  padding: 2px 8px;
+}
+
 .floor-undo-bar {
   display: flex;
   align-items: center;

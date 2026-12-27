@@ -261,6 +261,14 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
   return out;
 }
 
+function sameReviewVerdict(a: SchedulerReviewVerdict, b: SchedulerReviewVerdict): boolean {
+  return a.line === b.line
+    && a.at === b.at
+    && a.doneAt === b.doneAt
+    && a.branch === b.branch
+    && a.profile === b.profile;
+}
+
 export function mergeReviewVerdicts(
   prev: Record<string, SchedulerReviewVerdict> | undefined,
   incoming: Record<string, SchedulerReviewVerdict> | undefined,
@@ -272,7 +280,14 @@ export function mergeReviewVerdicts(
   let next: Record<string, SchedulerReviewVerdict> | null = null;
   for (const [id, rec] of entries) {
     const existing = Object.hasOwn(base, id) ? base[id] : undefined;
-    if (!existing || reviewVerdictDoneAt(rec) >= reviewVerdictDoneAt(existing)) {
+    if (!existing) {
+      if (!next) next = { ...base };
+      next[id] = rec;
+      continue;
+    }
+    const inDone = reviewVerdictDoneAt(rec);
+    const exDone = reviewVerdictDoneAt(existing);
+    if (inDone > exDone || (inDone === exDone && !sameReviewVerdict(existing, rec))) {
       if (!next) next = { ...base };
       next[id] = rec;
     }
@@ -289,6 +304,9 @@ export function maxReviewVerdictAt(verdicts: Record<string, SchedulerReviewVerdi
   return max;
 }
 
+/** Look back past the newest `at` so late-appended verdicts stamped earlier (e.g. a sweep) still reach warm tabs. */
+export const VERDICTS_LOOKBACK_MS = 10 * 60_000;
+
 /** Build the /scheduler/status URL; never sends verdictsSince without a scoped project. */
 export function timelineSchedulerQuery(opts: {
   projectId: string;
@@ -300,7 +318,12 @@ export function timelineSchedulerQuery(opts: {
   const sendVerdicts = opts.includeVerdicts && sendProject;
   const qs = new URLSearchParams();
   if (sendProject) qs.set("project", opts.projectId);
-  if (sendVerdicts) qs.set("verdictsSince", String(opts.verdictsSince ?? 0));
+  if (sendVerdicts) {
+    const raw = typeof opts.verdictsSince === "number" && Number.isFinite(opts.verdictsSince) && opts.verdictsSince > 0
+      ? opts.verdictsSince
+      : 0;
+    qs.set("verdictsSince", String(raw > 0 ? Math.max(0, raw - VERDICTS_LOOKBACK_MS) : 0));
+  }
   const query = qs.toString();
   return { query, url: query ? `${SCHEDULER_STATUS_PATH}?${query}` : SCHEDULER_STATUS_PATH, sendVerdicts };
 }

@@ -599,16 +599,17 @@ function memberBranchOf(m: Member): string {
   return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
 }
 
-type OffRosterVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number };
+type BranchVerdictRecord = { id: string; verdict: "pass" | "fail"; tip: string; at: number };
 
-function indexOffRosterVerdictsByBranch(
+function indexBranchVerdictsByBranch(
   reviewVerdicts: SchedulerStatus["reviewVerdicts"] | undefined,
-  rosterAgentIds: { has(id: string): boolean },
-): Map<string, OffRosterVerdictRecord[]> {
-  const byBranch = new Map<string, OffRosterVerdictRecord[]>();
+  unitLabeledReviewerIds: { has(id: string): boolean },
+): Map<string, BranchVerdictRecord[]> {
+  const byBranch = new Map<string, BranchVerdictRecord[]>();
   if (!reviewVerdicts) return byBranch;
   for (const [id, rec] of Object.entries(reviewVerdicts)) {
-    if (!rec || rosterAgentIds.has(id)) continue;
+    // Only skip live reviewers carrying a unit label (the unit path judges those); branch-only reviewers act identically before and after archiving.
+    if (!rec || unitLabeledReviewerIds.has(id)) continue;
     const br = low(rec.branch);
     const prof = clean(rec.profile);
     if (!br || !prof || !isReviewerAgent({ profile: prof })) continue;
@@ -1143,7 +1144,7 @@ export type UnitTruthInput = {
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"];
-  offRosterVerdictsByBranch?: ReadonlyMap<string, readonly OffRosterVerdictRecord[]>;
+  branchVerdictsByBranch?: ReadonlyMap<string, readonly BranchVerdictRecord[]>;
 };
 
 export function extractUnitKey(pieceKey: string): string {
@@ -1180,7 +1181,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts, offRosterVerdictsByBranch } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts, branchVerdictsByBranch } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1246,10 +1247,15 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
   // Canonical verdict parser (evaluateVerdictGate) rejects mismatched or missing commit SHAs.
   // H1: newest review for the same unit, branch, and tip always decides; a truncated or unknown
   // review is recorded as "unknown" so it never falls back to an older PASS.
-  const getOffRosterForBranch = (br: string): readonly OffRosterVerdictRecord[] => {
+  const getBranchVerdictsForBranch = (br: string): readonly BranchVerdictRecord[] => {
     if (!br || !reviewVerdicts) return [];
-    if (offRosterVerdictsByBranch) return offRosterVerdictsByBranch.get(br) ?? [];
-    return indexOffRosterVerdictsByBranch(reviewVerdicts, new Set(allMembers.map(m => m.agent.id))).get(br) ?? [];
+    if (branchVerdictsByBranch) return branchVerdictsByBranch.get(br) ?? [];
+    const unitLabeledReviewerIds = new Set(
+      allMembers
+        .filter(m => isReviewerMember(m) && Boolean(low(((m.agent.labels ?? {}) as Record<string, string>).unit)))
+        .map(m => m.agent.id),
+    );
+    return indexBranchVerdictsByBranch(reviewVerdicts, unitLabeledReviewerIds).get(br) ?? [];
   };
   const verdicts: { verdict: "pass" | "fail" | "unknown"; at: number; note?: string }[] = [];
   let hasSharedBranchFail = false;
@@ -1286,7 +1292,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
       else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
     }
-    for (const rec of getOffRosterForBranch(unitBranch)) {
+    for (const rec of getBranchVerdictsForBranch(unitBranch)) {
       if (!tipsMatch(rec.tip, writerTip)) continue;
       if (branchUnitCount === 1) {
         verdicts.push({ verdict: rec.verdict, at: rec.at });
@@ -1312,6 +1318,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
     }
     if (unitBranch && branchUnitCount === 1) {
       const brReviewers = reviewersByBranchNoUnit ? (reviewersByBranchNoUnit.get(unitBranch) ?? []) : allMembers;
+      const evaluatedNoUnitIds = new Set<string>();
       for (const m of brReviewers) {
         if (!reviewersByBranchNoUnit && !isReviewerMember(m)) continue;
         const labels = (m.agent.labels ?? {}) as Record<string, string>;
@@ -1319,6 +1326,7 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         const lblRevBr = low(labels["vs.review-branch"]), lblBr = low(labels.branch);
         const candBranch = lblRevBr || lblBr;
         if (!candBranch || candBranch !== unitBranch || (lblRevBr && lblBr && lblRevBr !== lblBr)) continue;
+        evaluatedNoUnitIds.add(m.agent.id);
         const stampTip = low(labels["vs.review-tip"]);
         if (!stampTip) continue;
         const reviewStartAt = parseMsOrNull(m.agent.createdAt);
@@ -1329,9 +1337,9 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         if (v) verdicts.push({ verdict: v.verdict, at: v.at ?? attemptAt });
         else verdicts.push({ verdict: "unknown", at: attemptAt, note: "Latest review verdict is unknown — still in review" });
       }
-      const offRecs = getOffRosterForBranch(unitBranch);
+      const offRecs = getBranchVerdictsForBranch(unitBranch).filter(rec => !evaluatedNoUnitIds.has(rec.id));
       if (offRecs.length > 0) {
-        let newest: OffRosterVerdictRecord | null = null;
+        let newest: BranchVerdictRecord | null = null;
         for (const rec of offRecs) {
           if (!newest || rec.at > newest.at || (rec.at === newest.at && rec.verdict === "fail" && newest.verdict !== "fail")) {
             newest = rec;
@@ -1897,11 +1905,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (!list) { list = []; map.set(key, list); }
     list.push(m);
   };
+  const unitLabeledReviewerIds = new Set<string>();
   for (const m of allMembers) {
     const labels = (m.agent.labels ?? {}) as Record<string, string>;
     if (isReviewerMember(m)) {
       const u = low(labels.unit);
       if (u) {
+        unitLabeledReviewerIds.add(m.agent.id);
         pushMember(reviewersByUnit, u, m);
       } else {
         const br = low(labels["vs.review-branch"]) || low(labels.branch);
@@ -1912,7 +1922,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       if (br) pushMember(buildersByBranch, br, m);
     }
   }
-  const offRosterVerdictsByBranch = indexOffRosterVerdictsByBranch(status?.reviewVerdicts, agentsById);
+  const branchVerdictsByBranch = indexBranchVerdictsByBranch(status?.reviewVerdicts, unitLabeledReviewerIds);
   const worksById = new Map<string, SchedulerWork>();
   for (const w of status?.work ?? []) {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
@@ -2161,7 +2171,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
       reviewVerdicts: status?.reviewVerdicts,
-      offRosterVerdictsByBranch,
+      branchVerdictsByBranch,
     });
   };
 
@@ -3231,7 +3241,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
         reviewVerdicts: status?.reviewVerdicts,
-        offRosterVerdictsByBranch,
+        branchVerdictsByBranch,
       });
     });
   };

@@ -1997,19 +1997,44 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists acro
     assert.doesNotMatch(inspText, /Usage on hold/);
     await insp.getByTestId("floor-inspector-close").click();
 
-    // Dismiss via keyboard on the row's Dismiss button; focus moves to a remaining unblock row.
+    // Dismiss via keyboard on the row's Dismiss button with rAF held: focus must move in the commit layout effect, never sitting on BODY.
     const dismissBtn = stoppedRow.getByRole("button", { name: /Dismiss/i });
     await dismissBtn.focus();
+    await page.evaluate(() => {
+      window.__origRAF = window.requestAnimationFrame;
+      window.__heldRAFs = [];
+      window.requestAnimationFrame = (cb) => {
+        window.__heldRAFs.push(cb);
+        return window.__heldRAFs.length;
+      };
+    });
     await page.keyboard.press("Enter");
+    await page.waitForFunction(
+      () => !Array.from(document.querySelectorAll('.floor-unblock-row[data-testid^="floor-ub-"]')).some(el => (el.textContent || "").includes("Feature-based Timeline")),
+      null,
+      { timeout: 5_000, polling: 20 },
+    );
+    const focusInfo = await page.evaluate(() => {
+      const el = document.activeElement;
+      const info = {
+        tag: el?.tagName ?? "",
+        testId: el?.getAttribute("data-testid") ?? "",
+        inRow: Boolean(el?.closest(".floor-unblock-row")),
+        isRestore: el?.getAttribute("data-testid") === "floor-unblock-restore",
+      };
+      if (window.__origRAF) {
+        window.requestAnimationFrame = window.__origRAF;
+        const cbs = window.__heldRAFs ?? [];
+        window.__heldRAFs = [];
+        for (const cb of cbs) cb(performance.now());
+      }
+      return info;
+    });
+    assert.equal(focusInfo.inRow || focusInfo.isRestore, true, `focus must land on a real control right after Dismiss commit (got ${JSON.stringify(focusInfo)})`);
+    assert.notEqual(focusInfo.tag, "BODY", "focus must never sit on BODY after Dismiss");
     await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 5_000 });
     assert.match(((await page.getByTestId("floor-unblock-restore").textContent()) ?? "").trim(), /^1 dismissed · Show$/);
     assert.equal(await stoppedRow.count(), 0, "dismissed row must leave Unblock first");
-
-    const focusedAfterDismiss = await page.evaluate(() => {
-      const el = document.activeElement;
-      return Boolean(el && (el.closest(".floor-unblock-row") || el.getAttribute("data-testid") === "floor-unblock-restore"));
-    });
-    assert.equal(focusedAfterDismiss, true, "focus must move to the next row or restore control after Dismiss");
 
     // Persist across reload.
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -2471,6 +2496,126 @@ test("round 14 M3: Undo brings back only what the latest Dismiss hid, not an ear
     const afterUndoText = await row.innerText();
     assert.match(afterUndoText, /Fixture mismatch/i, `Undo must restore Fixture mismatch, got: ${afterUndoText}`);
     assert.doesNotMatch(afterUndoText, /TypeScript compiler error/i, `Undo must not restore earlier compiler error, got: ${afterUndoText}`);
+    await context.close();
+  });
+});
+
+test("round 16 M4 & L1: dismissing sole stopped row on quiet day keeps Restore at once, after 12s, and after reload with focus on Restore", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.now();
+    const min = (m) => new Date(now - m * 60_000).toISOString();
+    const fx = {
+      agents: [
+        { id: "r16-overlord", provider: "gemini", title: "Overlord", status: "idle", cwd: `/workspace/${P}`, labels: { team: P, lane: "hub", role: "lead" } },
+        { id: "r16-stopped", provider: "claude", title: "Worker", status: "idle", cwd: `/home/u/.vibesquad/worktrees/${P}/r16-q`, updatedAt: min(12), labels: { team: P, lane: "dock", role: "worker", profile: "implement", job: "Solo Quiet Stop" } },
+      ],
+      runnerUp: true,
+      schedulerFail: false,
+      limits: { providers: [] },
+      promisesPayload: { promises: [] },
+      status: {
+        projects: { [P]: { project: P } },
+        work: [{
+          workId: "r16-solo-stop",
+          project: P,
+          lane: "dock",
+          state: "parked",
+          nextAction: "Solo Quiet Stop",
+          blockReason: "PROMISE_UNAUTHORIZED · waiting for approval",
+          checkpoints: [{ ts: min(10), summary: "wave unit needs-owner PROMISE_UNAUTHORIZED" }],
+          dispatch: {
+            status: "needs-owner",
+            reason: "PROMISE_UNAUTHORIZED · waiting for approval",
+            attempts: [{ id: "att-r16-1", agentId: "r16-stopped", ts: min(15), outcome: "failed" }],
+          },
+        }],
+        promises: [],
+        laneNext: {
+          [`${P}/dock`]: [
+            { id: "r16-next-1", status: "todo", goal: "Next Harbor Sign", feature: "Harbor Signs" },
+          ],
+        },
+        laneBlocked: {},
+        history: { generatedAt: now, runningVersionState: "checked", units: [] },
+      },
+    };
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, `localStorage.setItem("vs.theme", "dark"); localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`),
+      routeHandlers: routeListOnly(makeRoutes(fx)),
+      url,
+    });
+
+    const stoppedRow = page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Solo Quiet Stop" });
+    await stoppedRow.waitFor({ state: "visible", timeout: 20_000 });
+    const dismissBtn = stoppedRow.getByRole("button", { name: /Dismiss/i });
+    await dismissBtn.focus();
+    await page.evaluate(() => {
+      window.__origRAF = window.requestAnimationFrame;
+      window.__heldRAFs = [];
+      window.requestAnimationFrame = (cb) => {
+        window.__heldRAFs.push(cb);
+        return window.__heldRAFs.length;
+      };
+    });
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(
+      () => document.querySelector(".floor-win")?.getAttribute("data-quiet") === "true",
+      null,
+      { timeout: 5_000, polling: 20 },
+    );
+
+    const immediate = await page.evaluate(() => {
+      const restoreEls = document.querySelectorAll('[data-testid="floor-unblock-restore"]');
+      const active = document.activeElement;
+      const work = document.querySelector(".floor-work");
+      const out = {
+        restoreCount: restoreEls.length,
+        restoreText: restoreEls[0]?.textContent?.trim() ?? "",
+        activeTestId: active?.getAttribute("data-testid") ?? "",
+        activeTag: active?.tagName ?? "",
+        workScrolls: work ? work.scrollHeight > work.clientHeight + 1 : false,
+      };
+      if (window.__origRAF) {
+        window.requestAnimationFrame = window.__origRAF;
+        const cbs = window.__heldRAFs ?? [];
+        window.__heldRAFs = [];
+        for (const cb of cbs) cb(performance.now());
+      }
+      return out;
+    });
+    assert.equal(immediate.restoreCount, 1, "quiet layout must render Restore exactly once");
+    assert.equal(immediate.restoreText, "1 dismissed · Show");
+    assert.equal(immediate.activeTestId, "floor-unblock-restore", `focus must land immediately on Restore (got ${JSON.stringify(immediate)})`);
+    assert.equal(immediate.workScrolls, false, "quiet Restore bar must not push work area into scrolling at 1440x900");
+    await maybeShot(page, "r16-m4-quiet-restore-1440x900.png");
+
+    // Check 1920x1080 as well
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    const scroll1920 = await page.evaluate(() => {
+      const work = document.querySelector(".floor-work");
+      return work ? work.scrollHeight > work.clientHeight + 1 : false;
+    });
+    assert.equal(scroll1920, false, "quiet Restore bar must not push work area into scrolling at 1920x1080");
+    await maybeShot(page, "r16-m4-quiet-restore-1920x1080.png");
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Wait for the real 12-second Undo timer to expire; Restore must still be visible.
+    await page.getByTestId("floor-undo-bar").waitFor({ state: "hidden", timeout: 16_000 });
+    assert.equal(await page.getByTestId("floor-unblock-restore").count(), 1, "Restore must stay visible after 12s Undo expires");
+    assert.equal(await page.getByTestId("floor-unblock-restore").isVisible(), true);
+
+    // Reload: row stays hidden, Restore stays visible.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 20_000 });
+    assert.equal(await page.getByTestId("floor-unblock-restore").count(), 1);
+    assert.equal(await stoppedRow.count(), 0, "dismissed row must stay hidden across reload");
+
+    // Restore brings the row back.
+    await page.getByTestId("floor-unblock-restore").click();
+    await stoppedRow.waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await page.getByTestId("floor-unblock-restore").count(), 0);
     await context.close();
   });
 });

@@ -524,6 +524,7 @@ export function FloorView({
   const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
   const [lastDismissed, setLastDismissed] = useState<{ dismissIds: string[]; ubKey: string; title: string; scrollTop: number } | null>(null);
   const undoTimerRef = useRef<number | null>(null);
+  const pendingDismissFocusRef = useRef<{ rowIdx: number } | null>(null);
 
   useEffect(() => subscribeAttentionLocal(() => setDismissTick(t => t + 1)), []);
   useEffect(() => () => {
@@ -733,6 +734,27 @@ export function FloorView({
     setFeedOpen(o => !o);
   };
 
+  useLayoutEffect(() => {
+    const pending = pendingDismissFocusRef.current;
+    if (!pending) return;
+    pendingDismissFocusRef.current = null;
+    const root = sectionRef.current;
+    if (!root?.isConnected) return;
+    const rows = root.querySelectorAll<HTMLElement>('.floor-unblock-row[data-testid^="floor-ub-"]');
+    if (rows.length > 0) {
+      const nextRow = rows[Math.min(Math.max(0, pending.rowIdx), rows.length - 1)];
+      const target = nextRow?.querySelector<HTMLElement>("button:not(:disabled)") ?? (nextRow?.getAttribute("tabindex") === "0" ? nextRow : null);
+      target?.focus();
+      return;
+    }
+    const restoreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-restore"]');
+    if (restoreBtn) {
+      restoreBtn.focus();
+      return;
+    }
+    root.focus();
+  }, [dismissTick]);
+
   const handleDismissUnblock = (
     dismissEntries: readonly { id: string; signature: string }[],
     ubKey: string,
@@ -753,30 +775,9 @@ export function FloorView({
       undoTimerRef.current = null;
       setLastDismissed(null);
     }, 12_000) : null;
+    pendingDismissFocusRef.current = { rowIdx };
     setDismissTick(t => t + 1);
     if (fromDrawer) setSelectedKey(null);
-    const focusAfter = () => {
-      const root = sectionRef.current;
-      if (!root?.isConnected) return;
-      const rows = root.querySelectorAll<HTMLElement>('.floor-unblock-row[data-testid^="floor-ub-"]');
-      if (rows.length > 0) {
-        const nextRow = rows[Math.min(Math.max(0, rowIdx), rows.length - 1)];
-        const target = nextRow?.querySelector<HTMLElement>("button:not(:disabled)") ?? (nextRow?.getAttribute("tabindex") === "0" ? nextRow : null);
-        target?.focus();
-        return;
-      }
-      const restoreBtn = root.querySelector<HTMLElement>('[data-testid="floor-unblock-restore"]');
-      if (restoreBtn) {
-        restoreBtn.focus();
-        return;
-      }
-      root.focus();
-    };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => window.requestAnimationFrame(focusAfter));
-    } else {
-      focusAfter();
-    }
   };
 
   const handleUndoDismiss = () => {
@@ -1369,40 +1370,51 @@ export function FloorView({
         )}
 
         {/* Zone B: Work area */}
-        {!model.isEmpty && (
-          <div
-            ref={workScrollRef}
-            onScroll={updateBelowCue}
-            className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}${isStackedWork && showBelowCue ? " has-below-cue" : ""}`}
-          >
-            {!model.isQuiet ? (
-              <>
-                <div ref={leftColRef} className="floor-work-col is-left">
-                  {/* Unblock first — takes zero space when empty */}
-                  {(showUnblock || model.dismissedUnblock.length > 0 || sessionOnlyDismissNotice) && (
-                    <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
-                      <div className="floor-sec-head">
-                        <span className={`floor-sec-label${showUnblock ? " is-alert" : ""}`}>Unblock first</span>
-                        <span className="floor-sec-meta">
-                          {showUnblock && `${model.unblock.length} open`}
-                          {showUnblock && model.dismissedUnblock.length > 0 && " · "}
-                          {model.dismissedUnblock.length > 0 && (
-                            <button
-                              type="button"
-                              className="floor-ub-restore"
-                              data-testid="floor-unblock-restore"
-                              onClick={handleRestoreDismissed}
-                            >
-                              {`${model.dismissedUnblock.length} dismissed · Show`}
-                            </button>
-                          )}
-                        </span>
-                      </div>
-                      {sessionOnlyDismissNotice && (
-                        <div className="floor-ub-dismiss-notice" role="status" data-testid="floor-dismiss-session-notice">
-                          {SESSION_ONLY_DISMISS_NOTICE}
-                        </div>
-                      )}
+        {(() => {
+          const restoreDismissedBtn = model.dismissedUnblock.length > 0 ? (
+            <button
+              type="button"
+              className="floor-ub-restore"
+              data-testid="floor-unblock-restore"
+              onClick={handleRestoreDismissed}
+            >
+              {`${model.dismissedUnblock.length} dismissed · Show`}
+            </button>
+          ) : null;
+          const sessionDismissNoticeEl = sessionOnlyDismissNotice ? (
+            <div className="floor-ub-dismiss-notice" role="status" data-testid="floor-dismiss-session-notice">
+              {SESSION_ONLY_DISMISS_NOTICE}
+            </div>
+          ) : null;
+          return (
+            <>
+              {(model.isEmpty || model.isQuiet) && (restoreDismissedBtn || sessionDismissNoticeEl) && (
+                <div className="floor-quiet-dismissed" data-testid="floor-unblock-quiet-bar">
+                  {restoreDismissedBtn}
+                  {sessionDismissNoticeEl}
+                </div>
+              )}
+              {!model.isEmpty && (
+                <div
+                  ref={workScrollRef}
+                  onScroll={updateBelowCue}
+                  className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}${isStackedWork && showBelowCue ? " has-below-cue" : ""}`}
+                >
+                  {!model.isQuiet ? (
+                    <>
+                      <div ref={leftColRef} className="floor-work-col is-left">
+                        {/* Unblock first — takes zero space when empty */}
+                        {(showUnblock || restoreDismissedBtn || sessionDismissNoticeEl) && (
+                          <section ref={unblockSecRef} className="floor-unblock" aria-label="Unblock first" data-testid="floor-unblock">
+                            <div className="floor-sec-head">
+                              <span className={`floor-sec-label${showUnblock ? " is-alert" : ""}`}>Unblock first</span>
+                              <span className="floor-sec-meta">
+                                {showUnblock && `${model.unblock.length} open`}
+                                {showUnblock && restoreDismissedBtn && " · "}
+                                {restoreDismissedBtn}
+                              </span>
+                            </div>
+                            {sessionDismissNoticeEl}
                       {showUnblock && (
                       <div className="floor-unblock-box">
                         {visibleUnblock.map((ub, ubIdx) => {
@@ -2052,7 +2064,10 @@ export function FloorView({
               </>
             )}
           </div>
-        )}
+              )}
+            </>
+          );
+        })()}
 
         {!model.isEmpty && isStackedWork && showBelowCue && (
           <button
