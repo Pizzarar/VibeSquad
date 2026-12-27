@@ -2028,7 +2028,7 @@ test("Solid665 M1: unknown wrapper options inspect git, mktemp, and cp args befo
     "timeout --verb 1 git $(echo status)",
     'timeout --verb 1 git worktree "$ACT"',
     "timeout --verb 1 git --unknown-flag status",
-    'timeout --verb 1 git --git-dir "$DIR" status',
+    'timeout --verb 1 git --git-dir $DIR status',
     "timeout --verb 1 git >/dev/null clone https://example.com/repo dest",
     "timeout --verb 1 mktemp -d",
     "timeout --verb 1 mktemp --directory",
@@ -2041,5 +2041,77 @@ test("Solid665 M1: unknown wrapper options inspect git, mktemp, and cp args befo
     const refusal = checkMktemp(cmd) ?? "";
     assert.match(refusal, /could not be checked safely/, `Solid665 M1 refuse: ${cmd}`);
     assert.doesNotMatch(refusal, /exceeded the state limit/, `Solid665 M1 must not report state limit: ${cmd}`);
+  }
+});
+
+test("Solid668 M1: quoted git global option values and read-only submodule subcommands are allowed", () => {
+  const sHome = join(root, "h668-m1");
+  const vsDir = join(sHome, ".vibesquad");
+  const safeTmp = join(root, "safe-668-m1");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(safeTmp, { recursive: true });
+  const hEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-668-m1", VS_ROLE: "worker" };
+  const checkMktemp = (cmd, cwd = repo) => mktempStateRefusal(cmd, { cwd, env: hEnv });
+  const checkHook = (cmd, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command: cmd } }, { env: hEnv });
+
+  // Allowed: quoted non-config git global option values and read-only submodule actions.
+  for (const cmd of [
+    'timeout --verb 1 git -C "$PWD" rev-parse --show-toplevel',
+    'timeout --verb 1 git -C"$PWD" rev-parse --show-toplevel',
+    'timeout --verb 1 git -pC "$PWD" status',
+    'timeout --verb 1 git -pC"$PWD" status',
+    'timeout --verb 1 git --git-dir "$DIR" status',
+    'timeout --verb 1 git --git-dir="$DIR" status',
+    'timeout --verb 1 git "--git-dir=$DIR" status',
+    'timeout --verb 1 git --work-tree="$WT" --git-dir="$DIR" diff',
+    'timeout --verb 1 git --namespace="$NS" log -n 1',
+    'timeout --verb 1 git submodule status',
+    'timeout --verb 1 git submodule summary',
+    'timeout --verb 1 git submodule --quiet status',
+    'timeout --verb 1 git submodule -q status',
+    'timeout --verb 1 git submodule --cached status',
+    'timeout --verb 1 git submodule',
+    'timeout --verb 1 git submodule --quiet',
+    'timeout --verb 1 git submodule -h',
+    'timeout --verb 1 git submodule --help',
+  ]) {
+    assert.equal(checkMktemp(cmd), null, `Solid668 M1 mktemp allow: ${cmd}`);
+    assert.equal(checkHook(cmd), null, `Solid668 M1 hook allow: ${cmd}`);
+  }
+
+  // Refused (fail-closed): unsafe option value expansions, config-injecting expansions,
+  // and mutating/arbitrary-exec/unknown submodule actions.
+  for (const cmd of [
+    'timeout --verb 1 git -C $PWD rev-parse --show-toplevel',
+    'timeout --verb 1 git -C "$PWD" clone https://example.com/r dest',
+    'timeout --verb 1 git -C "$PWD" worktree add /tmp/wt',
+    'timeout --verb 1 git -C "$PWD" submodule add https://example.com/r sub',
+    'timeout --verb 1 git -C "$(echo /tmp)" rev-parse --show-toplevel',
+    'timeout --verb 1 git -C "`echo /tmp`" rev-parse --show-toplevel',
+    'timeout --verb 1 git -C "${PWD:-$(echo /tmp)}" status',
+    'timeout --verb 1 git -C "$((1+1))" status',
+    'timeout --verb 1 git -C {a,b} status',
+    'timeout --verb 1 git -C * status',
+    'timeout --verb 1 git --git-dir=$DIR status',
+    'timeout --verb 1 git --git-dir="$(echo /tmp)" status',
+    'timeout --verb 1 git --exec-path="$DIR" status',
+    'timeout --verb 1 git -c "$CFG" status',
+    'timeout --verb 1 git -c"$CFG" status',
+    'timeout --verb 1 git --config-env "$CFG" status',
+    'timeout --verb 1 git --config-env="$CFG" status',
+    'timeout --verb 1 git "$OPT=$DIR" status',
+    'timeout --verb 1 git submodule add https://example.com/r sub',
+    'timeout --verb 1 git submodule init',
+    'timeout --verb 1 git submodule update --init',
+    "timeout --verb 1 git submodule foreach 'mktemp -d'",
+    'timeout --verb 1 git submodule sync',
+    'timeout --verb 1 git submodule deinit sub',
+    'timeout --verb 1 git submodule --unknown status',
+    'timeout --verb 1 git submodule "$ACT"',
+    'timeout --verb 1 git submodule -- status',
+  ]) {
+    const refusal = checkMktemp(cmd) ?? "";
+    assert.match(refusal, /could not be checked safely/, `Solid668 M1 refuse: ${cmd}`);
+    assert.doesNotMatch(refusal, /exceeded the state limit/, `Solid668 M1 must not report state limit: ${cmd}`);
   }
 });

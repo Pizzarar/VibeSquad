@@ -755,14 +755,37 @@ function splitRawSegments(src, { powershell = false } = {}) {
 
 const BENIGN_DEPTH_CMDS = new Set(['echo', 'true', 'false', 'printf', ':']);
 const DIR_CREATING_CMDS = new Set(['mktemp', 'mkdir', 'md', 'git', 'cp', 'copy-item', 'new-item']);
-const GIT_DIR_CREATING_SUBCMDS = new Set(['clone', 'init', 'submodule']);
+const GIT_DIR_CREATING_SUBCMDS = new Set(['clone', 'init']);
 const GIT_WORKTREE_SAFE_ACTIONS = new Set(['list', 'lock', 'unlock', 'prune', 'repair', 'remove']);
+const GIT_SUBMODULE_SAFE_ACTIONS = new Set(['status', 'summary']);
+const GIT_SUBMODULE_SAFE_FLAGS = new Set(['--quiet', '-q', '--cached']);
 const GIT_GLOBAL_VAL_OPTS_SHORT = new Set(['C', 'c']);
+const GIT_GLOBAL_CONFIG_VAL_OPTS_SHORT = new Set(['c']);
 const GIT_GLOBAL_EXIT_OPTS_SHORT = new Set(['v', 'h']);
 const GIT_GLOBAL_NOVAL_OPTS_SHORT = new Set(['p', 'P', 'v', 'h']);
 const GIT_GLOBAL_VAL_OPTS_LONG = new Set([
   'git-dir', 'work-tree', 'namespace', 'super-prefix', 'config-env', 'attr-source', 'list-cmds',
 ]);
+const GIT_GLOBAL_CONFIG_VAL_OPTS_LONG = new Set(['config-env']);
+function hasUnquotedBrace(raw) {
+  const s = String(raw ?? '');
+  let q = '';
+  let unq = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q === "'") { if (c === "'") q = ''; unq += '\0'; continue; }
+    if (q === '"') {
+      if (c === '\\' && i + 1 < s.length && '$`"\\\n'.includes(s[i + 1])) { i++; unq += '\0'; continue; }
+      if (c === '"') q = '';
+      unq += '\0';
+      continue;
+    }
+    if (c === '\\' && i + 1 < s.length) { i++; unq += '\0'; continue; }
+    if (c === "'" || c === '"') { q = c; unq += '\0'; continue; }
+    unq += c;
+  }
+  return /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(unq);
+}
 const GIT_GLOBAL_EXIT_OPTS_LONG = new Set([
   'version', 'help', 'html-path', 'man-path', 'info-path',
 ]);
@@ -804,6 +827,8 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
     return nr.done ? rawWords.length : nr.k + 1;
   };
   const tokenHasExp = (raw, t) => rawWordHasExpansion(raw, { powershell }) || Boolean(t.dynamic || t.arith || t.paramOp || t.subs?.length);
+  const isSafeOptVal = (raw, t) => !t.arith && !t.paramOp && !t.subs?.length && !t.glob
+    && !hasUnquotedExpansion(raw, { powershell }) && (powershell || !hasUnquotedBrace(raw));
   const gitArgsCanCreateDirs = (from) => {
     let k = from;
     while (true) {
@@ -811,8 +836,36 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
       if (nr.bad) return true;
       if (nr.done) return false;
       const { k: cur, raw, first } = nr;
-      if (tokenHasExp(raw, first)) return true;
       const ft = first.text;
+      if (tokenHasExp(raw, first)) {
+        // Allow quoted safe expansion in attached non-config global option values
+        // (e.g. --git-dir="$DIR", "--git-dir=$DIR", -C"$PWD", -pC"$PWD") when the flag prefix is literal.
+        if (ft.startsWith('--')) {
+          const eq = ft.indexOf('=');
+          const flagName = eq >= 0 ? ft.slice(2, eq) : '';
+          const literalPrefix = flagName
+            && (raw.startsWith(`--${flagName}=`) || raw.startsWith(`"--${flagName}=`));
+          if (literalPrefix && GIT_GLOBAL_VAL_OPTS_LONG.has(flagName)
+            && !GIT_GLOBAL_CONFIG_VAL_OPTS_LONG.has(flagName) && isSafeOptVal(raw, first)) {
+            k = cur + 1;
+            continue;
+          }
+        } else if (raw.startsWith('-') && raw.length > 2) {
+          let handled = false;
+          for (let j = 1; j < raw.length; j++) {
+            const ch = raw[j];
+            if (GIT_GLOBAL_EXIT_OPTS_SHORT.has(ch)) break;
+            if (GIT_GLOBAL_NOVAL_OPTS_SHORT.has(ch)) continue;
+            if (GIT_GLOBAL_VAL_OPTS_SHORT.has(ch) && !GIT_GLOBAL_CONFIG_VAL_OPTS_SHORT.has(ch)
+              && j + 1 < raw.length && isSafeOptVal(raw.slice(j + 1), first)) {
+              handled = true;
+            }
+            break;
+          }
+          if (handled) { k = cur + 1; continue; }
+        }
+        return true;
+      }
       if (ft.startsWith('-') && ft !== '-') {
         if (ft === '--') return true;
         if (ft.startsWith('--')) {
@@ -830,7 +883,10 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
             const val = nextNonRedir(cur + 1);
             if (val.bad) return true;
             if (val.done) return false;
-            if (tokenHasExp(val.raw, val.first)) return true;
+            const valBad = GIT_GLOBAL_CONFIG_VAL_OPTS_LONG.has(flagName)
+              ? tokenHasExp(val.raw, val.first)
+              : !isSafeOptVal(val.raw, val.first);
+            if (valBad) return true;
             k = val.k + 1;
             continue;
           }
@@ -846,7 +902,10 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
               const val = nextNonRedir(cur + 1);
               if (val.bad) return true;
               if (val.done) return false;
-              if (tokenHasExp(val.raw, val.first)) return true;
+              const valBad = GIT_GLOBAL_CONFIG_VAL_OPTS_SHORT.has(ch)
+                ? tokenHasExp(val.raw, val.first)
+                : !isSafeOptVal(val.raw, val.first);
+              if (valBad) return true;
               nextK = val.k + 1;
             }
             break;
@@ -864,6 +923,22 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
         if (tokenHasExp(sub.raw, sub.first)) return true;
         const action = sub.first.text;
         return action !== '-h' && action !== '--help' && !GIT_WORKTREE_SAFE_ACTIONS.has(action);
+      }
+      if (ft === 'submodule') {
+        let j = cur + 1;
+        while (j < rawWords.length) {
+          const sub = nextNonRedir(j);
+          if (sub.bad) return true;
+          if (sub.done) return false;
+          if (tokenHasExp(sub.raw, sub.first)) return true;
+          const action = sub.first.text;
+          if (GIT_SUBMODULE_SAFE_FLAGS.has(action)) {
+            j = sub.k + 1;
+            continue;
+          }
+          return action !== '-h' && action !== '--help' && !GIT_SUBMODULE_SAFE_ACTIONS.has(action);
+        }
+        return false;
       }
       return false;
     }
@@ -1014,6 +1089,9 @@ function wrapperRestCanCreateDirs(rawWords, startIdx, envObj, { wname = '', spec
     }
     if (posLeft > 0) {
       if (hasExp) return true;
+      // For `timeout`, the single positional argument must be a duration (number, hex float, or inf/infinity);
+      // if an unknown option ate the real duration, a command name like `git` cannot be a valid timeout interval.
+      if (wname === 'timeout' && !/^\s*[+-]?(?:\d|\.|inf(?:inity)?(?:[smhd]|$))/i.test(ft)) continue;
       push(k + 1, posLeft - 1, true);
       continue;
     }
