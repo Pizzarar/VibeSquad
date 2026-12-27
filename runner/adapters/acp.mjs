@@ -590,7 +590,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 configOptions = u.configOptions;
                 const nextEffort = effortOption(configOptions)?.currentValue;
                 const nextModel = configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-                if (sessionReady && (nextEffort !== prevEffort || normModel(nextModel) !== normModel(prevModel))) resetCtxState();
+                if (sessionReady) {
+                  const nextModelNorm = normModel(nextModel);
+                  if (nextModelNorm && nextModelNorm !== normModel(activeModel)) setActiveModel(nextModel);
+                  else if (nextEffort !== prevEffort || (nextModelNorm !== null && nextModelNorm !== normModel(prevModel))) resetCtxState();
+                }
                 publishEffortUpdate();
               }
               break;

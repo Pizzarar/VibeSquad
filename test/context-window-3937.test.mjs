@@ -926,3 +926,85 @@ test("Bug894 H2: Antigravity transcript fallback ignores prior turn entries afte
     else process.env.VS_AGY_HOME = prevAgyHome;
   }
 });
+
+test("Bug894 M1: ACP config_option_update model switch updates activeModel for live and final usage events", async () => {
+  let promptChild = null;
+  let promptTurn = 0;
+  const spawnImpl = () => {
+    const child = makeChild();
+    promptChild = child;
+    child.stdin.on("data", (buf) => {
+      for (const line of String(buf).split("\n").filter(Boolean)) {
+        const m = JSON.parse(line);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "acp-m1-cfg",
+              configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+            },
+          });
+        } else if (m.method === "session/prompt") {
+          promptTurn += 1;
+          if (promptTurn === 1) {
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m1-cfg", update: { sessionUpdate: "usage_update", used: 50_000, size: 1_048_576 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 45_000, outputTokens: 5_000 } } });
+          } else {
+            // Provider notifies switch from Neon to Carbon via config_option_update, then reports Carbon usage.
+            promptChild.push({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "acp-m1-cfg",
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-neon" }, { value: "gemini-4-carbon" }] }],
+                },
+              },
+            });
+            child.push({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-m1-cfg", update: { sessionUpdate: "usage_update", used: 33_000, size: 500_000 } } });
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 30_000, outputTokens: 3_000 } } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "turn 1");
+  await tick(80);
+  assert.equal(runner.status(id).usage.model, "gemini-4-neon");
+  assert.equal(runner.status(id).usage.contextTokens, 50_000);
+  assert.equal(runner.status(id).usage.contextMax, 1_048_576);
+
+  runner.send(id, "turn 2");
+  await tick(80);
+
+  const stRunner = runner.status(id);
+  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(stRunner.usage.model, "gemini-4-carbon");
+  assert.equal(stRunner.usage.contextTokens, 33_000);
+  assert.equal(stRunner.usage.contextMax, 500_000);
+  assert.equal(stRoster.usage.model, "gemini-4-carbon");
+  assert.equal(stRoster.usage.contextTokens, 33_000);
+  assert.equal(stRoster.usage.contextMax, 500_000);
+
+  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const carbonUsages = logEvents.filter((e) => e.type === "usage" && e.contextTokens === 33_000);
+  assert.equal(carbonUsages.length, 2, "live usage_update + final turn usage");
+  assert.ok(carbonUsages.every((e) => e.model === "gemini-4-carbon" && e.contextMax === 500_000));
+
+  runner.shutdown?.();
+  await tick(20);
+});
