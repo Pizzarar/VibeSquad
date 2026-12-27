@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Runner } from '../runner/runner.mjs';
+import { Runner, SERVER_PING_PREFIX } from '../runner/runner.mjs';
 import { createServer } from '../runner/server.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 
@@ -108,7 +108,7 @@ test('idea-2491 (H1): agent sends to retired lead (live or archived) redirect to
   s.childOf(lead2).finish();
   await tick();
 
-  assert.deepEqual(s.textsOf(lead1), ['boot1', 'owner hello', 'server ping']);
+  assert.deepEqual(s.textsOf(lead1), ['boot1', 'owner hello', `${SERVER_PING_PREFIX} server ping`]);
   assert.deepEqual(s.textsOf(lead2), ['boot2', 'worker report', 'after archive']);
 });
 

@@ -112,7 +112,7 @@ test("pin previews, predecessor stitch and archived list work without the Paseo 
 test("spawned agents are upserted before their tab opens; InlineEdit watch stops itself; dead helpers gone", () => {
   assert.match((src("DrawerHeader.tsx") + src("useAgentConfig.tsx")), /if \(forked\) upsertLocalAgent\(forked\);\n\s*if \(id\) openAgentInTab\(id\)/);
   assert.match((src("DrawerHeader.tsx") + src("useAgentConfig.tsx")), /if \(spawned\) upsertLocalAgent\(spawned\);\n\s*if \(newId\) openAgentInTab\(newId\)/);
-  assert.match(src("AgentDrawer.tsx"), /if \(spawned\) upsertLocalAgent\(spawned\);\n\s*if \(newId\) openAgentInTab/);
+  assert.match(src("AgentDrawer.tsx"), /if \(spawned\) upsertLocalAgent\(spawned\);\n\s*(?:setStagedSwitch\(null\);\n\s*)?if \(newId\) openAgentInTab/);
   const ie = src("InlineEdit.tsx");
   assert.match(ie, /cur\.id !== id \|\| cur\.phase === "error"\) return;/); // a dismissed / failed session ignores the watch
   assert.match(ie, /offs\.forEach\(\(f\) => f\(\)\); \/\/ nothing is coming/);

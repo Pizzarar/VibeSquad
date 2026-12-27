@@ -459,6 +459,103 @@ test("r6 H2: legacy recovery retains on 503/throw, drops on 404, saves after eac
   assert.ok(!sent.some((s) => s.text.includes("rn-live")), "live worker must not receive archived recovery notice");
 });
 
+// H3 retry safety: when createAgent succeeded and a carry send fails, retrying WITHOUT resetting state
+// must reuse the same successor, never spawn a second one, skip confirmed sends, and dedupe uncertain sends.
+test("r6 H3 retry: failed carry send reuses successor without spawning a second or duplicating messages", async (t) => {
+  const rootDir = mkTmp("r6-h3-retry-");
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  mkdirSync(join(rootDir, "docs", "brainstorm"), { recursive: true });
+  writeFileSync(join(rootDir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L" }] }] }));
+  writeFileSync(join(rootDir, "docs", "brainstorm", "l.md"), "# Brief\n", "utf8");
+  const profilesPath = join(rootDir, "profiles.json");
+  seedDefaultPack(profilesPath);
+
+  const logs = new Map();
+  const creates = [];
+  const sendCalls = [];
+  const archives = [];
+  let failSecond = true;
+  let uncertainFirst = true;
+  const makeClient = () => ({
+    async fetchAgents() { return []; },
+    async fetchAgent(id) {
+      if (!logs.has(id)) throw Object.assign(new Error("not found"), { status: 404 });
+      return { agent: { id, labels: { role: "brainstorm", team: "t", lane: "l" } } };
+    },
+    async createAgent(req) {
+      const id = `rn-bs-r-${creates.length + 1}`;
+      creates.push({ id, ...req });
+      logs.set(id, [ev(0, "input", { text: req.initialPrompt, ...(req.serverPing ? { serverPing: true } : {}) })]);
+      return { id, labels: req.labels };
+    },
+    async updateAgent() {},
+    async archiveAgent(id) { archives.push(id); },
+    async cancelAgent() {},
+    async sendAgentPrompt(id, text, opts = {}) {
+      sendCalls.push({ id, text, opts });
+      const list = logs.get(id) ?? [];
+      // Runner accepts and deduplicates by clientMsgId.
+      if (!opts.clientMsgId || !list.some((e) => e.type === "input" && e.clientMsgId === opts.clientMsgId)) {
+        list.push(ev(list.length, "input", { text, owner: opts.owner === true, ...(opts.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}) }));
+        logs.set(id, list);
+      }
+      if (uncertainFirst && text === "ask one") {
+        uncertainFirst = false;
+        throw new Error("timeout after accept");
+      }
+      if (failSecond && text === "ask two") {
+        failSecond = false;
+        throw new Error("runner busy on two");
+      }
+      return { queued: false };
+    },
+  });
+
+  const old = { id: "rn-bs-orig", provider: "claude", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm" } };
+  logs.set(old.id, [
+    ev(0, "input", { text: "/compact", serverPing: true }),
+    ev(1, "input", { text: "ask one", owner: true, ownTurn: true, clientMsgId: "retry-m1" }),
+    ev(2, "input", { text: "ask two", owner: true, ownTurn: true, clientMsgId: "retry-m2" }),
+    ev(3, "turn_done", { stopReason: "end_turn" }),
+  ]);
+
+  resetBrainstormRestartState();
+  // Attempt 1: uncertain timeout after "ask one" was already accepted on successor #1.
+  await assert.rejects(() => performBrainstormRestart(
+    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
+    rootDir,
+  ));
+  assert.equal(creates.length, 1);
+  assert.deepEqual(archives, []);
+
+  // Attempt 2 (no reset!): reuses successor #1; "ask one" retried with same clientMsgId (deduped!), "ask two" fails.
+  await assert.rejects(() => performBrainstormRestart(
+    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
+    rootDir,
+  ));
+  assert.equal(creates.length, 1, "retry 2 must reuse successor #1");
+  assert.deepEqual(archives, []);
+  const m1Calls = sendCalls.filter((s) => s.text === "ask one");
+  assert.equal(m1Calls.length, 2);
+  assert.equal(m1Calls[0].opts.clientMsgId, m1Calls[1].opts.clientMsgId, "uncertain retry must reuse same clientMsgId");
+
+  // Attempt 3 (no reset!): reuses successor #1; "ask one" is now confirmed so NOT re-sent; "ask two" succeeds; old Buddy retired.
+  const res = await performBrainstormRestart(
+    { agentId: old.id, oldAgent: { ...old }, reason: "auto-token-limit", cooldownMs: 0, baseHome: rootDir, agentClient: makeClient(), profilesPath, backstopDelayMs: 60_000, readAgentEvents: (id) => logs.get(id) ?? [] },
+    rootDir,
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.newAgentId, creates[0].id);
+  assert.equal(creates.length, 1, "retry 3 must still NOT create a second successor");
+  assert.equal(sendCalls.filter((s) => s.text === "ask one").length, 2, "confirmed ask one must NOT be sent again");
+  const m2Calls = sendCalls.filter((s) => s.text === "ask two");
+  assert.equal(m2Calls.length, 2);
+  assert.equal(m2Calls[0].opts.clientMsgId, m2Calls[1].opts.clientMsgId, "retry of ask two must reuse same clientMsgId");
+  assert.deepEqual(archives, [old.id]);
+  const ownerRows = (logs.get(res.newAgentId) ?? []).filter((e) => e.type === "input" && e.owner === true);
+  assert.deepEqual(ownerRows.map((e) => e.text), ["ask one", "ask two"], "each message appears exactly once in order");
+});
+
 // L2: retired-notice filtering applies only to server rows, never agent rows.
 test("r6 L2: isRetiredLeadNudgeRow keeps agent rows quoting retired notice openings", () => {
   const retiredText = "Wrap up: stop dispatching new blocks, let in-flight workers finish";
