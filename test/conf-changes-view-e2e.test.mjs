@@ -4408,3 +4408,99 @@ test("Conf104 M2: 503 on POST /changes/generate followed by recovery GET with no
     await ctx.close();
   }
 });
+
+test("Conf106 M2: Retry on saved final fallback with 503 and unchanged recovery GET shows error instead of clearing it, and second Retry succeeds", { timeout: 60_000 }, async () => {
+  const room = makeRoom();
+  let serverMarks = { cards: {}, questions: {} };
+  let getCount = 0;
+  let postCount = 0;
+  const savedFallback = () => ({ ...makeFallbackChanges(serverMarks), final: true });
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const method = req.method();
+      if (path === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (path === "/__vibesquad/conference/rooms" && method === "GET") {
+        const { rounds, ...rest } = room;
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}` && method === "GET") {
+        return route.fulfill({ json: { ok: true, room } });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes` && method === "GET") {
+        getCount += 1;
+        // Return the exact same saved final fallback (same generatedAt + cardsRevision).
+        return route.fulfill({
+          json: { ok: true, generating: false, changes: savedFallback() },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/generate` && method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return route.fulfill({
+            status: 503,
+            json: { ok: false, error: "Retry generator temporarily unavailable" },
+          });
+        }
+        return route.fulfill({
+          json: { ok: true, changes: { ...makeModelChanges(serverMarks), final: true } },
+        });
+      }
+      if (path === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && method === "PATCH") {
+        serverMarks = applyServerPatch(serverMarks, JSON.parse(req.postData() || "{}"));
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+
+    // Initial load shows the saved final fallback cards with no error.
+    await page.getByTestId("conf-changes-fallback").waitFor();
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    assert.equal(getCount, 1);
+    assert.equal(postCount, 0);
+
+    // Click Retry -> POST returns 503 -> recovery GET returns exact same fallback (final: true, same generatedAt).
+    await page.getByTestId("conf-changes-retry").click();
+    await page.getByTestId("conf-changes-error").waitFor();
+    assert.match(await page.getByTestId("conf-changes-error").innerText(), /Retry generator temporarily unavailable/);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "Making cards must clear after unchanged recovery GET");
+    assert.doesNotMatch(await page.getByTestId("conf-changes-view").innerText(), /Making cards/);
+    assert.ok(getCount >= 2, `expected initial GET + recovery GET, got ${getCount}`);
+    assert.equal(postCount, 1, "first Retry must only POST once");
+
+    // Retry button must remain enabled and actually re-invoke POST /changes/generate.
+    const retryBtn = page.getByTestId("conf-changes-retry");
+    assert.equal(await retryBtn.isDisabled(), false, "Retry button must be enabled");
+    await retryBtn.click();
+
+    // Fresh model cards replace fallback and clear the error banner.
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.waitFor();
+    assert.equal(await page.getByTestId("conf-changes-error").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-fallback").count(), 0);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0);
+    assert.equal(postCount, 2, "second Retry must send a fresh POST /changes/generate");
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"] [data-testid="conf-mark-keep"]')?.getAttribute("aria-pressed") === "true");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+  } finally {
+    await ctx.close();
+  }
+});

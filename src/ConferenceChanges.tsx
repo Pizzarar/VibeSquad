@@ -313,6 +313,13 @@ function enqueueRoomSave(roomId: string, fn: () => Promise<void>): Promise<void>
   return next;
 }
 
+type RecoveryBaseline = {
+  isRetry: boolean;
+  cardsRevision: string | null;
+  generatedAt: string | null;
+  source: string | null;
+};
+
 function cardsRevisionOf(state: RoomChangesState | null): string {
   if (!state) return "";
   const ids = (state.cards ?? []).map(c => c.id).join(",");
@@ -592,6 +599,22 @@ export function ConferenceChanges({
   const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const recoveryPollRef = useRef(false);
   const recoveryErrorRef = useRef<string | null>(null);
+  const recoveryBaselineRef = useRef<RecoveryBaseline | null>(null);
+  const clearRecoveryState = () => {
+    recoveryPollRef.current = false;
+    recoveryErrorRef.current = null;
+    recoveryBaselineRef.current = null;
+  };
+  const captureRecoveryBaseline = (isRetry: boolean): RecoveryBaseline => {
+    const current = changesRef.current;
+    const rev = cardsRevisionOf(current);
+    return {
+      isRetry,
+      cardsRevision: rev || null,
+      generatedAt: current?.generatedAt ?? null,
+      source: current?.source ?? null,
+    };
+  };
   const retryAbortRef = useRef<AbortController | null>(null);
   const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
@@ -836,8 +859,7 @@ export function ConferenceChanges({
     failedKeysRef.current.clear();
     failedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
-    recoveryPollRef.current = false;
-    recoveryErrorRef.current = null;
+    clearRecoveryState();
     setConflictDrafts(Array.from(roomConflictDrafts.get(activeRoomId)?.entries() ?? []));
     inFlightSavesRef.current.clear();
     setInFlightCount(0);
@@ -1164,8 +1186,7 @@ export function ConferenceChanges({
       if (pollAttempts >= POLL_MAX_ATTEMPTS) {
         if (recoveryPollRef.current) {
           const msg = recoveryErrorRef.current || "Couldn't build cards right now. Try again.";
-          recoveryPollRef.current = false;
-          recoveryErrorRef.current = null;
+          clearRecoveryState();
           setLoadError(msg);
         }
         setPollActive(false);
@@ -1186,8 +1207,7 @@ export function ConferenceChanges({
             } else if (pollRes.needsGenerate || pollRes.changes.final === false) {
               if (recoveryPollRef.current) {
                 const msg = recoveryErrorRef.current || "Couldn't build cards right now. Try again.";
-                recoveryPollRef.current = false;
-                recoveryErrorRef.current = null;
+                clearRecoveryState();
                 setPollActive(false);
                 setGenerating(false);
                 setLoadError(msg);
@@ -1196,11 +1216,11 @@ export function ConferenceChanges({
               if (pollRes.needsGenerate && pollRes.changes.final === false && !hasRunningRoundRef.current) {
                 setPollActive(false);
                 setGenerating(true);
+                const recoveryBaseline = captureRecoveryBaseline(false);
                 void conference.generateChanges(reqRoomId)
                   .then(genRes => {
                     if (!isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-                    recoveryPollRef.current = false;
-                    recoveryErrorRef.current = null;
+                    clearRecoveryState();
                     setLoadError("");
                     applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
                     markSourceLoaded(reqRoomId, reqSourceKey);
@@ -1217,12 +1237,12 @@ export function ConferenceChanges({
                     if (isRecoverableGenerateError(err)) {
                       recoveryPollRef.current = true;
                       recoveryErrorRef.current = msg;
+                      recoveryBaselineRef.current = recoveryBaseline;
                       setGenerating(true);
                       setPollActive(true);
                       return;
                     }
-                    recoveryPollRef.current = false;
-                    recoveryErrorRef.current = null;
+                    clearRecoveryState();
                     setLoadError(msg);
                     setGenerating(false);
                   });
@@ -1231,8 +1251,27 @@ export function ConferenceChanges({
                 setGenerating(false);
               }
             } else {
-              recoveryPollRef.current = false;
-              recoveryErrorRef.current = null;
+              if (recoveryPollRef.current) {
+                const baseline = recoveryBaselineRef.current;
+                const nextRev = cardsRevisionOf(pollRes.changes) || null;
+                const nextGeneratedAt = pollRes.changes.generatedAt ?? null;
+                const advanced = baseline?.isRetry
+                  ? pollRes.changes.final === true && (
+                    nextRev !== baseline.cardsRevision
+                    || nextGeneratedAt !== baseline.generatedAt
+                    || (baseline.source === "fallback" && pollRes.changes.source === "model")
+                  )
+                  : pollRes.changes.final === true && !pollRes.needsGenerate;
+                if (!advanced) {
+                  const msg = recoveryErrorRef.current || "Couldn't build cards right now. Try again.";
+                  clearRecoveryState();
+                  setPollActive(false);
+                  setGenerating(false);
+                  setLoadError(msg);
+                  return;
+                }
+              }
+              clearRecoveryState();
               setLoadError("");
               setPollActive(false);
               setGenerating(false);
@@ -1245,8 +1284,7 @@ export function ConferenceChanges({
               schedulePoll();
               return;
             }
-            recoveryPollRef.current = false;
-            recoveryErrorRef.current = null;
+            clearRecoveryState();
             setPollActive(false);
             setGenerating(false);
             setLoadError(err instanceof Error ? err.message : String(err));
@@ -1271,8 +1309,7 @@ export function ConferenceChanges({
     prevRoomIdRef.current = reqRoomId;
     prevSourceInputsKeyRef.current = sourceInputsKey;
 
-    recoveryPollRef.current = false;
-    recoveryErrorRef.current = null;
+    clearRecoveryState();
     setLoading(true);
     setLoadError("");
     setGenerating(isSourceReload);
@@ -1296,11 +1333,11 @@ export function ConferenceChanges({
           setPollActive(true);
         } else if (res.needsGenerate && !hasRunningRoundRef.current) {
           setGenerating(true);
+          const recoveryBaseline = captureRecoveryBaseline(false);
           void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-              recoveryPollRef.current = false;
-              recoveryErrorRef.current = null;
+              clearRecoveryState();
               setLoadError("");
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
               setLoadedSourceRoomId(reqRoomId);
@@ -1318,18 +1355,17 @@ export function ConferenceChanges({
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
                 recoveryErrorRef.current = msg;
+                recoveryBaselineRef.current = recoveryBaseline;
                 setGenerating(true);
                 setPollActive(true);
                 return;
               }
-              recoveryPollRef.current = false;
-              recoveryErrorRef.current = null;
+              clearRecoveryState();
               setLoadError(msg);
               setGenerating(false);
             });
         } else {
-          recoveryPollRef.current = false;
-          recoveryErrorRef.current = null;
+          clearRecoveryState();
           setGenerating(false);
         }
       })
@@ -1355,8 +1391,7 @@ export function ConferenceChanges({
     const reqRoomId = roomIdRef.current;
     const reqSourceKey = sourceInputsKeyRef.current;
     const reqEpoch = sourceEpochRef.current;
-    recoveryPollRef.current = false;
-    recoveryErrorRef.current = null;
+    clearRecoveryState();
     setLoading(true);
     setLoadError("");
     void conference.getChanges(reqRoomId, abort.signal)
@@ -1371,11 +1406,11 @@ export function ConferenceChanges({
           setPollActive(true);
         } else if (res.needsGenerate && !hasRunningRoundRef.current) {
           setGenerating(true);
+          const recoveryBaseline = captureRecoveryBaseline(false);
           void conference.generateChanges(reqRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-              recoveryPollRef.current = false;
-              recoveryErrorRef.current = null;
+              clearRecoveryState();
               setLoadError("");
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
               setLoadedSourceRoomId(reqRoomId);
@@ -1393,18 +1428,17 @@ export function ConferenceChanges({
               if (isRecoverableGenerateError(err)) {
                 recoveryPollRef.current = true;
                 recoveryErrorRef.current = msg;
+                recoveryBaselineRef.current = recoveryBaseline;
                 setGenerating(true);
                 setPollActive(true);
                 return;
               }
-              recoveryPollRef.current = false;
-              recoveryErrorRef.current = null;
+              clearRecoveryState();
               setLoadError(msg);
               setGenerating(false);
             });
         } else {
-          recoveryPollRef.current = false;
-          recoveryErrorRef.current = null;
+          clearRecoveryState();
           setPollActive(false);
           setGenerating(false);
         }
@@ -1425,15 +1459,14 @@ export function ConferenceChanges({
     const reqRoomId = roomIdRef.current;
     const reqSourceKey = sourceInputsKeyRef.current;
     const reqEpoch = sourceEpochRef.current;
-    recoveryPollRef.current = false;
-    recoveryErrorRef.current = null;
+    clearRecoveryState();
+    const recoveryBaseline = captureRecoveryBaseline(true);
     setGenerating(true);
     setLoadError("");
     void conference.generateChanges(reqRoomId, abort.signal)
       .then(res => {
         if (abort.signal.aborted || !isCurrentRequest(reqRoomId, reqSourceKey, reqEpoch)) return;
-        recoveryPollRef.current = false;
-        recoveryErrorRef.current = null;
+        clearRecoveryState();
         setLoadError("");
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
         setLoadedSourceRoomId(reqRoomId);
@@ -1451,12 +1484,12 @@ export function ConferenceChanges({
         if (isRecoverableGenerateError(err)) {
           recoveryPollRef.current = true;
           recoveryErrorRef.current = msg;
+          recoveryBaselineRef.current = recoveryBaseline;
           setGenerating(true);
           setPollActive(true);
           return;
         }
-        recoveryPollRef.current = false;
-        recoveryErrorRef.current = null;
+        clearRecoveryState();
         setLoadError(msg);
         setGenerating(false);
       });
@@ -1636,10 +1669,16 @@ export function ConferenceChanges({
             type="button"
             className={secondaryBtn}
             data-testid="conf-changes-retry"
-            disabled={loading}
-            onClick={retryLoad}
+            disabled={loading || generating}
+            onClick={() => {
+              if (!isSourceStale && !isEmptyRoom && !hasRunningRound && changes?.source === "fallback" && changes?.final === true) {
+                retryGenerate();
+              } else {
+                retryLoad();
+              }
+            }}
           >
-            {loading ? "Retrying…" : "Retry"}
+            {loading || generating ? "Retrying…" : "Retry"}
           </button>
         </div>
       )}

@@ -3728,3 +3728,118 @@ test("Conf104 M1: staging an image without pre-generating cards and starting rou
   assert.equal(genRes.changes.final, true);
   assert.equal(genRes.changes.sourceRoundId, "r-conf104-running-2");
 });
+
+test("Conf106 M1: generateChanges refuses to dispatch extractor while a round is running (direct and HTTP)", async () => {
+  let extractCalls = 0;
+  const baseHome = mkdtempSync(join(tmpdir(), "conf-changes-conf106-m1-"));
+  const file = join(baseHome, "conference-rooms.json");
+  const m1Service = createConferenceRoom({
+    baseHome,
+    capOpts: caps(),
+    teams,
+    agents: [riffBot],
+    runGuest: async ({ seat }) => ({ ok: true, text: `${seat.label} reply` }),
+    runExtractor: async () => {
+      extractCalls += 1;
+      return JSON.stringify({
+        cards: [{
+          section: "Plan",
+          title: `Conf106 extract #${extractCalls}`,
+          today: "Baseline",
+          change: `Updated change #${extractCalls}.`,
+          modelsFor: [seatA.label],
+        }],
+      });
+    },
+    sendToAgent: async () => ({ ok: true }),
+  });
+
+  // Seed room with initial done round 1 and generated final cards + an owner mark.
+  const room = await m1Service.create({ title: "Conf106 Running Round Generate Guard", squad: "efi", lineup });
+  await m1Service.round(room.id, { message: "Round 1 pitch" });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(extractCalls, 1, "round 1 should trigger one extraction");
+  const round1Changes = m1Service.getChanges(room.id);
+  assert.equal(round1Changes.changes.final, true);
+  const savedCardId = round1Changes.changes.cards[0].id;
+  const savedCardFingerprint = round1Changes.changes.cards[0].fingerprint;
+  const savedCardsRev = `${round1Changes.changes.generatedAt ?? ""}|${round1Changes.changes.source ?? ""}|${round1Changes.changes.cards.map(c => c.id).join(",")}`;
+  await m1Service.updateChangesMarks(room.id, {
+    cardId: savedCardId,
+    fingerprint: savedCardFingerprint,
+    cardsRevision: savedCardsRev,
+    mark: "keep",
+  });
+
+  // Advance sourceRevision (add doc) so client observes needsGenerate: true before round 2 starts.
+  await m1Service.changeDoc(room.id, {
+    input: {
+      name: "Late Update.md",
+      text: "Extra context arriving just before round 2.",
+    },
+  });
+  const staleBeforeRound2 = m1Service.getChanges(room.id);
+  assert.equal(staleBeforeRound2.generating, false);
+  assert.equal(staleBeforeRound2.needsGenerate, true, "client should read needsGenerate: true before round 2 starts");
+
+  // Simulate round 2 starting (status: "running") before POST /changes/generate arrives.
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  const storedRoom = data.rooms.find(r => r.id === room.id);
+  const savedMarksBefore = structuredClone(storedRoom.changes.marks);
+  const savedCardsBefore = structuredClone(storedRoom.changes.cards);
+  storedRoom.rounds.push({
+    roundId: "r-conf106-running-2",
+    ts: "2026-12-27T10:00:00.000Z",
+    owner: "Round 2 racing with generate",
+    status: "running",
+    replies: [],
+  });
+  writeFileSync(file, JSON.stringify(data, null, 2));
+
+  // Verify getChanges reports generating: false, needsGenerate: false.
+  const whileRunningGet = m1Service.getChanges(room.id);
+  assert.equal(whileRunningGet.generating, false);
+  assert.equal(whileRunningGet.needsGenerate, false);
+  assert.equal(whileRunningGet.changes.final, false);
+
+  // Direct service call while round 2 is running must NOT dispatch extractor or alter saved cards/marks.
+  const directRes = await m1Service.generateChanges(room.id);
+  assert.equal(extractCalls, 1, "direct generateChanges must call extractor 0 times while round 2 is running");
+  assert.equal(directRes.final, false);
+  assert.equal(directRes.sourceRevision, whileRunningGet.changes.sourceRevision);
+
+  // HTTP POST /changes/generate while round 2 is running must also NOT dispatch extractor.
+  const prevService = service;
+  let reqRes;
+  try {
+    service = m1Service;
+    reqRes = await call("POST", `rooms/${room.id}/changes/generate`, {});
+  } finally {
+    service = prevService;
+  }
+  assert.equal(reqRes.status, 200);
+  assert.equal(reqRes.changes.final, false);
+  assert.equal(extractCalls, 1, "HTTP POST /changes/generate must call extractor 0 times while round 2 is running");
+
+  // Saved cards and owner marks must remain completely untouched.
+  const midData = JSON.parse(readFileSync(file, "utf8"));
+  const midRoom = midData.rooms.find(r => r.id === room.id);
+  assert.deepEqual(midRoom.changes.cards, savedCardsBefore);
+  assert.deepEqual(midRoom.changes.marks, savedMarksBefore);
+
+  // Finish round 2 -> needsGenerate becomes true and extraction runs exactly once.
+  midRoom.rounds.at(-1).status = "done";
+  midRoom.rounds.at(-1).completedAt = "2026-12-27T10:01:00.000Z";
+  midRoom.rounds.at(-1).replies = [{ seatIndex: 0, seat: seatA, status: "ok", text: "Round 2 done" }];
+  writeFileSync(file, JSON.stringify(midData, null, 2));
+
+  const afterDoneGet = m1Service.getChanges(room.id);
+  assert.equal(afterDoneGet.generating, false);
+  assert.equal(afterDoneGet.needsGenerate, true);
+
+  const afterDoneGen = await m1Service.generateChanges(room.id);
+  assert.equal(extractCalls, 2, "extraction must run exactly once after round 2 finishes");
+  assert.equal(afterDoneGen.final, true);
+  assert.equal(afterDoneGen.sourceRoundId, "r-conf106-running-2");
+  assert.equal(afterDoneGen.cards[0].title, "Conf106 extract #2");
+});

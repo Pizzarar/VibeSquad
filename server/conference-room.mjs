@@ -1065,6 +1065,10 @@ export function createConferenceRoom(opts = {}) {
     } catch (err) {
       return Promise.reject(err);
     }
+    const hasRunningRound = Array.isArray(snapshot?.rounds) && snapshot.rounds.some(r => r?.status === "running");
+    if (hasRunningRound) {
+      return Promise.resolve(getChanges(id).changes);
+    }
     const targetRevision = roomSourceRevision(snapshot);
     const targetRoundId = latestCompletedRoundForChanges(snapshot)?.roundId ?? null;
     if (!hasStructuredSourceContent(snapshot)) {
