@@ -617,3 +617,150 @@ test("10. Solid756 M2: staged Codex picker clamps unsupported effort when switch
     ["low", "medium"],
   );
 });
+
+test("11. staged Codex effort is not clamped until the catalog loads and finds the model", async (t) => {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
+  const codexLive = [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+  ];
+
+  const dir = mkdtempSync(join(tmpdir(), "bug2995-loading-clamp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shimLoading;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dhLoading;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubsLoading.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const liveCache = new Map();
+  let resolveCatalog;
+  const catalogPromise = new Promise((r) => { resolveCatalog = r; });
+  globalThis.__stubsLoading = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => catalogPromise },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Codex", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dhLoading = {
+    providerSwitchOptions: () => [{ provider: "codex", label: "Codex", model: "gpt-6.3-astra", thinkingOptionId: "medium" }],
+    buildProviderModelOptions,
+    configNote: () => "",
+    effectiveStagedSwitch: (s) => s,
+    showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "default", label: "Default" }],
+    nextModeInCycle: () => "default",
+    normalizeProviderId,
+    nextProviderSwitchTarget: () => null,
+    providerModelsCache: liveCache,
+    providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null,
+    resolveSuffixedModelId,
+    setModeHelper: async () => {},
+    setModelHelper: async () => {},
+    setThinkingHelper: async () => {},
+    splitThinkingSuffix,
+    thinkingLevelsFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+
+  const effects = [];
+  globalThis.__shimLoading = {
+    useState: (i) => [typeof i === "function" ? i() : i, () => {}],
+    useRef: (v) => ({ current: v }),
+    useEffect: (fn) => { effects.push(fn); },
+  };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const agent = { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} };
+  const stagedCalls = [];
+
+  // While catalog is still loading (cache empty), staged xhigh on Astra must NOT be clamped to medium.
+  const loadingCfg = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(loadingCfg.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(stagedCalls, [], "must not clamp staged xhigh while Codex catalog is loading");
+
+  // Submitting a model while catalog is still loading must also not clamp xhigh.
+  loadingCfg.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh", "must not overwrite thinkingOptionId while catalog is loading");
+
+  // Once catalog loads and contains other models (but not the selected one), still do not clamp.
+  liveCache.set("codex", [{ id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] }]);
+  stagedCalls.length = 0;
+  const missingModelCfg = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(missingModelCfg.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(stagedCalls, [], "must not clamp when selected model is absent from catalog");
+
+  // Once catalog loads with Astra advertising xhigh and Luna advertising low/medium:
+  liveCache.set("codex", codexLive);
+  stagedCalls.length = 0;
+  const astraLoaded = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(astraLoaded.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(stagedCalls, []);
+
+  // Switching Astra xhigh -> Luna resets to medium.
+  astraLoaded.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
+
+  // Supported low is preserved when switching Astra low -> Luna.
+  stagedCalls.length = 0;
+  const astraLow = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "low" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  astraLow.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "low");
+
+  // Stale xhigh on Luna with catalog loaded clamps via useEffect too.
+  stagedCalls.length = 0;
+  const staleLuna = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  for (const fn of effects.splice(0)) fn();
+  assert.equal(staleLuna.thinkingSelect.props.value, "medium");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
+
+  resolveCatalog({ models: codexLive });
+});

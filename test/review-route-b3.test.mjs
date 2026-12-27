@@ -818,3 +818,20 @@ test("Solid756 M1: explicit cross-line pin only reports the targeted family's re
     /Gemini self-review refused: uncapped:claude/,
   );
 });
+
+test("unpinned Review with Claude+Gemini writers, capped peers, and conflicting Gemini records reports ambiguous-scope", () => {
+  const res = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines: {
+      claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true },
+      gemini: { models: ["neon"], records: [["neon"], ["flash"]], modelsKnown: true },
+    },
+    caps: capsOf(["claude", "codex", goFamily, "grok"]),
+  });
+  assert.equal(res.reviewWaits?.crossFamily, "gemini");
+  assert.match(res.reviewWaits?.crossReason ?? "", /^ambiguous-scope: records disagree .*fix branch\/unit labels$/);
+  assert.match(
+    formatReviewWaits({ ...res.reviewWaits, family: res.reviewWaits?.crossFamily }),
+    /Gemini self-review refused: ambiguous-scope: records disagree .*fix branch\/unit labels\./,
+  );
+});

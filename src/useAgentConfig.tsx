@@ -82,6 +82,13 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const liveModels = liveModelsState.provider === effectiveProvider
     ? liveModelsState.models
     : (providerModelsCache.get(effectiveProvider) ?? []);
+  const hasKnownThinkingLevels = (
+    models: ReadonlyArray<{ id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }>,
+    modelId: string,
+  ) => {
+    const want = String(modelId ?? "").trim();
+    return Boolean(want) && models.some((m) => m?.id === want && Array.isArray(m.thinkingOptions) && m.thinkingOptions.length > 0);
+  };
   const submitModel = (next: string) => {
     modelSubmittedRef.current = next;
     setModelError("");
@@ -92,6 +99,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       const nextDefault = nextLevels.includes("medium") ? "medium" : (nextLevels[0] ?? "");
       const currentThinking = staged.thinkingOptionId ?? agent.thinkingOptionId ?? "";
       const clampThinking = !providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) &&
+        hasKnownThinkingLevels(liveModels, next) &&
         Boolean(currentThinking) &&
         nextLevels.length > 0 &&
         !nextLevels.includes(currentThinking);
@@ -340,17 +348,18 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       ? (staged.thinkingOptionId ?? parsedModel.effort ?? defaultThinking)
       : (parsedModel.effort ?? agent.thinkingOptionId ?? defaultThinking))
     : (staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "");
-  const stagedThinking = staged && !usesThinkingSuffixes && rawStagedThinking && thinkingLevels.length > 0 && !thinkingLevels.includes(rawStagedThinking)
+  const thinkingLevelsKnown = hasKnownThinkingLevels(liveModels, selectedModelValue);
+  const stagedThinking = staged && !usesThinkingSuffixes && thinkingLevelsKnown && rawStagedThinking && thinkingLevels.length > 0 && !thinkingLevels.includes(rawStagedThinking)
     ? defaultThinking
     : rawStagedThinking;
   const thinkingLevelsKey = thinkingLevels.join(",");
   useEffect(() => {
-    if (!staged || usesThinkingSuffixes) return;
+    if (!staged || usesThinkingSuffixes || !thinkingLevelsKnown) return;
     const current = staged.thinkingOptionId;
     if (!current || !thinkingLevels.length || thinkingLevels.includes(current)) return;
     stageSwitch({ ...staged, thinkingOptionId: defaultThinking || null });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-clamp when staged target/effort or available levels change
-  }, [staged?.provider, staged?.model, staged?.thinkingOptionId, usesThinkingSuffixes, thinkingLevelsKey, defaultThinking]);
+  }, [staged?.provider, staged?.model, staged?.thinkingOptionId, usesThinkingSuffixes, thinkingLevelsKnown, thinkingLevelsKey, defaultThinking]);
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select
               data-testid="drawer-thinking-select"

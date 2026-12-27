@@ -543,7 +543,9 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
         if (!lineData[family]) continue;
         const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });
         if (cross?.refused) {
-          if (!refused) [refused, refusedFamily] = [cross.refused, family];
+          if (!refused || (!refused.startsWith("ambiguous-scope") && cross.refused.startsWith("ambiguous-scope"))) {
+            [refused, refusedFamily] = [cross.refused, family];
+          }
         } else if (cross) {
           route = cross;
           reviewWaits = null;
