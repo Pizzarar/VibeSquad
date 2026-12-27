@@ -8,10 +8,24 @@ export const RETIRED_LEAD_NUDGE_PREFIXES = Object.freeze([
   "VibeSquad automatic context-limit notice (not from the owner): this chat is near its size limit.",
 ]);
 
+// Exact sentence shapes of the retired worker size notices sent to coordinators (removed in hub-worker-no-wrap).
+const RETIRED_WORKER_SIZE_NOTICE_RES = Object.freeze([
+  /^[^\r\n]+ \([^)\s]+\) at \d+k: wrap-up nudge not delivered \([^)\r\n]+\); spawn a fresh worker from its final note\.$/,
+  /^[^\r\n]+ \([^)\s]+\) at \d+k: wrapping; VS will continue the work itself if it ends with CONTINUE:\.$/,
+  /^[^\r\n]+ \([^)\s]+\) at \d+k: wrapping; spawn a fresh worker from its final note\.$/,
+  /^[^\r\n]+ \([^)\s]+\) at \d+k and still running: respawn fresh now\. VS will not cancel it; you decide\.(?:\n\nIts last message:\n[\s\S]*)?$/,
+]);
+
 export function isRetiredLeadNudgeText(text) {
   if (typeof text !== "string" || !text.length) return false;
   const s = text.trimStart();
   return RETIRED_LEAD_NUDGE_PREFIXES.some((prefix) => s.startsWith(prefix));
+}
+
+function isRetiredWorkerSizeNoticeText(text) {
+  if (typeof text !== "string" || !text.length) return false;
+  const s = text.trim();
+  return RETIRED_WORKER_SIZE_NOTICE_RES.some((re) => re.test(s));
 }
 
 export function inputSender(row) {
@@ -28,10 +42,11 @@ export function isOwnerInputRow(row) {
   return Boolean(row && row.type === "input" && row.owner === true && inputSender(row) === "owner");
 }
 
-// The one use of wording left: drop a leftover retired 150k notice only when the row is already proven not to be the owner's.
+// The one use of wording left: drop leftover retired 150k lead nudges and retired worker size notices
+// only when the row is already proven not to be the owner's.
 export function isRetiredLeadNudgeRow(row) {
   if (!row || typeof row !== "object") return false;
   if (row.type !== undefined && row.type !== "input") return false;
   if (inputSender(row) === "owner") return false;
-  return isRetiredLeadNudgeText(row.text);
+  return isRetiredLeadNudgeText(row.text) || isRetiredWorkerSizeNoticeText(row.text);
 }

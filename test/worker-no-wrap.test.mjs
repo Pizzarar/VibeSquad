@@ -368,3 +368,102 @@ test("old worker-context-guard.json rows, old resume labels, and CONTINUE: messa
     await h.close();
   }
 });
+
+test("H1: runner recovery drops legacy queued/owed worker size notices (never drops owner or unrelated messages)", async () => {
+  const notices = [
+    "W-a (rn-wa) at 151k: wrapping; VS will continue the work itself if it ends with CONTINUE:.",
+    "W-b (rn-wb) at 151k: wrapping; spawn a fresh worker from its final note.",
+    "W-c (rn-wc) at 151k: wrap-up nudge not delivered (idle); spawn a fresh worker from its final note.",
+    "W-d (rn-wd) at 251k and still running: respawn fresh now. VS will not cancel it; you decide.\n\nIts last message:\nworking",
+  ];
+  const unrelatedServer = "W-e (rn-we) at 251k: note from coordinator about test count.";
+  const agentsDir = tmp();
+  const delivered = new Map();
+  const runner = track(new Runner({
+    dir: agentsDir,
+    maxLive: 8,
+    adapters: {
+      fake: {
+        canPark: false,
+        start({ id }) {
+          return {
+            send(text) {
+              const list = delivered.get(id) ?? [];
+              list.push(text);
+              delivered.set(id, list);
+            },
+            kill() {},
+          };
+        },
+      },
+    },
+  }));
+  const now = Date.now();
+  const writeLog = (id, rows) => {
+    writeFileSync(
+      path.join(agentsDir, `${id}.jsonl`),
+      rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+  };
+
+  // Queued legacy notices alone: none should be recovered.
+  notices.forEach((text, i) => {
+    writeLog(`rn-h1-q-${i}`, [
+      { seq: 1, ts: now - 3000, type: "created", provider: "fake", model: "m", cwd: CWD, meta: {} },
+      { seq: 2, ts: now - 2000, type: "input", serverPing: true, owner: false, text },
+      { seq: 3, ts: now - 1000, type: "status", status: "queued" },
+    ]);
+  });
+
+  // Queued mix: legacy hard notice + unrelated server message -> only unrelated survives.
+  writeLog("rn-h1-q-mix", [
+    { seq: 1, ts: now - 4000, type: "created", provider: "fake", model: "m", cwd: CWD, meta: {} },
+    { seq: 2, ts: now - 3000, type: "input", serverPing: true, text: notices[3] },
+    { seq: 3, ts: now - 2000, type: "input", serverPing: true, text: unrelatedServer },
+    { seq: 4, ts: now - 1000, type: "status", status: "queued" },
+  ]);
+
+  // Queued owner message quoting the exact 251k notice with NO sender mark -> MUST survive.
+  writeLog("rn-h1-q-owner", [
+    { seq: 1, ts: now - 3000, type: "created", provider: "fake", model: "m", cwd: CWD, meta: {} },
+    { seq: 2, ts: now - 2000, type: "input", owner: true, text: notices[3] },
+    { seq: 3, ts: now - 1000, type: "status", status: "queued" },
+  ]);
+
+  // Owed legacy notices (behind an open turn): dropped.
+  notices.forEach((text, i) => {
+    writeLog(`rn-h1-o-${i}`, [
+      { seq: 1, ts: now - 3000, type: "created", provider: "fake", model: "m", cwd: CWD, meta: {} },
+      { seq: 2, ts: now - 2000, type: "status", status: "running" },
+      { seq: 3, ts: now - 1000, type: "input", owner: false, ownTurn: true, text },
+    ]);
+  });
+
+  // Owed owner row quoting the exact 151k notice -> MUST survive.
+  writeLog("rn-h1-o-owner", [
+    { seq: 1, ts: now - 3000, type: "created", provider: "fake", model: "m", cwd: CWD, meta: {} },
+    { seq: 2, ts: now - 2000, type: "status", status: "running" },
+    { seq: 3, ts: now - 1000, type: "input", owner: true, ownTurn: true, text: notices[0] },
+  ]);
+
+  const recovered = runner.recoverQueued();
+  for (let i = 0; i < notices.length; i++) {
+    assert.ok(!recovered.includes(`rn-h1-q-${i}`), `queued legacy notice ${i} must be dropped`);
+  }
+  assert.ok(recovered.includes("rn-h1-q-mix"), "mixed queue with unrelated message must recover");
+  assert.ok(recovered.includes("rn-h1-q-owner"), "owner row quoting legacy notice must recover");
+  const mixTexts = (delivered.get("rn-h1-q-mix") ?? []).join("\n");
+  assert.ok(!mixTexts.includes("respawn fresh now"), "legacy 251k notice must be stripped from mixed queue");
+  assert.ok(mixTexts.includes(unrelatedServer), "unrelated server message must stay");
+  const ownerTexts = (delivered.get("rn-h1-q-owner") ?? []).join("\n");
+  assert.ok(ownerTexts.includes("respawn fresh now"), "owner quoting 251k notice must be delivered");
+
+  for (let i = 0; i < notices.length; i++) {
+    const owed = runner._owedOwn(`rn-h1-o-${i}`);
+    assert.equal(owed.items.length, 0, `owed legacy notice ${i} must be dropped`);
+    assert.equal(owed.deliverable, false, `owed legacy-only notice ${i} must not be deliverable`);
+  }
+  const owedOwner = runner._owedOwn("rn-h1-o-owner");
+  assert.equal(owedOwner.items.length, 1, "owed owner row quoting 151k notice must survive");
+  assert.equal(owedOwner.deliverable, true, "owed owner row must stay deliverable");
+});
