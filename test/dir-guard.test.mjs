@@ -1,4 +1,5 @@
 // R19 gate (idea-2040 C, refusing since model-agnostic-ops B4) for dirs created outside the managed roots (runner/dir-guard.mjs).
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
