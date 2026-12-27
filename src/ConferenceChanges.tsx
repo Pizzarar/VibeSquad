@@ -323,6 +323,42 @@ function cardsRevisionOf(state: RoomChangesState | null): string {
   return `${state.generatedAt ?? ""}|${state.source ?? ""}|${ids}`;
 }
 
+function isSameCardsRevisionAndFingerprints(a: RoomChangesState | null, b: RoomChangesState | null): boolean {
+  if (!a || !b) return false;
+  const revA = cardsRevisionOf(a);
+  const revB = cardsRevisionOf(b);
+  if (!revA || revA !== revB) return false;
+  const cardsA = a.cards ?? [];
+  const cardsB = b.cards ?? [];
+  if (cardsA.length !== cardsB.length) return false;
+  return cardsA.every((card, idx) => {
+    const other = cardsB[idx];
+    return other && card.id === other.id && (card.fingerprint ?? "") === (other.fingerprint ?? "");
+  });
+}
+
+function saveUnmountedConflictDraft(
+  roomId: string,
+  fieldKey: string,
+  patch: SaveChangeMarksInput,
+  seq: number,
+  seqMap: Map<string, number>,
+  serverChanges: RoomChangesState,
+  baseChanges: RoomChangesState | null,
+): void {
+  const isStaleEdit = seqMap.get(fieldKey) !== seq;
+  // Record unresolved conflict drafts before skipping unmount handling so they
+  // survive switching to Room and back to What's changing, while still ignoring
+  // stale edits against the same revision and fingerprints.
+  if (isStaleEdit && isSameCardsRevisionAndFingerprints(serverChanges, baseChanges)) {
+    return;
+  }
+  const drafts = getRoomConflictDrafts(roomId);
+  if (!isStaleEdit || !drafts.has(fieldKey)) {
+    drafts.set(fieldKey, patch);
+  }
+}
+
 function buildPatchForFieldKey(fieldKey: string, currentMarks: OwnerChangeMarks): SaveChangeMarksInput | null {
   if (fieldKey === "room-note") {
     return { roomNote: currentMarks.roomNote ?? "" };
@@ -456,20 +492,6 @@ export function ConferenceChanges({
     return seq;
   };
 
-  const isSameCardsRevisionAndFingerprints = (a: RoomChangesState | null, b: RoomChangesState | null): boolean => {
-    if (!a || !b) return false;
-    const revA = cardsRevisionOf(a);
-    const revB = cardsRevisionOf(b);
-    if (!revA || revA !== revB) return false;
-    const cardsA = a.cards ?? [];
-    const cardsB = b.cards ?? [];
-    if (cardsA.length !== cardsB.length) return false;
-    return cardsA.every((card, idx) => {
-      const other = cardsB[idx];
-      return other && card.id === other.id && (card.fingerprint ?? "") === (other.fingerprint ?? "");
-    });
-  };
-
   const applyServerState = (
     nextChanges: RoomChangesState,
     conflict?: { message: string; fieldKey: string; seq: number; patch?: SaveChangeMarksInput },
@@ -502,7 +524,7 @@ export function ConferenceChanges({
           addCandidate(key, entry.patch);
         }
       }
-      if (isIntermediate && conflictPatch && !candidatePatches.has(conflictFieldKey)) {
+      if (conflictPatch && !candidatePatches.has(conflictFieldKey)) {
         addCandidate(conflictFieldKey, conflictPatch);
       }
       if (storedDrafts) {
@@ -593,8 +615,21 @@ export function ConferenceChanges({
             if (seqMap.get(fieldKey) !== seq) return;
             try {
               await conference.saveChangeMarks(activeRoomId, payload);
-            } catch {
-              /* ignored on unmount */
+              if (seqMap.get(fieldKey) === seq) {
+                deleteRoomConflictDraft(activeRoomId, fieldKey);
+              }
+            } catch (err) {
+              if (err instanceof ConferenceRequestError && err.status === 409 && err.data?.changes && typeof err.data.changes === "object") {
+                saveUnmountedConflictDraft(
+                  activeRoomId,
+                  fieldKey,
+                  patch,
+                  seq,
+                  seqMap,
+                  err.data.changes as RoomChangesState,
+                  snapshotChanges,
+                );
+              }
             }
           });
         }
@@ -677,14 +712,7 @@ export function ConferenceChanges({
           const serverChanges = err.data.changes as RoomChangesState;
           const isStaleEdit = seqMap.get(fieldKey) !== seq;
           if (!mountedRef.current || roomIdRef.current !== activeRoomId) {
-            // Record unresolved conflict drafts before the unmount guard so they
-            // survive switching to Room and back to What's changing.
-            if (!(isStaleEdit && isSameCardsRevisionAndFingerprints(serverChanges, changesRef.current))) {
-              const drafts = getRoomConflictDrafts(activeRoomId);
-              if (!isStaleEdit || !drafts.has(fieldKey)) {
-                drafts.set(fieldKey, patch);
-              }
-            }
+            saveUnmountedConflictDraft(activeRoomId, fieldKey, patch, seq, seqMap, serverChanges, changesRef.current);
             return;
           }
           inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
@@ -841,6 +869,11 @@ export function ConferenceChanges({
                   if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
                   recoveryPollRef.current = false;
                   applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+                  if (genRes.changes.final === false) {
+                    setGenerating(true);
+                    setPollActive(true);
+                    return;
+                  }
                   setGenerating(false);
                 })
                 .catch(err => {
@@ -912,6 +945,11 @@ export function ConferenceChanges({
               if (abort.signal.aborted) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              if (genRes.changes.final === false) {
+                setGenerating(true);
+                setPollActive(true);
+                return;
+              }
               setGenerating(false);
             })
             .catch(err => {
@@ -962,6 +1000,11 @@ export function ConferenceChanges({
               if (abort.signal.aborted || !mountedRef.current || roomIdRef.current !== activeRoomId) return;
               recoveryPollRef.current = false;
               applyServerState(genRes.changes, undefined, { preserveConflictDrafts: true });
+              if (genRes.changes.final === false) {
+                setGenerating(true);
+                setPollActive(true);
+                return;
+              }
               setGenerating(false);
             })
             .catch(err => {
@@ -998,6 +1041,11 @@ export function ConferenceChanges({
         if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
         recoveryPollRef.current = false;
         applyServerState(res.changes, undefined, { preserveConflictDrafts: true });
+        if (res.changes.final === false) {
+          setGenerating(true);
+          setPollActive(true);
+          return;
+        }
         setGenerating(false);
       })
       .catch(err => {

@@ -497,7 +497,8 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
       idx === 0
       || packetNorm[idx - 1] === "\n"
       || /[.!?][ \t]+$/.test(lineBefore)
-      || /^[ \t]*(?:[-*•]+|\d+[.)]|#+)[ \t]+$/.test(lineBefore);
+      || /^[ \t]*(?:[-*•]+|\d+[.)])[ \t]+$/.test(lineBefore)
+      || /^[ ]{0,3}(#{1,6})[ \t]+$/.test(lineBefore);
     const endIdx = idx + qNorm.length;
     const afterChar = endIdx < packetNorm.length ? packetNorm[endIdx] : "";
     const afterNextChar = endIdx + 1 < packetNorm.length ? packetNorm[endIdx + 1] : "";
@@ -544,7 +545,7 @@ function stripProposalSlateSections(rawSlate) {
   const kept = [];
   let skipLevel = 0;
   for (const line of lines) {
-    const headingMatch = /^(#{1,6})\s+/.exec(line);
+    const headingMatch = /^[ ]{0,3}(#{1,6})\s+/.exec(line);
     if (headingMatch) {
       const level = headingMatch[1].length;
       if (skipLevel > 0 && level > skipLevel) {
@@ -1116,7 +1117,7 @@ function splitBaselineSections(rawText) {
   const sections = [];
   let current = { heading: "", lines: [] };
   for (const line of lines) {
-    if (/^#{1,6}\s+/.test(line)) {
+    if (/^[ ]{0,3}(#{1,6})\s+/.test(line)) {
       if (current.heading || current.lines.length) sections.push(current);
       current = { heading: line, lines: [line] };
     } else {
@@ -1131,7 +1132,7 @@ function splitBaselineSections(rawText) {
   for (const sec of sections) {
     const body = sec.lines.join("\n").trim();
     if (!body) continue;
-    const headingMatch = sec.heading ? /^(#{1,6})\s+/.exec(sec.heading) : null;
+    const headingMatch = sec.heading ? /^[ ]{0,3}(#{1,6})\s+/.exec(sec.heading) : null;
     if (headingMatch) {
       const level = headingMatch[1].length;
       if (proposalDepth !== null && level > proposalDepth) {

@@ -1977,3 +1977,69 @@ test("Conf53 M1: spoofed 'Baseline context:' in replies and '[Doc: ...]' in prop
   assert.equal(mixedParsed.cards[3].today, "Camp fires burn for six hours.");
   assert.equal(mixedParsed.cards[3].todayQuote, "Camp fires burn for six hours.");
 });
+
+test("Conf55 M1: CommonMark indented headings (0-3 spaces) mark proposal sections", () => {
+  const indentedProposalRoom = {
+    title: "Indented Proposal Heading",
+    lineup,
+    slate: "  ## Proposed changes\nThe game currently grants three lives.",
+    docs: [],
+    rounds: [],
+  };
+  const packet = buildChangesPacket(indentedProposalRoom);
+  assert.ok(!buildTodayBaselineCorpus(indentedProposalRoom, packet).includes("three lives"));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [{
+      section: "Rules",
+      title: "Indented heading proposal rejected",
+      today: "The game currently grants three lives.",
+      todayQuote: "The game currently grants three lives.",
+      change: "Grant five lives.",
+      modelsFor: [seatA.label],
+    }],
+  }), indentedProposalRoom, packet);
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+
+  // Also verify 3-space nested heading stays under the 2-space proposal section.
+  const nestedRoom = {
+    title: "Nested Indented Proposal Heading",
+    lineup,
+    slate: [
+      "  ## Proposed changes",
+      "   ### Current state",
+      "The game currently grants three lives.",
+      "",
+      "   ## Existing material",
+      "Fast travel is disabled.",
+    ].join("\n"),
+    docs: [],
+    rounds: [],
+  };
+  const nestedPacket = buildChangesPacket(nestedRoom);
+  const nestedParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Rules",
+        title: "Nested 3-space heading rejected",
+        today: "The game currently grants three lives.",
+        todayQuote: "The game currently grants three lives.",
+        change: "Grant five lives.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Travel",
+        title: "Sibling 3-space baseline kept",
+        today: "Fast travel is disabled.",
+        todayQuote: "Fast travel is disabled.",
+        change: "Enable fast travel.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), nestedRoom, nestedPacket);
+  assert.equal(nestedParsed.cards[0].today, "Not stated");
+  assert.equal(nestedParsed.cards[0].todayQuote, undefined);
+  assert.equal(nestedParsed.cards[1].today, "Fast travel is disabled.");
+  assert.equal(nestedParsed.cards[1].todayQuote, "Fast travel is disabled.");
+});
