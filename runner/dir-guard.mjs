@@ -12,6 +12,7 @@ import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
+import { toolPaths } from './source-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
@@ -330,32 +331,23 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
     }
     const cmdToks = idx < rawWords.length ? expandWord(rawWords[idx], curEnv) : [];
     const name = cmdToks.length ? path.basename(cmdToks[0].text).toLowerCase().replace(/\.exe$/, '') : '';
-    let ws;
-    if (name === 'export') {
-      ws = [...cmdToks];
-      for (let i = idx + 1; i < rawWords.length; i++) {
-        for (const w of expandWord(rawWords[i], curEnv)) {
-          if (dir && w.subs?.length) {
-            for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
-          }
-          if (/^[A-Za-z_]\w*=/.test(w.text)) curEnv = assignTrackedEnv(curEnv, w);
-          ws.push(w);
-        }
-      }
-    } else {
-      ws = [...cmdToks];
-      for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
-      if (dir) {
-        for (const w of ws) {
-          if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
-        }
+    const ws = [...cmdToks];
+    for (let i = idx + 1; i < rawWords.length; i++) ws.push(...expandWord(rawWords[i], curEnv));
+    if (dir) {
+      for (const w of ws) {
+        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
       }
     }
     let args = ws.slice(1);
     if (!name) {
       if (prefixWords.length && !prefixWords.some((w) => WRAPPERS.has(w.text))) curEnv = segEnv;
     } else if (name === 'export') {
-      // Handled sequentially above so later assignments/args in the same export see earlier values.
+      // In Bash, all export operands expand against the pre-command environment before any assignment applies.
+      let nextEnv = curEnv;
+      for (const w of args) {
+        if (/^[A-Za-z_]\w*=/.test(w.text)) nextEnv = assignTrackedEnv(nextEnv, w);
+      }
+      curEnv = nextEnv;
     } else if (name === 'unset') {
       let unsetFuncs = false;
       let literal = false;
@@ -555,14 +547,7 @@ export function isVibesquadInternalPath(target, { env = process.env } = {}) {
 }
 
 function writeToolPaths(tool) {
-  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
-  const patchText = typeof input === 'string' ? input : input.patch ?? input.input ?? input.command;
-  const fromPatch = Array.from(String(patchText ?? '').matchAll(/^\*\*\* (?:Add File|Update File|Move to): (.+)$/gm), (m) => m[1].trim());
-  return [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
-    ...fromPatch,
-    ...(Array.isArray(tool?.locations) ? tool.locations.map((l) => l?.path) : []),
-    ...(Array.isArray(tool?.content) ? tool.content.filter((c) => c?.type === 'diff').map((c) => c.path) : [])]
-    .filter((p) => typeof p === 'string' && p.trim());
+  return toolPaths(tool).filter((p) => typeof p === 'string' && p.trim());
 }
 
 function isWriteTool(tool) {

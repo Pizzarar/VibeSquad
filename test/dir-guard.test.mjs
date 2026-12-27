@@ -491,10 +491,19 @@ test("Solid616 H1: dirsCreatedBy expands operands and assignment RHS against the
     dirsCreatedBy('export TMPDIR=/fixture/base && export TMPDIR="$TMPDIR/sub" && mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
     ["/fixture/base/sub/example.XXXXXX"],
   );
-  // Same-segment sequential assignment in export expands RHS against updated curEnv
+  // Single export expands all operands against the pre-command environment before applying assignments (matches Bash)
   assert.deepEqual(
     dirsCreatedBy('export TMPDIR=/fixture/a TMPDIR="$TMPDIR/b" && mktemp -d "$TMPDIR/x.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
-    ["/fixture/a/b/x.XXXXXX"],
+    ["/fixture/old/b/x.XXXXXX"],
+  );
+  assert.deepEqual(
+    dirsCreatedBy('export TMPDIR=/fixture/new TEMP="$TMPDIR" && mktemp -d "$TMPDIR/x.XXXXXX" && mktemp -d "$TEMP/y.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/new/x.XXXXXX", "/fixture/old/y.XXXXXX"],
+  );
+  // Command substitutions in export operands also expand against the pre-command environment
+  assert.deepEqual(
+    dirsCreatedBy('export TMPDIR=/fixture/new IGNORE="$(mktemp -d "$TMPDIR/sub.XXXXXX")"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
+    ["/fixture/old/sub.XXXXXX"],
   );
   // Unset TMPDIR stops resolving to the initial TMPDIR
   assert.deepEqual(
@@ -515,5 +524,33 @@ test("Solid616 H1: dirsCreatedBy expands operands and assignment RHS against the
   assert.deepEqual(
     dirsCreatedBy('TMPDIR=/fixture/new mktemp -d "$TMPDIR/example.XXXXXX"', { cwd: repo, env: { ...env, TMPDIR: "/fixture/old" } }),
     ["/fixture/old/example.XXXXXX"],
+  );
+});
+
+test("Solid619 H2: native apply_patch Delete File targets are checked against the VibeSquad internal-state guard", () => {
+  const vsDir = join(home, ".vibesquad");
+  const worktreeFile = join(root, "base", "worktrees", "P", "u", "ok.txt");
+  mkdirSync(vsDir, { recursive: true });
+  writeFileSync(join(vsDir, "profiles.json"), "{}");
+  const wEnv = { ...env, VS_AGENT_ID: "rn-619" };
+
+  const patchDeleteVs = "*** Begin Patch\n*** Delete File: ~/.vibesquad/profiles.json\n*** End Patch";
+  const patchDeleteWorktree = `*** Begin Patch\n*** Delete File: ${fw(worktreeFile)}\n*** End Patch`;
+
+  assert.match(
+    writeGuardRefusal({ tool_name: "apply_patch", cwd: repo, tool_input: { patch: patchDeleteVs } }, { env: wEnv }) ?? "",
+    /VibeSquad internal state.*R0 hard gates/s,
+  );
+  assert.match(
+    hookRuleRefusal({ tool_name: "apply_patch", cwd: repo, tool_input: patchDeleteVs }, { env: wEnv }) ?? "",
+    /VibeSquad internal state.*R0 hard gates/s,
+  );
+  assert.equal(
+    writeGuardRefusal({ tool_name: "apply_patch", cwd: repo, tool_input: { patch: patchDeleteWorktree } }, { env: wEnv }),
+    null,
+  );
+  assert.equal(
+    hookRuleRefusal({ tool_name: "apply_patch", cwd: repo, tool_input: patchDeleteWorktree }, { env: wEnv }),
+    null,
   );
 });
