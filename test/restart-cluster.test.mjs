@@ -546,6 +546,7 @@ test('idea-673: the drain hook lifts a request drain at once when its request is
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing' })), false, 'fired, not launched yet');
   for (const st of ['aborted', 'done', 'queued']) assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: st })), true, st);
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { ok: true } })), true, 'launched: the script drains itself');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { ok: false, error: 'boom' } })), true, 'failed launch lifts drain');
   assert.equal(requestDrainLifted(drain, doc({ id: 'rr-2', state: 'draining' })), true, 'another request');
   assert.equal(requestDrainLifted(drain, doc(null)), true, 'no current request');
   assert.equal(requestDrainLifted({ ...drain, kind: 'restart' }, doc({ id: 'rr-1', state: 'aborted' })), false, 'vs restart\'s own drain is never lifted here');
@@ -561,4 +562,35 @@ test('idea-673: the drain hook lifts a request drain at once when its request is
   assert.equal(hook(), 2, 'request still draining');
   writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc({ id: 'rr-1', state: 'aborted' })));
   assert.equal(hook(), 0, 'aborted: allowed before the server clears the drain');
+});
+
+test('idea-4011: the drain hook keeps a request drain held while launch is pending (bounded by FIRING_DRAIN_MAX_MS)', async () => {
+  const { requestDrainLifted, activeDrain, FIRING_DRAIN_MAX_MS } = await import('../runner/drain-hook.mjs');
+  const { FIRING_DRAIN_MAX_MS: serverMaxMs } = await import('../server/restart-request.mjs');
+  assert.equal(FIRING_DRAIN_MAX_MS, serverMaxMs, 'runner and server share the same firing drain cap');
+  const now = Date.now();
+  const drain = { kind: 'request', since: now - 10_000, until: now + 60_000, request: { id: 'rr-1', tip: 'abc' } };
+  const doc = (cur) => ({ version: 1, current: cur, history: [] });
+  const firedAt = new Date(now - 5_000).toISOString();
+  const pendingCur = { id: 'rr-1', state: 'firing', firedAt, launch: { pending: true, at: firedAt, out: 'still pending' } };
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), now), false, 'pending launch keeps drain held');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', launch: { pending: true, at: firedAt } }), now), false, 'pending launch without firedAt fails closed');
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS - 1), false, 'still held just before cap');
+  assert.equal(requestDrainLifted(drain, doc(pendingCur), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), true, 'pending launch lifts at FIRING_DRAIN_MAX_MS');
+  assert.equal(requestDrainLifted(drain, doc({ id: 'rr-1', state: 'firing', firedAt }), Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), true, 'unlaunched firing also lifts at FIRING_DRAIN_MAX_MS');
+  assert.equal(requestDrainLifted(drain, doc({ ...pendingCur, launch: { ok: true, at: firedAt } }), now), true, 'confirmed launch lifts drain');
+  assert.equal(requestDrainLifted(drain, doc({ ...pendingCur, launch: { ok: false, at: firedAt, error: 'boom' } }), now), true, 'failed launch lifts drain');
+  // activeDrain passes `now` through and the hook CLI refuses while launch is pending
+  const vsHome = tmp('vs-rc-pending-');
+  mkdirSync(path.join(vsHome, 'runner'));
+  const drainFile = path.join(vsHome, 'runner', 'drain.json');
+  writeFileSync(drainFile, JSON.stringify({ ...drain, until: Date.parse(firedAt) + FIRING_DRAIN_MAX_MS + 60_000 }));
+  writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc(pendingCur)));
+  assert.ok(activeDrain(drainFile, now), 'activeDrain stays set while pending');
+  assert.equal(activeDrain(drainFile, Date.parse(firedAt) + FIRING_DRAIN_MAX_MS), null, 'activeDrain lifts at FIRING_DRAIN_MAX_MS');
+  const status = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'runner', 'drain-hook.mjs'), drainFile], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'npm test', run_in_background: true } }), encoding: 'utf8', timeout: 10_000 }).status;
+  assert.equal(status, 2, 'hook process refuses background launch while launch is pending');
+  writeFileSync(path.join(vsHome, 'restart-request.json'), JSON.stringify(doc({ ...pendingCur, launch: { ok: true, at: firedAt } })));
+  const statusConfirmed = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'runner', 'drain-hook.mjs'), drainFile], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'npm test', run_in_background: true } }), encoding: 'utf8', timeout: 10_000 }).status;
+  assert.equal(statusConfirmed, 0, 'hook process allows background launch once launch is confirmed');
 });

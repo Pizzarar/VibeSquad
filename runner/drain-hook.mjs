@@ -208,17 +208,23 @@ export function drainHookDecision(input, drain, now = Date.now()) {
 
 // idea-673: the drain file lags an abort (the server clears the request drain on its next tick, ~15 s, or the drain lapses
 // within its 5 min TTL if that call fails). A request-only drain is lifted here at once when the request it names is
-// no longer current or no longer holds background work: aborted, done, queued, or firing with vs restart launched (the
-// script's own drain, kind 'restart', takes over). A missing or unreadable request file keeps the refusal (fail closed:
-// the drain file is the runner's word, this is only a shortcut). <vs home>/restart-request.json = dirname(dirname(drainFile)).
+// no longer current or no longer holds background work: aborted, done, queued, or firing once vs restart launch is
+// confirmed or failed (not pending, idea-4011: the script's own drain, kind 'restart', hasn't taken over yet) or past
+// FIRING_DRAIN_MAX_MS. A missing or unreadable request file keeps the refusal (fail closed: the drain file is the
+// runner's word, this is only a shortcut). <vs home>/restart-request.json = dirname(dirname(drainFile)).
+export const FIRING_DRAIN_MAX_MS = 15 * 60_000; // keep in sync with server/restart-request.mjs FIRING_DRAIN_MAX_MS
 export const REQUEST_FILE = 'restart-request.json';
 export function requestFileFor(drainFile) { return path.join(path.dirname(path.dirname(path.resolve(drainFile))), REQUEST_FILE); }
-export function requestDrainLifted(drain, doc) {
+export function requestDrainLifted(drain, doc, now = Date.now()) {
   if (drain?.kind !== 'request' || !doc || typeof doc !== 'object' || !('current' in doc)) return false;
   const cur = doc.current;
   if (!cur) return true;
   if (drain.request?.id && cur.id !== drain.request.id) return true;
-  return cur.state === 'done' || cur.state === 'aborted' || cur.state === 'queued' || (cur.state === 'firing' && !!cur.launch);
+  if (cur.state === 'done' || cur.state === 'aborted' || cur.state === 'queued') return true;
+  if (cur.state !== 'firing') return false;
+  if (cur.launch && !cur.launch.pending) return true;
+  const fired = Date.parse(cur.firedAt ?? '');
+  return Number.isFinite(fired) && now - fired >= FIRING_DRAIN_MAX_MS;
 }
 export function readRequestDoc(file) {
   try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
@@ -244,7 +250,7 @@ export function readDrain(file, warn = (m) => process.stderr.write(`${m}\n`)) {
 export function activeDrain(file, now = Date.now()) {
   const drain = file && file !== '-' ? readDrain(file) : null;
   if (!drain || !Number.isFinite(drain.until) || now >= drain.until) return null;
-  return requestDrainLifted(drain, readRequestDoc(requestFileFor(file))) ? null : drain;
+  return requestDrainLifted(drain, readRequestDoc(requestFileFor(file)), now) ? null : drain;
 }
 
 const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
