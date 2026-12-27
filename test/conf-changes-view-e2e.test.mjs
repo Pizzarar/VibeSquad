@@ -1395,3 +1395,259 @@ test("Conf41 H2: delayed 409 does not erase newer local edit (same rev retries, 
     await ctxB.close();
   }
 });
+
+test("Conf44 H1: module-level save queue and seq map keep Cut winning over queued Keep across Room switch", { timeout: 60_000 }, async () => {
+  let releaseNote;
+  const noteStarted = new Promise(resolve => { releaseNote = resolve; });
+  let finishNote;
+  const noteGate = new Promise(resolve => { finishNote = resolve; });
+  const patchLog = [];
+  let serverMarks = { cards: {}, questions: {} };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(serverMarks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patchLog.push(body);
+        if ("note" in body) {
+          releaseNote();
+          await noteGate;
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    const noteInput = campCard.getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    // Start slow note PATCH, queue Keep behind it, then switch to Room and immediately back to What's changing.
+    await noteInput.fill("note before switch");
+    await noteInput.blur();
+    await noteStarted;
+
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.getByTestId("conf-view-room").click();
+    await page.getByTestId("conf-changes-view").waitFor({ state: "detached" });
+    await page.getByTestId("conf-view-changes").click();
+
+    // Let slow note finish; remount awaits the module-level room queue so Keep finishes before getChanges renders post-save state.
+    finishNote();
+    const returnedCard = page.locator('[data-card-id="card-camp"]');
+    await returnedCard.waitFor();
+    assert.equal(await returnedCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+
+    // Click Cut after remount; server must serialize Cut AFTER Keep and never overwrite Cut with Keep.
+    await returnedCard.getByTestId("conf-mark-cut").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+
+    assert.equal(patchLog.length, 3, `expected note, keep, cut PATCHes, got ${JSON.stringify(patchLog)}`);
+    assert.equal(patchLog[0].note, "note before switch");
+    assert.equal(patchLog[1].mark, "keep");
+    assert.equal(patchLog[2].mark, "cut");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "cut");
+    assert.equal(await returnedCard.getByTestId("conf-mark-cut").getAttribute("aria-pressed"), "true");
+    assert.equal(await returnedCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "false");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf44 H2: 409 preserving Keep + note stays unresolved until Save preserved changes or Discard", { timeout: 60_000 }, async () => {
+  let releaseEdit1;
+  const edit1Started = new Promise(resolve => { releaseEdit1 = resolve; });
+  let finishEdit1;
+  const edit1Gate = new Promise(resolve => { finishEdit1 = resolve; });
+  const patches = [];
+  let serverMarks = { cards: {}, questions: {} };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        return route.fulfill({ json: { ok: true, changes: makeModelChanges(serverMarks) } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        const body = JSON.parse(req.postData() || "{}");
+        patches.push(body);
+        if (body.note === "edit 1 triggers 409") {
+          releaseEdit1();
+          await edit1Gate;
+          const updated = makeModelChanges(serverMarks);
+          updated.generatedAt = "2026-12-27T05:00:00.000Z";
+          updated.cards[0].change = "Regenerated camp proposal v3.";
+          updated.cards[0].fingerprint = "fp-card-camp-v3";
+          return route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "Cards changed after you loaded them.",
+              changes: updated,
+            },
+          });
+        }
+        serverMarks = applyServerPatch(serverMarks, body);
+        return route.fulfill({ json: { ok: true, marks: serverMarks } });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    const noteInput = campCard.getByTestId("conf-card-note");
+    await noteInput.waitFor();
+
+    // Trigger slow note PATCH, then queue Keep and type a newer note draft while PATCH 1 is in flight.
+    await noteInput.fill("edit 1 triggers 409");
+    await noteInput.blur();
+    await edit1Started;
+
+    await campCard.getByTestId("conf-mark-keep").click();
+    await noteInput.fill("preserved note draft");
+    finishEdit1();
+
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Regenerated camp proposal v3."));
+    assert.equal(await campCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+    assert.equal(await noteInput.inputValue(), "preserved note draft");
+    assert.ok(await page.getByTestId("conf-changes-conflict-banner").isVisible());
+    assert.match(await page.getByTestId("conf-changes-conflict-banner").textContent(), /2 pending changes/);
+
+    // Blur the note alone: note saves, but Keep is STILL unresolved so status must NOT say "Saved".
+    await noteInput.focus();
+    await noteInput.blur();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-conflict-banner"]')?.textContent?.includes("1 pending change"));
+    assert.equal(serverMarks.cards["card-camp"]?.note, "preserved note draft");
+    assert.equal(serverMarks.cards["card-camp"]?.mark, undefined, "Keep must not have been sent by blurring note");
+    const statusAfterNote = await page.getByTestId("conf-changes-save-status").textContent();
+    assert.notEqual(statusAfterNote?.trim(), "Saved", "status must NOT claim Saved while preserved Keep is unresolved");
+    assert.match(statusAfterNote, /Cards updated — review and save your draft/);
+
+    // Click "Save preserved changes": saves the remaining Keep against the new fingerprint, and only THEN shows "Saved".
+    await page.getByTestId("conf-changes-save-preserved").click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="conf-changes-save-status"]')?.textContent?.trim() === "Saved");
+    assert.equal(await page.getByTestId("conf-changes-conflict-banner").count(), 0);
+    assert.equal(serverMarks.cards["card-camp"]?.mark, "keep");
+    assert.equal(patches.at(-1)?.mark, "keep");
+    assert.equal(patches.at(-1)?.fingerprint, "fp-card-camp-v3");
+    assert.equal(await campCard.getByTestId("conf-mark-keep").getAttribute("aria-pressed"), "true");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Conf44 M2: 409 returning final: false automatically polls GET /changes until final: true", { timeout: 60_000 }, async () => {
+  let getCount = 0;
+  let patchTriggeredRegen = false;
+  let serverMarks = { cards: {}, questions: {} };
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await ctx.addInitScript(() => {
+      localStorage.setItem("vs.skin", "on");
+      localStorage.setItem("vs.vibePicked", "1");
+      localStorage.setItem("vs.conf.viewMode", "changes");
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({ json: path === "/api/teams" ? TEAMS_REGISTRY : { ok: true } });
+    });
+    await page.route("**/__vibesquad/**", async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === "/__vibesquad/council/seats") return route.fulfill({ json: { ok: true, seats: SEATS } });
+      if (url.pathname === "/__vibesquad/conference/rooms") {
+        const { rounds, ...rest } = makeRoom();
+        return route.fulfill({ json: { ok: true, rooms: [{ ...rest, roundCount: rounds.length, status: "done" }] } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}`) return route.fulfill({ json: { ok: true, room: makeRoom() } });
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes`) {
+        getCount += 1;
+        if (!patchTriggeredRegen) {
+          return route.fulfill({ json: { ok: true, generating: false, changes: { ...makeModelChanges(serverMarks), final: true } } });
+        }
+        // First poll after 409 is still generating; second poll finishes with final: true.
+        if (getCount === 2) {
+          return route.fulfill({ json: { ok: true, generating: true, changes: { ...makeFallbackChanges(serverMarks), final: false } } });
+        }
+        const done = makeModelChanges(serverMarks);
+        done.generatedAt = "2026-12-27T05:10:00.000Z";
+        done.cards[0].change = "Freshly regenerated camp proposal.";
+        return route.fulfill({ json: { ok: true, generating: false, changes: { ...done, final: true } } });
+      }
+      if (url.pathname === `/__vibesquad/conference/rooms/${ROOM_ID}/changes/marks` && req.method() === "PATCH") {
+        patchTriggeredRegen = true;
+        return route.fulfill({
+          status: 409,
+          json: {
+            ok: false,
+            error: "Cards are still being made. Wait until they finish before marking.",
+            changes: { ...makeFallbackChanges(serverMarks), final: false },
+          },
+        });
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+
+    await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${ROOM_ID}`, { waitUntil: "domcontentloaded" });
+    const campCard = page.locator('[data-card-id="card-camp"]');
+    await campCard.waitFor();
+
+    // Mark click triggers 409 with final: false -> must show Making cards and auto-poll until final: true arrives.
+    await campCard.getByTestId("conf-mark-keep").click();
+    await page.getByTestId("conf-changes-updating").waitFor();
+
+    await page.waitForFunction(() => document.querySelector('[data-card-id="card-camp"]')?.textContent?.includes("Freshly regenerated camp proposal."));
+    assert.ok(getCount >= 3, `expected automatic polling GET /changes until final: true, got ${getCount}`);
+    assert.equal(await page.getByTestId("conf-changes-updating").count(), 0, "must exit Making cards once final: true arrives");
+    assert.ok(await page.locator('[data-card-id="card-camp"]').getByTestId("conf-mark-keep").isVisible());
+  } finally {
+    await ctx.close();
+  }
+});

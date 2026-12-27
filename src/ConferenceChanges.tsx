@@ -260,6 +260,35 @@ export type ConferenceChangesProps = {
 
 const ALL_FILTER = "__all__";
 const SPLITS_FILTER = "__splits__";
+const CONFLICT_DRAFT_MESSAGE = "Cards updated — review and save your draft";
+
+// Persist per-room save ordering and per-field sequence numbers across Room <-> What's changing remounts.
+const roomSaveQueue = new Map<string, Promise<void>>();
+const roomFieldSeq = new Map<string, Map<string, number>>();
+
+function getRoomFieldSeq(roomId: string): Map<string, number> {
+  let map = roomFieldSeq.get(roomId);
+  if (!map) {
+    map = new Map<string, number>();
+    roomFieldSeq.set(roomId, map);
+  }
+  return map;
+}
+
+function enqueueRoomSave(roomId: string, fn: () => Promise<void>): Promise<void> {
+  const prev = roomSaveQueue.get(roomId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  roomSaveQueue.set(roomId, next);
+  void next.then(
+    () => {
+      if (roomSaveQueue.get(roomId) === next) roomSaveQueue.delete(roomId);
+    },
+    () => {
+      if (roomSaveQueue.get(roomId) === next) roomSaveQueue.delete(roomId);
+    },
+  );
+  return next;
+}
 
 function cardsRevisionOf(state: RoomChangesState | null): string {
   if (!state) return "";
@@ -287,25 +316,32 @@ export function ConferenceChanges({
   const [marks, setMarks] = useState<OwnerChangeMarks>(EMPTY_MARKS);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [pollActive, setPollActive] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState("");
+  const [conflictDraftCount, setConflictDraftCount] = useState(0);
   const [filter, setFilter] = useState<string>(ALL_FILTER);
   const [pageIndex, setPageIndex] = useState(0);
 
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const debouncedPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
   const dirtyPatchesRef = useRef<Map<string, { patch: SaveChangeMarksInput; seq: number }>>(new Map());
-  const fieldSeqRef = useRef<Map<string, number>>(new Map());
+  const conflictDraftsRef = useRef<Map<string, SaveChangeMarksInput>>(new Map());
+  const fieldSeqRef = useRef<Map<string, number>>(getRoomFieldSeq(room.id));
   const lastSentValuesRef = useRef<Map<string, string>>(new Map());
   const changesRef = useRef<RoomChangesState | null>(null);
   const marksRef = useRef<OwnerChangeMarks>(EMPTY_MARKS);
   const mountedRef = useRef(true);
   const inFlightSaveCountRef = useRef(0);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const failedKeysRef = useRef<Map<string, string>>(new Map());
   const roomIdRef = useRef(room.id);
   roomIdRef.current = room.id;
+
+  const setConflictDrafts = (next: Map<string, SaveChangeMarksInput>) => {
+    conflictDraftsRef.current = next;
+    setConflictDraftCount(next.size);
+  };
 
   const setChangesSynced = (next: RoomChangesState | null) => {
     changesRef.current = next;
@@ -330,8 +366,10 @@ export function ConferenceChanges({
   };
 
   const nextFieldSeq = (fieldKey: string): number => {
-    const seq = (fieldSeqRef.current.get(fieldKey) ?? 0) + 1;
-    fieldSeqRef.current.set(fieldKey, seq);
+    const seqMap = getRoomFieldSeq(roomIdRef.current);
+    fieldSeqRef.current = seqMap;
+    const seq = (seqMap.get(fieldKey) ?? 0) + 1;
+    seqMap.set(fieldKey, seq);
     return seq;
   };
 
@@ -375,25 +413,34 @@ export function ConferenceChanges({
     timersRef.current.clear();
     debouncedPatchesRef.current.clear();
     dirtyPatchesRef.current.clear();
-    for (const [key, seq] of fieldSeqRef.current.entries()) {
-      fieldSeqRef.current.set(key, seq + 1);
+    const seqMap = getRoomFieldSeq(roomIdRef.current);
+    fieldSeqRef.current = seqMap;
+    for (const [key, seq] of seqMap.entries()) {
+      seqMap.set(key, seq + 1);
     }
     if (conflict) failedKeysRef.current.clear();
     const serverMarks = normalizeServerMarks(nextChanges.marks);
     let mergedMarks = serverMarks;
+    const nextConflictDrafts = new Map<string, SaveChangeMarksInput>();
     for (const [key, patch] of preservedDrafts) {
       mergedMarks = applyMarkPatch(mergedMarks, patch);
-      const bumpedSeq = fieldSeqRef.current.get(key) ?? 1;
+      const bumpedSeq = seqMap.get(key) ?? 1;
       dirtyPatchesRef.current.set(key, { patch, seq: bumpedSeq });
+      nextConflictDrafts.set(key, patch);
     }
+    setConflictDrafts(nextConflictDrafts);
     setChangesSynced(nextChanges);
     setMarksSynced(mergedMarks);
     seedSentValues(serverMarks);
     if (conflict) {
+      if (nextChanges.final === false) {
+        setGenerating(true);
+        setPollActive(true);
+      }
       setSaveState("error");
       setSaveError(
         preservedDrafts.length > 0
-          ? "Cards updated — review and save your draft"
+          ? CONFLICT_DRAFT_MESSAGE
           : conflict.message,
       );
     }
@@ -402,11 +449,11 @@ export function ConferenceChanges({
   useEffect(() => {
     mountedRef.current = true;
     const activeRoomId = room.id;
-    const seqMap = new Map<string, number>();
+    const seqMap = getRoomFieldSeq(activeRoomId);
     fieldSeqRef.current = seqMap;
-    saveQueueRef.current = Promise.resolve();
     failedKeysRef.current.clear();
     dirtyPatchesRef.current.clear();
+    setConflictDrafts(new Map());
     inFlightSaveCountRef.current = 0;
     return () => {
       mountedRef.current = false;
@@ -424,12 +471,14 @@ export function ConferenceChanges({
             ...(card?.fingerprint ? { fingerprint: card.fingerprint } : {}),
             ...(rev ? { cardsRevision: rev } : {}),
           };
-          saveQueueRef.current = saveQueueRef.current
-            .then(async () => {
-              if (seqMap.get(fieldKey) !== seq) return;
+          enqueueRoomSave(activeRoomId, async () => {
+            if (seqMap.get(fieldKey) !== seq) return;
+            try {
               await conference.saveChangeMarks(activeRoomId, payload);
-            })
-            .catch(() => {});
+            } catch {
+              /* ignored on unmount */
+            }
+          });
         }
       }
     };
@@ -447,16 +496,17 @@ export function ConferenceChanges({
     setSaveState("saving");
     setSaveError("");
     const activeRoomId = roomIdRef.current;
-    const seqMap = fieldSeqRef.current;
+    const seqMap = getRoomFieldSeq(activeRoomId);
+    fieldSeqRef.current = seqMap;
     const card = patch.cardId ? changesRef.current?.cards.find(c => c.id === patch.cardId) : undefined;
     const payload: SaveChangeMarksInput = {
       ...patch,
       ...(card?.fingerprint ? { fingerprint: card.fingerprint } : {}),
       ...(changesRef.current ? { cardsRevision: cardsRevisionOf(changesRef.current) } : {}),
     };
-    const task = saveQueueRef.current.then(async () => {
+    return enqueueRoomSave(activeRoomId, async () => {
       // Skip truly superseded edits to the same field, but do not drop queued
-      // edits just because the view unmounted while they waited in saveQueueRef.
+      // edits just because the view unmounted while they waited in roomSaveQueue.
       if (seqMap.get(fieldKey) !== seq) {
         if (mountedRef.current && roomIdRef.current === activeRoomId) {
           inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
@@ -470,6 +520,17 @@ export function ConferenceChanges({
         // Ignore stale outcomes so an older save can never clobber a newer edit.
         if (seqMap.get(fieldKey) !== seq) return;
         dirtyPatchesRef.current.delete(fieldKey);
+        if (conflictDraftsRef.current.has(fieldKey)) {
+          const nextConflict = new Map(conflictDraftsRef.current);
+          nextConflict.delete(fieldKey);
+          setConflictDrafts(nextConflict);
+        }
+        if (changesRef.current) {
+          changesRef.current = {
+            ...changesRef.current,
+            marks: applyMarkPatch(normalizeServerMarks(changesRef.current.marks), patch),
+          };
+        }
         const sentText = "note" in patch && typeof patch.note === "string"
           ? patch.note
           : "answer" in patch && typeof patch.answer === "string"
@@ -484,6 +545,9 @@ export function ConferenceChanges({
         if (failedKeysRef.current.size > 0) {
           setSaveState("error");
           setSaveError(Array.from(failedKeysRef.current.values())[0] ?? "");
+        } else if (conflictDraftsRef.current.size > 0) {
+          setSaveState("error");
+          setSaveError(CONFLICT_DRAFT_MESSAGE);
         } else if (inFlightSaveCountRef.current === 0 && timersRef.current.size === 0) {
           setSaveState("saved");
         }
@@ -506,8 +570,6 @@ export function ConferenceChanges({
         setSaveError(msg);
       }
     });
-    saveQueueRef.current = task;
-    return task;
   }
 
   const isGenerating = generating || changes?.final === false;
@@ -558,56 +620,126 @@ export function ConferenceChanges({
     void sendPatchNow(fieldKey, patch, nextFieldSeq(fieldKey));
   }
 
+  function savePreservedChanges() {
+    if (locked || !editsAllowed || conflictDraftsRef.current.size === 0) return;
+    const entries = Array.from(conflictDraftsRef.current.entries());
+    for (const [fieldKey, patch] of entries) {
+      const seq = nextFieldSeq(fieldKey);
+      void sendPatchNow(fieldKey, patch, seq);
+    }
+  }
+
+  function discardPreservedChanges() {
+    if (conflictDraftsRef.current.size === 0) return;
+    for (const timer of timersRef.current.values()) clearTimeout(timer);
+    timersRef.current.clear();
+    debouncedPatchesRef.current.clear();
+    dirtyPatchesRef.current.clear();
+    setConflictDrafts(new Map());
+    failedKeysRef.current.clear();
+    const seqMap = getRoomFieldSeq(roomIdRef.current);
+    fieldSeqRef.current = seqMap;
+    for (const [key, seq] of seqMap.entries()) {
+      seqMap.set(key, seq + 1);
+    }
+    const serverMarks = normalizeServerMarks(changesRef.current?.marks);
+    setMarksSynced(serverMarks);
+    seedSentValues(serverMarks);
+    setSaveState("idle");
+    setSaveError("");
+  }
+
   const latestRound = room.rounds.at(-1);
   const latestRoundId = latestRound?.roundId ?? null;
   const latestRoundStatus = latestRound?.status ?? null;
 
   useEffect(() => {
+    if (!pollActive) return;
     const abort = new AbortController();
+    const activeRoomId = room.id;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let pollAttempts = 0;
 
     const schedulePoll = () => {
       if (abort.signal.aborted || pollAttempts >= POLL_MAX_ATTEMPTS) {
-        if (!abort.signal.aborted) setGenerating(false);
+        if (!abort.signal.aborted) {
+          setPollActive(false);
+          setGenerating(false);
+        }
         return;
       }
       pollAttempts += 1;
       pollTimer = setTimeout(() => {
         if (abort.signal.aborted) return;
-        void conference.getChanges(room.id, abort.signal)
+        void conference.getChanges(activeRoomId, abort.signal)
           .then(pollRes => {
             if (abort.signal.aborted) return;
             applyServerState(pollRes.changes);
             if (pollRes.generating) {
               setGenerating(true);
               schedulePoll();
+            } else if (pollRes.needsGenerate && pollRes.changes.final === false) {
+              setPollActive(false);
+              setGenerating(true);
+              void conference.generateChanges(activeRoomId)
+                .then(genRes => {
+                  if (!mountedRef.current || roomIdRef.current !== activeRoomId) return;
+                  applyServerState(genRes.changes);
+                })
+                .catch(() => {
+                  /* Plain cards stay read-only; Retry stays available. */
+                })
+                .finally(() => {
+                  if (mountedRef.current && roomIdRef.current === activeRoomId) setGenerating(false);
+                });
             } else {
+              setPollActive(false);
               setGenerating(false);
             }
           })
           .catch(() => {
-            if (!abort.signal.aborted) setGenerating(false);
+            if (!abort.signal.aborted) {
+              setPollActive(false);
+              setGenerating(false);
+            }
           });
       }, POLL_INTERVAL_MS);
     };
 
+    schedulePoll();
+
+    return () => {
+      abort.abort();
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [room.id, pollActive]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    const activeRoomId = room.id;
+
     setLoading(true);
     setLoadError("");
     setGenerating(false);
+    setPollActive(false);
 
-    void conference.getChanges(room.id, abort.signal)
+    const pendingSaves = (roomSaveQueue.get(activeRoomId) ?? Promise.resolve()).catch(() => {});
+    void pendingSaves
+      .then(() => {
+        if (abort.signal.aborted) return null;
+        return conference.getChanges(activeRoomId, abort.signal);
+      })
       .then(res => {
-        if (abort.signal.aborted) return;
+        if (!res || abort.signal.aborted) return;
         applyServerState(res.changes);
         setLoading(false);
 
         if (res.generating) {
           setGenerating(true);
-          schedulePoll();
+          setPollActive(true);
         } else if (res.needsGenerate) {
           setGenerating(true);
-          void conference.generateChanges(room.id, abort.signal)
+          void conference.generateChanges(activeRoomId, abort.signal)
             .then(genRes => {
               if (abort.signal.aborted) return;
               applyServerState(genRes.changes);
@@ -628,7 +760,6 @@ export function ConferenceChanges({
 
     return () => {
       abort.abort();
-      if (pollTimer) clearTimeout(pollTimer);
     };
   }, [room.id, latestRoundId, latestRoundStatus]);
 
@@ -737,6 +868,34 @@ export function ConferenceChanges({
           )}
         </div>
       </div>
+
+      {conflictDraftCount > 0 && (
+        <div className="cc-banner is-error" role="alert" data-testid="conf-changes-conflict-banner">
+          <span className="cc-banner-text">
+            {CONFLICT_DRAFT_MESSAGE} ({conflictDraftCount} pending {conflictDraftCount === 1 ? "change" : "changes"}).
+          </span>
+          <div className="cc-banner-actions">
+            <button
+              type="button"
+              className={secondaryBtn}
+              data-testid="conf-changes-save-preserved"
+              disabled={editsLocked}
+              onClick={savePreservedChanges}
+            >
+              Save preserved changes
+            </button>
+            <button
+              type="button"
+              className={secondaryBtn}
+              data-testid="conf-changes-discard-preserved"
+              disabled={saveState === "saving"}
+              onClick={discardPreservedChanges}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {changes?.source === "fallback" && (
         <div className="cc-banner is-fallback" role="status" data-testid="conf-changes-fallback">

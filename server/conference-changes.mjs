@@ -496,14 +496,17 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
     const validStart =
       idx === 0
       || packetNorm[idx - 1] === "\n"
-      || /[.!?:;][ \t]+$/.test(lineBefore)
+      || /[.!?][ \t]+$/.test(lineBefore)
       || /^[ \t]*(?:[-*•]+|\d+[.)]|#+)[ \t]+$/.test(lineBefore);
-    const afterChar = idx + qNorm.length < packetNorm.length ? packetNorm[idx + qNorm.length] : "";
-    const validEnd =
-      /[.!?]$/.test(qNorm)
-      || afterChar === ""
-      || afterChar === "\n"
-      || /[.!?;]/.test(afterChar);
+    const endIdx = idx + qNorm.length;
+    const afterChar = endIdx < packetNorm.length ? packetNorm[endIdx] : "";
+    const afterNextChar = endIdx + 1 < packetNorm.length ? packetNorm[endIdx + 1] : "";
+    const isSentenceEndBoundary =
+      /[.!?]/.test(afterChar)
+      && (afterNextChar === "" || afterNextChar === "\n" || /[ \t]/.test(afterNextChar));
+    const validEnd = /[.!?]$/.test(qNorm)
+      ? (afterChar === "" || afterChar === "\n" || /[ \t]/.test(afterChar))
+      : (afterChar === "" || afterChar === "\n" || isSentenceEndBoundary);
     if (validStart && validEnd) return true;
     from = idx + 1;
   }

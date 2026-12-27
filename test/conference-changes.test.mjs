@@ -1403,3 +1403,100 @@ test("Conf41 M1: todayQuote must match on complete statement boundaries (no mid-
   assert.equal(parsed.cards[4].today, "Camp fires burn for six hours.");
   assert.equal(parsed.cards[4].todayQuote, "Camp fires burn for six hours.");
 });
+
+test("Conf44 M1: reject colon-prefixed clauses and mid-decimal period splits in hasCompleteStatementMatch", () => {
+  const room = {
+    title: "Fast Travel Pricing",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        name: "pricing.md",
+        enabled: true,
+        text: [
+          "Myth: Fast travel is available.",
+          "Fast travel costs $4.99 after chapter ten.",
+          "It costs $4.99. Players hate the price.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const prompt = buildChangesPrompt(room);
+  const packetText = /<packet>\n([\s\S]*)\n<\/packet>$/.exec(prompt)[1];
+  assert.ok(packetText.includes("Myth: Fast travel is available."));
+  assert.ok(packetText.includes("Fast travel costs $4.99 after chapter ten."));
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Travel",
+        title: "Colon prefix stripped",
+        today: "Fast travel is available.",
+        todayQuote: "Fast travel is available.",
+        change: "Add fast travel in chapter 2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel is available.", after: "Chapter 2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-decimal split with period",
+        today: "Fast travel costs $4.",
+        todayQuote: "Fast travel costs $4.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel costs $4.", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Mid-decimal split without period",
+        today: "Fast travel costs $4",
+        todayQuote: "Fast travel costs $4",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "Fast travel costs $4", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Complete decimal price preserved",
+        today: "Fast travel costs $4.99 after chapter ten.",
+        todayQuote: "Fast travel costs $4.99 after chapter ten.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+        picture: { kind: "swap", before: "$4.99", after: "$2" },
+      },
+      {
+        section: "Travel",
+        title: "Sentence after decimal price preserved",
+        today: "Players hate the price.",
+        todayQuote: "Players hate the price.",
+        change: "Lower fast travel cost to $2.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetText);
+
+  // Colon-prefixed clause stripped -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[0].today, "Not stated");
+  assert.equal(parsed.cards[0].todayQuote, undefined);
+  assert.equal(parsed.cards[0].picture.before, "Not stated");
+
+  // Mid-decimal split with trailing period -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[1].today, "Not stated");
+  assert.equal(parsed.cards[1].todayQuote, undefined);
+  assert.equal(parsed.cards[1].picture.before, "Not stated");
+
+  // Mid-decimal split without trailing period -> Not stated (both today and swap.before).
+  assert.equal(parsed.cards[2].today, "Not stated");
+  assert.equal(parsed.cards[2].todayQuote, undefined);
+  assert.equal(parsed.cards[2].picture.before, "Not stated");
+
+  // Complete decimal statement -> preserved intact (both today and swap.before).
+  assert.equal(parsed.cards[3].today, "Fast travel costs $4.99 after chapter ten.");
+  assert.equal(parsed.cards[3].todayQuote, "Fast travel costs $4.99 after chapter ten.");
+  assert.equal(parsed.cards[3].picture.before, "Fast travel costs $4.99 after chapter ten.");
+
+  // Following complete sentence after a decimal number -> preserved intact.
+  assert.equal(parsed.cards[4].today, "Players hate the price.");
+  assert.equal(parsed.cards[4].todayQuote, "Players hate the price.");
+});

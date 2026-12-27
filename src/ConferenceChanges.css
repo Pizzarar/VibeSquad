@@ -214,6 +214,13 @@ html[data-skin="final-mock"] .cc-banner {
   overflow-wrap: anywhere;
 }
 
+.cc-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .cc-loading,
 .cc-empty {
   padding: 18px;
