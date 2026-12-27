@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { deflateRawSync } from "node:zlib";
 import { handleEnter } from "../server/auth.mjs";
-import { buildAndroidApk, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin, redactBuildOutput, runRedactedCommand } from "../server/build-android.mjs";
+import { buildAndroidApk, createLineRedactor, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin, redactBuildOutput, runRedactedCommand, runRedactedCommandSync } from "../server/build-android.mjs";
 import { hostPathPrefixes } from "../server/rust-path-remap.mjs";
 import { diagError, diagLines, installDiagOverlay } from "../src/diagOverlay.ts";
 import { isAndroidApkPath } from "../server/vibesquad-api.mjs";
@@ -258,7 +258,7 @@ describe("idea-3769 failure output redaction", () => {
     assert.match(redacted, /\/vibesquad=\/vibesquad/);
   });
 
-  test("runRedactedCommand keeps compiler env unredacted while redacting stdout, stderr, and thrown error", () => {
+  test("runRedactedCommand keeps compiler env unredacted while redacting stdout, stderr, and thrown error", async () => {
     const outChunks = [];
     const errChunks = [];
     const secretHome = "C:\\Users\\SecretCompilerOwner";
@@ -266,11 +266,11 @@ describe("idea-3769 failure output redaction", () => {
     const script = [
       `process.stdout.write("stdout:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
       `process.stderr.write("stderr:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
-      `process.exit(1);`,
+      `process.exitCode = 7;`,
     ].join("");
     let caught = null;
     try {
-      runRedactedCommand(process.execPath, ["-e", script], {
+      await runRedactedCommand(process.execPath, ["-e", script], {
         env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: `--remap-path-prefix=${secretHome}=/home\x1f--remap-path-prefix=\\\\?\\${secretHome}=/home` },
         redactPrefixes: prefixes,
         stdoutWrite: (s) => outChunks.push(s),
@@ -284,7 +284,173 @@ describe("idea-3769 failure output redaction", () => {
     const err = errChunks.join("");
     assert.match(out, /stdout:--remap-path-prefix=\/home=\/home/);
     assert.match(err, /stderr:--remap-path-prefix=\/home=\/home/);
-    assert.doesNotMatch(out + err + caught.message + caught.stdout + caught.stderr, /SecretCompilerOwner/i);
+    assert.equal(caught.status, 7);
+    assert.equal(caught.signal, null);
+    assert.equal(typeof caught.pid, "number");
+    assert.ok(caught.pid > 0, "expected numeric child pid");
+    assert.equal(caught.stdout, null);
+    assert.equal(caught.stderr, null);
+    assert.deepEqual(caught.output, [null, null, null]);
+    assert.equal(caught.message, `Command failed: ${process.execPath} -e ${script}`);
+    assert.doesNotMatch(out + err + caught.message, /SecretCompilerOwner/i);
+  });
+
+  test("createLineRedactor holds partial lines across chunk splits, CRLF, progress CR, and split UTF-8", () => {
+    const secretHome = "C:\\Users\\SplitSecretUser";
+    const prefixes = hostPathPrefixes({ home: secretHome, repoRoots: [], platform: "win32" });
+    const emitted = [];
+    const r = createLineRedactor(prefixes, (s) => emitted.push(s));
+
+    // Path split across 3 chunks without a newline yet.
+    r.push("err: C:\\Users\\Sp");
+    r.push("litSecret");
+    assert.equal(emitted.length, 0, "partial line must be held until newline or flush");
+    r.push("User\\src\\main.rs\n");
+    assert.deepEqual(emitted, ["err: /home\\src\\main.rs\n"]);
+
+    // CRLF split across chunks.
+    r.push(`crlf:${secretHome}\r`);
+    assert.equal(emitted.length, 1, "trailing CR must wait to check for LF");
+    r.push("\nnext\n");
+    assert.deepEqual(emitted.slice(1), ["crlf:/home\r\nnext\n"]);
+
+    // Bare CR progress update followed by another progress update.
+    r.push(`prog1:${secretHome}\rprog2:${secretHome}\r`);
+    assert.deepEqual(emitted.slice(2), ["prog1:/home\r"]);
+
+    // Split multi-byte UTF-8 character across Buffer chunks + trailing partial line flushed on close.
+    const box = Buffer.from(`─${secretHome}`, "utf8");
+    r.push(box.subarray(0, 1));
+    assert.equal(emitted.length, 3, "incomplete UTF-8 byte held until complete");
+    r.push(box.subarray(1));
+    assert.deepEqual(emitted.slice(3), ["prog2:/home\r"], "trailing CR resolved once next char arrived; partial line held");
+    r.flush();
+    r.flush(); // idempotent
+    assert.deepEqual(emitted.slice(4), ["─/home"]);
+    assert.doesNotMatch(emitted.join(""), /SplitSecretUser/i);
+  });
+
+  test("runRedactedCommand streams live in order before exit and redacts chunk-split paths", async () => {
+    const secretHome = "C:\\Users\\LiveStreamOwner";
+    const prefixes = hostPathPrefixes({ home: secretHome, repoRoots: [], platform: "win32" });
+    const events = [];
+    const script = [
+      `process.stdout.write("out:C:\\\\Users\\\\Live");`,
+      `setTimeout(() => {`,
+      `  process.stdout.write("StreamOwner\\\\a.rs\\n");`,
+      `  setTimeout(() => {`,
+      `    process.stderr.write("err:1:${secretHome.replace(/\\/g, "\\\\")}\\n");`,
+      `    setTimeout(() => {`,
+      `      process.stdout.write("out:2:tail:${secretHome.replace(/\\/g, "\\\\")}");`,
+      `    }, 40);`,
+      `  }, 40);`,
+      `}, 40);`,
+    ].join("\n");
+    const t0 = Date.now();
+    await runRedactedCommand(process.execPath, ["-e", script], {
+      redactPrefixes: prefixes,
+      stdoutWrite: (s) => events.push({ stream: "out", text: s, at: Date.now() - t0 }),
+      stderrWrite: (s) => events.push({ stream: "err", text: s, at: Date.now() - t0 }),
+    });
+    const totalMs = Date.now() - t0;
+    assert.equal(events.length, 3, `expected 3 live events, got ${JSON.stringify(events)}`);
+    assert.equal(events[0].stream, "out");
+    assert.equal(events[0].text, "out:/home\\a.rs\n");
+    assert.equal(events[1].stream, "err");
+    assert.equal(events[1].text, "err:1:/home\n");
+    assert.equal(events[2].stream, "out");
+    assert.equal(events[2].text, "out:2:tail:/home");
+    // Chunks must arrive progressively before exit, not buffered until the end.
+    assert.ok(events[0].at < events[2].at, `expected out1 (${events[0].at}ms) before tail (${events[2].at}ms)`);
+    assert.ok(events[1].at < totalMs, `expected err (${events[1].at}ms) before exit (${totalMs}ms)`);
+    assert.doesNotMatch(events.map((e) => e.text).join(""), /LiveStreamOwner/i);
+  });
+
+  test("runRedactedCommand streams large output with no maxBuffer cap", async () => {
+    const src = readFileSync(new URL("../server/build-android.mjs", import.meta.url), "utf8");
+    const fnStart = src.indexOf("export function runRedactedCommand(");
+    const fnBody = src.slice(fnStart, src.indexOf("function replayRedactedStreamFile("));
+    assert.doesNotMatch(fnBody, /maxBuffer|spawnSync/);
+    let totalBytes = 0;
+    const lineCount = 4000;
+    const script = [
+      `const line = "build-log:" + "x".repeat(250) + "\\n";`,
+      `for (let i = 0; i < ${lineCount}; i++) process.stdout.write(line);`,
+    ].join("");
+    await runRedactedCommand(process.execPath, ["-e", script], {
+      redactPrefixes: [],
+      stdoutWrite: (s) => { totalBytes += s.length; },
+      stderrWrite: () => {},
+    });
+    assert.equal(totalBytes, lineCount * ("build-log:".length + 250 + 1));
+  });
+
+  test("runRedactedCommand error shape matches execFileSync on signal and ENOENT", async () => {
+    let sigErr = null;
+    try {
+      await runRedactedCommand(process.execPath, ["-e", 'process.kill(process.pid, "SIGTERM")']);
+    } catch (err) {
+      sigErr = err;
+    }
+    assert.ok(sigErr);
+    assert.equal(sigErr.status, null);
+    assert.equal(sigErr.signal, "SIGTERM");
+    assert.equal(typeof sigErr.pid, "number");
+    assert.ok(sigErr.pid > 0);
+    assert.match(sigErr.message, /^Command failed: /);
+    assert.doesNotMatch(sigErr.message, /\(exit /);
+
+    let enoentErr = null;
+    const missingCmd = "nonexistent-vs-build-cmd-idea-3769";
+    try {
+      await runRedactedCommand(missingCmd, []);
+    } catch (err) {
+      enoentErr = err;
+    }
+    assert.ok(enoentErr);
+    assert.equal(enoentErr.code, "ENOENT");
+    assert.equal(enoentErr.status, null);
+    assert.equal(enoentErr.signal, null);
+    assert.equal(typeof enoentErr.pid, "number");
+    assert.ok(enoentErr.syscall);
+    assert.equal(enoentErr.path, missingCmd);
+  });
+
+  test("runRedactedCommandSync preserves env, interleaving, redaction, and error shape", () => {
+    const secretHome = "C:\\Users\\SyncSecretOwner";
+    const prefixes = hostPathPrefixes({ home: secretHome, repoRoots: [], platform: "win32" });
+    const order = [];
+    const script = [
+      `process.stdout.write("o1:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
+      `process.stderr.write("e1:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
+      `process.stdout.write("o2:tail");`,
+      `process.exitCode = 3;`,
+    ].join("");
+    let caught = null;
+    try {
+      runRedactedCommandSync(process.execPath, ["-e", script], {
+        env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: `--remap-path-prefix=${secretHome}=/home` },
+        redactPrefixes: prefixes,
+        stdoutWrite: (s) => order.push(`out:${s}`),
+        stderrWrite: (s) => order.push(`err:${s}`),
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught);
+    assert.equal(caught.status, 3);
+    assert.equal(caught.signal, null);
+    assert.equal(typeof caught.pid, "number");
+    assert.ok(caught.pid > 0);
+    assert.equal(caught.stdout, null);
+    assert.equal(caught.stderr, null);
+    assert.deepEqual(caught.output, [null, null, null]);
+    assert.equal(caught.message, `Command failed: ${process.execPath} -e ${script}`);
+    const combined = order.join("");
+    assert.match(combined, /out:o1:--remap-path-prefix=\/home=\/home/);
+    assert.match(combined, /err:e1:--remap-path-prefix=\/home=\/home/);
+    assert.match(combined, /out:o2:tail/);
+    assert.doesNotMatch(combined + caught.message, /SyncSecretOwner/i);
   });
 
   test("buildAndroidApk keeps unredacted env for child while redacting failure stderr, USERPROFILE, and thrown error", () => {

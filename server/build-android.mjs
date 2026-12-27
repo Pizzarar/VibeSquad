@@ -1,9 +1,10 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { inflateRawSync } from "node:zlib";
 import { findBuiltApk } from "./android-apk-paths.mjs";
 import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
@@ -1151,13 +1152,20 @@ export function redactBuildOutput(text, prefixes = []) {
   });
 }
 
+const defaultStdoutWrite = (chunk) => process.stdout.write(chunk);
+const defaultStderrWrite = (chunk) => process.stderr.write(chunk);
+
 function redactBuildError(err, prefixes) {
   if (!err || typeof err !== "object") return err;
   const out = new Error(redactBuildOutput(err.message ?? String(err), prefixes));
   out.name = err.name || "Error";
   if (err.code !== undefined) out.code = err.code;
+  if (err.errno !== undefined) out.errno = err.errno;
+  if (err.syscall !== undefined) out.syscall = err.syscall;
+  if (err.path !== undefined) out.path = typeof err.path === "string" ? redactBuildOutput(err.path, prefixes) : err.path;
   if (err.status !== undefined) out.status = err.status;
   if (err.signal !== undefined) out.signal = err.signal;
+  if (err.pid !== undefined) out.pid = err.pid;
   if (err.stdout !== undefined && err.stdout !== null) out.stdout = redactBuildOutput(err.stdout, prefixes);
   if (err.stderr !== undefined && err.stderr !== null) out.stderr = redactBuildOutput(err.stderr, prefixes);
   if (Array.isArray(err.output)) {
@@ -1168,35 +1176,190 @@ function redactBuildError(err, prefixes) {
 }
 
 /**
- * Runs a build subprocess synchronously while keeping `env` untouched for the compiler, capturing stdout/stderr,
- * redacting `redactPrefixes` from everything written to `stdoutWrite`/`stderrWrite` and from any thrown error.
+ * Creates a line-buffered streaming redactor. Complete lines (terminated by `\n`, `\r\n`, or `\r` followed by more data)
+ * are redacted and forwarded to `write` immediately; the trailing partial line is held until the next chunk or `flush()`
+ * so build-host paths cannot leak by splitting across stream chunks. Uses `StringDecoder` to preserve split UTF-8 bytes.
+ */
+export function createLineRedactor(prefixes = [], write = () => {}) {
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  let flushed = false;
+  const emitLines = () => {
+    let out = "";
+    let start = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const ch = buf.charCodeAt(i);
+      if (ch === 10 /* \n */) {
+        out += redactBuildOutput(buf.slice(start, i + 1), prefixes);
+        start = i + 1;
+      } else if (ch === 13 /* \r */) {
+        if (i + 1 >= buf.length) break; // wait to distinguish bare \r from \r\n split across chunks
+        if (buf.charCodeAt(i + 1) === 10) {
+          out += redactBuildOutput(buf.slice(start, i + 2), prefixes);
+          i += 1;
+          start = i + 1;
+        } else {
+          out += redactBuildOutput(buf.slice(start, i + 1), prefixes);
+          start = i + 1;
+        }
+      }
+    }
+    if (start > 0) buf = buf.slice(start);
+    if (out) write(out);
+  };
+  return {
+    push(chunk) {
+      if (chunk === null || chunk === undefined) return;
+      flushed = false;
+      const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
+      if (!text) return;
+      buf += text;
+      emitLines();
+    },
+    flush() {
+      if (flushed) return;
+      flushed = true;
+      buf += decoder.end();
+      emitLines();
+      if (buf) {
+        const tail = buf;
+        buf = "";
+        write(redactBuildOutput(tail, prefixes));
+      }
+    },
+  };
+}
+
+function makeExecError(cmd, args, { status = null, signal = null, pid, error = null }, redactPrefixes = []) {
+  const message = error
+    ? redactBuildOutput(error.message ?? String(error), redactPrefixes)
+    : `Command failed: ${redactBuildOutput([cmd, ...args].join(" "), redactPrefixes)}`;
+  const err = new Error(message);
+  err.status = status ?? null;
+  err.signal = signal ?? null;
+  if (pid !== undefined) err.pid = pid;
+  if (error) {
+    if (error.code !== undefined) err.code = error.code;
+    if (error.errno !== undefined) err.errno = error.errno;
+    if (error.syscall !== undefined) err.syscall = error.syscall;
+    if (error.path !== undefined) err.path = typeof error.path === "string" ? redactBuildOutput(error.path, redactPrefixes) : error.path;
+  }
+  err.stdout = null;
+  err.stderr = null;
+  err.output = [null, null, null];
+  return err;
+}
+
+/**
+ * Spawns a build subprocess with piped stdout/stderr, streaming each line live through `createLineRedactor` to
+ * `stdoutWrite`/`stderrWrite` with no buffer cap while keeping `env` untouched for the compiler. Rejects with an
+ * Error matching `execFileSync(..., { stdio: "inherit" })` semantics (`status`, `signal`, `pid`, redacted message).
  */
 export function runRedactedCommand(cmd, args, {
   redactPrefixes = [],
-  stdoutWrite = (chunk) => process.stdout.write(chunk),
-  stderrWrite = (chunk) => process.stderr.write(chunk),
-  maxBuffer = 64 * 1024 * 1024,
+  stdoutWrite = defaultStdoutWrite,
+  stderrWrite = defaultStderrWrite,
   ...spawnOpts
 } = {}) {
-  const res = spawnSync(cmd, args, { ...spawnOpts, stdio: ["inherit", "pipe", "pipe"], maxBuffer });
-  const outText = res.stdout ? redactBuildOutput(res.stdout, redactPrefixes) : "";
-  const errText = res.stderr ? redactBuildOutput(res.stderr, redactPrefixes) : "";
-  if (outText) stdoutWrite(outText);
-  if (errText) stderrWrite(errText);
-  if (res.error || res.status !== 0 || res.signal) {
-    const msg = res.error
-      ? redactBuildOutput(res.error.message, redactPrefixes)
-      : `Command failed: ${redactBuildOutput([cmd, ...args].join(" "), redactPrefixes)} (exit ${res.status ?? res.signal})`;
-    const err = new Error(msg);
-    err.status = res.status;
-    err.signal = res.signal;
-    if (res.error?.code) err.code = res.error.code;
-    err.stdout = outText;
-    err.stderr = errText;
-    err.output = [null, outText, errText];
-    throw err;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, { ...spawnOpts, stdio: ["inherit", "pipe", "pipe"] });
+    const outRedactor = createLineRedactor(redactPrefixes, stdoutWrite);
+    const errRedactor = createLineRedactor(redactPrefixes, stderrWrite);
+    let settled = false;
+    let spawnErr = null;
+    const finish = (status, signal) => {
+      if (settled) return;
+      settled = true;
+      outRedactor.flush();
+      errRedactor.flush();
+      if (spawnErr || status !== 0 || signal) {
+        rejectPromise(makeExecError(cmd, args, { status, signal, pid: child.pid ?? 0, error: spawnErr }, redactPrefixes));
+      } else {
+        resolvePromise(null);
+      }
+    };
+    child.stdout?.on("data", (chunk) => outRedactor.push(chunk));
+    child.stderr?.on("data", (chunk) => errRedactor.push(chunk));
+    child.stdout?.on("end", () => outRedactor.flush());
+    child.stderr?.on("end", () => errRedactor.flush());
+    child.on("error", (err) => {
+      spawnErr = err;
+      if (!child.pid) finish(null, null);
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+  });
+}
+
+function replayRedactedStreamFile(streamPath, stdoutWrite, stderrWrite) {
+  if (!existsSync(streamPath)) return;
+  const fd = openSync(streamPath, "r");
+  const decoder = new StringDecoder("utf8");
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  let pending = "";
+  const emitRecord = (line) => {
+    if (!line) return;
+    const rec = JSON.parse(line);
+    if (rec.s === "err") stderrWrite(rec.d);
+    else stdoutWrite(rec.d);
+  };
+  try {
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      pending += decoder.write(buf.subarray(0, n));
+      let nl;
+      while ((nl = pending.indexOf("\n")) !== -1) {
+        emitRecord(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+    }
+    pending += decoder.end();
+    if (pending.trim()) emitRecord(pending);
+  } finally {
+    closeSync(fd);
   }
-  return res.stdout;
+}
+
+/**
+ * Synchronous bridge for `buildAndroidApk` (kept sync to preserve its exported contract across callers/tests).
+ * Runs `runRedactedCommand` in a Node helper process that inherits stdio directly when `stdoutWrite`/`stderrWrite`
+ * are defaults (live interleaved output, zero `maxBuffer` cap, unchanged child `env`, Win32-safe without extra fds).
+ */
+export function runRedactedCommandSync(cmd, args, {
+  redactPrefixes = [],
+  stdoutWrite = defaultStdoutWrite,
+  stderrWrite = defaultStderrWrite,
+  cwd,
+  env,
+  ...spawnOpts
+} = {}) {
+  const inherit = stdoutWrite === defaultStdoutWrite && stderrWrite === defaultStderrWrite;
+  const tmpDir = mkdtempSync(join(tmpdir(), "vs-redact-"));
+  const cfgPath = join(tmpDir, "cfg.json");
+  const metaPath = join(tmpDir, "meta.json");
+  const streamPath = inherit ? null : join(tmpDir, "stream.jsonl");
+  writeFileSync(cfgPath, JSON.stringify({ cmd, args, cwd, redactPrefixes, metaPath, streamPath }), "utf8");
+  try {
+    const res = spawnSync(
+      process.execPath,
+      [import.meta.filename, "--__vs-redact-exec", cfgPath],
+      { ...spawnOpts, cwd, env, stdio: ["inherit", "inherit", "inherit"] },
+    );
+    if (streamPath) replayRedactedStreamFile(streamPath, stdoutWrite, stderrWrite);
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      if (meta.error || meta.status !== 0 || meta.signal) {
+        throw makeExecError(cmd, args, meta, redactPrefixes);
+      }
+      return null;
+    }
+    if (res.error || res.status !== 0 || res.signal) {
+      throw makeExecError(cmd, args, { status: res.status, signal: res.signal, pid: res.pid ?? 0, error: res.error }, redactPrefixes);
+    }
+    return null;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -1218,8 +1381,8 @@ export function buildAndroidApk({
   platform = process.platform,
   home = homedir(),
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
-  stdoutWrite = (chunk) => process.stdout.write(chunk),
-  stderrWrite = (chunk) => process.stderr.write(chunk),
+  stdoutWrite = defaultStdoutWrite,
+  stderrWrite = defaultStderrWrite,
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
   sideload = sideload || debug;
@@ -1244,7 +1407,7 @@ export function buildAndroidApk({
   const run = (cmd, args, opts = {}) => {
     const callOpts = { cwd: rootDir, env: androidEnv, ...opts };
     if (exec === execFileSync) {
-      return runRedactedCommand(cmd, args, { ...callOpts, redactPrefixes, stdoutWrite, stderrWrite });
+      return runRedactedCommandSync(cmd, args, { ...callOpts, redactPrefixes, stdoutWrite, stderrWrite });
     }
     try {
       return exec(cmd, args, { ...callOpts, stdio: "inherit" });
@@ -1394,16 +1557,49 @@ export function buildAndroidApk({
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 if (isMain) {
-  const scanOnly = parseScanOnlyArgs(process.argv.slice(2));
-  if (scanOnly) {
-    try {
-      scanArtifactFile(scanOnly.scanOnly, { home: scanOnly.home, platform: scanOnly.platform });
-    } catch (err) {
-      console.error(err.message);
-      process.exit(1);
-    }
+  if (process.argv[2] === "--__vs-redact-exec" && process.argv[3]) {
+    const cfgPath = process.argv[3];
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    try { unlinkSync(cfgPath); } catch {}
+    const streamFd = cfg.streamPath ? openSync(cfg.streamPath, "a") : null;
+    const writeCaptured = (s) => (chunk) => {
+      writeSync(streamFd, JSON.stringify({ s, d: chunk }) + "\n");
+    };
+    const stdoutWrite = streamFd !== null ? writeCaptured("out") : defaultStdoutWrite;
+    const stderrWrite = streamFd !== null ? writeCaptured("err") : defaultStderrWrite;
+    runRedactedCommand(cfg.cmd, cfg.args, { cwd: cfg.cwd, redactPrefixes: cfg.redactPrefixes, stdoutWrite, stderrWrite })
+      .then(
+        () => ({ pid: 0, status: 0, signal: null, error: null }),
+        (err) => ({
+          pid: err.pid ?? 0,
+          status: err.status ?? null,
+          signal: err.signal ?? null,
+          error: err.code !== undefined
+            ? { message: err.message, code: err.code, errno: err.errno, syscall: err.syscall, path: err.path }
+            : null,
+        }),
+      )
+      .then((meta) => {
+        if (streamFd !== null) closeSync(streamFd);
+        writeFileSync(cfg.metaPath, JSON.stringify(meta), "utf8");
+      })
+      .catch((err) => {
+        if (streamFd !== null) { try { closeSync(streamFd); } catch {} }
+        console.error(err?.message ?? String(err));
+        process.exit(1);
+      });
   } else {
-    const o = parseBuildArgs(process.argv.slice(2));
-    buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
+    const scanOnly = parseScanOnlyArgs(process.argv.slice(2));
+    if (scanOnly) {
+      try {
+        scanArtifactFile(scanOnly.scanOnly, { home: scanOnly.home, platform: scanOnly.platform });
+      } catch (err) {
+        console.error(err.message);
+        process.exit(1);
+      }
+    } else {
+      const o = parseBuildArgs(process.argv.slice(2));
+      buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
+    }
   }
 }
