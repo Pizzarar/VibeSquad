@@ -34,26 +34,31 @@ const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null &
 export function agyTranscriptPath(sessionId, home = process.env.VS_AGY_HOME || os.homedir()) {
   return path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 }
-// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). Returns undefined if
-// the file is missing/unreadable or has no PLANNER_RESPONSE yet.
-export function lastPlannerContext(file) {
+// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). When `since` is
+// supplied (the transcript byte size at turn start), only entries appended at or after `since` are accepted so a stale
+// reading from an earlier turn is never reused. Returns undefined if the file is missing/unreadable or has no matching
+// PLANNER_RESPONSE written at or after `since`.
+export function lastPlannerContext(file, since = 0) {
+  if (!Number.isFinite(since) || since < 0) return undefined;
   let fd;
   try {
     fd = openSync(file, 'r');
     const size = fstatSync(fd).size;
+    if (size <= since) return undefined;
     for (let win = 64 * 1024; ; win *= 4) {
-      const n = Math.min(size, win);
+      const start = Math.max(since, size - win);
+      const n = size - start;
       const buf = Buffer.alloc(n);
-      readSync(fd, buf, 0, n, size - n);
+      readSync(fd, buf, 0, n, start);
       const lines = buf.toString('utf8').split('\n');
-      if (n < size) lines.shift(); // first line is cut mid-way
+      if (start > since) lines.shift(); // first line is cut mid-way
       for (let i = lines.length - 1; i >= 0; i--) {
         if (!lines[i].includes('"PLANNER_RESPONSE"')) continue;
         let m; try { m = JSON.parse(lines[i]); } catch { continue; }
         if (m.type !== 'PLANNER_RESPONSE' || !Number.isFinite(m.input_tokens)) continue;
         return m.input_tokens + (num(m.cache_read_tokens) ?? 0) + (num(m.output_tokens) ?? 0);
       }
-      if (n >= size || win >= 4 * 1024 * 1024) return undefined;
+      if (start <= since || win >= 4 * 1024 * 1024) return undefined;
     }
   } catch { return undefined; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
 }
@@ -1063,8 +1068,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         compactHeld = null;
         turnHasModelOutput = false;
         postCompactHeld = null;
-        // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
-        const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
+        // K2b + idea-3937 H2: byte offset of the agy transcript when this turn starts so neither /compact `after`
+        // nor the context fallback ever reads a PLANNER_RESPONSE written by an earlier turn.
+        const transcriptStart = synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
         try {
           // Only here is the actual selection known and every queued turn
           // serialized behind the preceding turn_done, including on resume.
@@ -1156,7 +1162,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
             // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
             // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
-            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId));
+            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId), transcriptStart ?? 0);
             // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
             if (tok && !(turnCancelled && postCompact && !turnHasModelOutput)) {
               if (postCompact && !turnCancelled) postCompact = false;

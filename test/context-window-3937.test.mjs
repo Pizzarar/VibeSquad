@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Runner } from "../runner/runner.mjs";
@@ -840,4 +840,89 @@ test("Bug894 H1: Claude tags assistant usage with message.model and matches resu
 
   runner.shutdown?.();
   await tick(20);
+});
+
+test("Bug894 H2: Antigravity transcript fallback ignores prior turn entries after effort change", async () => {
+  const home = tmp();
+  const agyHome = tmp();
+  const sessionId = "acp-h2-transcript";
+  const trDir = path.join(agyHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+  mkdirSync(trDir, { recursive: true });
+  const trFile = path.join(trDir, "transcript.jsonl");
+  const prevAgyHome = process.env.VS_AGY_HOME;
+  process.env.VS_AGY_HOME = agyHome;
+  let promptTurn = 0;
+  try {
+    const spawnImpl = () => {
+      const child = makeChild();
+      child.stdin.on("data", (buf) => {
+        for (const line of String(buf).split("\n").filter(Boolean)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+          } else if (m.method === "session/new") {
+            child.push({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: {
+                sessionId,
+                models: {
+                  currentModelId: "gemini-4-neon[medium]",
+                  availableModels: [
+                    { modelId: "gemini-4-neon[medium]" },
+                    { modelId: "gemini-4-neon[high]" },
+                  ],
+                },
+              },
+            });
+          } else if (m.method === "session/set_model") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: {} });
+          } else if (m.method === "session/prompt") {
+            promptTurn += 1;
+            if (promptTurn === 1) {
+              writeFileSync(trFile, JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 100_000, cache_read_tokens: 20_000, output_tokens: 5_000 }) + "\n");
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 120_000, outputTokens: 5_000 } } });
+            } else {
+              // No new transcript entry written on Neon high; must not reuse Neon medium's 125,000 entry.
+              child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 10_000, outputTokens: 1_000 } } });
+            }
+          }
+        }
+      });
+      return child;
+    };
+    const dir = path.join(home, "agents");
+    const runner = new Runner({
+      dir,
+      adapters: { "antigravity-cli": createAcpAdapter({ spawnImpl, provider: "antigravity-cli", name: "agy", command: "agy", args: [] }) },
+      parkGraceMs: 60_000,
+    });
+    const id = runner.create({ provider: "antigravity-cli", model: "gemini-4-neon[medium]", cwd: home, meta: { role: "worker" } });
+
+    runner.send(id, "turn 1");
+    await tick(80);
+    assert.equal(runner.status(id).usage.model, "gemini-4-neon[medium]");
+    assert.equal(runner.status(id).usage.contextTokens, 125_000);
+
+    runner.setConfig(id, { thinkingOptionId: "high" });
+    await tick(30);
+    runner.send(id, "turn 2");
+    await tick(80);
+
+    const stRunner = runner.status(id);
+    const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+    assert.equal(stRunner.usage.model, "gemini-4-neon[high]");
+    assert.equal(stRunner.usage.contextTokens, 11_000, "must use turn 2 response usage, not stale 125k transcript entry");
+    assert.equal(stRoster.usage.model, "gemini-4-neon[high]");
+    assert.equal(stRoster.usage.contextTokens, 11_000);
+
+    const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(logEvents.filter((e) => e.type === "usage" && e.model === "gemini-4-neon[high]" && e.contextTokens === 125_000).length, 0);
+
+    runner.shutdown?.();
+    await tick(20);
+  } finally {
+    if (prevAgyHome === undefined) delete process.env.VS_AGY_HOME;
+    else process.env.VS_AGY_HOME = prevAgyHome;
+  }
 });
