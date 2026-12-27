@@ -191,8 +191,8 @@ function trackedRepo() {
   put(dir, "dist/index.html", "built"); // gitignored build output
   return dir;
 }
-/** dist/ is gitignored build output here; a no-op build lets runSync stamp it as the build of HEAD. */
-const okBuild = () => ({ ok: true });
+/** dist/ is gitignored build output here; a build that writes dist/index.html (Solid942 H1: required) lets runSync stamp it as the build of HEAD. */
+const okBuild = (root) => { if (root) put(root, "dist/index.html", "built"); return { ok: true }; };
 function fakeInstall() {
   const lad = tmp();
   const runtime = join(lad, "VibeSquad", "runtime");

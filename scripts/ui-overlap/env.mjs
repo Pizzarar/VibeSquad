@@ -1460,6 +1460,8 @@ async function runViteBuild(repoRoot) {
  * UI_OVERLAP_REBUILD=1 forces at most one rebuild per run: it is honoured only when the existing
  * stamp is older than this process's start (PROCESS_START), so parallel test processes share one rebuild.
  */
+export const EMPTY_BUILD_ERROR = "vite build exited 0 but wrote no dist/index.html";
+
 export async function ensureDist({ repoRoot = REPO_ROOT, override = process.env.UI_OVERLAP_REBUILD, build = runViteBuild, runStart = PROCESS_START, lockWaitMs = LOCK_WAIT_MS, pollMs = LOCK_POLL_MS } = {}) {
   const deadline = Date.now() + lockWaitMs;
   for (;;) {
@@ -1469,7 +1471,14 @@ export async function ensureDist({ repoRoot = REPO_ROOT, override = process.env.
     try {
       if (!distNeedsBuild({ repoRoot, override, runStart })) return; // another process built while we waited
       const builtSrcMtime = sourceMtime(repoRoot);
+      // Solid922: remove the old index.html first, so its presence after the build proves this build wrote it (no mtime
+      // compare: a real rewrite on a coarse-timestamp filesystem keeps the same mtimeNs).
+      const distIndex = path.join(repoRoot, "dist", "index.html");
+      fs.rmSync(distIndex, { force: true });
       await build(repoRoot);
+      // Solid916: a vite.config.ts whose import graph has a top-level await made `vite build` exit 0 with no output and no
+      // dist/index.html; never stamp that and run browser tests on it.
+      if (!fs.existsSync(distIndex)) throw new Error(`${EMPTY_BUILD_ERROR} (${distIndex} is missing); check vite.config.ts and the server modules it imports (a top-level await there makes vite exit silently)`);
       writeStamp(repoRoot, builtSrcMtime);
       return;
     } finally {

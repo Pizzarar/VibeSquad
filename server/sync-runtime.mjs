@@ -552,6 +552,8 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
         throw new Error(`refusing staged symlink in runtime path: ${rel}`);
       }
     }
+    // Solid942 H1: with frontend sources present, a staged copy without dist/index.html is never publishable.
+    if (existsSync(join(builtRoot, "src")) && !staged.has(DIST_INDEX_KEY)) throw new Error("staged copy is missing dist/index.html (the frontend build wrote none)");
     if (staged.has(DIST_INDEX_KEY)) {
       const stagedHtml = readFileSync(join(stage, "dist", "index.html"), "utf8");
       const missingAssets = [];
@@ -940,6 +942,8 @@ export function distStatus(repoRoot, head, { git = defaultGit, graph = importGra
   if (!existsSync(join(repoRoot, "src"))) return { stale: false, reason: "no frontend sources" };
   if (!head) return { stale: false, reason: "no git HEAD to compare (forced)" };
   if (!existsSync(join(repoRoot, "dist"))) return { stale: true, reason: "dist/ is missing" };
+  // Solid942 H1: a failed build can leave a valid stamp beside a missing index.html; never trust the stamp then.
+  if (!existsSync(distIndexPath(repoRoot))) return { stale: true, reason: "dist/index.html is missing (a stamp alone does not prove a build)" };
   const stamp = readJson(join(repoRoot, "dist", DIST_STAMP));
   if (typeof stamp?.commit !== "string") return { stale: true, reason: `dist/ has no ${DIST_STAMP} (built outside npm run build / sync)` };
   let ui;
@@ -958,12 +962,23 @@ function writeDistStamp(repoRoot, head, git, graph) {
   writeFileSync(join(repoRoot, "dist", DIST_STAMP), JSON.stringify({ commit: head, dirty, ui, builtAt: new Date().toISOString() }), "utf8");
 }
 
+export const EMPTY_BUILD_ERROR = "vite build exited 0 but wrote no dist/index.html";
+const distIndexPath = (repoRoot) => join(repoRoot, "dist", "index.html");
+/**
+ * Remove any old dist/index.html before a build (Solid922): after the build, its presence is then proof this build wrote it.
+ * No mtime compare, so a real rewrite on a coarse-timestamp filesystem is never mistaken for a no-op build.
+ */
+export function clearDistIndex(repoRoot) { rmSync(distIndexPath(repoRoot), { force: true }); }
+
 /** The frontend half of `npm run build` (vite only: no tsc, no licenses). Never calls sync. `exec`/`exists` for tests. */
-export function viteBuild(repoRoot, { exec = execFileSync, exists = existsSync } = {}) {
+export function viteBuild(repoRoot, { exec = execFileSync, exists = existsSync, clearIndex = clearDistIndex, indexExists = (r) => existsSync(distIndexPath(r)) } = {}) {
   const vite = join(repoRoot, "node_modules", "vite", "bin", "vite.js");
   if (!exists(vite)) return { ok: false, error: `vite is not installed (${vite}); run npm install, then npm run build` };
   try {
+    try { clearIndex(repoRoot); } catch (err) { return { ok: false, error: `could not remove the old dist/index.html before vite build: ${firstLine(err)}` }; }
     exec(process.execPath, [vite, "build"], { cwd: repoRoot, encoding: "utf8", windowsHide: true, timeout: 10 * 60_000, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
+    // Solid916: a top-level await in vite.config.ts's import graph made vite exit 0 silently with no dist/index.html.
+    if (!indexExists(repoRoot)) return { ok: false, error: `${EMPTY_BUILD_ERROR} (dist/index.html is missing); check vite.config.ts and the server modules it imports for a top-level await` };
     return { ok: true };
   } catch (err) {
     const lines = [err?.stderr, err?.stdout].flatMap((s) => String(s ?? "").split("\n")).map((l) => l.trim()).filter(Boolean);
@@ -1301,22 +1316,28 @@ export function runSync({
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
   tip = null, ancestors = [], expectedBase = null, lockHeld = false, ensureDeps = ensureMainNodeModules,
 } = {}) {
-  let head = null;
-  try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
   const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
   const wantExpectedBase = typeof expectedBase === "string" && expectedBase.trim() ? expectedBase.trim() : null;
-  const graph = importGraph(repoRoot);
-  // `npm run build` runs vite and then this script: the dist it just wrote is the build of the current tree.
-  if (!dryRun && !wantTip && head && env.npm_lifecycle_event === "build" && existsSync(join(repoRoot, "dist"))) {
-    try { writeDistStamp(repoRoot, head, git, graph); } catch {}
-  }
-  const runtimeDir = runtimeDirFor(env);
-  // The runtime dir is created only once the git and drain guards and the --no-build check have passed (the sync lock or
-  // syncRuntimeDir, whichever runs first); a failed vite build still leaves the empty dir the lock made.
   const refuse = (why, extra = {}) => {
     log(`[sync-runtime] refused: ${why}; the live runtime is unchanged`);
     return { synced: false, refused: why, ...extra };
   };
+  // `npm run build` runs vite and then this script: the dist it just wrote is the build of the current tree.
+  const postBuild = !dryRun && !wantTip && env.npm_lifecycle_event === "build";
+  // Solid916: vite can exit 0 and write nothing (top-level await in vite.config.ts's import graph); never stamp or sync that.
+  // Solid922: `npm run build` runs `sync-runtime.mjs --clear-dist-index` right before vite, so an index.html here was written
+  // by this build, never a leftover from an earlier one. Solid936 M2: checked before any git call (HEAD is needed only for
+  // the .vs-build.json stamp), so an empty build refuses without running git at all.
+  if (postBuild && !existsSync(distIndexPath(repoRoot))) {
+    return refuse(`${EMPTY_BUILD_ERROR}; check vite.config.ts and the server modules it imports for a top-level await`);
+  }
+  let head = null;
+  try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
+  const graph = importGraph(repoRoot);
+  const runtimeDir = runtimeDirFor(env);
+  // The runtime dir is created only once the git and drain guards and the --no-build check have passed (the sync lock or
+  // syncRuntimeDir, whichever runs first); a failed vite build still leaves the empty dir the lock made.
+  if (postBuild && head) { try { writeDistStamp(repoRoot, head, git, graph); } catch {} }
 
   if (wantExpectedBase !== null && !EXPECTED_BASE_RE.test(wantExpectedBase)) {
     return refuse(`invalid expectedBase ${expectedBase}`);
@@ -1454,7 +1475,8 @@ export function runSync({
       log(`[sync-runtime] building: ${dist.reason}`);
       const b = build(repoRoot);
       if (!b?.ok) return refuse(`dist is stale (${dist.reason}) and the build failed: ${b?.error ?? "unknown error"}`, { baseSha, targetSha, live, dist });
-      try { writeDistStamp(repoRoot, head, git, graph); } catch {}
+      // Solid928 M1: the dist check above runs without Git HEAD too; HEAD is needed only for the .vs-build.json stamp.
+    if (head) { try { writeDistStamp(repoRoot, head, git, graph); } catch {} }
       built = true;
     }
 
@@ -1560,8 +1582,11 @@ export function parseSyncArgv(argv) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const argv = process.argv.slice(2);
-  const parsed = parseSyncArgv(argv);
-  if (parsed.error) {
+  const parsed = argv.length === 1 && argv[0] === "--clear-dist-index" ? { clearDistIndex: true } : parseSyncArgv(argv);
+  if (parsed.clearDistIndex) {
+    // `npm run build`'s pre-vite step (Solid922): npm runs scripts from the package root, so cwd is the repo being built.
+    clearDistIndex(process.cwd());
+  } else if (parsed.error) {
     console.error(`[sync-runtime] ${parsed.error}`);
     process.exitCode = 2;
   } else {

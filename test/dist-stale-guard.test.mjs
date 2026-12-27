@@ -162,7 +162,7 @@ test("a stale lock from a dead holder pid is reclaimed", async () => {
   const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
   writeLock(root, { pid: deadPid, startedAt: Date.now() });
   let builds = 0;
-  await ensureDist({ repoRoot: root, override: null, build: async () => { builds++; } });
+  await ensureDist({ repoRoot: root, override: null, build: async () => { builds++; touch(join(root, "dist", "index.html"), Date.now()); } });
   assert.equal(builds, 1);
 });
 
@@ -171,6 +171,6 @@ test("a stale lock older than 10 minutes is reclaimed", async () => {
   touch(join(root, "src", "App.tsx"), 500);
   writeLock(root, { pid: process.pid, startedAt: Date.now() - 11 * 60 * 1000 });
   let builds = 0;
-  await ensureDist({ repoRoot: root, override: null, build: async () => { builds++; } });
+  await ensureDist({ repoRoot: root, override: null, build: async () => { builds++; touch(join(root, "dist", "index.html"), Date.now()); } });
   assert.equal(builds, 1);
 });
