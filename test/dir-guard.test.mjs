@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dirsCreatedBy, isManagedDir, isVibesquadInternalPath, writeGuardRefusal } from "../runner/dir-guard.mjs";
@@ -112,16 +112,89 @@ test("idea-2185: TMPDIR symlinked to / never re-admits / after realpath", { skip
   assert.equal(isManagedDir("/vs-escape", { env: { ...env, TMPDIR: rootLink } }), false);
 });
 
-test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mktemp and managed/test-tmp allowed", () => {
+test("idea-2049: mktemp -d refuses only ~/.vibesquad internal state (R0); ordinary /tmp and loose dirs allowed", () => {
   const testTmp = join(home, ".cache", "vs-test-tmp", "u2049");
   const scratchUnit = join(root, "base", "scratch", "P", "u2049");
   const worktreeUnit = join(root, "base", "worktrees", "P", "u2049");
+  const vsDir = join(home, ".vibesquad");
+  const vsHome = join(root, "vs-home");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
   const mkEnv = (extra = {}) => ({ ...env, VS_TEST_TMPDIR: testTmp, VS_AGENT_ID: "rn-mkt", ...extra });
   const check = (command, extra = {}, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: mkEnv(extra) });
   const badTmp = process.platform === "win32" ? tmp : "/tmp";
 
-  // Refused forms: mktemp -d / --directory creating dirs outside managed roots
+  // Refused forms: mktemp -d / --directory targeting ~/.vibesquad or $VIBESQUAD_HOME internal state
   for (const cmd of [
+    "mktemp -d ~/.vibesquad/foo.XXXXXX",
+    `mktemp -d ${fw(vsDir)}/foo.XXXXXX`,
+    `mktemp --directory ${fw(vsDir)}/foo.XXXXXX`,
+    "mktemp -d -p ~/.vibesquad",
+    "mktemp -d -p ~/.vibesquad foo.XXXXXX",
+    "mktemp -d -p~/.vibesquad foo.XXXXXX",
+    "mktemp -d --tmpdir=~/.vibesquad",
+    "mktemp -d --tmpdir=~/.vibesquad foo.XXXXXX",
+    "mktemp -d --suffix=.log ~/.vibesquad/foo.XXXXXX",
+    "mktemp -d -t foo.XXXXXX",
+    "mktemp -dt foo.XXXXXX",
+    "d=$(mktemp -d ~/.vibesquad/sub.XXXXXX)",
+    `bash -c 'mktemp -d ${fw(vsDir)}/nested.XXXXXX'`,
+    "TMPDIR=~/.vibesquad mktemp -d",
+    "env TMPDIR=~/.vibesquad mktemp -d",
+    "TMPDIR=~/.vibesquad bash -c 'mktemp -d'",
+    "env TMPDIR=~/.vibesquad sh -c 'mktemp -d'",
+    `TMPDIR=${fw(vsDir)} mktemp -d`,
+    `TMPDIR=${fw(vsDir)} bash -c 'mktemp -d'`,
+    "TMPDIR=$(mktemp -d ~/.vibesquad/x.XXXXXX) echo ok",
+  ]) {
+    assert.match(check(cmd, { TMPDIR: vsDir }) ?? "", /VibeSquad internal state/, cmd);
+  }
+  // Inline TMPDIR=~/.vibesquad overrides an allowed outer TMPDIR (direct, nested, and with redirections)
+  for (const cmd of [
+    "TMPDIR=~/.vibesquad mktemp -d",
+    "TMPDIR=~/.vibesquad bash -c 'mktemp -d'",
+    "env TMPDIR=~/.vibesquad sh -c 'mktemp -d'",
+    "TMPDIR=~/.vibesquad mktemp -d >/dev/null",
+    "TMPDIR=~/.vibesquad mktemp -d > /dev/null 2>&1",
+    `TMPDIR=${fw(vsHome)} mktemp -d`,
+    `TMPDIR=${fw(vsHome)} mktemp -d >/dev/null`,
+  ]) {
+    assert.match(check(cmd, { TMPDIR: testTmp, VIBESQUAD_HOME: vsHome }) ?? "", /VibeSquad internal state/, cmd);
+  }
+  // M2: inline TMPDIR= scopes to the command/nested shell, NOT command substitutions in arguments (evaluated with outer env).
+  if (process.platform !== "win32") {
+    assert.equal(check("TMPDIR=~/.vibesquad echo $(mktemp -d)", { TMPDIR: testTmp }), null);
+    assert.match(check('TMPDIR="$VS_TEST_TMPDIR" echo $(mktemp -d)', { TMPDIR: vsDir }) ?? "", /VibeSquad internal state/);
+    assert.equal(check('TMPDIR="$VS_TEST_TMPDIR" bash -c \'mktemp -d\'', { TMPDIR: vsDir }), null);
+    assert.match(check("TMPDIR=~/.vibesquad bash -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /VibeSquad internal state/);
+  }
+  // M1: relative TMPDIR resolves against the command's tracked cwd, NOT process.cwd().
+  assert.deepEqual(
+    dirsCreatedBy("TMPDIR=./sub mktemp -d", { cwd: vsDir, env: mkEnv({ TMPDIR: testTmp }) }),
+    [`${vsDir}${sep}./sub${sep}tmp.XXXXXX`],
+  );
+  assert.deepEqual(
+    dirsCreatedBy("TMPDIR=./sub mktemp -d -t foo.XXXXXX", { cwd: vsDir, env: mkEnv({ TMPDIR: testTmp }) }),
+    [`${vsDir}${sep}./sub${sep}foo.XXXXXX`],
+  );
+  assert.match(check("TMPDIR=./sub mktemp -d", { TMPDIR: testTmp }, vsDir) ?? "", /VibeSquad internal state/);
+  assert.match(check(`cd ${fw(vsDir)} && TMPDIR=./sub mktemp -d`, { TMPDIR: testTmp }, repo) ?? "", /VibeSquad internal state/);
+  assert.equal(check("TMPDIR=./sub mktemp -d", { TMPDIR: testTmp }, repo), null);
+
+  // M2: redirection tokens are ignored in mktempTargets (not treated as template operands)
+  assert.deepEqual(dirsCreatedBy("mktemp -d >/dev/null", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }), [join(testTmp, "tmp.XXXXXX")]);
+  assert.deepEqual(dirsCreatedBy("mktemp -d > /dev/null", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }), [join(testTmp, "tmp.XXXXXX")]);
+  assert.deepEqual(dirsCreatedBy("mktemp -d >> /dev/null", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }), [join(testTmp, "tmp.XXXXXX")]);
+  assert.deepEqual(dirsCreatedBy("mktemp -d 2>/dev/null 1>&2", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }), [join(testTmp, "tmp.XXXXXX")]);
+  assert.deepEqual(dirsCreatedBy("mktemp -d &>/dev/null < /dev/null", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }), [join(testTmp, "tmp.XXXXXX")]);
+  assert.deepEqual(
+    dirsCreatedBy("TMPDIR=~/.vibesquad mktemp -d >/dev/null", { cwd: repo, env: mkEnv({ TMPDIR: testTmp }) }),
+    [join(vsDir, "tmp.XXXXXX")],
+  );
+
+  // H2: R0 — ordinary mktemp (with or without -d) in /tmp or loose paths is NOT hard-refused
+  for (const cmd of [
+    "mktemp",
     "mktemp -d",
     "mktemp --directory",
     "mktemp -d /tmp/foo.XXXXXX",
@@ -137,52 +210,34 @@ test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mkt
     "mktemp -d --suffix=.log /tmp/foo.XXXXXX",
     "mktemp -d -t foo.XXXXXX",
     "mktemp -dt foo.XXXXXX",
+    "mktemp -d >/dev/null",
     "d=$(mktemp -d)",
     "d=$(mktemp -d -p /tmp)",
     "bash -c 'mktemp -d /tmp/nested.XXXXXX'",
     `mktemp -d ${fw(home)}/loose.XXXXXX`,
     `mktemp -d -p ${fw(tmp)} foo.XXXXXX`,
-  ]) {
-    assert.match(check(cmd, { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/, cmd);
-  }
-  // TMPDIR=/tmp prefix overrides a managed outer TMPDIR (direct and nested subshells)
-  if (process.platform !== "win32") {
-    assert.match(check("TMPDIR=/tmp mktemp -d", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
-    assert.match(check("env TMPDIR=/tmp mktemp -d", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
-    assert.match(check("TMPDIR=/tmp bash -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
-    assert.match(check("env TMPDIR=/tmp sh -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
-    assert.match(check("TMPDIR=$(mktemp -d) echo ok", { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/);
-  }
-  // Unmanaged VS_TEST_TMPDIR still refuses (R19: only under ~/.cache/vs-test-tmp)
-  assert.match(check('mktemp -d "$VS_TEST_TMPDIR/foo.XXXXXX"', { VS_TEST_TMPDIR: tmp }) ?? "", /vs dir-guard: refused/);
-  // Relative mktemp -d outside a git checkout refuses
-  assert.match(check("mktemp -d rel.XXXXXX", {}, home) ?? "", /vs dir-guard: refused/);
-  // Bare mktemp -d with TMPDIR unset falls back to /tmp on POSIX
-  if (process.platform !== "win32") {
-    assert.match(check("mktemp -d", { TMPDIR: "" }) ?? "", /vs dir-guard: refused/);
-  }
-  // M2: inline TMPDIR= scopes to the command/nested shell, NOT command substitutions in arguments (which evaluate with outer env).
-  if (process.platform !== "win32") {
-    assert.equal(check("TMPDIR=/tmp echo $(mktemp -d)", { TMPDIR: testTmp }), null);
-    assert.match(check('TMPDIR="$VS_TEST_TMPDIR" echo $(mktemp -d)', { TMPDIR: badTmp }) ?? "", /vs dir-guard: refused/);
-    assert.equal(check('TMPDIR="$VS_TEST_TMPDIR" bash -c \'mktemp -d\'', { TMPDIR: badTmp }), null);
-    assert.match(check("TMPDIR=/tmp bash -c 'mktemp -d'", { TMPDIR: testTmp }) ?? "", /vs dir-guard: refused/);
-  }
-
-  // R0: non-`-d` mktemp single temp files are NOT hard-refused even in /tmp
-  for (const cmd of [
-    "mktemp",
+    'mktemp -d "$VS_TEST_TMPDIR/foo.XXXXXX"',
     "mktemp /tmp/file.XXXXXX",
     "mktemp -p /tmp file.XXXXXX",
     "mktemp -t file.XXXXXX",
     "mktemp -pd",
     "d=$(mktemp)",
     "bash -c 'mktemp /tmp/file.XXXXXX'",
+    "TMPDIR=/tmp mktemp -d",
+    "env TMPDIR=/tmp mktemp -d",
+    "TMPDIR=/tmp bash -c 'mktemp -d'",
+    "TMPDIR=$(mktemp -d) echo ok",
   ]) {
     assert.equal(check(cmd, { TMPDIR: badTmp }), null, cmd);
   }
+  assert.equal(check("mktemp -d rel.XXXXXX", { TMPDIR: badTmp }, home), null);
+  assert.equal(check("mktemp -d", { TMPDIR: "" }), null);
+  assert.equal(check('mktemp -d "$VS_TEST_TMPDIR/foo.XXXXXX"', { VS_TEST_TMPDIR: tmp }), null);
 
-  // Allowed forms: $VS_TEST_TMPDIR, $HOME/.cache/vs-test-tmp, managed scratch/worktree, dry-run, quoted text, TMPDIR under test-tmp, in repo
+  // mkdir / git clone / cp -r behavior remains unchanged from 0dbdd0bab even alongside an allowed mktemp -d
+  assert.match(check(`mktemp -d /tmp/ok.XXXXXX && mkdir ${fw(tmp)}/loose`, { TMPDIR: badTmp }) ?? "", /outside the managed roots/);
+
+  // Allowed forms: managed roots under ~/.vibesquad, dry-run, quoted text, dynamic
   for (const cmd of [
     'mktemp -d "$VS_TEST_TMPDIR/foo.XXXXXX"',
     'mktemp "$VS_TEST_TMPDIR/file.XXXXXX"',
@@ -190,19 +245,28 @@ test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mkt
     'mktemp -d "$HOME/.cache/vs-test-tmp/foo.XXXXXX"',
     `mktemp -d ${fw(scratchUnit)}/sub.XXXXXX`,
     `mktemp -d ${fw(worktreeUnit)}/sub.XXXXXX`,
-    "mktemp -d -u /tmp/dry.XXXXXX",
+    `mktemp -d ${fw(join(root, "base", "cache", "P"))}/sub.XXXXXX`,
+    "mktemp -d -u ~/.vibesquad/dry.XXXXXX",
     "mktemp -du",
-    "mktemp -d --dry-run /tmp/dry.XXXXXX",
+    "mktemp -d --dry-run ~/.vibesquad/dry.XXXXXX",
     "mktemp -d --help",
     "mktemp -d rel.XXXXXX",
-    "mktemp -d",
-    'd=$(mktemp -d "$VS_TEST_TMPDIR/sub.XXXXXX")',
-    "echo 'mktemp -d /tmp/no'",
-    "cat <<EOF\nmktemp -d /tmp/no\nEOF",
+    "echo 'mktemp -d ~/.vibesquad/no'",
+    "cat <<EOF\nmktemp -d ~/.vibesquad/no\nEOF",
+    'TMPDIR="$(other)" mktemp -d',
+    'mktemp -d "$(other)/x"',
   ]) {
-    assert.equal(check(cmd, { TMPDIR: testTmp }), null, cmd);
+    assert.equal(check(cmd, { TMPDIR: vsDir }), null, cmd);
   }
-  // M1: managed inline TMPDIR= / env TMPDIR= overrides an unmanaged outer TMPDIR (direct, nested shells, and w.subs)
+  // Default layout (no VIBESQUAD_WORKTREES_DIR override): ~/.vibesquad/{worktrees,scratch,cache} are allowed
+  for (const sub of ["worktrees/P/u", "scratch/P/u", "cache/P"]) {
+    assert.equal(
+      hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command: `mktemp -d ${fw(join(vsDir, sub))}/sub.XXXXXX` } }, { env: { HOME: home, TMPDIR: vsDir } }),
+      null,
+      sub,
+    );
+  }
+  // Managed inline TMPDIR= overrides an internal-state outer TMPDIR
   for (const cmd of [
     `TMPDIR="${fw(testTmp)}" mktemp -d`,
     `TMPDIR="${fw(testTmp)}" bash -c 'mktemp -d'`,
@@ -211,11 +275,8 @@ test("idea-2049: mktemp -d in /tmp or outside managed roots is refused; bare mkt
     `env TMPDIR="${fw(testTmp)}" sh -c 'd=$(mktemp -d)'`,
     `TMPDIR="${fw(testTmp)}" d=$(mktemp -d)`,
   ]) {
-    assert.equal(check(cmd, { TMPDIR: badTmp }), null, cmd);
+    assert.equal(check(cmd, { TMPDIR: vsDir }), null, cmd);
   }
-  // Dynamic TMPDIR= / dynamic template is ignored (matches dir-guard contract)
-  assert.equal(check('TMPDIR="$(other)" mktemp -d', { TMPDIR: badTmp }), null);
-  assert.equal(check('mktemp -d "$(other)/x"', { TMPDIR: badTmp }), null);
 });
 
 test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp and loose paths are NOT hard-refused (R0)", () => {
@@ -251,6 +312,33 @@ test("idea-2049: Write/Edit refuses ~/.vibesquad internal state; ordinary /tmp a
   assert.equal(isVibesquadInternalPath(vsServerJson, { env: { HOME: home } }), true);
   // Even if XDG_DATA_HOME were set to ~/.vibesquad, internal state stays refused
   assert.match(writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: vsServerJson } }, { cwd: repo, env: { ...wEnv, XDG_DATA_HOME: vsDir } }) ?? "", /VibeSquad internal state/);
+  // H1: dangling symlink inside a worktree pointing to a non-existent file in synthetic $VIBESQUAD_HOME is refused
+  if (process.platform !== "win32") {
+    const vsHome = join(root, "dangling-vs-home");
+    mkdirSync(vsHome, { recursive: true });
+    mkdirSync(worktreeUnit, { recursive: true });
+    const danglingAbs = join(worktreeUnit, "dangling-state.json");
+    symlinkSync(join(vsHome, "new-state.json"), danglingAbs);
+    const danglingEnv = { ...wEnv, VIBESQUAD_HOME: vsHome };
+    assert.equal(isVibesquadInternalPath(danglingAbs, { env: danglingEnv }), true);
+    assert.match(
+      writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: danglingAbs, content: "{}" } }, { cwd: worktreeUnit, env: danglingEnv }) ?? "",
+      /VibeSquad internal state/,
+    );
+    // Relative dangling symlink and symlink loop (must not hang)
+    const danglingRel = join(worktreeUnit, "dangling-rel.json");
+    symlinkSync(join("..", "..", "..", "..", "dangling-vs-home", "rel-new.json"), danglingRel);
+    assert.equal(isVibesquadInternalPath(danglingRel, { env: danglingEnv }), true);
+    assert.match(
+      writeGuardRefusal({ tool_name: "Write", tool_input: { file_path: danglingRel, content: "{}" } }, { cwd: worktreeUnit, env: danglingEnv }) ?? "",
+      /VibeSquad internal state/,
+    );
+    const loopA = join(worktreeUnit, "loop-a");
+    const loopB = join(worktreeUnit, "loop-b");
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    assert.equal(isVibesquadInternalPath(loopA, { env: danglingEnv }), false);
+  }
 
   // R0: ordinary Write/Edit paths outside ~/.vibesquad are NOT hard-refused
   for (const p of [

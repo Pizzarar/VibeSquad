@@ -13,7 +13,7 @@
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { depsArgvRefusal } from './deps-guard.mjs';
-import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
+import { dirGuardRefusal, dirsCreatedBy, isVibesquadInternalPath, isWorkerAllowedDir, writeGuardRefusal } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
@@ -115,10 +115,15 @@ export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env 
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** R19 for worker shell hooks: any mkdir / mktemp -d / git clone / cp -r in the command that creates a dir outside the managed roots. */
+/** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and mktemp -d targeting ~/.vibesquad internal state (R0). */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
-  if (!/\b(mkdir|md|mktemp|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
-  const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isWorkerAllowedDir(p, { env }));
+  const src = String(command ?? '');
+  if (/\bmktemp\b/i.test(src)) {
+    const badState = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'only' }).find((p) => isVibesquadInternalPath(p, { env }));
+    if (badState) return dirGuardRefusal(badState, { reason: 'vibesquad-state' });
+  }
+  if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(src)) return null;
+  const bad = dirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' }).find((p) => !isWorkerAllowedDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
 }
 

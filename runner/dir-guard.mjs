@@ -1,12 +1,13 @@
 // R19 scratch gate (idea-2040 C, hardened to a refusal by docs/lanes/model-agnostic-ops/SPEC.md B4): when a worker's Bash/PowerShell
-// call is about to create a dir outside the managed roots (mkdir, mktemp -d, git clone, cp -r targets), or a Write/Edit tool call
-// targets ~/.vibesquad / $VIBESQUAD_HOME internal state outside worktrees/, scratch/, cache/ (idea-2049), it is refused: by the
-// Claude PreToolUse hook (runner/drain-hook.mjs, workers only), by agy's PreToolUse hook (runner/agy-hook.mjs), by ACP shell/permission
-// gates (runner/rule-gates.mjs, runner/adapters/acp.mjs), and, for every other provider's mkdir, by the PATH shim (runner/git-shim/mkdir).
-// Under R0, non-`-d` mktemp single temp files and ordinary Write/Edit paths outside ~/.vibesquad are NOT hard-refused; dynamic shell paths
-// are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp (and a $TMPDIR/$VS_TEST_TMPDIR
-// that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout not under the temp dir.
-import { realpathSync, statSync } from 'node:fs';
+// call is about to create a dir outside the managed roots (mkdir, git clone, cp -r targets), or mktemp -d / Write / Edit tool calls
+// target ~/.vibesquad / $VIBESQUAD_HOME internal state outside worktrees/, scratch/, cache/ (idea-2049), it is refused: by the
+// Claude PreToolUse hook (runner/drain-hook.mjs, workers only), by agy's PreToolUse hook (runner/agy-hook.mjs) and codex-hook for
+// native Write/Edit, and, for every other provider's mkdir, by the PATH shim (runner/git-shim/mkdir).
+// Under R0, ordinary mktemp (with or without `-d`) and Write/Edit paths outside ~/.vibesquad internal state are NOT hard-refused;
+// dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
+// (and a $TMPDIR/$VS_TEST_TMPDIR that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git
+// checkout not under the temp dir.
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
@@ -35,9 +36,13 @@ const expandHome = (p, env) => {
 const exists = (p) => { try { statSync(p); return true; } catch { return false; } };
 const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
 
-function defaultTmpBase(env) {
+const MAX_SYMLINK_HOPS = 40;
+const REDIR_STANDALONE = /^(?:\d*(?:>>?|>\||<>|>&|<&|<{1,3})|&>>?)$/;
+const REDIR_ANY = /^(?:\d*(?:>>?|>\||<>|>&|<&|<{1,3})|&>>?)/;
+
+function defaultTmpBase(env, dir, at) {
   if (env.TMPDIR === null) return null; // dynamic TMPDIR=... prefix on the command
-  if (env.TMPDIR) return msysToWin(env.TMPDIR);
+  if (env.TMPDIR) return at(dir, { text: env.TMPDIR });
   if (process.platform === 'win32') return msysToWin(env.TMP || env.TEMP || os.tmpdir());
   return '/tmp';
 }
@@ -55,13 +60,18 @@ function mktempTargets(args, dir, env, at) {
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     const t = w.text;
+    if (REDIR_ANY.test(t)) {
+      if (REDIR_STANDALONE.test(t)) i++;
+      continue;
+    }
     if (!literal && t === '--') { literal = true; continue; }
     if (!literal && (t === '--dry-run' || t === '--help' || t === '--version')) return [];
     if (!literal && t === '--directory') { isDir = true; continue; }
     if (!literal && t === '--tmpdir') { hasTmpdirOpt = true; tmpdirDynamic = false; tmpdirWord = null; continue; }
     if (!literal && t.startsWith('--tmpdir=')) {
       hasTmpdirOpt = true;
-      const v = t.slice('--tmpdir='.length);
+      const rawV = t.slice('--tmpdir='.length);
+      const v = w.quoted ? rawV : expandHome(rawV, env);
       if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
       continue;
     }
@@ -77,7 +87,8 @@ function mktempTargets(args, dir, env, at) {
         else if (ch === 'p') {
           hasTmpdirOpt = true;
           if (j + 1 < t.length) {
-            const v = t.slice(j + 1);
+            const rawV = t.slice(j + 1);
+            const v = w.quoted ? rawV : expandHome(rawV, env);
             if (w.dynamic) { tmpdirDynamic = true; tmpdirWord = null; } else { tmpdirDynamic = false; tmpdirWord = v ? { ...w, text: v } : null; }
           } else {
             const val = args[++i];
@@ -94,7 +105,7 @@ function mktempTargets(args, dir, env, at) {
   if (!isDir) return [];
   if (!templates.length) {
     if (tmpdirDynamic) return [];
-    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env);
+    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
     return base ? [joinRaw(base, `tmp.XXXXXX${suffix}`)] : [];
   }
   const tpl = templates[0];
@@ -104,12 +115,12 @@ function mktempTargets(args, dir, env, at) {
   if (useTmpFlag) {
     // GNU mktemp -t: $TMPDIR (non-empty) > -p DIR > /tmp.
     if (env.TMPDIR === null) return [];
-    const base = env.TMPDIR ? msysToWin(env.TMPDIR) : tmpdirDynamic ? null : tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env);
+    const base = env.TMPDIR ? at(dir, { text: env.TMPDIR }) : tmpdirDynamic ? null : tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
     return base ? [joinRaw(base, `${tplText}${suffix}`)] : [];
   }
   if (hasTmpdirOpt) {
     if (tmpdirDynamic) return [];
-    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env);
+    const base = tmpdirWord ? at(dir, tmpdirWord) : defaultTmpBase(env, dir, at);
     return base ? [joinRaw(base, `${tplText}${suffix}`)] : [];
   }
   const p = at(dir, tpl);
@@ -129,8 +140,8 @@ function operands(words, valueOpts = new Set()) {
   return out;
 }
 
-/** Absolute dirs `command` would newly create, best effort. */
-export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0 } = {}) {
+/** Absolute dirs `command` would newly create, best effort. `mktemp`: 'include' (default), 'exclude', or 'only'. */
+export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, mktemp = 'include' } = {}) {
   const out = [];
   if (depth > 3) return out;
   const segs = [];
@@ -148,15 +159,15 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
     let segEnv = env;
     while (ws.length && (/^[A-Za-z_]\w*=/.test(ws[0].text) || WRAPPERS.has(ws[0].text))) {
       if (dir && ws[0].subs?.length) {
-        for (const sub of ws[0].subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1 }));
+        for (const sub of ws[0].subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
       }
       const m = /^TMPDIR=(.*)$/.exec(ws[0].text);
-      if (m) segEnv = ws[0].dynamic ? { ...segEnv, TMPDIR: null } : { ...segEnv, TMPDIR: m[1] };
+      if (m) segEnv = ws[0].dynamic ? { ...segEnv, TMPDIR: null } : { ...segEnv, TMPDIR: ws[0].quoted ? m[1] : expandHome(m[1], segEnv) };
       ws = ws.slice(1);
     }
     if (dir) {
       for (const w of ws) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env, depth: depth + 1 }));
+        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env, depth: depth + 1, mktemp }));
       }
     }
     const name = ws.length ? path.basename(ws[0].text).toLowerCase().replace(/\.exe$/, '') : '';
@@ -164,43 +175,45 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
     if (CD.has(name)) {
       const target = operands(args)[0];
       dir = target ? at(dir, target) : env.HOME || os.homedir();
-    } else if (name === 'mkdir' || name === 'md') {
-      for (const w of operands(args, VALUE_OPTS.mkdir)) if (!/^-/.test(w.text)) add(at(dir, w));
     } else if (name === 'mktemp') {
-      for (const p of mktempTargets(args, dir, segEnv, at)) add(p);
-    } else if (name === 'git') {
-      let base = dir;
-      while (args.length && args[0].text.startsWith('-')) {
-        if (args[0].text === '-C') { base = at(base, args[1]); args = args.slice(2); } else if (args[0].text === '-c') args = args.slice(2);
-        else args = args.slice(1);
-      }
-      if (args[0]?.text === 'clone') {
-        const [url, dest] = operands(args.slice(1), VALUE_OPTS.clone);
-        const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
-        add(at(base, dest ?? (derived ? { text: derived } : null)));
-      }
-    } else if (name === 'cp' || name === 'copy-item') {
-      const recursive = args.some((w) => (name === 'cp' ? /^(-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/.test(w.text) : /^-rec/i.test(w.text)));
-      if (recursive) {
-        const flag = args.findIndex((w) => /^(-t|--target-directory|-Destination)$/i.test(w.text));
-        const eq = args.find((w) => w.text.startsWith('--target-directory='));
-        let dest = eq ? { ...eq, text: eq.text.slice('--target-directory='.length) } : flag >= 0 ? args[flag + 1] : null;
-        if (flag >= 0) args = args.filter((_, i) => i !== flag && i !== flag + 1);
-        const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
-        if (!dest) dest = ops.pop();
-        const to = at(dir, dest);
-        if (to && !exists(to)) add(to);
-        else if (to) for (const src of ops) {
-          const from = at(dir, src);
-          try { if (statSync(from).isDirectory() && !/[\\/]\.?$/.test(src.text)) add(path.join(to, path.basename(from))); } catch { /* unknown source */ }
-        }
-      }
-    } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
-      const i = args.findIndex((w) => /^-path$/i.test(w.text));
-      add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
+      if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) add(p);
     } else if (SHELLS.has(name)) {
       const i = args.findIndex((w) => /^-[A-Za-z]*c$/.test(w.text));
-      if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1 }));
+      if (i >= 0 && args[i + 1] && dir) out.push(...dirsCreatedBy(args[i + 1].text, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
+    } else if (mktemp !== 'only') {
+      if (name === 'mkdir' || name === 'md') {
+        for (const w of operands(args, VALUE_OPTS.mkdir)) if (!/^-/.test(w.text)) add(at(dir, w));
+      } else if (name === 'git') {
+        let base = dir;
+        while (args.length && args[0].text.startsWith('-')) {
+          if (args[0].text === '-C') { base = at(base, args[1]); args = args.slice(2); } else if (args[0].text === '-c') args = args.slice(2);
+          else args = args.slice(1);
+        }
+        if (args[0]?.text === 'clone') {
+          const [url, dest] = operands(args.slice(1), VALUE_OPTS.clone);
+          const derived = url && !url.dynamic ? url.text.replace(/[\\/]+$/, '').split(/[\\/:]/).pop().replace(/\.git$/i, '') : '';
+          add(at(base, dest ?? (derived ? { text: derived } : null)));
+        }
+      } else if (name === 'cp' || name === 'copy-item') {
+        const recursive = args.some((w) => (name === 'cp' ? /^(-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/.test(w.text) : /^-rec/i.test(w.text)));
+        if (recursive) {
+          const flag = args.findIndex((w) => /^(-t|--target-directory|-Destination)$/i.test(w.text));
+          const eq = args.find((w) => w.text.startsWith('--target-directory='));
+          let dest = eq ? { ...eq, text: eq.text.slice('--target-directory='.length) } : flag >= 0 ? args[flag + 1] : null;
+          if (flag >= 0) args = args.filter((_, i) => i !== flag && i !== flag + 1);
+          const ops = operands(args.filter((w) => w !== eq), VALUE_OPTS.cp);
+          if (!dest) dest = ops.pop();
+          const to = at(dir, dest);
+          if (to && !exists(to)) add(to);
+          else if (to) for (const src of ops) {
+            const from = at(dir, src);
+            try { if (statSync(from).isDirectory() && !/[\\/]\.?$/.test(src.text)) add(path.join(to, path.basename(from))); } catch { /* unknown source */ }
+          }
+        }
+      } else if (name === 'new-item' && args.some((w) => /^directory$/i.test(w.text))) {
+        const i = args.findIndex((w) => /^-path$/i.test(w.text));
+        add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
+      }
     }
     if (op === '(') stack.push(dir);
     else if (op === ')' && stack.length) dir = stack.pop();
@@ -208,17 +221,66 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   return out;
 }
 
-/** `p` with symlinks resolved on its nearest existing parent, so a link inside a managed root cannot stand for what it points at. */
-function real(p) {
-  const rest = [];
-  // Walk up the RAW path (no lexical `..` collapse): realpath of the nearest existing parent follows symlinks before any `..` applies.
-  let d = path.isAbsolute(p) ? p.replace(/[\\/]+$/, '') || path.sep : path.resolve(p);
-  for (;;) {
-    try { return path.join(realpathSync.native(d), ...rest); } catch { /* not there yet */ }
-    const up = d.slice(0, Math.max(d.lastIndexOf('/'), d.lastIndexOf(path.sep)));
-    if (!up || up === d) return path.resolve(p);
-    rest.unshift(d.slice(up.length + 1));
-    d = up;
+/** `p` with symlinks resolved component-by-component (including dangling symlinks, bounded by `maxHops`), so a link inside a managed root cannot stand for what it points at. */
+function real(p, maxHops = MAX_SYMLINK_HOPS) {
+  const abs = path.isAbsolute(p) ? p : path.resolve(p);
+  const sepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const root = path.parse(abs).root;
+  let cur = root;
+  const queue = abs.slice(root.length).split(sepRe).filter((seg) => seg && seg !== '.');
+  let hops = 0;
+
+  // Walk the RAW components (no lexical `..` collapse) so symlinks are followed before any `..` applies.
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(next);
+    } catch {
+      cur = next;
+      while (queue.length > 0) {
+        const rest = queue.shift();
+        if (!rest || rest === '.') continue;
+        if (rest === '..') cur = path.dirname(cur);
+        else cur = path.join(cur, rest);
+      }
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      if (hops >= maxHops) {
+        cur = path.join(next, ...queue);
+        break;
+      }
+      hops++;
+      let target;
+      try {
+        target = readlinkSync(next);
+      } catch {
+        cur = path.join(next, ...queue);
+        break;
+      }
+      const tTarget = msysToWin(target);
+      if (path.isAbsolute(tTarget)) {
+        const tRoot = path.parse(tTarget).root;
+        cur = tRoot;
+        queue.unshift(...tTarget.slice(tRoot.length).split(sepRe).filter((s) => s && s !== '.'));
+      } else {
+        queue.unshift(...tTarget.split(sepRe).filter((s) => s && s !== '.'));
+      }
+      continue;
+    }
+    cur = next;
+  }
+  try {
+    return realpathSync.native(cur);
+  } catch {
+    return cur;
   }
 }
 
