@@ -209,6 +209,7 @@ export function startTokenWatcher({
       if (res?.outcome === "ok") {
         buddyCrossing.record(agent.id, plan.cap, plan.count);
         restartWaiting.delete(agent.id);
+        if (Number.isFinite(res.after) && res.after < restartTokens) return { compactedBelowCap: true };
         return;
       }
       if (!compactNotAttempted(res)) {
@@ -326,12 +327,15 @@ export function startTokenWatcher({
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
   function runEvaluate(agent, source) {
     busy.add(agent.id);
+    let dropRecheck = false;
     evaluate(agent, { source })
+      .then((out) => { dropRecheck = out?.result?.compactedBelowCap === true; })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
         busy.delete(agent.id);
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
+        if (dropRecheck && !retry) return;
         const waiting = restartWaiting.has(agent.id);
         const overRestartCap = Boolean(
           cur && !waiting && !retry &&

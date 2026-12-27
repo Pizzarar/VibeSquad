@@ -930,6 +930,152 @@ test("r13 M2: Buddy over restart cap during busy lower-cap compaction is re-eval
   assert.deepEqual(await runProbe({ emitCount: 3 }), [["manual", 150_000], ["restart"]], "multiple 255k events during compaction produce one restart only");
 });
 
+test("r14 M1: ok compaction measured below restartTokens drops queued rechecks until a post-settlement reading", async (t) => {
+  const runCase = async ({
+    compactOutcome = "ok",
+    after = 80_000,
+    omitAfter = false,
+    compactReason,
+    refreshMode = "throw",
+    emitSecondHighDuringCompact = false,
+    emitSecondHighDuringRefresh = false,
+    emitHighMicrotaskTicks = 0,
+    postSettleHigh = false,
+  }) => {
+    const rootDir = mkTmp("r14-m1-root-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    let releaseCompact;
+    let releaseRefresh;
+    let refreshInFlight = false;
+    let refreshCalls = 0;
+    let inPostSettle = false;
+    const calls = [];
+    const buddy = {
+      id: "rn-buddy-r14m1",
+      provider: "claude",
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: 155_000 },
+    };
+    const emit = (tok) => {
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      buddy.status = "idle";
+      for (const fn of listeners) fn({ kind: "agent", agent: { ...buddy, labels: { ...buddy.labels } } });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => [],
+      fetchAgent: async () => {
+        refreshCalls += 1;
+        if (inPostSettle) {
+          if (refreshMode === "throw") throw new Error("refresh down");
+          return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 255_000 } } };
+        }
+        if (refreshMode === "throw") throw new Error("refresh down");
+        if (emitSecondHighDuringRefresh) {
+          refreshInFlight = true;
+          await new Promise((r) => { releaseRefresh = r; });
+          refreshInFlight = false;
+        }
+        return { agent: { ...buddy, labels: { ...buddy.labels }, lastUsage: { contextWindowUsedTokens: 80_000 } } };
+      },
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const compactor = {
+      run: async (_a, opts) => {
+        calls.push(["manual", opts.cap]);
+        if (opts.labels) buddy.labels = { ...buddy.labels, ...opts.labels };
+        await new Promise((r) => { releaseCompact = r; });
+        return {
+          outcome: compactOutcome,
+          ...(compactReason ? { reason: compactReason } : {}),
+          ...(omitAfter ? {} : { after }),
+        };
+      },
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      compactor,
+      restartBuddy: async (body) => { calls.push(["restart", body.usedTokens]); return { ok: true }; },
+    });
+    try {
+      emit(155_000);
+      await tick(20);
+      emit(255_000);
+      if (emitSecondHighDuringCompact) emit(255_000);
+      releaseCompact();
+      if (emitHighMicrotaskTicks > 0) {
+        for (let i = 0; i < emitHighMicrotaskTicks; i += 1) await Promise.resolve();
+        emit(255_000);
+      }
+      if (emitSecondHighDuringRefresh) {
+        await tick(20);
+        if (refreshInFlight) {
+          emit(255_000);
+          releaseRefresh();
+        }
+      }
+      await tick(50);
+      const afterSettle = calls.slice();
+      if (postSettleHigh) {
+        inPostSettle = true;
+        emit(255_000);
+        await tick(50);
+      }
+      return { afterSettle, final: calls, refreshCalls };
+    } finally {
+      w.stop();
+    }
+  };
+
+  await t.test("255k during ok(80k) with throwing refresh: no restart; new 255k after settlement restarts once", async () => {
+    const c = await runCase({ refreshMode: "throw", postSettleHigh: true });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "ok after 80k with throwing refresh: no restart");
+    assert.deepEqual(c.final, [["manual", 150_000], ["restart", 255_000]], "new 255k after settlement restarts once");
+  });
+
+  await t.test("two 255k readings before settlement during ok(80k) with 80k refresh: no restart; new 255k after settlement restarts once", async () => {
+    const c = await runCase({ refreshMode: "80k", emitSecondHighDuringCompact: true, emitSecondHighDuringRefresh: true, postSettleHigh: true });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "ok after 80k with second 255k before settlement and 80k refresh: no restart");
+    assert.deepEqual(c.final, [["manual", 150_000], ["restart", 255_000]], "new 255k after settlement restarts once");
+    assert.equal(c.refreshCalls, 1, "recheck refresh skipped; only post-settlement reading fetched");
+  });
+
+  await t.test("second 255k queued in microtask window before evaluation settles: still dropped", async () => {
+    const c = await runCase({ refreshMode: "throw", emitHighMicrotaskTicks: 2 });
+    assert.deepEqual(c.afterSettle, [["manual", 150_000]], "255k queued in microtask before evaluation settles must be dropped");
+  });
+
+  await t.test("compaction failed with 255k during it: still one restart", async () => {
+    const c = await runCase({ compactOutcome: "failed", after: 80_000, refreshMode: "throw" });
+    assert.deepEqual(c.final, [["manual", 150_000], ["restart", 255_000]], "failed compaction keeps r13 recheck");
+  });
+
+  await t.test("compaction ok with after 255k: still one restart", async () => {
+    const c = await runCase({ compactOutcome: "ok", after: 255_000, refreshMode: "throw" });
+    assert.deepEqual(c.final, [["manual", 150_000], ["restart", 255_000]], "ok compaction with after >= restartTokens keeps r13 recheck");
+  });
+
+  await t.test("compaction skipped, busy, or ok without finite after: still keep r13 recheck", async () => {
+    const cSkip = await runCase({ compactOutcome: "skipped", compactReason: "no-compact", after: 80_000, refreshMode: "throw" });
+    assert.deepEqual(cSkip.final, [["manual", 150_000], ["restart", 255_000]], "skipped compaction keeps r13 recheck");
+    const cBusy = await runCase({ compactOutcome: "skipped", compactReason: "busy", after: 80_000, refreshMode: "throw" });
+    assert.deepEqual(cBusy.final, [["manual", 150_000], ["restart", 255_000]], "busy compaction keeps r13 recheck");
+    const cNoAfter = await runCase({ compactOutcome: "ok", omitAfter: true, refreshMode: "throw" });
+    assert.deepEqual(cNoAfter.final, [["manual", 150_000], ["restart", 255_000]], "ok compaction with missing after keeps r13 recheck");
+    const cNull = await runCase({ compactOutcome: "ok", after: null, refreshMode: "throw" });
+    assert.deepEqual(cNull.final, [["manual", 150_000], ["restart", 255_000]], "ok compaction with null after keeps r13 recheck");
+    const cInf = await runCase({ compactOutcome: "ok", after: Number.POSITIVE_INFINITY, refreshMode: "throw" });
+    assert.deepEqual(cInf.final, [["manual", 150_000], ["restart", 255_000]], "ok compaction with Infinity after keeps r13 recheck");
+    const cNaN = await runCase({ compactOutcome: "ok", after: Number.NaN, refreshMode: "throw" });
+    assert.deepEqual(cNaN.final, [["manual", 150_000], ["restart", 255_000]], "ok compaction with NaN after keeps r13 recheck");
+  });
+});
+
 test("r13 L1: roster failure keeps pending row, watch target, and logs once; next start repairs", async (t) => {
   const { addWatch, listWatches } = await import("../server/watch-sets.mjs");
   const rootDir = mkTmp("r13-l1-root-");
