@@ -46,6 +46,17 @@ import type { TimelinePromise } from "./timelinePromiseLogic.ts";
 
 export type FloorTileTone = "live" | "building" | "checking" | "rework" | "blocked" | "needs" | "approved" | "built" | "planned";
 
+export type FloorTileState =
+  | "live"
+  | "moving"
+  | "blocked"
+  | "needs"
+  | "ready"
+  | "landed"
+  | "waiting-restart"
+  | "needs-review"
+  | "next";
+
 export type FloorChunkState = "done" | "now" | "rework" | "stalled" | "pending";
 
 export type FloorChunk = {
@@ -59,6 +70,8 @@ export type FloorMapTile = {
   key: string;
   title: string;
   tone: FloorTileTone;
+  /** Workflow state used by Map header counts (independent of visual tile tone). */
+  tileState: FloorTileState;
   isLive: boolean;
   isUnmapped: boolean;
   /** Short bottom status line derived from real piece states. */
@@ -1625,8 +1638,21 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           : null;
     const hasStalled = !disconnected && rowKeys.some(rk => typeof timing.rows[rk]?.frozenMs === "number");
     const unitTruths = unitTruthsByGroup.get(g.key) ?? [];
-    let tone = tileToneOf(g, reworkCount, hasApproved);
+    const baseTone = tileToneOf(g, reworkCount, hasApproved);
+    let tone = baseTone;
     let isTileLive = g.live;
+    let tileState: FloorTileState =
+      baseTone === "live"
+        ? "live"
+        : baseTone === "building" || baseTone === "checking" || baseTone === "rework"
+          ? "moving"
+          : baseTone === "blocked"
+            ? "blocked"
+            : baseTone === "needs"
+              ? "needs"
+              : baseTone === "built"
+                ? "needs-review"
+                : "next";
     let statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled, stoppedLabel });
     const total = g.pieces.length;
     const builtCount = g.builtCount;
@@ -1636,42 +1662,53 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const failedUnits = unitTruths.filter(u => u.state === "review-failed");
     const readyUnits = unitTruths.filter(u => u.state === "ready");
     const summary = summarizeUnitTruths(unitTruths);
-    if (failedUnits.length > 0 && tone !== "needs") {
+    if (failedUnits.length > 0 && baseTone !== "needs") {
       tone = "blocked";
+      tileState = "blocked";
       isTileLive = false;
       statusText = readyUnits.length > 0
         ? `${readyUnits.length} ready, ${failedUnits.length} failed`
         : "Review failed";
-    } else if (failedUnits.length > 0 && tone === "needs") {
+    } else if (failedUnits.length > 0 && baseTone === "needs") {
+      tileState = "needs";
       statusText = statusText ? `${statusText} · Review failed` : "Review failed";
-    } else if (unitTruths.length > 0 && summary.allLive && tone !== "needs") {
+    } else if (unitTruths.length > 0 && summary.allLive && baseTone !== "needs") {
       tone = "live";
+      tileState = "live";
       isTileLive = true;
       statusText = reworkCount ? `r${reworkCount} pass` : "";
-    } else if ((tone === "built" || tone === "live") && unitTruths.length > 0) {
+    } else if ((baseTone === "built" || baseTone === "live") && unitTruths.length > 0) {
       const nonLive = unitTruths.filter(u => u.state !== "live");
       const blockedUnits = unitTruths.filter(u => u.state === "blocked");
       isTileLive = false;
       if (summary.allLanded) {
         tone = "planned";
+        tileState = summary.hasWaitingRestart ? "waiting-restart" : "landed";
         statusText = summary.label;
       } else if (blockedUnits.length > 0) {
         tone = "blocked";
+        tileState = "blocked";
         statusText = stoppedLabel || "Blocked";
       } else if (isUnmapped) {
         tone = "planned";
+        tileState = "needs-review";
         statusText = `${total} unmapped`;
       } else if (readyUnits.length === nonLive.length && nonLive.length > 0) {
         tone = "built";
+        tileState = "ready";
         statusText = total >= 2 ? `${builtCount}/${total} built` : "Built, not live";
       } else if (readyUnits.length > 0) {
         tone = "planned";
+        tileState = "needs-review";
         statusText = `${readyUnits.length}/${nonLive.length} ready`;
       } else {
         tone = "planned";
-        statusText = nonLive.some(u => u.isWaitingRestart)
+        const waitingRestart = nonLive.some(u => u.isWaitingRestart);
+        const unknownRunning = nonLive.some(u => u.inRunningUnknown);
+        tileState = waitingRestart ? "waiting-restart" : unknownRunning ? "landed" : "needs-review";
+        statusText = waitingRestart
           ? "Waiting for restart"
-          : nonLive.some(u => u.inRunningUnknown)
+          : unknownRunning
             ? "Landed"
             : "Needs review";
       }
@@ -1737,6 +1774,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       key: g.key,
       title: g.title,
       tone,
+      tileState,
       isLive: isTileLive,
       isUnmapped,
       statusText,
@@ -2515,15 +2553,16 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     tickerTone = "system";
   }
 
-  // Counts always match the visible map tiles (so live+moving+blocked+needs+builtNotLive+next === total).
+  // Counts follow each tile's shared workflow state (never visual tone), so finished tiles
+  // in landed / waiting-restart / needs-review never inflate Live, Ready, or Next.
   const counts: FloorCounts = {
     total: mapTiles.length,
-    live: mapTiles.filter(t => t.tone === "live").length,
-    moving: mapTiles.filter(t => t.tone === "building" || t.tone === "checking" || t.tone === "rework").length,
-    blocked: mapTiles.filter(t => t.tone === "blocked").length,
-    needs: mapTiles.filter(t => t.tone === "needs").length,
-    builtNotLive: mapTiles.filter(t => t.tone === "built").length,
-    next: mapTiles.filter(t => t.tone === "planned" || t.tone === "approved").length,
+    live: mapTiles.filter(t => t.tileState === "live").length,
+    moving: mapTiles.filter(t => t.tileState === "moving").length,
+    blocked: mapTiles.filter(t => t.tileState === "blocked").length,
+    needs: mapTiles.filter(t => t.tileState === "needs").length,
+    builtNotLive: mapTiles.filter(t => t.tileState === "ready").length,
+    next: mapTiles.filter(t => t.tileState === "next").length,
     unmapped: unmappedGroup ? unmappedGroup.pieces.length : 0,
   };
 

@@ -37,7 +37,7 @@ import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
-import { GATE_EXIT, evaluateVerdictGate, isReviewerAgent, reviewVerdict } from "../verdict.mjs";
+import { GATE_EXIT, evaluateVerdictGate, isReviewerAgent, reviewTurnText, reviewVerdict } from "../verdict.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -1608,10 +1608,76 @@ export function buildReviewVerdictSummary(agent, text) {
   };
 }
 
-export function scanReviewVerdict(file, agent) {
-  const { outputText, complete } = readTailAssistantOutput(file, { preferError: false });
-  if (!complete || !outputText) return null;
-  return buildReviewVerdictSummary(agent, outputText);
+const ROSTER_REVIEW_TURN_MAX_SCAN_BYTES = 1024 * 1024;
+
+/**
+ * Tail-scan a runner JSONL log for the latest turn's events (bounded to 1 MB).
+ * If the bounded slice does not reach the start of the turn, `reachedTurnStart` is false
+ * and callers must emit no verdict instead of guessing from a partial turn.
+ */
+function readTailReviewTurnEvents(file, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN_BYTES } = {}) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return { events: [], reachedTurnStart: true };
+    const cap = Math.min(size, maxBytes);
+    let events = [];
+    let reachedTurnStart = false;
+    for (let want = Math.min(cap, 64 * 1024); ; want = Math.min(cap, want * 4)) {
+      const buf = Buffer.alloc(want);
+      fs.readSync(fd, buf, 0, want, size - want);
+      let lines = buf.toString("utf8").split("\n");
+      if (want < size) lines = lines.slice(1); // first line may be cut
+      const parsed = [];
+      for (const line of lines) {
+        if (!line) continue;
+        try { parsed.push(JSON.parse(line)); } catch { continue; }
+      }
+      let startIdx = -1;
+      let sawContent = false;
+      for (let i = parsed.length - 1; i >= 0; i--) {
+        const e = parsed[i];
+        if (e.type === "input" || e.type === "created") {
+          startIdx = i;
+          reachedTurnStart = true;
+          break;
+        }
+        if (e.type === "turn_done" && sawContent) {
+          startIdx = i;
+          reachedTurnStart = true;
+          break;
+        }
+        if (e.type === "output" || e.type === "tool" || e.type === "thought" || e.type === "error" || (e.type === "exit" && e.error)) {
+          sawContent = true;
+        }
+      }
+      if (reachedTurnStart) {
+        events = parsed.slice(startIdx);
+        break;
+      }
+      if (want >= size) {
+        events = parsed;
+        reachedTurnStart = true;
+        break;
+      }
+      if (want >= maxBytes) {
+        events = parsed;
+        reachedTurnStart = false;
+        break;
+      }
+    }
+    return { events, reachedTurnStart };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function scanReviewVerdict(file, agent, { maxBytes = ROSTER_REVIEW_TURN_MAX_SCAN_BYTES } = {}) {
+  const { events, reachedTurnStart } = readTailReviewTurnEvents(file, { maxBytes });
+  if (!reachedTurnStart || events.length === 0) return null;
+  const text = reviewTurnText({ entries: toTimeline(events), hasOlder: !reachedTurnStart });
+  if (!text) return null;
+  return buildReviewVerdictSummary(agent, text);
 }
 
 /** Shown status of a tracked agent: "error" while an errored turn has not been followed by a new one. */

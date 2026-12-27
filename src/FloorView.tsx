@@ -1004,7 +1004,7 @@ export function FloorView({
               <div
                 className="floor-map-counts"
                 data-testid="floor-map-counts"
-                title="Tile counts match the visible Project Map tiles"
+                title="Tile counts reflect each Project Map tile's state"
               >
                 <span className="floor-cnt-live">{`${model.counts.live} Live`}</span>
                 <span className="floor-cnt-moving">{`${model.counts.moving} Moving`}</span>

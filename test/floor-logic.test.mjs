@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { RunnerBackend, buildReviewVerdictSummary } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, buildReviewVerdictSummary, scanReviewVerdict } from "../server/backend/runner-backend.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
+import { reviewVerdict } from "../server/verdict.mjs";
 import { applyRunnerEventInPlace } from "../src/runnerBridge.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import {
@@ -2110,4 +2112,268 @@ test("round 6 M2 & UX: indexHistoryUnits matches full scan and Blocked/Paused in
   const okPiece = pieces.find(p => p.key.includes("ok-1"));
   assert.ok(okPiece);
   assert.equal(okPiece.displayGoal, null, "Live pieces must not show goal second line");
+});
+
+const FORBIDDEN_NEXT_LABELS = new Set([
+  "landed",
+  "live",
+  "built",
+  "ready",
+  "checking",
+  "review failed",
+  "waiting for restart",
+  "needs review",
+]);
+
+function isForbiddenNextStatus(statusText) {
+  const s = String(statusText ?? "").trim().toLowerCase();
+  if (!s) return false;
+  if (FORBIDDEN_NEXT_LABELS.has(s)) return true;
+  if (/^\d+\/\d+\s+ready$/.test(s)) return true;
+  if (s.includes("review failed") || s.includes("waiting for restart")) return true;
+  if (/^built,\s*not live$/.test(s)) return true;
+  return false;
+}
+
+test("round 7 H1: counts follow tileState, never visual tone (Landed/Waiting/Needs review/Ready stay out of Next)", () => {
+  const sha = "aaaa111122223333444455556666777788889999";
+  const revPass = makeAgent("rn-r7pass", {
+    status: "idle",
+    provider: "gemini",
+    updatedAt: new Date(NOW - 1_000).toISOString(),
+    labels: { role: "worker", profile: "Review", unit: "r7-ready", "vs.review-tip": sha, "vs.review-branch": "feat/r7-ready" },
+    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha, kind: "code", validForStamp: true },
+  });
+  const revFail = makeAgent("rn-r7fail", {
+    status: "idle",
+    provider: "gemini",
+    updatedAt: new Date(NOW - 1_000).toISOString(),
+    labels: { role: "worker", profile: "Review", unit: "r7-fail", "vs.review-tip": "bbbb111122223333444455556666777788889999", "vs.review-branch": "feat/r7-fail" },
+    reviewVerdict: { verdict: "FAIL", high: 1, medium: 0, low: 0, sha: "bbbb111122223333444455556666777788889999", kind: "code", validForStamp: true },
+  });
+  const status = makeStatus({
+    laneNext: {
+      [`${P}/core`]: [
+        { id: "r7-todo", status: "todo", goal: "Brand new todo", feature: "R7 Next" },
+      ],
+    },
+    laneFeatureUnits: {
+      [`${P}/core`]: [
+        { id: "r7-live", status: "done", codeState: "found", inRunningVersion: true, goal: "Live unit", feature: "R7 Live" },
+        { id: "r7-landed", status: "done", codeState: "found", inRunningVersion: "unknown", goal: "Landed unit", feature: "R7 Landed" },
+        { id: "r7-wait", status: "done", codeState: "found", inRunningVersion: false, goal: "Waiting restart unit", feature: "R7 Wait" },
+        { id: "r7-nr", status: "done", codeState: "found", branch: "feat/r7-nr", goal: "Needs review unit", feature: "R7 Needs Review" },
+        { id: "r7-ready", status: "done", codeState: "found", branch: "feat/r7-ready", goal: "Ready unit", feature: "R7 Ready" },
+        { id: "r7-fail", status: "done", codeState: "found", branch: "feat/r7-fail", goal: "Failed review unit", feature: "R7 Fail" },
+      ],
+    },
+    work: [
+      { workId: "r7-live", project: P, lane: "core", state: "done", publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } },
+      { workId: "r7-landed", project: P, lane: "core", state: "done", publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } },
+      { workId: "r7-wait", project: P, lane: "core", state: "done", publish: { state: "published", finishedAt: new Date(NOW - 5_000).toISOString() } },
+      { workId: "r7-nr", project: P, lane: "core", state: "done", dispatch: { provider: "claude", branch: "feat/r7-nr", tip: "cccc111122223333444455556666777788889999" }, writerProvenance: [{ sha: "cccc111122223333444455556666777788889999" }] },
+      { workId: "r7-ready", project: P, lane: "core", state: "done", dispatch: { provider: "claude", branch: "feat/r7-ready", tip: sha }, writerProvenance: [{ sha }] },
+      { workId: "r7-fail", project: P, lane: "core", state: "done", dispatch: { provider: "claude", branch: "feat/r7-fail", tip: "bbbb111122223333444455556666777788889999" }, writerProvenance: [{ sha: "bbbb111122223333444455556666777788889999" }] },
+    ],
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: [
+        { unit: "r7-live", feature: "R7 Live", landedAt: NOW - 5_000, inRunningVersion: true },
+        { unit: "r7-landed", feature: "R7 Landed", landedAt: NOW - 5_000, inRunningVersion: "unknown" },
+        { unit: "r7-wait", feature: "R7 Wait", landedAt: NOW - 5_000, inRunningVersion: false },
+        { unit: "r7-nr", feature: "R7 Needs Review", builtAt: NOW - 5_000, landedAt: null, branch: "feat/r7-nr", writerTip: "cccc111122223333444455556666777788889999" },
+        { unit: "r7-ready", feature: "R7 Ready", builtAt: NOW - 5_000, landedAt: null, branch: "feat/r7-ready", writerTip: sha },
+        { unit: "r7-fail", feature: "R7 Fail", builtAt: NOW - 5_000, landedAt: null, branch: "feat/r7-fail", writerTip: "bbbb111122223333444455556666777788889999" },
+      ],
+    },
+  });
+  const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(revPass, { agentType: "review" }), makeMember(revFail, { agentType: "review" })] }])] });
+  const byTitle = new Map(m.mapTiles.map((t) => [t.title.toLowerCase(), t]));
+  assert.equal(byTitle.get("r7 live")?.tileState, "live");
+  assert.equal(byTitle.get("r7 landed")?.tileState, "landed");
+  assert.equal(byTitle.get("r7 wait")?.tileState, "waiting-restart");
+  assert.equal(byTitle.get("r7 needs review")?.tileState, "needs-review");
+  assert.equal(byTitle.get("r7 ready")?.tileState, "ready");
+  assert.equal(byTitle.get("r7 fail")?.tileState, "blocked");
+  assert.equal(byTitle.get("r7 next")?.tileState, "next");
+  assert.equal(m.counts.live, 1);
+  assert.equal(m.counts.moving, 0);
+  assert.equal(m.counts.blocked, 1);
+  assert.equal(m.counts.needs, 0);
+  assert.equal(m.counts.builtNotLive, 1);
+  assert.equal(m.counts.next, 1);
+});
+
+const LIVE_DATA_DIR = path.join(os.homedir(), ".vibesquad", "scratch", "VibeSquad", "floor-refine", "live-data");
+test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Ready, Checking, Review failed, and Waiting for restart", { skip: !fs.existsSync(LIVE_DATA_DIR) ? "captured live-data not present" : false }, () => {
+  const teamsData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "teams.json"), "utf8"));
+  const agentsData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "agents.json"), "utf8"));
+  const promisesData = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "promises.json"), "utf8"));
+  const scheduler = JSON.parse(fs.readFileSync(path.join(LIVE_DATA_DIR, "scheduler.json"), "utf8"));
+  const now = Date.parse("2026-12-27T04:25:00Z");
+  const team = teamsData.teams.find((t) => t.id === "vibesquad");
+  const byLane = new Map();
+  for (const a of agentsData.agents) {
+    const lane = a.labels?.lane ?? "_";
+    if (!byLane.has(lane)) byLane.set(lane, []);
+    byLane.get(lane).push({ agent: a, kind: a.labels?.role === "lead" ? "lead" : "worker", agentType: a.labels?.profile ?? null, attention: null });
+  }
+  const views = [{ team, lanes: (team.lanes ?? []).map((l) => ({ lane: l, members: byLane.get(l.id) ?? [] })) }];
+  const timing = buildFeatureTimelineTiming({ status: scheduler, projectId: "vibesquad", pending: [], views, now, history: scheduler.history ?? null });
+  const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
+
+  assert.equal(m.counts.next, 18);
+  assert.equal(m.counts.live, 54);
+  assert.equal(m.counts.moving, 0);
+  assert.equal(m.counts.blocked, 10);
+  assert.equal(m.counts.needs, 0);
+  assert.equal(m.counts.builtNotLive, 0);
+  const nextTiles = m.mapTiles.filter((t) => t.tileState === "next");
+  assert.equal(nextTiles.length, m.counts.next);
+  for (const t of nextTiles) {
+    assert.equal(isForbiddenNextStatus(t.statusText), false, `Tile "${t.title}" with status "${t.statusText}" must not be counted in Next`);
+  }
+  assert.equal(m.mapTiles.find((t) => t.title === "Calm Restarts S5")?.tileState, "landed");
+  assert.equal(m.mapTiles.find((t) => t.title === "Storybook works from an Obsidian vault")?.tileState, "landed");
+  // Every header count matches tileState directly, not visual tone.
+  assert.equal(m.counts.live, m.mapTiles.filter((t) => t.tileState === "live").length);
+  assert.equal(m.counts.moving, m.mapTiles.filter((t) => t.tileState === "moving").length);
+  assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tileState === "blocked").length);
+  assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tileState === "needs").length);
+  assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tileState === "ready").length);
+});
+
+test("round 7 M1: scanReviewVerdict uses canonical multi-message turn parsing and returns null when slice misses turn start", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r7-m1-"));
+  const tip = "deadbeef1234567890abcdef1234567890abcdef";
+  const agent = {
+    id: "rn-r7m1",
+    title: "Review - Gemini",
+    labels: { role: "worker", profile: "Review", "vs.review-tip": tip, "vs.review-branch": "feat/r7-m1" },
+  };
+  const writeLog = (name, events) => {
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, events.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    return file;
+  };
+  try {
+    // Same turn: FAIL, tool call, then PASS for the same commit -> canonical parser says FAIL.
+    const multiMsgFile = writeLog("multi-msg.jsonl", [
+      { seq: 1, type: "created", ts: NOW - 60_000 },
+      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
+      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}\nH1 real bug`, ts: NOW - 40_000 },
+      { seq: 4, type: "tool", phase: "call", id: "t1", name: "read_file", ts: NOW - 35_000 },
+      { seq: 5, type: "tool", phase: "result", id: "t1", status: "completed", ts: NOW - 30_000 },
+      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}\nFollow-up note`, ts: NOW - 20_000 },
+      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
+      { seq: 8, type: "status", status: "idle", ts: NOW - 9_000 },
+    ]);
+    const canonical = reviewVerdict(`FAIL 1/0/0 ${tip}\nH1 real bug\nPASS 0/0/0 ${tip}\nFollow-up note`);
+    const scanned = scanReviewVerdict(multiMsgFile, agent);
+    assert.ok(scanned);
+    assert.equal(scanned.verdict, canonical.verdict);
+    assert.equal(scanned.verdict, "FAIL");
+    assert.equal(scanned.high, 1);
+    assert.equal(scanned.validForStamp, true);
+
+    // Earlier turn FAIL, new turn PASS -> only latest turn counts (PASS).
+    const twoTurnsFile = writeLog("two-turns.jsonl", [
+      { seq: 1, type: "created", ts: NOW - 90_000 },
+      { seq: 2, type: "input", text: `Review old`, ts: NOW - 80_000 },
+      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}`, ts: NOW - 70_000 },
+      { seq: 4, type: "turn_done", ts: NOW - 60_000 },
+      { seq: 5, type: "status", status: "idle", ts: NOW - 59_000 },
+      { seq: 6, type: "input", text: `Re-review ${tip}`, ts: NOW - 50_000 },
+      { seq: 7, type: "output", text: `Note before tool`, ts: NOW - 40_000 },
+      { seq: 8, type: "tool", phase: "call", id: "t2", name: "run_command", ts: NOW - 35_000 },
+      { seq: 9, type: "tool", phase: "result", id: "t2", status: "completed", ts: NOW - 30_000 },
+      { seq: 10, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
+      { seq: 11, type: "turn_done", ts: NOW - 10_000 },
+      { seq: 12, type: "status", status: "idle", ts: NOW - 9_000 },
+    ]);
+    const twoTurnRes = scanReviewVerdict(twoTurnsFile, agent);
+    assert.ok(twoTurnRes);
+    assert.equal(twoTurnRes.verdict, "PASS");
+    assert.equal(twoTurnRes.validForStamp, true);
+
+    // Bounded slice does not reach turn start -> returns null instead of guessing PASS.
+    const truncatedFile = writeLog("truncated.jsonl", [
+      { seq: 1, type: "created", ts: NOW - 90_000 },
+      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 80_000 },
+      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}`, ts: NOW - 70_000 },
+      { seq: 4, type: "tool", phase: "call", id: "t3", name: "read_file", input: "x".repeat(4000), ts: NOW - 60_000 },
+      { seq: 5, type: "tool", phase: "result", id: "t3", status: "completed", ts: NOW - 50_000 },
+      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
+      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
+    ]);
+    assert.equal(scanReviewVerdict(truncatedFile, agent, { maxBytes: 1024 }), null);
+
+    // Latest turn has no output -> returns null (never leaks older turn's verdict).
+    const emptyLatestFile = writeLog("empty-latest.jsonl", [
+      { seq: 1, type: "created", ts: NOW - 90_000 },
+      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 80_000 },
+      { seq: 3, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 70_000 },
+      { seq: 4, type: "turn_done", ts: NOW - 60_000 },
+      { seq: 5, type: "input", text: "Ping", ts: NOW - 20_000 },
+      { seq: 6, type: "turn_done", ts: NOW - 10_000 },
+    ]);
+    assert.equal(scanReviewVerdict(emptyLatestFile, agent), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("round 7 L1: GET /__vibesquad/runner/agents/:id decorates the agent via backend.overlay", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r7-l1-"));
+  const agentsDir = path.join(tmpDir, "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const tip = "feedface1234567890abcdef1234567890abcdef";
+  const agentId = "rn-r7l1";
+  fs.writeFileSync(
+    path.join(agentsDir, `${agentId}.jsonl`),
+    [
+      { seq: 1, type: "created", ts: NOW - 60_000 },
+      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
+      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}\nH1 bug`, ts: NOW - 40_000 },
+      { seq: 4, type: "tool", phase: "call", id: "t1", name: "read_file", ts: NOW - 35_000 },
+      { seq: 5, type: "tool", phase: "result", id: "t1", status: "completed", ts: NOW - 30_000 },
+      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
+      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
+    ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+  );
+  const rawRec = {
+    id: agentId,
+    status: "idle",
+    provider: "gemini",
+    meta: {
+      title: "Review - Gemini",
+      labels: { role: "worker", profile: "Review", "vs.review-tip": tip, "vs.review-branch": "feat/r7-l1" },
+    },
+    createdAt: new Date(NOW - 60_000).toISOString(),
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    turns: 1,
+  };
+  const backend = new RunnerBackend({
+    client: {
+      home: tmpDir,
+      request: async () => rawRec,
+    },
+    buildPrefix: () => "",
+    hooks: false,
+  });
+  try {
+    let sent;
+    await handleRunnerApi(
+      { url: `/__vibesquad/runner/agents/${agentId}`, method: "GET" },
+      {},
+      { readBody: async () => ({}), sendJson: (_r, code, json) => { sent = { code, json }; }, backend },
+    );
+    assert.equal(sent?.code, 200);
+    assert.equal(sent?.json?.agent?.reviewVerdict?.verdict, "FAIL");
+    assert.equal(sent?.json?.agent?.reviewVerdict?.high, 1);
+    assert.equal(sent?.json?.agent?.reviewVerdict?.validForStamp, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
