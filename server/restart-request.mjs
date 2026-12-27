@@ -2205,7 +2205,7 @@ export function createRestartRequestLoop({
         let health = null;
         if (!preDisqualify) {
           try { health = await runnerHealth(); } catch { health = null; }
-          if (!health) {
+          if (!health || (typeof health === "object" && !Object.keys(health).length)) {
             let rs = null;
             try { rs = await runnerState(); } catch { rs = null; }
             if (rs && !rs.present && rs.state === "absent") {

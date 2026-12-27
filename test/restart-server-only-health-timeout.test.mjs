@@ -830,8 +830,8 @@ test("(q) R3 M2: default runnerState treats live non-runner pid as recycled (ful
   }
 });
 
-// (r) R4 M1: runner exits during the locked /health probe -> promotes to full.
-test("(r) R4 M1: runner exits during the locked probe -> full", async () => {
+// (r) R5 H1: runner exits during the locked /health probe -> refused, nobody shut down; second run with runner absent -> full.
+test("(r) R5 H1: runner exits during the locked probe -> refused, nobody shut down; next run absent -> full", async () => {
   const { w, run, close: stop } = await createHelperWorld({
     runnerAlive: true,
     healthMode: "timeout",
@@ -843,12 +843,24 @@ test("(r) R4 M1: runner exits during the locked probe -> full", async () => {
     },
   });
   try {
-    const res = await run({ serverOnly: true });
+    const res1 = await run({ serverOnly: true });
     assert.equal(w.healthAttempts, 4, "expected 3 initial probes + 1 locked probe");
-    assert.equal(res.mode, "full");
-    assert.equal(res.promotedFrom, "server-only");
-    assert.match(res.promotionReason ?? "", /exited during the health check/i);
-    assert.equal(res.runnerHealthTimeout, undefined);
+    assert.equal(res1.ok, false);
+    assert.equal(res1.mode, "server-only");
+    assert.equal(res1.promotedFrom, undefined, "dead pid read before probe must not promote to full");
+    assert.equal(res1.runnerRestarted, false);
+    assert.equal(res1.serverRestarted, false);
+    assert.equal(w.shutdownCalls.length, 0, "must not send /shutdown");
+    assert.equal(w.termCalls.length, 0, "must not SIGTERM anyone");
+    assert.equal(w.killCalls.length, 0, "must not SIGKILL anyone");
+    assert.ok(res1.runnerHealthTimeout && res1.runnerHealthTimeout.pid === w.runnerPid);
+    const guardLine = w.logs.find((l) => l.includes(GUARD_OUTCOME_PREFIX));
+    assert.ok(guardLine && guardLine.includes("runner-health-timeout"));
+
+    const res2 = await run({ serverOnly: true });
+    assert.equal(res2.mode, "full");
+    assert.equal(res2.promotedFrom, "server-only");
+    assert.match(res2.promotionReason ?? "", /absent/i);
   } finally {
     await stop();
   }
@@ -896,4 +908,102 @@ test("(s) R4 L1: dead discovery pid 5001 with live booting lock holder 5002 -> r
   const req2 = readRestartRequest(cw.home);
   assert.match(req2.abortReason ?? "", /pid 5002, state booting/);
   assert.doesNotMatch(req2.abortReason ?? "", /pid 5001/);
+});
+
+// (t) R5 H1: pid 5001 replaced by live 5002 during the last probe, which then times out -> refused, no /shutdown, 5002 alive.
+test("(t) R5 H1: pid 5001 replaced by live 5002 during the last probe (timeout) -> refused, no /shutdown, 5002 alive", async () => {
+  const replacementPid = 5002;
+  const { w, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+    onHealthAttempt: (world, attempt) => {
+      if (attempt === 4) {
+        world.alive.delete(world.runnerPid);
+        world.cmds.delete(world.runnerPid);
+        world.runnerPid = replacementPid;
+        world.alive.add(replacementPid);
+        world.cmds.set(replacementPid, `node ${path.join(world.runtimeDir, "runner", "server.mjs")} --home ${world.home}`);
+        const lockStartedAt = world.nowMs - 5_000;
+        writeFileSync(path.join(world.home, "runner.lock"), JSON.stringify({ pid: replacementPid, startedAt: lockStartedAt }));
+        writeFileSync(path.join(world.home, "runner.json"), JSON.stringify({ port: world.runnerPort, pid: replacementPid, startedAt: lockStartedAt + 500, lockStartedAt }));
+      }
+    },
+  });
+  try {
+    const res = await run({ serverOnly: true });
+    assert.equal(w.healthAttempts, 4, "expected 3 initial probes + 1 locked probe");
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, "server-only");
+    assert.equal(res.promotedFrom, undefined, "replaced runner during timeout must not promote to full");
+    assert.equal(res.runnerRestarted, false);
+    assert.equal(res.serverRestarted, false);
+    assert.equal(w.shutdownCalls.length, 0, "must not send /shutdown");
+    assert.ok(!w.termCalls.includes(replacementPid), "must not SIGTERM replacement runner 5002");
+    assert.ok(!w.killCalls.includes(replacementPid), "must not SIGKILL replacement runner 5002");
+    assert.ok(w.alive.has(replacementPid), "replacement runner 5002 must stay alive");
+    const guardLine = w.logs.find((l) => l.includes(GUARD_OUTCOME_PREFIX));
+    assert.ok(guardLine && guardLine.includes("runner-health-timeout"));
+  } finally {
+    await stop();
+  }
+});
+
+// (u) R5 H2: coordinator treats empty object {} from runnerHealth like a timeout (defer, never full); { hash: "x" } keeps base behaviour.
+test("(u) R5 H2: coordinator treats {} health as timeout (defer, never full) and { hash: 'x' } without bootCommit as base (full)", async () => {
+  const wEmpty = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({}),
+  });
+  const rEmpty = await wEmpty.loop.tick();
+  assert.equal(rEmpty.deferred, "runner-health-timeout", "empty {} health answer must defer like a timeout");
+  const reqEmpty = readRestartRequest(wEmpty.home);
+  assert.equal(reqEmpty.mode, undefined, "empty {} health answer must never promote to full");
+  assert.equal(reqEmpty.healthTimeoutDefers, 1);
+
+  const wNoBoot = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ hash: "x" }),
+  });
+  const rNoBoot = await wNoBoot.loop.tick();
+  assert.equal(rNoBoot.deferred, undefined, "non-empty health answer without bootCommit must keep base behaviour");
+  const reqNoBoot = readRestartRequest(wNoBoot.home);
+  assert.equal(reqNoBoot.mode, "full");
+  assert.equal(reqNoBoot.modeReason, "runner /health missing valid bootCommit");
+  assert.equal(reqNoBoot.healthTimeoutDefers, undefined);
+});
+
+// (v) R5 M1: coordinator aborts when helper refuses with runner-health-timeout, preserving the refusal text; nothing restarted.
+test("(v) R5 M1: coordinator aborts on helper runner-health-timeout refusal with refusal text in reason and nothing restarted", async () => {
+  const { w: hw, run, close: stop } = await createHelperWorld({
+    runnerAlive: true,
+    healthMode: "timeout",
+  });
+  try {
+    const cw = createCoordWorld({
+      deadlineMin: 15,
+      healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 1, held: 0, heldAgents: [] }),
+    });
+    const r1 = await cw.loop.tick();
+    assert.equal(cw.fireCalls.length, 1);
+    assert.equal(readRestartRequest(cw.home).state, "firing", `expected firing, got ${r1.state}`);
+
+    const hRes = await run({ serverOnly: true });
+    assert.equal(hRes.ok, false);
+    assert.equal(hRes.runnerRestarted, false);
+    assert.equal(hRes.serverRestarted, false);
+    assert.equal(hw.shutdownCalls.length, 0);
+    assert.ok(hRes.resultFile, "helper must write resultFile on refusal");
+    const refusalText = hRes.errors[0];
+    assert.match(refusalText, /vs restart: refused: server-only restart aborted because live runner.*not promoted to full/);
+    writeFileSync(path.join(cw.home, path.basename(hRes.resultFile)), readFileSync(hRes.resultFile, "utf8"));
+
+    const r2 = await cw.loop.tick();
+    assert.equal(r2.state, "aborted");
+    const aborted = readRestartRequest(cw.home);
+    assert.equal(aborted.state, "aborted");
+    assert.ok(aborted.abortReason?.includes(refusalText), `expected abortReason to contain helper refusal text:\n  reason: ${aborted.abortReason}\n  refusal: ${refusalText}`);
+    assert.equal(aborted.result?.ok, false);
+  } finally {
+    await stop();
+  }
 });
