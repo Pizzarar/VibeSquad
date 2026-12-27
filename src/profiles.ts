@@ -1,7 +1,7 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_TIER_LADDER, modelIdByKey, PROVIDERS, ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
-import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { GATE_JUSTIFICATION_NOTE, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import { useSyncExternalStore } from "react";
@@ -421,7 +421,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     icon: "search",
     color: "emerald",
     provider: ANTIGRAVITY_PROVIDER_ID,
-    model: "gemini-4-hydrogen-low",
+    model: GEMINI_PRECHECK_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },

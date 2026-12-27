@@ -264,3 +264,17 @@ test("saved v2 modes: a save that leaves a stale retired default untouched still
   assert.equal(loadRoles(path).roles.lead.modes.codex.effort, "medium");
   assert.equal(route("lead", "normal", "codex", { roles: loadRoles(path).roles }).effort, "medium");
 });
+
+test("idea-3086: resolveModelRequest honors requested thinkingOptionId over exact match for bracketed model IDs", () => {
+  const bracketed = [{ modelId: "m[low]" }, { modelId: "m[medium]" }, { modelId: "m[high]" }];
+  assert.equal(resolveModelRequest("m[medium]", bracketed, "high"), "m[high]");
+  assert.equal(resolveModelRequest("m[medium]", bracketed, "low"), "m[low]");
+  assert.equal(resolveModelRequest("m[medium]", bracketed, "medium"), "m[medium]");
+  assert.equal(resolveModelRequest("m[medium]", bracketed, ""), "m[medium]");
+  // If the requested effort sibling is not advertised, keep the stored exact id.
+  assert.equal(resolveModelRequest("m[medium]", [{ modelId: "m[medium]" }], "high"), "m[medium]");
+  // When both bare and bracketed variants are advertised, an explicit effort selects m[effort].
+  const bareAndBracketed = [{ modelId: "m" }, { modelId: "m[medium]" }, { modelId: "m[high]" }];
+  assert.equal(resolveModelRequest("m", bareAndBracketed, "high"), "m[high]");
+  assert.equal(resolveModelRequest("m", bareAndBracketed, ""), "m");
+});

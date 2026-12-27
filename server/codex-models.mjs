@@ -23,7 +23,16 @@ export function parseCodexModelsCache(text) {
     if (!id || id.length > 128 || m.visibility !== "list" || seen.has(id) || !/^[A-Za-z0-9][\w.:/@+-]*$/.test(id)) continue;
     seen.add(id);
     const label = typeof m.display_name === "string" ? m.display_name.trim().slice(0, 128) : "";
-    out.push({ id, label: label || id });
+    const levels = Array.isArray(m.supported_reasoning_levels)
+      ? m.supported_reasoning_levels
+          .map((l) => (typeof l?.effort === "string" ? l.effort.trim() : ""))
+          .filter((e, i, arr) => e && e.length <= 32 && arr.indexOf(e) === i)
+      : [];
+    out.push({
+      id,
+      label: label || id,
+      ...(levels.length ? { thinkingOptions: levels.map((e) => ({ id: e, label: e })) } : {}),
+    });
   }
   return out;
 }

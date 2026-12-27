@@ -83,6 +83,16 @@ test('TLS/cert transient errors stay in parity across UPSTREAM_FAILURE_RE, TRANS
     assert.doesNotMatch(m, TRANSIENT_ERROR, `TRANSIENT_ERROR non-match: ${m}`);
     assert.equal(isTransientErrorText(m), false, `isTransientErrorText non-match: ${m}`);
   }
+  // idea-1428: permanent TLS errors (unknown CA/authority, cert verify failed, wrong version number) are not transient.
+  for (const m of [
+    'Post https://api.example.com: TLS handshake failed: x509: certificate signed by unknown authority',
+    'TLS handshake: unknown CA',
+    'TLS handshake: cert verify failed',
+    'write EPROTO 140234:error:0A00010B:SSL routines::wrong version number (ERR_SSL_WRONG_VERSION_NUMBER)',
+  ]) {
+    assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, `UPSTREAM_FAILURE_RE permanent TLS non-match: ${m}`);
+    assert.equal(isTransientErrorText(m), false, `isTransientErrorText permanent TLS non-match: ${m}`);
+  }
 });
 
 test('exit.error reaches lastMessage (vs status / digest) instead of an empty string', () => {

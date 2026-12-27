@@ -134,6 +134,14 @@ test("3. thinkingLevelsFor uses provider-specific live and staged effort levels"
   const codex = { provider: "codex", thinkingOptions: [{ id: "medium" }, { id: "max" }] };
   assert.deepEqual(thinkingLevelsFor(codex, false), ["medium", "max"]);
   assert.deepEqual(thinkingLevelsFor({}, true, "codex"), ["low", "medium", "high"]);
+  // idea-3086: staged Codex Thinking uses per-model thinkingOptions from liveModels when present.
+  const codexLive = [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "minimal" }, { id: "low" }, { id: "medium" }] },
+  ];
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "gpt-6.3-astra", codexLive), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "gpt-6-luna", codexLive), ["minimal", "low", "medium"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "codex", "unknown-codex", codexLive), ["low", "medium", "high"]);
   assert.deepEqual(thinkingLevelsFor({}, false, "codex"), []);
   assert.deepEqual(thinkingLevelsFor({}, false, "grok"), []);
   assert.deepEqual(thinkingLevelsFor({}, false, "opencode"), []);

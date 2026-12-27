@@ -146,3 +146,42 @@ test('pricing resolves Gemini Hydrogen low and xhigh to the same rates', () => {
     assert.deepEqual(priceFor(id), expected);
   }
 });
+
+test('idea-3086: parseCodexModelsCache and buildCatalog preserve per-model supported_reasoning_levels as thinkingOptions', () => {
+  const cacheWithEfforts = JSON.stringify({
+    models: [
+      {
+        slug: 'gpt-6.3-astra',
+        display_name: 'GPT-6.3-Astra',
+        visibility: 'list',
+        supported_reasoning_levels: [
+          { effort: 'low', description: 'fast' },
+          { effort: 'medium', description: 'balanced' },
+          { effort: 'high', description: 'deep' },
+          { effort: 'xhigh', description: 'max' },
+          { effort: 'high', description: 'dup' },
+        ],
+      },
+      { slug: 'gpt-6-luna', visibility: 'list' },
+    ],
+  });
+  const parsed = parseCodexModelsCache(cacheWithEfforts);
+  assert.deepEqual(parsed, [
+    {
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3-Astra',
+      thinkingOptions: [
+        { id: 'low', label: 'low' },
+        { id: 'medium', label: 'medium' },
+        { id: 'high', label: 'high' },
+        { id: 'xhigh', label: 'xhigh' },
+      ],
+    },
+    { id: 'gpt-6-luna', label: 'gpt-6-luna' },
+  ]);
+  const f = join(dir, 'efforts.json');
+  writeFileSync(f, cacheWithEfforts);
+  const c = buildCatalog({ home: dir, probes: [{ provider: 'codex', available: true }], codexCachePath: f });
+  const astra = c.codex.models.find((m) => m.id === 'gpt-6.3-astra');
+  assert.deepEqual(astra?.thinkingOptions?.map((o) => o.id), ['low', 'medium', 'high', 'xhigh']);
+});

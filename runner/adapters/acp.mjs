@@ -179,9 +179,8 @@ const modelFamily = (id) => id?.replace(/\[[^[\]]+\]$/, '');
 // A model-API failure relayed by the agent (not our bug, not the task's): worth a short provider cap so failover routes around it.
 // idea-1410 TLS/cert transient tokens (bounded by existing 10m cap + one-time respawn, no retry loop; parity-tested with agent-duties.ts & antigravity.ts):
 // - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
-// - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded to avoid substring hits)
-// - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
-export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service unavailable|overloaded|rate.?limit|\b(429|500|502|503|504)\b|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
+// - \bEPROTO\b / TLS handshake: exclude permanent cert/CA/version-mismatch errors (idea-1428: unknown CA/authority, cert verify failed, ERR_SSL_WRONG_VERSION_NUMBER)
+export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service unavailable|overloaded|rate.?limit|\b(429|500|502|503|504)\b|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown (?:ca|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
 
 /**
  * B6: a model on a local route ("ollama/qwen3-coder:30b") runs through opencode's OpenAI-compatible provider, which opencode

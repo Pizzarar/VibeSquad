@@ -752,3 +752,35 @@ test("idea-3401 hook: a Review pinned to an unresolved reviewer family waits, at
     }
   }, ["antigravity-cli", "agy-claude", "codex", GROK_SUB_POOL]);
 });
+
+test("idea-3430: crossLineRoute surfaces refusal reasons and formatReviewWaits names the blocker", () => {
+  // writer-family-unknown: crossLineRoute returns { refused: "writer-family-unknown" } instead of silent null.
+  const unresolved = roleSpawnProfile("Review", {
+    writerFamilies: ["claude"],
+    writersUnresolved: true,
+    crossLines: { claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true } },
+    caps: capsOf(["gemini", "codex", goFamily, "grok"]),
+  });
+  assert.equal(unresolved.reviewWaits?.crossReason, "writer-family-unknown");
+  assert.match(formatReviewWaits({ ...unresolved.reviewWaits }), /Claude self-review refused: writer-family-unknown\./);
+
+  // uncapped:* on pinned same-family review: crossReason names the uncapped peer instead of silent null.
+  const uncapped = roleSpawnProfile("Review", {
+    writerFamilies: ["claude"],
+    crossLines: { claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true } },
+    caps: [],
+    override: { provider: "claude", model: "claude-sonnet-5-5" },
+  });
+  assert.match(uncapped.reviewWaits?.crossReason ?? "", /^uncapped:/);
+  assert.match(formatReviewWaits({ ...uncapped.reviewWaits }), /Claude self-review refused: uncapped:/);
+
+  // unpinned same-model:* / writer-record-unknown surfaced in formatReviewWaits.
+  assert.match(
+    formatReviewWaits({ writer: ["claude"], waitingOn: ["gemini", "codex"], crossReason: "same-model:sonnet free=opus" }),
+    /Claude self-review refused: same-model:sonnet free=opus\./,
+  );
+  assert.match(
+    formatReviewWaits({ writer: ["gemini"], waitingOn: ["claude", "codex"], crossReason: "writer-record-unknown", family: "gemini" }),
+    /Gemini self-review refused: writer-record-unknown\./,
+  );
+});

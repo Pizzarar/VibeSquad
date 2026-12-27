@@ -21,6 +21,7 @@ export const GEMINI_CARBON_MODEL = modelIdByKey("GEMINI_CARBON_MODEL");
  * Use the exact Helium medium variant. Hydrogen and Neon remain catalog fallbacks.
  */
 export const GEMINI_CHEAP_MODEL = modelIdByKey("GEMINI_CHEAP_MODEL");
+export const GEMINI_PRECHECK_MODEL = modelIdByKey("GEMINI_PRECHECK_MODEL");
 /** Top/mid-tier DeepSeek on opencode (Work Order - DSP, Senior Reasoning - DSP). */
 export const DEEPSEEK_TOP_MODEL = modelIdByKey("DEEPSEEK_TOP_MODEL");
 /** Cheap-tier DeepSeek on opencode (mechanical stakes, cheap rung; Mechanical/Audit - DSF). R7 2026-11-25. */

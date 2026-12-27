@@ -2428,15 +2428,18 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
   const fam = familyLabel(canonicalFamily(family) || DEFAULT_REVIEW_FAMILY);
   // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
   const rule = independent ? `Tier A requires an independent reviewer across the full promise (writer=${w})` : `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
-  // rn-3a89ae2c810d M1: the looked-up writer records disagree (claudeCrossVerdict ambiguous-scope).
-  const ambiguous = String(crossReason ?? "").startsWith("ambiguous-scope");
+  // rn-3a89ae2c810d M1 / idea-3430: surface cross-line refusal reasons (ambiguous-scope, writer-family-unknown, uncapped:*, same-model:*, etc.).
+  const cross = String(crossReason ?? "").trim();
+  const ambiguous = cross.startsWith("ambiguous-scope");
   if (pinned) {
-    const freeHint = !independent && /free=([a-z+]+)/.exec(String(crossReason ?? ""))?.[1];
+    const freeHint = !independent && /free=([a-z+]+)/.exec(cross)?.[1];
     const tail = freeHint
       ? `pin a ${fam} line no writer used (${freeHint.split("+").join(" or ")}), or unpin`
       : ambiguous
-        ? `${fam} self-review refused: ${crossReason}`
-        : "Unpin, or pin another family";
+        ? `${fam} self-review refused: ${cross}`
+        : cross
+          ? `${fam} self-review refused: ${cross}; unpin, or pin another family`
+          : "Unpin, or pin another family";
     return withPromise(`review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`);
   }
   const cappedParts = waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`);
@@ -2462,7 +2465,7 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
     hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
   }
   if (disabledOn.length && (reservedOn.length || waitingOn.length)) hint += `; ${disabledFix}`;
-  const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
+  const why = cross ? ` ${fam} self-review refused: ${cross}.` : "";
   return withPromise(`review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`);
 }
 

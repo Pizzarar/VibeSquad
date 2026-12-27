@@ -307,7 +307,7 @@ export function thinkingLevelsFor(
   useFallback: boolean,
   provider = agent.provider,
   selectedModel?: string | null,
-  liveModels?: ReadonlyArray<{ id: string }> | null,
+  liveModels?: ReadonlyArray<{ id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> | null,
 ): string[] {
   const id = typeof normalizeProviderId === "function" ? normalizeProviderId(provider ?? "") : (provider ?? "");
   const metadata = typeof PROVIDERS !== "undefined" ? PROVIDERS[id] : undefined;
@@ -344,6 +344,12 @@ export function thinkingLevelsFor(
   }
   if (useFallback) {
     if (!metadata || (metadata.adapter === "acp" && !metadata.acpThinkingConfig)) return [];
+    // idea-3086: prefer per-model thinkingOptions from liveModels (e.g. Codex models_cache.json supported_reasoning_levels) over the generic tier ladder.
+    const want = String(selectedModel ?? "").trim();
+    if (want && Array.isArray(liveModels)) {
+      const hit = liveModels.find((m) => m?.id === want && Array.isArray(m.thinkingOptions) && m.thinkingOptions.length > 0);
+      if (hit?.thinkingOptions?.length) return hit.thinkingOptions.map((o: { id: string }) => o.id);
+    }
     const ladder = DEFAULT_TIER_LADDER[id];
     return [...new Set<string>(["cheap", "mid", "top"].flatMap(tier =>
       ladder?.[tier]?.effort ? [ladder[tier].effort] : []))];

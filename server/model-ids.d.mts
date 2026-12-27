@@ -3,6 +3,7 @@ export declare const DEEPSEEK_TOP_MODEL: string;
 export declare const GEMINI_TOP_MODEL: "gemini-4-neon";
 export declare const GEMINI_CARBON_MODEL: "gemini-4-carbon";
 export declare const GEMINI_CHEAP_MODEL: "gemini-helium-medium";
+export declare const GEMINI_PRECHECK_MODEL: "gemini-4-hydrogen-low";
 export declare const RETIRED_FLASH_MODEL_IDS: readonly string[];
 export declare const RETIRED_MODEL_IDS: Readonly<Record<string, string>>;
 export declare function migrateModelId<T>(model: T): T;

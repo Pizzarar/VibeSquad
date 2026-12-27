@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
-import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { GATE_JUSTIFICATION_NOTE, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
@@ -604,7 +604,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
   const bindings = {
     COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias,
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
-    DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
+    DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL,
     GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
     leadContextNote,
@@ -1279,5 +1279,48 @@ test("normalizeProfile preserves roleKey (trimmed, lowercased) and omits blank v
     assert.equal("roleKey" in afterClear[0], false);
   } finally {
     env.cleanup();
+  }
+});
+
+test("idea-3057 M1+M3: loadProfiles Paseo import and merge run upgradePrecheckFlashDefault using GEMINI_PRECHECK_MODEL", () => {
+  const builtinPrecheck = DEFAULT_PACK_PROFILES.find((p) => p.name === "Pre-check - Flash");
+  assert.equal(builtinPrecheck?.model, GEMINI_PRECHECK_MODEL);
+  const oldPrecheck = {
+    ...builtinPrecheck,
+    model: GEMINI_CHEAP_MODEL,
+    thinkingOptionId: "medium",
+  };
+
+  // First-run Paseo import upgrades unmodified Pre-check - Flash immediately.
+  const envImport = makeTempEnv();
+  try {
+    const res = loadProfiles(envImport.profilesPath, {
+      paseoProfiles: [oldPrecheck],
+      autoImportPaseo: true,
+      mergeDefaultPack: false,
+    });
+    assert.equal(res.source, "paseo-imported");
+    const pre = res.profiles.find((p) => p.id === builtinPrecheck.id);
+    assert.equal(pre?.model, GEMINI_PRECHECK_MODEL);
+    assert.equal(pre?.thinkingOptionId, "low");
+  } finally {
+    envImport.cleanup();
+  }
+
+  // mergePaseoIntoExisting upgrades newly merged Pre-check - Flash on first load.
+  const envMerge = makeTempEnv();
+  try {
+    const lead = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Claude");
+    saveProfiles({ profiles: [lead] }, envMerge.profilesPath);
+    const res = loadProfiles(envMerge.profilesPath, {
+      paseoProfiles: [oldPrecheck],
+      mergePaseoIntoExisting: true,
+    });
+    assert.equal(res.source, "vibesquad");
+    const pre = res.profiles.find((p) => p.id === builtinPrecheck.id);
+    assert.equal(pre?.model, GEMINI_PRECHECK_MODEL);
+    assert.equal(pre?.thinkingOptionId, "low");
+  } finally {
+    envMerge.cleanup();
   }
 });

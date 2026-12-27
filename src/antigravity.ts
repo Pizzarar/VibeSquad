@@ -142,9 +142,8 @@ export const TRANSIENT_RETRY_PROMPT = "Transient network/API error encountered; 
 
 // idea-1410 TLS/cert transient tokens (parity-tested with runner/adapters/acp.mjs UPSTREAM_FAILURE_RE and server/hooks/agent-duties.ts TRANSIENT_ERROR):
 // - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
-// - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded)
-// - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
-const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
+// - \bEPROTO\b / TLS handshake: exclude permanent cert/CA/version-mismatch errors (idea-1428: unknown CA/authority, cert verify failed, ERR_SSL_WRONG_VERSION_NUMBER)
+const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|^(?![\s\S]*(?:unknown (?:ca|authority)|cert(?:ificate)? verify failed|ERR_SSL_WRONG_VERSION_NUMBER|wrong version number))[\s\S]*(?:\bEPROTO\b|TLS handshake)/i;
 
 export function classifyTransientError(agent: PaseoAgent): {
   retryable: boolean;
