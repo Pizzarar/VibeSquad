@@ -69,7 +69,7 @@ test("skip, todo and t.skip/t.todo tests are not drops or failures (idea-3469 M1
   assert.ok(!last.droppedFiles?.length);
 });
 
-test("a throwing todo test does not put its file in failingFiles (idea-3469)", (t) => {
+test("a throwing todo test (todo true, empty-string, t.todo) does not put its file in failingFiles (idea-3469)", (t) => {
   const { r, last } = runSuite(t, "todo-throws.fixture.mjs");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(last.fail, 0);
@@ -95,7 +95,7 @@ test("--test-name-pattern filtering is not a drop (idea-3469 M1)", () => {
   assert.equal(s.fail, 0);
 });
 
-test("non-zero exit with no counted failure: stderr says FAILED and last.json fail >= 1 (idea-2657)", (t) => {
+test("missing test file: non-zero exit and stderr says FAILED with 0 counted failures (idea-2657)", (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "vs-drop-guard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = { ...process.env, VIBESQUAD_TEST_LOCK_DIR: dir, VIBESQUAD_HOME: dir, VS_TEST_ORPHAN_GUARD: "0" };
