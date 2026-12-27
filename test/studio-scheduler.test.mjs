@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "../server/file-lock.mjs";
@@ -404,4 +404,64 @@ test("wake checks tolerate malformed labels and corrupt state while writes stay 
   assert.deepEqual(scheduler.wakeState(opts), { projects: {}, work: {} });
   await assert.rejects(scheduler.createWork(input, opts), /Unreadable/);
   assert.equal(readFileSync(file, "utf8"), "{bad");
+});
+
+test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per reviewer, scoped to Squads, with no message text", () => {
+  const opts = setup();
+  const cfg = {
+    teams: [
+      { id: "site", lanes: [{ id: "art" }], folder: "Studio" },
+      { id: "other", lanes: [{ id: "core" }], folder: "Other" },
+    ],
+    folders: [{ name: "Studio", asleep: false }, { name: "Other", asleep: false }],
+  };
+  writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
+  mkdirSync(join(opts.homeDir, "teams", "site"), { recursive: true });
+  mkdirSync(join(opts.homeDir, "teams", "other"), { recursive: true });
+
+  const tip1 = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const tip2 = "2222bbbb3333cccc4444dddd5555eeee6666ffff";
+  const secretMsg = "SECRET_BODY_TEXT_SHOULD_NEVER_APPEAR";
+
+  const siteEntries = [
+    // Older attested FAIL for rv-a
+    { ts: "2026-12-27T10:00:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1} ${secretMsg}` } },
+    // Newer attested PASS for rv-a
+    { ts: "2026-12-27T10:05:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `PASS 0/0/0 ${tip1}` } },
+    // Out-of-order timestamps: rv-b has newer ts earlier in file, older ts later in file
+    { ts: "2026-12-27T10:10:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-b", line: `FAIL 2/0/0 ${tip2}` } },
+    { ts: "2026-12-27T10:02:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-b", line: `PASS 0/0/0 ${tip2}` } },
+    // Unattested done entry whose text looks like a verdict
+    { ts: "2026-12-27T10:20:00.000Z", agent: "rv-unattested", type: "done", text: `PASS 0/0/0 ${tip1}` },
+    // Non-done entry with a verdict object must be ignored
+    { ts: "2026-12-27T10:21:00.000Z", agent: "rv-nondone", type: "note", text: secretMsg, verdict: { reviewer: "rv-nondone", line: `PASS 0/0/0 ${tip1}` } },
+  ];
+  const otherEntries = [
+    { ts: "2026-12-27T10:15:00.000Z", agent: "dg-2", type: "done", text: secretMsg, verdict: { reviewer: "rv-other", line: `PASS 0/0/0 ${tip1}` } },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), siteEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
+  writeFileSync(join(opts.homeDir, "teams", "other", "log.jsonl"), otherEntries.map(e => JSON.stringify(e)).join("\n") + "\n");
+
+  const st = scheduler.schedulerStatus({ ...opts, project: "site" });
+  assert.ok(st.reviewVerdicts, "expected reviewVerdicts map on schedulerStatus");
+  assert.deepEqual(st.reviewVerdicts["rv-a"], { line: `PASS 0/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:05:00.000Z") });
+  assert.deepEqual(st.reviewVerdicts["rv-b"], { line: `FAIL 2/0/0 ${tip2}`, at: Date.parse("2026-12-27T10:10:00.000Z") });
+  assert.equal(st.reviewVerdicts["rv-unattested"], undefined, "unattested text must give nothing");
+  assert.equal(st.reviewVerdicts["rv-nondone"], undefined, "non-done entry must give nothing");
+  assert.equal(st.reviewVerdicts["rv-other"], undefined, "another Squad's entry must not appear");
+  assert.equal(JSON.stringify(st.reviewVerdicts).includes(secretMsg), false, "no message text in reviewVerdicts payload");
+
+  // Unscoped status includes both registered Squads.
+  const all = scheduler.schedulerStatus(opts);
+  assert.equal(all.reviewVerdicts?.["rv-a"]?.line, `PASS 0/0/0 ${tip1}`);
+  assert.equal(all.reviewVerdicts?.["rv-other"]?.line, `PASS 0/0/0 ${tip1}`);
+
+  // Appending a newer verdict invalidates the stat-keyed cache and updates the result.
+  const updatedSite = [
+    ...siteEntries,
+    { ts: "2026-12-27T10:30:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1}` } },
+  ];
+  writeFileSync(join(opts.homeDir, "teams", "site", "log.jsonl"), updatedSite.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const st2 = scheduler.schedulerStatus({ ...opts, project: "site" });
+  assert.deepEqual(st2.reviewVerdicts["rv-a"], { line: `FAIL 1/0/0 ${tip1}`, at: Date.parse("2026-12-27T10:30:00.000Z") });
 });

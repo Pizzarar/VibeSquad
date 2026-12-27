@@ -206,6 +206,13 @@ export function PromiseViewSwitch({
       role="group"
       aria-label="Timeline view mode"
       data-testid="pv-switch"
+      onBlur={(e) => {
+        if (!menuOpen) return;
+        const next = e.relatedTarget as Node | null;
+        if (next && !wrapRef.current?.contains(next)) {
+          setMenuOpen(false);
+        }
+      }}
     >
       <button
         type="button"

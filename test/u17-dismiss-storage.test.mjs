@@ -7,10 +7,13 @@ import {
   attentionStorageStatus,
   clearUnreadLocal,
   dismissLocal,
+  dismissManyLocal,
   isAttentionStorageUnavailable,
   isLocallyHidden,
+  loadAttentionLocal,
   markUnreadLocal,
   resetAttentionLocal,
+  snapshotAttentionLocal,
   snoozeLocal,
   subscribeAttentionLocal,
   subscribeAttentionStorageFailure,
@@ -195,4 +198,44 @@ test("idea-3509: UI callers surface session-only notice via global toast and inl
     assert.match(src, /isAttentionStorageUnavailable/, file);
     assert.match(src, /SESSION_ONLY_DISMISS_NOTICE/, file);
   }
+});
+
+test("round 13 M3: dismissManyLocal saves once, moves re-dismissed entries to newest, and caps dismissed at 2000 (snoozed/unread at 200)", () => {
+  resetAttentionLocal();
+  let writes = 0;
+  const st = memoryStorage();
+  const countingStorage = {
+    ...st,
+    setItem: (k, v) => { writes++; st.setItem(k, v); },
+  };
+  withLocalStorage(countingStorage, () => {
+    const now = Date.now();
+    // Seed 2000 dismissed entries with "old-a" first (oldest) and "old-b" second.
+    const seeded = {};
+    seeded["old-a"] = "s1";
+    for (let i = 1; i < 2000; i++) seeded[`fill-${i}`] = "s";
+    loadAttentionLocal(JSON.stringify({ snoozed: {}, dismissed: seeded, unread: [] }), now);
+    // Re-dismiss old-a together with brand new new-b in ONE call -> single save, old-a moves to newest and is NOT evicted.
+    writes = 0;
+    const res = dismissManyLocal([
+      { id: "old-a", signature: "s1" },
+      { id: "new-b", signature: "s2" },
+    ]);
+    assert.equal(res.persisted, true);
+    assert.equal(writes, 1, "dismissManyLocal must persist in exactly one save");
+    const snap = snapshotAttentionLocal(now);
+    assert.equal(Object.keys(snap.dismissed).length, 2000);
+    assert.equal(snap.dismissed["old-a"], "s1", "re-dismissed entry must not be evicted");
+    assert.equal(snap.dismissed["new-b"], "s2");
+    assert.equal(snap.dismissed["fill-1"], undefined, "oldest untouched entry should be evicted instead");
+
+    // Verify snoozed and unread still cap at 200.
+    const snoozedSeed = {};
+    for (let i = 0; i < 250; i++) snoozedSeed[`sn-${i}`] = now + 60_000;
+    loadAttentionLocal(JSON.stringify({ snoozed: snoozedSeed, dismissed: {}, unread: Array.from({ length: 250 }, (_, i) => `un-${i}`) }), now);
+    const snapCaps = snapshotAttentionLocal(now);
+    assert.equal(Object.keys(snapCaps.snoozed).length, 200);
+    assert.equal(snapCaps.unread.length, 200);
+  });
+  resetAttentionLocal();
 });

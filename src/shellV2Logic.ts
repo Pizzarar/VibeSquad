@@ -182,6 +182,7 @@ export type TimelineHistory = {
   /** Per-workId landing containment check for published/merged work items. */
   workRunning?: Record<string, boolean | "unknown">;
 };
+export type SchedulerReviewVerdict = { line: string; at: number };
 export type SchedulerStatus = {
   projects: Record<string, SchedulerProject>; work: SchedulerWork[]; promises?: SchedulerPromise[];
   laneNext?: Record<string, SchedulerLaneNextUnit[]>;
@@ -189,6 +190,8 @@ export type SchedulerStatus = {
   laneFeatureUnits?: Record<string, SchedulerLaneNextUnit[]>;
   laneBlocked?: Record<string, SchedulerLaneBlockedUnit[]>;
   laneBlockedTotal?: Record<string, number>;
+  /** Optional read model: newest attested verdict line per reviewer agent id from the Squad log. */
+  reviewVerdicts?: Record<string, SchedulerReviewVerdict>;
   history?: TimelineHistory | null;
   /** The Overlord ignored two nudges with recorded work open: when work stopped (ISO) and what is left. */
   workStopped?: { since: string; left: string[] };
@@ -286,6 +289,17 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
   if (rawTotal && typeof rawTotal === "object" && !Array.isArray(rawTotal)) {
     for (const [lane, n] of Object.entries(rawTotal)) if (typeof n === "number" && Number.isFinite(n) && n >= 0) laneBlockedTotal[lane] = Math.floor(n);
   }
+  const rawReviewVerdicts = (body as { reviewVerdicts?: unknown }).reviewVerdicts;
+  const reviewVerdicts: Record<string, SchedulerReviewVerdict> = {};
+  if (rawReviewVerdicts && typeof rawReviewVerdicts === "object" && !Array.isArray(rawReviewVerdicts)) {
+    for (const [id, entry] of Object.entries(rawReviewVerdicts)) {
+      if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const e = entry as { line?: unknown; at?: unknown };
+      if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
+      if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
+      reviewVerdicts[id] = { line: e.line, at: e.at };
+    }
+  }
   const rawHistory = (body as { history?: unknown }).history;
   const history = parseTimelineHistory(rawHistory);
   return {
@@ -295,6 +309,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     ...(Object.keys(laneFeatureUnits).length ? { laneFeatureUnits } : {}),
     ...(Object.keys(laneBlocked).length ? { laneBlocked } : {}),
     ...(Object.keys(laneBlockedTotal).length ? { laneBlockedTotal } : {}),
+    ...(Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
     ...(history !== undefined ? { history } : {}),
     ...(typeof stopped?.since === "string" && Array.isArray(stopped.left)
       ? { workStopped: { since: stopped.since, left: stopped.left.filter((x): x is string => typeof x === "string" && !!x) } } : {}),

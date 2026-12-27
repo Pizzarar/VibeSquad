@@ -599,17 +599,18 @@ function memberBranchOf(m: Member): string {
   return low(labels["vs.review-branch"]) || low(labels.branch) || low(labels["vs.branch"]);
 }
 
-function verdictFromMember(m: Member, expectedTip: string, branch: string): "pass" | "fail" | null {
+function verdictFromMember(
+  m: Member,
+  expectedTip: string,
+  branch: string,
+  reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
+): "pass" | "fail" | null {
   if (m.agent.status === "error") return "fail";
+  if (m.agent.status === "running") return null;
   const tip = low(expectedTip);
   if (!tip) return null;
-  const rv = m.agent.reviewVerdict;
-  if (rv) {
-    if (!rv.validForStamp || !tipsMatch(rv.sha, tip)) return null;
-    return rv.verdict === "PASS" ? "pass" : "fail";
-  }
-  if (m.agent.reviewVerdictTruncated) return null;
-  if (typeof m.agent.lastMessage !== "string" || !m.agent.lastMessage.trim()) return null;
+  const rec = reviewVerdicts?.[m.agent.id];
+  if (!rec || typeof rec.line !== "string" || !rec.line.trim()) return null;
   const labels = (m.agent.labels ?? {}) as Record<string, string>;
   const res = evaluateVerdictGate({
     agent: {
@@ -619,7 +620,7 @@ function verdictFromMember(m: Member, expectedTip: string, branch: string): "pas
       role: labels.role ?? null,
       labels,
     },
-    lastMessage: m.agent.lastMessage,
+    lastMessage: rec.line,
     tip,
     branch,
   });
@@ -628,11 +629,12 @@ function verdictFromMember(m: Member, expectedTip: string, branch: string): "pas
   return null;
 }
 
-function memberFailedReview(m: Member): boolean {
+function memberFailedReview(m: Member, reviewVerdicts?: SchedulerStatus["reviewVerdicts"]): boolean {
   if (m.agent.status === "error") return true;
-  if (m.agent.reviewVerdict) return m.agent.reviewVerdict.verdict === "FAIL";
-  if (m.agent.reviewVerdictTruncated) return false;
-  return reviewVerdict(m.agent.lastMessage)?.verdict === "FAIL";
+  if (m.agent.status === "running") return false;
+  const rec = reviewVerdicts?.[m.agent.id];
+  if (!rec || typeof rec.line !== "string" || !rec.line.trim()) return false;
+  return reviewVerdict(rec.line)?.verdict === "FAIL";
 }
 
 function hasBuildAttemptAfterReview(
@@ -872,17 +874,20 @@ function rowHasRecordedFailure(
   return false;
 }
 
+type DismissedFilter = { activeAgentIds: ReadonlySet<string>; activeWorkIds: ReadonlySet<string> };
+
 function resolveFloorRowReason(
   row: FeatureRow,
   kind: FloorUnblockKind,
   agentsById: ReadonlyMap<string, Member>,
   worksById: ReadonlyMap<string, SchedulerWork>,
-  opts?: { includeAsk?: boolean },
+  opts?: { includeAsk?: boolean; dismissedFilter?: DismissedFilter },
 ): string | null {
   const includeAsk = opts?.includeAsk !== false;
+  const df = opts?.dismissedFilter;
   const hasOpenAsk = Boolean(row.ask) || (row.actionableItems?.length ?? 0) > 0;
   // 1. Recorded code first (explicit failure codes win over generic worker text).
-  const codes = extractReasonCodesForRow(row, worksById);
+  const codes = extractReasonCodesForRow(row, worksById, df);
   if (kind === "failed") {
     for (const c of codes) {
       if ((REAL_FAILURE_CODES.has(c) || UNKNOWN_FAILURE_CODE_RE.test(c)) && FLOOR_PLAIN_CODE_REASON[c]) {
@@ -903,22 +908,28 @@ function resolveFloorRowReason(
   if (kind === "failed") {
     const candidates: string[] = [];
     for (const e of row.errors ?? []) {
+      if (df && (!clean(e?.id) || !df.activeAgentIds.has(clean(e.id)))) continue;
       if (clean(e?.reason)) candidates.push(cleanFailureText(e.reason));
     }
-    if (clean(row.dismissAgent?.reason)) candidates.push(cleanFailureText(row.dismissAgent!.reason));
+    if ((!df || (clean(row.dismissAgent?.id) && df.activeAgentIds.has(clean(row.dismissAgent!.id)))) && clean(row.dismissAgent?.reason)) {
+      candidates.push(cleanFailureText(row.dismissAgent!.reason));
+    }
     for (const id of row.agentIds ?? []) {
+      if (df && !df.activeAgentIds.has(id)) continue;
       const a = agentsById.get(id)?.agent;
       if (a?.status === "error" && clean(a.lastError)) candidates.push(cleanFailureText(a.lastError));
     }
     for (const wid of row.workIds ?? []) {
+      if (df && !df.activeWorkIds.has(low(wid))) continue;
       const w = worksById.get(low(wid));
       if (!w) continue;
       for (const v of [w.retired?.reasonCode, w.retired?.reason, w.blockReason, w.dispatch?.reason]) {
         if (clean(v)) candidates.push(cleanFailureText(v));
       }
     }
-    if (clean(row.reason)) candidates.push(cleanFailureText(row.reason));
+    if (!df && clean(row.reason)) candidates.push(cleanFailureText(row.reason));
     for (const id of row.agentIds ?? []) {
+      if (df && !df.activeAgentIds.has(id)) continue;
       const msg = clean(agentsById.get(id)?.agent.lastError);
       if (msg) candidates.push(cleanFailureText(msg));
     }
@@ -932,7 +943,11 @@ function resolveFloorRowReason(
   return cleaned || null;
 }
 
-function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string, SchedulerWork>): string[] {
+function extractReasonCodesForRow(
+  row: FeatureRow,
+  worksById: ReadonlyMap<string, SchedulerWork>,
+  dismissedFilter?: DismissedFilter,
+): string[] {
   const out: string[] = [];
   const pushCode = (raw: unknown) => {
     const s = clean(raw);
@@ -945,9 +960,12 @@ function extractReasonCodesForRow(row: FeatureRow, worksById: ReadonlyMap<string
     if (m) out.push(m[1]);
     else if (/^[A-Z][A-Z0-9_]{2,}$/.test(s)) out.push(s);
   };
-  pushCode(row.reasonCode);
-  pushCode(row.reason);
+  if (!dismissedFilter) {
+    pushCode(row.reasonCode);
+    pushCode(row.reason);
+  }
   for (const id of row.workIds ?? []) {
+    if (dismissedFilter && !dismissedFilter.activeWorkIds.has(low(id))) continue;
     const w = worksById.get(low(id));
     if (!w) continue;
     pushCode(w.retired?.reasonCode);
@@ -1098,6 +1116,7 @@ export type UnitTruthInput = {
   worksById?: ReadonlyMap<string, SchedulerWork>;
   branchUnitCount?: number;
   pieceAgentIds?: readonly string[];
+  reviewVerdicts?: SchedulerStatus["reviewVerdicts"];
 };
 
 export function extractUnitKey(pieceKey: string): string {
@@ -1134,7 +1153,7 @@ export function summarizeUnitTruths(truths: readonly UnitTruth[]): {
 
 /** Single strict source of truth for Ready, Project Map tiles/counts, Unblock, What finished, and inspectors. */
 export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
-  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds } = input;
+  const { pieceKey, pieceState, row, planUnit, matchedWorks, historyUnits, historyIndex, runningVersionState, workRunning, workRunningByKey, allMembers, reviewersByUnit, reviewersByBranchNoUnit, buildersByBranch, worksById, branchUnitCount, pieceAgentIds, reviewVerdicts } = input;
   const unitKey = extractUnitKey(pieceKey);
   const exactIds = new Set([unitKey, ...matchedWorks.map(w => low(w.workId))].filter(Boolean));
   let unitBranch = low(planUnit?.branch) || low(matchedWorks.map(w => clean((w.dispatch as { branch?: string } | undefined)?.branch)).find(Boolean));
@@ -1230,13 +1249,9 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
       const stampTip = low(labels["vs.review-tip"]);
       if (!tipsMatch(stampTip, writerTip)) continue;
       const at = reviewAttemptStartedAt(m);
-      if (m.agent.reviewVerdictTruncated) {
-        verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
-      } else {
-        const v = verdictFromMember(m, stampTip, candBranch);
-        if (v) verdicts.push({ verdict: v, at });
-        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
-      }
+      const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
+      if (v) verdicts.push({ verdict: v, at });
+      else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
     }
   } else if (!writerTip && unitKey) {
     // H2 narrow fallback ONLY when no writer tip exists:
@@ -1269,13 +1284,9 @@ export function evaluateUnitTruth(input: UnitTruthInput): UnitTruth {
         if (reviewStartAt === null) continue;
         if (hasBuildAttemptAfterReview(unitBranch, reviewStartAt, allMembers, matchedWorks, matchingHistory, buildersByBranch)) continue;
         const at = reviewAttemptStartedAt(m) || reviewStartAt;
-        if (m.agent.reviewVerdictTruncated) {
-          verdicts.push({ verdict: "unknown", at, note: "Latest review was too long to read — still in review" });
-        } else {
-          const v = verdictFromMember(m, stampTip, candBranch);
-          if (v) verdicts.push({ verdict: v, at });
-          else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
-        }
+        const v = verdictFromMember(m, stampTip, candBranch, reviewVerdicts);
+        if (v) verdicts.push({ verdict: v, at });
+        else verdicts.push({ verdict: "unknown", at, note: "Latest review verdict is unknown — still in review" });
       }
     }
   }
@@ -1303,6 +1314,7 @@ function reviewLoopForRow(
   worksById: ReadonlyMap<string, SchedulerWork>,
   allMembers: readonly Member[],
   isChecking: boolean,
+  reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
 ): { checkRound: number | null; failedChecks: number | null; checkLoopLabel: string | null } {
   let reviewAttempts = 0;
   let failedReviews = 0;
@@ -1338,7 +1350,7 @@ function reviewLoopForRow(
     });
     if (matchedReviewers.length > 0) {
       reviewAttempts = matchedReviewers.length;
-      failedReviews = matchedReviewers.filter(memberFailedReview).length;
+      failedReviews = matchedReviewers.filter(m => memberFailedReview(m, reviewVerdicts)).length;
     }
   }
 
@@ -2091,6 +2103,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       worksById,
       branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
       pieceAgentIds: p.agentIds,
+      reviewVerdicts: status?.reviewVerdicts,
     });
   };
 
@@ -2112,12 +2125,25 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return `h:${h.toString(16).padStart(16, "0")}`;
   };
   const projectHashKey = low(projectId) || "default";
-  const dismissMetaCache = new Map<string, { dismissEntries: FloorDismissEntry[]; dismissId: string | null; dismissSignature: string | null }>();
+  const dismissMetaCache = new Map<string, {
+    dismissEntries: FloorDismissEntry[];
+    dismissId: string | null;
+    dismissSignature: string | null;
+    activeAgentIds: Set<string>;
+    activeWorkIds: Set<string>;
+    hasDismissed: boolean;
+  }>();
   const rowReasonCache = new Map<string, string | null>();
   const cachedRowReason = (row: FeatureRow, kind: FloorUnblockKind, includeAsk = true): string | null => {
     const ck = `${row.key}\0${kind}\0${includeAsk ? 1 : 0}`;
     if (rowReasonCache.has(ck)) return rowReasonCache.get(ck) ?? null;
-    const val = resolveFloorRowReason(row, kind, agentsById, worksById, { includeAsk });
+    const meta = kind === "failed" ? dismissMetaForRow(row, false) : null;
+    const val = resolveFloorRowReason(row, kind, agentsById, worksById, {
+      includeAsk,
+      ...(meta?.hasDismissed
+        ? { dismissedFilter: { activeAgentIds: meta.activeAgentIds, activeWorkIds: meta.activeWorkIds } }
+        : {}),
+    });
     rowReasonCache.set(ck, val);
     return val;
   };
@@ -2126,6 +2152,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const hit = dismissMetaCache.get(ck);
     if (hit) return hit;
     const eventTokens = new Set<string>();
+    const activeAgentIds = new Set<string>();
+    const activeWorkIds = new Set<string>();
+    let hasDismissed = false;
+    const entryForToken = (tok: string): FloorDismissEntry => ({
+      id: `floor:ub:${shortHashToken(`${projectHashKey}\0${tok}`)}`,
+      signature: shortHashToken(tok),
+    });
     const rt = timing.rows[row.key];
     if (isStalled) {
       const stalledAt = Math.trunc(rt?.lastSignAt ?? rt?.startedAt ?? 0);
@@ -2148,49 +2181,59 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       for (const aid of errorAgentIds) {
         const a = agentsById.get(aid)?.agent as (Member["agent"] & { lastPromptAt?: unknown }) | undefined;
         const turnId = clean(a?.errorTurnId);
-        if (turnId) {
-          eventTokens.add(`a:${shortHashToken(aid)}:t:${shortHashToken(turnId)}`);
-        } else {
-          const ts = parseMsOrNull(a?.attentionTimestamp)
-            ?? parseMsOrNull(a?.activeTurn?.startedAt)
-            ?? parseMsOrNull(a?.lastPromptAt)
-            ?? parseMsOrNull(a?.lastUserMessageAt)
-            ?? 0;
-          eventTokens.add(`a:${shortHashToken(aid)}:at:${Math.trunc(ts)}`);
-        }
+        const tok = turnId
+          ? `a:${shortHashToken(aid)}:t:${shortHashToken(turnId)}`
+          : `a:${shortHashToken(aid)}:at:${Math.trunc(
+              parseMsOrNull(a?.attentionTimestamp)
+                ?? parseMsOrNull(a?.activeTurn?.startedAt)
+                ?? parseMsOrNull(a?.lastPromptAt)
+                ?? parseMsOrNull(a?.lastUserMessageAt)
+                ?? 0,
+            )}`;
+        eventTokens.add(tok);
+        const entry = entryForToken(tok);
+        if (isHidden(entry.id, entry.signature)) hasDismissed = true;
+        else activeAgentIds.add(aid);
       }
       // Include only the latest non-review attempt when it actually failed (unparseable reviews never enter).
       for (const wid of row.workIds ?? []) {
         const w = worksById.get(low(wid));
         if (!w) continue;
         const latestFailed = latestFailedWorkAttempt(w);
+        let tok: string | null = null;
         if (latestFailed) {
           const pm = latestFailed as { id?: unknown; attemptId?: unknown; runId?: unknown; ts?: unknown };
           const eid = clean(pm.id) || clean(pm.attemptId) || clean(pm.runId);
-          eventTokens.add(
-            eid
-              ? `w:${shortHashToken(low(wid))}:e:${shortHashToken(eid)}`
-              : `w:${shortHashToken(low(wid))}:at:${Math.trunc(parseMsOrNull(pm.ts) ?? 0)}`,
-          );
+          tok = eid
+            ? `w:${shortHashToken(low(wid))}:e:${shortHashToken(eid)}`
+            : `w:${shortHashToken(low(wid))}:at:${Math.trunc(parseMsOrNull(pm.ts) ?? 0)}`;
         } else if (errorAgentIds.size === 0) {
           const ts = parseMsOrNull(w.retired?.ts)
             ?? parseMsOrNull(w.heldAt)
             ?? parseMsOrNull(w.parkedAt)
             ?? 0;
-          if (ts > 0) eventTokens.add(`w:${shortHashToken(low(wid))}:at:${Math.trunc(ts)}`);
+          if (ts > 0) tok = `w:${shortHashToken(low(wid))}:at:${Math.trunc(ts)}`;
+        }
+        if (tok) {
+          eventTokens.add(tok);
+          const entry = entryForToken(tok);
+          if (isHidden(entry.id, entry.signature)) hasDismissed = true;
+          else activeWorkIds.add(low(wid));
+        } else if (errorAgentIds.size === 0) {
+          activeWorkIds.add(low(wid));
         }
       }
     }
     const dismissEntries: FloorDismissEntry[] = [...eventTokens]
       .sort()
-      .map(tok => ({
-        id: `floor:ub:${shortHashToken(`${projectHashKey}\0${tok}`)}`,
-        signature: shortHashToken(tok),
-      }));
+      .map(entryForToken);
     const meta = {
       dismissEntries,
       dismissId: dismissEntries[0]?.id ?? null,
       dismissSignature: dismissEntries[0]?.signature ?? null,
+      activeAgentIds,
+      activeWorkIds,
+      hasDismissed,
     };
     dismissMetaCache.set(ck, meta);
     return meta;
@@ -2789,7 +2832,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     }
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
-    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true);
+    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true, status?.reviewVerdicts);
     const featureDoneCount = hasStepList ? countDonePieces(featurePieces) : 0;
     const stepRatio = hasStepList ? formatProgressRatio(featureDoneCount, featurePieces.length) : null;
     const stepText = stepTextForRow(row, { done: featureDoneCount, total: hasStepList ? featurePieces.length : 0 });
@@ -3129,6 +3172,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         buildersByBranch,
         worksById,
         branchUnitCount: branch ? branchUnitCounts.get(branch) : undefined,
+        reviewVerdicts: status?.reviewVerdicts,
       });
     });
   };

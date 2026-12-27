@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
+import { entryVerdict, evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
+import { linesFromEndSync } from "./log-tail.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
 import { briefRefOk, laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
@@ -983,6 +984,66 @@ export function resolveHistoryWorkKinds(history, workRows, project = null) {
   return changed ? { ...history, units } : history;
 }
 
+const SAFE_SQUAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const reviewVerdictLogCache = new Map();
+
+function readSquadReviewVerdicts(file) {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile()) {
+    reviewVerdictLogCache.delete(file);
+    return {};
+  }
+  const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  const hit = reviewVerdictLogCache.get(file);
+  if (hit && hit.key === key) return hit.verdicts;
+  const verdicts = {};
+  try {
+    for (const rawLine of linesFromEndSync(file)) {
+      if (!rawLine.includes('"verdict"')) continue;
+      let entry;
+      try { entry = JSON.parse(rawLine); } catch { continue; }
+      const rv = entryVerdict(entry);
+      if (!rv) continue;
+      const reviewer = rv.reviewer.trim();
+      if (!reviewer) continue;
+      const v = rv.v;
+      const target = v.base ? `${v.base}..${v.hash}` : v.hash;
+      const counts = v.high !== null ? `${v.high}/${v.medium}/${v.low}` : v.severity;
+      const line = `${v.verdict} ${counts} ${target}`;
+      const ts = Date.parse(entry.ts ?? "");
+      const at = Number.isFinite(ts) && ts >= 0 ? ts : 0;
+      const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
+      if (!prev || at > prev.at) verdicts[reviewer] = { line, at };
+    }
+  } catch {
+    reviewVerdictLogCache.delete(file);
+    return {};
+  }
+  reviewVerdictLogCache.set(file, { key, verdicts });
+  return verdicts;
+}
+
+function readReviewVerdicts(ids, cfg, opts) {
+  const out = {};
+  const seen = new Set();
+  const baseHome = home(opts);
+  const cfgTeams = Array.isArray(cfg?.teams) ? cfg.teams : [];
+  for (const rawId of ids) {
+    if (typeof rawId !== "string") continue;
+    const lowId = rawId.trim().toLowerCase();
+    if (!lowId || seen.has(lowId)) continue;
+    seen.add(lowId);
+    const canonicalId = cfgTeams.find(t => same(t?.id, lowId))?.id ?? rawId.trim();
+    if (!SAFE_SQUAD_ID_RE.test(canonicalId)) continue;
+    const perSquad = readSquadReviewVerdicts(join(baseHome, "teams", canonicalId, "log.jsonl"));
+    for (const [reviewer, rec] of Object.entries(perSquad)) {
+      const prev = Object.hasOwn(out, reviewer) ? out[reviewer] : null;
+      if (!prev || rec.at > prev.at) out[reviewer] = rec;
+    }
+  }
+  return out;
+}
+
 export function schedulerStatus(opts = {}) {
   const state = readSchedulerState(opts);
   const { projects, work, events, pending, ownerChecks = [], waves = {} } = state;
@@ -1087,6 +1148,7 @@ export function schedulerStatus(opts = {}) {
         pending: Object.fromEntries(Object.entries(waveMigration.pending ?? {}).filter(([k]) => same(k, opts.project))),
       }
     : waveMigration;
+  const reviewVerdicts = safely(() => readReviewVerdicts(ids, cfg, opts), {});
   return {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
@@ -1096,6 +1158,7 @@ export function schedulerStatus(opts = {}) {
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),
     ...(laneData.laneBlockedTotal ? { laneBlockedTotal: laneData.laneBlockedTotal } : {}),
+    ...(Object.keys(reviewVerdicts).length ? { reviewVerdicts } : {}),
     ...(opts.project && workStoppedOf(opts.project) && { workStopped: workStoppedOf(opts.project) }),
     history,
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending: scopedPending,

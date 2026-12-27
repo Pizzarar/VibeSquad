@@ -29,6 +29,7 @@ const store = (): Storage | null => {
 };
 
 const MAX_ENTRIES = 200;
+const MAX_DISMISSED_ENTRIES = 2000;
 const FLOOR_DISMISS_ID_RE = /^floor:ub:h:[0-9a-f]{16}$/;
 const FLOOR_DISMISS_SIG_RE = /^h:[0-9a-f]{16}$/;
 
@@ -63,7 +64,7 @@ function parseWithMeta(raw: string | null | undefined, now: number): { snapshot:
   }
   if (Array.isArray(s.unread)) out.unread = s.unread.filter((v): v is string => typeof v === "string");
   out.snoozed = Object.fromEntries(Object.entries(out.snoozed).slice(-MAX_ENTRIES));
-  out.dismissed = Object.fromEntries(Object.entries(out.dismissed).slice(-MAX_ENTRIES));
+  out.dismissed = Object.fromEntries(Object.entries(out.dismissed).slice(-MAX_DISMISSED_ENTRIES));
   out.unread = out.unread.slice(-MAX_ENTRIES);
   return { snapshot: out, droppedLegacy };
 }
@@ -153,7 +154,19 @@ function shortLegacyHash(raw: string): string {
 /** Hide an error/finished item until its signature (or Floor event id) changes. */
 export function dismissLocal(id: string, signature: string): PersistResult {
   const safeSig = isLegacyFloorSignature(id, signature) ? shortLegacyHash(signature) : signature;
+  dismissed.delete(id);
   dismissed.set(id, safeSig);
+  return { persisted: save("hide") };
+}
+
+/** Hide one or more error/finished items together in a single save, moving re-dismissed entries to newest. */
+export function dismissManyLocal(entries: readonly { id: string; signature: string }[]): PersistResult {
+  if (entries.length === 0) return { persisted: !storageUnavailable };
+  for (const { id, signature } of entries) {
+    const safeSig = isLegacyFloorSignature(id, signature) ? shortLegacyHash(signature) : signature;
+    dismissed.delete(id);
+    dismissed.set(id, safeSig);
+  }
   return { persisted: save("hide") };
 }
 

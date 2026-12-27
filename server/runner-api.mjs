@@ -287,10 +287,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         if (caller?.kind !== "owner" && isSeatTranscript(backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent)) return sendJson(res, 200, redactSeatTimeline(page));
         return sendJson(res, 200, page);
       }
-      if (req.method === "GET" && !action) {
-        const result = await backend.fetchAgent(id);
-        return sendJson(res, 200, result?.agent && backend.overlay ? { ...result, agent: backend.overlay(result.agent) } : result);
-      }
+      if (req.method === "GET" && !action) return sendJson(res, 200, await backend.fetchAgent(id));
       if (req.method === "POST") {
         const body = await readBody(req);
         if (action === "input") {

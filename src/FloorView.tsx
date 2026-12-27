@@ -21,7 +21,7 @@ import {
 } from "./floorLogic";
 import {
   SESSION_ONLY_DISMISS_NOTICE,
-  dismissLocal,
+  dismissManyLocal,
   isLocallyHidden,
   subscribeAttentionLocal,
   undismissLocal,
@@ -742,10 +742,7 @@ export function FloorView({
   ) => {
     if (dismissEntries.length === 0) return;
     const savedScrollTop = workScrollRef.current?.scrollTop ?? 0;
-    let persisted = true;
-    for (const entry of dismissEntries) {
-      if (!dismissLocal(entry.id, entry.signature).persisted) persisted = false;
-    }
+    const persisted = dismissManyLocal(dismissEntries).persisted;
     if (!persisted) setSessionOnlyDismissNotice(true);
     setLastDismissed({ dismissIds: dismissEntries.map(e => e.id), ubKey, title, scrollTop: savedScrollTop });
     if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);

@@ -855,6 +855,18 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       assert.equal(await page.getByTestId("pv-other-views-menu").count(), 0, "Escape closes menu");
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "pv-other-views-btn", "Escape returns focus to trigger");
 
+      // Round 13 L1: Tab from Other views to Feed closes menu without pulling focus back
+      await page.getByTestId("pv-switch-floor").click();
+      await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
+      await otherBtn.focus();
+      await page.keyboard.press("ArrowDown");
+      await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByTestId("floor-feed-toggle").focus();
+      assert.equal(await page.getByTestId("pv-other-views-menu").count(), 0, "focusing Feed closes Other views menu");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "floor-feed-toggle", "focus stays on Feed");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "floor-feed-toggle", "Escape on Feed does not pull focus back to Other views");
+
       // Switch back to Floor — Floor-scoped switch style applies
       await page.getByTestId("pv-switch-floor").click();
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
@@ -1451,6 +1463,10 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
           promises: [],
           laneNext: { [`${P}/dock`]: readyUnits },
           laneBlocked: {},
+          reviewVerdicts: Object.fromEntries(readyUnits.map((_, i) => [
+            `hw-pass-${String(i).padStart(2, "0")}`,
+            { line: `PASS 0/0/0 aaa00${String(i).padStart(2, "0")}`, at: msAgo(5) },
+          ])),
           history: {
             generatedAt: now,
             runningVersionState: "checked",

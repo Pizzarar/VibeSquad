@@ -5,10 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { RunnerBackend, buildReviewVerdictSummary, scanReviewVerdict, scanReviewVerdictResult } from "../server/backend/runner-backend.mjs";
-import { handleRunnerApi } from "../server/runner-api.mjs";
-import { reviewVerdict } from "../server/verdict.mjs";
-import { applyRunnerEventInPlace } from "../src/runnerBridge.ts";
+import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import {
   dismissLocal,
   isLocallyHidden,
@@ -594,6 +591,10 @@ test("readyStrip excludes failed review, already-landed/unknown, closed/supersed
     labels: { profile: "Review", unit: "truly-ready", "vs.review-branch": "feat/truly-ready", "vs.review-tip": "abc1234", feature: "Harbor Bell Ready" },
   });
   const status = makeStatus({
+    reviewVerdicts: {
+      "rev-fail": { line: "FAIL 6/4/0 35a4e790e", at: NOW - 5 * 60_000 },
+      "rev-pass-ready": { line: "PASS 0/0/0 abc1234", at: NOW - 4 * 60_000 },
+    },
     work: [
       {
         workId: "calm-rev-fail",
@@ -903,6 +904,13 @@ test("H1: Ready ties verdict strictly to exact unit and build (branch/tip); no m
     labels: { profile: "Review", unit: "u-stale-tip", branch: "feat/stale", "vs.review-tip": "1111111", feature: "Stale Tip Feature" },
   });
   const status = makeStatus({
+    reviewVerdicts: {
+      "rev-sib-fail": { line: "FAIL 1/0/0 aaa1111", at: NOW - 10 * 60_000 },
+      "rev-sib-pass": { line: "PASS 0/0/0 bbb2222", at: NOW - 2 * 60_000 },
+      "rev-other-fail": { line: "FAIL 2/0/0 ddd4444", at: NOW - 1 * 60_000 },
+      "rev-other-pass": { line: "PASS 0/0/0 ccc3333", at: NOW - 8 * 60_000 },
+      "rev-stale-tip": { line: "PASS 0/0/0 1111111", at: NOW - 5 * 60_000 },
+    },
     work: [
       {
         workId: "u-pass",
@@ -1247,9 +1255,13 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-a", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "aaa1111" }] }],
         historyUnits: [{ unit: "unit-a", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-fail-a", "FAIL 1/0/0 aaa1111", { unit: "unit-a", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 10),
-          mkRev("r-pass-b", "PASS 0/0/0 aaa1111", { unit: "unit-b", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 1),
+          mkRev("r-fail-a", "", { unit: "unit-a", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 10),
+          mkRev("r-pass-b", "", { unit: "unit-b", "vs.review-branch": "feat/shared", "vs.review-tip": "aaa1111" }, 1),
         ],
+        reviewVerdicts: {
+          "r-fail-a": { line: "FAIL 1/0/0 aaa1111", at: NOW - 10 * 60_000 },
+          "r-pass-b": { line: "PASS 0/0/0 aaa1111", at: NOW - 1 * 60_000 },
+        },
       },
       expect: { state: "review-failed", verdict: "fail", isReady: false, isLive: false },
     },
@@ -1261,8 +1273,11 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-br", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbb2222" }] }],
         historyUnits: [{ unit: "unit-br", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-other-br", "PASS 0/0/0 bbb2222", { unit: "unit-br", "vs.review-branch": "feat/other", "vs.review-tip": "bbb2222" }, 1),
+          mkRev("r-other-br", "", { unit: "unit-br", "vs.review-branch": "feat/other", "vs.review-tip": "bbb2222" }, 1),
         ],
+        reviewVerdicts: {
+          "r-other-br": { line: "PASS 0/0/0 bbb2222", at: NOW - 1 * 60_000 },
+        },
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
     },
@@ -1274,8 +1289,11 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-tip", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "bbbbbbb" }] }],
         historyUnits: [{ unit: "unit-tip", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-old-tip", "PASS 0/0/0 aaaaaaa", { unit: "unit-tip", "vs.review-branch": "feat/tip", "vs.review-tip": "aaaaaaa" }, 1),
+          mkRev("r-old-tip", "", { unit: "unit-tip", "vs.review-branch": "feat/tip", "vs.review-tip": "aaaaaaa" }, 1),
         ],
+        reviewVerdicts: {
+          "r-old-tip": { line: "PASS 0/0/0 aaaaaaa", at: NOW - 1 * 60_000 },
+        },
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
     },
@@ -1293,8 +1311,11 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         }],
         historyUnits: [{ unit: "unit-no-prov", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-self-tip", "PASS 0/0/0 ccccccc", { unit: "unit-no-prov", "vs.review-branch": "feat/np", "vs.review-tip": "ccccccc" }, 1),
+          mkRev("r-self-tip", "", { unit: "unit-no-prov", "vs.review-branch": "feat/np", "vs.review-tip": "ccccccc" }, 1),
         ],
+        reviewVerdicts: {
+          "r-self-tip": { line: "PASS 0/0/0 ccccccc", at: NOW - 1 * 60_000 },
+        },
       },
       expect: { state: "needs-review", verdict: "none", isReady: false, isLive: false },
     },
@@ -1339,8 +1360,11 @@ test("evaluateUnitTruth table: strict unit+branch+writerTip binding, landed runn
         matchedWorks: [{ workId: "unit-ok", project: P, lane: "core", state: "done", writerProvenance: [{ sha: "1234567" }] }],
         historyUnits: [{ unit: "unit-ok", builtAt: NOW - 20 * 60_000, landedAt: null, inRunningVersion: false }],
         allMembers: [
-          mkRev("r-ok", "PASS 0/0/0 1234567", { unit: "unit-ok", "vs.review-branch": "feat/ok", "vs.review-tip": "1234567" }, 1),
+          mkRev("r-ok", "", { unit: "unit-ok", "vs.review-branch": "feat/ok", "vs.review-tip": "1234567" }, 1),
         ],
+        reviewVerdicts: {
+          "r-ok": { line: "PASS 0/0/0 1234567", at: NOW - 1 * 60_000 },
+        },
       },
       expect: { state: "ready", verdict: "pass", isReady: true, isLive: false },
     },
@@ -1622,6 +1646,15 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
         { id: "w-ub-paused", status: "blocked", goal: "Unblock Paused Feature", feature: "Unblock Paused Feature" },
       ],
     },
+    reviewVerdicts: {
+      "r-h3-bad": { line: "PASS 0/0/0 bbbbbbb2222222", at: NOW - 5 * 60_000 },
+      "r-h3-good": { line: "PASS 0/0/0 ccccccc3333333", at: NOW - 5 * 60_000 },
+      "rn-0e4ec29c62ff": { line: "FAIL 1/0/0 7dd1e0016c1bb3cda6c86d68ce34bbff3b1a7023", at: NOW - 15 * 60_000 },
+      "r-h2-pass": { line: "PASS 0/0/0 9999999", at: NOW - 15 * 60_000 },
+      "r-h2-rebuilt": { line: "FAIL 1/0/0 8888888", at: NOW - 15 * 60_000 },
+      "r-h2-shared": { line: "FAIL 1/0/0 7777777", at: NOW - 15 * 60_000 },
+      "r-m1-fail": { line: "FAIL 1/0/0 ddddddd4444444", at: NOW - 5 * 60_000 },
+    },
     history: {
       generatedAt: NOW,
       runningVersionState: "checked",
@@ -1694,113 +1727,6 @@ test("round 4 table: every Floor surface agrees on H1, H2, H3, M1, and M2", () =
   }
 });
 
-test("round 5 H1: real RunnerBackend.overlay emits reviewVerdict (no lastMessage) and Floor marks branch-only review as Review failed", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r5-verdict-"));
-  const agentsDir = path.join(tmp, "agents");
-  fs.mkdirSync(agentsDir, { recursive: true });
-  try {
-    const revTip = "7dd1e0016c1bb3cda6c86d68ce34bbff3b1a7023";
-    const staleTip = "1111111111111111111111111111111111111111";
-    const writeLog = (id, text) => {
-      fs.writeFileSync(
-        path.join(agentsDir, `${id}.jsonl`),
-        [
-          JSON.stringify({ seq: 1, type: "created", ts: NOW - 20 * 60_000 }),
-          JSON.stringify({ seq: 2, type: "input", ts: NOW - 19 * 60_000, text: "review" }),
-          JSON.stringify({ seq: 3, type: "output", ts: NOW - 15 * 60_000, text }),
-          JSON.stringify({ seq: 4, type: "turn_done", ts: NOW - 15 * 60_000 }),
-        ].join("\n") + "\n",
-      );
-    };
-    writeLog("rn-0e4ec29c62ff", `FAIL 1/2/0 ${revTip}\n\nFound a high bug.`);
-    writeLog("rn-stale", `PASS 0/0/0 ${staleTip}\n\nWrong commit.`);
-    writeLog("rn-unfinished", `PASS 0/0/0 ${revTip}\n\nCONTINUE: check tests`);
-
-    const backend = new RunnerBackend({ client: { home: tmp }, buildPrefix: () => "" });
-    backend.live.known = new Map();
-
-    const rawCalmRev = {
-      id: "rn-0e4ec29c62ff",
-      title: "Solid557 · full-range review of solid-w39-calm-dead-runner",
-      status: "idle",
-      provider: "claude",
-      model: "claude-opus-4",
-      cwd: "/tmp/wt",
-      createdAt: new Date(NOW - 20 * 60_000).toISOString(),
-      updatedAt: new Date(NOW - 15 * 60_000).toISOString(),
-      labels: {
-        role: "worker",
-        lane: "core",
-        team: P,
-        profile: "Review",
-        "vs.review-branch": "solid-w39-calm-dead-runner",
-        "vs.review-tip": revTip,
-      },
-    };
-    const overlaid = backend.overlay(rawCalmRev);
-    assert.equal(overlaid.lastMessage, undefined, "idle reviewer roster row must omit lastMessage");
-    assert.deepEqual(overlaid.reviewVerdict, {
-      verdict: "FAIL",
-      high: 1,
-      medium: 2,
-      low: 0,
-      sha: revTip,
-      kind: "code",
-      validForStamp: true,
-    });
-
-    const staleOverlaid = backend.overlay({
-      ...rawCalmRev,
-      id: "rn-stale",
-      labels: { ...rawCalmRev.labels, "vs.review-tip": revTip },
-    });
-    assert.equal(staleOverlaid.lastMessage, undefined);
-    assert.equal(staleOverlaid.reviewVerdict?.validForStamp, false, "mismatched commit must be validForStamp=false");
-
-    const unfinishedOverlaid = backend.overlay({ ...rawCalmRev, id: "rn-unfinished" });
-    assert.equal(unfinishedOverlaid.reviewVerdict, undefined, "CONTINUE: must emit no reviewVerdict");
-
-    assert.equal(buildReviewVerdictSummary({ id: "w1", title: "Builder", labels: { profile: "Implement" } }, `PASS 0/0/0 ${revTip}`), null);
-
-    const status = makeStatus({
-      laneNext: {
-        [`${P}/core`]: [
-          { id: "solid-w39-calm-dead-runner", status: "done", goal: "Solid584 · fix dead runner", feature: "Calm restarts dead-runner guard", branch: "solid-w39-calm-dead-runner", inRunningVersion: false },
-          { id: "m1-todo", status: "todo", goal: "Follow-up cleanup", feature: "Calm restarts dead-runner guard" },
-        ],
-      },
-      history: {
-        generatedAt: NOW,
-        runningVersionState: "checked",
-        units: [
-          { unit: "solid-w39-calm-dead-runner", feature: "Calm restarts dead-runner guard", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
-        ],
-      },
-    });
-    const oldBuilder = makeAgent("rn-old-builder", {
-      status: "idle",
-      title: "Solid485 · fix dead-runner",
-      createdAt: new Date(NOW - 60 * 60_000).toISOString(),
-      updatedAt: new Date(NOW - 40 * 60_000).toISOString(),
-      labels: { role: "worker", lane: "core", team: P, profile: "Implement", branch: "solid-w39-calm-dead-runner" },
-    });
-    const m = build({
-      status,
-      views: [makeView([{ id: "core", members: [makeMember(oldBuilder), makeMember(overlaid)] }])],
-    });
-    const tile = m.mapTiles.find(t => t.title === "Calm restarts dead-runner guard");
-    assert.ok(tile, "expected Calm tile");
-    assert.equal(tile.statusText, "Review failed", "tile must show Review failed from reviewVerdict with no lastMessage");
-    const insp = m.inspectors[tile.key];
-    const failedPiece = insp.pieces.find(p => p.key.includes("solid-w39-calm-dead-runner"));
-    assert.ok(failedPiece, "expected failed piece in inspector");
-    assert.equal(failedPiece.displayState, "Review failed", "M1: inspector piece must show Review failed, not raw built");
-    assert.equal(insp.pieces[0].key, failedPiece.key, "M1: failed piece must sort first ahead of planned sibling");
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test("round 5 H2: verified running units stay Live when history says unknown; known conflicts never show Live", () => {
   const realIds = [
     { id: "bug-3852-handoff-caller-check", feature: "Agents cannot force another lead to hand off" },
@@ -1865,8 +1791,14 @@ test("round 5 M1 & M2: doneNoCode uses plain label with report titles cleaned, a
       "vs.review-branch": branch,
       "vs.review-tip": `abcdef${i}000000`,
     },
-    ...(i < 8 ? { reviewVerdict: { verdict: "FAIL", high: 1, medium: 0, low: 0, sha: `abcdef${i}000000`, kind: "code", validForStamp: true } } : {}),
   })));
+  const statusWithVerdicts = {
+    ...status,
+    reviewVerdicts: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [
+      `rn-calm-${i}`,
+      { line: `FAIL 1/0/0 abcdef${i}000000`, at: NOW - (90 - i) * 60_000 },
+    ])),
+  };
   const activeBuilder = makeMember(makeAgent("rn-calm-b", {
     status: "idle",
     title: `Solid485 · fix ${branch}`,
@@ -1874,7 +1806,7 @@ test("round 5 M1 & M2: doneNoCode uses plain label with report titles cleaned, a
     updatedAt: new Date(NOW - 95 * 60_000).toISOString(),
     labels: { role: "worker", lane: "solid", team: P, profile: "Implement", branch },
   }));
-  const m = build({ status, views: [makeView([{ id: "solid", members: [activeBuilder, ...revMembers] }])] });
+  const m = build({ status: statusWithVerdicts, views: [makeView([{ id: "solid", members: [activeBuilder, ...revMembers] }])] });
 
   const solidTile = m.mapTiles.find(t => t.title === "Work through the saved ideas");
   assert.ok(solidTile);
@@ -1888,129 +1820,7 @@ test("round 5 M1 & M2: doneNoCode uses plain label with report titles cleaned, a
   const moving = m.moving.find(x => x.checkRound === 9);
   assert.ok(moving, `expected Check 9 on branch-only reviewers, got: ${JSON.stringify(m.moving.map(x => ({ title: x.title, checkRound: x.checkRound, checkLoopLabel: x.checkLoopLabel })))}`);
   assert.match(moving.checkLoopLabel ?? "", /^Check 9/);
-  assert.equal(moving.failedChecks, 8, "8 prior reviewVerdict FAILs counted without lastMessage");
-});
-
-test("round 6 H1: live running->idle upsert attaches reviewVerdict through browser reducer, and running again clears it", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vs-floor-r6-h1-"));
-  try {
-    fs.mkdirSync(path.join(tmp, "agents"), { recursive: true });
-    const revId = "rn-live-rev-1";
-    const tip = "e799235001122";
-    const branch = "solid-w39-calm-dead-runner";
-    const logFile = path.join(tmp, "agents", `${revId}.jsonl`);
-    fs.writeFileSync(logFile, [
-      JSON.stringify({ type: "input", text: "review this", ts: NOW - 5 * 60_000 }),
-    ].join("\n") + "\n");
-
-    const baseRev = {
-      id: revId,
-      status: "running",
-      provider: "claude",
-      model: "claude-opus-4",
-      title: "Solid510 · review dead-runner",
-      turns: 1,
-      createdAt: new Date(NOW - 5 * 60_000).toISOString(),
-      updatedAt: new Date(NOW - 5 * 60_000).toISOString(),
-      labels: { role: "worker", lane: "core", team: P, profile: "Review", "vs.review-branch": branch, "vs.review-tip": tip },
-    };
-    const oldBuilder = makeAgent("rn-live-b1", {
-      status: "idle",
-      title: "Solid485 · fix dead-runner",
-      createdAt: new Date(NOW - 60 * 60_000).toISOString(),
-      updatedAt: new Date(NOW - 40 * 60_000).toISOString(),
-      labels: { role: "worker", lane: "core", team: P, profile: "Implement", branch },
-    });
-    const status = makeStatus({
-      laneNext: {
-        [`${P}/core`]: [
-          { id: "solid-w39-calm-dead-runner", status: "done", goal: "Solid584 · fix dead runner", feature: "Calm restarts dead-runner guard", branch, inRunningVersion: false },
-          { id: "m1-todo", status: "todo", goal: "Follow-up cleanup", feature: "Calm restarts dead-runner guard" },
-        ],
-      },
-      history: {
-        generatedAt: NOW,
-        runningVersionState: "checked",
-        units: [
-          { unit: "solid-w39-calm-dead-runner", feature: "Calm restarts dead-runner guard", writerStartAt: NOW - 60 * 60_000, lastEventAt: NOW - 30 * 60_000, builtAt: NOW - 30 * 60_000, landedAt: null, inRunningVersion: false },
-        ],
-      },
-    });
-
-    let currentAgent = { ...baseRev };
-    const backend = Object.create(RunnerBackend.prototype);
-    backend.rc = { home: tmp };
-    backend.listeners = new Set();
-    backend.lastMessageCache = new Map();
-    backend.reviewVerdictCache = new Map();
-    backend.live = {
-      gen: 1,
-      stream: {},
-      hwm: new Map([[revId, 0]]),
-      archived: new Set(),
-      known: new Map([[revId, currentAgent]]),
-      turn: new Map([[revId, { status: "running", errored: false }]]),
-      tools: new Map(),
-    };
-    backend.fetchAgent = async () => ({ agent: { ...currentAgent } });
-    backend.trackTools = async () => {};
-    backend.refreshLaneWhosHere = async () => {};
-    backend.noteSeen = () => {};
-    backend.emitTimeline = () => {};
-    backend.invalidateRosterCache = () => {};
-    const emitted = [];
-    backend.emitEvent = (ev) => emitted.push(ev);
-
-    const browserRoster = new Map([[oldBuilder.id, oldBuilder], [revId, { ...currentAgent }]]);
-    const floorForRoster = () => build({
-      status,
-      views: [makeView([{ id: "core", members: [...browserRoster.values()].map(a => makeMember(a)) }])],
-    });
-
-    // While running: no reviewVerdict, not Review failed.
-    assert.notEqual(floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText, "Review failed");
-
-    // Reviewer emits FAIL verdict and finishes turn (running -> idle).
-    fs.appendFileSync(logFile, [
-      JSON.stringify({ type: "output", text: `FAIL 6/4/0 ${tip}\n\nH1 blocker`, ts: NOW - 60_000 }),
-      JSON.stringify({ type: "turn_done", ts: NOW - 59_000 }),
-      JSON.stringify({ type: "status", status: "idle", ts: NOW - 58_000 }),
-    ].join("\n") + "\n");
-    currentAgent = { ...baseRev, status: "idle", turns: 1, updatedAt: new Date(NOW - 58_000).toISOString() };
-    await backend.handleLogEvent({ id: revId, event: { seq: 1, type: "output", text: `FAIL 6/4/0 ${tip}`, ts: NOW - 60_000 } }, 1);
-    await backend.handleLogEvent({ id: revId, event: { seq: 2, type: "turn_done", ts: NOW - 59_000 } }, 1);
-    await backend.handleLogEvent({ id: revId, event: { seq: 3, type: "status", status: "idle", ts: NOW - 58_000 } }, 1);
-
-    const idleUpsert = emitted.filter(e => e.kind === "agent").at(-1);
-    assert.ok(idleUpsert, "expected live agent upsert on idle");
-    assert.equal(idleUpsert.agent.reviewVerdict?.verdict, "FAIL");
-    assert.equal(idleUpsert.agent.lastMessage, undefined, "no raw message on live upsert");
-    applyRunnerEventInPlace(browserRoster, idleUpsert);
-    assert.equal(
-      floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText,
-      "Review failed",
-      "Floor must immediately show Review failed after live running->idle upsert",
-    );
-
-    // Reviewer starts running again: old verdict MUST be cleared on both upsert and browser reducer.
-    currentAgent = { ...baseRev, status: "running", turns: 2, updatedAt: new Date(NOW - 30_000).toISOString() };
-    await backend.handleLogEvent({ id: revId, event: { seq: 4, type: "input", text: "re-review", ts: NOW - 31_000 } }, 1);
-    await backend.handleLogEvent({ id: revId, event: { seq: 5, type: "status", status: "running", ts: NOW - 30_000 } }, 1);
-
-    const rerunUpsert = emitted.filter(e => e.kind === "agent").at(-1);
-    assert.ok(rerunUpsert);
-    assert.equal(rerunUpsert.agent.status, "running");
-    assert.equal(rerunUpsert.agent.reviewVerdict, undefined, "running upsert must omit old reviewVerdict");
-    applyRunnerEventInPlace(browserRoster, rerunUpsert);
-    assert.equal(browserRoster.get(revId)?.reviewVerdict, undefined, "browser reducer must clear old reviewVerdict");
-    assert.notEqual(
-      floorForRoster().mapTiles.find(t => t.title === "Calm restarts dead-runner guard")?.statusText,
-      "Review failed",
-      "Floor leaves Review failed when reviewer runs again",
-    );
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  assert.equal(moving.failedChecks, 8, "8 prior recorded FAIL verdicts counted without lastMessage");
 });
 
 test("round 6 H2: not-applicable runningVersionState counts landed work as Live across all surfaces, while unknown stays Landed", () => {
@@ -2161,14 +1971,12 @@ test("round 7 H1: counts follow tileState, never visual tone (Landed/Waiting/Nee
     updatedAt: new Date(NOW - 1_000).toISOString(),
     lastPromptAt: new Date(NOW - 1_000).toISOString(),
     labels: { role: "worker", profile: "Review", unit: "r7-ready", "vs.review-tip": sha, "vs.review-branch": "feat/r7-ready" },
-    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha, kind: "code", validForStamp: true },
   });
   const revFail = makeAgent("rn-r7fail", {
     status: "idle",
     provider: "gemini",
     updatedAt: new Date(NOW - 1_000).toISOString(),
     labels: { role: "worker", profile: "Review", unit: "r7-fail", "vs.review-tip": "bbbb111122223333444455556666777788889999", "vs.review-branch": "feat/r7-fail" },
-    reviewVerdict: { verdict: "FAIL", high: 1, medium: 0, low: 0, sha: "bbbb111122223333444455556666777788889999", kind: "code", validForStamp: true },
   });
   const status = makeStatus({
     laneNext: {
@@ -2194,6 +2002,10 @@ test("round 7 H1: counts follow tileState, never visual tone (Landed/Waiting/Nee
       { workId: "r7-ready", project: P, lane: "core", state: "done", dispatch: { provider: "claude", branch: "feat/r7-ready", tip: sha }, writerProvenance: [{ sha }] },
       { workId: "r7-fail", project: P, lane: "core", state: "done", dispatch: { provider: "claude", branch: "feat/r7-fail", tip: "bbbb111122223333444455556666777788889999" }, writerProvenance: [{ sha: "bbbb111122223333444455556666777788889999" }] },
     ],
+    reviewVerdicts: {
+      "rn-r7pass": { line: `PASS 0/0/0 ${sha}`, at: NOW - 1_000 },
+      "rn-r7fail": { line: "FAIL 1/0/0 bbbb111122223333444455556666777788889999", at: NOW - 1_000 },
+    },
     history: {
       generatedAt: NOW,
       runningVersionState: "checked",
@@ -2261,140 +2073,6 @@ test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Re
   assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tileState === "blocked").length);
   assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tileState === "needs").length);
   assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tileState === "ready").length);
-});
-
-test("round 7 M1: scanReviewVerdict uses canonical multi-message turn parsing and returns null when slice misses turn start", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r7-m1-"));
-  const tip = "deadbeef1234567890abcdef1234567890abcdef";
-  const agent = {
-    id: "rn-r7m1",
-    title: "Review - Gemini",
-    labels: { role: "worker", profile: "Review", "vs.review-tip": tip, "vs.review-branch": "feat/r7-m1" },
-  };
-  const writeLog = (name, events) => {
-    const file = path.join(tmpDir, name);
-    fs.writeFileSync(file, events.map((e) => JSON.stringify(e)).join("\n") + "\n");
-    return file;
-  };
-  try {
-    // Same turn: FAIL, tool call, then PASS for the same commit -> canonical parser says FAIL.
-    const multiMsgFile = writeLog("multi-msg.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}\nH1 real bug`, ts: NOW - 40_000 },
-      { seq: 4, type: "tool", phase: "call", id: "t1", name: "read_file", ts: NOW - 35_000 },
-      { seq: 5, type: "tool", phase: "result", id: "t1", status: "completed", ts: NOW - 30_000 },
-      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}\nFollow-up note`, ts: NOW - 20_000 },
-      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
-      { seq: 8, type: "status", status: "idle", ts: NOW - 9_000 },
-    ]);
-    const canonical = reviewVerdict(`FAIL 1/0/0 ${tip}\nH1 real bug\nPASS 0/0/0 ${tip}\nFollow-up note`);
-    const scanned = scanReviewVerdict(multiMsgFile, agent);
-    assert.ok(scanned);
-    assert.equal(scanned.verdict, canonical.verdict);
-    assert.equal(scanned.verdict, "FAIL");
-    assert.equal(scanned.high, 1);
-    assert.equal(scanned.validForStamp, true);
-
-    // Earlier turn FAIL, new turn PASS -> only latest turn counts (PASS).
-    const twoTurnsFile = writeLog("two-turns.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 90_000 },
-      { seq: 2, type: "input", text: `Review old`, ts: NOW - 80_000 },
-      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}`, ts: NOW - 70_000 },
-      { seq: 4, type: "turn_done", ts: NOW - 60_000 },
-      { seq: 5, type: "status", status: "idle", ts: NOW - 59_000 },
-      { seq: 6, type: "input", text: `Re-review ${tip}`, ts: NOW - 50_000 },
-      { seq: 7, type: "output", text: `Note before tool`, ts: NOW - 40_000 },
-      { seq: 8, type: "tool", phase: "call", id: "t2", name: "run_command", ts: NOW - 35_000 },
-      { seq: 9, type: "tool", phase: "result", id: "t2", status: "completed", ts: NOW - 30_000 },
-      { seq: 10, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
-      { seq: 11, type: "turn_done", ts: NOW - 10_000 },
-      { seq: 12, type: "status", status: "idle", ts: NOW - 9_000 },
-    ]);
-    const twoTurnRes = scanReviewVerdict(twoTurnsFile, agent);
-    assert.ok(twoTurnRes);
-    assert.equal(twoTurnRes.verdict, "PASS");
-    assert.equal(twoTurnRes.validForStamp, true);
-
-    // Bounded slice does not reach turn start -> returns null instead of guessing PASS.
-    const truncatedFile = writeLog("truncated.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 90_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 80_000 },
-      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}`, ts: NOW - 70_000 },
-      { seq: 4, type: "tool", phase: "call", id: "t3", name: "read_file", input: "x".repeat(4000), ts: NOW - 60_000 },
-      { seq: 5, type: "tool", phase: "result", id: "t3", status: "completed", ts: NOW - 50_000 },
-      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
-      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
-    ]);
-    assert.equal(scanReviewVerdict(truncatedFile, agent, { maxBytes: 1024 }), null);
-
-    // Latest turn has no output -> returns null (never leaks older turn's verdict).
-    const emptyLatestFile = writeLog("empty-latest.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 90_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 80_000 },
-      { seq: 3, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 70_000 },
-      { seq: 4, type: "turn_done", ts: NOW - 60_000 },
-      { seq: 5, type: "input", text: "Ping", ts: NOW - 20_000 },
-      { seq: 6, type: "turn_done", ts: NOW - 10_000 },
-    ]);
-    assert.equal(scanReviewVerdict(emptyLatestFile, agent), null);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("round 7 L1: GET /__vibesquad/runner/agents/:id decorates the agent via backend.overlay", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "floor-r7-l1-"));
-  const agentsDir = path.join(tmpDir, "agents");
-  fs.mkdirSync(agentsDir, { recursive: true });
-  const tip = "feedface1234567890abcdef1234567890abcdef";
-  const agentId = "rn-r7l1";
-  fs.writeFileSync(
-    path.join(agentsDir, `${agentId}.jsonl`),
-    [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "output", text: `FAIL 1/0/0 ${tip}\nH1 bug`, ts: NOW - 40_000 },
-      { seq: 4, type: "tool", phase: "call", id: "t1", name: "read_file", ts: NOW - 35_000 },
-      { seq: 5, type: "tool", phase: "result", id: "t1", status: "completed", ts: NOW - 30_000 },
-      { seq: 6, type: "output", text: `PASS 0/0/0 ${tip}`, ts: NOW - 20_000 },
-      { seq: 7, type: "turn_done", ts: NOW - 10_000 },
-    ].map((e) => JSON.stringify(e)).join("\n") + "\n",
-  );
-  const rawRec = {
-    id: agentId,
-    status: "idle",
-    provider: "gemini",
-    meta: {
-      title: "Review - Gemini",
-      labels: { role: "worker", profile: "Review", "vs.review-tip": tip, "vs.review-branch": "feat/r7-l1" },
-    },
-    createdAt: new Date(NOW - 60_000).toISOString(),
-    updatedAt: new Date(NOW - 10_000).toISOString(),
-    turns: 1,
-  };
-  const backend = new RunnerBackend({
-    client: {
-      home: tmpDir,
-      request: async () => rawRec,
-    },
-    buildPrefix: () => "",
-    hooks: false,
-  });
-  try {
-    let sent;
-    await handleRunnerApi(
-      { url: `/__vibesquad/runner/agents/${agentId}`, method: "GET" },
-      {},
-      { readBody: async () => ({}), sendJson: (_r, code, json) => { sent = { code, json }; }, backend },
-    );
-    assert.equal(sent?.code, 200);
-    assert.equal(sent?.json?.agent?.reviewVerdict?.verdict, "FAIL");
-    assert.equal(sent?.json?.agent?.reviewVerdict?.high, 1);
-    assert.equal(sent?.json?.agent?.reviewVerdict?.validForStamp, true);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
 });
 
 test("round 7 backlog counts: 176-piece row with 73 done shows counts, omits raw tool name, and uses proportional fill (<=12 keeps Step N/M)", () => {
@@ -2757,55 +2435,6 @@ test("round 8: N done · N left at every size, last-active labels on cards, and 
   assert.equal(askUb.dismissId ?? null, null);
 });
 
-test("round 8 code review H1: truncated >1MB review turn never falls back to trailing PASS or Ready", () => {
-  const tmpDir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-r8-h1-"));
-  try {
-    const tip = "abc1234deadbeef";
-    const revAgent = makeAgent("rev-trunc", {
-      status: "idle",
-      agentType: "review",
-      updatedAt: new Date(NOW - 60_000).toISOString(),
-      lastMessage: `PASS 0/0/0 ${tip}`,
-      labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-h1", branch: "feat/u-h1", "vs.review-tip": tip, feature: "Truncated Review" },
-    });
-    const logDir = path.join(tmpDir, "agents");
-    fs.mkdirSync(logDir, { recursive: true });
-    const logPath = path.join(logDir, "rev-trunc.jsonl");
-    const pad = "x".repeat(1200 * 1024);
-    const lines = [
-      JSON.stringify({ type: "input", ts: new Date(NOW - 120_000).toISOString(), text: "Review tip" }),
-      JSON.stringify({ type: "output", ts: new Date(NOW - 110_000).toISOString(), text: `FAIL 1/0/0 ${tip}` }),
-      JSON.stringify({ type: "tool", ts: new Date(NOW - 100_000).toISOString(), name: "execute", output: pad }),
-      JSON.stringify({ type: "output", ts: new Date(NOW - 60_000).toISOString(), text: `PASS 0/0/0 ${tip}` }),
-      JSON.stringify({ type: "turn_done", ts: new Date(NOW - 59_000).toISOString() }),
-    ];
-    fs.writeFileSync(logPath, lines.join("\n") + "\n", "utf8");
-
-    const backend = new RunnerBackend({ client: { home: tmpDir }, buildPrefix: () => "" });
-    backend.live.known.set("rev-trunc", revAgent);
-    const decorated = backend._withReviewVerdict(revAgent);
-    assert.equal(decorated.reviewVerdict ?? null, null, "truncated turn must not emit a verdict");
-    assert.equal(decorated.reviewVerdictTruncated, true, "truncated turn must mark reviewVerdictTruncated");
-
-    const status = makeStatus({
-      work: [{
-        workId: "u-h1",
-        project: P,
-        lane: "core",
-        state: "done",
-        nextAction: "Truncated Review",
-        publish: { state: "unpublished", sha: tip },
-        dispatch: { branch: "feat/u-h1", attempts: [{ agentId: "w-h1", profile: "implement", ts: new Date(NOW - 200_000).toISOString() }] },
-      }],
-      laneNext: { [`${P}/core`]: [{ id: "u-h1", status: "done", branch: "feat/u-h1", goal: "Truncated Review", feature: "Truncated Review" }] },
-    });
-    const m = build({ status, views: [makeView([{ id: "core", members: [makeMember(decorated, { agentType: "review" })] }])] });
-    assert.equal(m.readyStrip.some((r) => r.title.includes("Truncated Review")), false, "truncated review must never appear in Ready");
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test("round 8 code review M2/M3/M4/M5/L2/L3: raw dismiss detail, sibling failure, row-only Inspect, shared done/left count, tool prefix filter, real numbered list", () => {
   resetAttentionLocal();
   try {
@@ -2929,14 +2558,13 @@ test("round 8 code review M2/M3/M4/M5/L2/L3: raw dismiss detail, sibling failure
   }
 });
 
-test("round 9 H1: newer truncated or unknown review never falls back to an older PASS", () => {
+test("round 9 H1: newer unrecorded or unknown review never falls back to an older PASS", () => {
   const tip = "aaa1111deadbeef";
   const olderPass = makeAgent("rev-old-pass", {
     status: "idle",
     agentType: "review",
     createdAt: new Date(NOW - 120_000).toISOString(),
     updatedAt: new Date(NOW - 90_000).toISOString(),
-    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: tip, kind: "code", validForStamp: true },
     labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r9-h1", branch: "feat/r9-h1", "vs.review-tip": tip, feature: "Stale Ready Feature" },
   });
   const newerTrunc = makeAgent("rev-new-trunc", {
@@ -2944,11 +2572,13 @@ test("round 9 H1: newer truncated or unknown review never falls back to an older
     agentType: "review",
     createdAt: new Date(NOW - 60_000).toISOString(),
     updatedAt: new Date(NOW - 30_000).toISOString(),
-    reviewVerdictTruncated: true,
     lastMessage: `PASS 0/0/0 ${tip}`,
     labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r9-h1", branch: "feat/r9-h1", "vs.review-tip": tip, feature: "Stale Ready Feature" },
   });
   const status = makeStatus({
+    reviewVerdicts: {
+      "rev-old-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 90_000 },
+    },
     work: [{
       workId: "u-r9-h1",
       project: P,
@@ -2964,10 +2594,10 @@ test("round 9 H1: newer truncated or unknown review never falls back to an older
   const mTrunc = build({ status, views: [makeView([{ id: "core", members: [makeMember(olderPass, { agentType: "review" }), makeMember(newerTrunc, { agentType: "review" })] }])] });
   const tileTrunc = mTrunc.mapTiles.find((t) => t.title === "Stale Ready Feature");
   assert.ok(tileTrunc);
-  assert.equal(mTrunc.readyStrip.some((r) => r.title.includes("Stale Ready Feature")), false, "truncated newer review must block Ready");
+  assert.equal(mTrunc.readyStrip.some((r) => r.title.includes("Stale Ready Feature")), false, "unrecorded newer review must block Ready");
   assert.equal(tileTrunc.tileState, "needs-review");
   assert.equal(tileTrunc.statusText, "In review");
-  assert.match(tileTrunc.stepText ?? "", /too long|still in review/i);
+  assert.match(tileTrunc.stepText ?? "", /unknown|still in review/i);
 
   const newerUnknown = makeAgent("rev-new-unk", {
     status: "idle",
@@ -3354,7 +2984,6 @@ test("round 9 M6: prior M5 (real doneNoCode piece) and prior H1 (writerProvenanc
     status: "idle",
     agentType: "review",
     updatedAt: new Date(NOW - 10_000).toISOString(),
-    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: "oldtip0000", kind: "code", validForStamp: true },
     labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-prov", branch: "feat/prov", "vs.review-tip": "oldtip0000", feature: "Prov Feature" },
   });
   const res = evaluateUnitTruth({
@@ -3371,20 +3000,20 @@ test("round 9 M6: prior M5 (real doneNoCode piece) and prior H1 (writerProvenanc
     }],
     historyUnits: [],
     allMembers: [makeMember(revOld, { agentType: "review" })],
+    reviewVerdicts: { "rev-old-sha": { line: "PASS 0/0/0 oldtip0000", at: NOW - 10_000 } },
   });
   assert.equal(res.writerTip, "newtip1111");
   assert.equal(res.isReady, false, "PASS for old SHA must NOT satisfy newer writerProvenance tip");
 });
 
-test("round 10 H1: metadata update on older PASS never beats newer truncated review; scheduler unparseable is unknown", () => {
+test("round 10 H1: metadata update on older PASS never beats newer unrecorded review; scheduler unparseable is unknown", () => {
   const tip = "bbb2222deadbeef";
   const olderPassMetaBumped = makeAgent("rev-r10-old-pass", {
     status: "idle",
     agentType: "review",
     createdAt: new Date(NOW - 180_000).toISOString(),
     lastPromptAt: new Date(NOW - 170_000).toISOString(),
-    updatedAt: new Date(NOW - 5_000).toISOString(), // metadata bump AFTER newer truncated review
-    reviewVerdict: { verdict: "PASS", high: 0, medium: 0, low: 0, sha: tip, kind: "code", validForStamp: true },
+    updatedAt: new Date(NOW - 5_000).toISOString(), // metadata bump AFTER newer unrecorded review
     labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r10-h1", branch: "feat/r10-h1", "vs.review-tip": tip, feature: "Meta Bumped Feature" },
   });
   const newerTrunc = makeAgent("rev-r10-new-trunc", {
@@ -3393,10 +3022,12 @@ test("round 10 H1: metadata update on older PASS never beats newer truncated rev
     createdAt: new Date(NOW - 60_000).toISOString(),
     lastPromptAt: new Date(NOW - 55_000).toISOString(),
     updatedAt: new Date(NOW - 30_000).toISOString(),
-    reviewVerdictTruncated: true,
     labels: { role: "worker", profile: "review", lane: "core", team: P, unit: "u-r10-h1", branch: "feat/r10-h1", "vs.review-tip": tip, feature: "Meta Bumped Feature" },
   });
   const status = makeStatus({
+    reviewVerdicts: {
+      "rev-r10-old-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 170_000 },
+    },
     work: [{
       workId: "u-r10-h1",
       project: P,
@@ -4223,93 +3854,265 @@ test("round 12 M3: four failures with questions on the first three keep the four
   assert.equal(fourthIdx, 4, `expected fourth failure at index 4 (round 10 m7 ordering), got ${fourthIdx}`);
 });
 
-test("round 12 M4: PASS text followed by cancelled, errored, or unfinished turn yields no verdict and is not Ready; normal end is Ready", () => {
-  const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "floor-r12-m4-"));
-  const tip = "cafebabe1234567890abcdef1234567890abcdef";
-  const branch = "feat/r12-m4";
-  const writeLog = (name, events) => {
-    const file = path.join(tmpDir, name);
-    fs.writeFileSync(file, events.map((e) => JSON.stringify(e)).join("\n") + "\n");
-    return file;
-  };
-  const reviewer = (id, file) => {
-    const base = {
-      id,
-      title: "Review - Gemini",
-      status: "idle",
-      labels: { role: "worker", lane: "core", team: P, profile: "Review", unit: "u-r12-m4", "vs.review-branch": branch, "vs.review-tip": tip },
-    };
-    const res = scanReviewVerdictResult(file, base);
-    return { base, res };
-  };
-  const isReadyWith = (agentObj) => {
+test("round 13 H1/M1/M2: Floor uses only status.reviewVerdicts (never lastMessage), and running/unrecorded/wrong-tip/cancelled are not Ready", () => {
+  const tip = "1111aaaa2222bbbb3333cccc4444dddd5555eeee";
+  const otherTip = "9999ffff8888eeee7777dddd6666cccc5555bbbb";
+  const branch = "feat/r13-verdict";
+  const unitId = "u-r13-verdict";
+  const checkReady = (agentObj, reviewVerdicts) => {
     const m = build({
       status: makeStatus({
+        ...(reviewVerdicts ? { reviewVerdicts } : {}),
         work: [{
-          workId: "u-r12-m4",
+          workId: unitId,
           project: P,
           lane: "core",
           state: "done",
-          nextAction: "M4 Unit",
+          nextAction: "R13 Verdict Unit",
           publish: { state: "unpublished", sha: tip },
           writerProvenance: [{ sha: tip }],
-          dispatch: { branch, attempts: [{ agentId: "b-m4", profile: "implement", tip, ts: new Date(NOW - 60_000).toISOString() }] },
+          dispatch: { branch, attempts: [{ agentId: "b-r13", profile: "implement", tip, ts: new Date(NOW - 60_000).toISOString() }] },
         }],
-        laneNext: { [`${P}/core`]: [{ id: "u-r12-m4", status: "done", goal: "M4 Unit", feature: "M4 Feature", branch, inRunningVersion: false }] },
+        laneNext: { [`${P}/core`]: [{ id: unitId, status: "done", goal: "R13 Verdict Unit", feature: "R13 Verdict Feature", branch, inRunningVersion: false }] },
       }),
-      views: [makeView([{ id: "core", members: [makeMember({ ...agentObj, createdAt: new Date(NOW - 50_000).toISOString(), updatedAt: new Date(NOW - 10_000).toISOString() })] }])],
+      views: [makeView([{ id: "core", members: [makeMember(agentObj, { agentType: "review" })] }])],
     });
-    return m.readyStrip.some((c) => c.title.includes("M4"));
+    const tile = m.mapTiles.find((t) => t.title === "R13 Verdict Feature");
+    return {
+      ready: m.readyStrip.some((c) => c.title.includes("R13 Verdict")),
+      statusText: tile?.statusText ?? "",
+    };
   };
+  const revBase = (id, over = {}) => makeAgent(id, {
+    status: "idle",
+    title: "Review - Gemini",
+    createdAt: new Date(NOW - 50_000).toISOString(),
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    labels: { role: "worker", lane: "core", team: P, profile: "Review", unit: unitId, "vs.review-branch": branch, "vs.review-tip": tip },
+    ...over,
+  });
+
+  // Recorded FAIL with later PASS text in lastMessage -> NOT Ready, Review failed.
+  const failWithPassMsg = checkReady(
+    revBase("rn-r13-fail", { lastMessage: `PASS 0/0/0 ${tip}\nLooks good` }),
+    { "rn-r13-fail": { line: `FAIL 1/0/0 ${tip}`, at: NOW - 15_000 } },
+  );
+  assert.equal(failWithPassMsg.ready, false, "recorded FAIL with PASS lastMessage must not be Ready");
+  assert.equal(failWithPassMsg.statusText, "Review failed");
+
+  // Recorded PASS for exact tip (no lastMessage) -> Ready.
+  const passExact = checkReady(
+    revBase("rn-r13-pass"),
+    { "rn-r13-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 15_000 } },
+  );
+  assert.equal(passExact.ready, true, "recorded PASS for exact tip must be Ready");
+
+  // Recorded PASS for another commit -> NOT Ready.
+  const passOther = checkReady(
+    revBase("rn-r13-other"),
+    { "rn-r13-other": { line: `PASS 0/0/0 ${otherTip}`, at: NOW - 15_000 } },
+  );
+  assert.equal(passOther.ready, false, "recorded PASS for another commit must not be Ready");
+
+  // No recorded entry (even with PASS lastMessage) -> NOT Ready (still in review).
+  const noRecord = checkReady(
+    revBase("rn-r13-none", { lastMessage: `PASS 0/0/0 ${tip}` }),
+    {},
+  );
+  assert.equal(noRecord.ready, false, "no recorded entry must not be Ready");
+  assert.equal(noRecord.statusText, "In review");
+
+  // Running reviewer (even with prior recorded PASS) -> NOT Ready.
+  const runningRev = checkReady(
+    revBase("rn-r13-run", { status: "running", lastMessage: `PASS 0/0/0 ${tip}` }),
+    { "rn-r13-run": { line: `PASS 0/0/0 ${tip}`, at: NOW - 15_000 } },
+  );
+  assert.equal(runningRev.ready, false, "running reviewer must not be Ready");
+
+  // Cancelled with PASS text and requiresAttention: true (no recorded entry) -> NOT Ready.
+  const cancelledAttn = checkReady(
+    revBase("rn-r13-cancel", { requiresAttention: true, attentionReason: "finished", lastMessage: `PASS 0/0/0 ${tip}` }),
+    {},
+  );
+  assert.equal(cancelledAttn.ready, false, "cancelled reviewer with PASS lastMessage and requiresAttention must not be Ready");
+
+  // Client status reader drops malformed reviewVerdicts entries and keeps valid ones.
+  const parsed = parseSchedulerStatus({
+    projects: {},
+    work: [],
+    reviewVerdicts: {
+      good: { line: `PASS 0/0/0 ${tip}`, at: NOW },
+      badLineType: { line: 42, at: NOW },
+      badMultiline: { line: `PASS 0/0/0 ${tip}\nextra`, at: NOW },
+      badAtType: { line: `PASS 0/0/0 ${tip}`, at: "now" },
+      badAtNeg: { line: `PASS 0/0/0 ${tip}`, at: -1 },
+      badNull: null,
+    },
+  });
+  assert.deepEqual(parsed?.reviewVerdicts, { good: { line: `PASS 0/0/0 ${tip}`, at: NOW } });
+});
+
+test("round 13 M3: 201 events in one row and 2 events with storage full both stay hidden after Dismiss and reload", () => {
+  const mkManyEventsModel = (count, isHiddenFn) => {
+    const members = Array.from({ length: count }, (_, i) =>
+      makeMember(makeAgent(`ag-r13-m3-${i}`, {
+        status: "error",
+        errorTurnId: `turn-${i}`,
+        lastError: `Error ${i}`,
+        labels: { role: "worker", lane: "core", team: P, "vs.work-id": "u-r13-m3", unit: "u-r13-m3", feature: "R13 Many Events" },
+      })),
+    );
+    return build({
+      status: makeStatus({
+        work: [{
+          workId: "u-r13-m3",
+          project: P,
+          lane: "core",
+          state: "blocked",
+          nextAction: "R13 Many Events",
+          dispatch: {
+            attempts: Array.from({ length: count }, (_, i) => ({
+              id: `att-r13-m3-${i}`,
+              agentId: `ag-r13-m3-${i}`,
+              ts: new Date(NOW - (count - i) * 1000).toISOString(),
+              outcome: "failed",
+            })),
+          },
+        }],
+        laneNext: { [`${P}/core`]: [{ id: "u-r13-m3", status: "blocked", goal: "R13 Many Events", feature: "R13 Many Events" }] },
+      }),
+      views: [makeView([{ id: "core", members }])],
+      ...(isHiddenFn ? { isHidden: isHiddenFn } : {}),
+    });
+  };
+
+  resetAttentionLocal();
   try {
-    const cancelledFile = writeLog("cancelled.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "status", status: "running", ts: NOW - 49_000 },
-      { seq: 4, type: "output", text: `PASS 0/0/0 ${tip}\nLooks good`, ts: NOW - 30_000 },
-      { seq: 5, type: "turn_done", stopReason: "cancelled", ts: NOW - 20_000 },
-      { seq: 6, type: "status", status: "idle", ts: NOW - 19_000 },
-    ]);
-    const cancelled = reviewer("rn-r12-cancel", cancelledFile);
-    assert.equal(cancelled.res.verdict, null, "cancelled turn must emit no verdict");
-    assert.equal(isReadyWith(cancelled.base), false, "cancelled review must not make build Ready");
+    // 201 events in one row
+    const initial201 = mkManyEventsModel(201);
+    const ub201 = initial201.unblock.find((u) => u.title === "R13 Many Events" && u.kind === "failed");
+    assert.ok(ub201 && ub201.dismissEntries.length >= 201, `expected >=201 dismiss entries, got ${ub201?.dismissEntries?.length}`);
+    for (const e of ub201.dismissEntries) dismissLocal(e.id, e.signature);
+    const saved201 = JSON.stringify(snapshotAttentionLocal(NOW));
+    resetAttentionLocal();
+    loadAttentionLocal(saved201, NOW);
+    const afterReload201 = mkManyEventsModel(201, (id, sig) => isLocallyHidden(id, sig, NOW));
+    assert.equal(afterReload201.unblock.some((u) => u.title === "R13 Many Events"), false, "201-event row must stay hidden after reload");
+    assert.equal(afterReload201.dismissedUnblock.some((u) => u.title === "R13 Many Events"), true);
 
-    const erroredFile = writeLog("errored.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "status", status: "running", ts: NOW - 49_000 },
-      { seq: 4, type: "output", text: `PASS 0/0/0 ${tip}\nLooks good`, ts: NOW - 30_000 },
-      { seq: 5, type: "error", message: "provider reset", ts: NOW - 25_000 },
-      { seq: 6, type: "turn_done", ts: NOW - 20_000 },
-      { seq: 7, type: "status", status: "idle", ts: NOW - 19_000 },
-    ]);
-    const errored = reviewer("rn-r12-err", erroredFile);
-    assert.equal(errored.res.verdict, null, "errored turn must emit no verdict");
-    assert.equal(isReadyWith(errored.base), false, "errored review must not make build Ready");
-
-    const runningFile = writeLog("running.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "status", status: "running", ts: NOW - 49_000 },
-      { seq: 4, type: "output", text: `PASS 0/0/0 ${tip}\nStill writing…`, ts: NOW - 30_000 },
-    ]);
-    const running = reviewer("rn-r12-run", runningFile);
-    assert.equal(running.res.verdict, null, "unfinished turn must emit no verdict");
-    assert.equal(isReadyWith(running.base), false, "unfinished review must not make build Ready");
-
-    const okFile = writeLog("ok.jsonl", [
-      { seq: 1, type: "created", ts: NOW - 60_000 },
-      { seq: 2, type: "input", text: `Review ${tip}`, ts: NOW - 50_000 },
-      { seq: 3, type: "status", status: "running", ts: NOW - 49_000 },
-      { seq: 4, type: "output", text: `PASS 0/0/0 ${tip}\nAll good`, ts: NOW - 30_000 },
-      { seq: 5, type: "turn_done", stopReason: "end_turn", ts: NOW - 20_000 },
-      { seq: 6, type: "status", status: "idle", ts: NOW - 19_000 },
-    ]);
-    const ok = reviewer("rn-r12-ok", okFile);
-    assert.equal(ok.res.verdict?.verdict, "PASS");
-    assert.equal(ok.res.verdict?.validForStamp, true);
-    assert.equal(isReadyWith({ ...ok.base, reviewVerdict: ok.res.verdict }), true, "normal completed PASS must make build Ready");
+    // 2 events with storage already full (2000 entries, older event of row at index 0)
+    resetAttentionLocal();
+    const initial2 = mkManyEventsModel(2);
+    const ub2 = initial2.unblock.find((u) => u.title === "R13 Many Events" && u.kind === "failed");
+    assert.ok(ub2 && ub2.dismissEntries.length >= 2);
+    // Pre-fill storage with older entry of the row FIRST, then 1999 filler entries -> 2000 total.
+    const fullSeed = { [ub2.dismissEntries[0].id]: ub2.dismissEntries[0].signature };
+    for (let i = 0; i < 1999; i++) {
+      fullSeed[`floor:ub:h:${String(i).padStart(16, "0")}`] = `h:${String(i).padStart(16, "a")}`;
+    }
+    loadAttentionLocal(JSON.stringify({ snoozed: {}, dismissed: fullSeed, unread: [] }), NOW);
+    // Re-dismiss all entries of the row (simulating clicking Dismiss on the row when storage is full).
+    for (const e of ub2.dismissEntries) dismissLocal(e.id, e.signature);
+    const saved2 = JSON.stringify(snapshotAttentionLocal(NOW));
+    resetAttentionLocal();
+    loadAttentionLocal(saved2, NOW);
+    const afterReload2 = mkManyEventsModel(2, (id, sig) => isLocallyHidden(id, sig, NOW));
+    assert.equal(afterReload2.unblock.some((u) => u.title === "R13 Many Events"), false, "2-event row with full storage must stay hidden after reload");
+    assert.equal(afterReload2.dismissedUnblock.some((u) => u.title === "R13 Many Events"), true);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    resetAttentionLocal();
+  }
+});
+
+test("round 13 M4: dismissing compiler error then adding another worker's fixture error shows fixture error in Unblock and Inspect", () => {
+  resetAttentionLocal();
+  try {
+    const compilerWorker = makeMember(makeAgent("ag-r13-compile", {
+      status: "error",
+      errorTurnId: "turn-compile-1",
+      lastError: "BUILD_FAILED: TypeScript compiler error in foo.ts",
+      labels: { role: "worker", lane: "core", team: P, "vs.work-id": "u-r13-m4", unit: "u-r13-m4", feature: "R13 M4 Reason" },
+    }));
+    const mkModel = (members, isHiddenFn) => build({
+      status: makeStatus({
+        work: [{
+          workId: "u-r13-m4",
+          project: P,
+          lane: "core",
+          state: "blocked",
+          nextAction: "R13 M4 Reason",
+          dispatch: {
+            attempts: members.map((m, i) => ({
+              id: `att-r13-m4-${i}`,
+              agentId: m.agent.id,
+              ts: new Date(NOW - (10 - i) * 1000).toISOString(),
+              outcome: "failed",
+            })),
+          },
+        }],
+        laneNext: { [`${P}/core`]: [{ id: "u-r13-m4", status: "blocked", goal: "R13 M4 Reason", feature: "R13 M4 Reason" }] },
+      }),
+      views: [makeView([{ id: "core", members }])],
+      ...(isHiddenFn ? { isHidden: isHiddenFn } : {}),
+    });
+
+    const before = mkModel([compilerWorker]);
+    const beforeUb = before.unblock.find((u) => u.title === "R13 M4 Reason" && u.kind === "failed");
+    assert.ok(beforeUb);
+    for (const e of beforeUb.dismissEntries) dismissLocal(e.id, e.signature);
+
+    const fixtureWorker = makeMember(makeAgent("ag-r13-fixture", {
+      status: "error",
+      errorTurnId: "turn-fixture-2",
+      lastError: "Fixture mismatch while loading seed snapshot",
+      labels: { role: "worker", lane: "core", team: P, "vs.work-id": "u-r13-m4", unit: "u-r13-m4", feature: "R13 M4 Reason" },
+    }));
+    const after = mkModel([compilerWorker, fixtureWorker], (id, sig) => isLocallyHidden(id, sig, NOW));
+    const afterUb = after.unblock.find((u) => u.title === "R13 M4 Reason" && u.kind === "failed");
+    assert.ok(afterUb, "row must resurface for the new worker's error");
+    const afterInsp = after.inspectors[afterUb.key];
+    assert.ok(afterInsp);
+    assert.match(afterUb.reason ?? "", /fixture mismatch/i, `Unblock should show fixture error, got: ${afterUb.reason}`);
+    assert.equal(afterInsp.reason, afterUb.reason, "Inspect and Unblock must agree on the new failure reason");
+
+    // Row-level reason/reasonCode and dismissed work item codes are also excluded when another event is dismissed.
+    const wCompile = {
+      workId: "u-r13-m4-wcompile",
+      project: P,
+      lane: "core",
+      state: "blocked",
+      nextAction: "R13 M4 Two Works",
+      blockReason: "BUILD_FAILED: TypeScript compiler error",
+      dispatch: { attempts: [{ id: "att-wc-1", agentId: "ag-wc-1", ts: new Date(NOW - 10_000).toISOString(), outcome: "failed" }] },
+    };
+    const wFixture = {
+      workId: "u-r13-m4-wfixture",
+      project: P,
+      lane: "core",
+      state: "blocked",
+      nextAction: "R13 M4 Two Works",
+      blockReason: "Fixture mismatch in snapshot",
+      dispatch: { attempts: [{ id: "att-wf-1", agentId: "ag-wf-1", ts: new Date(NOW - 5_000).toISOString(), outcome: "failed" }] },
+    };
+    const mkTwo = (works, isHiddenFn) => build({
+      status: makeStatus({
+        work: works,
+        laneNext: { [`${P}/core`]: works.map((w) => ({ id: w.workId, status: "blocked", goal: "R13 M4 Two Works", feature: "R13 M4 Two Works" })) },
+      }),
+      views: [makeView([{ id: "core", members: [] }])],
+      ...(isHiddenFn ? { isHidden: isHiddenFn } : {}),
+    });
+    const mTwoBefore = mkTwo([wCompile]);
+    const ubTwoBefore = mTwoBefore.unblock.find((u) => u.title === "R13 M4 Two Works" && u.kind === "failed");
+    assert.ok(ubTwoBefore);
+    for (const e of ubTwoBefore.dismissEntries) dismissLocal(e.id, e.signature);
+    const mTwoAfter = mkTwo([wCompile, wFixture], (id, sig) => isLocallyHidden(id, sig, NOW));
+    const ubTwoAfter = mTwoAfter.unblock.find((u) => u.title === "R13 M4 Two Works" && u.kind === "failed");
+    assert.ok(ubTwoAfter);
+    const inspTwoAfter = mTwoAfter.inspectors[ubTwoAfter.key];
+    assert.match(ubTwoAfter.reason ?? "", /fixture mismatch/i, `expected fixture reason from active work item, got: ${ubTwoAfter.reason}`);
+    assert.equal(inspTwoAfter.reason, ubTwoAfter.reason, "Inspect and Unblock must agree");
+  } finally {
+    resetAttentionLocal();
   }
 });
