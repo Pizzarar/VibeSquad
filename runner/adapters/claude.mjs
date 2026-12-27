@@ -293,8 +293,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         return normModel(ctxMax.model) === target || Boolean(ctxMax.canonicalModel && normModel(ctxMax.canonicalModel) === target);
       };
       const servingModel = () => nonEmptyModel(sessionModel) ?? nonEmptyModel(model);
-      const ctxMaxFields = () => {
-        const m = servingModel() ?? ctxMax?.model ?? null;
+      const ctxMaxFields = (overrideModel) => {
+        const m = nonEmptyModel(overrideModel) ?? servingModel() ?? ctxMax?.model ?? null;
         const max = m && ctxMaxMatches(m) ? ctxMax.max : undefined;
         return {
           ...(m ? { model: m } : {}),
@@ -426,7 +426,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             // Context size = everything the last call read (fresh + cached input); outputs add on top for the next call.
             const input = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
             const contextTokens = input + (u.output_tokens ?? 0);
-            const maxFields = ctxMaxFields();
+            const msgModel = nonEmptyModel(m.message?.model);
+            const maxFields = ctxMaxFields(msgModel);
             lastTokens = { contextTokens, inputTokens: input, outputTokens: u.output_tokens ?? 0, model: maxFields.model, contextMax: maxFields.contextMax };
             // usa-31: inputTokens stays the sum; the split lets usage price cache reads/writes at their own tier rates.
             emit('usage', {
@@ -448,7 +449,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           if (wake) emit('wake', wake);
         } else if (m.type === 'result') {
           const isError = m.is_error || String(m.subtype ?? '').startsWith('error');
-          const resultCtxMax = extractModelContextWindow(m.modelUsage, servingModel());
+          const resultCtxMax = extractModelContextWindow(m.modelUsage, lastTokens?.model ?? servingModel());
           if (resultCtxMax) {
             if (!ctxMax || ctxMax.max !== resultCtxMax.max || ctxKeyNorm(ctxMax) !== ctxKeyNorm(resultCtxMax) || normModel(ctxMax.model) !== normModel(resultCtxMax.model)) {
               ctxMax = resultCtxMax;

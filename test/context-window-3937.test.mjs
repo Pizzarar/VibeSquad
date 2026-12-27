@@ -780,3 +780,64 @@ test("Bug890 M2: ACP passes explicit size:0 through to suppress previous and reg
   runner.shutdown?.();
   await tick(20);
 });
+
+test("Bug894 H1: Claude tags assistant usage with message.model and matches result.modelUsage to that model", async () => {
+  const home = tmp();
+  let turn = 0;
+  const spawnImpl = () => {
+    const child = makeChild();
+    child.stdin.on("data", () => {
+      turn += 1;
+      if (turn === 1) {
+        child.push({ type: "system", subtype: "init", session_id: "sess-h1", model: "claude-opus-5-6" });
+        child.push({ type: "assistant", message: { model: "claude-opus-5-6", usage: { input_tokens: 20_000, output_tokens: 1_000 }, content: [{ type: "text", text: "opus" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.01, modelUsage: { "claude-opus-5-6": { contextWindow: 200_000 } } });
+      } else {
+        child.push({ type: "assistant", message: { model: "claude-sonnet-5-5", usage: { input_tokens: 40_000, output_tokens: 2_000 }, content: [{ type: "text", text: "sonnet" }] } });
+        child.push({ type: "result", subtype: "success", is_error: false, total_cost_usd: 0.02, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1_000_000 } } });
+      }
+    });
+    return child;
+  };
+  const dir = path.join(home, "agents");
+  const runner = new Runner({
+    dir,
+    adapters: { claude: createClaudeAdapter({ spawnImpl, mcp: false }) },
+    parkGraceMs: 60_000,
+  });
+  const id = runner.create({ provider: "claude", model: "claude-opus-5-6", cwd: home, meta: { role: "worker" } });
+
+  runner.send(id, "turn 1");
+  await tick(60);
+  assert.equal(runner.status(id).usage.model, "claude-opus-5-6");
+  assert.equal(runner.status(id).usage.contextTokens, 21_000);
+  assert.equal(runner.status(id).usage.contextMax, 200_000);
+
+  runner.send(id, "turn 2");
+  await tick(60);
+
+  const stRunner = runner.status(id);
+  const stRoster = replayRosterLog(path.join(dir, `${id}.jsonl`));
+  assert.equal(stRunner.usage.model, "claude-sonnet-5-5");
+  assert.equal(stRunner.usage.contextTokens, 42_000);
+  assert.equal(stRunner.usage.contextMax, 1_000_000);
+  assert.equal(stRoster.usage.model, "claude-sonnet-5-5");
+  assert.equal(stRoster.usage.contextTokens, 42_000);
+  assert.equal(stRoster.usage.contextMax, 1_000_000);
+  const agent = rosterAgent(id, stRoster.created.model, stRoster, "claude");
+  assert.equal(agent.lastUsage.model, "claude-sonnet-5-5");
+  assert.equal(agent.lastUsage.contextWindowUsedTokens, 42_000);
+  assert.equal(agent.lastUsage.contextWindowMaxTokens, 1_000_000);
+
+  const logEvents = readFileSync(path.join(dir, `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const t2Usages = logEvents.filter((e) => e.type === "usage" && e.contextTokens === 42_000);
+  assert.equal(t2Usages.length, 2, "assistant usage + windowOnly result update");
+  assert.equal(t2Usages[0].model, "claude-sonnet-5-5");
+  assert.equal(t2Usages[0].contextMax, undefined, "live assistant event must not carry Opus 200k");
+  assert.equal(t2Usages[1].model, "claude-sonnet-5-5");
+  assert.equal(t2Usages[1].contextMax, 1_000_000);
+  assert.equal(t2Usages[1].windowOnly, true);
+
+  runner.shutdown?.();
+  await tick(20);
+});
