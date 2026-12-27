@@ -66,3 +66,17 @@ test("solid923: 320px project filter pill keeps its count visible", () => {
   assert.match(boring, /\.boring-decision-pill-name \{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
   assert.match(boring, /\.boring-decision-pill-count \{ flex-shrink: 0;/);
 });
+
+test("solid924: filter row and pill group can shrink so a long project name ellipsizes at 320px", () => {
+  assert.match(boring, /\.boring-decision-pills \{ min-width: 0; max-width: 100%;/);
+  assert.match(boring, /\.boring-decision-pill-group \{ min-width: 0; max-width: 100%;/);
+});
+
+test("solid924: feed summary uses a neutral item label when proposals are included", () => {
+  assert.match(desk, /waitingProposals > 0 \? \(activeFeedTotal === 1 \? "item" : "items"\) : \(activeFeedTotal === 1 \? "ask" : "asks"\)/);
+});
+
+test("solid924: deferred breakdown condition uses the non-older count", () => {
+  assert.match(desk, /const nonOlderHere = grp\.items\.filter\(\(i\) => !i\.older\)\.length;\n\s+if \(pillCount !== undefined && pillCount > nonOlderHere\)/);
+  assert.doesNotMatch(desk, /pillCount > grp\.items\.length/);
+});

@@ -4748,13 +4748,13 @@ export function BoringDecisionDesk({
       ? (decideCounts.byProject.get(squadKey) ?? pills.all.find((p) => p.squadId.toLowerCase() === squadKey)?.openCount)
       : undefined;
     let countLabel = `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"}`;
-    if (pillCount !== undefined && pillCount > grp.items.length) {
+    const nonOlderHere = grp.items.filter((i) => !i.older).length;
+    if (pillCount !== undefined && pillCount > nonOlderHere) {
       const otherDeferred = isDeferredList ? 0 : deferred.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
       const otherShown = isDeferredList ? prominent.filter((i) => i.squad.toLowerCase() === squadKey).length : 0;
       const otherChat = visibleChatAsks.filter((c) => c.projectId.toLowerCase() === squadKey).length;
       const otherOffscreen = offscreenItems.filter((i) => !i.older && i.squad.toLowerCase() === squadKey).length;
       const otherProposals = Object.entries(proposalCounts).reduce((n, [k, v]) => n + (k.toLowerCase() === squadKey ? v : 0), 0);
-      const nonOlderHere = grp.items.filter((i) => !i.older).length;
       const otherSum = otherDeferred + otherShown + otherChat + otherOffscreen + otherProposals;
       const otherParts = [
         ...(otherShown > 0 ? [`${otherShown} shown`] : []),
@@ -6752,7 +6752,7 @@ export function BoringDecisionDesk({
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (activeFeedTotal === 1 ? "ask" : "asks") : `in view of ${decideCounts.total} total`}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (waitingProposals > 0 ? (activeFeedTotal === 1 ? "item" : "items") : (activeFeedTotal === 1 ? "ask" : "asks")) : `in view of ${decideCounts.total} total`}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
             : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total} total in all projects`] : [])];
           return (
             <div className="boring-decision-section-head">
