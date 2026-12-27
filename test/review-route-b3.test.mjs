@@ -784,3 +784,37 @@ test("idea-3430: crossLineRoute surfaces refusal reasons and formatReviewWaits n
     /Gemini self-review refused: writer-record-unknown\./,
   );
 });
+
+test("Solid756 M1: explicit cross-line pin only reports the targeted family's refusal", () => {
+  const crossLines = {
+    claude: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true },
+    gemini: { models: ["neon"], records: [["neon"]], modelsKnown: true },
+  };
+  // With both Claude and Gemini writers and all non-Gemini review families capped, a Neon pin must report Gemini's refusal.
+  const neonRefused = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines,
+    caps: capsOf(["claude", "codex", goFamily, "grok"]),
+    override: { provider: "antigravity-cli", model: "gemini-4-neon" },
+  });
+  assert.equal(neonRefused.reviewWaits?.crossFamily, "gemini");
+  assert.equal(neonRefused.reviewWaits?.crossReason, "same-model:neon free=flash");
+  assert.match(
+    formatReviewWaits({ ...neonRefused.reviewWaits, family: neonRefused.reviewWaits?.crossFamily }),
+    /pin a Gemini line no writer used \(flash\), or unpin\.$/,
+  );
+
+  // When Claude is still uncapped, a Neon pin still reports Gemini's uncapped:claude blocker, never Claude's uncapped:antigravity-cli.
+  const neonUncapped = roleSpawnProfile("Review", {
+    writerFamilies: ["claude", "gemini"],
+    crossLines,
+    caps: capsOf(["codex", goFamily, "grok"]),
+    override: { provider: "antigravity-cli", model: "gemini-4-neon" },
+  });
+  assert.equal(neonUncapped.reviewWaits?.crossFamily, "gemini");
+  assert.equal(neonUncapped.reviewWaits?.crossReason, "uncapped:claude");
+  assert.match(
+    formatReviewWaits({ ...neonUncapped.reviewWaits, family: neonUncapped.reviewWaits?.crossFamily }),
+    /Gemini self-review refused: uncapped:claude/,
+  );
+});

@@ -527,3 +527,93 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   assert.equal(runnerSpawnRequest({ provider: "gemini", thinkingOptionId: "high" }).config.thinkingOptionId, "high",
     "runnerSpawnRequest forwards req.thinkingOptionId to runnerSpawn");
 });
+
+test("10. Solid756 M2: staged Codex picker clamps unsupported effort when switching models", async (t) => {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor } = await loadDrawerHelpers();
+  const codexLive = [
+    { id: "gpt-6.3-astra", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+    { id: "gpt-6-luna", thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+  ];
+
+  const dir = mkdtempSync(join(tmpdir(), "bug2995-solid756-m2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim756m2;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh756m2;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs756m2.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const stagedCalls = [];
+  const liveCache = new Map([["codex", codexLive]]);
+  globalThis.__stubs756m2 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: codexLive }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Codex", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh756m2 = {
+    providerSwitchOptions: () => [{ provider: "codex", label: "Codex", model: "gpt-6.3-astra", thinkingOptionId: "medium" }],
+    buildProviderModelOptions,
+    configNote: () => "",
+    effectiveStagedSwitch: (s) => s,
+    showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "default", label: "Default" }],
+    nextModeInCycle: () => "default",
+    normalizeProviderId,
+    nextProviderSwitchTarget: () => null,
+    providerModelsCache: liveCache,
+    providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null,
+    resolveSuffixedModelId,
+    setModeHelper: async () => {},
+    setModelHelper: async () => {},
+    setThinkingHelper: async () => {},
+    splitThinkingSuffix,
+    thinkingLevelsFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim756m2 = { useState: (i) => [typeof i === "function" ? i() : i, () => {}], useRef: (v) => ({ current: v }), useEffect: () => {} };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+
+  const agent = { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} };
+  const astraCfg = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  assert.equal(astraCfg.thinkingSelect.props.value, "xhigh");
+  assert.deepEqual(
+    astraCfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+
+  // Switching from Astra (xhigh) to Luna (low/medium only) must clamp staged thinkingOptionId.
+  astraCfg.modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
+  assert.equal(stagedCalls.at(-1).model, "gpt-6-luna");
+  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
+
+  // Even if a stale xhigh arrives on Luna, the picker must clamp display and not offer xhigh.
+  const staleLunaCfg = useAgentConfig({
+    agent,
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+    stagedSwitch: { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "xhigh" },
+    onStageSwitch: (t) => stagedCalls.push(t),
+  });
+  assert.equal(staleLunaCfg.thinkingSelect.props.value, "medium");
+  assert.deepEqual(
+    staleLunaCfg.thinkingSelect.props.children.flat().filter(Boolean).map((o) => o.props.value),
+    ["low", "medium"],
+  );
+});

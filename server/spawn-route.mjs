@@ -705,9 +705,9 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     ladder: rungs,
     routingModes: base.routingModes,
   };
+  if (explicit && reviewFamilyOf(ovProvider, ovModel) !== family) return null;
   const blocker = crossLineBlocker(pre);
   if (blocker) return { refused: blocker };
-  if (explicit && reviewFamilyOf(ovProvider, ovModel) !== family) return null;
   // B3: the family's own provider route (claude -> direct claude, gemini -> antigravity-cli, deepseek -> opencode, codex).
   const provider = crossLineProviderOf(family);
   if (!provider) return null;

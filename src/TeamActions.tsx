@@ -177,7 +177,7 @@ function roleBadges(roleKey: string, roleDef: { name: string; tier: string; prov
   // C fu1 L2: soft-capped + no-row families from the same roles GET as `capped`, so the badge matches the server route.
   const l = roleLandingPick(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane);
   if (l.refused && !l.provider) return { badges: [["via", l.via], ["stakes", stakes]], note: "No enabled provider is available for this role." };
-  const note = l.refused ? "This spawn will be refused under the current routing rules." : (l.allCapped ? allCappedNote() : "");
+  const note = l.allCapped ? allCappedNote() : l.refused ? "This spawn will be refused under the current routing rules." : "";
   return { badges: [["provider/model", `${providerName(l.provider)}/${l.model}`], ["via", l.via], ["stakes", stakes]], note, viaTitle: l.detail };
 }
 
