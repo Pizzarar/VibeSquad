@@ -9,7 +9,7 @@ import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge, matchesChatDecision } from "./attentionItems";
 import { etClock, etDateTime } from "./etTime";
 import { clearDecideTarget, consumeDecideHeadingFocus, forgetRememberedChatAsk, useDecideTarget, useRememberedChatAsks } from "./decideLink";
-import { computeDecideCounts, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "./decideCounts";
+import { computeDecideCounts, decideHeadingLabel, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "./decideCounts";
 import { resetServerChatAsksForTest, setServerChatAsks, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks, type ServerChatAsk } from "./chatAskStore";
 import type { DecideFeatureResult } from "./DecideFeatureWatch";
 import { chatAskMembersForView, formatDecisionAnswerText, InboxChatDecisions, isDecisionAnswerLog, needsYouReason, openNeedsYouRow, RECENT_DONE_VISIBLE, type NeedsYouRow } from "./BoringInbox";
@@ -4765,7 +4765,7 @@ export function BoringDecisionDesk({
       ];
       countLabel = nonOlderHere === grp.items.length && grp.items.length + otherSum === pillCount && otherParts.length > 0
         ? `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total: ${otherParts.join(", ")})`
-        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total in this project, ${pillCount - grp.items.length} listed elsewhere)`;
+        : `${grp.items.length} ${grp.items.length === 1 ? "decision" : "decisions"} here (${pillCount} total in this project, ${pillCount - nonOlderHere} listed elsewhere)`;
     }
     return (
     <div key={grp.squad} className={`boring-decision-squad-group${flashSquadId === grp.squad ? " is-flash" : ""}`} data-testid={`${testId}-${grp.squad}`} data-revealed={flashSquadId === grp.squad || undefined}>
@@ -6600,8 +6600,8 @@ export function BoringDecisionDesk({
                   : decideCounts.unreadableCount > 0
                     ? decideCounts.total === 0
                       ? "Count unavailable"
-                      : `${decideCounts.total}+ asks need you`
-                    : `${decideCounts.total} ${decideCounts.total === 1 ? "ask needs" : "asks need"} you`}
+                      : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal, true)
+                    : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal)}
             </span>
             <div className="boring-one-decide-actions">
               {store.updatedAt && <span className="boring-one-decide-updated" data-testid="one-decide-updated">Updated {etClock(store.updatedAt)}</span>}

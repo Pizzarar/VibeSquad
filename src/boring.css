@@ -3242,8 +3242,9 @@ html[data-vibe="boring"] .boring-decision-pill.on { border-color: var(--accent);
 html[data-vibe="boring"] .boring-decision-pill.is-asleep { border-style: dashed; border-color: var(--border); background: transparent; color: var(--text-3); }
 html[data-vibe="boring"] .boring-decision-pill.is-asleep:hover { border-color: var(--border-strong); background: var(--surface-1); color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-pill.is-asleep.on { border-style: solid; border-color: var(--accent); background: var(--surface-2); color: var(--text-1); }
-html[data-vibe="boring"] .boring-decision-pill-name { white-space: nowrap; }
-html[data-vibe="boring"] .boring-decision-pill-count { font: 600 11px/14px var(--mono); color: var(--text-3); }
+html[data-vibe="boring"] .boring-decision-pill { box-sizing: border-box; max-width: 100%; min-width: 0; }
+html[data-vibe="boring"] .boring-decision-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-pill-count { flex-shrink: 0; font: 600 11px/14px var(--mono); color: var(--text-3); }
 html[data-vibe="boring"] .boring-decision-pill.on .boring-decision-pill-count { color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-pill-staged-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
 

@@ -4169,9 +4169,9 @@ html, body, #root { overflow-x: hidden; }
 :root .pin-profile-chips button:disabled {
   filter: grayscale(1);
   color: var(--muted);
-  border-style: dashed;
   cursor: not-allowed;
 }
+:root .pin-profile-chips.idea-box-chips button:disabled { border-style: dashed; }
 .pin-profile-chips button:disabled small { font-weight: 600; }
 .idea-box-profile-chip {
   background: var(--panel-alt);

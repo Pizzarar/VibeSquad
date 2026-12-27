@@ -26,6 +26,8 @@ export type DecideCountInput = {
 export type DecideCounts = {
   /** Total open asks + waiting proposals in awake projects (deduped, without `older` asks), or null when unknown. */
   total: number | null;
+  /** Waiting proposals counted inside `total` (awake projects). */
+  proposalTotal: number;
   /** Number of chats that could not be read completely. */
   unreadableCount: number;
   /** Per-project count for awake projects (lowercase projectId -> count, includes waiting proposals). */
@@ -212,6 +214,7 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
 
   return {
     total,
+    proposalTotal: awakeProposalCount,
     unreadableCount,
     byProject: input.decisionsKnown ? byProject : new Map(),
     asleepCount,
@@ -237,4 +240,14 @@ export function formatDecideCount(count: number | null, unreadable = 0): string 
 /** Banner copy on the Decide page when one or more chats could not be read completely. */
 export function unreadableChatsCopy(count: number): string {
   return `${count} ${count === 1 ? "chat" : "chats"} could not be read, so there may be more.`;
+}
+
+/** Decide heading: names proposals apart from asks so "2 asks, 1 proposal need you" never reads as "3 asks". */
+export function decideHeadingLabel(total: number, proposals: number, partial = false): string {
+  const plus = partial ? "+" : "";
+  const p = Math.max(0, Math.min(proposals, total));
+  const asks = total - p;
+  if (p === 0) return `${total}${plus} ${total === 1 && !partial ? "ask needs" : "asks need"} you`;
+  if (asks === 0) return `${total}${plus} ${total === 1 && !partial ? "proposal needs" : "proposals need"} you`;
+  return `${total}${plus} items need you (${asks} ${asks === 1 ? "ask" : "asks"}, ${p} ${p === 1 ? "proposal" : "proposals"})`;
 }
