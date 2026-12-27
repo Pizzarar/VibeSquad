@@ -2170,7 +2170,12 @@ export function createRestartRequestLoop({
     if (id === null || !drainGatePending || drainGatePending.id === id) drainGatePending = null;
     try {
       const res = await drain.clear(id);
-      if (probed ? res?.cleared === true : (res?.cleared !== false && res?.ok !== false)) drainHeld = null;
+      const hasDrain = Boolean(res && typeof res === "object" && Object.hasOwn(res, "drain") && (res.drain === null || typeof res.drain === "object"));
+      const resHolder = hasDrain ? res.drain?.request : undefined;
+      const targetId = typeof id === "string" && id.trim() ? id.trim() : null;
+      const resHolderId = typeof resHolder?.id === "string" && resHolder.id.trim() ? resHolder.id.trim() : null;
+      const drainGone = hasDrain && res.ok !== false && (!resHolder || resHolderId !== targetId);
+      if (probed ? (res?.cleared === true || (drainGone && !resHolder)) : ((res?.cleared !== false && res?.ok !== false) || drainGone)) drainHeld = null;
       else log(`restart-request ${id ?? "(earlier process)"}: runner drain clear not confirmed (cleared=${String(res?.cleared)}); will retry`);
     } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
   }
