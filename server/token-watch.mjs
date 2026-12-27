@@ -151,16 +151,13 @@ export function startTokenWatcher({
   const isLiveBuddy = (a) =>
     Boolean(a && !a.archivedAt && a.status !== "closed" && !a.labels?.["vs.restarted-into"] && effectiveAgentRole(a) === "brainstorm");
 
-  async function hasOtherLiveBuddy(agent) {
+  function otherLiveBuddyIn(roster, agent) {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     const topic = String(agent.labels?.topic ?? "").trim().toLowerCase();
     const candidates = new Map(live);
-    if (typeof runner.listAgents === "function") {
-      const roster = await runner.listAgents();
-      for (const item of Array.isArray(roster) ? roster : []) {
-        const a = item?.agent ?? item;
-        if (a?.id) candidates.set(a.id, a);
-      }
+    for (const item of Array.isArray(roster) ? roster : []) {
+      const a = item?.agent ?? item;
+      if (a?.id) candidates.set(a.id, a);
     }
     for (const other of candidates.values()) {
       if (!other?.id || other.id === agent.id || !isLiveBuddy(other)) continue;
@@ -250,31 +247,30 @@ export function startTokenWatcher({
 
     // >= restartTokens (default 250k): automatic restart (never while starting, mid-turn, or queued).
     if (isBusyForRestart(agent) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
-    if (restartRetried.has(agent.id)) {
-      let otherLive = false;
-      try {
-        otherLive = await hasOtherLiveBuddy(agent);
-      } catch (e) {
-        restarted.add(agent.id);
-        console.warn(`[vibesquad] buddy restart failed after retry ${agent.id}: ${e?.message ?? e}`);
-        return;
-      }
-      if (otherLive) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
+    const isRetry = restartRetried.has(agent.id);
+    let roster = null;
+    if (isRetry && typeof runner.listAgents === "function") {
+      try { roster = await runner.listAgents(); } catch { restartWaiting.delete(agent.id); return; }
+      if (goneOrStopped()) return;
     }
     const nowSnap = await readFreshAgent(agent.id);
     if (goneOrStopped()) return;
-    if ((nowSnap && !isLiveBuddy(nowSnap)) || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { liveStop(); return; }
-    if (isAsleep(nowSnap ?? live.get(agent.id) ?? agent)) { restartWaiting.delete(agent.id); return; }
-    if (isBusyForRestart(nowSnap) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
-    const freshUsed = nowSnap ? leadUsedTokens(nowSnap) : 0;
-    if (freshUsed > 0 && freshUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
-    if (restartRetried.has(agent.id) && typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
+    const current = nowSnap ?? live.get(agent.id) ?? agent;
+    if (!isLiveBuddy(current) || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { liveStop(); return; }
+    if (isAsleep(current)) { restartWaiting.delete(agent.id); return; }
+    if (isBusyForRestart(current) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
+    const currentUsed = leadUsedTokens(current);
+    if (currentUsed > 0 && currentUsed < restartTokens) { restartWaiting.delete(agent.id); return; }
+    if (isRetry) {
+      if (typeof runner.fetchAgent === "function" && !nowSnap) { restartWaiting.delete(agent.id); return; }
+      if (otherLiveBuddyIn(roster, current)) { restarted.add(agent.id); restartWaiting.delete(agent.id); return; }
+    }
     restartWaiting.delete(agent.id);
     restarted.add(agent.id);
     let res;
     let err = null;
     try {
-      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: freshUsed > 0 ? freshUsed : used, oldAgent: agent });
+      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: (nowSnap ? currentUsed : 0) > 0 ? currentUsed : used, oldAgent: current });
     } catch (e) {
       err = e;
     }
@@ -288,7 +284,7 @@ export function startTokenWatcher({
     const partial =
       Boolean(res?.newAgentId || res?.agent?.id || res?.spawned === true || res?.retired === true) ||
       Boolean(err?.newAgentId || err?.agent?.id || err?.spawned === true || err?.retired === true) ||
-      !isLiveBuddy(agent) ||
+      !isLiveBuddy(current) ||
       (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)));
     if (partial) {
       console.warn(`[vibesquad] buddy restart partial ${agent.id}: treating as done (${err ? (err?.message ?? err) : (res?.error ?? res?.reason ?? "ok:false")})`);

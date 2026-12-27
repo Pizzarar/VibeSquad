@@ -1924,3 +1924,230 @@ test("r17: restart stage reads runner last and re-checks wake eligibility", asyn
     assert.deepEqual(h.restarts(), [], "lane hold set during normal read must block restart");
   });
 });
+
+test("r18: retry check uses the final snapshot and keeps unknown state eligible", async (t) => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const awaitRef = async (promise, ms = 500) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out waiting for unref timer")), ms); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const makeHarness = ({ initialTokens = 255_000, lane = "vibesquad", fetchImpl, listAgentsImpl, restartImpl, restartRetryMs = 20 } = {}) => {
+    const rootDir = mkTmp("r18-root-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    const listeners = new Set();
+    const calls = [];
+    let currentTokens = initialTokens;
+    let currentLane = lane;
+    let fetchCount = 0;
+    let listCount = 0;
+    const buddy = {
+      id: "rn-buddy-r18",
+      provider: "claude",
+      status: "idle",
+      queued: false,
+      labels: { team: "vibesquad", lane: currentLane, role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: currentTokens },
+    };
+    const otherBuddy = (ln) => ({
+      id: "rn-buddy-r18-other",
+      provider: "claude",
+      status: "idle",
+      queued: false,
+      labels: { team: "vibesquad", lane: ln, role: "brainstorm" },
+      lastUsage: { contextWindowUsedTokens: 10_000 },
+    });
+    const snap = (tok = currentTokens, ln = currentLane) => ({
+      ...buddy,
+      labels: { ...buddy.labels, lane: ln },
+      lastUsage: { contextWindowUsedTokens: tok },
+    });
+    const emit = (tok = currentTokens, { status = "idle", ln = currentLane } = {}) => {
+      currentTokens = tok;
+      currentLane = ln;
+      buddy.status = status;
+      buddy.labels = { ...buddy.labels, lane: ln };
+      buddy.lastUsage = { contextWindowUsedTokens: tok };
+      for (const fn of listeners) fn({ kind: "agent", agent: snap(tok, ln) });
+    };
+    const runner = {
+      subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      listAgents: async () => {
+        listCount += 1;
+        return listAgentsImpl ? listAgentsImpl({ n: listCount, snap, otherBuddy }) : [];
+      },
+      fetchAgent: async (id) => {
+        fetchCount += 1;
+        return fetchImpl ? fetchImpl({ n: fetchCount, id, snap }) : { agent: snap() };
+      },
+      updateAgent: async (_id, patch = {}) => { if (patch.labels) buddy.labels = { ...buddy.labels, ...patch.labels }; },
+      sendAgentPrompt: async () => ({ queued: false }),
+      deleteHeartbeat: async () => {},
+    };
+    const w = startTokenWatcher({
+      runner,
+      rootDir,
+      restartRetryMs,
+      isAsleep: () => false,
+      restartBuddy: async (body) => {
+        calls.push({ kind: "restart", usedTokens: body.usedTokens, lane: body.oldAgent?.labels?.lane });
+        return restartImpl ? restartImpl(body, calls) : { ok: true };
+      },
+    });
+    t.after(() => w.stop());
+    const restarts = () => calls.filter((c) => c.kind === "restart");
+    return { emit, restarts, fetchCount: () => fetchCount, listCount: () => listCount };
+  };
+
+  await t.test("M1: roster fetch rejects at retry, runner recovers, new 255k event -> restarts once more", async () => {
+    const firstList = deferred();
+    let listDown = true;
+    let restartCalls = 0;
+    const h = makeHarness({
+      listAgentsImpl: async () => {
+        if (listDown) {
+          firstList.resolve();
+          throw new Error("runner unavailable");
+        }
+        return [];
+      },
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        return { ok: true };
+      },
+    });
+    h.emit(255_000);
+    await awaitRef(firstList.promise);
+    await tick(60);
+    assert.equal(h.restarts().length, 1, "must not dispatch while roster fetch fails");
+
+    listDown = false;
+    h.emit(255_000);
+    await tick(60);
+    assert.deepEqual(
+      h.restarts().map((r) => [r.kind, r.usedTokens]),
+      [["restart", 255_000], ["restart", 255_000]],
+      "failed roster fetch must leave Buddy eligible for the next 255k event",
+    );
+    assert.equal(h.listCount(), 2);
+  });
+
+  await t.test("M1: final read fails at retry, runner recovers, new 255k event -> restarts once more", async () => {
+    const retryRead = deferred();
+    let fetchDown = false;
+    let restartCalls = 0;
+    const h = makeHarness({
+      fetchImpl: async ({ snap }) => {
+        if (fetchDown) {
+          retryRead.resolve();
+          throw new Error("runner read unavailable");
+        }
+        return { agent: snap(255_000) };
+      },
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) {
+          fetchDown = true;
+          throw new Error("transient spawn failure");
+        }
+        return { ok: true };
+      },
+    });
+    h.emit(255_000);
+    await awaitRef(retryRead.promise);
+    await tick(60);
+    assert.equal(h.restarts().length, 1, "must not dispatch while final read fails on retry");
+
+    fetchDown = false;
+    h.emit(255_000);
+    await tick(60);
+    assert.deepEqual(
+      h.restarts().map((r) => [r.kind, r.usedTokens]),
+      [["restart", 255_000], ["restart", 255_000]],
+      "failed final read on retry must leave Buddy eligible for the next 255k event",
+    );
+  });
+
+  await t.test("M2a: moved to new lane, another Buddy only in old lane -> retry dispatched with new lane in oldAgent", async () => {
+    const retryDone = deferred();
+    let restartCalls = 0;
+    const h = makeHarness({
+      lane: "old-lane",
+      listAgentsImpl: async ({ snap, otherBuddy }) => [snap(255_000, "new-lane"), otherBuddy("old-lane")],
+      fetchImpl: async ({ n, snap }) => ({ agent: snap(255_000, n === 1 ? "old-lane" : "new-lane") }),
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        retryDone.resolve();
+        return { ok: true };
+      },
+    });
+    h.emit(255_000, { ln: "old-lane" });
+    await awaitRef(retryDone.promise).catch(() => {});
+    await tick(60);
+    assert.deepEqual(
+      h.restarts(),
+      [
+        { kind: "restart", usedTokens: 255_000, lane: "old-lane" },
+        { kind: "restart", usedTokens: 255_000, lane: "new-lane" },
+      ],
+      "retry must match other Buddy against final snapshot lane and pass new lane in oldAgent",
+    );
+  });
+
+  await t.test("M2b: moved to new lane, another Buddy only in new lane -> no retry dispatch", async () => {
+    const listHit = deferred();
+    let restartCalls = 0;
+    const h = makeHarness({
+      lane: "old-lane",
+      listAgentsImpl: async ({ snap, otherBuddy }) => {
+        listHit.resolve();
+        return [snap(255_000, "new-lane"), otherBuddy("new-lane")];
+      },
+      fetchImpl: async ({ n, snap }) => ({ agent: snap(255_000, n === 1 ? "old-lane" : "new-lane") }),
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        return { ok: true };
+      },
+    });
+    h.emit(255_000, { ln: "old-lane" });
+    await awaitRef(listHit.promise);
+    await tick(60);
+    assert.equal(h.restarts().length, 1, "must suppress retry when another Buddy exists in the final snapshot's new lane");
+  });
+
+  await t.test("control: not moved, another Buddy in the same lane -> no retry dispatch", async () => {
+    const listHit = deferred();
+    let restartCalls = 0;
+    const h = makeHarness({
+      lane: "vibesquad",
+      listAgentsImpl: async ({ snap, otherBuddy }) => {
+        listHit.resolve();
+        return [snap(255_000, "vibesquad"), otherBuddy("vibesquad")];
+      },
+      fetchImpl: async ({ snap }) => ({ agent: snap(255_000, "vibesquad") }),
+      restartImpl: async () => {
+        restartCalls += 1;
+        if (restartCalls === 1) throw new Error("transient spawn failure");
+        return { ok: true };
+      },
+    });
+    h.emit(255_000, { ln: "vibesquad" });
+    await awaitRef(listHit.promise);
+    await tick(60);
+    assert.equal(h.restarts().length, 1, "must suppress retry when another Buddy exists in the same lane");
+  });
+});
