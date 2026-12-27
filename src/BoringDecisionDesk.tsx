@@ -2070,8 +2070,6 @@ const WAIVER_API = "/__vibesquad/runner/review-waiver";
 
 /** Branch names cannot hold commas or spaces, so either one separates a list. Repeats are dropped. */
 const branchList = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))];
-const sameBranches = (a: readonly string[] = [], b: readonly string[] = []) =>
-  a.length === b.length && a.every(name => b.includes(name));
 
 // Existing action cards are immutable. Owner-authored grants use the same
 // owner-only runner resource as list/revoke, with a frozen review step.
@@ -2113,8 +2111,12 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   const branches = scope === "promise" ? branchList(branchText) : [];
   const valid = lanes.some(l => l.id === lane) && reason.trim() &&
     (scope === "branch" ? branch.trim() : scope === "promise" ? /^proposal:[\w.-]+$/.test(promiseRef.trim()) : true);
-  const existingGrants = review ? grants.filter(g => g.team === review.team && g.lane === review.lane &&
-    g.promiseRef === review.promiseRef && g.branch === review.branch && sameBranches(g.branches, review.branches)) : [];
+  // Same slot the server uses (server/review-waiver.mjs reviewWaiverSlot): team, lane, then promiseRef or branch.
+  // Any grant in that slot blocks a new one, whatever its branch list. Writer-history grants have their own slot.
+  const slotOf = (g: Pick<WaiverTarget, "team" | "lane" | "promiseRef" | "branch">) =>
+    JSON.stringify([g.team, g.lane, g.promiseRef ?? g.branch ?? null]);
+  const existingGrants = review ? grants.filter(g => (g as { kind?: string }).kind !== "writer-history" &&
+    slotOf(g) === slotOf(review)) : [];
   const grant = () => runExclusive(lock, async () => {
     if (!review || existingGrants.length || disabled) return;
     setBusy(true);
@@ -2166,7 +2168,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
                 onChange={e => setPromiseRef(e.target.value)} /></label>
             : null}
           {scope === "promise" && <label>Only these branches (optional)<input placeholder="branch-a, branch-b" value={branchText}
-            onChange={e => setBranchText(e.target.value)} /></label>}
+            onChange={e => setBranchText(e.target.value)} /><span>Leave blank to cover all matching work for this promise in this lane.</span></label>}
           {scope !== "branch" && <span>{waiverScope({ team, lane: lane || "selected lane", reason, scope,
             promiseRef: scope === "promise" ? promiseRef.trim() || "proposal:id" : undefined,
             ...(branches.length && { branches }) }, views)}</span>}
@@ -2378,7 +2380,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
           <div className="boring-decision-choices">
             {receipt ? <button type="button" className="boring-decision-dismiss" onClick={() => {
               setStatus("");
-              refocusAfterClose([() => visibleEl('[role="tab"][aria-selected="true"]')]);
+              refocusAfterClose([() => visibleEl('[role="tab"][aria-selected="true"]')], 10);
             }}>Close</button> : <button type="button" className="boring-decision-choice" disabled={loading || Boolean(confirmId)} onClick={() => {
               setStatus("");
               refresh((value) => value + 1);
@@ -2408,7 +2410,7 @@ type FocusCandidate = HTMLElement | null | undefined | (() => HTMLElement | null
  * Minor 2: a Close removed the focused control. Once the DOM settles, focus the first candidate still on the page, so
  * focus never falls to the page body; nothing moves if focus already went somewhere else.
  */
-export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
+export function refocusAfterClose(candidates: readonly FocusCandidate[], retries = 0): void {
   if (typeof document === "undefined") return;
   setTimeout(() => {
     const active = document.activeElement;
@@ -2417,7 +2419,9 @@ export function refocusAfterClose(candidates: readonly FocusCandidate[]): void {
       const el = typeof c === "function" ? c() : c;
       if (el && el.isConnected) { el.focus({ preventScroll: true }); if (document.activeElement === el) return; }
     }
-  }, 0);
+    // The target may not be rendered yet (the phone tab changes after Close): try again a few times.
+    if (retries > 0) refocusAfterClose(candidates, retries - 1);
+  }, retries > 0 ? 50 : 0);
 }
 const visibleEl = (selector: string): HTMLElement | null => {
   const el = document.querySelector<HTMLElement>(selector);

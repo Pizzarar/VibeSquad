@@ -1064,12 +1064,12 @@ test("a promise waiver can be limited to listed branches (idea-2829)", async (t)
   const preview = walk(render(), n => !!n.props?.preview)[0];
   assert.match(JSON.stringify(preview.type(preview.props)), /Promise · proposal:oak · only branches a, b, feature\/c/);
 
-  // The same list in another order is the same grant; the open promise grant and a shorter list are not.
+  // The server keys a promise waiver on its promiseRef alone, so any grant on it, open or listed, in any order, blocks Confirm.
   const active = { team: "alpha", lane: "desk", scope: "promise", promiseRef: "proposal:oak" };
-  grants.push(active, { ...active, branches: ["a", "b"] });
-  assert.equal(button("Confirm waiver").disabled, false);
-  grants.push({ ...active, branches: ["feature/c", "b", "a"] });
-  assert.equal(button("Confirm waiver").disabled, true);
+  grants.push({ ...active, promiseRef: "proposal:other" });
+  assert.equal(button("Confirm waiver").disabled, false, "a different promise has its own slot");
+  grants.push({ ...active, branches: ["a", "b"] });
+  assert.equal(button("Confirm waiver").disabled, true, "a shorter listed grant occupies the slot");
   grants.length = 0;
   await button("Confirm waiver").onClick();
   assert.deepEqual(posts[0].branches, ["a", "b", "feature/c"]);
@@ -1089,6 +1089,40 @@ test("a promise waiver can be limited to listed branches (idea-2829)", async (t)
   button("New waiver").onClick();
   change("Scope", "promise");
   assert.equal(fields(listed)[0].props.children[1].props.value, "");
+});
+
+test("Confirm stays disabled while the server slot is occupied (open to listed, listed to open, duplicate branch)", () => {
+  hs.slots = [];
+  const views = [{ team: { id: "alpha", name: "Alpha", lanes: [{ id: "desk" }] } }];
+  const grants = [];
+  const render = () => { hs.i = 0; return NewWaiver({ views, grants, onGranted() {}, disabled: false }); };
+  const button = name => walk(render(), n => n.type === "button" && n.props.children === name)[0].props;
+  const change = (name, value) => walk(render(), n => n.type === "label" && n.props.children[0] === name)[0].props.children[1].props.onChange({ target: { value } });
+  const start = (scope, extra) => {
+    button("New waiver").onClick();
+    change("Team", "alpha"); change("Lane", "desk"); change("Scope", scope);
+    change("Reason (required)", "capped");
+    for (const [k, v] of Object.entries(extra)) change(k, v);
+    button("Review waiver").onClick();
+  };
+  const base = { team: "alpha", lane: "desk" };
+  // 1. duplicate branch waiver
+  start("branch", { "Branch name": "feat/x" });
+  assert.equal(button("Confirm waiver").disabled, false);
+  grants.push({ ...base, scope: "branch", branch: "feat/x", status: "pending" });
+  assert.equal(button("Confirm waiver").disabled, true);
+  button("Cancel").onClick();
+  // 2. open grant, new listed promise waiver
+  grants.length = 0;
+  grants.push({ ...base, scope: "promise", promiseRef: "proposal:oak" });
+  start("promise", { "Promise reference": "proposal:oak", "Only these branches (optional)": "a, b" });
+  assert.equal(button("Confirm waiver").disabled, true);
+  button("Cancel").onClick();
+  // 3. listed grant, new open promise waiver
+  grants.length = 0;
+  grants.push({ ...base, scope: "promise", promiseRef: "proposal:oak", branches: ["a"], status: "reserved", usesLeft: 0 });
+  start("promise", { "Promise reference": "proposal:oak" });
+  assert.equal(button("Confirm waiver").disabled, true);
 });
 
 test("listed promises keep their branches and remaining uses with Eastern expiry", () => {

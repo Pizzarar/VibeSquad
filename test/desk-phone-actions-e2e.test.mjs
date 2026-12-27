@@ -403,6 +403,8 @@ test("phone confirms the last revoke, then Close hides the waiver panel and waiv
         await panel.getByRole("button", { name: "Close", exact: true }).click();
         await panel.waitFor({ state: "detached" });
         await tab.waitFor({ state: "detached" });
+        // Close removed the focused button: focus lands on the selected phone tab, not BODY.
+        await page.waitForFunction(() => document.activeElement?.matches('[role="tab"][aria-selected="true"]'));
       } else {
         await panel.locator("summary").filter({ hasText: /Standing waivers · 0 active/ }).waitFor();
         assert.equal(await panel.locator(".boring-waiver-grants li").count(), 0);
