@@ -12,6 +12,7 @@ import {
   EXIT_GUI_NO_SESSION,
   EXIT_GUI_NOT_APPROVED,
   GUI_START_DATE_PS,
+  GUI_WRAPPER_PATH,
   buildGuiSpec,
   encodedPs,
   guiScripts,
@@ -150,6 +151,19 @@ describe("remote --gui helpers", () => {
     const s = buildGuiSpec({ argv: ["game.exe", "--level", "one two"], timeoutSec: 30, screenshotSec: 10 });
     assert.deepEqual(Object.keys(s).sort(), ["args", "exe", "screenshotSec", "timeoutSec"]);
     assert.equal(s.args, '--level "one two"');
+  });
+
+  test("idea-4050: gui-wrapper reads spec.json explicitly as UTF-8 for non-ASCII args (PS 5.1 & 7, with or without BOM)", () => {
+    const s = buildGuiSpec({ argv: ["notepad.exe", "café.txt"], timeoutSec: 30, screenshotSec: 0 });
+    const specJson = JSON.stringify(s);
+    assert.equal(JSON.parse(specJson).args, "café.txt");
+    const wrapper = readFileSync(GUI_WRAPPER_PATH, "utf8");
+    const specLine = /\$specJson\s*=\s*\[System\.IO\.File\]::ReadAllText\(\(Join-Path \$dir 'spec\.json'\),\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)\)\.TrimStart\(\[char\]0xFEFF\)/.exec(wrapper);
+    assert.ok(specLine, "wrapper must read spec.json with explicit UTF-8 encoding and strip any BOM");
+    assert.match(wrapper, /\$spec\s*=\s*\$specJson\s*\|\s*ConvertFrom-Json/);
+    assert.doesNotMatch(wrapper, /Get-Content[^\r\n]*spec\.json/);
+    assert.match(wrapper, /FilePath\s*=\s*\[string\]\$spec\.exe/);
+    assert.match(wrapper, /if\s*\(\[string\]\$spec\.args\)\s*\{\s*\$sp\.ArgumentList\s*=\s*\[string\]\$spec\.args\s*\}/);
   });
 
   test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
