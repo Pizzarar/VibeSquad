@@ -184,3 +184,15 @@ test('failover: a capped OpenCode Go routes Work Order - DSP to Implement - Sonn
   assert.equal(resolveProfileWithFailover('Work Order - DSP', profiles, [quotaOk]).failedOver, false); // uncapped: stays
   assert.equal(resolveProfileWithFailover('Implement - Sonnet', profiles, [capped]).failedOver, false); // other providers unaffected
 });
+
+test('idea-4073: permanent TLS errors are excluded from UPSTREAM_FAILURE_RE, unknown cause is not', () => {
+  for (const m of ['TLS handshake: unknown CA', 'TLS handshake: unknown\tCA', 'googleapis EOF TLS handshake: certificate verify failed', 'EOF: TLS handshake: cert verify failed', 'ECONNRESET TLS handshake wrong version number', 'no such host x509: certificate signed by unknown authority']) {
+    assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
+  }
+  for (const m of ['TLS handshake: unknown cause', 'TLS handshake timeout']) assert.match(m, UPSTREAM_FAILURE_RE, m);
+});
+
+test('idea-4073 M1/M2: cert trust errors never count as upstream, even behind HTTP 5xx', () => {
+  for (const m of ["HTTP 502: upstream TLS handshake: cert verify failed","TLS handshake: unable to verify the first certificate","HTTP 502: TLS handshake: unable to verify the first certificate","HTTP 502: DEPTH_ZERO_SELF_SIGNED_CERT","TLS handshake: self-signed certificate in certificate chain","HTTP 503: ERR_TLS_CERT_ALTNAME_INVALID","HTTP 502: TLS handshake: certificate verification failed","HTTP 502: TLS handshake: certificate is not trusted","x509: certificate signed by unknown authority"]) assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
+  for (const m of ['HTTP 502', 'HTTP 502: upstream connect error', 'TLS handshake timeout', 'HTTP 503 certificate has expired', 'x509: certificate has expired']) assert.match(m, UPSTREAM_FAILURE_RE, m);
+});
