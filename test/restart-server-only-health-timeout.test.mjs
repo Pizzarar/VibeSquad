@@ -1646,7 +1646,7 @@ test("idea-4011 (c): helper emits lock-wait on contended sync.lock and CLI exten
 });
 
 test("idea-4011 M1: coordinator records pending launch without claiming ok:true and keeps watching for helper result", async () => {
-  const { runVsAsync, RESTART_PENDING_EXIT_CODE, formatRequestStatus } = await import("../server/restart-request.mjs");
+  const { runVsAsync, RESTART_PENDING_EXIT_CODE, formatRequestStatus, requestHoldsDrain, FIRING_DRAIN_MAX_MS } = await import("../server/restart-request.mjs");
   const pendingRes = await runVsAsync(["restart"], {
     exec: async () => ({ ok: false, code: RESTART_PENDING_EXIT_CODE, out: "vs restart: still pending: rr-m1, check vs restart status\n", err: "" }),
   });
@@ -1691,6 +1691,12 @@ test("idea-4011 M1: coordinator records pending launch without claiming ok:true 
   const status = formatRequestStatus(cur, w.nowMs);
   assert.match(status, /launch pending: waiting for helper result/);
   assert.doesNotMatch(status, /vs restart launched/);
+  // idea-4011 r2 M2: pending launch keeps a non-server-only drain held until helper result lands (bounded by FIRING_DRAIN_MAX_MS).
+  const fullPending = { ...cur, mode: "full" };
+  assert.equal(requestHoldsDrain(fullPending, w.nowMs), true, "pending launch must keep drain held");
+  assert.equal(requestHoldsDrain(fullPending, Date.parse(fullPending.firedAt) + FIRING_DRAIN_MAX_MS), false, "pending launch drain still bounded by FIRING_DRAIN_MAX_MS");
+  assert.equal(requestHoldsDrain({ ...fullPending, launch: { ok: true, at: fullPending.launch.at } }, w.nowMs), false, "confirmed launch releases request drain");
+  assert.equal(requestHoldsDrain({ ...fullPending, launch: { ok: false, at: fullPending.launch.at, error: "boom" } }, w.nowMs), false, "failed launch releases request drain");
   // Request remains firing until helper result lands, then transitions to done.
   w.nowMs += 5000;
   await loop.tick();
@@ -1701,7 +1707,15 @@ test("idea-4011 M1: coordinator records pending launch without claiming ok:true 
   );
   w.nowMs += 5000;
   await loop.tick();
-  assert.equal(readRestartRequest(w.home).state, "done");
+  const doneReq = readRestartRequest(w.home);
+  assert.equal(doneReq.state, "done");
+  assert.equal(requestHoldsDrain({ ...doneReq, mode: "full" }, w.nowMs), false, "done request releases drain");
+  const doneStatus = formatRequestStatus(doneReq, w.nowMs);
+  assert.doesNotMatch(doneStatus, /launch pending: waiting for helper result/);
+  assert.match(doneStatus, /launch confirmed by helper result/);
+  const abortedStatus = formatRequestStatus({ ...cur, state: "aborted", abortedAt: new Date(w.nowMs).toISOString(), abortReason: "timed out" }, w.nowMs);
+  assert.doesNotMatch(abortedStatus, /launch pending: waiting for helper result/);
+  assert.match(abortedStatus, /launch did not confirm before abort/);
 });
 
 test("idea-4011 M2: lock-wait marker fires from actual withFileLock contention (not pre-check)", async () => {

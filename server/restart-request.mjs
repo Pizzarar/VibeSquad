@@ -163,7 +163,7 @@ export function requestHoldsDrain(req, now = Date.now()) {
   if (req.state === "queued" || req.state === "chained") return false; // idea-674: nothing is held (no drain, no asks) before the window opens
   if (req.mode === "server-only") return false; // Calm Restarts U3: zero-drain server-only fast path never holds runner drain
   if (req.state !== "firing") return true;
-  if (req.launch) return false;
+  if (req.launch && !req.launch.pending) return false;
   const fired = Date.parse(req.firedAt ?? "");
   return Number.isFinite(fired) && now - fired < FIRING_DRAIN_MAX_MS;
 }
@@ -1539,7 +1539,12 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
   else if ((needsBuild(req.needs) || req.autoBuild) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs before drain/classification");
-  if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.pending ? " (launch pending: waiting for helper result)" : req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
+  const launchNote = !req.launch ? ""
+    : req.launch.pending
+      ? (req.state === "done" ? " (launch confirmed by helper result)" : TERMINAL.has(req.state) ? " (launch did not confirm before abort)" : " (launch pending: waiting for helper result)")
+      : req.launch.ok ? " (vs restart launched)"
+      : ` (launch failed: ${req.launch.error})`;
+  if (req.firedAt) lines.push(`  fired ${req.firedAt}${launchNote}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : req.launch?.pending ? "  vs restart progress: launch pending (pre-stop guard outcome not logged yet)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}${req.result.mode ? ` (mode ${req.result.mode})` : ""}`);
   if (req.wake) {
