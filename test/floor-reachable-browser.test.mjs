@@ -583,10 +583,133 @@ test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60
         if (isPhone) {
           const sw = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
           assert.ok(sw <= 1, `390x844 ${theme}: horizontal overflow ${sw}px`);
+          const expandBtn = page.getByTestId("floor-moving-more");
+          if (await expandBtn.isVisible().catch(() => false)) {
+            await expandBtn.click();
+            await page.waitForTimeout(150);
+          }
+          const clamp = await page.evaluate(() => {
+            const el = document.querySelector('[data-testid="floor-st-doing"]');
+            return el ? getComputedStyle(el).webkitLineClamp : null;
+          });
+          assert.equal(clamp, "2", `390x844 ${theme}: doing sentence should allow 2 lines like desktop`);
         }
         await context.close();
       }
     }
+  });
+});
+
+test("Floor M1: more-below cue updates when cards grow via live roster update without count change", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeReachFixtures(3, 15, 22);
+    // Start with no doing text and no lastMessage so all 3 cards fit cleanly at 1244x930.
+    const initialAgents = fx.agents.map((a) => {
+      if (a.labels?.role !== "worker") return a;
+      const { doing: _d, ...restLabels } = a.labels;
+      const { lastMessage: _m, ...restAgent } = a;
+      return { ...restAgent, labels: restLabels };
+    });
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1244, height: 930 }, colorScheme: "dark" },
+      initScript: makeInitScript(initialAgents, "dark"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(200);
+
+    const before = await page.evaluate(() => {
+      const box = document.querySelector(".floor-stations-box");
+      return {
+        scrollH: box?.scrollHeight ?? 0,
+        clientH: box?.clientHeight ?? 0,
+        hasCue: Boolean(document.querySelector('[data-testid="floor-moving-more-below"]')),
+      };
+    });
+    assert.equal(before.hasCue, false, `expected no cue initially when 3 bare cards fit (${JSON.stringify(before)})`);
+
+    // Push live roster update with the SAME 3 cards, now carrying long doing sentences that force overflow.
+    const grownAgents = fx.agents.map((a) => (
+      a.labels?.role === "worker"
+        ? {
+            ...a,
+            labels: {
+              ...a.labels,
+              doing: "Checking the gate scroll layout across every desktop window size and both themes so nothing gets clipped off screen.",
+            },
+          }
+        : a
+    ));
+    await page.evaluate((agents) => {
+      for (const es of window.__floorEventSources ?? []) {
+        es.onmessage?.({ data: JSON.stringify({ kind: "roster", agents }) });
+      }
+    }, grownAgents);
+    await page.waitForTimeout(300);
+
+    const after = await page.evaluate(() => {
+      const box = document.querySelector(".floor-stations-box");
+      const cue = document.querySelector('[data-testid="floor-moving-more-below"]');
+      return {
+        scrollH: box?.scrollHeight ?? 0,
+        clientH: box?.clientHeight ?? 0,
+        cueText: cue?.textContent?.trim() ?? null,
+      };
+    });
+    assert.ok(after.scrollH > after.clientH + 2, `expected moving box to overflow after growing (${JSON.stringify(after)})`);
+    assert.ok(after.cueText && /\d+ more below/.test(after.cueText), `M1: expected more-below cue after cards grew without count change (${JSON.stringify(after)})`);
+    await context.close();
+  });
+});
+
+test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollport and scrolls Floor body", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
+    const fx = makeReachFixtures(3, 15, 22);
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1244, height: 450 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, "dark"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(250);
+    await maybeShot(page, "1244x450-dark.png");
+
+    const metrics = await page.evaluate(() => {
+      const info = (boxSel, itemSel) => {
+        const box = document.querySelector(boxSel);
+        const item = box?.querySelector(itemSel);
+        const bcs = box ? getComputedStyle(box) : null;
+        const padV = bcs ? (parseFloat(bcs.paddingTop) || 0) + (parseFloat(bcs.paddingBottom) || 0) : 0;
+        return {
+          clientH: box ? Math.round(box.clientHeight) : 0,
+          innerH: box ? Math.round(box.clientHeight - padV) : 0,
+          firstItemH: item ? Math.round(item.getBoundingClientRect().height) : 0,
+        };
+      };
+      const body = document.querySelector(".floor-body");
+      return {
+        bodyOverflowY: body ? getComputedStyle(body).overflowY : "",
+        bodyScrollH: body ? Math.round(body.scrollHeight) : 0,
+        bodyClientH: body ? Math.round(body.clientHeight) : 0,
+        moving: info(".floor-stations-box", ".floor-station"),
+        next: info(".floor-next-box", ".floor-next-item"),
+        done: info(".floor-done-box", ".floor-fin-item"),
+      };
+    });
+
+    assert.ok(metrics.moving.innerH >= metrics.moving.firstItemH - 1, `M2: moving scrollport must fit 1 whole card (${JSON.stringify(metrics)})`);
+    assert.ok(metrics.next.innerH >= metrics.next.firstItemH - 1, `M2: next scrollport must fit 1 whole card (${JSON.stringify(metrics)})`);
+    assert.ok(metrics.done.innerH >= metrics.done.firstItemH - 1, `M2: done scrollport must fit 1 whole card (${JSON.stringify(metrics)})`);
+    assert.ok(
+      metrics.bodyOverflowY === "auto" || metrics.bodyOverflowY === "scroll",
+      `M2: .floor-body must scroll vertically when window is short (${JSON.stringify(metrics)})`,
+    );
+    assert.ok(metrics.bodyScrollH > metrics.bodyClientH + 1, `M2: .floor-body must overflow so all lists remain reachable (${JSON.stringify(metrics)})`);
+    await context.close();
   });
 });
 

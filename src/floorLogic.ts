@@ -1465,14 +1465,16 @@ function lastMeaningfulLineForRow(
 
 const DOING_MAX_CHARS = 240;
 const VERDICT_LINE_RE = /^(?:verdict\s*[:=-]?\s*)?(?:pass|fail|blocked|lgtm|approved|rejected)\b(?:\s+\d+\/\d+(?:\/\d+)?|\s*[:—–-]|$)/i;
+const SHORT_VERDICT_LINE_RE = /^(?:verdict\s*[:=-]?\s*)?(?:pass|fail|blocked|lgtm|approved|rejected)(?:\s+(?:[chml]|\d+\/\d+(?:\/\d+)?|[0-9a-f]{7,40}))+[.!?]*$/i;
 const BARE_STATUS_WORD_RE = /^(?:ok|done|hold|park|idle|running|error|attention|finished|permission|failed|todo|queued|notstarted|neverstarted|donenocode)$/i;
+const DOING_HTML_TAG_RE = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g;
 const DOING_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const DOING_RECORD_ID_RE = /\b(?:prop|idea|work|rn|pv)[-_][0-9a-z]*\d[0-9a-z]*(?:\s+rev\s?\d+)?\b/gi;
 const DOING_HEX_HASH_RE = /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/gi;
 const DOING_WIN_PATH_RE = /\b[A-Za-z]:\\[A-Za-z0-9._\\-]+/g;
 const DOING_ABS_PATH_RE = /(?:^|[\s(`"'])\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._-]+/g;
-const DOING_HOME_REL_PATH_RE = /(?:~|\.\.?)\/[A-Za-z0-9._\-/]+(?::\d+(?:-\d+)?)?/g;
-const DOING_REPO_PATH_RE = /\b(?:(?:src|server|test|tests|docs|cli|scripts|runner|dist|app|web|lib|pkg|packages)\/[A-Za-z0-9._\-/]+(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?)\b/g;
+const DOING_HOME_REL_PATH_RE = /(?:~|\.\.?)[\\/][A-Za-z0-9._\-\\/]+(?::\d+(?:-\d+)?)?/g;
+const DOING_REPO_PATH_RE = /\b(?:(?:src|server|test|tests|docs|cli|scripts|runner|dist|app|web|lib|pkg|packages)[\\/][A-Za-z0-9._\-\\/]+(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+[\\/])+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:-\d+)?)?|(?:[A-Za-z0-9._-]+[\\/]){2,}[A-Za-z0-9._-]+(?::\d+(?:-\d+)?)?)\b/g;
 
 function normalizeTitleCompare(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -1493,7 +1495,7 @@ function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): stri
       .replace(/^(?:#+\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "")
       .trim();
     if (!unprefixed || /^[-=_*]{3,}$/.test(unprefixed)) continue;
-    if (VERDICT_LINE_RE.test(unprefixed)) continue;
+    if (VERDICT_LINE_RE.test(unprefixed) || SHORT_VERDICT_LINE_RE.test(unprefixed)) continue;
     keptLines.push(unprefixed);
   }
   if (!keptLines.length) return null;
@@ -1502,6 +1504,7 @@ function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): stri
   let text = safe
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/`([^`]*)`/g, "$1")
+    .replace(DOING_HTML_TAG_RE, "")
     .replace(/(\*\*|__|~~)([\s\S]+?)\1/g, "$2")
     .replace(/\*([^*]+)\*/g, "$1");
   text = text.replace(/\b(?:PASS|FAIL)\s+\d+\/\d+(?:\/\d+)?\b/gi, " ");
@@ -1522,7 +1525,7 @@ function cleanDoingText(raw: unknown, avoidTitles: readonly string[] = []): stri
     .replace(/^[\s:;,\-–—·/]+|[\s:;,\-–—·/]+$/g, "")
     .trim();
   if (!text) return null;
-  if (VERDICT_LINE_RE.test(text)) return null;
+  if (VERDICT_LINE_RE.test(text) || SHORT_VERDICT_LINE_RE.test(text)) return null;
   if (BARE_STATUS_WORD_RE.test(text)) return null;
   if (isRawMachineLine(text)) return null;
   if (isRawIdText(text)) return null;
@@ -1557,14 +1560,16 @@ function doingForMovingRow(
   lastLine: string | null,
   avoidTitles: readonly string[],
 ): string | null {
-  const runningWithDoing = rowAgents
+  const newestRunning = rowAgents
     .filter(m => m.agent.status === "running")
     .map((m, idx) => ({ m, idx, ts: workerRecencyMs(m) }))
-    .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
-  for (const { m } of runningWithDoing) {
-    const labels = (m.agent.labels ?? {}) as Record<string, unknown>;
-    const cleaned = cleanDoingText(labels.doing, avoidTitles);
-    if (cleaned) return cleaned;
+    .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx))[0]?.m;
+  if (newestRunning) {
+    const labels = (newestRunning.agent.labels ?? {}) as Record<string, unknown>;
+    const ownDoing = cleanDoingText(labels.doing, avoidTitles);
+    if (ownDoing) return ownDoing;
+    const ownLast = cleanDoingText(newestRunning.agent.lastMessage, avoidTitles);
+    if (ownLast) return ownLast;
   }
   return cleanDoingText(lastLine, avoidTitles);
 }
@@ -3180,6 +3185,73 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           const insp = inspectors[m.key];
           if (insp) insp.title = m.title;
         }
+      }
+    }
+    // Second pass: if two distinct cards still collide (e.g. solid-w41-* vs solid-w42-*),
+    // append only the differing raw unit tokens (week/unit number, etc.) to those cards.
+    const stillBuckets = new Map<string, FloorMovingCard[]>();
+    for (const m of moving) {
+      const k = low(m.title);
+      if (!k) continue;
+      const bucket = stillBuckets.get(k);
+      if (bucket) bucket.push(m);
+      else stillBuckets.set(k, [m]);
+    }
+    for (const bucket of stillBuckets.values()) {
+      if (bucket.length < 2) continue;
+      const tokenLists = bucket.map(m => {
+        const stripped = clean(movingUnitIdByKey.get(m.key) ?? "").replace(/^(?:unit:|work:|next:[^:]*:|wt:[^/]+\/)/i, "");
+        return stripped.split(/[-_]+/).filter(Boolean);
+      });
+      const common = new Map<string, number>();
+      tokenLists[0].forEach(t => {
+        const k = low(t);
+        common.set(k, (common.get(k) ?? 0) + 1);
+      });
+      for (let i = 1; i < tokenLists.length; i++) {
+        const counts = new Map<string, number>();
+        for (const t of tokenLists[i]) {
+          const k = low(t);
+          counts.set(k, (counts.get(k) ?? 0) + 1);
+        }
+        for (const [k, c] of [...common.entries()]) {
+          const other = counts.get(k) ?? 0;
+          if (other === 0) common.delete(k);
+          else if (other < c) common.set(k, other);
+        }
+      }
+      const nextSeen = new Map<string, FloorMovingCard[]>();
+      for (let i = 0; i < bucket.length; i++) {
+        const m = bucket[i];
+        const rem = new Map(common);
+        const diff: string[] = [];
+        for (const t of tokenLists[i]) {
+          const k = low(t);
+          const c = rem.get(k) ?? 0;
+          if (c > 0) {
+            if (c === 1) rem.delete(k);
+            else rem.set(k, c - 1);
+          } else {
+            diff.push(/^[wr]\d+$/i.test(t) ? t.toUpperCase() : t);
+          }
+        }
+        if (diff.length > 0) {
+          m.title = `${m.title} · ${sentenceCase(diff.join(" "))}`;
+          const insp = inspectors[m.key];
+          if (insp) insp.title = m.title;
+        }
+        const nk = low(m.title);
+        const nb = nextSeen.get(nk);
+        if (nb) nb.push(m);
+        else nextSeen.set(nk, [m]);
+      }
+      for (const nb of nextSeen.values()) {
+        if (nb.length < 2) continue;
+        nb.forEach((m, idx) => {
+          m.title = `${m.title} · #${idx + 1}`;
+          const insp = inspectors[m.key];
+          if (insp) insp.title = m.title;
+        });
       }
     }
   }

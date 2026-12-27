@@ -503,6 +503,7 @@ export function FloorView({
   const doneScrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollHidden, setScrollHidden] = useState({ moving: 0, next: 0, done: 0 });
   const [rightSplit, setRightSplit] = useState<{ nextH: number | null; doneH: number | null }>({ nextH: null, doneH: null });
+  const [workMinH, setWorkMinH] = useState<number | null>(null);
   const workScrollRef = useRef<HTMLDivElement | null>(null);
   const belowNextRef = useRef<HTMLElement | null>(null);
   const belowDoneRef = useRef<HTMLElement | null>(null);
@@ -947,17 +948,10 @@ export function FloorView({
 
   const shareRightCol = !isStackedWork && !model.isQuiet && !oneMovingFillLeft && model.nextUp.length > 0 && model.finished.length > 0;
 
-  useLayoutEffect(() => {
-    if (!shareRightCol || rightColSize.h <= 0) {
+  const updateLayout = useCallback(() => {
+    if (isStackedWork) {
       setRightSplit(prev => (prev.nextH === null && prev.doneH === null ? prev : { nextH: null, doneH: null }));
-      updateScrollCues();
-      return;
-    }
-    const nextSec = belowNextRef.current;
-    const doneSec = belowDoneRef.current;
-    const nextBox = nextScrollRef.current;
-    const doneBox = doneScrollRef.current;
-    if (!nextSec || !doneSec || !nextBox || !doneBox) {
+      setWorkMinH(prev => (prev === null ? prev : null));
       updateScrollCues();
       return;
     }
@@ -967,7 +961,8 @@ export function FloorView({
       const scs = getComputedStyle(sec);
       const secGap = parseFloat(scs.rowGap || scs.gap || "0") || 0;
       const bcs = getComputedStyle(box);
-      const borderV = (parseFloat(bcs.borderTopWidth) || 0) + (parseFloat(bcs.borderBottomWidth) || 0);
+      const borderTop = parseFloat(bcs.borderTopWidth) || 0;
+      const borderV = borderTop * 2;
       const cue = sec.querySelector<HTMLElement>(".floor-scroll-more-cue");
       const cueH = cue ? cue.getBoundingClientRect().height : 0;
       return {
@@ -978,7 +973,12 @@ export function FloorView({
         nat: Math.ceil(headH + secGap + box.scrollHeight + borderV),
       };
     };
-    const twoRowsOf = (box: HTMLElement, itemSel: string, info: { headH: number; secGap: number; borderV: number; cueH: number }) => {
+    const rowsOf = (
+      box: HTMLElement,
+      itemSel: string,
+      info: { headH: number; secGap: number; borderV: number; cueH: number },
+      maxRows: number,
+    ) => {
       const bcs = getComputedStyle(box);
       const padTop = parseFloat(bcs.paddingTop) || 0;
       const padBot = parseFloat(bcs.paddingBottom) || 0;
@@ -992,52 +992,132 @@ export function FloorView({
         if (r.height <= 0) continue;
         const t = Math.round(r.top);
         if (rowTops.length === 0 || Math.abs(t - rowTops[rowTops.length - 1]) > 4) {
-          if (rowTops.length === 2) break;
+          if (rowTops.length === maxRows) break;
           rowTops.push(t);
         }
         if (r.bottom > lastBottom) lastBottom = r.bottom;
       }
-      const cueReserve = info.cueH > 0 ? info.cueH : 24;
+      const needsCue = items.length > maxRows;
+      const cueReserve = needsCue ? (info.cueH > 0 ? info.cueH : 24) : 0;
       return Math.ceil(info.headH + info.secGap + info.borderV + padTop + (lastBottom - firstTop) + padBot + cueReserve);
     };
 
-    const avail = Math.max(0, Math.floor(rightColSize.h - colGap));
-    const n = naturalOf(nextSec, nextBox);
-    const d = naturalOf(doneSec, doneBox);
+    const movingBox = movingScrollRef.current;
+    const movingSec = movingBox?.closest<HTMLElement>(".floor-moving") ?? null;
+    const nextSec = belowNextRef.current;
+    const doneSec = belowDoneRef.current;
+    const nextBox = nextScrollRef.current;
+    const doneBox = doneScrollRef.current;
+
+    const mInfo = movingSec && movingBox ? naturalOf(movingSec, movingBox) : null;
+    const nInfo = nextSec && nextBox ? naturalOf(nextSec, nextBox) : null;
+    const dInfo = doneSec && doneBox ? naturalOf(doneSec, doneBox) : null;
+
+    const mOne = mInfo && movingBox ? Math.min(mInfo.nat, rowsOf(movingBox, ".floor-station", mInfo, 1)) : 0;
+    const nOne = nInfo && nextBox ? Math.min(nInfo.nat, rowsOf(nextBox, ".floor-next-item", nInfo, 1)) : 0;
+    const dOne = dInfo && doneBox ? Math.min(dInfo.nat, rowsOf(doneBox, ".floor-fin-item", dInfo, 1)) : 0;
+
+    const unblockH = showUnblock && unblockSecSize.h > 0 ? Math.ceil(unblockSecSize.h) + colGap : 0;
+    const leftMinH = unblockH + mOne + (oneMovingFillLeft && nOne > 0 ? colGap + nOne : 0);
+    const rightMinH = shareRightCol
+      ? (nOne + colGap + dOne)
+      : (!oneMovingFillLeft && nOne > 0 ? Math.max(nOne, dOne) : dOne);
+    const nextWorkMinH = Math.max(leftMinH, rightMinH);
+    setWorkMinH(prev => {
+      const v = nextWorkMinH > 0 ? nextWorkMinH : null;
+      return prev === v ? prev : v;
+    });
+
+    if (!shareRightCol || rightColSize.h <= 0 || !nInfo || !dInfo || !nextBox || !doneBox) {
+      setRightSplit(prev => (prev.nextH === null && prev.doneH === null ? prev : { nextH: null, doneH: null }));
+      updateScrollCues();
+      return;
+    }
+
+    const avail = Math.max(0, Math.floor(Math.max(rightColSize.h, rightMinH) - colGap));
     let nextH: number | null = null;
     let doneH: number | null = null;
 
-    if (n.nat + d.nat > avail) {
-      if (d.nat <= avail / 2) {
-        nextH = Math.max(0, avail - d.nat);
-      } else if (n.nat <= avail / 2) {
-        doneH = Math.max(0, avail - n.nat);
+    if (nInfo.nat + dInfo.nat > avail) {
+      if (dInfo.nat <= avail / 2) {
+        nextH = Math.max(nOne, avail - dInfo.nat);
+      } else if (nInfo.nat <= avail / 2) {
+        doneH = Math.max(dOne, avail - nInfo.nat);
       } else {
         nextH = Math.ceil(avail / 2);
         doneH = avail - nextH;
-        const nTwo = twoRowsOf(nextBox, ".floor-next-item", n);
-        const dTwo = twoRowsOf(doneBox, ".floor-fin-item", d);
+        const nTwo = rowsOf(nextBox, ".floor-next-item", nInfo, 2);
+        const dTwo = rowsOf(doneBox, ".floor-fin-item", dInfo, 2);
         if (doneH < dTwo && avail - dTwo >= nTwo) {
-          doneH = Math.min(d.nat, dTwo);
+          doneH = Math.min(dInfo.nat, dTwo);
           nextH = avail - doneH;
         } else if (nextH < nTwo && avail - nTwo >= dTwo) {
-          nextH = Math.min(n.nat, nTwo);
+          nextH = Math.min(nInfo.nat, nTwo);
           doneH = avail - nextH;
         }
+        nextH = Math.min(nInfo.nat, Math.max(nOne, nextH));
+        doneH = Math.min(dInfo.nat, Math.max(dOne, doneH));
       }
     }
 
     setRightSplit(prev => (prev.nextH === nextH && prev.doneH === doneH ? prev : { nextH, doneH }));
     updateScrollCues();
-  }, [shareRightCol, rightColSize.h, rootSize.w, rootSize.h, colGap, model.nextUp.length, model.finished.length, model.moving.length, nextCols, doneCols, updateScrollCues]);
+  }, [isStackedWork, shareRightCol, oneMovingFillLeft, showUnblock, unblockSecSize.h, rightColSize.h, colGap, updateScrollCues]);
+
+  useLayoutEffect(() => {
+    updateLayout();
+  }, [updateLayout, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.moving.length, nextCols, doneCols]);
+
+  // Watch each list scroll container and its card elements so live content growth
+  // (without count or window changes) refreshes both the split and "more below" cues.
+  useEffect(() => {
+    if (isStackedWork || typeof ResizeObserver === "undefined") return;
+    const boxes = [movingScrollRef.current, nextScrollRef.current, doneScrollRef.current].filter((el): el is HTMLDivElement => Boolean(el));
+    if (boxes.length === 0) return;
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        updateLayout();
+      });
+    };
+    const ro = new ResizeObserver(schedule);
+    for (const box of boxes) {
+      ro.observe(box);
+      for (const child of box.children) ro.observe(child);
+    }
+    const mo = typeof MutationObserver === "undefined"
+      ? null
+      : new MutationObserver((records) => {
+          for (const rec of records) {
+            for (const node of rec.addedNodes) {
+              if (node instanceof Element) ro.observe(node);
+            }
+            for (const node of rec.removedNodes) {
+              if (node instanceof Element) ro.unobserve(node);
+            }
+          }
+          schedule();
+        });
+    if (mo) {
+      for (const box of boxes) mo.observe(box, { childList: true });
+    }
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+      mo?.disconnect();
+      ro.disconnect();
+    };
+  }, [isStackedWork, oneMovingFillLeft, model.moving.length, model.nextUp.length, model.finished.length, updateLayout]);
 
   useEffect(() => {
     const id = window.requestAnimationFrame(updateScrollCues);
     return () => window.cancelAnimationFrame(id);
-  }, [updateScrollCues, rightSplit.nextH, rightSplit.doneH, model.moving.length, model.nextUp.length, model.finished.length, model.unblock.length, rootSize.w, rootSize.h]);
+  }, [updateScrollCues, rightSplit.nextH, rightSplit.doneH, workMinH, model.moving.length, model.nextUp.length, model.finished.length, model.unblock.length, rootSize.w, rootSize.h]);
 
   const rightNextStyle = shareRightCol && rightSplit.nextH !== null ? { maxHeight: `${rightSplit.nextH}px`, flexShrink: 1 } : undefined;
   const rightDoneStyle = shareRightCol && rightSplit.doneH !== null ? { maxHeight: `${rightSplit.doneH}px`, flexShrink: 1 } : undefined;
+  const workMinHeightStyle = !isStackedWork && workMinH !== null ? { minHeight: `${workMinH}px` } : undefined;
   const doneHeaderMeta = model.finished.length === 0
     ? "0 finished today"
     : model.finishedTodayCount === model.finished.length
@@ -1412,6 +1492,7 @@ export function FloorView({
                 <div
                   ref={workScrollRef}
                   onScroll={updateBelowCue}
+                  style={workMinHeightStyle}
                   className={`floor-work${model.isQuiet ? " is-quiet" : ""}${model.moving.length === 1 && !showUnblock ? " is-solo-work" : ""}${isStackedWork && showBelowCue ? " has-below-cue" : ""}`}
                 >
                   {!model.isQuiet ? (

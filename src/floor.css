@@ -442,7 +442,8 @@ html[data-theme="light"] .floor-win .floor-st-pill.state-stalled {
   flex-direction: column;
   gap: var(--fl-gap);
   padding: var(--fl-gap);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .floor-sec-head {
@@ -2568,9 +2569,6 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-body {
     padding: 5px;
     gap: 5px;
-  }
-  .floor-st-doing {
-    -webkit-line-clamp: 1;
   }
   .floor-win .floor-btn,
   .floor-win .floor-ticker-wrap .floor-btn,

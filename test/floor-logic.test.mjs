@@ -5715,3 +5715,171 @@ test("Floor doing: label wins, newest running worker wins, fallback to lastLine,
   });
   assert.equal(repeatWithFallback.moving.find(m => m.agentId === "w-rep-2")?.doing, "Calibrating the upper mirror angle.");
 });
+
+test("Floor doing M3: short verdict, backslash rel path, HTML tags, plain pass kept", () => {
+  // M3: short verdict lines give null through both labels.doing and lastMessage fallback.
+  for (const [i, text] of ["PASS L deadbeef", "FAIL H deadbeef", "PASS L 8c81a5084", "PASS deadbeef"].entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-v-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: text } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-m3-v-${via}-${i}`, feature: `Verdict ${via} ${i}`,
+              ...(via === "label" ? { doing: text } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{ workId: `floor-m3-v-${via}-${i}`, project: P, lane: "dock", state: "active", nextAction: `Verdict ${via} ${i}`, dispatch: { attempts: [{ agentId: `w-v-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-v-${via}-${i}`);
+      assert.equal(card?.doing, null, `M3 ${via} ${JSON.stringify(text)} should give null, got ${JSON.stringify(card?.doing)}`);
+    }
+  }
+
+  // M3: relative backslash path stripped like forward slash; HTML tags removed keeping text; plain "pass" kept.
+  const sanitizeCases = [
+    ["Checking src\\FloorView.tsx now.", "Checking now."],
+    ["Reviewing <b>scroll cues</b> now.", "Reviewing scroll cues now."],
+    ["Checking the scroll pass across desktop sizes.", "Checking the scroll pass across desktop sizes."],
+    ["Pass the scroll state into the observer.", "Pass the scroll state into the observer."],
+    ["Comparing a < b and c > d safely.", "Comparing a < b and c > d safely."],
+  ];
+  for (const [i, [input, expected]] of sanitizeCases.entries()) {
+    for (const via of ["label", "message"]) {
+      const res = build({
+        views: [makeView([{
+          id: "dock",
+          name: "Dock",
+          members: [makeMember(makeAgent(`w-s-${via}-${i}`, {
+            status: "running",
+            ...(via === "message" ? { lastMessage: input } : {}),
+            labels: {
+              team: P, lane: "dock", role: "worker",
+              unit: `floor-m3-s-${via}-${i}`, feature: `Sanitize ${via} ${i}`,
+              ...(via === "label" ? { doing: input } : {}),
+            },
+          }))],
+        }])],
+        status: makeStatus({
+          work: [{ workId: `floor-m3-s-${via}-${i}`, project: P, lane: "dock", state: "active", nextAction: `Sanitize ${via} ${i}`, dispatch: { attempts: [{ agentId: `w-s-${via}-${i}`, ts: new Date(NOW - 5 * 60_000).toISOString() }] } }],
+        }),
+      });
+      const card = res.moving.find(m => m.agentId === `w-s-${via}-${i}`);
+      assert.equal(card?.doing, expected, `M3 ${via} ${JSON.stringify(input)}`);
+    }
+  }
+});
+
+test("Floor doing M4: judge only the newest running worker (doing label, then own lastMessage, then row fallback)", () => {
+  // M4: newest running worker has no doing label but has lastMessage -> uses its own lastMessage, never older worker's doing label.
+  const m4Msg = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-m4-old", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-a", feature: "M4 Message", doing: "Older worker stale label." },
+        })),
+        makeMember(makeAgent("w-m4-new", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          lastMessage: "Checking the new review findings.",
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-a", feature: "M4 Message" },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{ workId: "floor-m4-a", project: P, lane: "dock", state: "active", nextAction: "M4 Message", dispatch: { attempts: [{ agentId: "w-m4-old", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-m4-new", ts: new Date(NOW - 2 * 60_000).toISOString() }] } }],
+    }),
+  });
+  assert.equal(m4Msg.moving.find(m => m.title === "M4 Message")?.doing, "Checking the new review findings.");
+
+  // M4: newest running worker has neither doing label nor lastMessage -> uses row fallback (checkpoint summary), never older worker's doing label.
+  const m4Fallback = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("w-m4b-old", {
+          status: "running",
+          createdAt: new Date(NOW - 20 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-b", feature: "M4 Fallback", doing: "Older worker stale label." },
+        })),
+        makeMember(makeAgent("w-m4b-new", {
+          status: "running",
+          createdAt: new Date(NOW - 2 * 60_000).toISOString(),
+          labels: { team: P, lane: "dock", role: "worker", unit: "floor-m4-b", feature: "M4 Fallback" },
+        })),
+      ],
+    }])],
+    status: makeStatus({
+      work: [{
+        workId: "floor-m4-b", project: P, lane: "dock", state: "active", nextAction: "M4 Fallback",
+        checkpoints: [{ ts: new Date(NOW - 1 * 60_000).toISOString(), summary: "Running targeted scroll checks." }],
+        dispatch: { attempts: [{ agentId: "w-m4b-old", ts: new Date(NOW - 20 * 60_000).toISOString() }, { agentId: "w-m4b-new", ts: new Date(NOW - 2 * 60_000).toISOString() }] },
+      }],
+    }),
+  });
+  assert.equal(m4Fallback.moving.find(m => m.title === "M4 Fallback")?.doing, "Running targeted scroll checks.");
+});
+
+test("Floor M5: week-numbered duplicate moving cards stay distinct without touching non-colliding cards", () => {
+  const res = build({
+    views: [makeView([{
+      id: "dock",
+      name: "Dock",
+      members: [
+        makeMember(makeAgent("rev-w41", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w41-restart-mutex`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w41-restart-mutex", branch: "solid-w41-restart-mutex", feature: "Restart Safety" },
+        })),
+        makeMember(makeAgent("rev-w42", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-restart-mutex`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-restart-mutex", branch: "solid-w42-restart-mutex", "vs.promise-ref": "prop-rs-2" },
+        })),
+        makeMember(makeAgent("rev-other", {
+          provider: "codex", model: "gpt-5", title: "Reviewer",
+          cwd: `/home/u/.vibesquad/worktrees/${P}/solid-w42-lock-order`,
+          labels: { team: P, lane: "dock", role: "worker", profile: "review", unit: "solid-w42-lock-order", branch: "solid-w42-lock-order", "vs.promise-ref": "prop-rs-3" },
+        })),
+      ],
+    }])],
+    promises: [
+      { id: "prop-rs-2", title: "Restart Safety", detail: "Keep mutex safe.", order: 1, updatedAt: new Date(NOW - 5 * 60_000).toISOString(), groups: [], parts: [] },
+      { id: "prop-rs-3", title: "Restart Safety", detail: "Keep lock ordering safe.", order: 2, updatedAt: new Date(NOW - 4 * 60_000).toISOString(), groups: [], parts: [] },
+    ],
+    status: makeStatus({
+      promises: [
+        { proposalId: "prop-rs-2", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-restart-mutex"] },
+        { proposalId: "prop-rs-3", project: P, lane: "dock", title: "Restart Safety", state: "active", workIds: ["solid-w42-lock-order"] },
+      ],
+      work: [
+        { workId: "solid-w41-restart-mutex", project: P, lane: "dock", state: "review", nextAction: "solid-w41-restart-mutex", dispatch: { attempts: [{ agentId: "rev-w41", ts: new Date(NOW - 5 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-restart-mutex", project: P, lane: "dock", state: "review", promiseRef: "prop-rs-2", nextAction: "solid-w42-restart-mutex", dispatch: { attempts: [{ agentId: "rev-w42", ts: new Date(NOW - 4 * 60_000).toISOString() }] } },
+        { workId: "solid-w42-lock-order", project: P, lane: "dock", state: "review", promiseRef: "prop-rs-3", nextAction: "solid-w42-lock-order", dispatch: { attempts: [{ agentId: "rev-other", ts: new Date(NOW - 3 * 60_000).toISOString() }] } },
+      ],
+    }),
+  });
+  const titles = res.moving.map(m => m.title).sort();
+  assert.equal(new Set(titles).size, 3, `expected 3 distinct titles, got ${JSON.stringify(titles)}`);
+  assert.deepEqual(titles, [
+    "Restart Safety · Lock order",
+    "Restart Safety · Restart mutex · W41",
+    "Restart Safety · Restart mutex · W42",
+  ]);
+  assert.deepEqual(res.checkingStrip.map(c => c.title).sort(), titles);
+  for (const m of res.moving) {
+    assert.equal(res.inspectors[m.key]?.title, m.title);
+  }
+});
