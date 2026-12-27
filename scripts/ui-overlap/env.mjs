@@ -566,7 +566,17 @@ export function createBrowserIsolation({
     throw new Error(`[browser-env] Refusing to create isolation directory in invalid parent: ${parent}`);
   }
   const isoSubdirNames = ["home", "data", "config", "cache"];
-  const createdIso = createBoundDir(parentId, "vs-b-", { ...idOpts, subdirs: isoSubdirNames });
+  const snapName = snap ? resolveSnapName(exe, { platform, env, exists: has, readHead }) : null;
+  const createdIso = createBoundDir(parentId, "vs-b-", {
+    ...idOpts,
+    subdirs: isoSubdirNames,
+    files: (dirPath) => [
+      { name: "browser.log", content: "", mode: 0o600 },
+      ...(snap
+        ? [{ name: "launch.sh", content: buildSnapIsolationWrapper({ isoDir: dirPath, snapName, snapBin }), mode: 0o700 }]
+        : []),
+    ],
+  });
   const isoDir = createdIso.path;
   const isoId = createdIso.identity;
   const overrideTmpdir = snap && invalidatedTmpdir ? parentId.realPath : null;
@@ -582,40 +592,7 @@ export function createBrowserIsolation({
     return profileDir;
   };
   const logFile = path.join(isoDir, "browser.log");
-  let wrapperPath = null;
-  try {
-    const createFlags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0);
-    let logDirFd = null;
-    let logFd = null;
-    try {
-      if (platform === "linux" && process.platform === "linux") {
-        const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
-        logDirFd = fs.openSync(isoId.realPath, dirFlags);
-        const dirFst = fs.fstatSync(logDirFd);
-        if (!dirFst.isDirectory() || dirFst.dev !== isoId.dev || dirFst.ino !== isoId.ino) {
-          throw new Error(`[browser-env] Isolation directory identity changed before log creation: ${isoDir}`);
-        }
-        logFd = fs.openSync(`/proc/self/fd/${logDirFd}/browser.log`, createFlags, 0o600);
-      } else {
-        logFd = fs.openSync(logFile, createFlags, 0o600);
-      }
-      const logSt = fs.fstatSync(logFd);
-      if (!logSt.isFile() || logSt.nlink !== 1) {
-        throw new Error(`[browser-env] Refusing to use unexpected log file identity: ${logFile}`);
-      }
-    } finally {
-      if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
-      if (logDirFd !== null) { try { fs.closeSync(logDirFd); } catch {} }
-    }
-    if (snap) {
-      const snapName = resolveSnapName(exe, { platform, env, exists: has, readHead });
-      wrapperPath = path.join(isoDir, "launch.sh");
-      fs.writeFileSync(wrapperPath, buildSnapIsolationWrapper({ isoDir, snapName, snapBin }), { mode: 0o700 });
-    }
-  } catch (err) {
-    removeBoundDir(isoId, parentId, idOpts);
-    throw err;
-  }
+  const wrapperPath = snap ? path.join(isoDir, "launch.sh") : null;
   const removeIso = () => {
     removeBoundDir(isoId, parentId, idOpts);
   };

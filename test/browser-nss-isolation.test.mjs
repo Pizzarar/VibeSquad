@@ -1451,7 +1451,7 @@ test("L1 (Solid537): combined crash report and persisted file are capped at <= 8
 
 test("L2 (Solid537): setup write error removes partial vs-b-* directory", (t) => {
   const base = mkTmp("vs-s537-l2-");
-  t.mock.method(fs, "writeFileSync", () => {
+  t.mock.method(fs, "writeSync", () => {
     throw new Error("ENOSPC: simulated wrapper write failure");
   });
   assert.throws(
@@ -3144,4 +3144,240 @@ test("L1 (Solid558): Linux bound cleanup removes files and subdirectories contai
 
   iso.cleanup();
   assert.equal(fs.existsSync(iso.isoDir), false, "isolation dir with backslash filenames must be removed cleanly on Linux");
+});
+
+test("H2 (Solid561): launch.sh is created exclusively via open dirFd with O_EXCL|O_NOFOLLOW and 0o700, never overwriting symlinks or existing files", { skip: process.platform !== "linux" }, (t) => {
+  const base = mkTmp("vs-s561-h2-");
+  const victim = path.join(base, "victim.txt");
+  fs.writeFileSync(victim, "ORIGINAL_VICTIM_CONTENT");
+
+  const realOpenSync = fs.openSync;
+  const realCloseSync = fs.closeSync;
+  const realWriteFileSync = fs.writeFileSync;
+
+  const openFds = new Set();
+  const launchOpenCalls = [];
+  const wrapperWriteFileCalls = [];
+  let injectMode = null;
+
+  const openMock = t.mock.method(fs, "openSync", (p, flags, mode) => {
+    const s = String(p);
+    const m = s.match(/^\/proc\/self\/fd\/(\d+)\/launch\.sh$/);
+    if (m) {
+      if (injectMode === "symlink") {
+        fs.symlinkSync(victim, `${s}`);
+      } else if (injectMode === "existing") {
+        const seedFd = realOpenSync.call(fs, s, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
+        try { fs.writeSync(seedFd, "PREEXISTING_SENTINEL"); } finally { realCloseSync.call(fs, seedFd); }
+      }
+      launchOpenCalls.push({
+        path: s,
+        flags,
+        mode,
+        fdOpen: openFds.has(Number(m[1])),
+      });
+    }
+    const fd = realOpenSync.call(fs, p, flags, mode);
+    openFds.add(fd);
+    return fd;
+  });
+  const closeMock = t.mock.method(fs, "closeSync", (fd) => {
+    openFds.delete(fd);
+    return realCloseSync.call(fs, fd);
+  });
+  const writeFileMock = t.mock.method(fs, "writeFileSync", (p, data, opts) => {
+    if (String(p).endsWith("/launch.sh")) wrapperWriteFileCalls.push(String(p));
+    return realWriteFileSync.call(fs, p, data, opts);
+  });
+
+  try {
+    // 1. Normal snap isolation creates launch.sh exclusively through open dirFd with 0o700 and no pathname writeFileSync.
+    const iso = createBrowserIsolation({ exe: "/snap/bin/chromium", baseDir: base, isSnap: true, readHead: () => "" });
+    try {
+      assert.equal(launchOpenCalls.length, 1);
+      const call = launchOpenCalls[0];
+      assert.equal(call.fdOpen, true, "launch.sh must be opened while dirFd is still open");
+      const requiredFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
+      assert.equal(call.flags & requiredFlags, requiredFlags, "launch.sh must use O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW");
+      assert.equal(call.mode, 0o700);
+      assert.deepEqual(wrapperWriteFileCalls, [], "launch.sh must never be written by pathname via writeFileSync");
+      const st = fs.lstatSync(iso.wrapperPath);
+      assert.equal(st.isFile() && !st.isSymbolicLink() && st.nlink === 1, true);
+      assert.equal(st.mode & 0o777, 0o700);
+      const body = fs.readFileSync(iso.wrapperPath, "utf8");
+      assert.ok(body.includes(`VS_ISO_DIR='${iso.isoDir}'`));
+    } finally {
+      iso.cleanup();
+    }
+
+    // 2. Pre-existing symlink at launch.sh cannot be followed or truncate outside file.
+    injectMode = "symlink";
+    launchOpenCalls.length = 0;
+    assert.throws(
+      () => createBrowserIsolation({ exe: "/snap/bin/chromium", baseDir: base, isSnap: true, readHead: () => "" }),
+      /Failed to create verified empty bound directory/,
+    );
+    assert.equal(fs.readFileSync(victim, "utf8"), "ORIGINAL_VICTIM_CONTENT");
+
+    // 3. Pre-existing regular file at launch.sh cannot be overwritten.
+    injectMode = "existing";
+    launchOpenCalls.length = 0;
+    assert.throws(
+      () => createBoundDir(captureDirIdentity(base), "vs-s561-file-", {
+        maxRetries: 2,
+        files: [{ name: "launch.sh", content: "#!/bin/sh\necho overwritten\n", mode: 0o700 }],
+      }),
+      /Failed to create verified empty bound directory/,
+    );
+    const createdDirs = fs.readdirSync(base).filter((n) => n.startsWith("vs-s561-file-"));
+    assert.ok(createdDirs.length > 0);
+    for (const d of createdDirs) {
+      const f = path.join(base, d, "launch.sh");
+      assert.equal(fs.readFileSync(f, "utf8"), "PREEXISTING_SENTINEL");
+    }
+  } finally {
+    injectMode = null;
+    openMock.mock.restore();
+    closeMock.mock.restore();
+    writeFileMock.mock.restore();
+  }
+});
+
+test("M2 (Solid561): snapCommonDir enforces SNAP_COMMON_MAX_LEN on the canonical realpathSync path", { skip: process.platform !== "linux" }, (t) => {
+  const shortHome = "/h/s";
+  const shortCommon = path.join(shortHome, "snap", "chromium", "common"); // 25 bytes <= 39
+  const longHome = "/h/s/real-home-dir";
+  const longCommon = path.join(longHome, "snap", "chromium", "common-very-long-target"); // > 39 bytes
+  const exactHome = "/h/r";
+  const exactCommon = path.join(exactHome, "snap", "chromium", "common-1234567890123");
+  assert.ok(Buffer.byteLength(shortCommon, "utf8") <= SNAP_COMMON_MAX_LEN);
+  assert.ok(Buffer.byteLength(longCommon, "utf8") > SNAP_COMMON_MAX_LEN);
+  assert.equal(Buffer.byteLength(exactCommon, "utf8"), SNAP_COMMON_MAX_LEN);
+
+  let mode = "too-long";
+  const realLstatSync = fs.lstatSync;
+  const realStatSync = fs.statSync;
+  const realRealpathSync = fs.realpathSync;
+  const makeStat = ({ dir = true, symlink = false } = {}) => ({
+    isDirectory: () => dir,
+    isSymbolicLink: () => symlink,
+  });
+
+  const lstatMock = t.mock.method(fs, "lstatSync", (p) => {
+    const s = String(p);
+    if (s === shortCommon) return makeStat({ dir: false, symlink: true });
+    if (s === shortHome || s === longHome || s === exactHome) return makeStat({ dir: true });
+    return realLstatSync.call(fs, p);
+  });
+  const statMock = t.mock.method(fs, "statSync", (p) => {
+    if (String(p) === shortCommon) return makeStat({ dir: true });
+    return realStatSync.call(fs, p);
+  });
+  const realpathMock = t.mock.method(fs, "realpathSync", (p) => {
+    const s = String(p);
+    if (mode === "too-long") {
+      if (s === shortHome) return longHome;
+      if (s === shortCommon) return longCommon;
+    } else if (mode === "exact") {
+      if (s === shortHome) return exactHome;
+      if (s === shortCommon) return exactCommon;
+    }
+    return realRealpathSync.call(fs, p);
+  });
+
+  try {
+    // Short symlink (25 bytes) resolving to >39-byte canonical path must be rejected.
+    mode = "too-long";
+    assert.equal(
+      snapCommonDir({ home: shortHome, platform: "linux", exists: (p) => p === shortCommon }),
+      null,
+      "short symlink resolving past SNAP_COMMON_MAX_LEN must be rejected",
+    );
+
+    // Short symlink (25 bytes) resolving to exact 39-byte canonical path must be accepted and return canonical path.
+    mode = "exact";
+    assert.equal(
+      snapCommonDir({ home: shortHome, platform: "linux", exists: (p) => p === shortCommon }),
+      exactCommon,
+      "short symlink resolving to exact 39-byte canonical path must return resolved path",
+    );
+  } finally {
+    lstatMock.mock.restore();
+    statMock.mock.restore();
+    realpathMock.mock.restore();
+  }
+});
+
+test("M3 (Solid561): /var/tmp is treated as not snap-visible and redirected away for snap Chromium", { skip: process.platform !== "linux" }, async () => {
+  const root = mkTmp("vs-s561-m3-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const linkToVarTmp = path.join(fakeHome, "link-var-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.symlinkSync("/var/tmp", linkToVarTmp);
+
+  // 1. Direct /var/tmp, /var/tmp/sub, /var/tmp/..foo, and symlink -> /var/tmp are not snap-visible.
+  for (const bad of ["/var/tmp", "/var/tmp/sub", "/var/tmp/..foo", linkToVarTmp]) {
+    assert.equal(isSnapVisibleTmpdir(bad, { home: fakeHome, platform: "linux" }), false, `expected ${bad} to be rejected as not snap-visible`);
+    assert.equal(
+      snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: bad, home: fakeHome, platform: "linux", snapCommon: fakeCommon }),
+      fakeCommon,
+      `expected ${bad} to redirect to snapCommon`,
+    );
+    assert.equal(
+      snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: bad, home: fakeHome, platform: "linux", snapCommon: null }),
+      "/tmp",
+      `expected ${bad} to fall back to /tmp when snapCommon is unavailable`,
+    );
+  }
+
+  // Sibling prefix /var/tmpfoo is not under /var/tmp.
+  assert.equal(
+    snapSafeTmpdir({ exe: "/snap/bin/chromium", snap: true, tmpdir: "/var/tmpfoo", home: fakeHome, platform: "linux", snapCommon: fakeCommon }),
+    null,
+  );
+
+  // 2. End-to-end snap launch redirects TMPDIR=/var/tmp to a vs-pw-* dir under fakeCommon.
+  const prevTmpdir = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = "/var/tmp";
+    const seen = [];
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          seen.push({ nodeTmpdir: process.env.TMPDIR, childTmpdir: opts.env?.TMPDIR });
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.emit("disconnected"); };
+          return b;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/snap/bin/chromium",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+      createIsolation: ({ exe, env }) => createBrowserIsolation({
+        exe,
+        env,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+    });
+
+    const b = await wrapped.chromium.launch({ env: { TMPDIR: "/var/tmp" } });
+    await b.close();
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0].nodeTmpdir.startsWith(fs.realpathSync(fakeCommon) + path.sep), `expected Node TMPDIR under ${fakeCommon}, got ${seen[0].nodeTmpdir}`);
+    assert.ok(seen[0].childTmpdir.startsWith(fs.realpathSync(fakeCommon) + path.sep), `expected child TMPDIR under ${fakeCommon}, got ${seen[0].childTmpdir}`);
+    assert.ok(path.basename(seen[0].nodeTmpdir).startsWith(SNAP_RUN_PREFIX));
+    assert.ok(path.basename(seen[0].childTmpdir).startsWith(SNAP_RUN_PREFIX));
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+  }
 });

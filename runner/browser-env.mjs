@@ -207,8 +207,10 @@ export function validateSnapDirInsideHome(dir, { home = os.homedir(), platform =
 export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
   if (platform !== "linux" || !home) return null;
   const common = path.join(home, "snap", "chromium", "common");
-  if (Buffer.byteLength(common, "utf8") > SNAP_COMMON_MAX_LEN) return null;
-  return validateSnapDirInsideHome(common, { home, platform, exists });
+  const resolved = validateSnapDirInsideHome(common, { home, platform, exists });
+  if (!resolved) return null;
+  if (Buffer.byteLength(resolved, "utf8") > SNAP_COMMON_MAX_LEN) return null;
+  return resolved;
 }
 
 /** True on Linux when `targetPath` lives under a hidden directory inside `home` (e.g. ~/.vibesquad, ~/.cache), which snap AppArmor blocks. */
@@ -224,10 +226,18 @@ function tryRealpath(p) {
   try { return fs.realpathSync(p); } catch { return null; }
 }
 
-function isTmpOrInsideTmp(p) {
+function isDirOrInside(p, root) {
   if (!p) return false;
-  const rel = path.relative("/tmp", path.resolve(p));
+  const rel = path.relative(root, path.resolve(p));
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+function isTmpOrInsideTmp(p) {
+  return isDirOrInside(p, "/tmp");
+}
+
+function isVarTmpOrInsideVarTmp(p) {
+  return isDirOrInside(p, "/var/tmp");
 }
 
 /**
@@ -235,7 +245,8 @@ function isTmpOrInsideTmp(p) {
  * - Reject non-directories, broken symlinks, and symlink loops (`invalid: true`).
  * - When `requireExisting` is true, also reject nonexistent (`ENOENT`) paths.
  * - Resolve symlinks (including symlinked ancestors) to check whether the real destination
- *   lives under a snap-hidden directory in `home` or under `/tmp`.
+ *   lives under a snap-hidden directory in `home`, under `/tmp`, or under `/var/tmp`
+ *   (Chromium's AppArmor profile only permits reads and `etilqs_*` writes under `/var/tmp`).
  */
 function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false }) {
   const absTmp = path.resolve(tmpdir);
@@ -301,18 +312,19 @@ function inspectSnapTmpdir(tmpdir, { home, platform, requireExisting = false }) 
       invalid = true;
     }
   }
-  if (invalid) return { hidden: true, privateTmp: false };
-  if (!realTmp) return { hidden: requireExisting, privateTmp: false };
+  if (invalid) return { hidden: true, privateTmp: false, varTmp: false };
+  if (!realTmp) return { hidden: requireExisting, privateTmp: false, varTmp: false };
   const realHome = tryRealpath(home) ?? home;
   const rel = path.relative(realHome, realTmp);
   const underRealHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const hidden = isSnapHiddenPath(realTmp, { home: realHome, platform });
   const privateTmp = !underRealHome && isTmpOrInsideTmp(realTmp);
-  return { hidden, privateTmp };
+  const varTmp = !underRealHome && isVarTmpOrInsideVarTmp(realTmp);
+  return { hidden, privateTmp, varTmp };
 }
 
 /**
- * True when `tmpdir` is an existing snap-visible directory (neither under a hidden `$HOME` path nor under `/tmp`,
+ * True when `tmpdir` is an existing snap-visible directory (neither under a hidden `$HOME` path nor under `/tmp` or `/var/tmp`,
  * nor nonexistent, nor a symlink/non-directory resolving there). Always true off Linux.
  */
 export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = process.platform } = {}) {
@@ -322,17 +334,19 @@ export function isSnapVisibleTmpdir(tmpdir, { home = os.homedir(), platform = pr
   const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
   const lexicalPrivateTmp = !underHome && isTmpOrInsideTmp(tmpdir);
-  if (lexicalHidden || lexicalPrivateTmp) return false;
+  const lexicalVarTmp = !underHome && isVarTmpOrInsideVarTmp(tmpdir);
+  if (lexicalHidden || lexicalPrivateTmp || lexicalVarTmp) return false;
   const inspected = inspectSnapTmpdir(tmpdir, { home, platform, requireExisting: true });
-  return !inspected.hidden && !inspected.privateTmp;
+  return !inspected.hidden && !inspected.privateTmp && !inspected.varTmp;
 }
 
 /**
  * Where a snap browser's temp files must go, or null to leave TMPDIR alone. Playwright makes its temp profile and artifacts
- * dirs under os.tmpdir() at launch. Two tmpdirs break that for a snap: a hidden dir under $HOME (the forge service's
- * ~/.cache/vibesquad-tmp), where the profile (SingletonLock) cannot be created, and /tmp, where the browser writes into the
- * snap's private /tmp, so the host dir stays empty and the real profile is never removed. Both move to ~/snap/chromium/common;
- * without that dir (or with a too-long path) a hidden tmpdir falls back to /tmp and a /tmp one stays.
+ * dirs under os.tmpdir() at launch. Three tmpdirs break that for a snap: a hidden dir under $HOME (the forge service's
+ * ~/.cache/vibesquad-tmp), where the profile (SingletonLock) cannot be created; /var/tmp, where Chromium's AppArmor profile
+ * only allows reads and `etilqs_*` writes; and /tmp, where the browser writes into the snap's private /tmp, so the host dir
+ * stays empty and the real profile is never removed. All three move to ~/snap/chromium/common; without that dir (or with a
+ * too-long path) a hidden or /var/tmp tmpdir falls back to /tmp and a /tmp one stays.
  */
 export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync, snapCommon } = {}) {
   if (platform !== "linux") return null; // never touch the browser file off Linux
@@ -341,16 +355,18 @@ export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(),
   const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   const lexicalHidden = isSnapHiddenPath(tmpdir, { home, platform });
   const lexicalPrivateTmp = !underHome && isTmpOrInsideTmp(tmpdir);
-  const inspected = lexicalHidden || lexicalPrivateTmp
-    ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp }
+  const lexicalVarTmp = !underHome && isVarTmpOrInsideVarTmp(tmpdir);
+  const inspected = lexicalHidden || lexicalPrivateTmp || lexicalVarTmp
+    ? { hidden: lexicalHidden, privateTmp: lexicalPrivateTmp, varTmp: lexicalVarTmp }
     : inspectSnapTmpdir(tmpdir, { home, platform });
   const hidden = lexicalHidden || inspected.hidden;
   const privateTmp = lexicalPrivateTmp || inspected.privateTmp;
-  if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
+  const varTmp = lexicalVarTmp || inspected.varTmp;
+  if (!hidden && !privateTmp && !varTmp) return null; // a visible dir: snap and host agree on it
   const rawCommon = snapCommon === undefined ? snapCommonDir({ home, platform, exists }) : snapCommon;
   const common = rawCommon ? validateSnapDirInsideHome(rawCommon, { home, platform, exists }) : null;
   if (common) return common;
-  return hidden ? "/tmp" : null;
+  return hidden || varTmp ? "/tmp" : null;
 }
 
 function defaultPidAlive(pid) {
@@ -689,16 +705,47 @@ export function sweepStaleSnapRunDirs(
   return { removed };
 }
 
+function writeAllSync(fd, content) {
+  const buf = Buffer.isBuffer(content) || content instanceof Uint8Array
+    ? content
+    : Buffer.from(String(content ?? ""), "utf8");
+  let offset = 0;
+  while (offset < buf.length) {
+    offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+  }
+}
+
+function resolveValidatedFileSpecs(files, dirPath, platform) {
+  const raw = typeof files === "function" ? files(dirPath) : files;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const spec of raw) {
+    if (!spec || typeof spec !== "object") {
+      throw new Error("[browser-env] Invalid bound file specification");
+    }
+    const { name, content = "", mode = 0o600 } = spec;
+    if (typeof name !== "string" || !isSafeDirEntryName(name, platform) || name.includes("\\")) {
+      throw new Error(`[browser-env] Invalid bound file name: ${name}`);
+    }
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+      throw new Error(`[browser-env] Invalid bound file mode for ${name}: ${mode}`);
+    }
+    out.push({ name, content, mode });
+  }
+  return out;
+}
+
 /**
  * Atomically create a fresh random-suffixed directory inside a validated parent base directory,
  * verify ownership and strict emptiness through an open FD (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`),
- * optionally write `.vs-owner-pid` via `O_CREAT | O_EXCL | O_NOFOLLOW`, and capture the child's
- * `(dev, ino)` directly from `fstatSync(dirFd)` while `dirFd` is open (never re-capturing by pathname).
+ * optionally write `.vs-owner-pid`, create `subdirs`, and exclusively create `files` (array or `(dirPath) => [...]`)
+ * via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` while `dirFd` is open, and capture the child's
+ * `(dev, ino)` directly from `fstatSync(dirFd)` (never re-capturing by pathname).
  */
 export function createBoundDir(
   baseIdentityOrPath,
   prefix = "vs-",
-  { ownerPid, ownerPidFile, subdirs = [], home, platform = process.platform, maxRetries = 8 } = {},
+  { ownerPid, ownerPidFile, subdirs = [], files = [], home, platform = process.platform, maxRetries = 8 } = {},
 ) {
   if (!prefix || typeof prefix !== "string" || prefix.includes("/") || prefix.includes("\\") || prefix.includes("..")) {
     throw new Error(`[browser-env] Invalid bound directory prefix: ${prefix}`);
@@ -787,6 +834,33 @@ export function createBoundDir(
           }
           if (subdirFailed) continue;
           const dirPath = path.join(baseIdentity.realPath, name);
+          const validatedFiles = resolveValidatedFileSpecs(files, dirPath, platform);
+          let fileFailed = false;
+          for (const spec of validatedFiles) {
+            let fileFd = null;
+            try {
+              fileFd = fs.openSync(`${dirProc}/${spec.name}`, pidFlags, spec.mode);
+              const fileSt = fs.fstatSync(fileFd);
+              if (!fileSt.isFile() || fileSt.nlink !== 1) {
+                throw new Error(`[browser-env] Refusing to use unexpected bound file identity: ${spec.name}`);
+              }
+              writeAllSync(fileFd, spec.content);
+              if ((fileSt.mode & 0o777) !== spec.mode) {
+                fs.fchmodSync(fileFd, spec.mode);
+              }
+            } catch (fileErr) {
+              if (fileErr?.code === "EEXIST" || fileErr?.code === "ELOOP") {
+                fileFailed = true;
+                break;
+              }
+              if (fileFd !== null) { try { fs.closeSync(fileFd); fileFd = null; } catch {} }
+              try { removeOpenBoundDirLinux(baseFd, dirFd, name, st, baseIdentity, { home, platform }); } catch {}
+              throw fileErr;
+            } finally {
+              if (fileFd !== null) { try { fs.closeSync(fileFd); } catch {} }
+            }
+          }
+          if (fileFailed) continue;
           const identity = {
             realPath: dirPath,
             dev: st.dev,
@@ -867,6 +941,33 @@ export function createBoundDir(
         }
       }
       if (subdirFailed) continue;
+      const validatedFiles = resolveValidatedFileSpecs(files, dirPath, platform);
+      let fileFailed = false;
+      for (const spec of validatedFiles) {
+        let fileFd = null;
+        try {
+          fileFd = fs.openSync(path.join(dirPath, spec.name), pidFlags, spec.mode);
+          const fileSt = fs.fstatSync(fileFd);
+          if (!fileSt.isFile() || fileSt.nlink !== 1) {
+            throw new Error(`[browser-env] Refusing to use unexpected bound file identity: ${spec.name}`);
+          }
+          writeAllSync(fileFd, spec.content);
+          if (platform !== "win32" && process.platform !== "win32" && (fileSt.mode & 0o777) !== spec.mode) {
+            fs.fchmodSync(fileFd, spec.mode);
+          }
+        } catch (fileErr) {
+          if (fileErr?.code === "EEXIST" || fileErr?.code === "ELOOP") {
+            fileFailed = true;
+            break;
+          }
+          if (fileFd !== null) { try { fs.closeSync(fileFd); fileFd = null; } catch {} }
+          try { fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+          throw fileErr;
+        } finally {
+          if (fileFd !== null) { try { fs.closeSync(fileFd); } catch {} }
+        }
+      }
+      if (fileFailed) continue;
       const identity = {
         realPath: dirPath,
         dev: st.dev,
