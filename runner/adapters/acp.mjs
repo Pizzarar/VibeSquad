@@ -19,7 +19,7 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, providerUsesThinkingSuffixes, resolveModelRequest, splitThinkingSuffix, catalogFallbacks, GROK_SUB_PREFIX, PROVIDERS, customProviders, isCheapModelCap, registryRow } from '../../server/provider-registry.mjs';
-import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { grokLeadToolRefusal, isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, physical, REVIEW_COMMANDS, reviewFetchRefusal, reviewToolKind, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, toolCommandText, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { vibesquadBoundaryRoots, writeGuardRefusal } from '../dir-guard.mjs';
 import { mktempStateRefusal } from '../rule-gates.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
@@ -854,7 +854,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const onceOnly = sessionBound || editGuarded || execGuarded;
             const sessionMismatch = !sessionId || m.params?.sessionId !== sessionId;
             const execCmd = toolKind === 'execute' ? toolCommandText(m.params?.toolCall) : null;
-            const emptyExecRefusal = execGuarded && !execCmd
+            const vsMcpCall = toolKind === 'execute' && !execCmd && !worker && !reviewPolicy && !readOnly && !strictMode
+              && isVibesquadMcpToolCall(m.params?.toolCall);
+            const emptyExecRefusal = execGuarded && !execCmd && !vsMcpCall
               ? 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
                 '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).'
               : null;

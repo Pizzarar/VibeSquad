@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAcpAdapter, MAX_REFUSAL_REPROMPTS, refusalReprompt, refusedCommandName, refusedToolName } from '../runner/adapters/acp.mjs';
-import { isReviewProfile, isReviewWorkerEnv, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
+import { isReviewProfile, isReviewWorkerEnv, isVibesquadMcpToolCall, reviewFetchRefusal, reviewToolKind, reviewToolRefusal } from '../runner/source-guard.mjs';
 
 function makeTempDir(t, prefix = 'vs-acp-review-policy-') {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -1476,5 +1476,119 @@ test('Solid676 M1: guarded ACP edit/write/delete/move and execute requests requi
   for (const id of [200, 201]) {
     assert.equal(preResponses.get(id)?.outcome?.optionId, 'ro', `pre-session request ${id} must refuse`);
     assert.match(preResponses.get(id)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/i, `pre-session request ${id}`);
+  }
+});
+
+// Exact shape captured from agy acp 1.6.4 (agy-mcp-frame.json, idea-4003).
+function agyMcpToolCall(toolName, { serverName = 'vibesquad', toolCallId = `call_mcp_${toolName}`, args = {}, overrides = {}, rawInputOverrides = {}, argsOverrides = {} } = {}) {
+  const input = { Arguments: args, ServerName: serverName, ToolName: toolName };
+  return {
+    sessionUpdate: 'tool_call',
+    toolCallId,
+    name: 'call_mcp_tool',
+    args: { ...input, ...argsOverrides },
+    status: 'pending',
+    kind: 'execute',
+    title: `MCP Tool ${toolName}`,
+    rawInput: { ...input, ...rawInputOverrides },
+    ...overrides,
+  };
+}
+
+test('idea-4003: agy lead allows structured VibeSquad MCP execute frames once; refuses spoofs and restricted roles', async (t) => {
+  // 1. agy lead: captured frame shape for spawn_worker, send, and list -> allowed once (never allow_always).
+  const lead = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-4003' },
+    requests: [
+      { toolCall: agyMcpToolCall('spawn_worker') },
+      { toolCall: agyMcpToolCall('send') },
+      { toolCall: agyMcpToolCall('list') },
+    ],
+  });
+  for (const [id, name] of [[100, 'spawn_worker'], [101, 'send'], [102, 'list']]) {
+    assert.equal(lead.byId.get(id)?.outcome?.optionId, 'ao', `agy lead must allow_once VibeSquad MCP ${name}`);
+  }
+  assert.equal(lead.warnings.length, 0, `unexpected warnings: ${lead.warnings.join('; ')}`);
+
+  // meta.permissionMode === 'deny' is still honored for VibeSquad MCP calls.
+  const leadDeny = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    meta: { role: 'lead', profile: 'Lead - Gemini', permissionMode: 'deny' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-deny-4003' },
+    requests: [{ toolCall: agyMcpToolCall('spawn_worker') }],
+  });
+  assert.equal(leadDeny.byId.get(100)?.outcome?.optionId, 'ro', 'permissionMode=deny must still reject');
+
+  // Direct helper checks: right fields plus any known non-empty command field are never classified as a VibeSquad MCP call.
+  // (In acp.mjs, non-empty command requests follow the existing sourceToolRefusal path unchanged from 7cbae2e21.)
+  for (const name of ['spawn_worker', 'send', 'list']) {
+    assert.equal(isVibesquadMcpToolCall(agyMcpToolCall(name)), true, `helper accepts ${name}`);
+  }
+  for (const key of ['command', 'CommandLine', 'cmd', 'Command']) {
+    assert.equal(
+      isVibesquadMcpToolCall(agyMcpToolCall('spawn_worker', { argsOverrides: { [key]: 'id' }, rawInputOverrides: { [key]: 'id' } })),
+      false,
+      `helper rejects ${key}`,
+    );
+  }
+
+  // 2. Still refused on agy lead: empty shell cmd, title-only spoof, command fields (empty/mixed/top-level), other server,
+  //    unknown/prototype tool, malformed/mixed shapes, and wrong/missing sessionId.
+  const refusedCases = [
+    ['empty run_command', { toolCall: { sessionUpdate: 'tool_call', toolCallId: 's0', name: 'run_command', args: { CommandLine: '' }, status: 'pending', kind: 'execute', title: 'echo ok', rawInput: { CommandLine: '' } } }],
+    ['bare execute', { toolCall: { toolCallId: 's1', kind: 'execute' } }],
+    ['title only', { toolCall: { toolCallId: 's2', kind: 'execute', title: 'MCP Tool spawn_worker', rawInput: {} } }],
+    ['right fields + empty command', { toolCall: agyMcpToolCall('spawn_worker', { argsOverrides: { command: '' }, rawInputOverrides: { command: '' } }) }],
+    ['mixed args clean + rawInput command', { toolCall: agyMcpToolCall('spawn_worker', { rawInputOverrides: { command: 'id' } }) }],
+    ['top-level tool command', { toolCall: agyMcpToolCall('spawn_worker', { overrides: { command: 'id' } }) }],
+    ['other server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'other' }) }],
+    ['case-mismatch server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'VibeSquad' }) }],
+    ['padded server', { toolCall: agyMcpToolCall('spawn_worker', { serverName: 'vibesquad ' }) }],
+    ['unknown tool', { toolCall: agyMcpToolCall('exec_shell') }],
+    ['prototype tool toString', { toolCall: agyMcpToolCall('toString') }],
+    ['prototype tool constructor', { toolCall: agyMcpToolCall('constructor') }],
+    ['empty tool name', { toolCall: agyMcpToolCall('') }],
+    ['wrong toolCall.name', { toolCall: agyMcpToolCall('list', { overrides: { name: 'run_command' } }) }],
+    ['wrong toolCall.tool_name', { toolCall: agyMcpToolCall('list', { overrides: { tool_name: 'execute' } }) }],
+    ['disagreeing ToolName', { toolCall: agyMcpToolCall('list', { rawInputOverrides: { ToolName: 'spawn_worker' } }) }],
+    ['disagreeing ServerName', { toolCall: agyMcpToolCall('list', { rawInputOverrides: { ServerName: 'other' } }) }],
+    ['malformed Arguments string', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: 'bad' }, rawInputOverrides: { Arguments: 'bad' } }) }],
+    ['malformed Arguments array', { toolCall: agyMcpToolCall('list', { argsOverrides: { Arguments: [] }, rawInputOverrides: { Arguments: [] } }) }],
+    ['string rawInput', { toolCall: agyMcpToolCall('list', { overrides: { rawInput: 'MCP Tool spawn_worker' } }) }],
+    ['unexpected extra field', { toolCall: agyMcpToolCall('list', { argsOverrides: { extra: 1 }, rawInputOverrides: { extra: 1 } }) }],
+    ['wrong sessionId', { sessionId: 'foreign-sess', toolCall: agyMcpToolCall('spawn_worker') }],
+    ['missing sessionId', { sessionId: undefined, toolCall: agyMcpToolCall('spawn_worker') }],
+  ];
+  const refused = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    meta: { role: 'lead', profile: 'Lead - Gemini' },
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-lead-refused-4003' },
+    requests: refusedCases.map(([, req]) => req),
+  });
+  for (let i = 0; i < refusedCases.length; i++) {
+    const [label] = refusedCases[i];
+    const id = 100 + i;
+    assert.equal(refused.byId.get(id)?.outcome?.optionId, 'ro', `must refuse: ${label}`);
+  }
+  assert.match(refused.byId.get(100 + refusedCases.length - 2)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
+  assert.match(refused.byId.get(100 + refusedCases.length - 1)?._meta?.['vibesquad/denyReason'] ?? '', /sessionId/);
+
+  // 3. Worker, Review, read-only, and strict-mode sessions refuse the exact same frame as on the start tip.
+  const restricted = [
+    ['opencode Implement worker', { provider: 'opencode', meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['agy Implement worker', { provider: 'antigravity-cli', meta: { role: 'worker', profile: 'Implement' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['opencode Review worker', { provider: 'opencode', meta: { role: 'worker', profile: 'Review' }, env: { TMPDIR: '/tmp' } }, /no readable command/],
+    ['grok read-only Review', { provider: 'grok', roleModes: { review: 'default' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /no readable command/],
+    ['grok strict-mode Review', { provider: 'grok', roleModes: { review: 'ask' }, meta: { role: 'worker', profile: 'Review' }, modes: { currentModeId: 'ask', availableModes: [{ id: 'default' }, { id: 'ask' }] } }, /cannot grant ACP tool permissions/],
+  ];
+  for (const [label, opts, reasonRe] of restricted) {
+    const res = await runAcpPermissions(t, {
+      ...opts,
+      requests: [{ toolCall: agyMcpToolCall('spawn_worker') }],
+    });
+    assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', `must refuse for ${label}`);
+    assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', reasonRe, `denyReason for ${label}`);
   }
 });
