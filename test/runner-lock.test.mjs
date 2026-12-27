@@ -191,3 +191,44 @@ test("hasWorktreeTrash: blocks on live cleanup owner, ignores dead-process and r
   assert.equal(hasWorktreeTrash(wt, { alive: () => true, now, processStartMs: now - 120_000 }), true);
   assert.equal(hasWorktreeTrash(wt, { alive: () => true, now, processStartMs: now }), false);
 });
+
+test("Solid474 M1: future startedAt timestamps do not short-circuit liveness checks", (t) => {
+  const dir = tmp(t);
+  const now = Date.now();
+  const futureStartedAt = now + 60_000;
+
+  // hasWorktreeTrash must call inspect instead of short-circuiting, and must not stay true forever when unverifiable.
+  const wt = path.join(dir, "u-future-trash");
+  const futureTrash = path.join(dir, `.vs-trash-u-future-trash-${process.pid + 3}-${futureStartedAt}`);
+  mkdirSync(futureTrash);
+  let trashInspected = false;
+  assert.equal(
+    hasWorktreeTrash(wt, {
+      alive: () => true,
+      inspect: () => {
+        trashInspected = true;
+        return null;
+      },
+      now,
+      unverifiableStaleMs: 5 * 60_000,
+    }),
+    false,
+  );
+  assert.equal(trashInspected, true, "hasWorktreeTrash must inspect owner when startedAt is in the future");
+
+  // acquireWorktreeRunLock must also inspect owner instead of short-circuiting on a future startedAt.
+  const lockFile = path.join(dir, ".worktree-run.lock");
+  writeFileSync(lockFile, JSON.stringify({ pid: process.pid + 3, startedAt: futureStartedAt }));
+  let lockInspected = false;
+  const release = acquireWorktreeRunLock(dir, {
+    alive: () => true,
+    inspect: () => {
+      lockInspected = true;
+      return { createdMs: futureStartedAt + 20_000 };
+    },
+  });
+  assert.equal(lockInspected, true, "acquireWorktreeRunLock must inspect owner when startedAt is in the future");
+  assert.equal(typeof release, "function");
+  release();
+  assert.equal(existsSync(lockFile), false);
+});
