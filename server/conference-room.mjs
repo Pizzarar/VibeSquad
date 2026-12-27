@@ -13,6 +13,15 @@ import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 import { formatSlateCardText, formatSlateCardTitle, parseSlateItems, SLATE_BATCH_SIZE } from "./conference-slate-items.mjs";
 import {
+  buildFallbackChanges,
+  ChangesError,
+  extractRoomChanges,
+  formatGraduateFromChangesMessage,
+  hasKeptChangeCards,
+  mergeChangeMarks,
+  normalizeMarks,
+} from "./conference-changes.mjs";
+import {
   CONFERENCE_SEAT_TIMEOUT_MS as SEAT_TIMEOUT_MS,
   CONFERENCE_FINALIZER_TIMEOUT_MS as FINALIZER_TIMEOUT_MS,
 } from "./restart-coord.mjs";
@@ -516,6 +525,9 @@ export function createConferenceRoom(opts = {}) {
   const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const file = join(home, "conference-rooms.json");
   const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
+  const generatingChanges = new Map();
+  // Auto-generate after a round finishes in production or when an extractor is explicitly injected.
+  const shouldAutoGenerate = opts.autoGenerateChanges ?? (typeof opts.runExtractor === "function" || typeof opts.runGuest !== "function");
   function read() {
     try { return JSON.parse(readFileSync(file, "utf8")).rooms; }
     catch (e) { if (e.code === "ENOENT") return []; throw e; }
@@ -815,6 +827,9 @@ export function createConferenceRoom(opts = {}) {
               }
               try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
               catch (e) { console.warn("conference update failed", e); }
+              if (shouldAutoGenerate && after.status === "done") {
+                generateChanges(id).catch(e => console.warn("conference changes generation failed", e));
+              }
             }
           }
         }
@@ -892,6 +907,9 @@ export function createConferenceRoom(opts = {}) {
         }
         try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
         catch (e) { console.warn("conference update failed", e); }
+        if (shouldAutoGenerate && latest.status === "done") {
+          generateChanges(id).catch(e => console.warn("conference changes generation failed", e));
+        }
       }
       if (controller.signal.aborted) room = roomById(read(), id);
     } catch (error) {
@@ -955,22 +973,71 @@ export function createConferenceRoom(opts = {}) {
     return { image, bytes: attachments.read(id, image) };
   }
 
-  function graduationRoom(id) {
+  function getChanges(id) {
+    const room = roomById(read(), id);
+    const generating = generatingChanges.has(id);
+    if (room.changes) return { changes: room.changes, generating };
+    return { changes: buildFallbackChanges(room), generating, needsGenerate: true };
+  }
+
+  function generateChanges(id) {
+    const inFlight = generatingChanges.get(id);
+    if (inFlight) return inFlight;
+    const job = (async () => {
+      const snapshot = roomById(read(), id);
+      const extracted = await extractRoomChanges(snapshot, {
+        runExtractor: opts.runExtractor,
+        timeoutMs: opts.changesTimeoutMs,
+        baseHome: opts.baseHome,
+        capOpts: council.withLastQuota(opts.capOpts),
+      });
+      const saved = await write(rooms => {
+        const current = roomById(rooms, id);
+        // Preserve marks saved before or while extraction was in flight.
+        extracted.marks = normalizeMarks(current.changes?.marks);
+        current.changes = extracted;
+        return current;
+      });
+      return saved.changes;
+    })();
+    generatingChanges.set(id, job);
+    job.finally(() => {
+      if (generatingChanges.get(id) === job) generatingChanges.delete(id);
+    });
+    return job;
+  }
+
+  async function updateChangesMarks(id, input) {
+    const saved = await write(rooms => {
+      const current = roomById(rooms, id);
+      if (!current.changes) current.changes = buildFallbackChanges(current);
+      current.changes.marks = mergeChangeMarks(current.changes.marks, input);
+      return current;
+    });
+    return { marks: saved.changes.marks };
+  }
+
+  function graduationRoom(id, { fromChanges = false } = {}) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
-    if (!room.slate.trim()) throw new RoomError(400, "room slate is empty");
+    if (!room.slate.trim() && !(fromChanges && hasKeptChangeCards(room))) {
+      throw new RoomError(400, "room slate is empty");
+    }
     return room;
   }
 
-  async function graduate(id, { backend, rootDir } = {}) {
-    graduationRoom(id);
+  async function graduate(id, { backend, rootDir, fromChanges = false } = {}) {
+    graduationRoom(id, { fromChanges });
     const agents = opts.agents ?? await backend.listAgents();
     const teams = opts.teams ?? loadTeamsRegistry(rootDir);
     // A round may have started while the runner was listing agents.
-    const room = graduationRoom(id);
+    const room = graduationRoom(id, { fromChanges });
     const riffBot = agents.find(agent => council.riffBotOf(agent, teams)?.teamId === room.squad);
     if (!riffBot) throw new RoomError(404, "no live RiffBot found for this Squad");
-    const message = formatGraduateMessage(room);
+    const docNames = (room.docs ?? []).map(doc => graduateLabel(stripDocTags(doc.name)));
+    const imageNamesSent = (room.rounds ?? []).flatMap(r => r.images ?? []).map(image => graduateLabel(stripDocTags(String(image.name ?? ""))) || "image");
+    const message = (fromChanges && formatGraduateFromChangesMessage(room, { docNames, imageNames: imageNamesSent }))
+      || formatGraduateMessage(room);
     const sendToAgent = opts.sendToAgent ?? ((id, text) => backend.sendAgentPrompt(id, text, { serverPing: true }));
     const result = await sendToAgent(riffBot.id, message);
     if (result?.ok === false) throw new RoomError(502, "RiffBot delivery failed");
@@ -1062,14 +1129,14 @@ export function createConferenceRoom(opts = {}) {
 
   function list({ squad, includeArchived } = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
-      .map(({ rounds, docs = [], ...room }) => ({
+      .map(({ rounds, docs = [], changes: _changes, ...room }) => ({
         ...room, docs: docs.map(({ text, ...metadata }) => metadata),
         roundCount: rounds.length,
         roundTimes: rounds.map(r => r.ts).filter(Boolean),
         status: rounds.at(-1)?.status,
       }));
   }
-  return { addImage, changeDoc, create, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, retryFinalizer, round, startRetryFinalizer, startRound, stop };
+  return { addImage, changeDoc, create, generateChanges, getChanges, graduate, toInbox, get: id => withRelay(roomById(read(), id)), list, markInterrupted, patch, readImage, removeImage, retryFinalizer, round, startRetryFinalizer, startRound, stop, updateChangesMarks };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -1083,12 +1150,30 @@ export async function handleConference(req, res, ctx) {
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
   const toInbox = /^rooms\/([\w-]+)\/to-inbox$/.exec(path);
   const retryFinalizer = /^rooms\/([\w-]+)\/retry-finalizer$/.exec(path);
+  const changesRoute = /^rooms\/([\w-]+)\/changes(?:\/(generate|marks))?$/.exec(path);
   const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop|interrupt)$/.exec(path);
-  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !retryFinalizer && !images) return fail(404, "unknown conference route");
+  if (path !== "rooms" && !detail && !docs && !action && !graduate && !toInbox && !retryFinalizer && !changesRoute && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
     if (images) return await handleImages(req, res, ctx, service, images[1], images[2], searchParams);
+    if (changesRoute) {
+      const [, roomId, sub] = changesRoute;
+      if (!sub) {
+        if (req.method !== "GET") return fail(405, "method not allowed");
+        return ok(service.getChanges(roomId));
+      }
+      if (sub === "generate") {
+        if (req.method !== "POST") return fail(405, "method not allowed");
+        return ok({ changes: await service.generateChanges(roomId) });
+      }
+      if (req.method !== "PATCH") return fail(405, "method not allowed");
+      let body;
+      try { body = await ctx.readBody(req); }
+      catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
+      if (!body || typeof body !== "object" || Array.isArray(body)) return fail(400, "object required");
+      return ok(await service.updateChangesMarks(roomId, body));
+    }
     if (req.method === "GET" && path === "rooms") {
       return ok({ rooms: service.list({ squad: searchParams.get("squad"), includeArchived: searchParams.get("includeArchived") === "1" }) });
     }
@@ -1106,7 +1191,15 @@ export async function handleConference(req, res, ctx) {
     if (docs?.[2] && req.method === "DELETE") return ok(await service.changeDoc(docs[1], { docId: docs[2], remove: true }));
     const expectedMethod = detail || docs?.[2] ? "PATCH" : "POST";
     if (req.method !== expectedMethod) return fail(405, "method not allowed");
-    if (graduate) return ok(await service.graduate(graduate[1], ctx));
+    if (graduate) {
+      let body;
+      if (ctx.readBody) {
+        try { body = await ctx.readBody(req); }
+        catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
+      }
+      const fromChanges = Boolean(body && typeof body === "object" && !Array.isArray(body) && body.fromChanges === true);
+      return ok(await service.graduate(graduate[1], { ...ctx, fromChanges }));
+    }
     if (retryFinalizer) {
       const { room, round, roundId } = await service.startRetryFinalizer(retryFinalizer[1]);
       return ctx.sendJson(res, 202, { ok: true, roundId, room, round });
@@ -1131,7 +1224,7 @@ export async function handleConference(req, res, ctx) {
     }
     return ok({ room: detail ? await service.patch(detail[1], body) : await service.create(body) });
   } catch (e) {
-    if (e instanceof RoomError || e instanceof AttachmentError) return fail(e.status, e.message);
+    if (e instanceof RoomError || e instanceof AttachmentError || e instanceof ChangesError) return fail(e.status, e.message);
     console.warn("conference request failed", e);
     return fail(500, "conference request failed");
   }
