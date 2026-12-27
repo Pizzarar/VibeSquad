@@ -231,11 +231,18 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     return planUnit(unit) || planUnit(branch) || planUnit(wt) || unit || canonical(wt);
   };
   const planByKey = new Map(plan.map(p => [p.key, p]));
+  const planById = new Map<string, Planned[]>();
+  for (const p of plan) {
+    if (!p.id) continue;
+    let list = planById.get(p.id);
+    if (!list) { list = []; planById.set(p.id, list); }
+    list.push(p);
+  }
   /** The feature the plan records for a piece. An id that two lanes give to different features names neither. */
   const planFeature = (d: { key: string; unit: string }): Planned | undefined => {
     const own = planByKey.get(d.key);
     if (own) return own.feature ? own : undefined;
-    const hits = d.unit ? plan.filter(p => p.id === d.unit) : [];
+    const hits = d.unit ? (planById.get(d.unit) ?? []) : [];
     return hits.length && hits.every(p => p.feature && p.feature === hits[0].feature) ? hits[0] : undefined;
   };
 
@@ -340,8 +347,8 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   };
   const planForUnit = (id: string): Planned | undefined => {
     if (!id) return undefined;
-    const matches = plan.filter(p => p.id === id);
-    return matches.length === 1 ? matches[0] : undefined;
+    const matches = planById.get(id);
+    return matches && matches.length === 1 ? matches[0] : undefined;
   };
   const workShasOf = (w: SchedulerWork | undefined): string[] => {
     if (!w) return [];
@@ -421,9 +428,13 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (!w) return false;
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
     const shas = workShasOf(w);
-    return shas.length > 0 && historyUnits.some(u =>
-      (u.landedAt ?? 0) > 0 && (u.builtAt ?? 0) <= (u.landedAt ?? 0) && !!clean(u.landedSha)
-      && shas.some(s => shaMatch(low(clean(u.landedSha)), s)));
+    if (shas.length === 0) return false;
+    for (const s of shas) {
+      for (const u of historyRecsBySha(s)) {
+        if ((u.landedAt ?? 0) > 0 && (u.builtAt ?? 0) <= (u.landedAt ?? 0) && !!clean(u.landedSha)) return true;
+      }
+    }
+    return false;
   };
   const liveAllowedForWork = (workId: string): boolean => {
     const wid = low(workId);
@@ -438,16 +449,25 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     // Checked repo with no direct workRunning verdict: require a matching history unit verified in the running version.
     const w = works.get(wid);
     const shas = workShasOf(w);
-    const hits = historyUnits.filter(u => {
+    const canonWid = canonical(wid);
+    const candSet = new Set<(typeof historyUnits)[number]>();
+    for (const u of byWorkId.get(wid) ?? []) candSet.add(u);
+    for (const u of byRawUnit.get(wid) ?? []) candSet.add(u);
+    for (const u of byUnit.get(canonWid) ?? []) candSet.add(u);
+    for (const s of shas) for (const u of historyRecsBySha(s)) candSet.add(u);
+    const hits: typeof historyUnits = [];
+    for (const u of candSet) {
       const uWork = low(clean(u.workId));
       const uSha = low(clean(u.landedSha));
       // Never attribute another work item's or commit's landing (e.g. from a reused branch name).
-      if (uWork && uWork !== wid) return false;
-      if (shas.length > 0 && uSha && !shas.some(s => shaMatch(uSha, s))) return false;
-      return uWork === wid
+      if (uWork && uWork !== wid) continue;
+      if (shas.length > 0 && uSha && !shas.some(s => shaMatch(uSha, s))) continue;
+      if (uWork === wid
         || (shas.length > 0 && !!uSha && shas.some(s => shaMatch(uSha, s)))
-        || canonical(low(u.unit)) === canonical(wid);
-    });
+        || canonical(low(u.unit)) === canonWid) {
+        hits.push(u);
+      }
+    }
     const landedAt = Math.max(0, ...hits.map(u => u.landedAt ?? 0));
     const builtAt = Math.max(0, ...hits.map(u => u.builtAt ?? 0));
     if (landedAt > 0 && landedAt >= builtAt) {
@@ -462,7 +482,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (landedRow?.shas?.length && !landedRow.shasPartial) {
       return landedRow.shas.every(sha => {
         const s = low(clean(sha));
-        return !!s && historyUnits.some(u => shaMatch(low(clean(u.landedSha)), s) && u.inRunningVersion === true);
+        return !!s && historyRecsBySha(s).some(u => u.inRunningVersion === true);
       });
     }
     if (landedRow?.units?.length) {
@@ -471,7 +491,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const shaKey = /^sha:([0-9a-f]{7,40})$/i.exec(key)?.[1];
     if (shaKey) {
       const s = low(shaKey);
-      return historyUnits.some(u => shaMatch(low(clean(u.landedSha)), s) && u.inRunningVersion === true);
+      return historyRecsBySha(s).some(u => u.inRunningVersion === true);
     }
     const keyUnit = canonical(low(/^(?:unit:|wt:[^/]+\/|work:|next:[^:]*:)(.+)$/.exec(key)?.[1]));
     if (keyUnit && !keyUnit.startsWith("promise:")) return landedUnit(keyUnit) || liveAllowedForWork(keyUnit);
@@ -480,19 +500,63 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
 
   // --- Pieces -----------------------------------------------------------------------------------------------------------------------
   const drafts: Draft[] = [];
+  const draftsByKey = new Map<string, Draft>();
+  const draftsByUnit = new Map<string, Draft[]>();
+  const draftsByRowKey = new Map<string, Draft[]>();
+  const addDraftIndex = (d: Draft) => {
+    draftsByKey.set(d.key, d);
+    if (d.unit) {
+      let uList = draftsByUnit.get(d.unit);
+      if (!uList) { uList = []; draftsByUnit.set(d.unit, uList); }
+      uList.push(d);
+    }
+    if (d.rowKey) {
+      let rList = draftsByRowKey.get(d.rowKey);
+      if (!rList) { rList = []; draftsByRowKey.set(d.rowKey, rList); }
+      rList.push(d);
+    }
+  };
+  const removeDraft = (d: Draft) => {
+    const idx = drafts.indexOf(d);
+    if (idx >= 0) drafts.splice(idx, 1);
+    if (draftsByKey.get(d.key) === d) draftsByKey.delete(d.key);
+    if (d.unit) {
+      const uList = draftsByUnit.get(d.unit);
+      if (uList) {
+        const ui = uList.indexOf(d);
+        if (ui >= 0) uList.splice(ui, 1);
+      }
+    }
+    if (d.rowKey) {
+      const rList = draftsByRowKey.get(d.rowKey);
+      if (rList) {
+        const ri = rList.indexOf(d);
+        if (ri >= 0) rList.splice(ri, 1);
+      }
+    }
+  };
   const clash = (a: Draft, b: Draft) => (a.promise && b.promise ? a.promise !== b.promise : !!a.feature && !!b.feature && a.feature !== b.feature);
   const isPlanKey = (key: string) => key.startsWith("next:");
   const put = (d: Draft): void => {
     const planOf = planFeature(d);
     if (planOf) { d.feature = planOf.feature; d.featureTitle = planOf.featureTitle; d.title = planOf.goal || d.title; }
     // Two lanes can give two units the same id: two plan entries are never one piece.
-    const same = drafts.find(x => x.key === d.key)
-      ?? (d.unit ? drafts.find(x => x.unit === d.unit && !clash(x, d) && !(isPlanKey(x.key) && isPlanKey(d.key))) : undefined);
-    if (!same) { drafts.push(d); return; }
+    const same = draftsByKey.get(d.key)
+      ?? (d.unit ? (draftsByUnit.get(d.unit) ?? []).find(x => !clash(x, d) && !(isPlanKey(x.key) && isPlanKey(d.key))) : undefined);
+    if (!same) {
+      drafts.push(d);
+      addDraftIndex(d);
+      return;
+    }
     same.state = moreUrgent(same.state, d.state);
     same.agentIds = uniq([...same.agentIds, ...d.agentIds]);
     same.actionableItems = uniqItems([...same.actionableItems, ...d.actionableItems]);
-    same.rowKey ??= d.rowKey;
+    if (!same.rowKey && d.rowKey) {
+      same.rowKey = d.rowKey;
+      let rList = draftsByRowKey.get(d.rowKey);
+      if (!rList) { rList = []; draftsByRowKey.set(d.rowKey, rList); }
+      if (!rList.includes(same)) rList.push(same);
+    }
     same.promise ||= d.promise;
     same.openPromise ||= d.openPromise;
     if (!same.feature) { same.feature = d.feature; same.featureTitle = d.featureTitle; }
@@ -624,7 +688,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
           unit, promise: pProm, openPromise: !!pProm && openPromises.has(pProm), feature: "", featureTitle: "", summary: false });
       }
     } else addRow(f.key, f.name, f.liveWord === "Live since" && liveAllowedForRow(f.key, r, lEntry) ? "live" : "built");
-    for (const d of r ? drafts.filter(x => x.rowKey === f.key) : []) {
+    for (const d of r ? (draftsByRowKey.get(f.key) ?? []) : []) {
       const l = linksOf(r!.agentIds);
       d.promise ||= promiseKey(r!.promiseIds?.[0] ?? r!.promiseGroups?.[0]) || l.promise;
       d.openPromise ||= !!d.promise && openPromises.has(d.promise);
@@ -661,7 +725,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const blockedState: PieceState = hold ? "idle" : "frozen";
     const state: PieceState = p.status === "done" ? done : p.status === "blocked" ? blockedState : p.status === "running" ? "idle" : "notStarted";
     const l = linkOfUnit(byUnit.get(p.id) ?? []);
-    const worked = p.status === "done" ? drafts.find(d => d.unit === p.id && !isPlanKey(d.key)) : undefined;
+    const worked = p.status === "done" ? (draftsByUnit.get(p.id) ?? []).find(d => !isPlanKey(d.key)) : undefined;
     if (worked) { // The record says finished: a parked worker does not undo that (unless no code is recorded), a working or stuck one does.
       if (done !== "doneNoCode" && (worked.state === "idle" || worked.state === "notStarted")) worked.state = done;
       return;
@@ -677,14 +741,31 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
   const opens = (p: Planned) => p.status !== "done" && !p.hidden;
   featured.filter(opens).forEach(putPlanned);
   const onPage = new Set(drafts.flatMap(d => [d.feature, featKey(promiseTitle.get(d.promise))]).filter(Boolean));
-  featured.filter(p => !opens(p) && (onPage.has(p.feature) || drafts.some(d => d.unit === p.id))).forEach(putPlanned);
+  featured.filter(p => !opens(p) && (onPage.has(p.feature) || (draftsByUnit.get(p.id)?.length ?? 0) > 0)).forEach(putPlanned);
   // A row that history names by its own feature label, while every unit behind it is planned under another feature, is those units' row.
+  const unitsByHistoryFeature = new Map<string, string[]>();
+  for (const [unit, recs] of byUnit) {
+    for (const u of recs) {
+      const fk = featKey(u.feature);
+      if (!fk) continue;
+      let list = unitsByHistoryFeature.get(fk);
+      if (!list) { list = []; unitsByHistoryFeature.set(fk, list); }
+      if (!list.includes(unit)) list.push(unit);
+    }
+  }
   for (const d of drafts.filter(x => x.summary && !x.promise && x.feature)) {
-    const units = [...byUnit].filter(([, recs]) => recs.some(u => featKey(u.feature) === d.feature)).map(([unit]) => unit);
-    const own = units.map(unit => drafts.find(x => x !== d && x.unit === unit && x.feature !== d.feature && planFeature(x)));
+    const units = unitsByHistoryFeature.get(d.feature) ?? [];
+    const own = units.map(unit => (draftsByUnit.get(unit) ?? []).find(x => x !== d && x.feature !== d.feature && planFeature(x)));
     if (!own.length || own.some(x => !x)) continue;
-    for (const x of own) x!.rowKey ??= d.rowKey;
-    drafts.splice(drafts.indexOf(d), 1);
+    for (const x of own) {
+      if (!x!.rowKey && d.rowKey) {
+        x!.rowKey = d.rowKey;
+        let rList = draftsByRowKey.get(d.rowKey);
+        if (!rList) { rList = []; draftsByRowKey.set(d.rowKey, rList); }
+        if (!rList.includes(x!)) rList.push(x!);
+      }
+    }
+    removeDraft(d);
   }
   const openSince = timing.todayStartEtMs - OPEN_ROW_MS;
   const seenPromises = new Set(drafts.map(d => d.promise).filter(Boolean)), seenFeatures = new Set(drafts.map(d => d.feature).filter(Boolean));
@@ -692,7 +773,7 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     // Skip alias keys populated only via another unit's workId; that workId's own entry emits the piece (with accurate live state).
     if (recs.every(u => !!low(u.workId) && canonical(low(u.workId)) !== unit)) continue;
     const l = linkOfUnit(recs);
-    if (!(l.promise ? seenPromises.has(l.promise) : seenFeatures.has(l.feature)) || drafts.some(d => d.unit === unit)) continue;
+    if (!(l.promise ? seenPromises.has(l.promise) : seenFeatures.has(l.feature)) || (draftsByUnit.get(unit)?.length ?? 0) > 0) continue;
     const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0)), builtAt = Math.max(0, ...recs.map(u => u.builtAt ?? 0));
     const lastAt = Math.max(0, ...recs.map(u => u.lastEventAt ?? 0));
     if (!landedAt && !builtAt && lastAt < openSince) continue; // Tried and left: nothing was built.
@@ -804,13 +885,18 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     if (hasLandingInRecs(compatRecs)) continue;
     const names = new Set([canonical(id), ...compatRecs.map(u => canonical(low(u.unit)))].filter(Boolean));
     const candidate = { promise, feature: l.feature };
-    const known = drafts.find(d => names.has(d.unit) && !clash(d, { ...d, ...candidate }));
+    let known: Draft | undefined;
+    for (const name of names) {
+      known = (draftsByUnit.get(name) ?? []).find(d => !clash(d, { ...d, ...candidate }));
+      if (known) break;
+    }
     if (!known && !(promise ? seenPromises.has(promise) : seenFeatures.has(l.feature))) continue;
     if (known && known.state !== "built") continue; // Already open, or already live (never downgrade).
     const baseKey = `work:${id}`;
+    const existingBase = draftsByKey.get(baseKey);
     const itemKey = known
       ? known.key
-      : drafts.some(x => x.key === baseKey && clash(x, { ...x, ...candidate }))
+      : existingBase && clash(existingBase, { ...existingBase, ...candidate })
         ? `${baseKey}#${promise || l.feature || "open"}`
         : baseKey;
     put({
@@ -837,13 +923,21 @@ export function groupFeatures(timing: FeatureTimelineTiming, extra: FeatureGroup
     const unit = unitOf(m);
     const directUnits = uniq([unit, low(labels(m).unit), low(labels(m).branch), worktreeOf(m)].filter(Boolean).flatMap(k => [k, canonical(k)]));
     const byPlan = !!planFeature({ key: "", unit });
-    const mine = directUnits.length ? drafts.find(d => directUnits.includes(d.unit) && (byPlan || !clash(d, { ...d, ...l }))) : undefined;
+    const mine = directUnits.length
+      ? (() => {
+          for (const du of directUnits) {
+            const hit = (draftsByUnit.get(du) ?? []).find(d => byPlan || !clash(d, { ...d, ...l }));
+            if (hit) return hit;
+          }
+          return undefined;
+        })()
+      : undefined;
     if (mine) {
       mine.agentIds.push(id);
       if (mine.state === "notStarted") {
         mine.state = "idle";
       } else if ((mine.state === "live" || mine.state === "built") && !isPlanKey(mine.key)
-        && !plan.some(p => p.id === mine.unit && p.status === "done")) {
+        && !(planById.get(mine.unit) ?? []).some(p => p.status === "done")) {
         const recs = byUnit.get(mine.unit) ?? [];
         const landedAt = Math.max(0, ...recs.map(u => u.landedAt ?? 0));
         const at = effectiveAgentAt(m);
