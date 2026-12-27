@@ -1162,6 +1162,7 @@ function agentRow(a) {
     lastUsage: a.lastUsage ?? null,
     resumable: a.resumable === true,
     lost: a.lost === true,
+    exited: a.exited === true,
     createdAt: a.createdAt ?? null,
     updatedAt: a.updatedAt ?? null,
   };
@@ -1708,7 +1709,7 @@ async function commandWho(flags) {
     const hit = whoCandidate(a, { teams: TEAM_DEFS, wantTeamId, wantLane, squadWide, removedLanes });
     if (!hit) continue;
     const { teamId, lane, role } = hit;
-    const status = a.lost ? "lost" : String(a.status ?? "unknown").trim();
+    const status = a.lost ? "lost" : a.exited ? "exited" : String(a.status ?? "unknown").trim();
     const title = String(a.title ?? a.name ?? "").trim();
 
     if (target === "lead" && role !== "lead") continue;
@@ -1977,7 +1978,7 @@ async function commandWhoami(flags) {
       const lead = winner;
       const { tokens, tokensLabel } = extractAgentTokens(lead);
       const title = String(lead.title ?? lead.name ?? lead.id).trim();
-      const status = lead.lost ? "lost" : String(lead.status ?? "unknown").trim();
+      const status = lead.lost ? "lost" : lead.exited ? "exited" : String(lead.status ?? "unknown").trim();
       const line = formatWhoLine({ id: lead.id, title, status, tokensLabel });
       currentLead = {
         id: lead.id,
