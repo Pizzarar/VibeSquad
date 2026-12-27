@@ -2222,3 +2222,58 @@ test('idea-4003 r9 L1: reviewPolicy excludes VibeSquad MCP exception even for a 
   assert.equal(res.byId.get(100)?.outcome?.optionId, 'ro', 'reviewPolicy must refuse VibeSquad MCP exception');
   assert.match(res.byId.get(100)?._meta?.['vibesquad/denyReason'] ?? '', /no readable command/);
 });
+
+test('idea-4003 r10: only captured args and rawInput with plain Arguments; refuse tool_input, tool_name, missing/differing slots', async (t) => {
+  const baseDenyReason = 'vs dir-guard: refused: execute permission request has no readable command, so it cannot be checked safely ' +
+    '(R0 hard gates: secrets — auth tokens/credentials stored under ~/.vibesquad — and Tier A security review independence — agent/review/verdict state under ~/.vibesquad).';
+  const baseAllow = { outcome: { outcome: 'selected', optionId: 'ao' } };
+  const baseReject = { outcome: { outcome: 'selected', optionId: 'ro' }, _meta: { 'vibesquad/denyReason': baseDenyReason } };
+  const validInput = () => ({ Arguments: {}, ServerName: 'vibesquad', ToolName: 'list' });
+  const makeToolCall = (mutate, id = 'call_r10') => {
+    const tc = agyMcpToolCall('list', { toolCallId: id });
+    mutate(tc);
+    return tc;
+  };
+  const cases = [
+    ['captured valid frame', () => {}, baseAllow],
+    ['only tool_input', (tc) => { delete tc.args; delete tc.rawInput; tc.tool_input = validInput(); }, baseReject],
+    ['tool_input beside valid args and rawInput', (tc) => { tc.tool_input = validInput(); }, baseReject],
+    ['tool_input null beside valid args and rawInput', (tc) => { tc.tool_input = null; }, baseReject],
+    ['tool_name call_mcp_tool beside valid args and rawInput', (tc) => { tc.tool_name = 'call_mcp_tool'; }, baseReject],
+    ['args missing', (tc) => { delete tc.args; }, baseReject],
+    ['rawInput missing', (tc) => { delete tc.rawInput; }, baseReject],
+    ['args and rawInput differ', (tc) => { tc.rawInput.ToolName = 'send'; }, baseReject],
+    ['Arguments missing', (tc) => { delete tc.args.Arguments; delete tc.rawInput.Arguments; }, baseReject],
+    ['Arguments array', (tc) => { tc.args.Arguments = []; tc.rawInput.Arguments = []; }, baseReject],
+    ['Arguments null', (tc) => { tc.args.Arguments = null; tc.rawInput.Arguments = null; }, baseReject],
+  ];
+
+  // Direct helper checks (report every mismatch for failing-first visibility).
+  const helperFails = [];
+  for (const [label, mutate, expected] of cases) {
+    const got = isVibesquadMcpToolCall(makeToolCall(mutate));
+    const want = expected === baseAllow;
+    if (got !== want) helperFails.push(`${label}: got=${got} want=${want}`);
+  }
+  assert.deepEqual(helperFails, [], `isVibesquadMcpToolCall mismatches: ${helperFails.join('; ')}`);
+
+  // undefined values on absent optional fields are ignored; non-undefined values are refused.
+  assert.equal(isVibesquadMcpToolCall(makeToolCall((tc) => { tc.tool_input = undefined; })), true, 'tool_input=undefined allowed');
+  assert.equal(isVibesquadMcpToolCall(makeToolCall((tc) => { tc.tool_name = undefined; })), true, 'tool_name=undefined allowed');
+
+  // End-to-end ACP permission replies match recorded base 7cbae2e21 replies.
+  const leadMeta = { role: 'lead', profile: 'Lead - Gemini' };
+  const res = await runAcpPermissions(t, {
+    provider: 'antigravity-cli',
+    mcp: true,
+    meta: leadMeta,
+    currentMeta: () => leadMeta,
+    env: { TMPDIR: '/tmp', VS_AGENT_ID: 'rn-agy-r10-table' },
+    requests: cases.map(([, mutate], i) => ({ toolCall: makeToolCall(mutate, `call_r10_${i}`) })),
+  });
+  assert.equal(res.responses.length, cases.length, 'must write exactly one reply per request');
+  for (let i = 0; i < cases.length; i++) {
+    const [label, , expected] = cases[i];
+    assert.deepEqual(res.responses[i]?.result, expected, `${label}: reply must match base 7cbae2e21`);
+  }
+});

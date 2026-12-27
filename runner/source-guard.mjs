@@ -934,31 +934,28 @@ export function toolCommandText(tool) {
 
 const MCP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const MCP_CALL_TOOL_KEYS = new Set(['ServerName', 'ToolName', 'Arguments']);
-const MCP_INPUT_SLOTS = ['tool_input', 'args', 'rawInput'];
 const MCP_COMMAND_KEYS = new Set(['command', 'cmd', 'commandline', 'script', 'shell']);
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
   && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-// Exact agy ACP MCP call shape (captured in idea-4003): kind 'execute', name 'call_mcp_tool', and deeply equal structured
-// ServerName='vibesquad' + plain ToolName across every present input slot, with no command field. Never inspects title.
+// Exact agy ACP MCP call shape (captured in idea-4003): kind 'execute', name 'call_mcp_tool', no tool_input/tool_name,
+// and own plain-object args and rawInput that are deeply equal with only ServerName='vibesquad', plain ToolName, and
+// plain-object Arguments, with no command field. Never inspects title.
 export function isVibesquadMcpToolCall(tool) {
   if (!isPlainObj(tool)) return false;
   if (tool.kind !== 'execute') return false;
   if (tool.name !== 'call_mcp_tool') return false;
-  if (Object.hasOwn(tool, 'tool_name') && tool.tool_name !== undefined && tool.tool_name !== 'call_mcp_tool') return false;
+  if (tool.tool_input !== undefined || tool.tool_name !== undefined) return false;
   if (Object.keys(tool).some((k) => MCP_COMMAND_KEYS.has(k.toLowerCase()))) return false;
   if (toolCommandText(tool) !== null) return false;
-  const slots = MCP_INPUT_SLOTS.filter((k) => Object.hasOwn(tool, k) && tool[k] !== undefined).map((k) => tool[k]);
-  if (!slots.length) return false;
-  const first = slots[0];
-  if (!isPlainObj(first) || Object.keys(first).some((k) => !MCP_CALL_TOOL_KEYS.has(k))) return false;
-  if (!Object.hasOwn(first, 'ServerName') || first.ServerName !== 'vibesquad') return false;
-  if (!Object.hasOwn(first, 'ToolName') || typeof first.ToolName !== 'string' || !MCP_TOOL_NAME_RE.test(first.ToolName)) return false;
-  if (Object.hasOwn(first, 'Arguments') && first.Arguments !== undefined && !isPlainObj(first.Arguments)) return false;
-  return slots.slice(1).every((s) => {
-    if (!isPlainObj(s)) return false;
-    try { return isDeepStrictEqual(first, s); } catch { return false; }
-  });
+  if (!Object.hasOwn(tool, 'args') || !Object.hasOwn(tool, 'rawInput')) return false;
+  const { args, rawInput } = tool;
+  if (!isPlainObj(args) || !isPlainObj(rawInput)) return false;
+  if (Object.keys(args).some((k) => !MCP_CALL_TOOL_KEYS.has(k)) || Object.keys(rawInput).some((k) => !MCP_CALL_TOOL_KEYS.has(k))) return false;
+  if (!Object.hasOwn(args, 'ServerName') || args.ServerName !== 'vibesquad') return false;
+  if (!Object.hasOwn(args, 'ToolName') || typeof args.ToolName !== 'string' || !MCP_TOOL_NAME_RE.test(args.ToolName)) return false;
+  if (!Object.hasOwn(args, 'Arguments') || !isPlainObj(args.Arguments)) return false;
+  try { return isDeepStrictEqual(args, rawInput); } catch { return false; }
 }
 
 const AGY_PERMISSION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
