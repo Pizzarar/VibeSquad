@@ -589,10 +589,21 @@ test("openPlanBlocks (idea-1233): a LANDED/DONE/MERGED line and a hyphenated boa
   assert.deepEqual(openPlanBlocks(md), ["plan block M6"]);
 });
 
+test("openPlanBlocks (idea-1233): the first state word after the block id decides", () => {
+  const md = [
+    "- M1 LANDED abc123 board-open -> raid_prep fix",
+    "- M2 open: update docs once X landed",
+    "- M3 not done, still running",
+    "- M4 queued after X merged",
+    "- M5 not merged yet, open",
+    "- M6 not landed, todo",
+  ].join("\n");
+  assert.deepEqual(openPlanBlocks(md), ["plan block M2", "plan block M3", "plan block M4", "plan block M5", "plan block M6"]);
+});
+
 for (const [name, worker] of [
   ["a Review spawned by the lead with no lane labels", { id: "R", labels: { role: "review", "vs.parent": "L" }, status: "running" }],
   ["a worker from the lead's predecessor, tagged with this lane", { id: "W", labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "OLD" }, status: "running" }],
-  ["a worker whose lane is the lane's code only", { id: "W", labels: { role: "worker", lane: "bug" }, status: "running" }],
 ]) {
   test(`idea-2871: ${name} keeps the lane from going idle`, async () => {
     const s = setup({ agents: [ag("L", "lead", "bug"), worker] });
@@ -602,6 +613,25 @@ for (const [name, worker] of [
     assert.equal(s.sent.length, 0);
   });
 }
+
+test("idea-2871: a worker tagged with the lane's code (not its id) keeps the lane from going idle", async () => {
+  const teams = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug-chaser", code: "bug" }] }];
+  const worker = { id: "W", labels: { role: "worker", team: "vs", lane: "bug" }, status: "running" };
+  const s = setup({ deps: { teams: () => teams }, agents: [ag("L", "lead", "bug-chaser"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 0);
+});
+
+test("idea-2871: a lane-labelled worker with no team does not hide another squad's lane of that name", async () => {
+  const worker = { id: "W", labels: { role: "worker", lane: "bug" }, status: "running" };
+  const s = setup({ agents: [ag("L", "lead", "bug"), worker] });
+  await s.kick.tick();
+  s.advance(30 * MIN);
+  await s.kick.tick();
+  assert.equal(s.sent.length, 1);
+});
 
 test("idea-2871: an errored or finished worker does not hide an idle lane", async () => {
   const done = (id, status) => ({ id, labels: { role: "worker", team: "vs", lane: "bug", "vs.parent": "L" }, status });

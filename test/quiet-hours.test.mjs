@@ -334,16 +334,21 @@ test("idea-2247: a good read re-arms the warning, so the same breakage is logged
   } finally { h.cleanup(); }
 });
 
-test("idea-2247: the warned set stays bounded across many distinct messages", () => {
+test("idea-2247: a good read of one config file forgets only that file's warning", () => {
   resetQuietHoursWarnings();
   const warnings = [];
-  for (let i = 0; i < 80; i++) {
-    const h = home("{not json");
-    try { refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) }); } finally { h.cleanup(); }
-  }
-  assert.ok(warnings.length >= 1);
-  // the oldest message was evicted, so a re-run of any early one would warn again; the set never exceeds the cap
-  assert.equal(new Set(warnings).size, warnings.length);
+  const a = home("{not json");
+  const b = home("{not json");
+  try {
+    const run = (h) => refusal(h, { squad: "merc", nowMs: IN, warn: (m) => warnings.push(m) });
+    run(a); run(b);
+    assert.equal(warnings.length, 2, "same message from two files: each file warns once");
+    writeFileSync(join(a.dir, "settings.json"), JSON.stringify({ runner: { quietHours: { enabled: false } } }));
+    run(a); // good read of a only
+    writeFileSync(join(a.dir, "settings.json"), "{not json");
+    run(a); run(b);
+    assert.equal(warnings.length, 3, "a warns again after its good read; b, never read well, stays quiet");
+  } finally { a.cleanup(); b.cleanup(); }
 });
 
 test("idea-2247: saveRunnerSettings keeps runner.quietHours", async () => {

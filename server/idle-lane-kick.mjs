@@ -91,8 +91,11 @@ export function openPlanBlocks(briefText) {
   if (fl) text = text.slice(fl.index + fl[0].length).split(/^##[ \t]/m)[0];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*[-*]\s*\**([A-Z]{1,3}\d+[a-z]?)\b/.exec(line);
-    // idea-1233: a closed line (LANDED/DONE/MERGED) is finished; a state word glued to a hyphen or word ("board-open", "not-started") is not a state.
-    if (!m || /\b(PASS|LANDED|DONE|MERGED)\b/i.test(line) || !/(?<![\w-])(todo|open|pending|not started|queued|running|in progress)(?![\w-])/i.test(line)) continue;
+    if (!m || /\bPASS\b/i.test(line)) continue;
+    // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
+    // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
+    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);
+    if (!first?.[2]) continue;
     out.push(`plan block ${m[1]}`);
   }
   return out;
@@ -100,7 +103,7 @@ export function openPlanBlocks(briefText) {
 
 /** idea-2871: agents still turning that this lane's lead owns: spawned by the target (any role but lead/Buddy, internal ones too) or
  * carrying this lane's labels. Status decides, so an errored or finished one never hides an idle lane. */
-export function runningLaneWorkers(agents, target, teamId, laneId) {
+export function runningLaneWorkers(agents, target, teamId, laneId, laneCode = "") {
   const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
   return (agents ?? []).filter((a) => {
     if (!a || a.id === target.id || a.archivedAt || isDigestAgent(a)) return false;
@@ -108,7 +111,8 @@ export function runningLaneWorkers(agents, target, teamId, laneId) {
     const l = a.labels ?? {};
     if ((l["vs.parent"] || a.parentAgentId) === target.id) return true;
     const aLane = l.lane || l.lead;
-    return !!aLane && same(aLane, laneId) && (!l.team || same(l.team, teamId));
+    // A worker with no team label counts only through its parent: the same lane name can exist in another squad.
+    return !!aLane && !!l.team && same(l.team, teamId) && (same(aLane, laneId) || (!!laneCode && same(aLane, laneCode)));
   });
 }
 
@@ -745,7 +749,7 @@ export function createIdleLaneKick({
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
       episode.set(k, ep);
       // A Reject restores context only. It can coexist with running WF1 workers.
-      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId).length > 0;
+      const busyWorkers = runningLaneWorkers(agents, target, lane.teamId, lane.laneId, (team?.lanes ?? []).find((x) => sameId(x.id, lane.laneId))?.code).length > 0;
       if (busyWorkers || (target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS)) {
         laneWorkAt.set(k, t0);
         endRun(k);
