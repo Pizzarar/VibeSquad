@@ -32,7 +32,6 @@ import {
   LEAD_HARD_CAP_DEFAULT,
   POST_COMPACT_NOTE_MAX_CHARS,
   resetLeadHandoffState,
-  SOFT_FLAG_NUDGE,
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
@@ -147,7 +146,7 @@ function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = fal
 const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", [WARN_LABEL]: "1", ...extra } });
 const lead = (id, extra = {}) => ({ id, provider: "claude", title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1", ...extra } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
-const texts = (r) => r.sent.map((s) => (s.text.startsWith("/compact") ? "/compact" : s.text === SOFT_FLAG_NUDGE ? "nudge" : s.text === WRITE_HANDOFF_PROMPT ? "packet" : s.text));
+const texts = (r) => r.sent.map((s) => (s.text.startsWith("/compact") ? "/compact" : s.text === WRITE_HANDOFF_PROMPT ? "packet" : s.text));
 /** Emit a usage upsert and wait on an observed condition (preferred) or a short flush tick for no-op checks. */
 async function step(r, id, tokens, wait = 120) {
   r.usage(id, tokens);
@@ -227,26 +226,34 @@ test("idea-2880: a Claude lead at the flag compacts in place first: no nudge, no
 });
 
 for (const [mode, outcome, reason] of [["timeout", "timeout", "turn"], ["no-boundary", "failed", "no-boundary"], ["fail", "failed", "send"]]) {
-  test(`idea-2880: a lead compaction that ends ${mode} falls through to the unchanged flag nudge; not retried this crossing`, async () => {
-    const { r, w, laneLog } = setup(mode, { timeoutMs: 150 });
+  test(`Hub80: a lead compaction that ends ${mode} sends no 150k nudge and retries on a later idle`, async () => {
+    const { r, w, laneLog, compactLogs } = setup(mode, { timeoutMs: 150 });
     r.agents.set("rn-l", lead("rn-l"));
-    await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
-    assert.deepEqual(texts(r), ["/compact", "nudge"]);
+    await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
+    assert.deepEqual(texts(r), ["/compact"]);
     assert.match(laneLog(), new RegExp(`compact-step lead agent=rn-l outcome=${outcome} .*reason=${reason}.*falling through to handoff`));
+    // Same idle: does not spin
     await step(r, "rn-l", FLAG + 9);
     assert.equal(compacts(r).length, 1);
-    assert.equal(r.agents.get("rn-l").labels["handoff-nudged"], "1");
+    assert.equal(r.agents.get("rn-l").labels["handoff-nudged"], undefined);
+    // Later idle after a new turn: retries compaction
+    r.agents.get("rn-l").status = "running";
+    await step(r, "rn-l", FLAG + 11);
+    r.agents.get("rn-l").status = "idle";
+    await step(r, "rn-l", FLAG + 15, () => compactLogs() >= 2 && !compactPending.has("rn-l"));
+    assert.equal(compacts(r).length, 2);
+    assert.deepEqual(texts(r), ["/compact", "/compact"]);
     w.stop();
   });
 }
 
-test("idea-2880: a non-Claude lead with no compact path (gemini) hands off at the flag as before: nudge, no /compact", async () => {
+test("Hub80: a non-Claude lead with no compact path (gemini) sends no 150k nudge and keeps working", async () => {
   const { r, w, laneLog } = setup("ok");
   r.agents.set("rn-g", { ...lead("rn-g"), provider: "gemini" });
-  await step(r, "rn-g", FLAG + 5, () => texts(r).includes("nudge"));
-  assert.deepEqual(texts(r), ["nudge"]);
+  await step(r, "rn-g", FLAG + 5);
+  assert.deepEqual(texts(r), []);
   assert.equal(r.agents.get("rn-g").labels[COMPACT_COUNT_LABEL], undefined, "no attempt counted");
-  assert.doesNotMatch(laneLog(), /compact-step lead/);
+  assert.doesNotMatch(laneLog(), /agent=rn-g/);
   w.stop();
 });
 
@@ -267,26 +274,26 @@ test("lead: re-armed after the meter drops; the second crossing compacts again (
   w.stop();
 });
 
-test("lead: a compaction that lands inside the hysteresis band is not re-armed: the next crossing nudges", async () => {
+test("lead: a compaction that lands inside the hysteresis band is not re-armed: no 2nd /compact, no 150k nudge", async () => {
   const { r, w, compactLogs } = setup("ok");
   r.okAfter = IN_BAND;
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
   await step(r, "rn-l", IN_BAND);
-  await step(r, "rn-l", FLAG + 7, () => texts(r).at(-1) === "nudge");
-  assert.deepEqual(texts(r), ["/compact", "nudge"]);
+  await step(r, "rn-l", FLAG + 7);
+  assert.deepEqual(texts(r), ["/compact"]);
   w.stop();
 });
 
-test("lead: a compaction attempt comes before each soft stage (flag nudge, 250k packet); each stage tried once per crossing", async () => {
-  const { r, w } = setup("over");
+test("lead: a compaction attempt comes before the 250k packet stage (no 150k nudge); each stage tried once per crossing", async () => {
+  const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
-  assert.deepEqual(texts(r), ["/compact", "nudge"]);
+  await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
+  assert.deepEqual(texts(r), ["/compact"]);
   await step(r, "rn-l", FLAG + 9); // same crossing, same stage: no second attempt (loop guard)
-  assert.deepEqual(texts(r), ["/compact", "nudge"]);
+  assert.deepEqual(texts(r), ["/compact"]);
   await step(r, "rn-l", AUTO + 5, () => texts(r).includes("packet") && !compactPending.has("rn-l"));
-  assert.deepEqual(texts(r), ["/compact", "nudge", "/compact", "packet"]);
+  assert.deepEqual(texts(r), ["/compact", "/compact", "packet"]);
   assert.equal(r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL], String(AUTO));
   await step(r, "rn-l", AUTO + 9);
   assert.equal(compacts(r).length, 2);
@@ -294,27 +301,27 @@ test("lead: a compaction attempt comes before each soft stage (flag nudge, 250k 
 });
 
 test("lead: an ok compaction at the 250k stage skips the packet stage", async () => {
-  const { r, w } = setup("over");
+  const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge
+  await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
   r.mode = "ok";
   r.okAfter = 200_000;
   r.agents.get("rn-l").lastUsage = { contextWindowUsedTokens: AUTO + 5, inputTokens: AUTO + 5 };
   const res = await w.evaluate({ ...r.agents.get("rn-l"), labels: { ...r.agents.get("rn-l").labels } });
   assert.equal(res.result.stage, "compact");
-  assert.deepEqual(texts(r), ["/compact", "nudge", "/compact"]);
+  assert.deepEqual(texts(r), ["/compact", "/compact"]);
   w.stop();
 });
 
-test("lead: a failed compaction falls through to the unchanged nudge; not retried in the same crossing", async () => {
-  const { r, w } = setup("fail");
+test("lead: a failed compaction sends no 150k nudge and does not spin on the same idle", async () => {
+  const { r, w, compactLogs } = setup("fail");
   r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
-  assert.deepEqual(texts(r), ["/compact", "nudge"]);
+  await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
+  assert.deepEqual(texts(r), ["/compact"]);
   await step(r, "rn-l", FLAG + 6);
   await step(r, "rn-l", FLAG + 7);
   assert.equal(compacts(r).length, 1);
-  assert.equal(r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL], String(FLAG));
+  assert.equal(r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL], "");
   w.stop();
 });
 
@@ -373,29 +380,28 @@ test("lead: a handoff already under way (packet prompted) is not compacted", asy
   w.stop();
 });
 
-test("lead: the stage write after a failed attempt keeps the attempt labels (runner merges labels; no stale clear)", async () => {
-  // idea-2912: a timed-out attempt stays counted (the /compact turn may still land); a send failure is rolled back (next test).
+test("lead: a timed-out attempt stays counted and clears vs.compact-stage for later-idle retry (no 150k nudge)", async () => {
   const { r, w } = setup("timeout", { timeoutMs: 150 });
   r.agents.set("rn-l", lead("rn-l", { [COMPACTED_AT]: "", [COMPACT_STAGE_LABEL]: "", [COMPACT_COUNT_LABEL]: "2" }));
-  await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["handoff-nudged"] === "1" && !compactPending.has("rn-l"));
+  await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["vs.compact-outcome"] === "timeout" && !compactPending.has("rn-l"));
   const l = r.agents.get("rn-l").labels;
   assert.ok(l[COMPACTED_AT]);
-  assert.equal(l[COMPACT_STAGE_LABEL], String(FLAG));
+  assert.equal(l[COMPACT_STAGE_LABEL], "");
   assert.equal(l[COMPACT_COUNT_LABEL], "3");
-  assert.equal(l["handoff-nudged"], "1");
+  assert.equal(l["handoff-nudged"], undefined);
   w.stop();
 });
 
-test("idea-2912: a lead compaction that never ran (send failed) keeps the crossing's stage but not the count or compacted stamp", async () => {
+test("idea-2912: a lead compaction that never ran (send failed) rolls back count and compacted stamp, clears stage for later-idle retry (never spins)", async () => {
   const { r, w } = setup("fail");
   r.agents.set("rn-l", lead("rn-l", { [COMPACTED_AT]: "", [COMPACT_STAGE_LABEL]: "", [COMPACT_COUNT_LABEL]: "2" }));
-  await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["handoff-nudged"] === "1" && !compactPending.has("rn-l"));
+  await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["vs.compact-outcome"] === "failed" && !compactPending.has("rn-l"));
   const l = r.agents.get("rn-l").labels;
   assert.equal(l[COMPACTED_AT], "", "no compacted stamp for an attempt that never ran");
-  assert.equal(l[COMPACT_STAGE_LABEL], String(FLAG), "loop guard kept: this crossing is not retried");
+  assert.equal(l[COMPACT_STAGE_LABEL], "", "cleared so a later idle can retry");
   assert.equal(l[COMPACT_COUNT_LABEL], "2", "the failed attempt is not counted toward the life cap");
   await step(r, "rn-l", FLAG + 9);
-  assert.equal(compacts(r).length, 1);
+  assert.equal(compacts(r).length, 1, "does not spin on the same idle");
   w.stop();
 });
 
@@ -455,7 +461,7 @@ test("K2b r1: agy Buddy: the post-compact estimate does not re-arm; a still-over
   w.stop();
 });
 
-test("K2b r1: agy lead: the post-compact estimate does not re-arm; a still-over real reading nudges (no 2nd /compact)", async () => {
+test("K2b r1: agy lead: the post-compact estimate does not re-arm; a still-over real reading sends no 150k nudge and no 2nd /compact", async () => {
   const { r, w, compactLogs } = setup("ok");
   r.okAfter = 4_000;
   r.agents.set("rn-l", { ...lead("rn-l"), provider: "antigravity-cli" });
@@ -465,8 +471,8 @@ test("K2b r1: agy lead: the post-compact estimate does not re-arm; a still-over 
   estimate(r, "rn-l", 4_000);
   await tick(100);
   assert.equal(r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL], String(FLAG), "not re-armed on the estimate");
-  await step(r, "rn-l", FLAG + AGY + 7, () => texts(r).at(-1) === "nudge");
-  assert.deepEqual(texts(r), ["/compact", "nudge"]);
+  await step(r, "rn-l", FLAG + AGY + 7);
+  assert.deepEqual(texts(r), ["/compact"]);
   w.stop();
 });
 
@@ -518,21 +524,14 @@ test("tracker: re-arm needs a real drop -- 25% under the tried stage as well as 
   assert.equal(t.decide({ id: "y", labels: {} }, REARM_LINE - 1, [FLAG, AUTO]).action, "rearm"); // 250k stage: the 90%-of-flag line binds
 });
 
-test("lead: an ok compaction clears the stale soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
+test("lead: an ok compaction clears any legacy stale soft flag (needs-you trio, handoff-nudged/-flagged) with no 150k nudge", async () => {
   const { r, w, compactLogs } = setup("over");
-  r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge (idea-2821: no needs-you)
-  assert.equal(r.agents.get("rn-l").labels["needs-you"], undefined);
-  r.agents.set("rn-l", { ...r.agents.get("rn-l"), labels: { ...r.agents.get("rn-l").labels, "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" } }); // an older build's flag
+  r.agents.set("rn-l", lead("rn-l", { "handoff-nudged": "1", "handoff-flagged": "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" }));
   r.mode = "ok";
-  await step(r, "rn-l", AUTO + 5, () => compactLogs() >= 2 && r.agents.get("rn-l").labels["handoff-nudged"] === "" && !compactPending.has("rn-l")); // 250k stage compacts ok
-  let l = r.agents.get("rn-l").labels;
+  await step(r, "rn-l", AUTO + 5, () => compactLogs() >= 1 && r.agents.get("rn-l").labels["handoff-nudged"] === "" && !compactPending.has("rn-l"));
+  const l = r.agents.get("rn-l").labels;
   assert.deepEqual([l["needs-you"], l["needs-you-reason"], l["needs-you-at"], l["handoff-nudged"], l["handoff-flagged"]], ["", "", "", "", ""]);
-  assert.equal(w.coordinator.state.flagged150.has("rn-l"), false);
-  await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL] === ""); // re-arm
-  r.mode = "over";
-  await step(r, "rn-l", FLAG + 7, () => texts(r).length === 5 && !compactPending.has("rn-l"));
-  assert.deepEqual(texts(r), ["/compact", "nudge", "/compact", "/compact", "nudge"]);
+  assert.deepEqual(texts(r), ["/compact"]);
   w.stop();
 });
 
@@ -2397,12 +2396,12 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
     assert.equal(texts(r).includes("nudge"), false);
 
-    // Turn ends (idle) still over 150k -> SOFT_FLAG_NUDGE fires immediately
+    // Turn ends (idle) still over 150k -> Hub80: NO 150k nudge; lead keeps working until 250k
     a.status = "idle";
     const idleEval = await w.evaluate({ ...a });
-    assert.equal(idleEval.result.stage, "flag-150");
-    assert.equal(idleEval.result.triggered, true);
-    assert.equal(texts(r).includes("nudge"), true);
+    assert.equal(idleEval.result.stage, "none");
+    assert.equal(idleEval.result.triggered, false);
+    assert.deepEqual(texts(r), []);
     w.stop();
   }
 

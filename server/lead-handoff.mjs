@@ -98,13 +98,6 @@ export const STALE_PREDECESSOR_MS =
   Number(process.env.VS_STALE_PREDECESSOR_MS) || 30 * 60 * 1000; // 30 min stuck starting/queued
 
 export { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch };
-export const SOFT_FLAG_NUDGE =
-  "VibeSquad automatic context-limit notice (not from the owner): this chat is near its size limit. Nothing is paused: you still own the lane and keep dispatching until your successor is up. Running workers carry on. Next step: run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
-export const LEGACY_SOFT_FLAG_NUDGE_PREFIX = "Wrap up: stop dispatching";
-export function isSoftFlagNudgeText(text) {
-  const s = String(text ?? "");
-  return s === SOFT_FLAG_NUDGE || s.startsWith(LEGACY_SOFT_FLAG_NUDGE_PREFIX);
-}
 // The keys a retire write owns (role, ord, handoff-successor). Retire paths build them on top of a label snapshot; only these
 // are sent, so a snapshot read before awaits never reverts a label written since (labels merge per key in the runner).
 const RETIRE_KEYS = ["role", "ord", "handoff-successor"];
@@ -2206,6 +2199,7 @@ export function isAgentNotFoundError(err) {
   return /not[ _-]?found|no such agent|unknown agent|\b404\b/i.test(String(err?.message ?? err));
 }
 
+/** Clear module-level lead handoff state (tests only). */
 export function resetLeadHandoffState() {
   sharedHttpEvictedSuccessors.clear();
   sharedHttpInFlightBySlot.clear();
@@ -2222,7 +2216,7 @@ export function resetLeadHandoffState() {
 
 export function createLeadHandoffCoordinator(deps = {}) {
   const rootDir = deps.rootDir || REPO_ROOT;
-  const flagged150 = new Set();
+  const compactRetryWait = new Map(); // leadId -> { cap } after a failed/timed-out compaction until a new turn runs
   const writePrompted250 = new Set();
   const autoHandedOff250 = new Set();
   const turnRotated = new Set();
@@ -3583,7 +3577,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
     // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
     const softFlagClear = async (what) => {
-      flagged150.delete(lead.id);
       const patch = {};
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
@@ -3945,6 +3938,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
+    const leadStatusLower = String(lead.status ?? "").trim().toLowerCase();
+    if (leadStatusLower === "running" || leadStatusLower === "starting" || leadStatusLower === "initializing" || leadStatusLower === "queued") {
+      compactRetryWait.delete(lead.id);
+    }
+
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // idea-3051: a lead already at the turn-rotation cap skips compaction and rotates directly below.
@@ -3952,7 +3950,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !turnRotationDue && !handoffUnderway() && !isDeadForCompact(lead)) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity });
-      if (plan.action === "rearm") {
+      const retryWait = compactRetryWait.get(lead.id);
+      if (plan.action === "compact" && retryWait && retryWait.cap >= plan.cap) {
+        // Wait for a later turn/idle before retrying a failed/timed-out compaction (never spin on the same idle).
+      } else if (plan.action === "rearm") {
+        compactRetryWait.delete(lead.id);
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
@@ -3964,6 +3966,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
           .catch((e) => { console.warn(`[vibesquad] compact re-arm ${lead.id}: ${e?.message ?? e}`); return true; });
         if (!ok) return { stage: "changed", triggered: false, usedTokens: used };
       } else if (plan.action === "life-cap") {
+        compactRetryWait.delete(lead.id);
         compactCrossing.record(lead.id, plan.cap, plan.count);
         labels = { ...labels, ...plan.labels };
         const ok = await patchLeadLabels(lead, plan.labels, { what: "compact life-cap" })
@@ -3978,12 +3981,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
           .catch(() => null);
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
-        if (!compactNotAttempted(res)) {
-          // idea-2912: an attempt that never compacted (res.uncounted) keeps this crossing's loop guard but not the count / stamp.
-          compactCrossing.record(lead.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
-          labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
-        }
         if (res?.outcome === "ok") {
+          compactRetryWait.delete(lead.id);
+          compactCrossing.record(lead.id, plan.cap, plan.count);
+          labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString() };
           const patch = {
             ...(await softFlagClear("compact soft-flag clear")),
             ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
@@ -4020,14 +4021,41 @@ export function createLeadHandoffCoordinator(deps = {}) {
             ...(postCompactNote ? { postCompactNote } : {}),
           };
         }
-        // idea-3849: record failed/timeout/still-over compaction outcome on the lead so a follow-up self-handoff is allowed.
-        if (res?.outcome === "failed" || res?.outcome === "timeout" || res?.outcome === "still-over") {
-          labels = { ...labels, [COMPACT_OUTCOME_LABEL]: res.outcome };
-          await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: res.outcome }, { what: "compact outcome stamp" })
+        // Failed or timed-out compaction (or thrown error): allow retry at a later idle (after a new turn runs) rather than
+        // locking the stage permanently. The hard-cap stop below still falls straight through to Stage 4.
+        if (res?.reason === "hard-cap") {
+          compactRetryWait.delete(lead.id);
+          if (!compactNotAttempted(res)) {
+            compactCrossing.record(lead.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
+            labels = { ...labels, ...plan.labels, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: new Date().toISOString() }) };
+          }
+          if (Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
+        } else if (!compactNotAttempted(res) && res?.outcome === "still-over") {
+          compactRetryWait.delete(lead.id);
+          compactCrossing.record(lead.id, plan.cap, plan.count);
+          labels = { ...labels, ...plan.labels, [COMPACTED_AT]: new Date().toISOString(), [COMPACT_OUTCOME_LABEL]: "still-over" };
+          await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: "still-over" }, { what: "compact outcome stamp" })
             .catch((e) => console.warn(`[vibesquad] compact outcome stamp ${lead.id}: ${e?.message ?? e}`));
+        } else if (!compactNotAttempted(res)) {
+          const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
+          compactCrossing.rearm(lead.id, nextCount);
+          compactRetryWait.set(lead.id, { cap: plan.cap });
+          const retryPatch = {
+            [COMPACT_STAGE_LABEL]: "",
+            ...(res?.uncounted && res?.rollback ? res.rollback : {}),
+            ...(res?.outcome === "failed" || res?.outcome === "timeout" ? { [COMPACT_OUTCOME_LABEL]: res.outcome } : {}),
+          };
+          labels = { ...labels, ...retryPatch };
+          await patchLeadLabels(lead, retryPatch, { what: "compact retry clear" })
+            .catch((e) => console.warn(`[vibesquad] compact retry clear ${lead.id}: ${e?.message ?? e}`));
         }
-        // The raw meter passed the hard cap while the compaction waited: the forced handoff below runs now, not at the next upsert.
-        if (res?.reason === "hard-cap" && Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
+      } else if (used < flagTokens * 0.9 && labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared") {
+        // After a failed/timed-out attempt already cleared vs.compact-stage for later retry, still mark outcome cleared once back under re-arm.
+        compactRetryWait.delete(lead.id);
+        const patch = { [COMPACT_OUTCOME_LABEL]: "cleared" };
+        labels = { ...labels, ...patch };
+        await patchLeadLabels(lead, patch, { what: "compact outcome clear" })
+          .catch((e) => console.warn(`[vibesquad] compact outcome clear ${lead.id}: ${e?.message ?? e}`));
       }
     }
 
@@ -4357,36 +4385,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Stage 1: >= flagTokens (LEAD_FLAG_DEFAULT unless configured), after this crossing's compaction fell through; once per lead. The result retains the legacy stage ID.
-    // idea-2821: the flag is a nudge to the lead only (SOFT_FLAG_NUDGE). It never sets needs-you: the owner has nothing to decide,
-    // the 250k auto-handoff follows on its own.
-    if (used >= flagTokens) {
-      // "handoff-nudged" (not "handoff-flagged") proves the nudge went out: the browser used to pre-set handoff-flagged as a display flag,
-      // which silently suppressed the nudge for three leads in a row.
-      if (flagged150.has(lead.id) || labels["handoff-nudged"] === "1") {
-        return { stage: "flag-150", triggered: false, usedTokens: used };
-      }
-      flagged150.add(lead.id);
-      // Only the two stamp keys, pinned on the role and the nudge stamp as read: a lead retired during the awaits above (or
-      // nudged by another coordinator) gets no write and no nudge.
-      let claimed = false;
-      await rollbackOnThrow(flagged150, lead.id, async () => {
-        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-nudged": "1" }, { pin: stampPin(labels, "handoff-nudged"), what: "flag nudge stamp" });
-        if (claimed) await sendMessage(lead.id, SOFT_FLAG_NUDGE);
-      });
-      if (!claimed) {
-        flagged150.delete(lead.id);
-        return { stage: "changed", triggered: false, usedTokens: used };
-      }
-      return {
-        stage: "flag-150",
-        triggered: true,
-        usedTokens: used,
-        reason: SOFT_FLAG_REASON,
-        nudge: SOFT_FLAG_NUDGE,
-      };
-    }
-
+    // Hub80: no ~150k wrap-up nudge is sent to leads on any provider. Compaction runs above where supported; if it fails or the
+    // provider cannot compact, the lead keeps working and the 250k auto-handoff / 300k hard cap take over on their own.
     return { stage: "none", triggered: false, usedTokens: used };
   }
 
@@ -4446,7 +4446,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       [COMPACT_OUTCOME_LABEL]: outcome,
     };
     if (outcome === "ok") {
-      flagged150.delete(lead.id);
+      compactRetryWait.delete(lead.id);
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
       if (tokenFlagClearOps(labels).length) {
@@ -4486,7 +4486,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
     getPendingTakeover: (successorId) => pendingTakeover.get(String(successorId ?? "")) ?? null,
     deletedHeartbeats,
     state: {
-      flagged150,
       writePrompted250,
       autoHandedOff250,
       turnRotated,
@@ -4496,6 +4495,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       confirmedTakeovers,
       hardCapWaitSince,
       recordedAutoCompactSeq,
+      compactRetryWait,
     },
   };
 }

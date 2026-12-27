@@ -26,7 +26,6 @@ import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
-  SOFT_FLAG_NUDGE,
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
   appendVsLogEntry,
@@ -338,39 +337,36 @@ test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, 
     assert.equal(belowFlag.triggered, false);
     assert.equal(belowFlag.stage, "none");
 
-    // Step 1: the flag -> Soft flag + nudge fires ONCE
+    // Step 1: the flag -> Hub80: NO 150k wrap-up nudge, lead keeps working until 250k
     const firstFlag = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT });
-    assert.equal(firstFlag.triggered, true);
-    assert.equal(firstFlag.stage, "flag-150");
-    assert.equal(lead.labels["handoff-flagged"], "1");
-    assert.equal(lead.labels["needs-you"], undefined, "idea-2821: the flag never raises an owner needs-you");
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0].id, lead.id);
-    assert.equal(messages[0].text, SOFT_FLAG_NUDGE);
-    // idea-214: a plain send. It asks the lead to start its handoff and fires once (handoff-nudged), so a drop would lose it.
-    assert.equal(messages[0].steerOnly, undefined, "the flag nudge may wake an idle lead");
+    assert.equal(firstFlag.triggered, false);
+    assert.equal(firstFlag.stage, "none");
+    assert.equal(lead.labels["handoff-nudged"], undefined);
+    assert.equal(lead.labels["handoff-flagged"], undefined);
+    assert.equal(lead.labels["needs-you"], undefined);
+    assert.equal(messages.length, 0);
 
-    // Repeated evaluation at the flag / 200k -> does NOT fire again
+    // Repeated evaluation at the flag / 200k -> still nothing sent
     const repeatedFlag = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT });
     const r180 = await coordinator.evaluateLead(lead, { usedTokens: 200_000 });
     assert.equal(repeatedFlag.triggered, false);
     assert.equal(r180.triggered, false);
-    assert.equal(messages.length, 1);
+    assert.equal(messages.length, 0);
 
     // Step 2a: 250k while lead is running -> sends write-handoff prompt ONCE and waits for idle
     lead.status = "running";
     const r250RunningA = await coordinator.evaluateLead(lead, { usedTokens: 250_000 });
     assert.equal(r250RunningA.triggered, true);
     assert.equal(r250RunningA.stage, "prompt-250");
-    assert.equal(messages.length, 2);
-    assert.equal(messages[1].text, WRITE_HANDOFF_PROMPT);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].text, WRITE_HANDOFF_PROMPT);
     // idea-214: a plain send. With no packet an idle lead must be woken to write one; a dropped prompt would stall the ladder.
-    assert.equal(messages[1].steerOnly, undefined, "the write-handoff prompt may wake an idle lead");
+    assert.equal(messages[0].steerOnly, undefined, "the write-handoff prompt may wake an idle lead");
     assert.equal(createdAgents.length, 0);
 
     const r250RunningB = await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
     assert.equal(r250RunningB.triggered, false);
-    assert.equal(messages.length, 2);
+    assert.equal(messages.length, 1);
 
     // Step 2b: Lead writes packet and becomes idle at 250k -> auto-handoff fires ONCE
     const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", env.vsHome);
@@ -2127,7 +2123,7 @@ for (const [kind, res] of [
   ["still over", { outcome: "still-over", after: LEAD_FLAG_DEFAULT + 5 }],
   ["thrown", null],
 ]) {
-  test(`idea-2880: a ${kind} lead compaction falls through to the unchanged flag nudge (once per crossing)`, async () => {
+  test(`Hub80: a ${kind} lead compaction sends no 150k nudge; retries on a later idle for transient failures`, async () => {
     const env = makeTempEnv();
     const prevHome = process.env.VIBESQUAD_HOME;
     process.env.VIBESQUAD_HOME = env.vsHome;
@@ -2136,13 +2132,21 @@ for (const [kind, res] of [
       const h = compactFirstCoordinator(env, async () => { calls += 1; if (!res) throw new Error("compact-step crashed"); return res; });
       const lead = h.addLead("lead-ft");
       const first = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
-      assert.equal(first.stage, "flag-150");
-      assert.equal(first.triggered, true);
-      assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
-      const again = await h.coordinator.evaluateLead(h.agents.get("lead-ft"), { usedTokens: LEAD_FLAG_DEFAULT + 9 });
-      assert.equal(again.triggered, false);
-      assert.equal(calls, 1, "the crossing is not tried again");
+      assert.equal(first.stage, "none");
+      assert.equal(first.triggered, false);
+      assert.deepEqual(h.messages, []);
+      // Same idle: never spins
+      const sameIdle = await h.coordinator.evaluateLead(h.agents.get("lead-ft"), { usedTokens: LEAD_FLAG_DEFAULT + 9 });
+      assert.equal(sameIdle.triggered, false);
+      assert.equal(calls, 1, "does not spin on the same idle");
       assert.equal(h.created.length, 0);
+      // After a new turn runs and returns to idle: transient failures retry; still-over stays done
+      const cur = h.agents.get("lead-ft");
+      await h.coordinator.evaluateLead({ ...cur, status: "running" }, { usedTokens: LEAD_FLAG_DEFAULT + 12 });
+      await h.coordinator.evaluateLead({ ...cur, status: "idle" }, { usedTokens: LEAD_FLAG_DEFAULT + 15 });
+      const expectedCalls = res?.outcome === "still-over" ? 1 : 2;
+      assert.equal(calls, expectedCalls, `kind=${kind}`);
+      assert.deepEqual(h.messages, []);
     } finally {
       if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
       env.cleanup();
@@ -2168,7 +2172,7 @@ test("idea-3849: a lead past 5 compactions keeps compacting in place (no life ca
   }
 });
 
-test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still hands off at the flag", async () => {
+test("Hub80: a non-Claude lead with no compact path (no-compact skip) sends no 150k nudge and keeps working", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -2176,8 +2180,9 @@ test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still 
     const h = compactFirstCoordinator(env, async () => ({ outcome: "skipped", reason: "no-compact" }));
     const lead = h.addLead("lead-gem", {}, "gemini");
     const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
-    assert.equal(res.stage, "flag-150");
-    assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+    assert.equal(res.stage, "none");
+    assert.equal(res.triggered, false);
+    assert.deepEqual(h.messages, []);
     assert.equal(h.agents.get("lead-gem").labels[COMPACT_COUNT_LABEL], undefined, "no attempt counted");
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;

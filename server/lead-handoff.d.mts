@@ -65,9 +65,6 @@ export const LEAD_TURN_HANDOFF_DEFAULT: number;
 export const TURN_ROTATION_LABEL: string;
 export const STALE_PREDECESSOR_MS: number;
 export const SOFT_FLAG_REASON: string;
-export const SOFT_FLAG_NUDGE: string;
-export const LEGACY_SOFT_FLAG_NUDGE_PREFIX: string;
-export function isSoftFlagNudgeText(text: unknown): boolean;
 export const HANDOFF_NO_HOLD_LINE: string;
 export const RECENT_OWNER_MESSAGES_HEADING: string;
 export const RECENT_OWNER_MAX_COUNT: number;
@@ -178,7 +175,6 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
   getPendingTakeover(successorId: string): any;
   deletedHeartbeats: string[];
   state: {
-    flagged150: Set<string>;
     writePrompted250: Set<string>;
     autoHandedOff250: Set<string>;
     turnRotated: Set<string>;
@@ -186,6 +182,7 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
     selfHandedOff: Set<string>;
     pendingTakeover: Map<string, any>;
     confirmedTakeovers: Set<string>;
+    compactRetryWait: Map<string, { cap: number }>;
   };
 };
 export const AGENT_HANDOFF_TRIGGERS: Readonly<Set<string>>;

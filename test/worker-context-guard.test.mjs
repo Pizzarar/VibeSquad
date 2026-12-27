@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { workerRepo } from "./helpers/worker-branch.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
-import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT } from "../server/lead-handoff.mjs";
 import {
   WORKER_HARD_DEFAULT,
   WORKER_REVIEWER_WIP_NUDGE,
@@ -493,8 +493,8 @@ test("leads, Buddies and Overlords keep their own ladders (roster pass included)
   r.roster();
   await tick();
   w.stop();
-  assert.deepEqual(to(r, "rn-lead").map((s) => s.text), [SOFT_FLAG_NUDGE]);
-  assert.deepEqual(to(r, "rn-ovl").map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  assert.deepEqual(to(r, "rn-lead").map((s) => s.text), []);
+  assert.deepEqual(to(r, "rn-ovl").map((s) => s.text), []);
   assert.deepEqual(to(r, "rn-buddy").map((s) => s.text), [BRAINSTORM_WARN_NUDGE]);
   assert.ok(!r.sent.some((s) => s.text === WORKER_WRAP_NUDGE));
   assert.equal(existsSync(workerGuardMarksPath(home)), false);

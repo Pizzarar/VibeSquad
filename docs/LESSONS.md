@@ -248,11 +248,7 @@ compact `<!-- vibesquad:lessons:begin -->` digest into prompts.
 - **Symptom:** Leads ran out of context mid-dispatch, or handed off too late.
 - **Root Cause (How We Got Here):** The old rule was a blunt "100k stop / 130k handoff"; no soft flag,
   no auto path, no hard ceiling.
-- **Rule / Fix:** At the lead flag (~150k, `leadFlagTokens`) VS compacts the lead in place and it keeps
-  working (idea-2880 compact-first). Hand off only when VS asks (its wrap-up nudge after a failed
-  compaction, the life cap, or a provider without compaction) or the work is wedged. VS auto-hands off
-  at 250k (spawn `ordN+1` successor with the handoff doc, lane summary and latest plan, retire the old lead only after the successor confirms); hard cap 300k (VS writes the handoff from
-  `vs log` if none exists). Re-point in-flight workers to the successor.
+- **Rule / Fix:** At the lead flag (~150k, `leadFlagTokens`) VS compacts the lead in place where supported; if compaction fails or the provider cannot compact, the lead keeps working (no 150k wrap-up nudge, Hub80). VS auto-hands off at 250k (spawn `ordN+1` successor with the handoff doc, lane summary and latest plan, retire the old lead only after the successor confirms); hard cap 300k (VS writes the handoff from `vs log` if none exists). Re-point in-flight workers to the successor.
 - **Evidence:** `docs/PLAN_LEAD_HANDOFF.md`; `docs/ROLE_PACKS.md` lead pack.
 
 ### 5.3 Roster plugin / config drift corrupted the brief and bloated spawns

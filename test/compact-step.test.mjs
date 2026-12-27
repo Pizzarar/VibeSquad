@@ -7,7 +7,7 @@ import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
-import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
+import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "../server/lead-handoff.mjs";
 
 test("compact commands honor a new provider's registry capability", () => {
   const registry = { acme: { compact: { focus: true, aliases: ["acme-cli"] } }, other: {} };
@@ -142,7 +142,7 @@ test("providers without a working /compact (codex / opencode): no /compact, old 
   await tick(200);
   assert.equal(compacts(r).length, 0);
   assert.equal(restarts.length, 1);
-  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  assert.deepEqual(r.sent.map((s) => s.text), [], "Hub80: no 150k wrap-up nudge for no-compact lead");
   w.stop();
 });
 
@@ -300,14 +300,14 @@ test("lead: compacted under the soft flag -> no nudge, no handoff, same id", asy
   w.stop();
 });
 
-test("lead: still over / timeout -> the unchanged ladder runs (soft nudge)", async () => {
+test("lead: still over / timeout -> no 150k soft nudge; lead keeps working", async () => {
   for (const mode of ["over", "timeout"]) {
     const { r, watch } = setup(mode);
     r.agents.set("rn-l", lead("rn-l"));
     const w = watch();
     r.usage("rn-l", LEAD_FLAG_DEFAULT + 5);
     await tick(500);
-    assert.deepEqual(r.sent.map((s) => s.text), [`/compact ${LEAD_COMPACT_FOCUS}`, SOFT_FLAG_NUDGE], mode);
+    assert.deepEqual(r.sent.map((s) => s.text), [`/compact ${LEAD_COMPACT_FOCUS}`], mode);
     assert.equal(r.created.length, 0, mode);
     w.stop();
   }
@@ -328,7 +328,7 @@ test("lead: past the hard cap -> forced handoff at once, no compaction attempt f
 });
 
 for (const [label, extra] of [["errored", { status: "error" }], ["lost", { status: "idle", lost: true }]]) {
-  test(`K2b lead ${label} past the soft flag: no /compact, no stamp, the pre-K2 ladder runs (nudge) instead of deferring forever`, async () => {
+  test(`K2b lead ${label} past the soft flag: no /compact, no stamp, no 150k nudge`, async () => {
     const { r, watch } = setup("ok");
     r.agents.set("rn-le", { ...lead("rn-le"), ...extra });
     const w = watch();
@@ -337,7 +337,7 @@ for (const [label, extra] of [["errored", { status: "error" }], ["lost", { statu
     assert.equal(compacts(r).length, 0);
     const l = r.agents.get("rn-le").labels;
     assert.equal(l["vs.compacted-at"], undefined);
-    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the flag soft stage ran");
+    assert.equal(l["handoff-nudged"], undefined);
     w.stop();
   });
 }

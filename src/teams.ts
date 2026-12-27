@@ -1540,9 +1540,8 @@ export function ordOf(a: PaseoAgent): number {
   return identityOrdOf({ labels: labelsOf(a) });
 }
 
-/** Lead is due a successor only after the compact-first flag fell through (idea-2880): the wrap-up nudge went out
- *  (handoff-nudged / handoff-flagged), the lead wrote handoff-ready, or context reached autoHandoffTokens (250k).
- *  At the flag itself VS compacts first, so no SPAWN SUCCESSOR there. */
+/** Lead is due a successor if an older build stamped handoff-nudged / handoff-flagged, the lead wrote handoff-ready,
+ *  or context reached autoHandoffTokens (250k). Hub80 removed the 150k wrap-up nudge; old labels are still read safely. */
 export const successorDue = (m: Member): boolean =>
   m.kind === "lead" &&
   !m.agent.archivedAt &&

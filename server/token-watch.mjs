@@ -8,10 +8,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   CAPPED_HANDOFF_LABEL,
-  SOFT_FLAG_NUDGE,
   createLeadHandoffCoordinator,
   isAgentNotFoundError,
-  isSoftFlagNudgeText,
   leadUsedTokens,
   loadTeamsConfig,
   resolveTeamAndLane,
@@ -83,46 +81,6 @@ export function startTokenWatcher({
   const warned = new Set();
   const restarted = new Set();
   const restartRetried = new Set();
-  // idea-353: the flag wrap-up nudge (sent only when compact-first did not run or did not help, idea-2880) needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
-  // woken by that watch anyway, so the notice is held and re-tried (it steers into that turn); an idle lead with nothing armed is woken once.
-  const heldNotices = new Map(); // lead id -> notice text
-  const noticeTimers = new Map();
-  const armedWatch = (id) => {
-    try {
-      return listWatches({ owner: id }, { home: baseHome }).length > 0;
-    } catch {
-      return false;
-    }
-  };
-  // Idle + nothing armed: wait one re-check for a wake we cannot see (a queued log wake starts a turn we can steer into); only if the lead
-  // is STILL idle with nothing armed is it woken, once (otherwise it would never see the flag notice).
-  const idleUnarmedSeen = new Set();
-  async function sendLeadNotice(id, text) {
-    heldNotices.delete(id);
-    const r = await runner.sendAgentPrompt(id, text, { steerOnly: true, serverPing: true });
-    if (r?.delivered !== false) {
-      idleUnarmedSeen.delete(id);
-      return r;
-    }
-    if (!armedWatch(id)) {
-      if (idleUnarmedSeen.has(id)) {
-        idleUnarmedSeen.delete(id);
-        return runner.sendAgentPrompt(id, text, { serverPing: true });
-      }
-      idleUnarmedSeen.add(id);
-    }
-    heldNotices.set(id, text);
-    if (!noticeTimers.has(id)) {
-      const t = setTimeout(() => {
-        noticeTimers.delete(id);
-        const held = heldNotices.get(id);
-        if (held) sendLeadNotice(id, held).catch((e) => console.warn(`[vibesquad] held wrap-up notice ${id}: ${e?.message ?? e}`));
-      }, noticeRecheckMs);
-      t.unref?.();
-      noticeTimers.set(id, t);
-    }
-    return { delivered: false, held: true };
-  }
   const briefPending = new Map(); // id -> ms the warn nudge (brief update) was sent; cleared by that agent's turn_ended
 
   // Compaction logs to the agent's own lane. Buddies use it by default.
@@ -147,8 +105,7 @@ export function startTokenWatcher({
       setLabels: (id, labels, name) => runner.updateAgent(id, { ...(name ? { name } : {}), labels }),
       // idea-2821 labels-if (token-flag clears + key-only lead stamp writes), only when this runner client has it (as runner-hooks).
       ...(typeof runner.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => runner.updateLabelsIf(id, op) } : {}),
-      sendMessage: (id, text, opts) =>
-        text === SOFT_FLAG_NUDGE && !opts ? sendLeadNotice(id, text) : runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
+      sendMessage: (id, text, opts) => runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
       createAgent: (p) =>
         runner.createAgent({
           config: p.config,
@@ -388,7 +345,7 @@ export function startTokenWatcher({
   }
 
   const recheck = new Set(); // waiting Buddies whose event landed while their evaluation was busy: re-run on the latest snapshot
-  const leadRecheck = new Set(); // idea-2911 / 2910 r2: leads to re-run once their busy evaluation ends (dropped nudge, lost capped successor)
+  const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
   function runEvaluate(agent, source) {
     busy.add(agent.id);
     evaluate(agent, { source })
@@ -401,61 +358,6 @@ export function startTokenWatcher({
       });
   }
 
-  // idea-2911: a steer-only flag nudge the runner accepted can still be dropped when the lead's turn ends before it rides along
-  // (ACP: steer_dropped reason=turn-ended). The handoff-nudged stamp then claims a nudge the lead never saw, and evaluateLead's
-  // repeat guard suppresses every later crossing (rn-e294498aae33: dropped 12-13, the 12-19 crossing stayed silent). A drop of
-  // the nudge clears the stamp (compare-and-clear on "1") and re-evaluates, so the flag stage sends it again (idle: held / woken).
-  // The log names the dropped input (steer_dropped.input = its seq); a drop of some other steer leaves the stamp. A log that
-  // cannot tell counts as the nudge (a stamped lead's duplicate nudge is cheap; a silent stuck lead is not).
-  // r2 (M2): every drop since the stamp counts, not only the latest (a later drop of another steer must not hide the nudge's). The
-  // stamp's time is the latest nudge input in the log: only drops after it are read (when the log has no nudge input, all drops
-  // are). Dropped = any of them names the nudge, names no input, or names an input the log does not hold. No drop to read, or a
-  // log that cannot be read, cannot prove the nudge landed: dropped.
-  // r3 (L3): the timeline event names the drop's own log seq. The runner writes the log line before it emits the event
-  // (runner/log.mjs append: appendFileSync, then the listeners), so the line is normally there; a tail that does not hold it yet
-  // (a lagging copy, a replay) is re-read once after dropLogWaitMs before "no drop to read" counts as dropped.
-  async function droppedNudge(id, dropSeq) {
-    let events;
-    for (let tries = 0; ; tries++) {
-      try { events = readEvents(id) ?? []; } catch { return true; }
-      if (!Array.isArray(events)) return true;
-      if (!Number.isInteger(dropSeq) || tries >= 1 || events.some((e) => e?.type === "steer_dropped" && e.seq === dropSeq)) break;
-      await new Promise((r) => { const t = setTimeout(r, dropLogWaitMs); t.unref?.(); });
-    }
-    const at = events.findLastIndex((e) => e?.type === "input" && isSoftFlagNudgeText(e.text));
-    const drops = events.slice(at + 1).filter((e) => e?.type === "steer_dropped");
-    if (!drops.length) return true;
-    return drops.some((drop) => {
-      if (!Number.isInteger(drop.input)) return true;
-      const input = events.findLast((e) => e?.type === "input" && e.seq === drop.input);
-      return !input || isSoftFlagNudgeText(input.text);
-    });
-  }
-  async function onSteerDropped(id, dropSeq) {
-    const seen = live.get(id);
-    if (!seen || effectiveAgentRole(seen) !== "lead") return;
-    // The runner's labels now: the stamp is written after the snapshot that triggered the nudge.
-    const fresh = typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null;
-    const agent = fresh ?? seen;
-    if (agent.labels?.["handoff-nudged"] !== "1") return;
-    if (!(await droppedNudge(id, dropSeq))) return;
-    const clear = { "handoff-nudged": "" };
-    if (typeof runner.updateLabelsIf === "function") {
-      const r = await runner.updateLabelsIf(id, { labels: clear, ifLabels: { "handoff-nudged": ["1"] } });
-      if (r?.applied !== true) return; // re-stamped or cleared since: that write wins
-    } else {
-      await runner.updateAgent(id, { labels: clear });
-    }
-    coord.state?.flagged150?.delete(id);
-    try {
-      const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-      appendVsLogEntry({ teamId, laneId, agent: id, type: "metric", text: `lead-nudge-dropped agent=${id} -> handoff-nudged cleared, re-nudge` });
-    } catch { /* logging never blocks the re-nudge */ }
-    const next = { ...agent, labels: { ...(agent.labels ?? {}), ...clear } };
-    live.set(id, next);
-    if (busy.has(id)) { leadRecheck.add(id); recheck.add(id); return; }
-    runEvaluate(next, "agent");
-  }
   // idea-2910 r2 (H1): a capped lead (handoff-capped) waits on its successor and sends no upserts of its own (its turns fail on the
   // quota wall). When that successor is removed, archived or retired before it took over, the predecessor is evaluated now: its
   // stamp is orphaned and evaluateLead clears it and hands off again (instead of the lead idling stranded until some later upsert).
@@ -667,12 +569,10 @@ export function startTokenWatcher({
         onAutoCompactEvent(ev.agentId, ev).catch((e) => console.warn(`[vibesquad] auto-compact record ${ev.agentId}: ${e?.message ?? e}`));
       }
     }
-    if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
-      onSteerDropped(ev.agentId, ev.seq).catch((e) => console.warn(`[vibesquad] dropped nudge ${ev.agentId}: ${e?.message ?? e}`));
-    }
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
+      coord.state?.compactRetryWait?.delete(ev.agentId);
       workers.endEpisode(ev.agentId); // not gated by `busy`: a dropped idle upsert must not carry the soft rung into the next turn
     }
     const source = ev.kind === "roster" ? "roster" : "agent";
@@ -701,8 +601,6 @@ export function startTokenWatcher({
     claimTimers.clear();
     for (const t of hardCapTimers.values()) clearTimeout(t);
     hardCapTimers.clear();
-    for (const t of noticeTimers.values()) clearTimeout(t);
-    noticeTimers.clear();
     for (const t of briefTimers.values()) clearTimeout(t);
     briefTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);
@@ -713,5 +611,3 @@ export function startTokenWatcher({
   };
   return { stop: stopAll, evaluate, coordinator: coord, workerGuard: workers };
 }
-
-export { SOFT_FLAG_NUDGE };

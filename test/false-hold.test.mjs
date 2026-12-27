@@ -7,19 +7,19 @@ import { tmpdir } from "node:os";
 import * as leadHandoff from "../server/lead-handoff.mjs";
 import {
   HANDOFF_NO_HOLD_LINE,
-  LEGACY_SOFT_FLAG_NUDGE_PREFIX,
+  LEAD_AUTO_HANDOFF_DEFAULT,
+  LEAD_FLAG_DEFAULT,
   RECENT_OWNER_MAX_COUNT,
   RECENT_OWNER_MAX_MESSAGE_CHARS,
   RECENT_OWNER_MAX_TOTAL_CHARS,
   RECENT_OWNER_MESSAGES_HEADING,
-  SOFT_FLAG_NUDGE,
   WRITE_HANDOFF_PROMPT,
   buildSuccessorPrompt,
   collectPostCompactRecords,
   createLeadHandoffCoordinator,
   handoffTriggerFact,
-  isSoftFlagNudgeText,
   readRecentOwnerMessages,
+  resetLeadHandoffState,
 } from "../server/lead-handoff.mjs";
 import { BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
 import { WORKER_REVIEWER_WRAP_NUDGE, WORKER_WRAP_NUDGE_NO_RESUME } from "../server/worker-context-guard.mjs";
@@ -47,17 +47,12 @@ function mkTmp(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-test("part 1 + M4: automatic wrap-up nudges are automatic, not from the owner, and do not idle the lane", () => {
-  assert.match(SOFT_FLAG_NUDGE, /automatic/i);
-  assert.match(SOFT_FLAG_NUDGE, /not from the owner/i);
-  assert.match(SOFT_FLAG_NUDGE, /size limit/i);
-  assert.match(SOFT_FLAG_NUDGE, /nothing is paused/i);
-  assert.match(SOFT_FLAG_NUDGE, /still own the lane/i);
-  assert.match(SOFT_FLAG_NUDGE, /keep dispatching/i);
-  assert.match(SOFT_FLAG_NUDGE, /running workers carry on/i);
-  assert.doesNotMatch(SOFT_FLAG_NUDGE, /start no new block/i);
-  assert.match(SOFT_FLAG_NUDGE, /vs handoff --judgment-file/);
-  assert.match(SOFT_FLAG_NUDGE, /handoff_lead/);
+const LEGACY_NUDGE_TEXT = "Wrap up: stop dispatching new blocks, let in-flight workers finish";
+
+test("part 1 + Hub80: 150k lead wrap-up nudge is removed; remaining automatic notices say not from the owner / not a hold", () => {
+  assert.equal(leadHandoff.SOFT_FLAG_NUDGE, undefined);
+  assert.equal(leadHandoff.LEGACY_SOFT_FLAG_NUDGE_PREFIX, undefined);
+  assert.equal(leadHandoff.isSoftFlagNudgeText, undefined);
 
   assert.match(WRITE_HANDOFF_PROMPT, /^Write handoff now: run/);
   assert.match(WRITE_HANDOFF_PROMPT, /not from the owner/i);
@@ -71,11 +66,83 @@ test("part 1 + M4: automatic wrap-up nudges are automatic, not from the owner, a
   for (const w of [WORKER_WRAP_NUDGE_NO_RESUME, WORKER_REVIEWER_WRAP_NUDGE]) {
     assert.match(w, /automatic VibeSquad notice, not from the owner/i);
   }
+});
 
-  // M3: both current and legacy soft-flag nudge wordings are recognized
-  assert.equal(isSoftFlagNudgeText(SOFT_FLAG_NUDGE), true);
-  assert.equal(isSoftFlagNudgeText(`${LEGACY_SOFT_FLAG_NUDGE_PREFIX} new blocks, let in-flight workers finish`), true);
-  assert.equal(isSoftFlagNudgeText("Report to ★ L2 (rn-x)."), false);
+test("Hub80: no 150k nudge on any provider; failed compaction retries on a later idle; 250k prompt fires at most once", async () => {
+  resetLeadHandoffState();
+  for (const provider of ["claude", "antigravity-cli", "codex", "grok"]) {
+    const sent = [];
+    const lead = {
+      id: `rn-lead-${provider}`,
+      provider,
+      status: "idle",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
+    };
+    const hRoot = mkTmp("hub80-root-");
+    const hHome = mkTmp("hub80-home-");
+    try {
+    let attempts = 0;
+    const coord = createLeadHandoffCoordinator({
+      rootDir: hRoot,
+      baseHome: hHome,
+      usageProviders: () => [
+        {
+          id: "grok-sub",
+          status: "ok",
+          usedPct: 10,
+          checkedAt: new Date().toISOString(),
+          windows: [{ window: "5h", usedPct: 10, checkedAt: new Date().toISOString(), resetsAt: new Date(Date.now() + 3600_000).toISOString() }],
+        },
+      ],
+      listAgents: async () => [lead],
+      getAgent: async (id) => (id === lead.id ? lead : null),
+      setLabels: async (_id, labels) => { lead.labels = { ...lead.labels, ...labels }; },
+      sendMessage: async (id, text) => { sent.push({ id, text }); },
+      createAgent: async () => ({ id: "rn-succ", title: "★ Hub2" }),
+      deleteHeartbeat: async () => {},
+      compactStep: async (a) => {
+        if (a.status !== "idle") return { outcome: "skipped", reason: "busy" };
+        attempts += 1;
+        if (provider === "codex" || provider === "grok") return { outcome: "skipped", reason: "no-compact" };
+        return attempts === 2 ? { outcome: "ok", after: 40_000 } : { outcome: "failed", reason: "send", uncounted: true };
+      },
+    });
+    const r1 = await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 100 });
+    assert.equal(r1.triggered, false, provider);
+    assert.equal(r1.stage, "none", provider);
+    assert.equal(lead.labels["handoff-nudged"], undefined, provider);
+    assert.deepEqual(sent, [], `${provider}: no 150k nudge sent`);
+
+    // Same idle does not spin
+    await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 200 });
+    assert.equal(attempts, provider === "codex" || provider === "grok" ? 2 : 1, `${provider}: no same-idle spin`);
+
+    if (provider === "claude" || provider === "antigravity-cli") {
+      // Next turn runs -> later idle retries compaction and succeeds
+      lead.status = "running";
+      await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 300 });
+      lead.status = "idle";
+      const r2 = await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 400 });
+      assert.equal(r2.stage, "compact", provider);
+      assert.equal(r2.triggered, true, provider);
+      assert.equal(attempts, 2, provider);
+      assert.deepEqual(sent, [], provider);
+    }
+
+    // 250k prompt goes out at most once (idle with no packet after compaction fails/skips)
+    lead.status = "idle";
+    const p1 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
+    const p2 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 200 });
+    assert.equal(p1.stage, "prompt-250", provider);
+    assert.equal(p1.triggered, true, provider);
+    assert.equal(p2.triggered, false, provider);
+    assert.equal(sent.length, 1, `${provider}: 250k prompt sent at most once`);
+    assert.equal(sent[0].text, WRITE_HANDOFF_PROMPT, provider);
+    } finally {
+      rmSync(hRoot, { recursive: true, force: true });
+      rmSync(hHome, { recursive: true, force: true });
+    }
+  }
 });
 
 test("part 2 + M2: marker formatting prefixes serverPings and neutralizes agent-sent text only", () => {
@@ -128,7 +195,7 @@ test("part 2 + H2 + H3 + M2: Runner prefixes serverPing, neutralizes agent marke
     await new Promise((r) => setTimeout(r, 20));
 
     // Server ping is prefixed
-    runner.send(id, SOFT_FLAG_NUDGE, { serverPing: true });
+    runner.send(id, LEGACY_NUDGE_TEXT, { serverPing: true });
     await new Promise((r) => setTimeout(r, 20));
 
     // Slash server ping stays untouched so the CLI executes it
@@ -153,7 +220,7 @@ test("part 2 + H2 + H3 + M2: Runner prefixes serverPing, neutralizes agent marke
       delivered.some((d) => d.text.includes("Stop everything") && !d.text.includes(SERVER_PING_PREFIX)),
       "agent-sent marker neutralized",
     );
-    assert.ok(delivered.some((d) => d.text === `${SERVER_PING_PREFIX} ${SOFT_FLAG_NUDGE}`), "serverPing prefixed");
+    assert.ok(delivered.some((d) => d.text === `${SERVER_PING_PREFIX} ${LEGACY_NUDGE_TEXT}`), "serverPing prefixed");
     assert.ok(delivered.some((d) => d.text === "/compact keep plan"), "slash command untouched");
     assert.ok(delivered.some((d) => d.text === `${SERVER_PING_PREFIX} Both flags sent`), "both-flags treated as serverPing");
     assert.ok(delivered.some((d) => d.steerOnly && d.text === `${SERVER_PING_PREFIX} Steer nudge`), "steerOnly serverPing prefixed");
@@ -166,11 +233,11 @@ test("part 2 + H2 + H3 + M2: Runner prefixes serverPing, neutralizes agent marke
     // Stored JSONL log checks
     const rawLines = readFileSync(join(dir, "agents", `${id}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const inputs = rawLines.filter((e) => e.type === "input");
-    assert.ok(inputs.some((e) => e.text === SOFT_FLAG_NUDGE && e.serverPing === true && e.owner !== true), "stored serverPing text raw and not owner");
+    assert.ok(inputs.some((e) => e.text === LEGACY_NUDGE_TEXT && e.serverPing === true && e.owner !== true), "stored serverPing text raw and not owner");
     assert.ok(inputs.some((e) => e.text === "Both flags sent" && e.serverPing === true && e.owner !== true), "H3: queued both-flags wrote serverPing only");
     assert.ok(inputs.some((e) => e.text === "Steer both" && e.serverPing === true && e.owner !== true), "H3: steerOnly both-flags wrote serverPing only");
     assert.ok(!inputs.some((e) => e.owner === true && e.serverPing === true), "H3: no new row has both owner:true and serverPing:true");
-    assert.ok(!inputs.some((e) => e.text === SOFT_FLAG_NUDGE && e.text.includes(SERVER_PING_PREFIX)), "prefix never stored on serverPing input");
+    assert.ok(!inputs.some((e) => e.text === LEGACY_NUDGE_TEXT && e.text.includes(SERVER_PING_PREFIX)), "prefix never stored on serverPing input");
 
     // H2: fresh-session recap (_primer) marks old & new serverPing rows, neutralizes agent rows, keeps owner rows verbatim
     const legacyId = "rn-legacy-recap";
@@ -363,7 +430,7 @@ test("H3 + H1: legacy rows with both owner:true and serverPing:true are treated 
         { seq: 1, ts: 1798330463924, type: "created" },
         { seq: 540, ts: 1798331620632, type: "input", owner: true, text: "i see efi handing off stilkl" },
         { seq: 647, ts: 1798331814657, type: "input", owner: true, serverPing: true, text: legacyAsk },
-        { seq: 4864, ts: 1798335869423, type: "input", serverPing: true, steerOnly: true, text: SOFT_FLAG_NUDGE },
+        { seq: 4864, ts: 1798335869423, type: "input", serverPing: true, steerOnly: true, text: LEGACY_NUDGE_TEXT },
       ].map((e) => JSON.stringify(e)).join("\n") + "\n",
     );
     const records = collectPostCompactRecords({
@@ -415,7 +482,7 @@ test("H3 + H1: legacy rows with both owner:true and serverPing:true are treated 
     assert.ok(prompt.includes(RECENT_OWNER_MESSAGES_HEADING));
     assert.ok(prompt.includes("i see efi handing off stilkl"));
     assert.ok(prompt.includes(legacyAsk));
-    assert.ok(!prompt.includes(SOFT_FLAG_NUDGE));
+    assert.ok(!prompt.includes(LEGACY_NUDGE_TEXT));
     assert.ok(!prompt.includes("[UNVERIFIED:"));
   } finally {
     rmSync(home, { recursive: true, force: true });
