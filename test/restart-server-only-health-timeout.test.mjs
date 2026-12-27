@@ -1537,7 +1537,9 @@ test("idea-4011 (c): helper emits lock-wait on contended sync.lock and CLI exten
         killHard: (pid) => { w.killCalls.push(pid); },
         spawnDetached: () => 9999,
         runnerRestartNeeded: () => ({ needed: false, failClosed: false, reason: "no runner files changed", changed: [], closureSize: 12 }),
-        withSyncLock: async (_dir, fn) => {
+        withSyncLock: async (_dir, fn, lockOpts) => {
+          // Simulate sync taking the lock during actual acquisition (not pre-existing before entry).
+          lockOpts?.onWait?.();
           const prog = JSON.parse(readFileSync(path.join(w.outDir, PROGRESS_FILE), "utf8"));
           assert.equal(prog.phase, "waiting-sync-lock", "progress should show waiting-sync-lock while contended");
           // Fake lock holder holds sync.lock for ~12s on the fake clock.
@@ -1700,4 +1702,66 @@ test("idea-4011 M1: coordinator records pending launch without claiming ok:true 
   w.nowMs += 5000;
   await loop.tick();
   assert.equal(readRestartRequest(w.home).state, "done");
+});
+
+test("idea-4011 M2: lock-wait marker fires from actual withFileLock contention (not pre-check)", async () => {
+  const { withFileLock } = await import("../server/file-lock.mjs");
+  const dir = tmp("vs-4011-m2-lock-");
+  const lockBase = path.join(dir, "sync");
+
+  // 1. Uncontended acquisition does not emit onWait.
+  let waits = 0;
+  await withFileLock(lockBase, async () => "ok", { onWait: () => { waits += 1; }, timeoutMs: 2000, staleMs: Infinity });
+  assert.equal(waits, 0);
+
+  // 2. Contended acquisition (sync takes sync.lock right before acquire) emits onWait once and acquires after release.
+  let releaseHolder;
+  const holderReady = new Promise((r) => { releaseHolder = r; });
+  const holder = withFileLock(lockBase, async () => {
+    await new Promise((r) => setTimeout(r, 80));
+    releaseHolder();
+  }, { timeoutMs: 2000, staleMs: Infinity });
+  const events = [];
+  await withFileLock(lockBase, async () => { events.push("acquired"); }, {
+    onWait: () => { events.push("waiting"); },
+    timeoutMs: 2000,
+    staleMs: Infinity,
+  });
+  await holder;
+  await holderReady;
+  assert.deepEqual(events, ["waiting", "acquired"]);
+
+  // 3. Helper runUnderSyncLock does NOT emit lock-wait solely from a pre-existing snapshot when acquire succeeds immediately.
+  const logLines = [];
+  const { w, close: stop } = await createHelperWorld({ runnerAlive: true, healthMode: "timeout" });
+  try {
+    const staleLock = path.join(w.runtimeDir, "sync.lock");
+    writeFileSync(staleLock, JSON.stringify({ pid: process.pid, startedAt: w.nowMs, token: "vanishing" }));
+    await restartRuntime(
+      {
+        home: w.home, outDir: w.outDir, configDir: w.configDir, runtimeDir: w.runtimeDir,
+        port: w.serverPort, expectedCommit: TARGET_SHA, serverOnly: true, wait: false, stopTimeoutSec: 5, bootTimeoutSec: 5,
+      },
+      {
+        platform: "linux", serverStopMode: "graceful",
+        now: () => w.nowMs, sleep: async (ms) => { w.nowMs += ms; },
+        pidAlive: (pid) => w.alive.has(pid),
+        procEnv: (pid) => (w.alive.has(pid) ? { VIBESQUAD_HOME: w.outDir } : null),
+        procInfo: (pid) => (w.alive.has(pid) ? { pid, ppid: 1, cmd: w.cmds.get(pid) ?? "" } : null),
+        listenerPid: (port) => (port === w.serverPort && w.serverUp && w.alive.has(w.serverPid) ? w.serverPid : null),
+        httpCall: async () => { const err = new Error("timeout"); err.code = "ETIMEDOUT"; throw err; },
+        termGracefully: (pid) => { w.termCalls.push(pid); },
+        killHard: (pid) => { w.killCalls.push(pid); },
+        spawnDetached: () => 9999,
+        runnerRestartNeeded: () => ({ needed: false, failClosed: false, reason: "ok", changed: [], closureSize: 12 }),
+        withSyncLock: async (_dir, fn) => { rmSync(staleLock, { force: true }); return fn(); }, // vanished before wait
+        runVs: () => ({ ok: true, out: "" }),
+      },
+      { ...process.env, VIBESQUAD_HOME: w.outDir, VIBESQUAD_RUNTIME_DIR: w.runtimeDir },
+      (line) => logLines.push(line),
+    );
+    assert.ok(!logLines.some((l) => l.includes(LOCK_WAIT_PREFIX)), `should not emit lock-wait without real contention: ${logLines.join("\n")}`);
+  } finally {
+    await stop();
+  }
 });

@@ -1690,11 +1690,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       const runUnderSyncLock = async (fn) => {
         if (!stampDir) throw new Error('no runtime dir for sync.lock');
         const lockBase = path.join(stampDir, 'sync');
-        const sawContended = existsSync(`${lockBase}.lock`);
-        if (sawContended) {
-          log(`[${new Date(d.now()).toISOString()}] ${LOCK_WAIT_PREFIX}${JSON.stringify({ lock: 'sync.lock', state: 'waiting', timeoutMs: opts.syncLockTimeoutMs ?? 30_000 })}`);
+        const timeoutMs = opts.syncLockTimeoutMs ?? 30_000;
+        let sawContended = false;
+        const onWait = () => {
+          if (sawContended) return;
+          sawContended = true;
+          log(`[${new Date(d.now()).toISOString()}] ${LOCK_WAIT_PREFIX}${JSON.stringify({ lock: 'sync.lock', state: 'waiting', timeoutMs })}`);
           progress('waiting-sync-lock');
-        }
+        };
         const wrapped = async () => {
           if (sawContended) {
             log(`[${new Date(d.now()).toISOString()}] ${LOCK_WAIT_PREFIX}${JSON.stringify({ lock: 'sync.lock', state: 'acquired' })}`);
@@ -1702,9 +1705,9 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           }
           return fn();
         };
-        if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, wrapped);
+        if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, wrapped, { onWait, timeoutMs });
         const { withFileLock } = await loadFileLock();
-        return withFileLock(lockBase, wrapped, { timeoutMs: opts.syncLockTimeoutMs ?? 30_000, staleMs: Infinity });
+        return withFileLock(lockBase, wrapped, { timeoutMs, staleMs: Infinity, onWait });
       };
       let serverOnlyCommitted = false;
       const SERVER_ONLY_FATAL = new Set(['abort', 'server not healthy', 'server did not stop', 'runner changed during server-only restart']);

@@ -270,6 +270,8 @@ function runHeld(targetPath, attempt, fn) {
  */
 export function withFileLock(targetPath, fn, opts) {
   try {
+    const onWait = typeof opts?.onWait === "function" ? opts.onWait : null;
+    let waited = false;
     const attempt = lockAttempt(targetPath, { ...lockOptions(opts), nonBlockingCreate: true });
     let spins = 0;
     const next = () => {
@@ -278,6 +280,10 @@ export function withFileLock(targetPath, fn, opts) {
         if (r === "owned") return runHeld(targetPath, attempt, fn);
         if (r === "retry" && ++spins <= MAX_IMMEDIATE_RETRIES) continue;
         spins = 0;
+        if (!waited && onWait) {
+          waited = true;
+          try { onWait({ file: attempt.handle.file }); } catch { /* observer must not break locking */ }
+        }
         return sleep(POLL_MS).then(next);
       }
     };
