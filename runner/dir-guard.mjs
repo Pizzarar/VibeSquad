@@ -141,6 +141,13 @@ function operands(words, valueOpts = new Set()) {
   return out;
 }
 
+const TRACKED_ENV_VARS = new Set(['TMPDIR', 'TEMP', 'TMP', 'VIBESQUAD_HOME']);
+const assignTrackedEnv = (target, word) => {
+  const m = /^([A-Za-z_]\w*)=(.*)$/.exec(word.text);
+  if (!m || !TRACKED_ENV_VARS.has(m[1])) return target;
+  return { ...target, [m[1]]: word.dynamic ? null : word.quoted ? m[2] : expandHome(m[2], target) };
+};
+
 /** Absolute dirs `command` would newly create, best effort. `mktemp`: 'include' (default), 'exclude', or 'only'. */
 export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, mktemp = 'include' } = {}) {
   const out = [];
@@ -152,30 +159,49 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   }
   segs.push({ words: cur, op: null });
   let dir = path.isAbsolute(msysToWin(cwd)) ? msysToWin(cwd) : path.resolve(msysToWin(cwd));
+  let curEnv = env;
   const stack = [];
   const at = (base, w) => (!w || w.dynamic || !w.text || (base === null && !path.isAbsolute(w.text)) ? null : joinRaw(base, msysToWin(w.text)));
   const add = (p) => { if (p && !exists(p)) out.push(p); };
   for (const { words, op } of segs) {
     let ws = words;
-    let segEnv = env;
+    let segEnv = curEnv;
     while (ws.length && (/^[A-Za-z_]\w*=/.test(ws[0].text) || WRAPPERS.has(ws[0].text))) {
       if (dir && ws[0].subs?.length) {
         for (const sub of ws[0].subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: segEnv, depth: depth + 1, mktemp }));
       }
-      const m = /^TMPDIR=(.*)$/.exec(ws[0].text);
-      if (m) segEnv = ws[0].dynamic ? { ...segEnv, TMPDIR: null } : { ...segEnv, TMPDIR: ws[0].quoted ? m[1] : expandHome(m[1], segEnv) };
+      segEnv = assignTrackedEnv(segEnv, ws[0]);
       ws = ws.slice(1);
     }
     if (dir) {
       for (const w of ws) {
-        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env, depth: depth + 1, mktemp }));
+        if (w.subs?.length) for (const sub of w.subs) out.push(...dirsCreatedBy(sub, { cwd: dir, env: curEnv, depth: depth + 1, mktemp }));
       }
     }
     const name = ws.length ? path.basename(ws[0].text).toLowerCase().replace(/\.exe$/, '') : '';
     let args = ws.slice(1);
-    if (CD.has(name)) {
+    if (!name) {
+      if (words.length && !words.some((w) => WRAPPERS.has(w.text))) curEnv = segEnv;
+    } else if (name === 'export') {
+      for (const w of args) {
+        if (/^[A-Za-z_]\w*=/.test(w.text)) curEnv = assignTrackedEnv(curEnv, w);
+      }
+    } else if (name === 'unset') {
+      let unsetFuncs = false;
+      let literal = false;
+      for (const w of args) {
+        if (!literal && w.text === '--') { literal = true; continue; }
+        if (!literal && w.text === '-f') { unsetFuncs = true; continue; }
+        if (!literal && w.text === '-v') { unsetFuncs = false; continue; }
+        if (!unsetFuncs && TRACKED_ENV_VARS.has(w.text)) {
+          const next = { ...curEnv };
+          delete next[w.text];
+          curEnv = next;
+        }
+      }
+    } else if (CD.has(name)) {
       const target = operands(args)[0];
-      dir = target ? at(dir, target) : env.HOME || os.homedir();
+      dir = target ? at(dir, target) : curEnv.HOME || os.homedir();
     } else if (name === 'mktemp') {
       if (mktemp !== 'exclude') for (const p of mktempTargets(args, dir, segEnv, at)) add(p);
     } else if (SHELLS.has(name)) {
@@ -216,8 +242,8 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
         add(at(dir, i >= 0 ? args[i + 1] : operands(args, new Set(['-ItemType', '-Name']))[0]));
       }
     }
-    if (op === '(') stack.push(dir);
-    else if (op === ')' && stack.length) dir = stack.pop();
+    if (op === '(') stack.push({ dir, curEnv });
+    else if (op === ')' && stack.length) ({ dir, curEnv } = stack.pop());
   }
   return out;
 }

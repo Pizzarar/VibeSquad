@@ -438,3 +438,38 @@ test("Solid602 M1: root symlink chains > 2 hops resolve completely in isManagedD
   assert.equal(isManagedDir(join(realTmp, "vs-chain", "d"), { env: chainEnv }), true);
   assert.equal(isManagedDir(join(tmpLink, "vs-chain", "d"), { env: chainEnv }), true);
 });
+
+test("Solid612 H2: static TMPDIR/TEMP/TMP/VIBESQUAD_HOME assignments carry across segments and clear on unset", () => {
+  const testTmp = join(home, ".cache", "vs-test-tmp", "u612");
+  const vsDir = join(home, ".vibesquad");
+  const vsHome = join(root, "vs-home-612");
+  mkdirSync(vsDir, { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+  const check = (command, extra = {}, cwd = repo) =>
+    hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: { ...env, VS_TEST_TMPDIR: testTmp, VS_AGENT_ID: "rn-612", TMPDIR: testTmp, ...extra } });
+
+  // Carried forward across segments via export and bare assignment
+  assert.match(check("export TMPDIR=~/.vibesquad && mktemp -d") ?? "", /VibeSquad internal state/);
+  assert.match(check("TMPDIR=~/.vibesquad; mktemp -d") ?? "", /VibeSquad internal state/);
+  assert.match(check(`export TMPDIR=${fw(vsHome)} && mktemp -d`, { VIBESQUAD_HOME: vsHome }) ?? "", /VibeSquad internal state/);
+  assert.match(check("export TMPDIR=~/.vibesquad && bash -c 'mktemp -d'") ?? "", /VibeSquad internal state/);
+  assert.match(check("export TMPDIR=~/.vibesquad && echo $(mktemp -d)") ?? "", /VibeSquad internal state/);
+  assert.match(check("export TMPDIR=~/.vibesquad && unset -f TMPDIR && mktemp -d") ?? "", /VibeSquad internal state/);
+  // Inline prefix override stays scoped to its single command and does not leak to later segments
+  assert.match(check("export TMPDIR=~/.vibesquad && TMPDIR=/tmp echo ok && mktemp -d") ?? "", /VibeSquad internal state/);
+
+  // Cleared on unset, overridden inline on mktemp itself, or isolated in a subshell
+  assert.equal(check("export TMPDIR=~/.vibesquad && unset TMPDIR && mktemp -d"), null);
+  assert.equal(check("export TMPDIR=~/.vibesquad && TMPDIR=/tmp mktemp -d"), null);
+  assert.equal(check("(export TMPDIR=~/.vibesquad) && mktemp -d"), null);
+
+  // Nested subshell / windows-style TEMP/TMP/VIBESQUAD_HOME vars are carried in dirsCreatedBy
+  assert.deepEqual(
+    dirsCreatedBy("export TMPDIR=~/.vibesquad && mktemp -d", { cwd: repo, env: { ...env, TMPDIR: testTmp } }),
+    [join(vsDir, "tmp.XXXXXX")],
+  );
+  assert.deepEqual(
+    dirsCreatedBy("export TMPDIR=~/.vibesquad && TMPDIR=/tmp mktemp -d", { cwd: repo, env: { ...env, TMPDIR: testTmp } }),
+    [join("/tmp", "tmp.XXXXXX")],
+  );
+});

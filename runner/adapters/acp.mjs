@@ -306,9 +306,10 @@ function guardEditPermissions(env, key, cwd, worker) {
         if (allowedSubroots.some((m) => normPattern.startsWith(normPrefix(m)))) {
           delete edit[pattern];
           edit[pattern] = action;
-        } else if (action === 'ask' || action === 'deny') {
-          // Scope prior ask/deny rules that start above a managed root onto each managed root so
-          // they are never weakened to allow without weakening deniedVs/* from deny to ask.
+        } else {
+          // Scope prior rules (allow, ask, deny) that start above a managed root onto each managed root
+          // in their original relative order so neither ask/deny nor overlapping allow exceptions are dropped
+          // without weakening deniedVs/* from deny.
           const variants = normPattern.startsWith('~/')
             ? homes.map((h) => `${h}/${normPattern.slice(2)}`)
             : [normPattern];
@@ -726,23 +727,24 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             // its own session and grants at most allow_once (never allow_always). Review validates fetch calls strictly;
             // non-readOnly Review/UX Review workers keep workerToolRefusal for non-fetch calls (so `vs` and docs/UX_REVIEW_*.md work).
             const sessionBound = reviewPolicy || isExplicitLead;
+            const execMktempRefusal = () => (reviewToolKind(m.params?.toolCall) === 'execute'
+              ? mktempStateRefusal(toolCommandText(m.params?.toolCall) ?? '', {
+                cwd,
+                env,
+                powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
+              })
+              : null);
             const why = isExplicitLead && !sessionReady
               ? 'Grok Lead refused a permission request before the session was ready'
               : sessionBound && (!sessionId || m.params?.sessionId !== sessionId)
               ? `${isExplicitLead ? 'Grok Lead' : 'Read-only worker'} refused a permission request for another session`
               : strictMode ? (m.params?.toolCall?.kind === 'fetch' ? reviewToolRefusal(m.params?.toolCall, cwd, env) : 'Read-only worker cannot grant ACP tool permissions')
-              : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
+              : readOnly ? (execMktempRefusal() ?? reviewToolRefusal(m.params?.toolCall, cwd, env))
               : reviewPolicy && reviewToolKind(m.params?.toolCall) === 'fetch' ? reviewFetchRefusal(m.params?.toolCall)
               : grok && isExplicitLead ? grokLeadToolRefusal(m.params?.toolCall, cwd, env)
               : worker || reviewPolicy ? (workerToolRefusal(m.params?.toolCall, cwd, env)
                 ?? writeGuardRefusal(m.params?.toolCall, { cwd, env })
-                ?? (reviewToolKind(m.params?.toolCall) === 'execute'
-                  ? mktempStateRefusal(toolCommandText(m.params?.toolCall) ?? '', {
-                    cwd,
-                    env,
-                    powershell: /^powershell$/i.test(String(m.params?.toolCall?.tool_name ?? m.params?.toolCall?.name ?? m.params?.toolCall?.kind ?? '').trim()),
-                  })
-                  : null))
+                ?? execMktempRefusal())
               : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: sessionBound, why });
