@@ -267,7 +267,7 @@ test("S2 idea-1121: summarizeHiddenStaged + formatHiddenStagedLabel name hidden 
   assert.equal(one.total, 1);
   assert.deepEqual(one.bySquad, { beta: 1 });
   assert.deepEqual(F.formatHiddenStagedLabel(one), {
-    suffix: " · +1 hidden (Beta)",
+    suffix: " · +1 in other projects (Beta)",
     title: "1 staged answer hidden in: Beta",
   });
 
@@ -276,7 +276,7 @@ test("S2 idea-1121: summarizeHiddenStaged + formatHiddenStagedLabel name hidden 
   assert.equal(two.total, 2);
   assert.deepEqual(two.bySquad, { beta: 1, gamma: 1 });
   assert.deepEqual(F.formatHiddenStagedLabel(two), {
-    suffix: " · +2 hidden (Beta, Gamma)",
+    suffix: " · +2 in other projects (Beta, Gamma)",
     title: "2 staged answers hidden in: Beta, Gamma",
   });
 
@@ -285,7 +285,7 @@ test("S2 idea-1121: summarizeHiddenStaged + formatHiddenStagedLabel name hidden 
   assert.equal(three.total, 3);
   assert.deepEqual(three.bySquad, { beta: 1, gamma: 1, delta: 1 });
   assert.deepEqual(F.formatHiddenStagedLabel(three), {
-    suffix: " · +3 hidden (Beta, Gamma, +1 more)",
+    suffix: " · +3 in other projects (Beta, Gamma, +1 more)",
     title: "3 staged answers hidden in: Beta, Gamma, Delta",
   });
 });

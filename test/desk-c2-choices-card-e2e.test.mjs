@@ -316,7 +316,7 @@ for (const cfg of [
 
         // F1 filter toggle preserves staged mixed-ask answer
         await page.locator('[data-testid="boring-decision-pill-vibesquad"]').click();
-        assert.equal(await page.locator('[data-testid="boring-decision-send-btn"]').textContent(), "Send 0 answers · +1 hidden (VibeSquad)");
+        assert.equal(await page.locator('[data-testid="boring-decision-send-btn"]').textContent(), "Send 0 answers · +1 in other projects (VibeSquad)");
         await page.locator('[data-testid="boring-decision-pill-vibesquad"]').click();
         assert.equal(await altB.getAttribute("aria-pressed"), "true", "option B survived F1 toggle");
         assert.equal(await pfInput.inputValue(), "Yes, add a 30s veto window", "veto reply survived F1 toggle");

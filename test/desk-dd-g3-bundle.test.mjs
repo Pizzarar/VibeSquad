@@ -431,7 +431,7 @@ test("G3 UI helpers: formatAskedByChip, formatSendButtonLabel, and buildAnswerRe
   assert.equal(formatSendButtonLabel(12, "Hold deploys"), "Send 12 answers + note");
   assert.equal(formatSendButtonLabel(1, "Hold deploys"), "Send 1 answer + note");
   assert.equal(formatSendButtonLabel(12, "   "), "Send 12 answers");
-  assert.equal(formatSendButtonLabel(3, "Hold deploys", " · +2 hidden (Ledger)"), "Send 3 answers + note · +2 hidden (Ledger)");
+  assert.equal(formatSendButtonLabel(3, "Hold deploys", " · +2 in other projects (Ledger)"), "Send 3 answers + note · +2 in other projects (Ledger)");
 
   assert.deepEqual(buildAnswerRequestBody([{ id: "ny-00000000000000000001", choice: "lean" }], "  "), {
     answers: [{ id: "ny-00000000000000000001", choice: "lean" }],
