@@ -23,6 +23,7 @@ import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
+import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { liveQuotaUsage } from '../server/limits-read.mjs';
@@ -3547,9 +3548,10 @@ export class Runner {
     source = sanitizeSource(source);
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
+    const isLead = (f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role) === 'lead';
     // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
     // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
-    if (model !== undefined && isLeadHydrogen(model) && (f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role) === 'lead') {
+    if (model !== undefined && isLeadHydrogen(model) && isLead) {
       if (!ownerPin) throw Object.assign(new Error(`a Lead runs ${model} only on an owner pin (the default Lead chain is Opus -> Sol -> Neon)`), { status: 403 });
       this.store.append(id, 'meta', { patch: { labels: { [LEAD_PIN_LABEL]: String(model).split('/').pop() } }, source });
     }
@@ -3601,6 +3603,9 @@ export class Runner {
         if (this.live.get(id) === e && this._parkable(e)) this._scheduleParkAfterTurn(id, e);
       });
       return { appliesFrom: 'next-turn', busy };
+    }
+    if (isLead && ownerPin && source !== 'profile-enforce' && patch.model !== undefined && patch.model.split('/').pop() === 'claude-opus-5-5') {
+      this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: 'claude-opus-5-5' } }, source });
     }
     this.store.append(id, 'meta', { patch, source });
     if (handle) {

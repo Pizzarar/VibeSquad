@@ -1934,7 +1934,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const stockLeadName = defaultClaudeCoordinatorProfile("lead").toLowerCase();
   const stockDef = COORDINATOR_PROFILES.find((p) => p.role === "lead" && p.provider === leadDefaultProvider() && p.name.toLowerCase() === stockLeadName) ?? null;
   const stockModel = stockDef?.model ?? "";
-  const wantedRow = !auto && !fallback?.custom && stockDef && desiredKey.toLowerCase() === stockLeadName &&
+  const wantedRow = !fallback?.custom && stockDef && desiredKey.toLowerCase() === stockLeadName &&
     String(fallbackProfileName).trim().toLowerCase() === stockLeadName ? findProfile(desiredKey, profiles, lane) : null;
   const isStockRow = Boolean(wantedRow && wantedRow.provider === stockDef.provider &&
     (!wantedRow.role || wantedRow.role === "lead") &&
@@ -1947,7 +1947,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const liveModel = String(oldLead?.model ?? "").trim().split("/").pop();
   const leadModelPick = requested || !stockModel ? "" : !oldOnClaude ? validNote
     : liveModel && liveModel !== stockModel ? ""
-    : overrideModel ? (overrideModel === stockModel ? stockModel : "") : validNote;
+    : validNote || (overrideModel === stockModel ? stockModel : "");
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -2007,7 +2007,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
-  if (isStockRow && !leadModelPick && !failover) auto = true;
+  if (isStockRow && !failover) auto = !leadModelPick;
   // idea-3109 r5 H1: an automatic pick of a legacy shipped Lead model (effort-edited records skip migration) runs the current one.
   const currentModel = auto || failover ? currentLeadModel(profile, { profilesPath, caps: modelCaps }) : "";
   if (currentModel) profile = { ...profile, model: currentModel };

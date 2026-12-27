@@ -941,7 +941,15 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
   const writeModelModes = (profilesPath, modelModes) => {
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes } }));
   };
-  const makeRunnerLead = async (extraLabels = {}) => {
+  const makeRunnerLead = async (opts = {}) => {
+    const {
+      startModel = O55,
+      labels = { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55 },
+      switchTo = O56,
+      setConfigOpts = { source: "ui-picker" },
+      expectNote = "expectNote" in opts ? opts.expectNote : O55,
+      refuseSwitch = false,
+    } = opts;
     const dir = mkdtempSync(join(tmpdir(), "vs-opus56-r11-runner-"));
     const child = new EventEmitter();
     child.stdin = new PassThrough();
@@ -950,7 +958,7 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
     child.exitCode = null;
     child.kill = () => { child.exitCode = 0; child.emit("exit", 0, null); };
     const spawnImpl = () => {
-      setImmediate(() => child.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "s-r11", model: O55 }) + "\n"));
+      setImmediate(() => child.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "s-r11", model: startModel }) + "\n"));
       return child;
     };
     const runner = new Runner({
@@ -967,7 +975,7 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
     try {
       const id = runner.create({
         provider: "claude",
-        model: O55,
+        model: startModel,
         cwd: dir,
         prompt: "hi",
         meta: {
@@ -977,19 +985,25 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
           role: "lead",
           ord: 3,
           profile: "Lead - Claude",
-          labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55, ...extraLabels },
+          labels,
         },
       });
       await new Promise((r) => setTimeout(r, 25));
       child.stdout.write(JSON.stringify({ type: "result", subtype: "success" }) + "\n");
       await new Promise((r) => setTimeout(r, 25));
-      const res = runner.setConfig(id, { model: O56, source: "ui-picker" });
-      assert.deepEqual(res, { appliesFrom: "next-turn", busy: false });
+      if (switchTo !== undefined) {
+        if (refuseSwitch) {
+          assert.throws(() => runner.setConfig(id, { model: switchTo, ...setConfigOpts }));
+        } else {
+          const res = runner.setConfig(id, { model: switchTo, ...setConfigOpts });
+          assert.deepEqual(res, { appliesFrom: "next-turn", busy: false });
+        }
+      }
       const rec = runner.status(id);
       assert.equal(rec.provider, "claude");
-      assert.equal(rec.model, O56);
+      assert.equal(rec.model, refuseSwitch ? startModel : (switchTo ?? startModel));
       const oldLead = toAgent(rec);
-      assert.equal(oldLead.labels?.[LEAD_MODEL_PICK_LABEL], O55, "runner lead carries 5.5 note before handoff");
+      assert.equal(oldLead.labels?.[LEAD_MODEL_PICK_LABEL], expectNote, "runner lead note after setConfig");
       return { oldLead, cleanup };
     } catch (err) {
       cleanup();
@@ -1005,12 +1019,12 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
     },
     {
       name: "route override 5.5 + live switch to 5.6 (via runner.setConfig)",
-      setup: () => makeRunnerLead({ "vs.route-override": `provider=claude model=${O55}` }),
+      setup: () => makeRunnerLead({ labels: { "vs.profile-owner": "1", [LEAD_MODEL_PICK_LABEL]: O55, "vs.route-override": `provider=claude model=${O55}` } }),
       steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
     },
     {
       name: "note 5.5 + Claude route override 5.6",
-      oldLead: { provider: "claude", model: O55, labels: { [LEAD_MODEL_PICK_LABEL]: O55, "vs.route-override": `provider=claude model=${O56}` } },
+      oldLead: { provider: "claude", model: O56, labels: { [LEAD_MODEL_PICK_LABEL]: O55, "vs.route-override": `provider=claude model=${O56}` } },
       steps: [{ wantModel: `claude/${O56}`, wantNote: undefined }],
     },
     {
@@ -1056,9 +1070,115 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
       name: "no note, vs.profile-owner=1, stock row -> 5.6 twice",
       oldLead: { provider: "claude", model: O55, labels: { "vs.profile-owner": "1" } },
       steps: [
-        { wantModel: `claude/${O56}`, wantNote: undefined },
-        { wantModel: `claude/${O56}`, wantNote: undefined },
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
       ],
+    },
+    {
+      name: "no note, vs.profile-auto=1, stock row -> 5.6 twice",
+      oldLead: { provider: "claude", model: O55, labels: { "vs.profile-auto": "1" } },
+      steps: [
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+        { wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined },
+      ],
+    },
+    {
+      name: "owner-marked stock lead, live 5.6 -> 5.5 by owner caller -> 5.5 twice",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+      ],
+    },
+    {
+      name: "owner-marked stock lead with spawn-time 5.6 override, live 5.6 -> 5.5 by owner caller -> 5.5 twice",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1", "vs.route-override": `provider=claude model=${O56}` },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+      ],
+    },
+    {
+      name: "automatic lead, live 5.6 -> 5.5 by owner caller -> 5.5 twice, then live 5.6 -> 5.6 no note",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-auto": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "ui-picker", ownerPin: true },
+        expectNote: O55,
+      }),
+      steps: [
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        { wantModel: `claude/${O55}`, wantNote: O55, wantAuto: undefined, wantOwner: "1" },
+        {
+          beforeStep: async ({ currentId, agents }) => {
+            const cur = agents.get(currentId);
+            const switched = await makeRunnerLead({
+              startModel: cur.model,
+              labels: { ...cur.labels },
+              switchTo: O56,
+              setConfigOpts: { source: "ui-picker", ownerPin: true },
+              expectNote: O55,
+            });
+            try {
+              cur.model = switched.oldLead.model;
+              cur.labels = { ...cur.labels, ...switched.oldLead.labels };
+            } finally {
+              switched.cleanup();
+            }
+          },
+          wantModel: `claude/${O56}`,
+          wantNote: undefined,
+          wantAuto: "1",
+          wantOwner: undefined,
+        },
+      ],
+    },
+    {
+      name: "live 5.6 -> 5.5 by agent caller records no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "rn-lead", ownerPin: false },
+        expectNote: undefined,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+    {
+      name: "live 5.6 -> 5.5 by profile-enforce records no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { source: "profile-enforce", ownerPin: false },
+        expectNote: undefined,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
+    },
+    {
+      name: "refused model change to 5.5 writes no note -> 5.6",
+      setup: () => makeRunnerLead({
+        startModel: O56,
+        labels: { "vs.profile-owner": "1" },
+        switchTo: O55,
+        setConfigOpts: { modeId: "yolo", source: "ui-picker", ownerPin: true },
+        expectNote: undefined,
+        refuseSwitch: true,
+      }),
+      steps: [{ wantModel: `claude/${O56}`, wantNote: undefined, wantAuto: "1", wantOwner: undefined }],
     },
   ];
 
@@ -1070,12 +1190,14 @@ test("idea-3947 r11: vs.lead-model-pick rule table (live model, override, malfor
         let currentId = built.oldLead.id || "lead-1";
         for (let i = 0; i < row.steps.length; i++) {
           const step = row.steps[i];
-          step.beforeStep?.({ profilesPath });
+          await step.beforeStep?.({ profilesPath, currentId, agents });
           const r = await handoff({ agentId: currentId, ...(step.requestedProfile ? { profile: step.requestedProfile } : {}) });
           assert.ok(r.successorId, `${row.name} step ${i + 1}: successorId`);
           assert.equal(`${posted[i].provider}/${posted[i].model}`, step.wantModel, `${row.name} step ${i + 1}: model`);
           assert.equal(seenLabels[i]?.[LEAD_MODEL_PICK_LABEL], step.wantNote, `${row.name} step ${i + 1}: seen note`);
           assert.equal(agents.get(r.successorId)?.labels?.[LEAD_MODEL_PICK_LABEL], step.wantNote, `${row.name} step ${i + 1}: stored note`);
+          if (Object.hasOwn(step, "wantAuto")) assert.equal(seenLabels[i]?.["vs.profile-auto"], step.wantAuto, `${row.name} step ${i + 1}: auto`);
+          if (Object.hasOwn(step, "wantOwner")) assert.equal(seenLabels[i]?.["vs.profile-owner"], step.wantOwner, `${row.name} step ${i + 1}: owner`);
           currentId = r.successorId;
         }
       });
