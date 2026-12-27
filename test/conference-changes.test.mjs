@@ -3155,3 +3155,227 @@ test("Conf85 M1: table-cell boundaries apply only at unescaped | in confirmed GF
   assert.equal(tableParsed.cards[5].today, "North wing closes at dusk.");
   assert.equal(tableParsed.cards[6].today, "Not stated");
 });
+
+test("Conf89 M1: GFM table header/delimiter cell counts must match and 1-column pipe tables are supported", () => {
+  const mismatchRoom = {
+    title: "Mismatched GFM Table",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-mismatch",
+        name: "mismatch.md",
+        enabled: true,
+        text: [
+          "The vault stays open | only on Tuesdays.",
+          "---|---|---",
+          "North wing | closes at dusk.",
+          "",
+          "Vault | | Note",
+          "---|---",
+          "Door | stays barred.",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const mismatchParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Mismatch",
+        title: "Qualifier dropped on mismatched delimiter rejected",
+        today: "The vault stays open",
+        todayQuote: "The vault stays open",
+        change: "Lock on Tuesdays.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Mismatch",
+        title: "Full prose line on mismatched delimiter accepted",
+        today: "The vault stays open | only on Tuesdays.",
+        todayQuote: "The vault stays open | only on Tuesdays.",
+        change: "Lock on Tuesdays.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "Mismatch",
+        title: "Line after stray mismatched delimiter is not split as table body",
+        today: "North wing",
+        todayQuote: "North wing",
+        change: "Stay lit.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "EmptyCell",
+        title: "Header with empty middle cell does not match 2-cell delimiter",
+        today: "Door",
+        todayQuote: "Door",
+        change: "Unlock at dawn.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), mismatchRoom, buildChangesPacket(mismatchRoom));
+  assert.equal(mismatchParsed.cards[0].today, "Not stated");
+  assert.equal(mismatchParsed.cards[1].today, "The vault stays open | only on Tuesdays.");
+  assert.equal(mismatchParsed.cards[2].today, "Not stated");
+  assert.equal(mismatchParsed.cards[3].today, "Not stated");
+
+  const oneColRoom = {
+    title: "One-Column GFM Tables",
+    lineup,
+    slate: "",
+    docs: [
+      {
+        id: "d-one-col",
+        name: "one-col.md",
+        enabled: true,
+        text: [
+          "| Area |",
+          "| --- |",
+          "| The vault stays open. |",
+          "",
+          "Wing |",
+          "--- |",
+          "East wing stays quiet until dawn. |",
+          "",
+          "| Gate",
+          "| ---",
+          "| South gate locks at dusk.",
+          "",
+          "Keep this note | intact.",
+          "---",
+        ].join("\n"),
+      },
+    ],
+    rounds: [],
+  };
+  const oneColParsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "OneCol",
+        title: "Enclosed 1-col table full cell accepted",
+        today: "The vault stays open.",
+        todayQuote: "The vault stays open.",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Enclosed 1-col table mid-cell prefix rejected",
+        today: "The vault stays",
+        todayQuote: "The vault stays",
+        change: "Lock at night.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Trailing-pipe 1-col table full cell accepted",
+        today: "East wing stays quiet until dawn.",
+        todayQuote: "East wing stays quiet until dawn.",
+        change: "Open earlier.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Trailing-pipe 1-col table mid-cell prefix rejected",
+        today: "East wing stays quiet",
+        todayQuote: "East wing stays quiet",
+        change: "Open earlier.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Leading-pipe 1-col table full cell accepted",
+        today: "South gate locks at dusk.",
+        todayQuote: "South gate locks at dusk.",
+        change: "Lock later.",
+        modelsFor: [seatA.label],
+      },
+      {
+        section: "OneCol",
+        title: "Bare dashes without pipe do not start a 1-col table",
+        today: "Keep this note",
+        todayQuote: "Keep this note",
+        change: "Clarify.",
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), oneColRoom, buildChangesPacket(oneColRoom));
+  assert.equal(oneColParsed.cards[0].today, "The vault stays open.");
+  assert.equal(oneColParsed.cards[1].today, "Not stated");
+  assert.equal(oneColParsed.cards[2].today, "East wing stays quiet until dawn.");
+  assert.equal(oneColParsed.cards[3].today, "Not stated");
+  assert.equal(oneColParsed.cards[4].today, "South gate locks at dusk.");
+  assert.equal(oneColParsed.cards[5].today, "Not stated");
+});
+
+test("Conf89 M2: removing a staged image mid-extraction changes sourceRevision and discards stale card", async () => {
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 7),
+  ]);
+  const room = await service.create({
+    title: "Attachment Race",
+    squad: "efi",
+    lineup,
+    slate: "## Plan\n- Review layout screenshot",
+  });
+  const revBeforeImage = service.getChanges(room.id).changes.sourceRevision;
+  const { image } = await service.addImage(room.id, {
+    mime: "image/png",
+    name: "layout.png",
+    bytes: pngBytes,
+  });
+  const revWithImage = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revWithImage, revBeforeImage, "adding a staged image must change sourceRevision");
+
+  let releaseExtractor;
+  const extractorStarted = new Promise(resolve => {
+    opts.runExtractor = async () => {
+      resolve();
+      await new Promise(r => { releaseExtractor = r; });
+      return JSON.stringify({
+        cards: [{
+          section: "Layout",
+          title: "Stale screenshot card",
+          today: "Review layout screenshot",
+          todayQuote: "Review layout screenshot",
+          change: "Keep the new header layout.",
+          picture: { kind: "image", imageId: image.id, caption: "Removed screenshot" },
+          modelsFor: [seatA.label],
+        }],
+      });
+    };
+  });
+  service = createConferenceRoom(opts);
+
+  const genPromise = call("POST", `rooms/${room.id}/changes/generate`);
+  await extractorStarted;
+
+  // Remove the staged image while extraction is in flight.
+  const delRes = await call("DELETE", `rooms/${room.id}/attachments/${image.id}`);
+  assert.equal(delRes.status, 200);
+
+  const revAfterRemove = service.getChanges(room.id).changes.sourceRevision;
+  assert.notEqual(revAfterRemove, revWithImage, "removing a staged image must change sourceRevision");
+
+  // Let the stale extraction finish -> MUST be discarded so no final card references the 404 image.
+  releaseExtractor();
+  const genRes = await genPromise;
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.changes.final, false);
+  assert.equal(genRes.changes.sourceRevision, revAfterRemove);
+  assert.doesNotMatch(JSON.stringify(genRes.changes), new RegExp(image.id));
+
+  const afterGet = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterGet.status, 200);
+  assert.equal(afterGet.changes.final, false);
+  assert.equal(afterGet.needsGenerate, true);
+  assert.doesNotMatch(JSON.stringify(afterGet.changes), new RegExp(image.id));
+  assert.equal(stored()[0].changes, undefined);
+
+  const imgRes = await fetch(`http://127.0.0.1:${srv.address().port}/__vibesquad/conference/rooms/${room.id}/attachments/${image.id}`, {
+    headers: ownerHeaders,
+  });
+  assert.equal(imgRes.status, 404);
+});

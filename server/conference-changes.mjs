@@ -478,7 +478,7 @@ function normQuote(value, maxLen = MAX_FIELD_LEN) {
 const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const NON_TABLE_BLOCK_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*•](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$))/;
 const TABLE_ROW_START_RE = /^[ ]{0,3}\|/;
-const GFM_TABLE_DELIMITER_RE = /^[ ]{0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$/;
+const GFM_TABLE_DELIMITER_RE = /^[ ]{0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
 const HARD_BREAK_END_RE = /(?:[ ]{2,}|(?<!\\)(?:\\\\)*\\)$/;
 
 function hasUnescapedPipe(line) {
@@ -493,6 +493,10 @@ function hasUnescapedPipe(line) {
     backslashes = 0;
   }
   return false;
+}
+
+function isGfmTableDelimiter(line) {
+  return hasUnescapedPipe(line) && GFM_TABLE_DELIMITER_RE.test(line);
 }
 
 function splitUnescapedTableRow(line) {
@@ -512,7 +516,10 @@ function splitUnescapedTableRow(line) {
     backslashes = 0;
   }
   cells.push(line.slice(start).trim());
-  return cells.filter(Boolean);
+  // GFM allows one optional leading and/or trailing unescaped pipe.
+  if (cells.length > 1 && cells[0] === "") cells.shift();
+  if (cells.length > 1 && cells[cells.length - 1] === "") cells.pop();
+  return cells;
 }
 
 function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
@@ -583,8 +590,12 @@ function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
       || NON_TABLE_BLOCK_START_RE.test(rawLine);
     const isOtherBlockStart = isNonTableBlockStart || TABLE_ROW_START_RE.test(rawLine);
 
-    const isTableDelimiter = GFM_TABLE_DELIMITER_RE.test(rawLine);
-    const isTableHeader = !inTable && !isNonTableBlockStart && hasUnescapedPipe(rawLine) && GFM_TABLE_DELIMITER_RE.test(nextLine);
+    const isTableDelimiter = isGfmTableDelimiter(rawLine);
+    const isTableHeader = !inTable
+      && !isNonTableBlockStart
+      && hasUnescapedPipe(rawLine)
+      && isGfmTableDelimiter(nextLine)
+      && splitUnescapedTableRow(rawLine).length === splitUnescapedTableRow(nextLine).length;
     const isTableBody = inTable && !isNonTableBlockStart && hasUnescapedPipe(rawLine);
     const isConfirmedTableRow = !isTableDelimiter && (isTableHeader || isTableBody);
     const isTableLine =
@@ -596,10 +607,10 @@ function normPacketForQuotes(value, maxLen = MAX_EXTRACTOR_PACKET_CHARS) {
       out.push(trimmed);
       if (isConfirmedTableRow) {
         for (const cell of splitUnescapedTableRow(trimmed)) {
-          if (cell !== trimmed) out.push(cell);
+          if (cell && cell !== trimmed) out.push(cell);
         }
       }
-      inTable = inTable || isTableHeader || isTableDelimiter;
+      inTable = inTable || isTableHeader;
       prevRaw = rawLine;
       prevCanContinue = false;
       continue;

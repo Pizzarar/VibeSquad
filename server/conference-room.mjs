@@ -545,10 +545,18 @@ export function createConferenceRoom(opts = {}) {
       .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
       .join("\0");
     const docsHash = hashSlate(activeDocs).slice(0, 12);
-    if (!latest) return `none::${slateHash}:${docsHash}`;
+    const pendingImageIds = (Array.isArray(room?.pendingImages) ? room.pendingImages : [])
+      .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
+      .filter(Boolean);
+    const roundImageIds = (Array.isArray(room?.rounds) ? room.rounds : [])
+      .flatMap(r => (Array.isArray(r?.images) ? r.images : []))
+      .map(img => (typeof img?.id === "string" ? img.id.trim() : ""))
+      .filter(Boolean);
+    const attachmentsHash = hashSlate(`pending:${pendingImageIds.join(",")}|rounds:${roundImageIds.join(",")}`).slice(0, 12);
+    if (!latest) return `none::${slateHash}:${docsHash}:${attachmentsHash}`;
     const stamp = latest.completedAt || latest.updatedAt || latest.ts || "";
     const okCount = Array.isArray(latest.replies) ? latest.replies.filter(r => r?.status === "ok").length : 0;
-    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}:${docsHash}`;
+    return `${latest.roundId || "round"}:${stamp}:${okCount}:${slateHash}:${docsHash}:${attachmentsHash}`;
   };
   const changesJobKey = (id, revision) => `${file}:${id}::${revision}`;
   const hasAnyMarks = marks => Boolean(
