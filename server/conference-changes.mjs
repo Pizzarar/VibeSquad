@@ -1649,10 +1649,10 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
             ? piece.text.length
             : Math.min(piece.text.length, maxPerPriorityFallback, pieceAvail);
         }
-        // M1: Never drop a subsection when it fits in full; only skip unusable truncated stubs.
-        if (piece.text.length > targetLimit && targetLimit < 60) continue;
+        // Allow any usable positive allocation so short excerpts under budget pressure are never dropped.
+        if (targetLimit <= 0) continue;
         const body = clipForPrompt(piece.text, targetLimit, true);
-        if (!body) continue;
+        if (!body || !body.replace(/ …\(cut\)$/, "").trim()) continue;
         if (sameSource) {
           kept[kept.length - 1] += `\n\n${body}`;
           usedInPriority += 2 + body.length;

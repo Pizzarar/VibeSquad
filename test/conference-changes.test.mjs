@@ -6567,3 +6567,74 @@ test("Conf130 M3: 10 long baseline sections + 1 proposal preserves proposal and 
   assert.ok(packetWithReply.packetText.includes(replyLine), "round reply must be preserved with 10 long baseline sections");
   assert.ok(packetWithReply.packetText.includes(refuelingFact), "### Refueling must be preserved with replies present");
 });
+
+test("Conf132 M1: 40 baseline subsections + Refueling (<60-char allocation) + proposal + doc + reply grounds fact", () => {
+  const refuelingFact = "Fuel swaps every day.";
+  const proposalLine = "Install automated solar battery swap bays at the north depot.";
+  const replyLine = "REPLY_MARKER: Sol agrees battery swaps reduce night shifts.";
+  const docMarker = "DOC_MARKER: Legacy tank pressure logs.";
+
+  const slateParts = ["## Existing material"];
+  for (let i = 1; i <= 40; i++) {
+    slateParts.push(
+      "",
+      `### Baseline section ${i}`,
+      `Baseline_${i}_start: ` + `Detailed existing camp logistics entry for sector ${i}. `.repeat(6),
+    );
+  }
+  slateParts.push(
+    "",
+    "### Refueling",
+    `${refuelingFact} ` + "Additional routine refueling bay notes for operators. ".repeat(3),
+    "",
+    "## Proposals",
+    `- ${proposalLine} ` + "Longer proposal detail describing rollout phases and wiring. ".repeat(80),
+  );
+
+  const room = {
+    title: "Conf132 M1",
+    lineup,
+    slate: slateParts.join("\n"),
+    docs: [{ name: "tanks.md", text: `${docMarker} ` + "Attachment note for legacy tanks. ".repeat(120) }],
+    rounds: [{
+      roundId: "r1",
+      status: "done",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: `${replyLine} ` + "Detailed seat rationale. ".repeat(120) }],
+    }],
+  };
+
+  const packetWithBaseline = buildChangesPacketWithBaseline(room);
+  assert.ok(
+    packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+    `packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+  );
+  const lines = packetWithBaseline.packetText.split("\n");
+  const refuelIdx = lines.findIndex(line => line.startsWith("### Refueling"));
+  assert.ok(refuelIdx >= 0, "packet must emit ### Refueling subsection even when allocated < 60 chars");
+  const refuelExcerpt = lines.slice(refuelIdx, refuelIdx + 2).join("\n");
+  assert.ok(
+    refuelExcerpt.length > 0 && refuelExcerpt.length < 60,
+    `test must exercise sub-60-char allocation, got ${refuelExcerpt.length}: ${refuelExcerpt}`,
+  );
+  assert.ok(packetWithBaseline.packetText.includes(refuelingFact), "packet must retain refueling fact in sub-60-char excerpt");
+  assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), "baselineCorpus must retain refueling fact");
+  assert.ok(packetWithBaseline.packetText.includes(proposalLine), "proposal must remain present");
+  assert.ok(packetWithBaseline.packetText.includes(docMarker), "attachment must remain present");
+  assert.ok(packetWithBaseline.packetText.includes(replyLine), "completed reply must remain present");
+
+  const parsed = validateChangesPayload(JSON.stringify({
+    cards: [
+      {
+        section: "Depot",
+        title: "Daily refueling",
+        today: refuelingFact,
+        todayQuote: refuelingFact,
+        change: proposalLine,
+        modelsFor: [seatA.label],
+      },
+    ],
+  }), room, packetWithBaseline);
+
+  assert.equal(parsed.cards[0].today, refuelingFact, "sub-60-char Refueling excerpt must ground Today");
+  assert.equal(parsed.cards[0].todayQuote, refuelingFact);
+});
