@@ -5634,11 +5634,9 @@ test("Conf124 M1: preserve marks and notes for unchanged rooms saved with prior 
     });
     const current = buildChangesPacketWithBaseline(room);
     const currentRev = hashV2(room, current.packetText, current.baselineParts);
-    const [pre3090, preM2] = buildPriorV2PacketVariants(room);
-    const priorRevs = [
-      hashV2(room, pre3090.packetText, pre3090.baselineParts),
-      hashV2(room, preM2.packetText, preM2.baselineParts),
-    ];
+    const priorVariants = buildPriorV2PacketVariants(room);
+    assert.equal(priorVariants.length, 3, `${tc.name}: expected pre-3090de571, pre-M2, and grouped-nested prior v2 variants`);
+    const priorRevs = priorVariants.map(v => hashV2(room, v.packetText, v.baselineParts));
     assert.ok(priorRevs.some(r => r !== currentRev), `${tc.name}: expected at least one distinct prior v2 revision`);
 
     for (const savedRev of new Set(priorRevs)) {
@@ -6071,5 +6069,327 @@ test("Conf126 M3 (idea-3998): list() and get() skip packet hashing across 40 roo
   } finally {
     crypto.createHash = origCreateHash;
     syncBuiltinESMExports();
+  }
+});
+
+test("Conf126 M2 (idea-3997): budget nested baseline subsections individually, keep Refueling quote valid, and migrate grouped v2 revision", async () => {
+  const refuelingFact = "Fuel cells are replaced every twelve hours at the north depot.";
+  const nestedProposalChild = "Proposed drone bay doubles daily fuel usage.";
+  const proposalCurrentState = "Proposed current state note must never ground Today.";
+
+  const scenarios = [
+    {
+      name: "single very long subsection before Refueling (>12k grouped block)",
+      subsections: [
+        "### Long Generator History\n" + "Old turbine maintenance log entry describing bearings and gaskets. ".repeat(200),
+      ],
+    },
+    {
+      name: "multiple long subsections totaling near packet budget before Refueling",
+      subsections: [
+        "### Subsection Alpha\n" + "Alpha shelter power routing stays wired across both corridors. ".repeat(100),
+        "### Subsection Beta\n" + "Beta battery banks charge off solar arrays during clear afternoons. ".repeat(100),
+      ],
+    },
+  ];
+
+  const hashV2 = (room, packetText, baselineParts) => {
+    const latest = [...(room.rounds ?? [])].reverse().find(r => r.status === "done");
+    const activeDocs = (room.docs ?? [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => [d.id ?? "", d.name ?? "", d.text]);
+    const contributingReplies = (latest?.replies ?? [])
+      .filter(r => r?.status === "ok" && typeof r.text === "string" && r.text.trim())
+      .map(r => [r.seatIndex ?? "", r.seat?.label ?? "", r.seat?.model ?? "", r.text]);
+    const payload = JSON.stringify([
+      latest?.roundId ?? null,
+      packetText,
+      baselineParts,
+      effectiveRoomTitle(room),
+      effectiveSeatLegendKey(room),
+      effectiveRoomImagesKey(room),
+      typeof room?.slate === "string" ? room.slate : "",
+      activeDocs,
+      contributingReplies,
+    ]);
+    return `v2:${createHash("sha256").update(payload).digest("hex").slice(0, 24)}`;
+  };
+
+  for (const sc of scenarios) {
+    const slate = [
+      "## Proposals",
+      "- Switch depots to automated refueling arms.",
+      "",
+      "### Current state",
+      `- ${proposalCurrentState}`,
+      "",
+      "## Existing material",
+      "- Camp fires burn for six hours.",
+      "",
+      ...sc.subsections,
+      "",
+      "### Proposed tweaks inside baseline",
+      "- Move the fuel depot closer to the gate.",
+      "",
+      "#### Nested detail under proposed tweaks",
+      `- ${nestedProposalChild}`,
+      "",
+      "### Refueling",
+      `- ${refuelingFact}`,
+    ].join("\n");
+
+    const room = { title: sc.name, lineup, slate, docs: [], rounds: [] };
+    const packetWithBaseline = buildChangesPacketWithBaseline(room);
+    assert.ok(
+      packetWithBaseline.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS,
+      `${sc.name}: packet length ${packetWithBaseline.packetText.length} must stay <= ${MAX_EXTRACTOR_PACKET_CHARS}`,
+    );
+    assert.ok(packetWithBaseline.packetText.includes(refuelingFact), `${sc.name}: packet must keep ### Refueling fact`);
+    assert.ok(packetWithBaseline.baselineCorpus.includes(refuelingFact), `${sc.name}: baselineCorpus must keep ### Refueling fact`);
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(nestedProposalChild), `${sc.name}: nested proposal child must be excluded`);
+    assert.ok(!packetWithBaseline.baselineCorpus.includes(proposalCurrentState), `${sc.name}: ### Current state under ## Proposals must be excluded`);
+
+    const parsed = validateChangesPayload(JSON.stringify({
+      cards: [
+        {
+          section: "Depot",
+          title: "Refueling cadence",
+          today: refuelingFact,
+          todayQuote: refuelingFact,
+          change: "Extend replacement cadence to sixteen hours.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Depot",
+          title: "Nested proposal child rejected",
+          today: nestedProposalChild,
+          todayQuote: nestedProposalChild,
+          change: "Adjust drone bay fuel.",
+          modelsFor: [seatA.label],
+        },
+        {
+          section: "Depot",
+          title: "Proposal current state rejected",
+          today: proposalCurrentState,
+          todayQuote: proposalCurrentState,
+          change: "Reject spoofed baseline under proposals.",
+          modelsFor: [seatA.label],
+        },
+      ],
+    }), room, packetWithBaseline);
+
+    assert.equal(parsed.cards[0].today, refuelingFact, `${sc.name}: Refueling fact must validate as Today quote`);
+    assert.equal(parsed.cards[0].todayQuote, refuelingFact, `${sc.name}: Refueling todayQuote must be preserved`);
+    assert.equal(parsed.cards[1].today, "Not stated", `${sc.name}: child of nested proposal must stay rejected`);
+    assert.equal(parsed.cards[2].today, "Not stated", `${sc.name}: ### Current state under ## Proposals must stay rejected`);
+  }
+
+  // Unchanged room saved with 5d5cf3e36's grouped nested v2 revision stays final with marks and notes preserved.
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const migrationSlate = [
+    "## Existing material",
+    "- Camp fires burn for six hours.",
+    "",
+    "### Long Subsection",
+    "Routine camp supply inventory note. ".repeat(120),
+    "",
+    "### Refueling",
+    `- ${refuelingFact}`,
+  ].join("\n");
+  const room = await service.create({
+    title: "Grouped V2 Migration",
+    squad: "efi",
+    lineup,
+    slate: migrationSlate,
+  });
+  const current = buildChangesPacketWithBaseline(room);
+  const currentRev = hashV2(room, current.packetText, current.baselineParts);
+  const priorVariants = buildPriorV2PacketVariants(room);
+  const groupedVariant = priorVariants[2];
+  const groupedRev = hashV2(room, groupedVariant.packetText, groupedVariant.baselineParts);
+  assert.notEqual(groupedRev, currentRev, "5d5cf3e36 grouped nested v2 revision must differ from individual subsection v2 revision");
+
+  const card = {
+    id: "refuel-001",
+    section: "Depot",
+    title: "Refueling cadence",
+    today: refuelingFact,
+    todayQuote: refuelingFact,
+    change: "Extend to sixteen hours.",
+    why: "Fewer depot runs",
+    size: "S",
+    modelsFor: [seatA.label],
+    modelsAgainst: [],
+    split: false,
+    picture: { kind: "swap", before: refuelingFact, after: "Sixteen hours" },
+  };
+  card.fingerprint = cardProposalFingerprint(card);
+
+  const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const target = disk.rooms.find(r => r.id === room.id);
+  target.changes = {
+    roundId: null,
+    sourceRoundId: null,
+    sourceRevision: groupedRev,
+    generatedAt: "2026-12-27T12:40:00.000Z",
+    source: "model",
+    final: true,
+    cards: [card],
+    questions: [],
+    marks: {
+      cards: { [card.id]: { mark: "keep", note: "Keep refueling note", fingerprint: card.fingerprint } },
+      questions: {},
+      roomNote: "Grouped v2 room note stays intact",
+    },
+  };
+  writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+  const fetched = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.changes.final, true, "grouped 5d5cf3e36 v2 revision must remain final");
+  assert.equal(Boolean(fetched.needsGenerate), false, "grouped 5d5cf3e36 v2 revision must not require regenerate");
+  assert.equal(fetched.changes.sourceRevision, currentRev, "migrated room must pin to new v2 revision");
+  assert.equal(fetched.changes.marks.cards[card.id]?.mark, "keep");
+  assert.equal(fetched.changes.marks.cards[card.id]?.note, "Keep refueling note");
+  assert.equal(fetched.changes.marks.roomNote, "Grouped v2 room note stays intact");
+
+  await service.patch(room.id, { slate: `${migrationSlate}\n- Real edit.` });
+  const afterEdit = await call("GET", `rooms/${room.id}/changes`);
+  assert.equal(afterEdit.changes.final, false, "real edit must still invalidate migrated grouped revision");
+  assert.equal(afterEdit.needsGenerate, true);
+});
+
+test("Conf128 L1 (idea-4001): A->B->A mutation while write is queued aborts inside lock with store byte-for-byte unchanged", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const lockFile = `${roomsFile}.lock`;
+  let extractCalls = 0;
+  let capturedSignal = null;
+  let extractorEntered;
+  let releaseExtractor;
+  opts.runExtractor = async (runOpts) => {
+    extractCalls += 1;
+    if (extractCalls === 1) {
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Saved initial card",
+          today: "Camp fires burn for six hours.",
+          todayQuote: "Camp fires burn for six hours.",
+          change: "Keep initial card intact",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    }
+    capturedSignal = runOpts?.signal ?? null;
+    extractorEntered?.();
+    await new Promise(resolve => { releaseExtractor = resolve; });
+    return JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Stale cancelled A->B->A card",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Must never overwrite after A->B->A abort",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const slateA = "## Existing material\n- Camp fires burn for six hours.";
+  const slateB = "## Existing material\n- Camp fires burn for nine hours.";
+  const room = await service.create({
+    title: "ABA Lock Cancel Race",
+    squad: "efi",
+    lineup,
+    slate: slateA,
+  });
+  const initialGen = await service.generateChanges(room.id);
+  assert.equal(initialGen.final, true);
+  assert.equal(initialGen.source, "model");
+  assert.equal(initialGen.cards[0].title, "Saved initial card");
+
+  const markRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: revOf(initialGen),
+    cardId: initialGen.cards[0].id,
+    fingerprint: initialGen.cards[0].fingerprint,
+    mark: "keep",
+    note: "Preserve across A->B->A",
+    roomNote: "Owner note stays intact",
+  });
+  assert.equal(markRes.status, 200);
+
+  // Advance sourceRevision so extraction #2 runs cleanly with no running round.
+  await service.changeDoc(room.id, { input: { name: "notes.md", text: "Lanterns stay lit until dawn.", enabled: true } });
+  const targetRevision = service.getChanges(room.id).changes.sourceRevision;
+  const beforeChangesSnapshot = structuredClone(stored().find(r => r.id === room.id).changes);
+  const beforeHistorySnapshot = structuredClone(stored().find(r => r.id === room.id).changesHistory);
+
+  const enteredPromise = new Promise(resolve => { extractorEntered = resolve; });
+  const genPromise = service.generateChanges(room.id);
+  await enteredPromise;
+  assert.ok(capturedSignal, "expected AbortSignal to be passed into runExtractor");
+  assert.equal(capturedSignal.aborted, false);
+
+  const origSetTimeout = globalThis.setTimeout;
+  let capturedRetry = null;
+  let acquired = false;
+  try {
+    acquired = tryCreateLock(lockFile, process.pid, { budgetMs: 0 });
+    assert.equal(acquired, true, "expected to acquire conference-rooms.json.lock");
+
+    // Capture the first 10ms withFileLock retry timer so genPromise stays deterministically queued
+    // right after passing the pre-lock abort check and before executing its write callback.
+    let retryCaught;
+    const retryCaughtPromise = new Promise(resolve => { retryCaught = resolve; });
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (!capturedRetry && ms === 10) {
+        capturedRetry = () => fn(...args);
+        retryCaught();
+        return { unref() {}, ref() {} };
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+
+    releaseExtractor();
+    await retryCaughtPromise;
+    globalThis.setTimeout = origSetTimeout;
+    assert.equal(capturedSignal.aborted, false, "job must pass the pre-lock check before A->B mutation");
+
+    // Release lock so A->B and B->A patches execute cleanly while genPromise's retry is still paused.
+    rmSync(lockFile, { force: true });
+    acquired = false;
+
+    await service.patch(room.id, { slate: slateB });
+    assert.equal(capturedSignal.aborted, true, "A->B mutation must abort the queued extraction controller");
+
+    await service.patch(room.id, { slate: slateA });
+    assert.equal(service.getChanges(room.id).changes.sourceRevision, targetRevision, "B->A must restore exact targetRevision");
+    assert.equal(stored().find(r => r.id === room.id).rounds.some(r => r.status === "running"), false, "no round must be running");
+
+    const beforeRawBytes = readFileSync(roomsFile);
+
+    // Resume genPromise's queued lock attempt: only abortController.signal.aborted can stop the write.
+    const retry = capturedRetry;
+    capturedRetry = null;
+    retry();
+    const genResult = await genPromise;
+
+    assert.equal(extractCalls, 2);
+    assert.equal(genResult.final, false, "aborted queued write must not return final model cards");
+    assert.notEqual(genResult.cards?.[0]?.title, "Stale cancelled A->B->A card");
+    assert.equal(readFileSync(roomsFile).equals(beforeRawBytes), true, "store must remain byte-for-byte unchanged");
+
+    const afterRoom = stored().find(r => r.id === room.id);
+    assert.deepEqual(afterRoom.changes, beforeChangesSnapshot, "saved cards and marks must remain untouched");
+    assert.deepEqual(afterRoom.changesHistory, beforeHistorySnapshot, "changesHistory must remain untouched");
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    if (acquired) rmSync(lockFile, { force: true });
+    if (capturedRetry) {
+      const retry = capturedRetry;
+      capturedRetry = null;
+      retry();
+    }
   }
 });

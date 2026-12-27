@@ -1420,7 +1420,7 @@ const BASELINE_HEADING_RE = /existing material|today'?s game|current state|as-is
  * subheadings under a baseline section stay grouped with it instead of being
  * re-parented under a preceding proposal heading.
  */
-function splitBaselineSections(rawText) {
+function splitBaselineSections(rawText, { groupNested = false } = {}) {
   const sections = scanMarkdownSections(rawText);
   if (!sections.length) return { priority: [], rest: "" };
   const priority = [];
@@ -1442,7 +1442,7 @@ function splitBaselineSections(rawText) {
       }
       stack.push({ level: sec.level, kind });
       if (kind === "baseline") {
-        if (parentKind === "baseline" && priority.length) {
+        if (groupNested && parentKind === "baseline" && priority.length) {
           priority[priority.length - 1] += `\n\n${body}`;
         } else {
           priority.push(body);
@@ -1488,8 +1488,11 @@ function splitBaselineSectionsLegacy(rawText) {
   return { priority, rest: trimMarkdownEdges(restParts.join("\n\n")) };
 }
 
-function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, omitSlateWhenPriorityOrDocs = false } = {}) {
-  const splitFn = legacyHeadingSplit ? splitBaselineSectionsLegacy : splitBaselineSections;
+function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = false, groupNestedBaseline = false, omitSlateWhenPriorityOrDocs = false } = {}) {
+  const splitFn = legacyHeadingSplit
+    ? splitBaselineSectionsLegacy
+    : (text) => splitBaselineSections(text, { groupNested: groupNestedBaseline });
+  const useLegacyPriorityBudget = legacyHeadingSplit || groupNestedBaseline;
   const blocks = [];
   const priorityBaselineParts = [];
   const docBaselineParts = [];
@@ -1553,19 +1556,45 @@ function buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit = fal
   if (priorityPieces.length && remaining > 80) {
     const header = "Baseline context (existing state — ground 'today' here):\n";
     const availForPriority = Math.max(0, remaining - 2 - header.length);
-    const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
     const kept = [];
     const keptBodies = [];
     let usedInPriority = 0;
-    for (const piece of priorityPieces) {
-      const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
-      if (pieceAvail < 60) break;
-      const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
-      if (!body) continue;
-      const entry = `${piece.label}\n${body}`;
-      kept.push(entry);
-      keptBodies.push(body);
-      usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+    if (useLegacyPriorityBudget) {
+      const maxPerPriority = Math.min(2400, Math.floor(availForPriority / priorityPieces.length));
+      for (const piece of priorityPieces) {
+        const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
+        if (pieceAvail < 60) break;
+        const body = clipForPrompt(piece.text, Math.min(piece.text.length, Math.max(maxPerPriority, piece.text.length <= pieceAvail ? piece.text.length : maxPerPriority), pieceAvail), true);
+        if (!body) continue;
+        const entry = `${piece.label}\n${body}`;
+        kept.push(entry);
+        keptBodies.push(body);
+        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+      }
+    } else {
+      const overheads = priorityPieces.map((p, i) => p.label.length + 1 + (i ? 2 : 0));
+      const overheadSum = overheads.reduce((sum, n) => sum + n, 0);
+      const maxPerPriority = Math.min(2400, Math.floor(Math.max(0, availForPriority - overheadSum) / priorityPieces.length));
+      const reserves = priorityPieces.map(p => Math.min(p.text.length, maxPerPriority));
+      const suffixReserve = new Array(priorityPieces.length).fill(0);
+      for (let i = priorityPieces.length - 2; i >= 0; i--) {
+        suffixReserve[i] = suffixReserve[i + 1] + reserves[i + 1] + overheads[i + 1];
+      }
+      for (let i = 0; i < priorityPieces.length; i++) {
+        const piece = priorityPieces[i];
+        const pieceAvail = availForPriority - usedInPriority - (kept.length ? 2 : 0) - piece.label.length - 1;
+        if (pieceAvail < 60) break;
+        const pieceBudget = Math.max(0, pieceAvail - suffixReserve[i]);
+        const targetLimit = piece.text.length <= pieceBudget
+          ? piece.text.length
+          : Math.min(maxPerPriority, pieceAvail);
+        const body = clipForPrompt(piece.text, Math.min(piece.text.length, targetLimit), true);
+        if (!body) continue;
+        const entry = `${piece.label}\n${body}`;
+        kept.push(entry);
+        keptBodies.push(body);
+        usedInPriority += entry.length + (kept.length > 1 ? 2 : 0);
+      }
     }
     if (kept.length && pushBlock(header + kept.join("\n\n"), true)) {
       priorityBaselineParts.push(...keptBodies);
@@ -1698,13 +1727,15 @@ export function buildChangesPacketWithBaseline(room) {
 }
 
 /**
- * Compute exact prior v2 packet/baseline inputs (pre-3090de571 and pre-M2 heading-split)
- * so unchanged rooms saved with those exact non-lossy v2 revisions keep their marks and notes.
+ * Compute exact prior v2 packet/baseline inputs (pre-3090de571, pre-M2 heading-split,
+ * and 5d5cf3e36 grouped nested baseline) so unchanged rooms saved with those exact
+ * non-lossy v2 revisions keep their marks and notes.
  */
 export function buildPriorV2PacketVariants(room) {
   return [
     buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: true }),
     buildChangesPacketWithBaselineInternal(room, { legacyHeadingSplit: true, omitSlateWhenPriorityOrDocs: false }),
+    buildChangesPacketWithBaselineInternal(room, { groupNestedBaseline: true, omitSlateWhenPriorityOrDocs: false }),
   ].map(({ packetText, baselineParts }) => ({ packetText, baselineParts }));
 }
 
