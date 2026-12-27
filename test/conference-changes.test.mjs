@@ -2,12 +2,14 @@ import "./setup/hermetic.mjs";
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import crypto, { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { tryCreateLock } from "../runner/lock.mjs";
 import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
 import { runGuestAcp } from "../server/guest-acp.mjs";
 import { CONFERENCE_ROOMS_KEEP, createConferenceRoom } from "../server/conference-room.mjs";
@@ -5809,4 +5811,265 @@ test("Conf124 M2: preserve heading ancestry so nested baseline subsections stay 
   assert.equal(parsed.cards[4].today, "Not stated");
   assert.equal(parsed.cards[5].today, "Not stated");
   assert.equal(parsed.cards[6].today, "Not stated");
+});
+
+test("Conf126 M1 (idea-3996): model extraction queued behind store write lock rechecks round and cancellation inside lock", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const lockFile = `${roomsFile}.lock`;
+  let extractCalls = 0;
+  let extractorEntered;
+  let releaseExtractor;
+  opts.runExtractor = async () => {
+    extractCalls += 1;
+    if (extractCalls === 1) {
+      return JSON.stringify({
+        cards: [{
+          section: "Camp",
+          title: "Saved initial card",
+          today: "Camp fires burn for six hours.",
+          todayQuote: "Camp fires burn for six hours.",
+          change: "Keep initial card intact",
+          modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+        }],
+      });
+    }
+    extractorEntered?.();
+    await new Promise(resolve => { releaseExtractor = resolve; });
+    return JSON.stringify({
+      cards: [{
+        section: "Camp",
+        title: "Stale queued model card",
+        today: "Camp fires burn for six hours.",
+        todayQuote: "Camp fires burn for six hours.",
+        change: "Must never overwrite while round is running",
+        modelsFor: [friendlyModelName(seatA.label || seatA.model)],
+      }],
+    });
+  };
+  service = createConferenceRoom(opts);
+
+  const room = await service.create({
+    title: "Lock Queue Race",
+    squad: "efi",
+    lineup,
+    slate: "## Existing material\n- Camp fires burn for six hours.",
+  });
+  const initialGen = await service.generateChanges(room.id);
+  assert.equal(initialGen.final, true);
+  assert.equal(initialGen.source, "model");
+  assert.equal(initialGen.cards[0].title, "Saved initial card");
+
+  const markRes = await call("PATCH", `rooms/${room.id}/changes/marks`, {
+    cardsRevision: revOf(initialGen),
+    cardId: initialGen.cards[0].id,
+    fingerprint: initialGen.cards[0].fingerprint,
+    mark: "keep",
+    note: "Preserve me",
+    roomNote: "Owner note stays intact",
+  });
+  assert.equal(markRes.status, 200);
+
+  // Advance sourceRevision so a second extraction is valid and will produce a model card.
+  await service.changeDoc(room.id, { input: { name: "notes.md", text: "Lanterns stay lit until dawn.", enabled: true } });
+  const beforeDisk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const beforeRoom = beforeDisk.rooms.find(r => r.id === room.id);
+  const beforeChangesSnapshot = structuredClone(beforeRoom.changes);
+  const beforeHistorySnapshot = structuredClone(beforeRoom.changesHistory);
+
+  // Start extraction #2 and pause it inside the extractor.
+  const enteredPromise = new Promise(resolve => { extractorEntered = resolve; });
+  const genPromise = service.generateChanges(room.id);
+  await enteredPromise;
+
+  // Hold the store lock so extraction #2 passes the pre-lock abort check and queues behind the lock.
+  let acquired = false;
+  try {
+    acquired = tryCreateLock(lockFile, process.pid, { budgetMs: 0 });
+    assert.equal(acquired, true, "expected to acquire conference-rooms.json.lock");
+
+    // Release the extractor so it completes and blocks on updateJsonFile().
+    releaseExtractor();
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // Simulate a round starting and committing while extraction #2 is queued behind the lock.
+    const disk = JSON.parse(readFileSync(roomsFile, "utf8"));
+    const target = disk.rooms.find(r => r.id === room.id);
+    target.rounds.push({
+      roundId: "r-queued-race",
+      ts: new Date().toISOString(),
+      owner: "Run a fresh round",
+      status: "running",
+      replies: [],
+      slateBefore: target.slate,
+      slateAfter: target.slate,
+      slateParseOk: false,
+    });
+    const stampedUpdatedAt = "2026-12-27T12:30:00.000Z";
+    target.updatedAt = stampedUpdatedAt;
+    writeFileSync(roomsFile, JSON.stringify(disk, null, 2));
+
+    // Release the lock: extraction #2 now enters the locked write callback with a running round on disk.
+    rmSync(lockFile, { force: true });
+    acquired = false;
+
+    const genResult = await genPromise;
+    assert.equal(genResult.final, false, "aborted/round-blocked queued write must not return final model cards");
+    assert.notEqual(genResult.cards?.[0]?.title, "Stale queued model card");
+
+    const afterRoom = stored().find(r => r.id === room.id);
+    assert.equal(afterRoom.rounds.at(-1)?.status, "running");
+    assert.equal(afterRoom.updatedAt, stampedUpdatedAt, "queued extraction must not persist any write while round is running");
+    assert.deepEqual(afterRoom.changes, beforeChangesSnapshot, "saved cards and marks must remain untouched");
+    assert.deepEqual(afterRoom.changesHistory, beforeHistorySnapshot, "changesHistory must remain untouched");
+  } finally {
+    if (acquired) rmSync(lockFile, { force: true });
+  }
+
+  // Also cover a non-final running round (hasRunningRound vs last-round-only check).
+  const staleRoundDisk = JSON.parse(readFileSync(roomsFile, "utf8"));
+  const staleTarget = staleRoundDisk.rooms.find(r => r.id === room.id);
+  staleTarget.rounds.push({
+    roundId: "r-after-still-running",
+    ts: new Date().toISOString(),
+    completedAt: new Date().toISOString(),
+    owner: "Second entry",
+    status: "done",
+    replies: [],
+    slateBefore: staleTarget.slate,
+    slateAfter: staleTarget.slate,
+    slateParseOk: false,
+  });
+  writeFileSync(roomsFile, JSON.stringify(staleRoundDisk, null, 2));
+  const blockedAgain = await service.generateChanges(room.id);
+  assert.equal(blockedAgain.final, false);
+  assert.equal(extractCalls, 2, "must not start extraction while any round is running");
+});
+
+test("Conf126 M3 (idea-3998): list() and get() skip packet hashing across 40 rooms while single-room paths still migrate", async () => {
+  const roomsFile = join(opts.baseHome, "conference-rooms.json");
+  const legacyHash = value => createHash("sha256").update(String(value ?? "").trim()).digest("hex").slice(0, 12);
+  const computeFivePart = room => {
+    const slateHash = legacyHash(room?.slate ?? "");
+    const activeDocs = (Array.isArray(room?.docs) ? room.docs : [])
+      .filter(d => d && d.enabled !== false && typeof d.text === "string" && d.text.trim())
+      .map(d => `${d.id ?? ""}:${d.name ?? ""}:${d.text}`)
+      .join("\0");
+    const docsHash = legacyHash(activeDocs);
+    const attach5 = legacyHash("images:");
+    return `none::${slateHash}:${docsHash}:${attach5}`;
+  };
+
+  const rooms = [];
+  for (let i = 0; i < 40; i++) {
+    const slate = `## Existing material\n- Rule ${i} stays active for six hours.\n\n## Proposed changes\n- Extend rule ${i} to eight hours.`;
+    const room = {
+      id: `perf-room-${i}`,
+      squad: "efi",
+      title: `Perf Room ${i}`,
+      archived: false,
+      slate,
+      slateFlagged: false,
+      lineup,
+      finalizer: 0,
+      docs: [{ id: `doc-${i}`, name: `doc-${i}.md`, text: `Context for room ${i}.\n`.repeat(20), enabled: true, pinned: false, chars: 0 }],
+      pendingImages: [],
+      rounds: [],
+      createdAt: "2026-12-27T10:00:00.000Z",
+      updatedAt: "2026-12-27T10:00:00.000Z",
+    };
+    const card = {
+      id: `card-${i}`,
+      section: "Rules",
+      title: `Rule ${i}`,
+      today: `Rule ${i} stays active for six hours.`,
+      todayQuote: `Rule ${i} stays active for six hours.`,
+      change: `Extend rule ${i} to eight hours.`,
+      why: "Consistency",
+      size: "S",
+      modelsFor: [seatA.label],
+      modelsAgainst: [],
+      split: false,
+      picture: { kind: "swap", before: `Rule ${i} stays active for six hours.`, after: "Eight hours" },
+    };
+    card.fingerprint = cardProposalFingerprint(card);
+    room.changes = {
+      roundId: null,
+      sourceRoundId: null,
+      sourceRevision: `v2:${String(i).padStart(24, "0")}`,
+      generatedAt: "2026-12-27T10:05:00.000Z",
+      source: "model",
+      final: true,
+      cards: [card],
+      questions: [],
+      marks: { cards: { [card.id]: { mark: "keep", note: `Note ${i}`, fingerprint: card.fingerprint } }, questions: {}, roomNote: `Room note ${i}` },
+    };
+    rooms.push(room);
+  }
+
+  // Room 0: valid 5-part legacy revision (must stay untouched by list()/get(), migrate on getChanges).
+  const legacyRoom0Rev = computeFivePart(rooms[0]);
+  rooms[0].changes.sourceRevision = legacyRoom0Rev;
+
+  // Room 1: stale 5-part legacy revision (must stay untouched by list()/get()/room-0 access, retire on room-1 patch).
+  const staleRoom1Rev = computeFivePart({ ...rooms[1], slate: "## Existing material\n- Old slate before edit." });
+  rooms[1].changes.sourceRevision = staleRoom1Rev;
+  const expectedStaleSentinel = `v2:stale-legacy:${createHash("sha256").update(staleRoom1Rev).digest("hex")}`;
+
+  // Room 2: second valid 5-part legacy revision (must remain untouched when room 0 or room 1 is accessed/edited).
+  const legacyRoom2Rev = computeFivePart(rooms[2]);
+  rooms[2].changes.sourceRevision = legacyRoom2Rev;
+
+  writeFileSync(roomsFile, JSON.stringify({ rooms }, null, 2));
+  service = createConferenceRoom(opts);
+
+  let hashCalls = 0;
+  const origCreateHash = crypto.createHash;
+  crypto.createHash = (...args) => {
+    hashCalls += 1;
+    return origCreateHash(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    // 1. list() across 40 rooms with saved revisions must do zero hashing.
+    hashCalls = 0;
+    const listed = service.list({ squad: "efi" });
+    assert.equal(listed.length, 40);
+    assert.equal(listed.every(r => !("changes" in r) && !("changesHistory" in r)), true);
+    assert.equal(hashCalls, 0, "list() must not build or hash packets for any room");
+
+    // 2. get(id) on a single room must also do zero hashing.
+    hashCalls = 0;
+    const fetchedRoom = service.get("perf-room-3");
+    assert.equal(fetchedRoom.id, "perf-room-3");
+    assert.equal(hashCalls, 0, "get(id) must not build or hash packets");
+
+    // 3. Single-room getChanges() on room 0 migrates room 0 and proves our spy catches hashing.
+    hashCalls = 0;
+    const room0Changes = service.getChanges("perf-room-0");
+    assert.equal(hashCalls > 0, true, "spy must observe hashing during single-room getChanges()");
+    assert.equal(room0Changes.changes.final, true);
+    assert.equal(Boolean(room0Changes.needsGenerate), false);
+    assert.match(room0Changes.changes.sourceRevision, /^v2:[0-9a-f]{24}$/);
+    assert.equal(room0Changes.changes.marks.cards["card-0"]?.mark, "keep");
+    assert.equal(room0Changes.changes.marks.roomNote, "Room note 0");
+
+    // Unrelated legacy rooms remain untouched on disk.
+    const afterGet0 = stored();
+    assert.equal(afterGet0.find(r => r.id === "perf-room-1").changes.sourceRevision, staleRoom1Rev);
+    assert.equal(afterGet0.find(r => r.id === "perf-room-2").changes.sourceRevision, legacyRoom2Rev);
+
+    // 4. Single-room pre-edit patch() on room 1 retires room 1's stale legacy revision without touching room 2.
+    await service.patch("perf-room-1", { slate: "## Existing material\n- Edited again." });
+    const afterPatch1 = stored();
+    assert.equal(afterPatch1.find(r => r.id === "perf-room-1").changes.sourceRevision, expectedStaleSentinel);
+    assert.equal(afterPatch1.find(r => r.id === "perf-room-2").changes.sourceRevision, legacyRoom2Rev);
+
+    // 5. list() after migrations still does zero hashing.
+    hashCalls = 0;
+    assert.equal(service.list({ squad: "efi" }).length, 40);
+    assert.equal(hashCalls, 0, "list() must keep doing zero hashing after migrations");
+  } finally {
+    crypto.createHash = origCreateHash;
+    syncBuiltinESMExports();
+  }
 });

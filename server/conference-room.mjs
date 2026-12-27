@@ -484,6 +484,7 @@ function roomById(rooms, id) {
 const findImage = (room, imageId) => (room.pendingImages ?? []).find(i => i.id === imageId)
   ?? room.rounds.flatMap(r => r.images ?? []).find(i => i.id === imageId);
 const running = room => room.rounds.at(-1)?.status === "running";
+const hasRunningRound = room => Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
 /** Only on a running round: whether THIS process holds a live relay for it (false after a restart orphaned it). */
 const withRelay = room => running(room) ? { ...room, relayActive: controllers.has(room.rounds.at(-1).roundId) } : room;
 export const INTERRUPTED_LABEL = "interrupted by restart";
@@ -680,7 +681,7 @@ export function createConferenceRoom(opts = {}) {
   };
   const shouldGenerateChangesForRoom = (id, room) => {
     if (!hasStructuredSourceContent(room)) return false;
-    if (Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running")) return false;
+    if (hasRunningRound(room)) return false;
     const currentRevision = roomSourceRevision(room);
     if (inFlightChanges.has(changesJobKey(id, currentRevision))) return false;
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
@@ -705,11 +706,7 @@ export function createConferenceRoom(opts = {}) {
   const shouldAutoGenerate = opts.autoGenerateChanges ?? (typeof opts.runExtractor === "function" || typeof opts.runGuest !== "function");
   function read() {
     try {
-      const rooms = JSON.parse(readFileSync(file, "utf8")).rooms;
-      if (Array.isArray(rooms)) {
-        for (const room of rooms) upgradeLegacyChangesRevision(room);
-      }
-      return rooms;
+      return JSON.parse(readFileSync(file, "utf8")).rooms;
     } catch (e) { if (e.code === "ENOENT") return []; throw e; }
   }
   async function write(change) {
@@ -1180,7 +1177,7 @@ export function createConferenceRoom(opts = {}) {
     const currentRevision = roomSourceRevision(room);
     const currentRoundId = latestCompletedRound(room)?.roundId ?? null;
     const generating = inFlightChanges.has(changesJobKey(id, currentRevision));
-    const hasRunningRound = Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
+    const roomRunning = hasRunningRound(room);
     if (!hasStructuredSourceContent(room)) {
       const empty = {
         ...buildFallbackChanges(room),
@@ -1202,7 +1199,7 @@ export function createConferenceRoom(opts = {}) {
       sourceRoundId: currentRoundId,
       final: false,
     };
-    return { changes: plain, generating, needsGenerate: !generating && !hasRunningRound };
+    return { changes: plain, generating, needsGenerate: !generating && !roomRunning };
   }
 
   function generateChanges(id) {
@@ -1212,8 +1209,7 @@ export function createConferenceRoom(opts = {}) {
     } catch (err) {
       return Promise.reject(err);
     }
-    const hasRunningRound = Array.isArray(snapshot?.rounds) && snapshot.rounds.some(r => r?.status === "running");
-    if (hasRunningRound) {
+    if (hasRunningRound(snapshot)) {
       return Promise.resolve(getChanges(id).changes);
     }
     const targetRevision = roomSourceRevision(snapshot);
@@ -1276,12 +1272,20 @@ export function createConferenceRoom(opts = {}) {
             }
             throw err;
           }
-          upgradeLegacyChangesRevision(current);
-          if (roomSourceRevision(current) !== targetRevision) {
+          if (!current) {
+            result = extracted;
+            throw noWrite;
+          }
+          if (
+            abortController.signal.aborted
+            || inFlightChangesControllers.get(roomJobsKey(id))?.get(key) !== abortController
+            || hasRunningRound(current)
+          ) {
             result = currentChangesForRoom(current);
             throw noWrite;
           }
-          if (running(current) && extracted.source === "fallback") {
+          upgradeLegacyChangesRevision(current);
+          if (roomSourceRevision(current) !== targetRevision) {
             result = currentChangesForRoom(current);
             throw noWrite;
           }
