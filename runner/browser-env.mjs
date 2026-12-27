@@ -157,10 +157,13 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   try { return readHead(exe).includes("/snap/bin/"); } catch { return false; }
 }
 
+export const BOUND_DIR_SUFFIX_BYTES = 8;
+export const BOUND_DIR_SUFFIX_LEN = BOUND_DIR_SUFFIX_BYTES * 2;
+const CHROMIUM_SOCKET_TAIL = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
 // Snap Chromium sees its own private /tmp and cannot write under a hidden $HOME dir. ~/snap/chromium/common is the one place it and
 // the host see identically, so Playwright can delete what the browser wrote there (idea-1834/1840).
-// Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/vs-pw-XXXXXX/org.chromium.Chromium.XXXXXX/SingletonSocket.
-const SNAP_COMMON_MAX_LEN = 107 - 13 - 45;
+// Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/<SNAP_RUN_PREFIX><16-hex>/org.chromium.Chromium.XXXXXX/SingletonSocket.
+export const SNAP_COMMON_MAX_LEN = 107 - (1 + SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN) - CHROMIUM_SOCKET_TAIL.length;
 
 function isPathInside(child, parent) {
   if (!child || !parent) return false;
@@ -204,7 +207,7 @@ export function validateSnapDirInsideHome(dir, { home = os.homedir(), platform =
 export function snapCommonDir({ home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
   if (platform !== "linux" || !home) return null;
   const common = path.join(home, "snap", "chromium", "common");
-  if (common.length > SNAP_COMMON_MAX_LEN) return null;
+  if (Buffer.byteLength(common, "utf8") > SNAP_COMMON_MAX_LEN) return null;
   return validateSnapDirInsideHome(common, { home, platform, exists });
 }
 
@@ -479,11 +482,17 @@ export function verifyDirIdentity(identity, { home, platform = process.platform 
   }
 }
 
+function isSafeDirEntryName(name, platform = process.platform) {
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0")) return false;
+  if (platform !== "linux" && name.includes("\\")) return false;
+  return true;
+}
+
 function emptyOpenDirLinux(dirFd, dirFlags) {
   const dirProc = `/proc/self/fd/${dirFd}`;
   const entries = fs.readdirSync(dirProc, { withFileTypes: true });
   for (const entry of entries) {
-    if (!entry.name || entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\\")) {
+    if (!isSafeDirEntryName(entry.name, "linux")) {
       continue;
     }
     const childPath = `${dirProc}/${entry.name}`;
@@ -524,7 +533,7 @@ function emptyOpenDirLinux(dirFd, dirFlags) {
 
 function removeOpenBoundDirLinux(parentFd, targetFd, entryName, targetStat, parentIdentity, { home, platform }) {
   const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
-  if (!entryName || entryName === "." || entryName === ".." || entryName.includes("/") || entryName.includes("\\")) {
+  if (!isSafeDirEntryName(entryName, platform)) {
     return false;
   }
   const parentFst = fs.fstatSync(parentFd);
@@ -564,7 +573,7 @@ function removeBoundDirLinux(targetIdentity, parentIdentity, { home, platform })
   const dirFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
   const parentPath = parentIdentity ? parentIdentity.realPath : path.dirname(targetIdentity.realPath);
   const baseName = path.basename(targetIdentity.realPath);
-  if (!baseName || baseName === "." || baseName === "..") return false;
+  if (!isSafeDirEntryName(baseName, platform)) return false;
 
   let parentFd = null;
   let targetFd = null;
@@ -689,10 +698,19 @@ export function sweepStaleSnapRunDirs(
 export function createBoundDir(
   baseIdentityOrPath,
   prefix = "vs-",
-  { ownerPid, ownerPidFile, home, platform = process.platform, maxRetries = 8 } = {},
+  { ownerPid, ownerPidFile, subdirs = [], home, platform = process.platform, maxRetries = 8 } = {},
 ) {
   if (!prefix || typeof prefix !== "string" || prefix.includes("/") || prefix.includes("\\") || prefix.includes("..")) {
     throw new Error(`[browser-env] Invalid bound directory prefix: ${prefix}`);
+  }
+  const validatedSubdirs = [];
+  if (Array.isArray(subdirs)) {
+    for (const sub of subdirs) {
+      if (typeof sub !== "string" || !isSafeDirEntryName(sub, platform) || sub.includes("\\")) {
+        throw new Error(`[browser-env] Invalid bound subdirectory name: ${sub}`);
+      }
+      validatedSubdirs.push(sub);
+    }
   }
   const baseIdentity = typeof baseIdentityOrPath === "string"
     ? captureDirIdentity(baseIdentityOrPath, { home, platform })
@@ -720,8 +738,11 @@ export function createBoundDir(
       if (!verifyDirIdentity(baseIdentity, { home, platform })) {
         throw new Error(`[browser-env] Base directory failed containment verification before bound dir creation: ${baseIdentity.realPath}`);
       }
+      // Note: mkdir(2) on Linux does not return an FD and Node's fs lacks mkdirat/unlinkat,
+      // so same-UID same-FS empty-dir replacement within a shared user-owned parent is bounded
+      // by dev/uid/0o700/nlink===2/empty checks on dirFd plus FD-bound child setup.
       for (let attempt = 0; attempt < maxRetries; attempt++) {
-        const name = `${prefix}${crypto.randomBytes(8).toString("hex")}`;
+        const name = `${prefix}${crypto.randomBytes(BOUND_DIR_SUFFIX_BYTES).toString("hex")}`;
         const childViaBase = `/proc/self/fd/${baseFd}/${name}`;
         try {
           fs.mkdirSync(childViaBase, 0o700);
@@ -734,7 +755,10 @@ export function createBoundDir(
           dirFd = fs.openSync(childViaBase, dirFlags);
           const st = fs.fstatSync(dirFd);
           if (!st.isDirectory()) continue;
+          if (st.dev !== baseFst.dev) continue;
           if (currentUid !== null && st.uid !== currentUid) continue;
+          if ((st.mode & 0o777) !== 0o700) continue;
+          if (st.nlink !== 2) continue;
           const dirProc = `/proc/self/fd/${dirFd}`;
           if (fs.readdirSync(dirProc).length !== 0) continue;
           if (effectiveOwnerPid !== null) {
@@ -749,6 +773,19 @@ export function createBoundDir(
               if (pidFd !== null) { try { fs.closeSync(pidFd); } catch {} }
             }
           }
+          let subdirFailed = false;
+          for (const sub of validatedSubdirs) {
+            try {
+              fs.mkdirSync(`${dirProc}/${sub}`, 0o700);
+            } catch (subErr) {
+              if (subErr?.code === "EEXIST" || subErr?.code === "ELOOP") {
+                subdirFailed = true;
+                break;
+              }
+              throw subErr;
+            }
+          }
+          if (subdirFailed) continue;
           const dirPath = path.join(baseIdentity.realPath, name);
           const identity = {
             realPath: dirPath,
@@ -783,7 +820,7 @@ export function createBoundDir(
   }
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const name = `${prefix}${crypto.randomBytes(8).toString("hex")}`;
+    const name = `${prefix}${crypto.randomBytes(BOUND_DIR_SUFFIX_BYTES).toString("hex")}`;
     const dirPath = path.join(baseIdentity.realPath, name);
     try {
       fs.mkdirSync(dirPath, { mode: 0o700 });
@@ -817,6 +854,19 @@ export function createBoundDir(
           if (pidFd !== null) { try { fs.closeSync(pidFd); } catch {} }
         }
       }
+      let subdirFailed = false;
+      for (const sub of validatedSubdirs) {
+        try {
+          fs.mkdirSync(path.join(dirPath, sub), { mode: 0o700 });
+        } catch (subErr) {
+          if (subErr?.code === "EEXIST" || subErr?.code === "ELOOP") {
+            subdirFailed = true;
+            break;
+          }
+          throw subErr;
+        }
+      }
+      if (subdirFailed) continue;
       const identity = {
         realPath: dirPath,
         dev: st.dev,

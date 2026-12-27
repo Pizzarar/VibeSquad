@@ -8,13 +8,16 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 import {
+  BOUND_DIR_SUFFIX_LEN,
   captureDirIdentity,
   createBoundDir,
   createSnapStageDir,
   isSnapBrowser,
   isSnapVisibleTmpdir,
   removeBoundDir,
+  SNAP_COMMON_MAX_LEN,
   SNAP_OWNER_PID_FILE,
+  SNAP_RUN_PREFIX,
   snapCommonDir,
   sweepStaleSnapRunDirs,
 } from "../runner/browser-env.mjs";
@@ -2920,4 +2923,225 @@ test("M3 (Solid554): after cachedSnapRunDir invalidation, launch preparation ove
     if (prevTmpdir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = prevTmpdir;
   }
+});
+
+test("H1 (Solid558): createBoundDir enforces dev/mode/nlink checks and creates subdirs via open dirFd before closing", { skip: process.platform !== "linux" }, (t) => {
+  const root = mkTmp("vs-s558-h1-");
+  const base = path.join(root, "base");
+  fs.mkdirSync(base, { recursive: true });
+  const baseId = captureDirIdentity(base);
+
+  const realOpenSync = fs.openSync;
+  const realCloseSync = fs.closeSync;
+  const realMkdirSync = fs.mkdirSync;
+  const realFstatSync = fs.fstatSync;
+
+  // 1. Subdirs passed to createBoundDir (and createBrowserIsolation) are created via /proc/self/fd/<dirFd>/<sub> while dirFd is open.
+  const openFds = new Set();
+  const mkdirCalls = [];
+  const openMock = t.mock.method(fs, "openSync", (p, flags, mode) => {
+    const fd = realOpenSync.call(fs, p, flags, mode);
+    openFds.add(fd);
+    return fd;
+  });
+  const closeMock = t.mock.method(fs, "closeSync", (fd) => {
+    openFds.delete(fd);
+    return realCloseSync.call(fs, fd);
+  });
+  const mkdirMock = t.mock.method(fs, "mkdirSync", (p, opts) => {
+    const s = String(p);
+    const m = s.match(/^\/proc\/self\/fd\/(\d+)\/(.+)$/);
+    mkdirCalls.push({ path: s, fdOpen: m ? openFds.has(Number(m[1])) : false });
+    return realMkdirSync.call(fs, p, opts);
+  });
+
+  const iso = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: base, isSnap: false });
+  try {
+    for (const name of ["home", "data", "config", "cache"]) {
+      const subPath = iso.subdirs[name];
+      assert.equal(fs.lstatSync(subPath).isDirectory(), true);
+      assert.equal(fs.lstatSync(subPath).mode & 0o777, 0o700);
+      const fdCall = mkdirCalls.find((c) => c.path.startsWith("/proc/self/fd/") && c.path.endsWith(`/${name}`));
+      assert.ok(fdCall && fdCall.fdOpen, `expected ${name} subdir to be created via open /proc/self/fd/<dirFd>/${name}`);
+      const pathnameCall = mkdirCalls.find((c) => c.path === subPath);
+      assert.equal(pathnameCall, undefined, `must not do pathname-based mkdirSync for ${name} after dirFd closes`);
+    }
+  } finally {
+    iso.cleanup();
+    openMock.mock.restore();
+    closeMock.mock.restore();
+    mkdirMock.mock.restore();
+  }
+
+  // 2. Reject cross-device (dev !== baseStat.dev), wrong mode (mode !== 0o700), and non-empty nlink (nlink !== 2).
+  let activePatch = null;
+  const fstatMock = t.mock.method(fs, "fstatSync", (fd) => {
+    const fst = realFstatSync.call(fs, fd);
+    if (activePatch && fst.isDirectory() && fst.ino !== baseId.ino) {
+      return Object.assign(Object.create(Object.getPrototypeOf(fst)), fst, activePatch);
+    }
+    return fst;
+  });
+
+  try {
+    const badCases = [
+      { label: "cross-device dev", patch: { dev: baseId.dev + 999 } },
+      { label: "non-0o700 mode", patch: { mode: 0o40755 } },
+      { label: "nlink !== 2", patch: { nlink: 3 } },
+    ];
+    for (const { label, patch } of badCases) {
+      activePatch = patch;
+      assert.throws(
+        () => createBoundDir(baseId, "vs-s558-bad-", { maxRetries: 2 }),
+        /Failed to create verified empty bound directory/,
+        `createBoundDir must reject ${label}`,
+      );
+    }
+  } finally {
+    activePatch = null;
+    fstatMock.mock.restore();
+  }
+});
+
+test("M2 (Solid558): valid child TMPDIR does not mask a replaced Node process.env.TMPDIR cached run dir", { skip: process.platform !== "linux" }, async () => {
+  const root = mkTmp("vs-s558-m2-");
+  const fakeHome = path.join(root, "home");
+  const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
+  const hiddenCache = path.join(fakeHome, ".cache", "vs-test-tmp");
+  const validChildTmp = path.join(fakeCommon, "valid-child-tmp");
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.mkdirSync(hiddenCache, { recursive: true });
+  fs.mkdirSync(validChildTmp, { recursive: true });
+
+  // 1. Prime cachedSnapRunDir and record its identity.
+  const primedEnv = { TMPDIR: hiddenCache };
+  const cachedDir = applySnapSafeTmpdir("/snap/bin/chromium", {
+    platform: "linux",
+    home: fakeHome,
+    snapCommon: fakeCommon,
+    env: { TMPDIR: hiddenCache },
+    targetEnv: primedEnv,
+    readHead: () => "",
+  });
+  assert.ok(cachedDir);
+
+  // 2. Replace cachedDir at the same pathname with a brand-new directory (different inode, still snap-visible).
+  const movedCached = path.join(root, "moved-cached");
+  fs.renameSync(cachedDir, movedCached);
+  fs.mkdirSync(cachedDir, { mode: 0o700 });
+
+  const prevTmpdir = process.env.TMPDIR;
+  try {
+    // Node's process.env.TMPDIR points to the replaced cached run dir, while child opts.env.TMPDIR is valid.
+    process.env.TMPDIR = cachedDir;
+    const seen = [];
+    const mod = {
+      chromium: {
+        launch: async (opts) => {
+          seen.push({ nodeTmpdir: process.env.TMPDIR, childTmpdir: opts.env?.TMPDIR, custom: opts.env?.CUSTOM });
+          const b = new EventEmitter();
+          b.isConnected = () => true;
+          b.newContext = async () => ({ browser: () => b });
+          b.close = async () => { b.emit("disconnected"); };
+          return b;
+        },
+      },
+    };
+    const wrapped = withDefaultBrowserExecutable(mod, {
+      exe: "/snap/bin/chromium",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+      createIsolation: ({ exe, env }) => createBrowserIsolation({
+        exe,
+        env,
+        isSnap: true,
+        platform: "linux",
+        home: fakeHome,
+        snapCommon: fakeCommon,
+        readHead: () => "",
+      }),
+    });
+
+    const browser = await wrapped.chromium.launch({ env: { TMPDIR: validChildTmp, CUSTOM: "ok" } });
+    await browser.close();
+
+    assert.equal(seen.length, 1);
+    assert.notEqual(seen[0].nodeTmpdir, cachedDir, "Node process.env.TMPDIR must be replaced with a fresh snapRunDir");
+    assert.ok(
+      fs.realpathSync(seen[0].nodeTmpdir).startsWith(fs.realpathSync(fakeCommon) + path.sep),
+      `expected fresh Node TMPDIR under ${fakeCommon}, got ${seen[0].nodeTmpdir}`,
+    );
+    assert.ok(path.basename(seen[0].nodeTmpdir).startsWith(SNAP_RUN_PREFIX));
+    assert.equal(seen[0].childTmpdir, validChildTmp, "valid child TMPDIR should remain usable");
+    assert.equal(seen[0].custom, "ok");
+    assert.deepEqual(fs.readdirSync(cachedDir), [], "replaced cached dir must remain untouched");
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+  }
+});
+
+test("M3 (Solid558): snapCommonDir enforces exact 107-byte Unix socket budget for 16-hex run dir suffixes", { skip: process.platform !== "linux" }, () => {
+  const socketTail = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
+  const runDirSegmentLen = 1 + SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN;
+  assert.equal(BOUND_DIR_SUFFIX_LEN, 16);
+  assert.equal(SNAP_COMMON_MAX_LEN, 107 - runDirSegmentLen - socketTail.length);
+  assert.equal(SNAP_COMMON_MAX_LEN, 39);
+
+  // Construct virtual home paths so <home>/snap/chromium/common has lengths 39, 40, and 49 bytes.
+  const suffix = "/snap/chromium/common"; // 21 bytes
+  const homeForLen = (commonLen) => {
+    const homeLen = commonLen - suffix.length;
+    return "/h/" + "a".repeat(homeLen - 3);
+  };
+
+  const home39 = homeForLen(39);
+  const common39 = path.join(home39, "snap", "chromium", "common");
+  assert.equal(Buffer.byteLength(common39, "utf8"), 39);
+  assert.equal(
+    snapCommonDir({ home: home39, platform: "linux", exists: () => true }),
+    common39,
+    "39-byte common path yields exact 107-byte socket path and must be accepted",
+  );
+  assert.equal(Buffer.byteLength(common39, "utf8") + runDirSegmentLen + socketTail.length, 107);
+
+  for (const len of [40, 44, 49]) {
+    const homeN = homeForLen(len);
+    const commonN = path.join(homeN, "snap", "chromium", "common");
+    assert.equal(Buffer.byteLength(commonN, "utf8"), len);
+    assert.equal(
+      snapCommonDir({ home: homeN, platform: "linux", exists: () => true }),
+      null,
+      `${len}-byte common path exceeds 107-byte socket budget and must be rejected`,
+    );
+  }
+
+  // Verify actual createBoundDir run-dir name matches SNAP_RUN_PREFIX + BOUND_DIR_SUFFIX_LEN.
+  const base = mkTmp("vs-s558-m3-");
+  const created = createBoundDir(base, SNAP_RUN_PREFIX);
+  try {
+    const name = path.basename(created.path);
+    assert.equal(name.length, SNAP_RUN_PREFIX.length + BOUND_DIR_SUFFIX_LEN);
+    const maxSocketPath = `${common39}/${name}${socketTail}`;
+    assert.equal(Buffer.byteLength(maxSocketPath, "utf8"), 107);
+  } finally {
+    removeBoundDir(created.identity, captureDirIdentity(base));
+  }
+});
+
+test("L1 (Solid558): Linux bound cleanup removes files and subdirectories containing literal backslashes", { skip: process.platform !== "linux" }, () => {
+  const base = mkTmp("vs-s558-l1-");
+  const iso = createBrowserIsolation({ exe: "/usr/bin/google-chrome", baseDir: base, isSnap: false });
+  const backslashFile = path.join(iso.isoDir, "weird\\name.txt");
+  const backslashSubdir = path.join(iso.isoDir, "sub\\dir");
+  const backslashNested = path.join(backslashSubdir, "inner\\leaf.txt");
+  fs.writeFileSync(backslashFile, "backslash-file");
+  fs.mkdirSync(backslashSubdir, { mode: 0o700 });
+  fs.writeFileSync(backslashNested, "nested-backslash-file");
+
+  assert.equal(fs.existsSync(backslashFile), true);
+  assert.equal(fs.existsSync(backslashNested), true);
+
+  iso.cleanup();
+  assert.equal(fs.existsSync(iso.isoDir), false, "isolation dir with backslash filenames must be removed cleanly on Linux");
 });

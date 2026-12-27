@@ -340,6 +340,34 @@ function rewriteSnapUserDataDirArgs(args, ensureProfileDir, { home = os.homedir(
   return out;
 }
 
+function verifyKnownSnapRunDir(tmpdir, { home = os.homedir(), platform = process.platform } = {}) {
+  if (!tmpdir) return { known: false, valid: true };
+  const absTmp = path.resolve(tmpdir);
+  const realTmp = resolveRealDir(absTmp);
+  const cachedAbs = cachedSnapRunDir ? path.resolve(cachedSnapRunDir) : null;
+  const cachedMatches = Boolean(
+    cachedSnapRunDir && (
+      absTmp === cachedAbs ||
+      (realTmp && realTmp === cachedAbs) ||
+      (cachedSnapRunDirIdentity && (absTmp === cachedSnapRunDirIdentity.realPath || realTmp === cachedSnapRunDirIdentity.realPath))
+    ),
+  );
+  const expectedId = cachedMatches
+    ? cachedSnapRunDirIdentity
+    : (realTmp ? knownSnapRunDirIdentities.get(realTmp) : null) ?? knownSnapRunDirIdentities.get(absTmp) ?? null;
+  if (cachedMatches || expectedId) {
+    if (!expectedId || !verifyDirIdentity(expectedId, { home, platform })) {
+      if (cachedMatches) {
+        cachedSnapRunDir = null;
+        cachedSnapRunDirIdentity = null;
+      }
+      return { known: true, valid: false };
+    }
+    return { known: true, valid: true };
+  }
+  return { known: false, valid: true };
+}
+
 function getProcessSnapRunDir(commonDir, { home = os.homedir(), platform = process.platform, exists = fs.existsSync } = {}) {
   const validCommon = isRealDirInside(commonDir, home, { home, platform, exists });
   if (!validCommon) return null;
@@ -504,33 +532,19 @@ export function createBrowserIsolation({
     }
   }
   let parent = baseDir;
+  let validCommon = null;
   let invalidatedTmpdir = false;
   if (!parent) {
     if (snap) {
       const common = snapCommon === undefined ? snapCommonDir({ home, platform, exists: has }) : snapCommon;
-      const validCommon = common ? isRealDirInside(common, home, { home, platform, exists: has }) : null;
+      validCommon = common ? isRealDirInside(common, home, { home, platform, exists: has }) : null;
       if (validCommon) {
         let tmpParent = isRealDirInside(env.TMPDIR, validCommon, { home, platform, exists: has });
         if (tmpParent) {
-          const cachedMatches = Boolean(
-            cachedSnapRunDir && (
-              tmpParent === path.resolve(cachedSnapRunDir) ||
-              (env.TMPDIR && path.resolve(env.TMPDIR) === path.resolve(cachedSnapRunDir)) ||
-              (cachedSnapRunDirIdentity && tmpParent === cachedSnapRunDirIdentity.realPath)
-            ),
-          );
-          const expectedId = cachedMatches
-            ? cachedSnapRunDirIdentity
-            : knownSnapRunDirIdentities.get(tmpParent) ?? null;
-          if (cachedMatches || expectedId) {
-            if (!expectedId || !verifyDirIdentity(expectedId, { home, platform })) {
-              if (cachedMatches) {
-                cachedSnapRunDir = null;
-                cachedSnapRunDirIdentity = null;
-              }
-              invalidatedTmpdir = true;
-              tmpParent = null;
-            }
+          const check = verifyKnownSnapRunDir(env.TMPDIR, { home, platform });
+          if (!check.valid) {
+            invalidatedTmpdir = true;
+            tmpParent = null;
           }
         }
         parent = tmpParent || getProcessSnapRunDir(validCommon, { home, platform, exists: has });
@@ -551,7 +565,8 @@ export function createBrowserIsolation({
   if (!parentId) {
     throw new Error(`[browser-env] Refusing to create isolation directory in invalid parent: ${parent}`);
   }
-  const createdIso = createBoundDir(parentId, "vs-b-", idOpts);
+  const isoSubdirNames = ["home", "data", "config", "cache"];
+  const createdIso = createBoundDir(parentId, "vs-b-", { ...idOpts, subdirs: isoSubdirNames });
   const isoDir = createdIso.path;
   const isoId = createdIso.identity;
   const overrideTmpdir = snap && invalidatedTmpdir ? parentId.realPath : null;
@@ -569,7 +584,6 @@ export function createBrowserIsolation({
   const logFile = path.join(isoDir, "browser.log");
   let wrapperPath = null;
   try {
-    for (const d of Object.values(subdirs)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     const createFlags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0);
     let logDirFd = null;
     let logFd = null;
@@ -643,6 +657,7 @@ export function createBrowserIsolation({
     isoId,
     parentDir: parentId.realPath,
     snapRunDir: snap ? parentId.realPath : null,
+    snapCommon: snap ? validCommon : null,
     overrideTmpdir,
     home,
     platform,
@@ -922,16 +937,29 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
         const forceTmpdir = Boolean(iso.overrideTmpdir);
         const isoHome = iso.home ?? os.homedir();
         const isoPlatform = iso.platform ?? process.platform;
-        if (snapTmpFallback && isSnapVisibleTmpdir(snapTmpFallback, { home: isoHome, platform: isoPlatform })) {
-          if (forceTmpdir || !isSnapVisibleTmpdir(process.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
-            process.env.TMPDIR = snapTmpFallback;
+        const nodeTmpCheck = verifyKnownSnapRunDir(process.env.TMPDIR, { home: isoHome, platform: isoPlatform });
+        const childTmpCheck = launchInput?.env
+          ? verifyKnownSnapRunDir(launchInput.env.TMPDIR, { home: isoHome, platform: isoPlatform })
+          : { known: false, valid: true };
+        let freshSnapRunDir = iso.overrideTmpdir || null;
+        if ((!nodeTmpCheck.valid || !childTmpCheck.valid) && !freshSnapRunDir) {
+          const common = iso.snapCommon ?? snapCommonDir({ home: isoHome, platform: isoPlatform });
+          if (common) freshSnapRunDir = getProcessSnapRunDir(common, { home: isoHome, platform: isoPlatform });
+        }
+        const nodeFallback = !nodeTmpCheck.valid ? (freshSnapRunDir || snapTmpFallback) : snapTmpFallback;
+        const childFallback = !childTmpCheck.valid ? (freshSnapRunDir || snapTmpFallback) : snapTmpFallback;
+        if (nodeFallback && isSnapVisibleTmpdir(nodeFallback, { home: isoHome, platform: isoPlatform })) {
+          if (forceTmpdir || !nodeTmpCheck.valid || !isSnapVisibleTmpdir(process.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
+            process.env.TMPDIR = nodeFallback;
           }
+        }
+        if (childFallback && isSnapVisibleTmpdir(childFallback, { home: isoHome, platform: isoPlatform })) {
           if (launchInput?.env) {
-            if (forceTmpdir || !isSnapVisibleTmpdir(launchInput.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
-              launchInput = { ...launchInput, env: { ...launchInput.env, TMPDIR: snapTmpFallback } };
+            if (forceTmpdir || !childTmpCheck.valid || !isSnapVisibleTmpdir(launchInput.env.TMPDIR, { home: isoHome, platform: isoPlatform })) {
+              launchInput = { ...launchInput, env: { ...launchInput.env, TMPDIR: childFallback } };
             }
-          } else if (forceTmpdir) {
-            launchInput = { ...(launchInput ?? {}), env: { ...process.env, TMPDIR: snapTmpFallback } };
+          } else if (forceTmpdir || !nodeTmpCheck.valid) {
+            launchInput = { ...(launchInput ?? {}), env: { ...process.env, TMPDIR: nodeFallback } };
           }
         }
       }
