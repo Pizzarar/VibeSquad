@@ -251,6 +251,9 @@ export function toAgent(rec) {
     // Raw runner status 'lost' (restarted, child gone) is flattened to 'closed' above; keep the flag so vs who can
     // print "lost" instead of "closed" for a still-resumable agent.
     lost: rec.status === "lost",
+    // Raw runner status 'exited' is also flattened to 'closed' above; keep the flag so callers (token-watch,
+    // lead-handoff, who) can distinguish a runner-reported exited agent from a synthetic bare "closed" snapshot.
+    exited: rec.status === "exited",
     labels,
     ...(labels["vs.parent"] ? { parentAgentId: labels["vs.parent"] } : {}),
     modeId: meta.permissionMode ?? meta.acpMode ?? defaultMode,
