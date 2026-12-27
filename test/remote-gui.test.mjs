@@ -154,7 +154,7 @@ describe("remote --gui helpers", () => {
     assert.equal(s.args, '--level "one two"');
   });
 
-  test("idea-4050: gui-wrapper reads spec.json explicitly as UTF-8 for café and emoji paths (PS 5.1 & 7, with or without BOM)", (t) => {
+  function assertSpecUtf8RoundTrip(t, { candidates, skipReason }) {
     const emojiPath = "C:\\tmp\\📷 shots\\a.png";
     const s = buildGuiSpec({ argv: ["notepad.exe", "café.txt", emojiPath], timeoutSec: 30, screenshotSec: 0 });
     const specJson = JSON.stringify(s);
@@ -166,13 +166,12 @@ describe("remote --gui helpers", () => {
     assert.match(wrapper, /FilePath\s*=\s*\[string\]\$spec\.exe/);
     assert.match(wrapper, /if\s*\(\[string\]\$spec\.args\)\s*\{\s*\$sp\.ArgumentList\s*=\s*\[string\]\$spec\.args\s*\}/);
 
-    const candidates = [process.env.PWSH_BIN, path.join(homedir(), ".local", "bin", "pwsh"), "pwsh"].filter(Boolean);
-    const pwshBin = candidates.find((bin) => {
-      const r = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-Command", "1"], { encoding: "utf8" });
+    const bin = candidates.filter(Boolean).find((cand) => {
+      const r = spawnSync(cand, ["-NoProfile", "-NonInteractive", "-Command", "1"], { encoding: "utf8" });
       return !r.error && r.status === 0;
     });
-    if (!pwshBin) {
-      t.skip("pwsh not installed for live spec.json round-trip");
+    if (!bin) {
+      t.skip(skipReason);
       return;
     }
     const specDir = mkdtempSync(path.join(tmpRoot, "spec-utf8-"));
@@ -187,7 +186,7 @@ describe("remote --gui helpers", () => {
           readSnippet,
           "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$spec.args)))",
         ].join("\n");
-        const r = spawnSync(pwshBin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(ps)], { encoding: "utf8" });
+        const r = spawnSync(bin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(ps)], { encoding: "utf8" });
         assert.equal(r.status, 0, `${label}: ${r.stderr}`);
         const decoded = Buffer.from(r.stdout.trim(), "base64").toString("utf8");
         assert.equal(decoded, s.args, `${label} must preserve café and emoji surrogate pairs`);
@@ -195,6 +194,20 @@ describe("remote --gui helpers", () => {
     } finally {
       rmSync(specDir, { recursive: true, force: true });
     }
+  }
+
+  test("idea-4050: gui-wrapper reads spec.json explicitly as UTF-8 for café and emoji paths (pwsh, with or without BOM)", (t) => {
+    assertSpecUtf8RoundTrip(t, {
+      candidates: [process.env.PWSH_BIN, path.join(homedir(), ".local", "bin", "pwsh"), "pwsh"],
+      skipReason: "pwsh not installed for live spec.json round-trip",
+    });
+  });
+
+  test("idea-4050 L1: gui-wrapper reads spec.json explicitly as UTF-8 for café and emoji paths (Windows PowerShell 5.1, with or without BOM)", (t) => {
+    assertSpecUtf8RoundTrip(t, {
+      candidates: [process.env.POWERSHELL_BIN, "powershell"],
+      skipReason: "powershell (Windows PowerShell 5.1) not installed for live spec.json round-trip (checked POWERSHELL_BIN and PATH)",
+    });
   });
 
   test("idea-4050: formatGuiMetricLine emits only host, mode and outcome", () => {
