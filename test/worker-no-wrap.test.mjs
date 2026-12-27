@@ -186,18 +186,20 @@ const mkLead = (runner, title = "★ Hub1") =>
     meta: { title, labels: { role: "lead", team: "vibesquad", lane: "hub", ord: "1" } },
   });
 
-const mkWorker = (runner, leadId, provider, model, title, prompt = "work", extra = {}) =>
-  runner.create({
+const mkWorker = (runner, leadId, provider, model, title, prompt = "work", extra = {}) => {
+  const { labels: extraLabels, ...rest } = extra;
+  return runner.create({
     provider,
     model,
     cwd: CWD,
     prompt,
     meta: {
       title,
-      labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId, profile: "Implement - Test", ...(extra.labels ?? {}) },
-      ...extra,
+      labels: { role: "worker", team: "vibesquad", lane: "hub", "vs.parent": leadId, profile: "Implement - Test", ...(extraLabels ?? {}) },
+      ...rest,
     },
   });
+};
 
 test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sends zero messages to worker or lead and never compacts at turn end", async () => {
   let held = {};
@@ -219,13 +221,17 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
       if (ev.kind === "agent" && ev.agent?.status === "running") runningSeen.add(ev.agent.id);
     });
     const leadId = mkLead(h.runner);
+    const claudeId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-claude");
     const gemId = mkWorker(h.runner, leadId, "antigravity-cli", "gemini-4-neon", "W-gem");
     const codexId = mkWorker(h.runner, leadId, "codex", "gpt-5.4", "W-codex");
     const grokId = mkWorker(h.runner, leadId, "grok", "grok-4", "W-grok");
     const ocId = mkWorker(h.runner, leadId, "opencode", "opencode/qwen", "W-oc");
+    const revId = mkWorker(h.runner, leadId, "antigravity-cli", "gemini-4-neon", "W-rev", "work", { labels: { profile: "Review - Gemini" } });
+    const digId = mkWorker(h.runner, leadId, "antigravity-cli", "gemini-4-neon", "W-dig", "work", { labels: { role: "digest", digestFor: "rn-other" } });
+    const workerIds = [claudeId, gemId, codexId, grokId, ocId, revId, digId];
 
-    await until(() => held[gemId] && held[codexId] && held[grokId] && held[ocId], 6000, "workers running in adapter");
-    await until(() => [gemId, codexId, grokId, ocId].every((id) => runningSeen.has(id)), 6000, "workers seen running by backend");
+    await until(() => workerIds.every((id) => held[id]), 6000, "workers running in adapter");
+    await until(() => workerIds.every((id) => runningSeen.has(id)), 6000, "workers seen running by backend");
     unsubRunning();
     await settle(50);
 
@@ -237,21 +243,21 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
       [260_000, "hard"],
     ];
     for (const [tokens, stage] of stages) {
-      for (const id of [gemId, codexId, grokId, ocId]) {
+      for (const id of workerIds) {
         held[id].emit("usage", { contextTokens: tokens });
       }
       await until(() => {
         const metrics = readTeamLog().filter((e) => e.type === "metric" && String(e.text ?? "").startsWith(`worker-context ${stage} `));
-        return [gemId, codexId, grokId, ocId].every((id) => metrics.some((m) => m.agent === id));
+        return workerIds.every((id) => metrics.some((m) => m.agent === id));
       }, 6000, `all workers logged ${stage} metric`);
     }
-    for (const id of [gemId, codexId, grokId, ocId]) {
+    for (const id of workerIds) {
       held[id].emit("usage", { contextTokens: 410_000 });
     }
     await settle(80);
 
     // End turns cleanly (tool finishes, turn_done, idle).
-    for (const id of [gemId, codexId, grokId, ocId]) {
+    for (const id of workerIds) {
       held[id].emit("tool", { phase: "result", id: "t1", isError: false });
       held[id].emit("output", { text: "PASS: all done" });
       held[id].emit("turn_done", {});
@@ -260,10 +266,13 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
     await settle(250);
 
     // Zero extra messages to any worker (no WIP nudge, no wrap-up, no CONTINUE, no /compact at turn end).
+    assert.deepEqual(h.adapters.claude.textsOf(claudeId), ["work"]);
     assert.deepEqual(h.adapters["antigravity-cli"].textsOf(gemId), ["work"]);
     assert.deepEqual(h.adapters.codex.textsOf(codexId), ["work"]);
     assert.deepEqual(h.adapters.grok.textsOf(grokId), ["work"]);
     assert.deepEqual(h.adapters.opencode.textsOf(ocId), ["work"]);
+    assert.deepEqual(h.adapters["antigravity-cli"].textsOf(revId), ["work"]);
+    assert.deepEqual(h.adapters["antigravity-cli"].textsOf(digId), ["work"]);
 
     // Zero messages to lead about size / wrapping / respawn.
     const leadTexts = h.adapters.claude.textsOf(leadId);
@@ -271,7 +280,7 @@ test("items 1-3: crossing soft and hard mid-turn with a long foreground tool sen
 
     // Size metrics ARE written to the team log.
     const metrics = readTeamLog().filter((e) => e.type === "metric" && String(e.text ?? "").startsWith("worker-context "));
-    for (const id of [gemId, codexId, grokId, ocId]) {
+    for (const id of workerIds) {
       const own = metrics.filter((m) => m.agent === id).map((m) => m.text);
       assert.ok(own.some((t) => t.startsWith(`worker-context wip ${id} `)), `${id} logged wip metric`);
       assert.ok(own.some((t) => t.startsWith(`worker-context soft ${id} `)), `${id} logged soft metric`);
@@ -336,10 +345,6 @@ test("context-full error reaches lead recovery exactly once across all providers
 
 test("old worker-context-guard.json rows, old resume labels, and CONTINUE: message do nothing", async () => {
   const f = workerGuardMarksPath(VS_HOME);
-  writeFileSync(f, JSON.stringify({ "rn-old-nudged": { soft: new Date().toISOString() } }));
-  const g = createWorkerContextGuard({ baseHome: VS_HOME, log: () => {} });
-  assert.ok(g.marks["rn-old-nudged"]?.soft);
-
   const h = await bootHarness({
     onSend({ text, emit }) {
       if (text === "finish-continue") {
@@ -355,15 +360,33 @@ test("old worker-context-guard.json rows, old resume labels, and CONTINUE: messa
   });
   try {
     const leadId = mkLead(h.runner, "★ HubLegacy");
-    const wId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-legacy", "finish-continue", {
+    const wId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-legacy", "ready", {
       labels: { "vs.resume": "context", "vs.resume-depth": "1" },
     });
-    await until(() => h.runner.status(wId).status === "idle", 6000, "worker finished");
+    await until(() => h.runner.status(wId).status === "idle", 6000, "worker ready");
+    await settle(100);
+
+    // Mark the actual worker id in worker-context-guard.json and really restart the server side.
+    writeFileSync(f, JSON.stringify({ [wId]: { soft: new Date().toISOString() } }));
+    await h.side.stop();
+    const restarted = await h.startServerSide();
+    h.side = restarted;
+    const g = createWorkerContextGuard({ baseHome: VS_HOME, log: () => {} });
+    assert.ok(g.marks[wId]?.soft, "legacy soft mark persisted for the right worker");
+
+    const before = (await restarted.backend.fetchAgent(wId)).agent;
+    assert.equal(before.labels?.role, "worker", "worker role label preserved");
+    assert.equal(before.labels?.team, "vibesquad", "worker team label preserved");
+    assert.equal(before.labels?.["vs.resume"], "context", "legacy vs.resume label preserved");
+    assert.equal(before.labels?.["vs.resume-depth"], "1", "legacy vs.resume-depth label preserved");
+
+    await restarted.backend.sendAgentPrompt(wId, "finish-continue");
+    await until(() => h.runner.status(wId).status === "idle", 6000, "worker finished after restart");
     await settle(200);
-    // Worker is NOT respawned or sent any message; its last message stays readable on its timeline.
-    const allAgents = (await h.side.backend.listAgents()).filter((a) => a.id !== leadId && a.labels?.role === "worker");
+    // Worker is NOT respawned or sent any extra message; check archived agents too for any successor.
+    const allAgents = await restarted.backend.listAgents({ filter: { includeArchived: true } });
     assert.equal(allAgents.filter((a) => a.labels?.respawnOf === wId).length, 0, "no successor spawned for CONTINUE:");
-    assert.deepEqual(h.adapters.claude.textsOf(wId), ["finish-continue"]);
+    assert.deepEqual(h.adapters.claude.textsOf(wId), ["ready", "finish-continue"]);
   } finally {
     await h.close();
   }
