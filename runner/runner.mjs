@@ -1228,7 +1228,13 @@ export class Runner {
   async scanDetached({ why = 'drain' } = {}) {
     if (!this.detachedProbe) return null;
     if (this._detachedScan) return this._detachedScan;
-    const run = (async () => {
+    const doScan = async () => {
+      const startDrain = why === 'drain' && !this._shutDown ? this.drainState() : null;
+      const sameDrain = (a, b) => {
+        if (!a || !b) return false;
+        if (a.kind === 'restart' || b.kind === 'restart') return a.kind === 'restart' && b.kind === 'restart';
+        return Boolean(a.request?.id && b.request?.id && a.request.id === b.request.id);
+      };
       const agents = new Map();
       let since = Infinity;
       for (const [id, tok] of this.tokensById) { agents.set(sha256(tok), id); since = Math.min(since, this._tokenAt.get(id) ?? 0); }
@@ -1236,21 +1242,26 @@ export class Runner {
       const rawFound = await this.detachedProbe.scan({ agents, cliPids: this._liveCliPids(), protectedPids: [process.pid, process.ppid], selfPid: process.pid, since: Number.isFinite(since) ? since : 0 });
       const found = Array.isArray(rawFound) ? rawFound.map((w) => (w && typeof w.cmd === 'string' ? { ...w, cmd: maskCommandSecrets(w.cmd) } : w)) : [];
       const d = why === 'drain' && !this._shutDown ? this.drainState() : null;
-      const late = d ? found.filter((w) => Number.isFinite(w.createdMs) && w.createdMs >= d.since + 1000) : [];
+      const drainActive = Boolean(d && startDrain && sameDrain(startDrain, d));
+      const late = drainActive ? found.filter((w) => Number.isFinite(w.createdMs) && w.createdMs >= d.since + 1000) : [];
       let refused = [];
       let skipped = [];
-      if (late.length) ({ killed: refused, skipped } = await this.detachedProbe.kill(late));
-      for (const e of refused) this._noticeDetachedRefused(e, d);
+      if (late.length && sameDrain(d, this.drainState())) ({ killed: refused, skipped } = await this.detachedProbe.kill(late));
+      const reportDrain = refused.length || drainActive ? d : null;
+      for (const e of refused) this._noticeDetachedRefused(e, reportDrain);
       const keep = found.filter((w) => !refused.includes(w));
       this.detached = keep;
       try { await writeDetachedLedger(this.detachedFile, keep); this._ledgerWritten = true; } catch (err) { console.error('detached ledger write failed', err); }
       const fresh = keep.filter((w) => !this._detachedSeen.has(`${w.root}:${w.createdMs}`));
       for (const w of fresh) this._detachedSeen.add(`${w.root}:${w.createdMs}`);
       const tag = (w) => ({ ...w, ...this._teamLane(w.agentId) });
-      if (refused.length || skipped.length || fresh.length) this._reportDetached({ why, refused: refused.map(tag), found: fresh.map(tag), skipped, ...(d ? { drain: d } : {}) });
+      if (refused.length || skipped.length || fresh.length) this._reportDetached({ why, refused: refused.map(tag), found: fresh.map(tag), skipped, ...(reportDrain ? { drain: reportDrain } : {}) });
       return { why, found: keep, refused, skipped };
-    })();
+    };
+    let start;
+    const run = new Promise((resolve, reject) => { start = () => doScan().then(resolve, reject); });
     this._detachedScan = run;
+    start();
     try { return await run; } finally { if (this._detachedScan === run) this._detachedScan = null; }
   }
 

@@ -1986,3 +1986,109 @@ test("idea-4011 r3 M1: releaseDrain with drainHeld undefined never sends id:null
   assert.equal(r3.unreadable, true);
   assert.deepEqual(cleared3, [null], "no readable current request sends null (legacy-only clear at runner)");
 });
+
+test("idea-4011 r3 H1: in-flight drain POST for A landing after A cancelled and B created is immediately cleared by A id", async () => {
+  const w = createCoordWorld({
+    deadlineMin: 15,
+    healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+  });
+  const reqA = readRestartRequest(w.home);
+  let reqB = null;
+  let runnerDrain = null;
+  let releaseAPost = null;
+  let aPostInFlight = null;
+  const events = [];
+
+  const drain = {
+    set: async (req) => {
+      if (req.id === reqA.id) {
+        await new Promise((resolve) => {
+          releaseAPost = () => {
+            // Simulate A's delayed POST /drain/request finally arriving at runner AFTER A cancelled and B created.
+            runnerDrain = { id: req.id, tip: req.tip };
+            events.push(`set:${req.id}`);
+            resolve();
+          };
+          aPostInFlight?.();
+        });
+        return { ok: true, status: 200, body: { ok: true, drain: { kind: "request", request: runnerDrain } } };
+      }
+      runnerDrain = { id: req.id, tip: req.tip };
+      events.push(`set:${req.id}`);
+      return { ok: true, status: 200, body: { ok: true, drain: { kind: "request", request: runnerDrain } } };
+    },
+    clear: async (id) => {
+      events.push(`clear:${id}`);
+      if (runnerDrain && runnerDrain.id === id) {
+        runnerDrain = null;
+        return { ok: true, cleared: true, drain: null };
+      }
+      return { ok: true, cleared: false, drain: runnerDrain };
+    },
+  };
+
+  const loop = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain,
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: true, out: "" }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+
+  // Start A's tick and wait until A's drain POST is in flight.
+  const startedA = new Promise((resolve) => { aPostInFlight = resolve; });
+  const tickA = loop.tick();
+  await startedA;
+
+  // Cancel A and create B while A's POST is still delayed on the wire.
+  abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.nowMs });
+  reqB = createRestartRequest(w.home, { tip: TARGET_SHA.slice(0, 7), requestedBy: "owner", team: "vibesquad", lane: "bug-chaser", now: w.nowMs + 10 });
+
+  // Now A's delayed POST lands on the runner (storing A.id) and its response reaches the coordinator.
+  releaseAPost();
+  const resA = await tickA;
+  assert.equal(resA.dropped, true, "stale tick A dropped");
+  assert.deepEqual(events, [`set:${reqA.id}`, `clear:${reqA.id}`], "coordinator immediately clears A by id on stale response");
+  assert.equal(runnerDrain, null, "runner drain is no longer stuck on cancelled A");
+
+  // Also verify: if B is already held at the runner, clearing A by id leaves B intact.
+  const loopB = createRestartRequestLoop({
+    home: w.home,
+    env: w.env,
+    platform: "linux",
+    now: () => w.nowMs + 20,
+    listAgents: async () => [],
+    heldList: async () => ({ ids: [], work: {} }),
+    runnerHealth: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA, running: 0, held: 0, heldAgents: [] }),
+    runnerCheck: () => ({ needed: true, reason: "full" }),
+    stampOf: () => ({ commit: TARGET_SHA }),
+    teams: () => TEAMS,
+    asleepTeams: () => [],
+    pauseRegistry: () => ({ teams: TEAMS }),
+    drain,
+    runVs: async () => ({ ok: true, out: "" }),
+    fire: async () => ({ ok: true, out: "" }),
+    progressOf: () => null,
+    conferencesOf: () => [],
+    requesterWatch: () => false,
+  });
+  await drain.set(reqB);
+  assert.equal(runnerDrain?.id, reqB.id);
+  const clrA = await drain.clear(reqA.id);
+  assert.equal(clrA.cleared, false, "clearing A never clears B");
+  assert.equal(runnerDrain?.id, reqB.id, "B drain remains held");
+  assert.ok(loopB);
+});
