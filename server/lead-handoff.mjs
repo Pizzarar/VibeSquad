@@ -2743,6 +2743,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       ...(autoProfile ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : {}),
       // idea-3109 r18 H2: the successor runs the owner's choice: mark it positively so the next successor keeps it.
       ...(!autoProfile && !(failover?.from && failover.from !== profileName) ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
+      // Mark only a stock Lead - Claude lift to Opus 5.6 so admission re-checks routing modes without touching Codex/Gemini.
+      ...(liftedStockLead ? { "vs.profile-derived": "model" } : {}),
     };
 
     timer.mark("prep");
@@ -2766,7 +2768,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
         labels: newLabels,
         // Labels never reach the plugin's before(agent.create); env does, so the profile is forced at spawn.
         env: { VS_ROLE: "lead", ...(profileName ? { VS_PROFILE: profileName } : {}), ...(failoverText ? { VS_FAILOVER: failoverText } : {}) },
-        ...(liftedStockLead ? { liftedStockLead: true } : {}),
       });
     }
 
@@ -4469,16 +4470,10 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       },
       async createAgent(payload) {
         if (connected && client && typeof backend.createAgent === "function") {
-          // Mark only a stock Lead - Claude lift to Opus 5.6 so runner admission re-checks routing modes
-          // without changing legacy Codex/Gemini failover picks.
-          const derived = String(payload.labels?.["vs.profile-derived"] ?? "").split(",").map((f) => f.trim()).filter(Boolean);
-          const labels = payload.liftedStockLead && !derived.includes("model")
-            ? { ...payload.labels, "vs.profile-derived": [...derived, "model"].join(",") }
-            : payload.labels;
           return await backend.createAgent({
             config: payload.config,
             initialPrompt: payload.initialPrompt || payload.prompt,
-            labels,
+            labels: payload.labels,
             ...(payload.env ? { env: payload.env } : {}),
           });
         }

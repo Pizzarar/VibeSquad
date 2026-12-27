@@ -4712,18 +4712,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // 12-22 owner ("new leads should be spawning 5.6 not 5.5 opus"): a Lead REQUEST (role=lead, or a ★ title with no role)
         // on the stock Lead - Claude row (pack or saved, Opus 5.5) runs Opus 5.6 while 5.6 is active and advertised, decided here
         // at profile selection so failover / stakes judge the model that launches. Any caller (owner, Overlord, Buddy, Lead
-        // handoff) gets the default, even with vs.profile-owner (which remembers a profile name, not a model); only a TRUSTED
-        // pin (route override / caller model, owner or Overlord caller) keeps the saved model. A worker / Buddy request naming
-        // the row resolves exactly as before.
+        // handoff) gets the default; only an owner marker (vs.profile-owner, except a coordinator handoff that lifted stock
+        // Lead - Claude: vs.handoff-from + vs.profile-derived=model) or a TRUSTED pin (route override / caller model, owner or
+        // Overlord caller) keeps the saved model. A worker / Buddy request naming the row resolves exactly as before.
         const leadDefaultOn = leadRequest &&
+          (reqLabels[LEAD_PROFILE_OWNER_LABEL] !== "1" || (Boolean(String(reqLabels["vs.handoff-from"] ?? "").trim()) && derivedFields.includes("model"))) &&
           !((routeOverride?.model || ownerCallerModel) && await leadPinTrustedNow());
-        let leadDefaultLifted = false;
         if (leadDefaultOn && matchedProfile) {
           const cur = currentLeadModel(matchedProfile, { caps: modelCaps });
           if (cur && isLeadUpgradeProvider(matchedProfile.provider)) {
             const m = String(matchedProfile.model ?? "");
             matchedProfile = { ...matchedProfile, model: m.includes("/") ? `${m.split("/").slice(0, -1).join("/")}/${cur}` : cur };
-            leadDefaultLifted = true;
           }
         }
         const bareLeadAlias = /^lead$/i.test(requestedProfileName);
@@ -5476,8 +5475,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // 12-22 owner Lead 5.6 default: a Lead request failing over onto the stock Lead - Claude row runs the Lead default
               // too (same claude pool admission already judged; 5.6 only while active and advertised).
               const foCur = leadDefaultOn && isLeadUpgradeProvider(fo.profile.provider) ? currentLeadModel(fo.profile, { caps: modelCaps }) : "";
-              leadDefaultLifted = Boolean(foCur && !String(fo.profile.model ?? "").includes("/"));
-              if (leadDefaultLifted) matchedProfile = { ...fo.profile, model: foCur };
+              if (foCur && !String(fo.profile.model ?? "").includes("/")) matchedProfile = { ...fo.profile, model: foCur };
               legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
               // Relabel for the new provider: every carrier of the stale profile name (request labels, config labels, env)
@@ -5939,7 +5937,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 effort: undefined as string | undefined,
               }
             // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: reqLabels[LEAD_PROFILE_OWNER_LABEL] === "1" ? leadDefaultLifted : leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;

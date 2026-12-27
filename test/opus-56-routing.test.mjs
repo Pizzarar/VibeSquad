@@ -11,7 +11,8 @@ import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { LEAD_HARD_CAP_DEFAULT, performLeadHandoffHttp, resetLeadHandoffState, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
 import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { clearModelProbeCache } from "../server/providers-catalog.mjs";
@@ -256,10 +257,10 @@ test("hook r3 H3: a worker or Buddy naming Lead - Claude keeps the base model (O
   }
 });
 
-test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead - Claude row lifts to 5.6", async () => {
+test("hook: Lead - Sonnet stays on Sonnet; an owner-marked saved 5.5 Lead row stays 5.5", async () => {
   await withHook([...USER_PROFILES, { name: "Lead - Sonnet", role: "lead", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" }], async ({ spawn }) => {
     assert.equal(await tryLand(spawn({}, { profile: "Lead - Sonnet", role: "lead" })), "claude/claude-sonnet-5-5");
-    assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "lead", "vs.profile-owner": "1" })), `claude/${O56}`);
+    assert.equal(await tryLand(spawn({}, { profile: "Lead - Claude", role: "lead", "vs.profile-owner": "1" })), `claude/${O55}`);
   });
 });
 
@@ -357,10 +358,10 @@ test("r1 H1c: a Buddy request naming the pack Lead - Claude row stays Opus 5.5",
   });
 });
 
-test("r1 H2: Tier A Lead lifts to Opus 5.6 when owner-marked (profile name only), keeps 5.5 under a trusted owner override", async () => {
+test("r1 H2: Tier A Lead keeps Opus 5.5 when owner-marked (saved row) or under a trusted owner override", async () => {
   await withHook(USER_PROFILES, async ({ spawn }) => {
     for (const [cn, caller] of Object.entries(CALLERS)) {
-      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security", "vs.profile-owner": "1" }), undefined, caller)), `claude/${O56}`, `owner-marked ${cn}`);
+      assert.equal(await tryLand(spawn({}, lead({ stakes: "tierA-security", "vs.profile-owner": "1" }), undefined, caller)), `claude/${O55}`, `owner-marked ${cn}`);
     }
     const override = lead({ stakes: "tierA-security", "vs.route-override": `provider=claude model=${O55}` });
     assert.equal(await tryLand(spawn({}, override, undefined, CALLERS.owner)), `claude/${O55}`, "trusted owner override");
@@ -752,11 +753,19 @@ test("idea-3947 M1: owner-marked Lead - Sonnet, custom Claude row, and Lead - Cl
       }
     });
   }
-  // Sanity: stock Lead - Claude with owner mark still lifts to 5.6 at normal and both Tier A stakes.
+  // Sanity: bare owner-marked stock Lead - Claude stays on 5.5 (same as 0dbdd0bab); coordinator handoff with
+  // vs.handoff-from + vs.profile-derived=model lifts to 5.6 at normal and both Tier A stakes.
   await withHook(USER_PROFILES, async ({ spawn }) => {
     for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-      const out = await spawn({ provider: "claude" }, { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
-      assert.equal(landedOn(out), `claude/${O56}`, `stock Lead - Claude ${stakes}`);
+      const bare = await spawn({ provider: "claude" }, { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" }, undefined, CALLERS.owner);
+      assert.equal(landedOn(bare), `claude/${O55}`, `bare stock Lead - Claude ${stakes}`);
+      const handoff = await spawn(
+        { provider: "claude", model: O56 },
+        { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1", "vs.handoff-from": "lead-1", "vs.profile-derived": "model" },
+        undefined,
+        CALLERS.owner,
+      );
+      assert.equal(landedOn(handoff), `claude/${O56}`, `handoff-lifted stock Lead - Claude ${stakes}`);
     }
   });
 });
@@ -816,6 +825,16 @@ async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {
           agents.set(a.id, a);
           return { id: a.id, agent: a };
         }
+        if (method === "POST" && /^\/agents\/[^/]+\/labels-if$/.test(path)) {
+          const id = path.split("/")[2];
+          const a = agents.get(id);
+          if (!a) return { applied: false };
+          for (const [k, allowed] of Object.entries(body.ifLabels ?? {})) {
+            if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+          }
+          a.labels = { ...a.labels, ...(body.labels ?? {}) };
+          return { applied: true };
+        }
         throw new Error(`unexpected runner request: ${method} ${path}`);
       },
       stream: () => ({ close() {} }),
@@ -842,7 +861,30 @@ async function withRunnerHandoff({ profiles = USER_PROFILES, cappedProviders = {
       dir,
       { baseHome: vsHome },
     );
-    await fn({ handoff, backend, posted, seenLabels, profilesPath });
+    const tokenWatchHandoff = async (agentId = "lead-1") => {
+      const listeners = new Set();
+      backend.subscribeEvents = (l) => { listeners.add(l); return () => listeners.delete(l); };
+      backend.listAgents = async () => [...agents.values()];
+      const watcher = startTokenWatcher({
+        runner: backend, rootDir: dir, baseHome: vsHome, profilesPath,
+        isAsleep: () => false,
+        hardCapCompactWaitMs: 0,
+      });
+      try {
+        const origEval = watcher.coordinator.evaluateLead.bind(watcher.coordinator);
+        let evalPromise;
+        watcher.coordinator.evaluateLead = (...args) => (evalPromise = origEval(...args));
+        const a = agents.get(agentId);
+        a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 1, inputTokens: LEAD_HARD_CAP_DEFAULT + 1 };
+        const ev = { kind: "agent", agent: { ...a, labels: { ...a.labels } } };
+        for (const l of listeners) l(ev);
+        assert.ok(evalPromise, "token watcher invoked evaluateLead");
+        return await evalPromise;
+      } finally {
+        watcher.stop();
+      }
+    };
+    await fn({ handoff, tokenWatchHandoff, backend, posted, seenLabels, profilesPath, agents });
   } finally {
     stop();
     clearModelProbeCache();
@@ -910,5 +952,88 @@ test("idea-3947 r3 M1 (gemini failover): effort-edited legacy Lead - Gemini is n
     assert.equal(posted.length, 1, "one runner POST /agents");
     assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "gemini failover must not mark model profile-derived");
     assert.equal(`${posted[0].provider}/${posted[0].model}`, "antigravity-cli/gemini-4-neon", "gemini failover launches Neon");
+  });
+});
+
+// ---- idea-3947 round 4 ----
+function runTokenWatchMode(mode) {
+  let mutateOnAdmission = mode !== "active";
+  return withRunnerHandoff({
+    onAdmission({ profilesPath }) {
+      if (mutateOnAdmission) {
+        mutateOnAdmission = false;
+        writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { modelModes: { [O56]: mode } } }));
+      }
+    },
+  }, async ({ tokenWatchHandoff, posted, seenLabels }) => {
+    await tokenWatchHandoff();
+    assert.equal(posted.length, 1, `${mode}: one runner POST /agents`);
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], "model", `${mode}: token-watch handoff marks lifted model profile-derived`);
+    const want = mode === "active" ? O56 : O55;
+    assert.equal(`${posted[0].provider}/${posted[0].model}`, `claude/${want}`, `${mode}: token-watch hard-cap handoff launches ${want}`);
+  });
+}
+
+test("idea-3947 r4 M1 (token-watch active): hard-cap handoff marks vs.profile-derived and launches 5.6", () => runTokenWatchMode("active"));
+test("idea-3947 r4 M1 (token-watch manual-only): mode change before admission launches 5.5", () => runTokenWatchMode("manual-only"));
+test("idea-3947 r4 M1 (token-watch off): mode change before admission launches 5.5", () => runTokenWatchMode("off"));
+
+test("idea-3947 r4 M2: owner-marked request with explicit config.model=claude-opus-5-5 keeps 5.5 (saved and pack, normal and Tier A)", async () => {
+  for (const [setTag, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const out = await spawn(
+          { provider: "claude", model: O55 },
+          { profile: "Lead - Claude", role: "lead", stakes, "vs.profile-owner": "1" },
+          undefined,
+          CALLERS.owner,
+        );
+        assert.equal(landedOn(out), `claude/${O55}`, `${setTag} ${stakes}`);
+      }
+    });
+  }
+});
+
+test("idea-3947 r4 M3: owner-marked Resume Overlord (skyZonesLogic shape) keeps 5.5 (same as 0dbdd0bab)", async () => {
+  for (const [setTag, profiles] of Object.entries(PROFILE_SETS)) {
+    await withHook(profiles, async ({ spawn }) => {
+      const resumeView = hubView([closedOverlord({
+        team: "vibesquad", lane: "vibesquad", lead: "vibesquad", role: "lead",
+        profile: "Lead - Claude", "vs.profile-owner": "1",
+      }, "claude")]);
+      const resumed = await overlordLaunch(spawn, resumeView, profiles);
+      assert.equal(resumed.labels?.["vs.profile-owner"], "1", `${setTag} keeps owner mark`);
+      assert.equal(resumed.labels?.["vs.profile-derived"], "model", `${setTag} skyZonesLogic derived label`);
+      assert.equal(resumed.labels?.["vs.handoff-from"], undefined, `${setTag} no handoff-from`);
+      assert.equal(landedOn(resumed), `claude/${O55}`, `${setTag} owner-marked Resume Overlord`);
+    });
+  }
+});
+
+test("idea-3947 r4: lifted lead handing off to Codex carries no vs.profile-derived marker (failover and explicit)", async () => {
+  // Via cap failover from a lifted lead carrying vs.profile-derived: model.
+  await withRunnerHandoff({
+    oldLead: { model: O56, labels: { "vs.profile-derived": "model" } },
+    cappedProviders: { claude: { reason: "test cap" } },
+  }, async ({ handoff, posted, seenLabels }) => {
+    const res = await handoff();
+    assert.ok(res.successorId, "failover successor created");
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "failover to Codex drops vs.profile-derived");
+    assert.equal(posted[0].meta?.labels?.["vs.profile-derived"], undefined, "failover POST has no vs.profile-derived");
+  });
+  // Via explicit profile: Lead - Codex from a lifted lead carrying vs.profile-derived: model.
+  await withRunnerHandoff({
+    oldLead: { model: O56, labels: { "vs.profile-derived": "model" } },
+  }, async ({ backend, profilesPath, cappedProvidersPath, posted, seenLabels }) => {
+    const vsHome = join(profilesPath, "..");
+    const dir = join(vsHome, "..");
+    const res = await performLeadHandoffHttp(
+      { agentId: "lead-1", trigger: "buddy", callerId: "buddy", profile: "Lead - Codex", agentClient: backend, profilesPath, cappedProvidersPath, force: true },
+      dir,
+      { baseHome: vsHome },
+    );
+    assert.ok(res.successorId, "explicit Codex successor created");
+    assert.equal(seenLabels[0]?.["vs.profile-derived"], undefined, "explicit Codex handoff drops vs.profile-derived");
+    assert.equal(posted[0].meta?.labels?.["vs.profile-derived"], undefined, "explicit Codex POST has no vs.profile-derived");
   });
 });
