@@ -610,10 +610,11 @@ export function isStalePredecessor(
 
 /** idea-3054: a packet older than this lead's own creation is a predecessor's leftover, so it counts as missing. */
 export function handoffPacketIsCurrent(packetPath, lead) {
-  if (!existsSync(packetPath)) return false;
-  const createdMs = Date.parse(lead?.createdAt ?? "");
-  if (Number.isNaN(createdMs)) return true;
-  try { return statSync(packetPath).mtimeMs >= createdMs; } catch { return true; }
+  try {
+    const { mtimeMs } = statSync(packetPath);
+    const createdMs = Date.parse(lead?.createdAt ?? "");
+    return Number.isNaN(createdMs) || mtimeMs >= createdMs;
+  } catch { return false; }
 }
 
 export function getHandoffPacketPath(teamId, laneId, baseHome) {

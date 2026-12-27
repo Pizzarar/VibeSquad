@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BRAINSTORM_PACK, CONFERENCE_FENCE_RULE, LEAD_FALLBACK_PACK, WORKER_PACK, rolePack } from "../server/hooks/agent-duties.ts";
+import { BRAINSTORM_PACK, CONFERENCE_FENCE_RULE, CONFERENCE_FENCE_RULE_HISTORY, LEAD_FALLBACK_PACK, isConferenceFenceRuleLine, WORKER_PACK, rolePack } from "../server/hooks/agent-duties.ts";
 import {
   buildBrainstormInitialPrompt,
   performBrainstormRestart,
@@ -183,13 +183,30 @@ test("idea-3095 / idea-3113 L2: the conference rule keeps its exact seat-label h
     mkdirSync(join(dir, ".git"), { recursive: true });
     writeFileSync(
       join(dir, "docs", "LEAD_RULES.md"),
-      "Role: lead.\n- Custom project rule.\n- Conference Room: ```vs:conference with title:, seats: A -> B (last finalizes), optional pitch: |.\n",
+      `Role: lead.\n- Custom project rule.\n${[...CONFERENCE_FENCE_RULE_HISTORY].join("\n")}\n`,
       "utf8",
     );
     const pack = rolePack("lead", dir, false, false);
     assert.ok(pack.includes("Custom project rule."));
     assert.equal(pack.match(/```vs:conference/g)?.length, 1, "older copy dropped, shared rule kept");
     assert.ok(pack.includes("exact seat labels or models"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("idea-3113 H2: a project's own customised Conference Room line in LEAD_RULES is preserved, only verbatim shipped copies dedupe", () => {
+  const custom = "- Conference Room: ```vs:conference with seats: Architect -> Security (Security finalizes), docs: docs/threat-model.md.";
+  assert.equal(isConferenceFenceRuleLine(custom), false);
+  for (const old of CONFERENCE_FENCE_RULE_HISTORY) assert.equal(isConferenceFenceRuleLine(old), true);
+  const dir = mkdtempSync(join(tmpdir(), "vs-pins-pack-custom-"));
+  try {
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "docs", "LEAD_RULES.md"), `Role: lead.\n${custom}\n`, "utf8");
+    const pack = rolePack("lead", dir, false, false);
+    assert.ok(pack.includes("Architect -> Security (Security finalizes)"), "custom project line kept");
+    assert.equal(pack.match(/```vs:conference/g)?.length, 2, "shared rule + the project's own line");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
