@@ -27,6 +27,7 @@ function engineFor(sb, t0) {
   const delivered = [];
   const clock = { t: t0 };
   const engine = createWatchEngine({
+    getAgent: id => ({ id, wakeVersion: 1, wakeOrigins: [] }),
     home: sb.home,
     tmpdir: sb.tmp,
     now: () => clock.t,
