@@ -413,6 +413,9 @@ export function protectedMetaIn(patch = {}) {
  */
 export function agentMay(caller, action, target) {
   if (!caller || !target?.meta) return false;
+  // Sending to a lost or parked session implicitly resumes it.
+  const wakes = action === 'input' && (target.archivedAt || target.exit || ['parked', 'lost', 'exited', 'closed'].includes(target.status));
+  if ((wakes || action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const t = identityOf(target.meta);
   const sameSquad = !!caller.team && t.team === caller.team;
   const self = target.id === caller.id;

@@ -292,6 +292,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       }
       if (req.method === "GET" && !action) return sendJson(res, 200, await backend.fetchAgent(id));
       if (req.method === "POST") {
+        if (agent && (action === "resume" || action === "unarchive") && verifiedReadOnlySpawnCaller(caller)) {
+          return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
+        }
         const body = await readBody(req);
         if (action === "input") {
           // steerOnly (idea-169/214): join the agent's open turn or drop; never starts, resumes or revives a turn. The runner's

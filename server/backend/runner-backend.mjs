@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
 // runner's event log) back into the agent shapes callers read.
@@ -2240,6 +2241,17 @@ export class RunnerBackend {
       if (r === "brainstorm" || r === "buddy") return "brainstorm";
       return "";
     };
+    // Recheck the effective runner identity both on entry and after any lock/list
+    // waits, immediately before using admin credentials on the caller's behalf.
+    const authorizeRevive = async () => {
+      const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
+      if (caller == null && !opts.redirectGuard) return;
+      let verified;
+      try { if (caller) verified = await this.verifyAgent(caller); } catch { /* refuse below */ }
+      if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified)) {
+        throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      }
+    };
     const reviveHolderGuard = async (target, holderRole) => {
       const teams = loadTeamsRegistry();
       const laneOf = (agent) => {
@@ -2285,6 +2297,7 @@ export class RunnerBackend {
           throw err;
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
+        await authorizeRevive();
         await this.unarchiveAgent(id, { caller: null });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
@@ -2313,6 +2326,7 @@ export class RunnerBackend {
         err.successorId = prior.id;
         throw err;
       }
+      await authorizeRevive();
       await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
@@ -2325,6 +2339,7 @@ export class RunnerBackend {
       if (!/not running/.test(String(err?.message ?? err))) throw err;
       let revived;
       try {
+        await authorizeRevive();
         revived = await revive();
       } catch (revErr) {
         if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {

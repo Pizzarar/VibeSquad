@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { Runner, spawnMetaForAgent } from "../runner/runner.mjs";
+import { Runner, agentMay, spawnMetaForAgent } from "../runner/runner.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { RunnerBackend, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
 import { callTool } from "../server/mcp/tools.mjs";
@@ -44,7 +44,7 @@ function fixture(profile, role = "worker", labels = {}) {
     identity: { agentId: id, token, role: "lead", profile: "Implement" },
     cwd: process.cwd(), exp14: false, verifyAgent, writeLog() {}, withBackend: (_opts, run) => run(backend),
   }, name, args);
-  return { runner, calls, post, client, tool };
+  return { runner, backend, calls, post, client, tool };
 }
 
 for (const profile of ["Review", "UX Review", "Pre-check"]) {
@@ -156,4 +156,44 @@ test("worker admission requires a known profile and an unambiguous, readable reg
   assert.equal(await status("Builder"), 201);
   assert.equal(await status("Builder", "role=unknown"), 403);
   assert.equal(await status("Routed", "role=work-order"), 201);
+});
+
+test("Review can report to a live agent but cannot revive an auto-archived child", async () => {
+  const { runner, backend, post } = fixture("Review");
+  let running = false;
+  const mutations = [];
+  const client = new RunnerBackend({ client: {
+    verifyAgent: backend.verifyAgent,
+    request() {
+      if (!running) throw new Error("agent is not running");
+      return { ok: true };
+    },
+  } });
+  Object.assign(client, {
+    hookHost: async () => null,
+    fetchAgent: async () => ({ agent: { archivedAt: 1, labels: { role: "worker", "vs.auto-archived": "1" } } }),
+    listAgents: async () => [],
+    unarchiveAgent() { mutations.push("unarchive"); running = true; },
+    updateAgent: async () => mutations.push("update"),
+    refreshAgent() { mutations.push("resume"); },
+  });
+  for (const method of ["fetchAgent", "sendAgentPrompt", "unarchiveAgent", "refreshAgent"]) {
+    backend[method] = client[method].bind(client);
+  }
+  const caller = runner.verifyAgent(id, token);
+  const target = { id: "rn-child", meta: { team: "sq", role: "worker", labels: { "vs.parent": id } } };
+  for (const action of ["input", "unarchive", "resume"]) {
+    const res = await post("runner/agents/rn-child/" + action, { text: "report" });
+    assert.equal(res.status, 403, action);
+    assert.match((await res.json()).error, reason);
+    assert.equal(agentMay(caller, action, { ...target, archivedAt: 1 }), false);
+  }
+  for (const status of ["lost", "parked"]) assert.equal(agentMay(caller, "input", { ...target, status }), false);
+  assert.deepEqual(mutations, []);
+  running = true;
+  assert.equal(agentMay(caller, "input", { ...target, status: "running" }), true);
+  assert.equal((await post("runner/agents/rn-child/input", { text: "report" })).ok, true);
+  running = false;
+  await client.sendAgentPrompt("rn-child", "owner follow-up", { caller: null });
+  assert.deepEqual(mutations, ["unarchive", "update"]);
 });
