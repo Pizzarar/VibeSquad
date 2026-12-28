@@ -40,7 +40,7 @@ export function stampWakeEvent(id, ev, fold) {
   if (!lifecycle.has(ev.type)) return ev;
   try {
     const inherited = ev.type === "created" || (ev.type === "input" && !ev.resume) ||
-      ev.type === "inputs-consumed" ? null : fold(id)?.wake;
+      (ev.type === "inputs-consumed" && ev.wakeVersion === 1) ? null : fold(id)?.wake;
     return { ...ev, ...wakeRecord(inherited, ev) };
   } catch {
     return { ...ev, wakeVersion: 1, wakeOrigins: [null] };
