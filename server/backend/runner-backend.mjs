@@ -89,13 +89,19 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("runner request timed out")), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
 };
 
+const holderSnapshot = Symbol("holderSnapshot");
+function successorLabel(id, labels) {
+  const next = String(labels?.respawnedAs ?? "").trim();
+  return next === id ? "" : next;
+}
+
 export const isAutoArchivedWorker = (agent) =>
-  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1" && !String(agent.labels?.respawnedAs ?? "").trim());
+  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1" && !successorLabel(agent.id, agent.labels));
 
 /** Workers, retired roles (e.g. former-lead), and auto-archived leads/Buddies carry vs.auto-archived=1 and revive on send. */
 export const isAutoArchivedAgent = (agent) => {
   if (!agent?.archivedAt || agent.labels?.["vs.auto-archived"] !== "1") return false;
-  if (String(agent.labels?.respawnedAs ?? "").trim()) return false;
+  if (successorLabel(agent.id, agent.labels)) return false;
   const role = String(agent.labels?.role ?? "").trim().toLowerCase();
   return role === "worker" || role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
 };
@@ -2292,14 +2298,14 @@ export class RunnerBackend {
           throw err;
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
-        await this.unarchiveAgent(id, { caller: null });
+        await this.unarchiveAgent(id, { caller: null, [holderSnapshot]: { fresh, all } });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
       });
     };
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      const supersededBy = String(a?.labels?.respawnedAs ?? "").trim();
+      const supersededBy = successorLabel(id, a?.labels);
       if (supersededBy) throw workerSuperseded(id, supersededBy);
       if (!isAutoArchivedAgent(a)) return false;
       const holderRole = holderRoleOf(a);
@@ -2482,6 +2488,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
   async unarchiveAgent(id, opts = {}) {
+    let snapshot = opts.caller === null ? opts[holderSnapshot] : null;
     await retryWorktreeCleanup(async () => {
       if (opts.force !== true) {
         // Match runner scoped() before exposing successor information. Verify first so
@@ -2490,14 +2497,17 @@ export class RunnerBackend {
         const verified = caller != null
           ? await this.rc.request("GET", "/verify-agent", undefined, { caller })
           : null;
-        const target = await this.rc.request("GET", `/agents/${encodeURIComponent(id)}`);
+        // Reuse the locked holder election only on this attempt. A busy retry must read again.
+        const known = snapshot;
+        snapshot = null;
+        const target = known ? null : await this.rc.request("GET", `/agents/${encodeURIComponent(id)}`);
         if (caller != null && !agentMay(verified, "unarchive", target)) {
           throw new RunnerHttpError(403, `${verified?.id} may not unarchive ${id}`);
         }
-        const supersededBy = String(target.meta?.labels?.respawnedAs ?? "").trim();
+        const supersededBy = successorLabel(id, known ? known.fresh.labels : target.meta?.labels);
         if (supersededBy) throw workerSuperseded(id, supersededBy);
         // A successor may already exist before the old agent's respawnedAs label is stamped.
-        const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
+        const all = known?.all ?? await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
           throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
         });
         const successor = all.find((x) => x?.id && x.id !== id && x.labels?.respawnOf === id);

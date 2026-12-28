@@ -783,7 +783,14 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   await assert.rejects(() => backend.sendAgentPrompt('rn-window', 'hello'), /not running/);
   assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
 
+  agents.set('rn-chain', { ...agents.get('rn-sup-1'), id: 'rn-chain',
+    labels: { role: 'worker', respawnedAs: 'rn-sup-1' } });
+  await assert.rejects(() => backend.sendAgentPrompt('rn-chain', 'one hop only'),
+    { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' });
+
   rosterFails = true;
+  await assert.rejects(() => backend.unarchiveAgent('rn-fallback'),
+    (err) => err.cause === rosterError && /could not check for a successor/.test(err.message));
   await assert.rejects(
     () => backend.sendAgentPrompt('rn-fallback', 'try while roster is unavailable'),
     (err) => /cannot revive rn-fallback: could not check for a successor/.test(err.message) && err.cause === rosterError,
@@ -804,4 +811,20 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   await backend.unarchiveAgent('rn-sup-1', { force: true });
   assert.equal(agents.get('rn-sup-1').archivedAt, null);
   assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1']);
+
+  const self = { id: 'rn-self', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
+    labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: ' rn-self ' } };
+  agents.set(self.id, self);
+  assert.equal(isAutoArchivedWorker(self), true);
+  assert.equal((await backend.sendAgentPrompt(self.id, 'self reference')).ok, true);
+  assert.equal(self.archivedAt, null);
+
+  const holder = { ...self, id: 'rn-holder', archivedAt: '2026-12-26T00:00:00Z',
+    labels: { role: 'lead', team: 'example', lane: 'example', 'vs.auto-archived': '1' } };
+  agents.set(holder.id, holder);
+  const list = backend.listAgents.bind(backend);
+  let scans = 0;
+  backend.listAgents = (...args) => { if (holder.archivedAt) scans++; return list(...args); };
+  assert.equal((await backend.sendAgentPrompt(holder.id, 'wake holder')).ok, true);
+  assert.equal(scans, 1, 'holder election and successor check share a roster');
 });
