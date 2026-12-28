@@ -100,6 +100,13 @@ export const isAutoArchivedAgent = (agent) => {
   return role === "worker" || role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
 };
 
+function workerSuperseded(id, successorId) {
+  return Object.assign(new Error(`cannot revive ${id}: superseded by ${successorId}; message ${successorId} instead`), {
+    code: "WORKER_SUPERSEDED",
+    successorId,
+  });
+}
+
 // The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
 // idea-3525 (Bug176 M1): a busy 409 still standing when the budget runs out is tagged code WORKTREE_CLEANUP_BUSY, so no
 // caller reads it as the runner's other 409s ("agent cannot be resumed": replace it).
@@ -2293,27 +2300,11 @@ export class RunnerBackend {
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
       const supersededBy = String(a?.labels?.respawnedAs ?? "").trim();
-      if (supersededBy) {
-        const err = new Error(`cannot revive ${id}: superseded by ${supersededBy}; message ${supersededBy} instead`);
-        err.code = "WORKER_SUPERSEDED";
-        err.successorId = supersededBy;
-        throw err;
-      }
+      if (supersededBy) throw workerSuperseded(id, supersededBy);
       if (!isAutoArchivedAgent(a)) return false;
       const holderRole = holderRoleOf(a);
       if (holderRole) {
         return await reviveHolderGuard(a, holderRole);
-      }
-      // Guard against a crash/race where a successor already exists (respawnOf === id) before respawnedAs was stamped.
-      const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
-        throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
-      });
-      const prior = all.find((x) => x?.labels?.respawnOf === id);
-      if (prior?.id) {
-        const err = new Error(`cannot revive ${id}: superseded by ${prior.id}; message ${prior.id} instead`);
-        err.code = "WORKER_SUPERSEDED";
-        err.successorId = prior.id;
-        throw err;
       }
       await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
@@ -2489,9 +2480,22 @@ export class RunnerBackend {
     return this.archiveAgent(id, opts);
   }
 
-  /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */
+  /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
   async unarchiveAgent(id, opts = {}) {
-    await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
+    await retryWorktreeCleanup(async () => {
+      if (opts.force !== true) {
+        const { agent } = await this.fetchAgent(id);
+        const supersededBy = String(agent?.labels?.respawnedAs ?? "").trim();
+        if (supersededBy) throw workerSuperseded(id, supersededBy);
+        // A successor may already exist before the old agent's respawnedAs label is stamped.
+        const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
+          throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
+        });
+        const successor = all.find((x) => x?.id && x.id !== id && x.labels?.respawnOf === id);
+        if (successor) throw workerSuperseded(id, successor.id);
+      }
+      return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
+    });
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
   }

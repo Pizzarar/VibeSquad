@@ -794,4 +794,14 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   const res = await backend.sendAgentPrompt('rn-fallback', 'still reachable');
   assert.equal(res.ok, true);
   assert.deepEqual(unarchived, ['rn-fallback']);
+
+  for (const [id, successorId] of [['rn-sup-1', 'rn-succ-99'], ['rn-sup-race', 'rn-succ-race']]) {
+    await assert.rejects(() => backend.unarchiveAgent(id), { code: 'WORKER_SUPERSEDED', successorId });
+    assert.ok(agents.get(id).archivedAt, 'direct unarchive leaves the superseded worker archived');
+  }
+  assert.deepEqual(unarchived, ['rn-fallback'], 'no unarchive request was sent for a superseded worker');
+
+  await backend.unarchiveAgent('rn-sup-1', { force: true });
+  assert.equal(agents.get('rn-sup-1').archivedAt, null);
+  assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1']);
 });
