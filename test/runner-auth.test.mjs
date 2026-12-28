@@ -1650,3 +1650,25 @@ test("admin runner writes carry verified HTTP/MCP origin across transport", asyn
     }
   } finally { await s.stop(); }
 });
+
+test("restart while a restricted slash is queued keeps it separate from the continued turn", async () => {
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  const id = s.ids.worker;
+  let cold;
+  try {
+    s.runner.send(id, "HOLD:continue me");
+    await until(() => s.runner._fold(id).sessionId);
+    assert.equal((await s.call(s.as(s.ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" })).body.queued, true);
+    s.runner.shutdown({ keepResumable: true });
+    cold = new Runner({ dir: s.dir, adapters: { claude: fakeAdapter().adapter }, bgProbe: null });
+    cold.recoverQueued();
+    assert.equal(await cold.resume(id), true);
+    await until(() => cold.status(id).status === "idle");
+    const state = {};
+    const turns = cold.timeline(id).map(e => reduceTurn(state, e)).filter(e => e?.kind === "turn_ended");
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false]);
+    assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold?.shutdown(); await s.stop(); }
+});

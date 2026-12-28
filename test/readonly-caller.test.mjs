@@ -394,3 +394,13 @@ test("missing origins on versioned lifecycle records fail closed", async () => {
   assert.equal(mayWake({ wakeVersion: 1 }), false);
   assert.equal(mayWake({}), true);
 });
+
+test("a queued turn retains its origin when the consumption marker was missed", async () => {
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const t = { status: "running" };
+  reduceTurn(t, { type: "input", seq: 1, ownTurn: true, ...agentWakeFields(null) });
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "idle" })), true);
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "running" })), false);
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "idle" })), false);
+});

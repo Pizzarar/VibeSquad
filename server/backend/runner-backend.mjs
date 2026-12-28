@@ -1105,7 +1105,10 @@ export function reduceTurn(t, e) {
     t.status = STATUS[e.status] ?? e.status;
     t.queued = e.status === "queued" ? { ahead: Number.isInteger(e.ahead) ? e.ahead : 0 } : undefined; // waiting for a turn slot
     if (t.status === "running") {
-      t.inputOrigin = mergeWakeFields(t.inputOrigin, t.cancelOrigin, e);
+      // A missed inputs-consumed row (or an older runner) leaves only the
+      // queued input and the running transition. Never charge the previous turn.
+      const queued = !inTurn ? t.queuedOrigins?.shift() : null;
+      t.inputOrigin = mergeWakeFields(t.inputOrigin, t.cancelOrigin, queued, e);
       t.errored = false; // next turn began
       t.error = undefined;
       t.failedTurn = undefined;
@@ -3163,7 +3166,7 @@ export class RunnerBackend {
       t.error,
     );
     this.emitEvent({ kind: "agent", agent: shown });
-    if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
+    if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown, ...mergeWakeFields(e) });
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;
     const regionBlocked = failedError?.regionBlocked === true || REGION_BLOCKED_RE.test(failedError?.message ?? "")
       || (e.type === "exit" && (e.regionBlocked === true || REGION_BLOCKED_RE.test(e.error ?? "")));

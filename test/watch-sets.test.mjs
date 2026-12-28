@@ -5334,3 +5334,20 @@ test("restricted turn completion drains an unrelated pending watch", withPluginE
     assert.equal(h.sent.length, 1);
   } finally { h.stop(); }
 }));
+
+test("watch polls merge persisted origins and ignore the tick caller", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const restricted = agentWakeFields(null);
+  const allowed = agentWakeFields({ id: "lead", role: "lead" });
+  for (const denied of [false, true]) {
+    const sb = sandbox();
+    try {
+      addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: T0 });
+      const { engine, delivered } = engineFor(sb);
+      engine.onRunnerEvent(agentEv("w-1", "idle", denied ? restricted : allowed));
+      engine.onRunnerEvent({ kind: "remove", agentId: "w-1", ...allowed });
+      await withWakeOrigins(denied ? {} : restricted, () => engine.tick());
+      assert.equal(delivered.length, denied ? 0 : 1);
+    } finally { sb.cleanup(); }
+  }
+});
