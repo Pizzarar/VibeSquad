@@ -1,3 +1,4 @@
+import { ART_PAINTERS } from "../server/art-duet.mjs";
 import { profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -415,8 +416,9 @@ export function agentMay(caller, action, target) {
   if (!caller || !target?.meta) return false;
   // Sending to a lost or parked session implicitly resumes it.
   const wakes = action === 'input' && (target.archivedAt || target.exit || ['parked', 'lost', 'exited', 'closed'].includes(target.status));
-  if ((wakes || action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const t = identityOf(target.meta);
+  if (wakes && verifiedReadOnlySpawnCaller(caller, { ...t, job: t.labels.job })) return false;
+  if ((action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const sameSquad = !!caller.team && t.team === caller.team;
   const self = target.id === caller.id;
   const child = String(t.labels['vs.parent'] ?? '') === caller.id;
@@ -1467,6 +1469,7 @@ export class Runner {
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
     return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule,
+      ...(ART_PAINTERS.has(profile) ? { duetJob: labels.job } : {}),
       ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
       ...(restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}) };
   }

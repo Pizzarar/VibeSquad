@@ -2243,12 +2243,12 @@ export class RunnerBackend {
     };
     // Recheck the effective runner identity both on entry and after any lock/list
     // waits, immediately before using admin credentials on the caller's behalf.
-    const authorizeRevive = async () => {
+    const authorizeRevive = async (target) => {
       const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
       if (caller == null && !opts.redirectGuard) return;
       let verified;
       try { if (caller) verified = await this.verifyAgent(caller); } catch { /* refuse below */ }
-      if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified)) {
+      if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified, target?.labels)) {
         throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
       }
     };
@@ -2297,14 +2297,13 @@ export class RunnerBackend {
           throw err;
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
-        await authorizeRevive();
+        await authorizeRevive(fresh);
         await this.unarchiveAgent(id, { caller: null });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
       });
     };
-    const revive = async () => {
-      const a = (await this.fetchAgent(id)).agent;
+    const revive = async (a) => {
       const supersededBy = String(a?.labels?.respawnedAs ?? "").trim();
       if (supersededBy) {
         const err = new Error(`cannot revive ${id}: superseded by ${supersededBy}; message ${supersededBy} instead`);
@@ -2326,7 +2325,7 @@ export class RunnerBackend {
         err.successorId = prior.id;
         throw err;
       }
-      await authorizeRevive();
+      await authorizeRevive(a);
       await this.unarchiveAgent(id, { caller: null });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
@@ -2339,8 +2338,9 @@ export class RunnerBackend {
       if (!/not running/.test(String(err?.message ?? err))) throw err;
       let revived;
       try {
-        await authorizeRevive();
-        revived = await revive();
+        const target = (await this.fetchAgent(id)).agent;
+        await authorizeRevive(target);
+        revived = await revive(target);
       } catch (revErr) {
         if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
           const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });

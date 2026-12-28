@@ -237,3 +237,15 @@ test("owner and server can start Review and its failover replacement", async () 
   assert.deepEqual(created.map(m => m.profile), ["Review", "Review - Sonnet"]);
   assert.equal(created[1].labels.respawnOf, "rn-old");
 });
+
+test("Painter input can wake only the matching Director and never authorizes spawn", () => {
+  const { runner } = fixture("Art Painter", "worker", { job: "tiles" });
+  const caller = runner.verifyAgent(id, token);
+  const target = { role: "worker", lane: "art", team: "sq", profile: "Art Director", labels: { job: "tiles" } };
+  const wake = meta => agentMay(caller, "input", { id: "rn-other", status: "parked", meta });
+  assert.throws(() => spawnMetaForAgent(caller), reason);
+  assert.equal(wake(target), true);
+  for (const change of [{ lane: "other" }, { profile: "Implement" }, { labels: { job: "other" } }]) {
+    assert.equal(wake({ ...target, ...change }), false);
+  }
+});

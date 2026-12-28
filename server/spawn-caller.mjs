@@ -1,11 +1,12 @@
 // Only pass runner-held metadata or a verified caller here. Work kind, title,
 // child labels and the calling process's environment are not credentials.
+import { ART_DUET, ART_PAINTERS, normalizeDuetJob } from "./art-duet.mjs";
 import { readFileSync } from "node:fs";
 import { getProfilesPath } from "./profiles.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 
-/** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
+/** Compare profile names without case, spaces or punctuation. */
 export const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 const legacy = new Map(Object.entries(LEGACY_PROFILE_ROLES).map(([name, role]) => [profileKey(name), role]));
 for (const [alias, name] of Object.entries(LEGACY_PROFILE_ALIASES)) {
@@ -55,7 +56,7 @@ function registry() {
 // Synchronous so the runner can check immediately before a scoped spawn or revive.
 // Only the verified role grants coordinator rights. Worker profiles and protected
 // routes may grant worker rights, and conflicting restricted evidence always wins.
-export function verifiedReadOnlySpawnCaller(caller) {
+export function verifiedReadOnlySpawnCaller(caller, inputTarget = null) {
   if (caller == null || caller.kind === "owner") return false;
   if (restrictedSpawnMeta(caller)) return true;
   if (coordinators.has(caller.role)) return false;
@@ -79,7 +80,17 @@ export function verifiedReadOnlySpawnCaller(caller) {
     if (restrictedMode(profile) || readOnlyRole(profile.name)) return true;
     if (profile.roleKey != null) roles.push(profile.roleKey);
   }
-  if (!roles.length) roles.push(legacy.get(name) ?? name);
+  const builtin = legacy.get(name) ?? name;
+  if (!roles.length || ART_PAINTERS.has(caller.profile)) roles.push(builtin);
+  // The Painter's existing gallery send wakes its paired Director (idea-783).
+  // This grants no spawn, direct resume/unarchive, or other input wake.
+  if (ART_PAINTERS.has(caller.profile)) {
+    const job = normalizeDuetJob(caller.duetJob);
+    return !(inputTarget?.role === "worker" && inputTarget.profile === ART_DUET[caller.profile]
+      && caller.team && caller.team === inputTarget.team && caller.lane && caller.lane === inputTarget.lane
+      && job && job === normalizeDuetJob(inputTarget.job)
+      && roles.every(role => profileKey(role) === "artpainter"));
+  }
   return !roles.every(role => typeof role === "string" && workers.has(profileKey(role)));
 }
 
