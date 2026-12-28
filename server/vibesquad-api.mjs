@@ -1,4 +1,4 @@
-import { readOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
@@ -4866,7 +4866,12 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     // Agent headers need the runner (one GET /verify-agent per request); everything else resolves synchronously as before.
     if (isApi && hasAgentHeaders(req)) {
       return callerFromRequest(req, { verifyAgent }).then(
-        (caller) => gated(req, res, next, path, isApi, caller),
+        async (caller) => {
+          // These handlers can create a successor as the server. Check before reading the body or resolving targets.
+          if (caller.kind === "agent" && ["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/brainstorm-restart"].includes(path)
+            && await verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
+          return gated(req, res, next, path, isApi, caller);
+        },
         (e) => sendServerError(res, e, "agent caller check"), // idea-249
       );
     }
@@ -4904,9 +4909,6 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
       if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
-      // These handlers can create a successor as the server. Check the original caller first.
-      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/brainstorm-restart"].includes(path)
-        && readOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.

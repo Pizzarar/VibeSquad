@@ -103,6 +103,11 @@ test("stored profile roleKey applies even without a route stamp", async t => {
   ] }));
   for (const profile of ["Inspector", "Reader"]) {
     const { post, tool, calls } = fixture(profile);
+    for (const path of ["brainstorm-restart", "lead-handoff", "handoff"]) {
+      const res = await post(path, {});
+      assert.equal(res.status, 403, path);
+      assert.match((await res.json()).error, reason);
+    }
     assert.equal((await post("runner/spawn")).status, 403);
     await assert.rejects(tool("spawn_worker"), reason);
     assert.equal(calls.length, 0);
