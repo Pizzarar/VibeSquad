@@ -2305,7 +2305,9 @@ export class RunnerBackend {
         return await reviveHolderGuard(a, holderRole);
       }
       // Guard against a crash/race where a successor already exists (respawnOf === id) before respawnedAs was stamped.
-      const all = await this.listAgents({ filter: { includeArchived: true } }).catch(() => []);
+      const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
+        throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
+      });
       const prior = all.find((x) => x?.labels?.respawnOf === id);
       if (prior?.id) {
         const err = new Error(`cannot revive ${id}: superseded by ${prior.id}; message ${prior.id} instead`);

@@ -724,9 +724,12 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     meta: { labels: a.labels },
   });
   const unarchived = [];
+  const rosterError = new Error('roster unavailable');
+  let rosterFails = false;
   const rc = {
     async request(method, reqPath, body) {
       if (method === 'GET' && reqPath.startsWith('/agents') && !reqPath.startsWith('/agents/')) {
+        if (rosterFails) throw rosterError;
         return { agents: [...agents.values()].map(toRec) };
       }
       const mGet = reqPath.match(/^\/agents\/([^/?]+)$/);
@@ -779,6 +782,14 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   });
   await assert.rejects(() => backend.sendAgentPrompt('rn-window', 'hello'), /not running/);
   assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
+
+  rosterFails = true;
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-fallback', 'try while roster is unavailable'),
+    (err) => /cannot revive rn-fallback: could not check for a successor/.test(err.message) && err.cause === rosterError,
+  );
+  assert.deepEqual(unarchived, [], 'a failed successor scan must leave the worker archived');
+  rosterFails = false;
 
   const res = await backend.sendAgentPrompt('rn-fallback', 'still reachable');
   assert.equal(res.ok, true);
