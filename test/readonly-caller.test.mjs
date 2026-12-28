@@ -304,3 +304,12 @@ test("agent attribution is required even when the role or profile looks authoriz
   }
   for (const caller of [null, undefined, { kind: "owner" }]) assert.equal(verifiedReadOnlySpawnCaller(caller), false);
 });
+
+test("read-only provider restricts workers but keeps its explicit Lead exception", () => {
+  for (const role of ["worker", "brainstorm", "lead"]) {
+    const { runner } = fixture("Implement", role);
+    const status = runner.status;
+    runner.status = () => ({ ...status(), provider: "grok" });
+    assert.equal(verifiedReadOnlySpawnCaller(runner.verifyAgent(id, token)), role !== "lead");
+  }
+});
