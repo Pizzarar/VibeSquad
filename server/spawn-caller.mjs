@@ -17,6 +17,7 @@ function readOnlyRole(value) {
 export function readOnlySpawnCaller(record) {
   if (!record) return false;
   const labels = record.labels ?? {};
+  if (record.digest || record.digestFor || labels.digestFor) return true;
   const route = /(?:^|\s)role=(\S+)/i.exec(String(labels["vs.route"] ?? ""))?.[1];
   return record.readOnlySpawn === true || [record.role, record.profile, labels.role, labels.profile, route].some(readOnlyRole);
 }

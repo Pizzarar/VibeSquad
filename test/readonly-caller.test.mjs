@@ -108,3 +108,9 @@ test("stored profile roleKey applies even without a route stamp", async t => {
     assert.equal(calls.length, 0);
   }
 });
+
+test("digest failover cannot inherit the Mechanical worker's spawn permission", async () => {
+  const { post, tool } = fixture("Mechanical - DSF", "worker", { digestFor: "rn-parent" });
+  assert.equal((await post("runner/spawn")).status, 403);
+  await assert.rejects(tool("spawn_worker"), reason);
+});
