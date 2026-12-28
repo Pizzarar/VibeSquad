@@ -4684,7 +4684,11 @@ function ownerHubLane(teams) {
 export async function commandRestartRequest(flags, { identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, now = Date.now, alive, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), ackMs = 15_000 } = {}) {
   const sub = String(flags._[0] ?? "");
   const vsHome = env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
-  const rr = await import("../server/restart-request.mjs");
+  // idea-3893: a broken restart-coord.mjs refuses with the repair steps (as vs restart does), not a raw SyntaxError.
+  // A missing named export fails restart-request.mjs but not a namespace import of restart-coord.mjs; its message names the file.
+  const rr = await import("../server/restart-request.mjs").catch((e) => (/restart-coord\.mjs/.test(String(e?.message ?? "")) ? Promise.reject(e) : import("../server/restart-coord.mjs")).then(() => { throw e; },
+    async (ce) => { process.stderr.write(`${(await import("../scripts/restart-runtime.mjs")).coordLoadRefusal(ce)}\n`); return null; }));
+  if (!rr) return 1;
   if (sub === "status") {
     if (flags._.length > 1) throw new Error("usage: vs restart status [--json]");
     const cur = rr.readRestartRequest(vsHome);

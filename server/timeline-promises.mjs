@@ -22,7 +22,7 @@ import { normalizeFeatureText, resolveCanonicalFeature } from "./feature-aliases
 import { withFileLockSync } from "./file-lock.mjs";
 import { execOffLoop, gitExecOffLoop } from "./git-spawn.mjs";
 import { isLiveAgent } from "./identity.mjs";
-import { RUNNING } from "./restart-request.mjs";
+import { RUNNING } from "./running-states.mjs"; // idea-3893: not restart-request.mjs, which pulls restart-coord.mjs into `vs` startup
 import { gitCommonDirOf, readRefSha } from "./stale-runtime.mjs";
 
 export const TIMELINE_PROMISES_PATH = "/__vibesquad/timeline-promises";

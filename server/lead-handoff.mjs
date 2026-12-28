@@ -1,5 +1,6 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
-import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
+// idea-3893: from the leaf restart-records.mjs, not restart-coord.mjs, so a broken restart-coord.mjs cannot crash `vs` before `vs restart` reports coord-load-failed.
+import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-records.mjs";
 import { liveReplyLead, readReplyReceipt, replyLane, withPilotSpawn, withReplyLane } from "./owner-replies.mjs";
 import { buildContextChips, CHIPS_MAX_CHARS, usesContextChips, withSavedReply } from "./context-chips.mjs";
 import { clientCollisionSourceId, collisionCandidatesFor, commitmentLedgerPath, listCommitments, reconcileCommitments, sourceMsgIdVariants } from "./commitments.mjs";

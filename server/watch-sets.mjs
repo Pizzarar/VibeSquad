@@ -27,7 +27,8 @@ import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
 import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
-import { listRestartRecords } from "./restart-coord.mjs";
+// idea-3893: from the leaf restart-records.mjs, like lead-handoff.mjs, so a broken restart-coord.mjs cannot crash `vs` at startup.
+import { listRestartRecords } from "./restart-records.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
 export const DEFAULT_STALL_MIN = 15;

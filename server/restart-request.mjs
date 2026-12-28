@@ -689,7 +689,8 @@ export function autoDrainVerdicts(leads, held, agents, teams = loadTeamsRegistry
   return out;
 }
 
-export const RUNNING = new Set(["running", "initializing", "starting", "working", "queued"]); // idea-786: also the runner supervisor's busy gate
+import { RUNNING } from "./running-states.mjs";
+export { RUNNING };
 /**
  * B11a: `leads` minus the leads of asleep Squads whose lane has nothing running (no running agent, no runner-held work), so
  * a sleeping Squad gets no drain ask (it counts as drained / gone) and is not woken to lift a hold. An asleep lane that still
@@ -1254,11 +1255,13 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   }
 
   if (req.state === "firing") {
-    if (req.launch && req.launch.ok === false) {
+    const r = matchingResult(results, req, now);
+    // idea-3893: a refused launch (e.g. coord-load-failed) left its full message in the saved result; the CLI tail is cut to 300 chars.
+    // Only this request's own result (requestId) may stand in for the launch error, never an unrelated manual run.
+    if (req.launch && req.launch.ok === false && !(r && r.requestId === req.id && !r.ok && r.errors?.length)) {
       return finish({ state: "aborted", reason: `vs restart did not launch: ${req.launch.error}` });
     }
     const fired = Date.parse(req.firedAt ?? "") || now;
-    const r = matchingResult(results, req, now);
     if (r?.ok) {
       if (!resultCoversRequest(r, req)) {
         const want = effectiveRequestMode(req);
@@ -1283,7 +1286,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         state: "aborted",
         result: { file: r.file ?? null, ok: false, ...(r.controlAbort ? { controlAbort: true } : {}), finishedAt: r.finishedAt ?? null },
         reason: r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
-          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`,
+          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), req.launch?.ok === true ? 300 : ABORT_REASON_MAX - 40)}`,
       });
     }
     if (progress && progress.alive === false) {
