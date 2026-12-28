@@ -75,9 +75,14 @@ test("role, legacy names and protected route are independent read-only signals",
   }
 });
 
+const spawningAgents = [["Implement", "worker"], ["Planner", "worker"], ["Mechanical - DSF", "worker"], ["Overlord", "lead"], ["Lead", "lead"], ["Buddy", "brainstorm"]];
+
 test("authorized roles keep spawn access and revoked tokens fail verification", async () => {
-  for (const [profile, role] of [["Implement", "worker"], ["Planner", "worker"], ["Mechanical - DSF", "worker"], ["Overlord", "lead"], ["Lead", "lead"], ["Buddy", "brainstorm"]]) {
+  for (const [profile, role] of spawningAgents) {
     const { runner, calls, post, client, tool } = fixture(profile, role);
+    const verified = runner.verifyAgent(id, token);
+    assert.equal(verified.overlord, profile === "Overlord");
+    assert.equal(spawnMetaForAgent(verified, forged).role, "worker");
     assert.equal((await post("runner/spawn")).status, 201);
     assert.equal(calls[0].caller.id, id);
     for (const name of ["spawn_worker", "create_agent"]) {
@@ -160,14 +165,19 @@ test("worker admission requires a known profile and an unambiguous, readable reg
   assert.equal(await status("Routed", "role=work-order"), 201);
 });
 
-test("Review can report to a live agent but cannot revive an auto-archived child", async () => {
-  const { runner, backend, post } = fixture("Review");
+function revivalFixture(profile, role) {
+  const base = fixture(profile, role);
+  const { backend } = base;
   let running = false;
   const mutations = [];
+  const deliveries = [];
   const client = new RunnerBackend({ client: {
     verifyAgent: backend.verifyAgent,
-    request() {
+    request(method, path, body, options) {
+      assert.equal(method, "POST");
+      assert.equal(path, "/agents/rn-child/input");
       if (!running) throw new Error("agent is not running");
+      deliveries.push({ text: body.text, sender: options.caller?.id });
       return { ok: true };
     },
   } });
@@ -182,8 +192,44 @@ test("Review can report to a live agent but cannot revive an auto-archived child
   for (const method of ["fetchAgent", "sendAgentPrompt", "unarchiveAgent", "refreshAgent"]) {
     backend[method] = client[method].bind(client);
   }
+  const target = { id: "rn-child", meta: { team: "sq", lane: "art", role: "worker", labels: { "vs.parent": id } } };
+  return { ...base, client, mutations, deliveries, target, setRunning(value) { running = value; } };
+}
+
+for (const [profile, role] of spawningAgents) {
+  test(profile + " can revive an auto-archived child and use direct unarchive and resume", async () => {
+    const { runner, post, mutations, deliveries, target } = revivalFixture(profile, role);
+    const caller = runner.verifyAgent(id, token);
+    for (const action of ["input", "unarchive", "resume"]) {
+      const state = action === "resume" ? { status: "lost" } : { archivedAt: 1 };
+      assert.equal(agentMay(caller, action, { ...target, ...state }), true, action);
+      const response = await post("runner/agents/rn-child/" + action, { text: "follow up" });
+      assert.equal(response.ok, true, action + " " + response.status);
+    }
+    assert.deepEqual(mutations, ["unarchive", "update", "unarchive", "resume"]);
+    assert.deepEqual(deliveries, [{ text: "follow up", sender: id }]);
+  });
+}
+
+test("owner and internal sends revive archived workers without agent credentials", async () => {
+  const { backend, mutations, deliveries } = revivalFixture("Review");
+  const status = await handleRunnerApi({ method: "POST", url: "/__vibesquad/runner/agents/rn-child/input" }, {}, {
+    caller: { kind: "owner" }, backend, readBody: async () => ({ text: "follow up" }), sendJson: (_, code) => code,
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(mutations, ["unarchive", "update"]);
+  assert.deepEqual(deliveries, [{ text: "follow up", sender: undefined }]);
+  for (const options of [{}, { caller: null }]) {
+    const internal = revivalFixture("Review");
+    await internal.client.sendAgentPrompt("rn-child", "internal follow-up", options);
+    assert.deepEqual(internal.mutations, ["unarchive", "update"]);
+    assert.deepEqual(internal.deliveries, [{ text: "internal follow-up", sender: undefined }]);
+  }
+});
+
+test("Review can report to a live agent but cannot revive an auto-archived child", async () => {
+  const { runner, post, client, mutations, target, setRunning } = revivalFixture("Review");
   const caller = runner.verifyAgent(id, token);
-  const target = { id: "rn-child", meta: { team: "sq", role: "worker", labels: { "vs.parent": id } } };
   for (const action of ["input", "unarchive", "resume"]) {
     const res = await post("runner/agents/rn-child/" + action, { text: "report" });
     assert.equal(res.status, 403, action);
@@ -192,10 +238,10 @@ test("Review can report to a live agent but cannot revive an auto-archived child
   }
   for (const status of ["lost", "parked"]) assert.equal(agentMay(caller, "input", { ...target, status }), false);
   assert.deepEqual(mutations, []);
-  running = true;
+  setRunning(true);
   assert.equal(agentMay(caller, "input", { ...target, status: "running" }), true);
   assert.equal((await post("runner/agents/rn-child/input", { text: "report" })).ok, true);
-  running = false;
+  setRunning(false);
   // In an agent process the runner client supplies the caller even without opts.caller.
   client.rc.caller = { id, token };
   await assert.rejects(client.sendAgentPrompt("rn-child", "retry"), { status: 403 });
@@ -204,8 +250,6 @@ test("Review can report to a live agent but cannot revive an auto-archived child
   await assert.rejects(client.sendAgentPrompt("rn-child", "revoked during lookup"), { status: 403 });
   assert.equal(checks, 2);
   assert.deepEqual(mutations, []);
-  await client.sendAgentPrompt("rn-child", "owner follow-up", { caller: null });
-  assert.deepEqual(mutations, ["unarchive", "update"]);
 });
 
 test("owner and server can start Review and its failover replacement", async () => {
