@@ -16,13 +16,23 @@ export function agentWakeFields(verified) {
 // Carry authority across awaits. Persist these same fields on work that
 // crosses a queue, file or process boundary, including mixed-source pings.
 export function wakeFields(...sources) {
-  const origins = [...(requests.getStore() ?? [])];
+  const ambient = requests.getStore();
+  return mergeWakeFields(ambient && { wakeOrigins: ambient }, ...sources);
+}
+
+// Detached queues and runner events have their own authority.
+export function withoutWakeOrigins(run) {
+  return requests.run(undefined, run);
+}
+
+export function mergeWakeFields(...sources) {
+  const origins = [];
   for (const s of sources) {
     if (!s || !Object.hasOwn(s, "wakeOrigins")) continue;
     if (!Array.isArray(s.wakeOrigins) || !s.wakeOrigins.length) origins.push(null);
     else origins.push(...s.wakeOrigins);
   }
-  return origins.length ? { wakeOrigins: origins } : {};
+  return origins.length ? { wakeOrigins: [...new Map(origins.map(o => [JSON.stringify(o), o])).values()] } : {};
 }
 
 export function withWakeOrigins(source, run) {

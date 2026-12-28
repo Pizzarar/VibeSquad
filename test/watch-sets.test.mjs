@@ -5312,3 +5312,24 @@ test("watch delivery checks the original registration, archive, cancel and repor
     } finally { sb.cleanup(); }
   }
 });
+
+test("restricted turn completion drains an unrelated pending watch", withPluginEnv(async sb => {
+  const { withWakeOrigins, agentWakeFields } = await import("../server/wake-origin.mjs");
+  const now = Date.now();
+  const lead = { ...mk("lead-1", "lead", "vibesquad"), status: "running" };
+  const worker = { ...mk("w-1", "worker", "vibesquad"), status: "closed", archivedAt: iso(now + 1000) };
+  const h = await pluginHarness(sb, new Map([[lead.id, lead], [worker.id, worker]]), {
+    watchSets: { now: () => now + 2000 },
+    timelineFor: () => [{ item: { type: "assistant_message", text: "PASS 0/0/0 deadbeef" }, turnEnd: true }],
+  });
+  try {
+    addWatch({ owner: lead.id, team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref: worker.id }] }, { home: sb.home, now });
+    await h.watch.tick();
+    await wait(100);
+    assert.equal(h.sent.length, 0);
+    lead.status = "idle";
+    await withWakeOrigins(agentWakeFields(null), () => h.emit("agent.turn_ended", { agent: lead, turnId: "t", outcome: { kind: "completed" } }));
+    await wait(250);
+    assert.equal(h.sent.length, 1);
+  } finally { h.stop(); }
+}));

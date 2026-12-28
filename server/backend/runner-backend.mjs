@@ -139,6 +139,7 @@ export function createOutcomeUncertain(err, posted) {
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
 /** The runner-client request option for a backend call's opts: only when the caller was given explicitly (null = admin). */
+const pairedInputRevive = Symbol("verified paired Director input");
 const asCaller = (opts) => (opts && "caller" in opts ? { caller: opts.caller } : {});
 
 // Non-enumerable key on a created agent carrying per-await createAgent timing (ms, in order) so the caller's
@@ -2265,14 +2266,20 @@ export class RunnerBackend {
     // Recheck the effective runner identity both on entry and after any lock/list
     // waits, immediately before using admin credentials on the caller's behalf.
     const authorizeRevive = async (target) => {
-      requireWake(opts);
       const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
-      if (caller == null && !opts.redirectGuard) return;
+      if (caller == null && !opts.redirectGuard) return requireWake(opts);
       let verified;
       try { if (caller) verified = await this.verifyAgent(caller); } catch { /* refuse below */ }
+      const origins = wakeFields(opts).wakeOrigins ?? [];
+      // Only a freshly verified Painter sending to its own Director may use
+      // target-specific authority. A mixed source still needs ordinary authority.
+      const paired = verified?.id && verifiedReadOnlySpawnCaller(verified)
+        && origins.every(o => o?.id === verified.id && o.profile === verified.profile && o.role === verified.role);
+      if (!paired) requireWake(opts);
       if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified, target?.labels)) {
         throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
       }
+      return paired;
     };
     const reviveHolderGuard = async (target, holderRole) => {
       const teams = loadTeamsRegistry();
@@ -2347,8 +2354,8 @@ export class RunnerBackend {
         err.successorId = prior.id;
         throw err;
       }
-      await authorizeRevive(a);
-      await this.unarchiveAgent(id, { caller: null });
+      const paired = await authorizeRevive(a);
+      await this.unarchiveAgent(id, { caller: null, [pairedInputRevive]: paired });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
@@ -2481,16 +2488,19 @@ export class RunnerBackend {
   }
 
   async cancelAgent(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
   }
 
   /** idea-230: kill an idle agent's held background shells (runner POST stop-background); { stopped: [{pid,name,cmd}] }. */
   async stopBackground(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, asCaller(opts));
     return { stopped: Array.isArray(r?.stopped) ? r.stopped : [] };
   }
 
   async archiveAgent(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
     const hasGuard = opts.ifTurns !== undefined || opts.ifLastSeq !== undefined || opts.autoArchived !== undefined;
@@ -2525,7 +2535,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */
   async unarchiveAgent(id, opts = {}) {
-    requireWake(opts);
+    if (!opts[pairedInputRevive]) requireWake(opts);
     await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };

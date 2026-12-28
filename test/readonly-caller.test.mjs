@@ -169,8 +169,8 @@ test("worker admission requires a known profile and an unambiguous, readable reg
   assert.equal(await status("Routed", "role=work-order"), 201);
 });
 
-function revivalFixture(profile, role) {
-  const base = fixture(profile, role);
+function revivalFixture(profile, role, labels) {
+  const base = fixture(profile, role, labels);
   const { backend } = base;
   let running = false;
   const mutations = [];
@@ -356,7 +356,7 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
     const stored = await withWakeOrigins(origin, async () => {
       await Promise.resolve();
       for (const op of [() => backend.createAgent(), () => backend.sendAgentPrompt(id, "wake"),
-        () => backend.unarchiveAgent(id), () => backend.refreshAgent(id)]) await assert.rejects(op, { status: 403 });
+        () => backend.archiveAgent(id), () => backend.cancelAgent(id), () => backend.stopBackground(id), () => backend.unarchiveAgent(id), () => backend.refreshAgent(id)]) await assert.rejects(op, { status: 403 });
       return JSON.parse(JSON.stringify(wakeFields()));
     });
     await assert.rejects(backend.sendAgentPrompt(id, "wake", { serverPing: true, ...stored }), { status: 403 });
@@ -367,4 +367,24 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
   }
   await backend.sendAgentPrompt(id, "owner", { owner: true });
   assert.equal(requests.length, 5);
+});
+
+test("paired Painter HTTP revival checks the target and all contributing callers", async () => {
+  for (const [job, mixed, expected] of [["tiles", false, 200], ["other", false, 403], ["tiles", true, 403]]) {
+    const { client, post, deliveries } = revivalFixture("Art Painter", "worker", { job: "tiles" });
+    client.fetchAgent = async () => ({ agent: { archivedAt: 1, labels: {
+      role: "worker", team: "sq", lane: "art", profile: "Art Director", job, "vs.auto-archived": "1",
+    } } });
+    const request = client.rc.request;
+    client.rc.request = (method, path, ...args) => {
+      if (path.endsWith("/unarchive")) { client.unarchiveAgentForTest(); return {}; }
+      return request(method, path, ...args);
+    };
+    client.unarchiveAgentForTest = client.unarchiveAgent;
+    delete client.unarchiveAgent;
+    client.refreshLaneWhosHere = async () => {};
+    const res = await withWakeOrigins(mixed ? agentWakeFields(null) : {}, () => post("runner/agents/rn-child/input", { text: "gallery" }));
+    assert.equal(res.status, expected, await res.text());
+    assert.equal(deliveries.length, expected === 403 ? 0 : 1);
+  }
 });

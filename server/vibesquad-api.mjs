@@ -4924,7 +4924,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
       // Successor creation and durable work consumed by the idle kicker require wake authority.
       if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart",
-        "/__vibesquad/inbox", "/__vibesquad/inbox/triage", "/__vibesquad/inbox/move", "/__vibesquad/brainstorm-summary"].includes(path)
+        "/__vibesquad/inbox", "/__vibesquad/inbox/triage", "/__vibesquad/inbox/move", "/__vibesquad/brainstorm-summary",
+        "/__vibesquad/proposals", "/api/commitments", "/api/commitments/try"].includes(path)
         && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
