@@ -5876,3 +5876,21 @@ for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
     } finally { h.stop?.(); }
   }));
 }
+
+test("r11 redirect preserves readOnlySpawn after a mode change", withEnv(async ({ briefRoot }) => {
+  const agents = new Map<string, any>(["sender", "old", "new"].map((id, ord) => [id, {
+    id, title: id, cwd: briefRoot, status: "idle", modeId: "auto",
+    ...(ord ? { archivedAt: new Date().toISOString() } : { readOnlySpawn: true }),
+    labels: { team: "vibesquad", lane: "dup", role: ord ? "lead" : "worker", ord: String(ord),
+      ...(ord ? { "vs.auto-archived": "1" } : { profile: "Implement" }) },
+  }]));
+  const h = harness(agents, { briefRoot });
+  try {
+    (h.stop as any).setPaseo(h.paseo);
+    const send = () => h.beforeSend({ agentId: "old", senderAgentId: "sender", prompt: "question" });
+    await assert.rejects(send(), { status: 403 });
+    assert.equal(h.sent.length, 0);
+    agents.get("sender").readOnlySpawn = false;
+    assert.equal((await send())?.targetAgentId, "new");
+  } finally { h.stop?.(); }
+}));

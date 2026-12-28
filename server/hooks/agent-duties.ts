@@ -4024,6 +4024,7 @@ const DEFAULT_DEPS: Deps = {
 // ---------------------------------------------------------------------------
 
 interface AgentSnap {
+  readOnlySpawn?: boolean;
   modeId?: string;
   id: string;
   title: string | null;
@@ -9323,7 +9324,8 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       };
       const callerFromSnap = (a: AgentSnap | null) => {
         if (!a || a.status === "exited" || (a as any).exit || a.archivedAt) return null;
-        const meta = { ...targetMetaOf(a).meta, profile: a.labels?.profile || a.profile, modeId: a.modeId };
+        const meta = { ...targetMetaOf(a).meta, profile: a.labels?.profile || a.profile, modeId: a.modeId,
+          ...(a.readOnlySpawn ? { readOnlySpawn: true } : {}) };
         if ([meta?.role, meta?.labels?.role].some((r) => isRetiredRole(r))) return null;
         const { role: cRole, lane: cLane, team: cTeam, labels } = identityOf(meta);
         const orphan = String(labels.orphan ?? "").trim().toLowerCase();
