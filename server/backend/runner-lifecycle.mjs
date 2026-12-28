@@ -2,7 +2,8 @@
 // log-derived events (`created`, `turn_started`, `turn_ended`) that feeds the plugin hook host, so runner agents get the same
 // agent.created / agent.turn_started / agent.turn_ended behaviour (labels, digest, handoff, A4 retry, lead wakeups) Paseo agents get
 // from the Paseo daemon. Runs once, in the VS server process; Paseo agents never reach it (their events are not runner events).
-import { withExactWakeOrigins } from "../wake-origin.mjs";
+import { mergeWakeFields } from "../../runner/wake-record.mjs";
+import { snapshotWake, withExactWakeOrigins } from "../wake-origin.mjs";
 import { sharedRunnerBackend } from "./index.mjs";
 import { isRunnerId, logHooksUnavailable } from "./runner-backend.mjs";
 
@@ -46,8 +47,14 @@ export async function startRunnerLifecycle({ runner = sharedRunnerBackend(), sta
     if (ev.kind === "turn_ended") Object.assign(payload, { turnId: ev.turnId, outcome: ev.outcome });
     if (ev.kind === "upstream_exit") Object.assign(payload, { error: ev.error, ts: ev.ts });
     if (ev.kind === "upstream_exit" && (ev.quota || ev.quotaExhausted)) return; // W4: turn_ended owns the scheduler hand-off
-    if (host) dispatch([hook, payload, ev]);
-    else buffer.push([hook, payload, ev]);
+    // Archive/close events may carry only an event stamp. A snapshot-only
+    // event must still have a verifiable source, including during catch-up.
+    const origin = mergeWakeFields(
+      ev.agent ? snapshotWake(ev.agentId, ev.agent) : null,
+      ev.wakeVersion != null || !ev.agent ? snapshotWake(ev.agentId, { ...ev, id: ev.agentId }) : ev,
+    );
+    if (host) dispatch([hook, payload, origin]);
+    else buffer.push([hook, payload, origin]);
   });
   const cur = { runner, host: null, stop: () => { stopped = true; off(); runner.detachHooks(); }, ready: null };
   active = cur;

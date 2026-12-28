@@ -264,7 +264,9 @@ export function toAgent(rec) {
   }
   labels.backend = "runner";
   return {
-    ...eventOrigin(rec),
+    // Preserve the source version. Re-stamping an older/unknown snapshot
+    // as a new event would turn it into a verified runner source.
+    ...(rec.wakeVersion != null ? { wakeVersion: rec.wakeVersion, wakeOrigins: rec.wakeOrigins } : mergeWakeFields(rec)),
     ...(rec.readOnlySpawn || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
     id: rec.id,
     provider: rec.provider,
