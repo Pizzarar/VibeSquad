@@ -1,6 +1,8 @@
 import "./setup/hermetic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { Runner, spawnMetaForAgent } from "../runner/runner.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
@@ -38,10 +40,10 @@ function fixture(profile, role = "worker", labels = {}) {
       ...opts, fetchImpl: (url, init) => post(new URL(url).pathname.slice("/__vibesquad/".length), JSON.parse(init.body), init.headers),
     }),
   });
-  const tool = name => callTool({
+  const tool = (name, args = forged) => callTool({
     identity: { agentId: id, token, role: "lead", profile: "Implement" },
-    verifyAgent, writeLog() {}, withBackend: (_opts, run) => run(backend),
-  }, name, forged);
+    cwd: process.cwd(), exp14: false, verifyAgent, writeLog() {}, withBackend: (_opts, run) => run(backend),
+  }, name, args);
   return { runner, calls, post, client, tool };
 }
 
@@ -65,7 +67,7 @@ for (const profile of ["Review", "UX Review", "Pre-check"]) {
 
 test("role, legacy names and protected route are independent read-only signals", () => {
   for (const args of [["Reviewer - Gemini"], ["UX Reviewer - Opus"], ["Check - Haiku"], ["Audit - DSF"],
-    ["Scout - Flash"], ["Fast"], ["pre_check"], [null, "review"], [null, "worker", { "vs.route": "tier=normal role=ux-review" }]]) {
+    ["Scout - Flash"], ["audit_dsf"], ["Scout-Flash"], ["Fast"], ["pre_check"], [null, "review"], [null, "worker", { "vs.route": "tier=normal role=ux-review" }]]) {
     const { runner } = fixture(...args);
     assert.throws(() => spawnMetaForAgent(runner.verifyAgent(id, token)), reason, JSON.stringify(args));
   }
@@ -76,10 +78,33 @@ test("authorized roles keep spawn access and revoked tokens fail verification", 
     const { runner, calls, post, client, tool } = fixture(profile, role);
     assert.equal((await post("runner/spawn")).status, 201);
     assert.equal(calls[0].caller.id, id);
+    for (const name of ["spawn_worker", "create_agent"]) {
+      await tool(name, { provider: "claude", model: "m", title: "fake", prompt: "test" });
+    }
     runner.tokensById.clear();
     assert.equal((await post("runner/spawn")).status, 403);
     await assert.rejects(client.createAgent({ labels: forged.labels, prompt: forged.prompt }), { status: 403 });
     await assert.rejects(tool("spawn_worker"), { status: 403 });
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 3);
+  }
+});
+
+test("stored profile roleKey applies even without a route stamp", async t => {
+  const path = join(process.env.TMPDIR, "custom-role.json");
+  const previous = process.env.VIBESQUAD_PROFILES_PATH;
+  t.after(() => {
+    if (previous == null) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = previous;
+  });
+  process.env.VIBESQUAD_PROFILES_PATH = path;
+  writeFileSync(path, JSON.stringify({ profiles: [
+    { name: "Inspector", role: "worker", roleKey: "pre-check" },
+    { name: "Reader", role: "worker", roleKey: "review" },
+  ] }));
+  for (const profile of ["Inspector", "Reader"]) {
+    const { post, tool, calls } = fixture(profile);
+    assert.equal((await post("runner/spawn")).status, 403);
+    await assert.rejects(tool("spawn_worker"), reason);
+    assert.equal(calls.length, 0);
   }
 });
