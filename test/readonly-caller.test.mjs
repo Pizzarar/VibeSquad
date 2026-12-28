@@ -114,3 +114,12 @@ test("digest failover cannot inherit the Mechanical worker's spawn permission", 
   assert.equal((await post("runner/spawn")).status, 403);
   await assert.rejects(tool("spawn_worker"), reason);
 });
+
+test("punctuation and explicit read-only execution signals survive verification", () => {
+  for (const meta of [{ profile: "Review/Gemini" }, { profile: "Review: Security" }, { profile: "UX.Review" },
+    { modeId: "read-only" }, { modeId: "ask" }, { readOnlyWorker: true }]) {
+    const { runner } = fixture("Implement");
+    runner.status = () => ({ status: "running", meta: { role: "worker", profile: "Implement", ...meta } });
+    assert.throws(() => spawnMetaForAgent(runner.verifyAgent(id, token)), reason);
+  }
+});

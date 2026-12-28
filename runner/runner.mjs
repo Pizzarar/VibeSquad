@@ -1,4 +1,4 @@
-import { readOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
+import { profileKey, readOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -211,8 +211,6 @@ const DIGEST_PROFILE = 'Pre-check - Flash'; // server/hooks/agent-duties.ts DIGE
 const DIGEST_SPAWN_LABELS = ['digestFor', 'digestTurn'];
 // @Dra M3b fix2 M1: mock seat markers, set only by the VS server's seat spawn (spawnMetaForAgent refuses them).
 const SEAT_SPAWN_LABELS = [TEXT_ONLY_LABEL, SEAT_LABEL];
-/** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
-const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Legacy aliases resolved before the check (server/profile-aliases.mjs, the one alias table), so "Fast" is the digest profile
 // and "Buddy" / "RiffBot" / "Brainstorm - Opus" are Brainstorm profiles in any case or spacing.
 const ALIAS_BY_KEY = new Map(Object.entries(LEGACY_PROFILE_ALIASES).map(([alias, target]) => [profileKey(alias), target]));
