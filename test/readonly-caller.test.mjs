@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
@@ -18,7 +19,7 @@ function fixture(profile, role = "worker", labels = {}) {
   const runner = Object.assign(Object.create(Runner.prototype), {
     tokensById: new Map([[id, token]]),
     status: () => ({ status: "running", meta: { profile, role, team: "sq", lane: "art", labels } }),
-    hubLane: () => "hub",
+    hubLane: () => profile === "Overlord" ? "art" : "hub",
   });
   const calls = [];
   const verifyAgent = ({ id, token }) => runner.verifyAgent(id, token);
@@ -74,7 +75,7 @@ test("role, legacy names and protected route are independent read-only signals",
 });
 
 test("authorized roles keep spawn access and revoked tokens fail verification", async () => {
-  for (const [profile, role] of [["Implement", "worker"], ["Planner", "worker"], ["Lead", "lead"], ["Buddy", "brainstorm"]]) {
+  for (const [profile, role] of [["Implement", "worker"], ["Planner", "worker"], ["Mechanical - DSF", "worker"], ["Overlord", "lead"], ["Lead", "lead"], ["Buddy", "brainstorm"]]) {
     const { runner, calls, post, client, tool } = fixture(profile, role);
     assert.equal((await post("runner/spawn")).status, 201);
     assert.equal(calls[0].caller.id, id);
@@ -194,6 +195,45 @@ test("Review can report to a live agent but cannot revive an auto-archived child
   assert.equal(agentMay(caller, "input", { ...target, status: "running" }), true);
   assert.equal((await post("runner/agents/rn-child/input", { text: "report" })).ok, true);
   running = false;
+  // In an agent process the runner client supplies the caller even without opts.caller.
+  client.rc.caller = { id, token };
+  await assert.rejects(client.sendAgentPrompt("rn-child", "retry"), { status: 403 });
+  let checks = 0;
+  client.rc.verifyAgent = () => ++checks === 1 ? { id, role: "lead" } : null;
+  await assert.rejects(client.sendAgentPrompt("rn-child", "revoked during lookup"), { status: 403 });
+  assert.equal(checks, 2);
+  assert.deepEqual(mutations, []);
   await client.sendAgentPrompt("rn-child", "owner follow-up", { caller: null });
   assert.deepEqual(mutations, ["unarchive", "update"]);
+});
+
+test("owner and server can start Review and its failover replacement", async () => {
+  const { backend: ownerBackend, calls } = fixture("Review");
+  const labels = { role: "worker", profile: "Review" };
+  const status = await handleRunnerApi({ method: "POST", url: "/__vibesquad/runner/spawn" }, {}, {
+    caller: { kind: "owner" }, backend: ownerBackend, readBody: async () => ({ labels }), sendJson: (_, code) => code,
+  });
+  assert.equal(status, 201);
+  assert.equal(calls[0].caller, undefined);
+  const created = [];
+  const backend = new RunnerBackend({
+    hooks: false, buildPrefix: async () => "", whosHere: async () => {}, lanes: () => new Set(),
+    client: {
+      requireRunning: async () => {},
+      async request(method, path, body, opts) {
+        if (method === "POST" && path === "/agents") {
+          assert.ok(opts?.caller == null);
+          created.push(body.meta);
+          return { id: "rn-new" };
+        }
+        assert.equal(path, "/agents/rn-new");
+        return { id: "rn-new", status: "idle", provider: "claude", cwd: ".", meta: created.at(-1) };
+      },
+    },
+  });
+  const config = { provider: "claude", cwd: "." };
+  await backend.createAgent({ config, labels });
+  await backend.createAgent({ config, caller: null, labels: { ...labels, profile: "Review - Sonnet", respawnOf: "rn-old" } });
+  assert.deepEqual(created.map(m => m.profile), ["Review", "Review - Sonnet"]);
+  assert.equal(created[1].labels.respawnOf, "rn-old");
 });
