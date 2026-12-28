@@ -64,7 +64,7 @@ async function squad({ parkGraceMs = 60_000, teamLog } = {}) {
     lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
     other: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   };
-  ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+  ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
   ids.worker2 = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.other } }); // spawned by another lead
   ids.uiWorker = mk({ team: "sq", lane: "ui", role: "worker", labels: { "vs.parent": ids.other } });
   ids.foreign = mk({ team: "other-squad", lane: "other-squad", role: "lead", labels: {} });
@@ -180,7 +180,7 @@ test("X1a: GET /verify-agent: a parked agent (> park grace idle) verifies with i
     assert.equal(runner.live.has(ids.worker), false, "parked: no longer live");
     const r = await s.call(s.as(ids.worker), "GET", "/verify-agent");
     assert.equal(r.status, 200, r.text);
-    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: null, digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
+    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: "Implement", digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
     const o = await s.call(s.as(ids.overlord), "GET", "/verify-agent");
     assert.equal(o.body.overlord, true, "a lead on the hub lane (lane id = team id) is the Overlord");
     assert.equal((await s.call(s.as(ids.lead), "GET", "/verify-agent")).body.overlord, false);
@@ -553,7 +553,7 @@ test("X1a: redactSecrets / LogStore.secrets: replaces every occurrence in nested
 
 test("X1a: agentMay / spawnMetaForAgent are pure rule tables", () => {
   const lead = { id: "rn-lead", role: "lead", lane: "art", team: "sq", overlord: false };
-  const worker = { id: "rn-w", role: "worker", lane: "art", team: "sq", overlord: false };
+  const worker = { id: "rn-w", role: "worker", profile: "Implement", lane: "art", team: "sq", overlord: false };
   const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
   const t = (id, meta) => ({ id, meta });
   const laneWorker = t("rn-x", { team: "sq", lane: "art", role: "worker", labels: {} });
@@ -1496,7 +1496,7 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
   const overlord = spawnMeta({ id: "rn-ov", role: "lead", overlord: true, team: "sq", lane: "vibesquad" }, { role: "lead", lane: "art", labels: { ...routing } });
   for (const k of ["vs.route-override", "vs.profile-auto", "vs.failover-from"]) assert.equal(overlord.labels[k], routing[k], k);
   assert.equal(overlord.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for Overlord");
-  const worker = spawnMeta({ id: "rn-w", role: "worker", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
+  const worker = spawnMeta({ id: "rn-w", role: "worker", profile: "Implement", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
   assert.equal(worker.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for worker");
   for (const k of Object.keys(routing)) assert.ok(protectedIn({ labels: { [k]: "x" } }), k);
   const s = await squad();

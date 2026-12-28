@@ -429,7 +429,7 @@ test("spawn_worker strips handoff labels; confirmTakeover refuses a non-lead, so
   try {
     buddy(w);
     lead(w);
-    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
+    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker", profile: "Implement" });
     await callTool(ctx, "spawn_worker", { title: "W", profile: "Implement - Sonnet", prompt: "x", labels: { "vs.handoff-from": "rn-lead1", "vs.handoff-trigger": "self", "handoff-successor": "rn-x", job: "j" } });
     const spawned = [...w.agents.values()].at(-1);
     for (const k of ["vs.handoff-from", "vs.handoff-trigger", "handoff-successor"]) assert.equal(spawned.labels[k], undefined, k);
@@ -446,7 +446,7 @@ test("Solid249 (source strip): spawn_worker, create_agent, runner spawn/meta, an
   try {
     buddy(w);
     lead(w);
-    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
+    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker", profile: "Implement" });
     const badLabels = {
       "vs.restarted-from": "rn-lead1",
       "vs.restarted-into": "rn-x",
@@ -467,7 +467,7 @@ test("Solid249 (source strip): spawn_worker, create_agent, runner spawn/meta, an
 
     // Runner direct spawnMetaForAgent strips restart labels; protectedMetaIn refuses meta patches.
     const meta = spawnMetaForAgent(
-      { id: "rn-w", team: "mx", lane: "feat", role: "worker" },
+      { id: "rn-w", team: "mx", lane: "feat", role: "worker", profile: "Implement" },
       { role: "worker", labels: badLabels },
     );
     for (const k of Object.keys(badLabels)) {
@@ -492,7 +492,7 @@ test("Solid249 (source strip): spawn_worker, create_agent, runner spawn/meta, an
       );
       return status;
     };
-    assert.equal(await invokeSpawn({ kind: "agent", id: "rn-w", token: "tok" }, { config: { labels: badLabels }, labels: badLabels, prompt: "x" }), 201);
+    assert.equal(await invokeSpawn({ kind: "agent", id: "rn-w", token: "tok", role: "worker", profile: "Implement" }, { config: { labels: badLabels }, labels: badLabels, prompt: "x" }), 201);
     for (const k of Object.keys(badLabels)) {
       if (k === "job") {
         assert.equal(seen[0].labels.job, "j");
@@ -528,7 +528,7 @@ test("R3 stakes param: sets labels.stakes, labels.stakes wins, unknown rejected,
   try {
     buddy(w);
     lead(w);
-    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
+    const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker", profile: "Implement" });
     const last = () => [...w.agents.values()].at(-1);
     await callTool(ctx, "spawn_worker", { title: "A", profile: "Implement - Sonnet", prompt: "x", stakes: "mechanical" });
     assert.equal(last().labels.stakes, "mechanical");

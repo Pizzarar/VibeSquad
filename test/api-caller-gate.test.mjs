@@ -23,6 +23,7 @@ const HOME = tmp("vs-gate-home-");
 const ROOT = tmp("vs-gate-root-");
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_PROFILES_PATH = path.join(HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: [{ name: "Implement", roleKey: "implement" }] }));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VS_AGENT_ID;
 delete process.env.PASEO_AGENT_ID;
@@ -83,7 +84,7 @@ const ids = {
   uiLead: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   othLead: mk({ team: "oth", lane: "oth-main", role: "lead", labels: {} }),
 };
-ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
 ids.digest = mk({ team: "sq", lane: "art", role: "worker", profile: "Pre-check - Flash", labels: { digestFor: ids.worker } });
 const runnerSrv = createRunnerServer(runner, { token: ADMIN, hash: "h" });
 // Same process as the spawned stand-in `vs` and sync fs: a loop stall past node's 5s keep-alive makes the server reap a socket the client pool

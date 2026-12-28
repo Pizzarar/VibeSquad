@@ -657,7 +657,7 @@ test("spawn admission refuses an authenticated sleeping agent targeting an awake
 test("runner resume observes Sleep for agents and permits explicit owner resumes", withEnv(async ({ repo, teamsFile }) => {
   writeJson(teamsFile, { teams: [{ id: "garden", folder: "Sleep" }, { id: "vibesquad" }] });
   const id = "rn-worker";
-  const activeCaller = { kind: "agent", id: "rn-lead", team: "vibesquad", token: "fixture" };
+  const activeCaller = { kind: "agent", role: "lead", id: "rn-lead", team: "vibesquad", token: "fixture" };
   const sleepingCaller = { ...activeCaller, team: "garden" };
   const resumes = [];
   const resume = (caller, team) => {

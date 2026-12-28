@@ -37,7 +37,7 @@ export function recordFromAgent(a, teams) {
 }
 
 /** A tools.mjs identity ({ agentId, team, lane, role }) as the roster record it declares. */
-export const recordOf = (identity) => ({ id: identity.agentId, status: "idle", labels: { team: identity.team ?? "", lane: identity.lane ?? "", role: identity.role ?? "" } });
+export const recordOf = (identity) => ({ id: identity.agentId, status: "idle", labels: { team: identity.team ?? "", lane: identity.lane ?? "", role: identity.role ?? "", profile: identity.profile ?? "" } });
 
 async function fromRoster(backend, id) {
   if (!backend) return null;

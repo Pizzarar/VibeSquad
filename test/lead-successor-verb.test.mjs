@@ -34,7 +34,7 @@ function setup({ callerRole, callerId, lane = "site-polish" }) {
   add("rn-lead", "lead");
   add("rn-lead-b", "lead", { labels: { lane: "other" } });
   // The worker must be within the seven-day handoff window even when its lead is older.
-  add("rn-worker", "worker", { status: "running", createdAt: new Date().toISOString(), labels: { "vs.parent": "rn-lead" } });
+  add("rn-worker", "worker", { status: "running", createdAt: new Date().toISOString(), labels: { profile: "Implement", "vs.parent": "rn-lead" } });
   if (!agents.has("rn-buddy")) add("rn-buddy", "brainstorm");
   add("rn-buddy-b", "brainstorm", { labels: { lane: "other" } });
   add("rn-hub-lead", "lead", { labels: { lane: "site-hub", ord: "1" } });
@@ -171,7 +171,7 @@ test("double call gives one successor (Buddy twice, and the old lead calling aga
     // former-lead; the fixture's roster-backed verify keeps the record, so the tool's own gate refuses). No second successor.
     const oldCtx = t.makeCtx({ identity: { agentId: "rn-lead", team: "site", lane: "site-polish", role: "lead" } });
     oldCtx.performHandoff = t.ctx.performHandoff;
-    await assert.rejects(callTool(oldCtx, "handoff_lead", {}), /caller role is "former-lead"/);
+    await assert.rejects(callTool(oldCtx, "handoff_lead", {}), /unrecognized callers/);
     assert.equal(t.calls.createAgent.length, 1);
   } finally { t.cleanup(); }
 });
@@ -259,7 +259,7 @@ test("dedupe returns the successor's real title (the Buddy asking again); the re
     assert.equal(c.title, t.agents.get(a.id).title);
     assert.ok(c.title);
     const oldCtx = t.makeCtx({ identity: { agentId: "rn-lead", team: "site", lane: "site-polish", role: "lead" } });
-    await assert.rejects(callTool(oldCtx, "handoff_lead", {}), /caller role is "former-lead"/);
+    await assert.rejects(callTool(oldCtx, "handoff_lead", {}), /unrecognized callers/);
     assert.equal(t.calls.createAgent.length, 1);
   } finally { t.cleanup(); }
 });
@@ -327,7 +327,7 @@ test("env spoof: a runner record with role=worker plus VS_ROLE=brainstorm is ref
     ].map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
     const seen = [];
     const makeContext = (opts) => { seen.push(opts.identity); return t.makeCtx(opts); };
-    await assert.rejects(commandAgentVerb("lead", { _: ["handoff"] }, makeContext, () => {}), /only a brainstorm \(Buddy\) or a lead may/);
+    await assert.rejects(commandAgentVerb("lead", { _: ["handoff"] }, makeContext, () => {}), /unrecognized callers/);
     assert.equal(seen[0].role, "worker");
     assert.equal(t.calls.createAgent.length, 0);
   } finally {

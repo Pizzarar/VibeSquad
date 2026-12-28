@@ -110,7 +110,7 @@ test("idea-2781: the Tier A HTTP 500 message reaches both spawn callers", async 
       env: { VIBESQUAD_PORT: "1" },
       fetchImpl: (_url, req) => handleRunnerApi({ url: "/__vibesquad/runner/spawn", method: req.method }, {}, {
         backend,
-        caller: { kind: "agent", ...caller },
+        caller: { kind: "agent", role: "lead", ...caller },
         readBody: async () => JSON.parse(req.body),
         sendJson: (_res, status, json) => Response.json(json, { status }),
       }),
@@ -515,7 +515,7 @@ test("idea-2539: MCP advertises the opt-out and forwards it through the server s
       env: { VIBESQUAD_PORT: "1" },
       fetchImpl: (_url, req) => handleRunnerApi({ url: "/__vibesquad/runner/spawn", method: req.method }, {}, {
         backend: serverBackend,
-        caller: { kind: "agent", id: req.headers["x-vs-agent-id"], token: req.headers["x-vs-agent-token"] },
+        caller: { kind: "agent", role: "lead", id: req.headers["x-vs-agent-id"], token: req.headers["x-vs-agent-token"] },
         readBody: async () => JSON.parse(req.body),
         sendJson: (_res, status, body) => Response.json(body, { status }),
       }),
