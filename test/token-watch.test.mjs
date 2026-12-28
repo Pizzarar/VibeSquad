@@ -1106,3 +1106,29 @@ for (const [name, fields] of Object.entries({
   }
   assert.deepEqual([runner.created.length, restartBuddy.mock.callCount(), runner.sent.length], [0, 0, 0]);
 });
+
+test("r9 token watcher retains a restricted turn edge even with a clean next snapshot", async t => {
+  const runner = makeRunner();
+  const coordinator = { evaluateLead: t.mock.fn(), recordAutoCompact: t.mock.fn() };
+  const watcher = startTokenWatcher({ runner, coordinator, isAsleep: () => false });
+  t.after(watcher.stop);
+  const agent = lead("rn-edge");
+  runner.emit({ kind: "turn_ended", agentId: agent.id, agent,
+    wakeVersion: 1, wakeOrigins: [{ id: "rn-review", readOnlySpawn: true }] });
+  await tick();
+  runner.emit({ kind: "timeline", type: "compacted", trigger: "auto", agentId: agent.id });
+  await tick();
+  assert.deepEqual([coordinator.evaluateLead.mock.callCount(), coordinator.recordAutoCompact.mock.callCount()], [0, 0]);
+});
+
+test("r9 token watcher refuses missing, mismatched and incomplete Buddy refreshes", async t => {
+  for (const fresh of [null, buddy("rn-other"), { ...buddy("rn-b"), wakeVersion: undefined }, { ...buddy("rn-b"), modeId: "plan" }]) {
+    const runner = makeRunner();
+    runner.fetchAgent = async () => ({ agent: fresh });
+    const restartBuddy = t.mock.fn();
+    const watcher = startTokenWatcher({ runner, restartBuddy, isAsleep: () => false });
+    t.after(watcher.stop);
+    await watcher.evaluate({ ...buddy("rn-b"), provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } });
+    assert.equal(restartBuddy.mock.callCount(), 0);
+  }
+});

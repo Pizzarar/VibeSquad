@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { restrictedSpawnMeta } from "./spawn-caller.mjs";
 import { mayWake, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
 // Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). Drives lead compact-first at 150k/250k
@@ -411,7 +412,7 @@ export function startTokenWatcher({
     const seen = live.get(id);
     const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
     if (!fresh || fresh.archivedAt || fresh.status === "closed") return;
-    return withExactWakeOrigins(snapshotWake(id, fresh), () =>
+    return withExactWakeOrigins(mergeWakeFields(snapshotWake(id, fresh), ev), () =>
       canAutomate(id, fresh) && recordCompact(id, ev, failed, fresh));
   }
 
@@ -555,7 +556,7 @@ export function startTokenWatcher({
       clearHardCapTimer(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
-      if (gone) reviveCappedPredecessor(gone, true);
+      if (gone && mayWake(ev)) reviveCappedPredecessor(gone, true);
     }
     if (ev.kind === "timeline" && ev.type === "compacting" && ev.agentId) {
       if (ev.active === true) {
@@ -584,8 +585,13 @@ export function startTokenWatcher({
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead
     // of its successor's row would read its stamp as orphaned and hand off a second time.
     if (source === "roster") for (const agent of agents) if (agent?.id) live.set(agent.id, agent);
-    for (const agent of agents) {
-      if (!agent?.id) continue;
+    for (const row of agents) {
+      if (!row?.id) continue;
+      // The fetch can already describe the next turn. Preserve the event
+      // stamp as well, including when a timer later reads the cached row.
+      const agent = ev.kind === "roster" ? row : {
+        ...row, ...mergeWakeFields(snapshotWake(ev.agentId ?? row.id, row), ev),
+      };
       live.set(agent.id, agent);
       if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);
