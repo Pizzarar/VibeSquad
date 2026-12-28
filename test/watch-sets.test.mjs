@@ -5398,7 +5398,8 @@ for (const state of ["missing", "incomplete", "clean", "missing owner"]) {
 }
 
 test("r9 nested watch refs cannot be treated as unstamped system work", async () => {
-  for (const src of [{ set: { items: [{ ref: "rn-missing" }] } }, { refs: [{ id: "rn-missing" }] }, { owner: "rn-missing" }]) {
+  for (const src of [{ set: { items: [{ ref: "rn-missing" }] } }, { refs: [{ id: "rn-missing" }] }, { owner: "rn-missing" },
+    { nested: { "rn-missing": true } }, { text: "received from rn-missing." }]) {
     assert.equal(await resolveWakeSources({ agent: "watch", ...src }, () => null), null);
   }
 });

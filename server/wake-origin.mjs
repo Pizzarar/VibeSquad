@@ -60,12 +60,13 @@ export function runnerWakeRefs(entry) {
   while (pending.length) {
     const value = pending.pop();
     if (typeof value === "string") {
-      const id = value.trim();
-      if (/^rn-[^\s]+$/.test(id)) ids.add(id);
-      else for (const match of id.matchAll(/\brn-[0-9a-f]{12}\b/g)) ids.add(match[0]);
+      for (const match of value.matchAll(/\brn-[a-zA-Z0-9_-]+/g)) ids.add(match[0]);
     } else if (value && typeof value === "object" && !seen.has(value)) {
       seen.add(value);
-      for (const child of Object.values(value)) pending.push(child);
+      for (const [key, child] of Object.entries(value)) {
+        if (key.includes("rn-")) pending.push(key);
+        pending.push(child);
+      }
     }
   }
   return [...ids];
