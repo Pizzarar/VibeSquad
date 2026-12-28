@@ -141,7 +141,7 @@ export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
 /** The runner-client request option for a backend call's opts: only when the caller was given explicitly (null = admin). */
 const pairedInputRevive = Symbol("verified paired Director input");
-const asCaller = (opts) => (opts && "caller" in opts ? { caller: opts.caller } : {});
+const asCaller = (opts) => ({ ...mergeWakeFields(opts), ...(opts && "caller" in opts ? { caller: opts.caller } : {}) });
 
 // Non-enumerable key on a created agent carrying per-await createAgent timing (ms, in order) so the caller's
 // `spawn-timing` metric can print createAgent sub-parts (docs/PLAN_WORKAROUND_FOLLOWUPS.md F1b). Object spread drops it.
@@ -2183,7 +2183,7 @@ export class RunnerBackend {
     // can implicitly resume a parked session even without serverPing.
     const scopedCaller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
     if (opts.serverPing || !scopedCaller) requireWake(opts);
-    const as = "caller" in opts ? { caller: opts.caller } : {};
+    const as = asCaller(opts);
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();

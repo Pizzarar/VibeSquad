@@ -17,7 +17,7 @@ export function wakeRecord(...sources) {
   return { wakeVersion: 1, wakeOrigins: [], ...mergeWakeFields(...sources) };
 }
 
-const lifecycle = new Set(["created", "input", "inputs-consumed", "status", "cancel", "archive", "exit", "turn_done", "bg-stopped", "unarchive"]);
+const lifecycle = new Set(["created", "input", "inputs-consumed", "status", "cancel", "archive", "exit", "turn_done", "bg-stopped", "unarchive", "resume-origin"]);
 
 // A queued ownTurn belongs to its delivery marker, never to the turn in
 // progress. The fold retains the previous completed turn for polling until

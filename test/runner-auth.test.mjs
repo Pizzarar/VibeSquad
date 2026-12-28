@@ -732,7 +732,9 @@ test("X1a: runner-client: VS_AGENT_TOKEN set → agent headers only (no bearer);
   await admin.request("GET", "/verify-agent", undefined, { caller: { id: "rn-them", token: "t2" } });
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-agent-id": "rn-them", "x-vs-agent-token": "t2" }, "the server forwards a verified agent's headers");
   await agent.request("POST", "/agents/rn-x/meta", { title: "t" }, { caller: null });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
+  const { "x-vs-wake": stamp, ...headers } = fetchImpl.calls.at(-1).headers;
+  assert.deepEqual(JSON.parse(Buffer.from(stamp, "base64url")), { wakeVersion: 1, wakeOrigins: [] });
+  assert.deepEqual(headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
   const pinned = new RunnerClient({ home, fetchImpl, env: { VS_AGENT_ID: "rn-env", VS_AGENT_TOKEN: "e" }, caller: null });
   await pinned.request("GET", "/health");
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}` }, "a client pinned to admin ignores the env identity");
@@ -1018,7 +1020,7 @@ test("idea-1214 #6: authHeadersFor viaServer = bearer + agent headers, refused (
   const fetchImpl = recordingFetch();
   const server = new RunnerClient({ home: clientHome(), fetchImpl, env: {} });
   await server.request("POST", "/agents", { provider: "claude" }, { caller: { id: "rn-a", token: "t", viaServer: true } });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
+  assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-wake": Buffer.from(JSON.stringify({ wakeVersion: 1, wakeOrigins: [] })).toString("base64url"), authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
 });
 
 /** A minimal VS server for the spawn route: resolves the agent caller from its headers (verifyAgent), then handleRunnerApi. */
@@ -1628,4 +1630,23 @@ test("archive and cancel origins merge and persist on cold status", async () => 
     runner.archive(ids.worker2, {}, agentWakeFields(null));
     for (const id of [ids.worker, ids.worker2]) assert.equal(mayWake(cold.status(id)), false);
   } finally { cold.shutdown(); await stop(); }
+});
+
+test("admin runner writes carry verified HTTP/MCP origin across transport", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const rc = new RunnerClient({ home, env: {} });
+    const origin = agentWakeFields({ id: s.ids.lead, role: "lead" });
+    await withWakeOrigins(origin, async () => {
+      await rc.request("POST", "/agents/" + s.ids.worker + "/cancel", {});
+      await rc.request("POST", "/agents/" + s.ids.worker2 + "/archive", {});
+      await rc.request("POST", "/agents/" + s.ids.uiWorker + "/input", { text: "ping" });
+    });
+    for (const id of [s.ids.worker, s.ids.worker2, s.ids.uiWorker]) {
+      assert.deepEqual(s.runner.status(id).wakeOrigins, JSON.parse(JSON.stringify(origin.wakeOrigins)));
+    }
+  } finally { await s.stop(); }
 });

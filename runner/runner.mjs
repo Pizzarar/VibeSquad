@@ -1343,7 +1343,7 @@ export class Runner {
     return res;
   }
 
-  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, serverPing, senderId }) {
+  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, serverPing, senderId, ...source }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
@@ -1387,13 +1387,13 @@ export class Runner {
         cwd = path.resolve(cwd);
         this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
         createdWrite = true;
-        this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+        this.store.append(id, 'created', { ...wakeRecord(source), provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
       });
     } catch (err) {
       throw createdWrite ? postCreateFailure(err) : err;
     }
     try {
-      return this._createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId });
+      return this._createAfterRecord(id, { ...wakeRecord(source), provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId });
     } catch (err) {
       throw postCreateFailure(err);
     }
@@ -1401,14 +1401,15 @@ export class Runner {
 
   // Solid867 M1: everything after the `created` record. A failure here answers 500 (postCreateFailure), never the 4xx a
   // pre-record refusal gets, so the VS server keeps the dispatch's waiver and slot reserved for the agent that may exist.
-  _createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId }) {
+  _createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId, ...source }) {
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
     const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
+    Object.assign(createProvenance, wakeRecord(source));
     if (serverPing === true) createProvenance.serverPing = true;
     if (prompt) this._appendInput(id, prompt, [], {}, createProvenance);
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
-      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
+      ...wakeRecord(source), id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
         const launchModel = cur.model ?? model;
@@ -2889,21 +2890,22 @@ export class Runner {
   // A queued job for it (recoverQueued's, a continue, a send) already brings it back: a second resume adds nothing.
   // A turn the previous runner cut continues (idea-126). Otherwise, for an adapter with lazyResume (claude, idea-122), there is
   // nothing to start: it is marked parked and the next send resumes the session.
-  resume(id) {
-    return this._withBudget(id, undefined, () => this._resumeAgent(id));
+  resume(id, origin = {}) {
+    return this._withBudget(id, undefined, () => this._resumeAgent(id, origin));
   }
 
-  _resumeAgent(id) {
+  _resumeAgent(id, origin = {}) {
     if (this.live.has(id) || this.queue.some((j) => j.id === id)) return true;
     // idea-3186 Race 2 (H3): refuse resume only for a lead caught mid-swap, not every retired lead.
     if (this._resolveRetiredLeadTarget(id).inSwap) return false;
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
     if (!spec) return false;
-    return this._wakeLocked(id, spec.cwd, () => this._resumeSpec(id, parked, spec)); // idea-3484b: never into a tree mid-sweep
+    return this._wakeLocked(id, spec.cwd, () => this._resumeSpec(id, parked, spec, origin)); // idea-3484b: never into a tree mid-sweep
   }
 
-  _resumeSpec(id, parked, spec) {
+  _resumeSpec(id, parked, spec, origin) {
+    if (origin?.wakeOrigins?.length) this.store.append(id, 'resume-origin', wakeRecord(origin));
     // idea-869: inputs owed to turns of their own that waited behind the turn the restart cut (_owedOwn), read before anything
     // below is logged. A fresh queued log is recoverQueued's/the next send's (_unstartedPlan carries all its inputs).
     const owed = this._unstartedPlan(id) ? null : this._owedOwn(id);
@@ -2934,7 +2936,7 @@ export class Runner {
   // handshake re-delivers the same text (a send coalesced into it included) instead of dropping it.
   _continueJob(id, spec, text, owner = false) {
     const job = {
-      id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, text, images: [],
+      ...wakeRecord(this._fold(id)?.wake), id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, text, images: [],
       run: () => { this._deliverJob(job); const e = this.live.get(id); if (e) e.continueJob = job; },
     };
     return job;
@@ -3086,7 +3088,7 @@ export class Runner {
   // leaving the native children orphaned. Only pids that probe saw under this agent are touched (never a remembered pid,
   // which Windows may have reused). The hold is dropped without the idea-112 wake (stopped on purpose, not finished) and
   // the agent goes through the normal after-turn park. Throws 404 (unknown), 409 (not live, mid-turn, no probe).
-  async stopBackground(id, { by = null } = {}) {
+  async stopBackground(id, { by = null, ...source } = {}) {
     const fail = (status, message) => Object.assign(new Error(message), { status });
     const entry = this.live.get(id);
     if (!entry) throw fail(this.store.exists(id) ? 409 : 404, this.store.exists(id) ? `agent ${id} is not live (no process tree)` : 'no such agent');
@@ -3106,7 +3108,7 @@ export class Runner {
     entry.heldWork = null; // no "your work finished" wake for work that was stopped
     entry.work = []; // just killed: not held (the after-turn park still probes fresh; a tree still dying re-holds, and the reality check drops it once dead)
     if (list.length) {
-      try { this.store.append(id, 'bg-stopped', { work: list, ...(by ? { by } : {}) }); } catch { /* log gone */ }
+      try { this.store.append(id, 'bg-stopped', { ...wakeRecord(source), work: list, ...(by ? { by } : {}) }); } catch { /* log gone */ }
       entry.bgStopNotice = bgStopNoticeText(list); // idea-230: if it stays live, its next send carries the notice (parked: folded from the log)
     }
     if (this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
@@ -3800,7 +3802,7 @@ export class Runner {
   }
 
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
-  unarchive(id) {
+  unarchive(id, origin = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     this._registerWorktreeRun(() => {
       const cwd = this._fold(id)?.created?.cwd;
@@ -3818,7 +3820,7 @@ export class Runner {
       const live = this.live.get(id);
       this._clearArchive(live);
       if (live && live.stopCause === 'archive' && !live.killSent) { live.stopCause = null; live.stopKilling = false; }
-      this.store.append(id, 'unarchive', {});
+      this.store.append(id, 'unarchive', wakeRecord(origin));
       if (wasAutoArchived) (this._revivedRetired ??= new Set()).add(id);
     });
   }
