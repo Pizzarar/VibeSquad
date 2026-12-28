@@ -981,6 +981,8 @@ test("r14 M1: ok compaction measured below restartTokens drops queued rechecks u
       subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
       listAgents: async () => [],
       fetchAgent: async () => {
+        // Authorize the initial compact separately from the scripted replay reads.
+        if (!releaseCompact) return { agent: { ...buddy } };
         refreshCalls += 1;
         if (inPostSettle) {
           if (refreshMode === "throw") throw new Error("refresh down");
@@ -1330,6 +1332,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     };
     if (!omitFetchAgent) {
       runner.fetchAgent = async () => {
+        if (!releaseCompact) return { agent: { ...buddy } }; // pre-compact authorization
         fetchCount += 1;
         const n = fetchCount;
         if (inPostSettle) {
@@ -1365,7 +1368,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
       emit(155_000);
       await tick(20);
       emit(255_000);
-      releaseCompact();
+      releaseCompact?.();
       if (concurrentEvalMode) {
         await Promise.race([firstFetchPromise, tick(50)]);
         emit(255_000);
@@ -1442,9 +1445,9 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     assert.deepEqual(c.afterSettle, [["manual", 150_000], ["restart", 255_000]]);
   });
 
-  await t.test("runner without fetchAgent: stops without restart", async () => {
+  await t.test("runner without fetchAgent: skips compaction and restart", async () => {
     const c = await runControlled({ omitFetchAgent: true });
-    assert.deepEqual(c.afterSettle, [["manual", 150_000]]);
+    assert.deepEqual(c.afterSettle, []);
     assert.equal(c.fetchCount, 0);
   });
 
@@ -1512,6 +1515,7 @@ test("r16: event only says look; runner read inside evaluation decides", async (
       subscribeEvents: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
       listAgents: async () => [],
       fetchAgent: async (id) => {
+        if (!calls.length && initialTokens < 250_000) return { agent: { ...buddy } }; // pre-compact authorization
         fetchCount += 1;
         return fetchImpl({ n: fetchCount, id, buddy: { ...buddy, labels: { ...buddy.labels } } });
       },
@@ -1785,6 +1789,7 @@ test("r17: restart stage reads runner last and re-checks wake eligibility", asyn
         return listAgentsImpl ? listAgentsImpl({ n: listCount, snap }) : [];
       },
       fetchAgent: async (id) => {
+        if (!calls.length && initialTokens < 250_000) return { agent: snap() }; // pre-compact authorization
         fetchCount += 1;
         return fetchImpl ? fetchImpl({ n: fetchCount, id, snap }) : { agent: snap() };
       },
