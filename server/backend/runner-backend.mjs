@@ -1050,6 +1050,9 @@ export function reduceTurn(t, e) {
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
     }
+    const inputOrigin = wakeFields(inTurn ? t.inputOrigin : null, e);
+    if (inputOrigin.wakeOrigins) t.inputOrigin = inputOrigin;
+    else delete t.inputOrigin;
     t.awaiting = true;
     return null;
   }
@@ -1072,7 +1075,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { delete t.inputOrigin; t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -1092,14 +1095,17 @@ export function reduceTurn(t, e) {
       t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
-      return wasRunning ? null : { kind: "turn_started" };
+      return wasRunning ? null : { kind: "turn_started", ...t.inputOrigin };
     }
     if (inTurn && t.status === "idle") {
       t.awaiting = false;
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
       if (outcome.kind === "failed") t.failedTurn = String(e.seq); // idea-3140 Q1: which failed turn the shown "error" is (errorTurnId)
-      return { kind: "turn_ended", turnId: String(e.seq), outcome, ...t.cancelOrigin };
+      const origin = wakeFields(t.inputOrigin, t.cancelOrigin);
+      delete t.inputOrigin;
+      delete t.cancelOrigin;
+      return { kind: "turn_ended", turnId: String(e.seq), outcome, ...origin };
     }
     return null;
   }
@@ -1113,7 +1119,10 @@ export function reduceTurn(t, e) {
     const stderrNote = typeof e.stderr === "string" && e.stderr.trim() ? `: stderr: ${formatStderrTail([e.stderr])}` : "";
     const error = { message: String(e.error ?? `agent exited (${exitReason}${stopNote})${stderrNote}`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
     t.failedTurn = String(e.seq);
-    return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error } };
+    const origin = wakeFields(t.inputOrigin, t.cancelOrigin);
+    delete t.inputOrigin;
+    delete t.cancelOrigin;
+    return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error }, ...origin };
   }
   return null;
 }
@@ -2156,7 +2165,8 @@ export class RunnerBackend {
   async sendAgentPrompt(id, text, opts = {}) {
     // Scoped live steers still go through runner agentMay. An admin send
     // can implicitly resume a parked session even without serverPing.
-    if (opts.serverPing || !(("caller" in opts ? opts.caller : this.selfAgentCaller()))) requireWake(opts);
+    const scopedCaller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
+    if (opts.serverPing || !scopedCaller) requireWake(opts);
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
@@ -3083,6 +3093,7 @@ export class RunnerBackend {
     this.invalidateRosterCache();
     if (e.type === "archive") {
       this.live.archived.add(id);
+      if (t0 && e.wakeOrigins) t0.cancelOrigin = wakeFields(e);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
       this.emitEvent({ kind: "archived", agentId: id, ...wakeFields(e) });
       this.emitEvent({ kind: "remove", agentId: id, ...wakeFields(e) });
@@ -3149,7 +3160,7 @@ export class RunnerBackend {
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
     // forwards non-quota exits to the automatic respawn hook.
     if (failedError?.quotaExhausted) {
-      this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
+      this.emitEvent({ ...wakeFields(lifecycle), kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
     }
     const spawnOutcome = spawnOutcomeOf(shown, lifecycle, Number.isFinite(e.ts) ? { at: e.ts } : undefined);
     if (spawnOutcome) void noteLaneSpawnOutcome(spawnOutcome, this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined); // idea-820
@@ -3165,9 +3176,9 @@ export class RunnerBackend {
       const modelUnavailable = e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(e.error ?? "");
       if (modelUnavailable && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${isSeatTranscript(agent) ? SEAT_CAP_DIAGNOSTIC : String(e.error ?? "").slice(0, 200)}`);
       if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || modelUnavailable || exitFault?.kind === "binary-missing") && !t?.cancelled) {
-        this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
+        this.emitEvent({ ...wakeFields(lifecycle), kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
       } else if (!lifecycle) {
-        this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
+        this.emitEvent({ ...wakeFields(lifecycle), kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);

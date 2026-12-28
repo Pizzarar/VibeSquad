@@ -682,3 +682,25 @@ test("idle kick checks persisted work origins before choosing a card, plan or un
     assert.deepEqual(s.sent, [{ id: "L", text: kickText("allowed") }]);
   }
 });
+
+test("idle work reload checks card and exact brief revision independently", async () => {
+  const { briefOriginPath } = await import("../server/brief-origin.mjs");
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const file = path.join(home, "docs", "brainstorm", "bug.md");
+  const text = "- Z1 open\n";
+  const stamp = briefOriginPath(file, text, home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(stamp), { recursive: true });
+  fs.writeFileSync(file, text);
+  fs.writeFileSync(stamp, JSON.stringify(agentWakeFields({ id: "buddy", role: "brainstorm", modeId: "ask" })));
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-1", title: "unknown", teamId: "vs", laneId: "bug", ...agentWakeFields(null) },
+    { id: "idea-2", title: "restricted", teamId: "vs", laneId: "bug", status: "accepted",
+      ...agentWakeFields({ id: "r", role: "worker", profile: "Review" }) },
+  ]));
+  const read = () => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home });
+  assert.deepEqual(await read(), []);
+  fs.writeFileSync(file, "- Z2 open\n");
+  assert.deepEqual(await read(), ["plan block Z2"]);
+});

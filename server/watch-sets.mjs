@@ -1344,6 +1344,7 @@ export function createWatchEngine({
       if (ev.kind === "turn_started" && ev.agentId) {
         const o = obsFor(String(ev.agentId));
         delete o.wakeOrigins;
+        Object.assign(o, wakeFields(ev));
         o.turnStartedAt = t;
         o.activeAt = t;
         o.attention = false;

@@ -463,7 +463,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (xsquad) {
           // Audit: every cross-Squad input lands in the sender's team log. Never fails the delivered send.
           const to = auditTarget.meta?.team ?? auditTarget.meta?.labels?.team;
-          try { teamLog({ team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
+          try { teamLog({ ...agentWakeFields(auditCaller), team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
         }
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }
@@ -606,10 +606,10 @@ export function hubLaneReader(vsHome, env = process.env) {
 // code: one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
-  return ({ team, lane, agent, type = 'metric', text, refs = [] }) => {
+  return ({ team, lane, agent, type = 'metric', text, refs = [], wakeOrigins }) => {
     const t = seg(team);
     const l = seg(lane || team);
-    const line = JSON.stringify({ ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
+    const line = JSON.stringify({ wakeOrigins, ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
     mkdirSync(path.join(vsHome, 'logs'), { recursive: true });
     appendFileSync(path.join(vsHome, 'logs', `${t}--${l}.jsonl`), line, 'utf8');
     mkdirSync(path.join(vsHome, 'teams', t), { recursive: true });

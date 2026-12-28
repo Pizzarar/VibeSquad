@@ -2200,6 +2200,7 @@ export function appendLog(
     ts: new Date().toISOString(),
     refs: [],
     ...entry,
+    ...wakeFields(entry),
     text: entry.text.slice(0, maxText),
   };
   fs.appendFileSync(file, JSON.stringify(full) + "\n", "utf8");
@@ -9749,6 +9750,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     async function flushWake(paseo: Paseo, leadId: string, recheck = false) {
+      if (!mayWake()) return;
       if (flushingLeads.has(leadId)) return;
       if (!pendingWake.get(leadId)?.length) return;
       flushingLeads.add(leadId);

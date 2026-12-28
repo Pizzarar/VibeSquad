@@ -120,6 +120,10 @@ test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403)
   const s = await squad();
   try {
     const { ids } = s;
+    const partial = await fetch(`http://127.0.0.1:${s.port}/health`, {
+      headers: { authorization: `Bearer ${ADMIN}`, "x-vs-agent-token": "unbound" },
+    });
+    assert.equal(partial.status, 403);
     const startsBefore = s.fake.starts.length; // setup starts one child per agent
     const routes = [
       ["GET", "/health"], ["GET", "/verify-agent"], ["POST", "/shutdown", {}], ["GET", "/events"], ["GET", "/agents"], ["POST", "/agents", { provider: "claude", cwd: process.cwd() }],
@@ -636,6 +640,7 @@ test("xsquad: runner HTTP: Overlord input to another Squad's Overlord/lead is 20
     assert.deepEqual(logged.map((e) => [e.team, e.type, e.agent]), [["sq", "decision", ids.overlord], ["sq", "decision", ids.overlord], ["other-squad", "decision", ids.foreign]]);
     assert.equal(logged[0].text, `xsquad input ${ids.overlord} (sq) -> ${ids.foreign} (other-squad)`);
     assert.equal(logged[0].lane, "sq");
+    assert.equal(logged[0].wakeOrigins[0].id, ids.overlord);
     assert.deepEqual(logged[0].refs, [ids.overlord, ids.foreign]);
     for (const to of [fWorker, fBuddy, fFormer, fArchived]) assert.equal((await input(ids.overlord, to)).status, 403, `Overlord -> ${to}`);
     assert.equal((await input(ids.lead, ids.foreign)).status, 403, "a plain lead -> other Squad's Overlord");

@@ -717,7 +717,7 @@ function bindAgentTeam(caller, bodyTeam, what) {
 function logLane(caller, requested, type) {
   if (!caller) return requested;
   if (verifiedReadOnlySpawnCaller(caller)) {
-    // Only verified digest completions may wake a lead. Their refs and lane are server-bound.
+    // A verified digest may record completion. Its restricted stamp prevents an admin wake.
     if (type !== "metric" && type !== "handoff" && !(caller.digest && caller.digestFor && type === "done")) {
       throw forbidden(READ_ONLY_SPAWN_ERROR);
     }
@@ -4879,6 +4879,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return sendJson(res, 401, { error: "unpaired device" });
     }
     // Agent headers need the runner (one GET /verify-agent per request); everything else resolves synchronously as before.
+    if (isApi && req.headers?.["x-vs-agent-token"] != null && !hasAgentHeaders(req)) {
+      return sendJson(res, 403, { error: "agent token requires an agent id" });
+    }
     if (isApi && hasAgentHeaders(req)) {
       return callerFromRequest(req, { verifyAgent }).then(
         (caller) => withWakeOrigins(agentWakeFields(caller), () => gated(req, res, next, path, isApi, caller)),

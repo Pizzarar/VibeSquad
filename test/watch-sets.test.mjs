@@ -5288,7 +5288,7 @@ test("watch delivery checks the original registration, archive, cancel and repor
   const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
   const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
   const origin = agentWakeFields({ id: "restricted", role: "lead", modeId: "plan" });
-  for (const source of ["registration", "archive", "cancel", "report", "internal"]) {
+  for (const source of ["registration", "archive", "cancel", "report", "input", "internal"]) {
     const sb = sandbox();
     try {
       withWakeOrigins(source === "registration" ? origin : {}, () =>
@@ -5299,6 +5299,11 @@ test("watch delivery checks the original registration, archive, cancel and repor
         const turn = { status: "running" };
         reduceTurn(turn, { type: "cancel", ...origin });
         engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "status", status: "idle", seq: 3 }) });
+      } else if (source === "input") {
+        const turn = { status: "idle" };
+        reduceTurn(turn, { type: "input", ...origin });
+        engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "status", status: "running" }) });
+        engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "exit", code: 1, seq: 4 }) });
       } else if (source === "report") {
         engine.onLogEntry("vs", { ...doneEntry("w-1", T0 + 1), ...origin });
       } else engine.onRunnerEvent({ kind: "remove", agentId: "w-1", ...(source === "archive" ? origin : {}) });
