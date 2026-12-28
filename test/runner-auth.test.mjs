@@ -1535,3 +1535,17 @@ test("retired lead redirects check the final wake for agent and guarded input", 
   }
   assert.deepEqual(delivered, Array(8).fill(ids.lead));
 });
+
+test("only admin can change mode and creation restrictions survive a config update", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", permissionMode: "plan",
+  } });
+  const config = who => s.call(who, "POST", "/agents/" + id + "/config", { modeId: "auto" });
+  assert.equal((await config(s.as(id))).status, 403);
+  assert.equal((await config(s.as(s.ids.lead))).status, 403);
+  assert.equal((await config("admin")).status, 202);
+  assert.equal(s.runner.status(id).meta.permissionMode, "auto");
+  assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+});

@@ -1460,6 +1460,7 @@ export class Runner {
     try { s = this.status(id); } catch { return null; }
     if (!s || s.status === 'exited' || s.exit || s.archivedAt) return null;
     const meta = s.meta ?? {};
+    const createdMeta = this.folds?.get(id)?.created?.meta; // status() populated the fold before any config overlays.
     if (isRetiredMeta(meta)) return null;
     const { role, lane, team, profile, labels } = identityOf(meta);
     const orphan = String(labels.orphan ?? '').trim().toLowerCase();
@@ -1471,7 +1472,7 @@ export class Runner {
     return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule,
       ...(ART_PAINTERS.has(profile) ? { duetJob: labels.job } : {}),
       ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
-      ...(restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}) };
+      ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}) };
   }
 
   // A lead that still counts for the lane: created, not exited, not archived, not retired, role lead, same team + lane.

@@ -517,6 +517,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (parts[2] === 'config' && req.method === 'POST') {
         const b = await readBody(req);
         if (!scoped(res, caller, 'config', id)) return;
+        if (isAgent && b?.modeId !== undefined) return forbid(res, 'only the owner may change mode');
         // The effective model is also the branch writer's provenance.
         if (isAgent && caller.role === 'worker' && b?.model !== undefined) {
           return forbid(res, 'a worker may not rewrite the recorded model');
