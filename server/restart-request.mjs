@@ -689,7 +689,8 @@ export function autoDrainVerdicts(leads, held, agents, teams = loadTeamsRegistry
   return out;
 }
 
-export const RUNNING = new Set(["running", "initializing", "starting", "working", "queued"]); // idea-786: also the runner supervisor's busy gate
+import { RUNNING } from "./running-states.mjs";
+export { RUNNING };
 /**
  * B11a: `leads` minus the leads of asleep Squads whose lane has nothing running (no running agent, no runner-held work), so
  * a sleeping Squad gets no drain ask (it counts as drained / gone) and is not woken to lift a hold. An asleep lane that still
@@ -1254,11 +1255,14 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   }
 
   if (req.state === "firing") {
-    if (req.launch && req.launch.ok === false) {
-      return finish({ state: "aborted", reason: `vs restart did not launch: ${req.launch.error}` });
+    const r = matchingResult(results, req, now);
+    // idea-3893: a refused launch (e.g. coord-load-failed) left its full message in the saved result; the CLI tail is cut to 300 chars.
+    // Only this request's own result (requestId) may stand in for the launch error, never an unrelated manual run.
+    if (req.launch && req.launch.ok === false && !(r && r.requestId === req.id && !r.ok && r.errors?.length)) {
+      // Solid971 M2: a guard refusal keeps its full message (launch.refusal) even when its result file was never saved.
+      return finish({ state: "aborted", reason: req.launch.refusal ? cleanHead(`the restart failed: ${req.launch.refusal}`, ABORT_REASON_MAX) : `vs restart did not launch: ${req.launch.error}` });
     }
     const fired = Date.parse(req.firedAt ?? "") || now;
-    const r = matchingResult(results, req, now);
     if (r?.ok) {
       if (!resultCoversRequest(r, req)) {
         const want = effectiveRequestMode(req);
@@ -1283,7 +1287,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         state: "aborted",
         result: { file: r.file ?? null, ok: false, ...(r.controlAbort ? { controlAbort: true } : {}), finishedAt: r.finishedAt ?? null },
         reason: r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
-          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), 300)}`,
+          : r.deferred ? deferredAbortReason(r) : `the restart failed: ${cleanHead(redactHostPathTokens(r.errors?.[0] ?? "no error recorded"), req.launch?.ok === true ? 300 : ABORT_REASON_MAX - 40)}`,
       });
     }
     if (progress && progress.alive === false) {
@@ -1887,6 +1891,12 @@ const RESTART_PENDING_RE = /^vs restart: still pending:/m;
  * one restart drain's asks and logs. Same contract: { ok, out } on exit 0, else { ok:false, error } (last 300 chars of
  * stdout+stderr, or the exit/failure reason); killed at timeoutMs; never rejects. `exec` is a test seam.
  */
+/** idea-3893 (Solid971 M2): the first `vs restart: refused: ...` line of a `vs restart` run's output, whole (null when none). */
+export function restartRefusalLine(text) {
+  const m = /(?:^|\n)[^\n]*?(vs restart: refused:[^\n]*)/.exec(String(text ?? ""));
+  return m ? m[1].trim() : null;
+}
+
 export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec = execOffLoop } = {}) {
   const e = { ...env };
   for (const k of AGENT_ENV_KEYS) delete e[k];
@@ -1896,7 +1906,10 @@ export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec =
       const text = `${r?.out ?? ""}${r?.err ?? ""}`.trim().slice(-300);
       if (r?.code === RESTART_PENDING_EXIT_CODE) return { ok: false, pending: true, code: RESTART_PENDING_EXIT_CODE, out: text, error: text || "restart still pending" };
       if (r?.ok) return { ok: true, out: text };
-      return { ok: false, error: text || (typeof r?.code === "number" ? `exit ${r.code}` : String(r?.msg || "failed").slice(0, 300)) };
+      // idea-3893 (Solid971 M2): the 300-char tail can drop the head of a guard refusal (the coordinator error and the file to
+      // repair), and the result file may not have been saved. Keep the full `vs restart: refused:` line on its own.
+      const refusal = restartRefusalLine(`${r?.out ?? ""}\n${r?.err ?? ""}`);
+      return { ok: false, error: text || (typeof r?.code === "number" ? `exit ${r.code}` : String(r?.msg || "failed").slice(0, 300)), ...(refusal ? { refusal } : {}) };
     })
     .catch((err) => ({ ok: false, error: String(err?.message ?? err).slice(0, 300) }));
 }
@@ -2841,7 +2854,7 @@ export function createRestartRequestLoop({
           if (isPending) {
             doc.current.launch = { pending: true, at: iso(now()), out: clean(r?.out ?? r?.error ?? "", 300) };
           } else {
-            doc.current.launch = { ok: Boolean(r?.ok), at: iso(now()), ...(r?.ok ? { out: clean(r.out, 300) } : { error: clean(r?.error ?? "unknown", 300) }) };
+            doc.current.launch = { ok: Boolean(r?.ok), at: iso(now()), ...(r?.ok ? { out: clean(r.out, 300) } : { error: clean(r?.error ?? "unknown", 300), ...(r?.refusal ? { refusal: cleanHead(redactHostPathTokens(r.refusal), ABORT_REASON_MAX - 40) } : {}) }) };
           }
         });
         log(`restart-request ${req.id}: vs restart ${isPending ? "launch pending (waiting for helper result)" : r?.ok ? "launched" : `failed: ${r?.error}`}`);

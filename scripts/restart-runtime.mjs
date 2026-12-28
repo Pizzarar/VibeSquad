@@ -35,7 +35,7 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -734,7 +734,7 @@ const loadCoord = () => import('../server/restart-coord.mjs');
 const loadLock = () => import('../runner/lock.mjs');
 const loadClosure = () => import('../server/runner-closure.mjs');
 const loadFileLock = () => import('../server/file-lock.mjs');
-const defaultDeps = { coord: loadCoord, lock: loadLock, runnerRestartNeeded: null, withSyncLock: null, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, procEnv: readProcEnv, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
+const defaultDeps = { coord: loadCoord, coordFallback: loadCoord, lock: loadLock, runnerRestartNeeded: null, withSyncLock: null, runVs: (args, env = process.env) => runVs(args, env), regQuery: regQueryPath, exists: existsSync, which: whereGit, sleep, now: () => Date.now(), pidAlive, procInfo, procEnv: readProcEnv, listenerPid, termGracefully, killHard, spawnDetached, httpCall, serverStopMode: IS_WIN ? 'tree-kill' : 'graceful', platform: process.platform, systemd: null };
 
 // ---- detection -----------------------------------------------------------------------------------------------------
 function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
@@ -755,9 +755,7 @@ const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
 /** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
 export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS } = {}) {
-  let coord = null;
-  try { coord = await d.coord(); } catch { coord = null; }
-  const detectFn = coord?.detectRunnerState ?? (await loadCoord()).detectRunnerState;
+  const detectFn = (await resolveCoord(d, ['detectRunnerState'])).detectRunnerState.detectRunnerState;
   let bootMaxMs;
   try {
     const lockLib = await d.lock();
@@ -770,6 +768,56 @@ export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEA
     now: d.now(),
     ...(bootMaxMs !== undefined ? { bootMaxMs } : {}),
   });
+}
+
+const COORD_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'restart-coord.mjs');
+/** idea-3893: the refusal when server/restart-coord.mjs does not load (the drain guard cannot run without it). */
+export function coordLoadRefusal(e) {
+  const err = String(e?.message ?? e ?? 'unknown error').split(/\r?\n/)[0].slice(0, 200);
+  return `vs restart: refused: restart-coord failed to load (${err}); the drain guard cannot run, so nothing was stopped. ` +
+    `Repair ${COORD_FILE} (check it with node --check, or re-sync the runtime by running npm run sync-runtime from the VibeSquad source checkout), then rerun vs restart; no timer retries. ` +
+    `--kill-background is owner-only (the owner's per-run OK) and does not repair this; agents must not use it.`;
+}
+
+/**
+ * idea-3893: the one place that picks restart-coord exports. For each name, the module that provides it: d.coord if its
+ * export is callable, else d.coordFallback (loaded only when needed). checkCoord, detectRunner and the drain guard all go
+ * through here, so they always use the same callable. Throws the first load error, or `no <name> export`.
+ */
+export async function resolveCoord(d, names) {
+  const mods = [];
+  let loadErr = null;
+  const pick = (name) => mods.find((m) => typeof m?.[name] === 'function') ?? null;
+  for (const load of [d.coord, d.coordFallback ?? loadCoord]) {
+    if (mods.length && names.every(pick)) break;
+    if (typeof load !== 'function') continue;
+    try { const m = await load(); if (m) mods.push(m); } catch (e) { loadErr ??= e; }
+  }
+  if (!mods.length) throw loadErr ?? new Error('restart-coord did not load');
+  const out = {};
+  for (const name of names) {
+    out[name] = pick(name);
+    if (!out[name]) throw loadErr ?? new Error(`no ${name} export`);
+  }
+  return out;
+}
+
+/**
+ * idea-3893 (Solid973 M1): only a full restart without --kill-background runs drainGuard. --server-only never drains and
+ * never falls back to a full restart (it refuses instead), so it needs only detectRunnerState; the full branch still
+ * resolves drainGuard itself before draining and refuses when it is missing.
+ */
+export function needsDrainGuard(opts) {
+  return !opts?.killBackground && !opts?.serverOnly;
+}
+
+/**
+ * idea-3893: load restart-coord (via resolveCoord) and check the exports this run needs, before detection, so a syntax
+ * error or a missing export (detectRunnerState always; drainGuard for a full restart without --kill-background, see needsDrainGuard) goes through the coord-load
+ * refusal in both --dry-run and normal mode. Throws the load error, or `no <name> export`; returns nothing.
+ */
+export async function checkCoord(d, { needDrainGuard = true } = {}) {
+  await resolveCoord(d, ['detectRunnerState', ...(needDrainGuard ? ['drainGuard'] : [])]);
 }
 
 // idea-344 (2be31012 restart): with loop lag at lagMax 1981ms a single 3s /health window missed a live runner, which was
@@ -1173,6 +1221,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   };
 
   if (opts.dryRun) {
+    // idea-3893: a restart-coord that does not load (or lacks an export) refuses here, as the normal run does.
+    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) {
+      const msg = coordLoadRefusal(e);
+      step('refused: restart-coord failed to load', { error: String(e?.message ?? e) });
+      result.errors.push(msg);
+      log(msg);
+      return result;
+    }
     const det = await detect(opts, d, env);
     let agents = [];
     if (det.runner.health) { try { agents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body); } catch { /* listed below as unknown */ } }
@@ -1340,7 +1396,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const writeResult = (logPath = false) => {
     result.finishedAt = new Date(d.now()).toISOString();
     try {
-      (d.writeFileSync ?? writeFileSync)(resultFile, JSON.stringify(result, null, 2));
+      // idea-3893: temp + rename in the same dir, so a reader never sees half a file (first write or the final rewrite).
+      // Solid971 L1: a random name created exclusively (wx), so a planted file or symlink in a shared --out-dir is never followed;
+      // a path that already existed (EEXIST) is never ours, so it is left alone on error.
+      const tmpFile = `${resultFile}.${randomBytes(6).toString('hex')}.tmp`;
+      try {
+        (d.writeFileSync ?? writeFileSync)(tmpFile, JSON.stringify(result, null, 2), { flag: 'wx', encoding: 'utf8' });
+        renameSync(tmpFile, resultFile);
+      } catch (e) { if (e?.code !== 'EEXIST') { try { rmSync(tmpFile, { force: true }); } catch { /* best effort */ } } throw e; }
       result.resultFile = resultFile;
       if (logPath) log(`result: ${resultFile}`);
       return true;
@@ -1349,8 +1412,21 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       return false;
     }
   };
+  const refuseCoord = (e) => {
+    const msg = coordLoadRefusal(e);
+    step('refused: restart-coord failed to load', { error: String(e?.message ?? e) });
+    result.errors.push(msg);
+    // idea-3893: save before the ack so a request loop reading on the ack finds the full message; finally rewrites the same file.
+    result.ok = false;
+    const saved = writeResult(false) && existsSync(resultFile); // never point the ack at a file that is not there
+    emitGuardOutcome({ ok: false, reason: 'coord-load-failed', message: msg, ...(saved ? { resultFile } : {}) });
+    throw new Error('abort');
+  };
   try {
     progress('starting');
+    // idea-3893: detection and the drain guard need restart-coord; one that does not load (or lacks detectRunnerState /
+    // drainGuard) refuses here, before anything is touched, so detection never fails with "detectFn is not a function".
+    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) { refuseCoord(e); }
     // Detection happens under the lock: a concurrent run can no longer change what we read.
     det = await detect(opts, d, env);
     result.oldHash = det.runner.health?.hash ?? null;
@@ -1848,10 +1924,9 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     // heldAgents) or logged `restart-feedback: drained restart`. --kill-background (owner-only) overrides.
     if (!opts.killBackground) {
       let guardCoord = null;
-      try { guardCoord = await d.coord(); } catch { guardCoord = null; }
-      if (!guardCoord?.drainGuard) {
-        try { guardCoord = await loadCoord(); } catch { guardCoord = null; }
-      }
+      // idea-3893: never skip the guard silently; a restart-coord that does not load refuses with what broke and what to fix.
+      // The same module selection as checkCoord/detectRunner (resolveCoord).
+      try { guardCoord = (await resolveCoord(d, ['drainGuard'])).drainGuard; } catch (e) { guardCoord = null; refuseCoord(e); }
       if (guardCoord?.drainGuard) {
         const h = det.runner.health;
         // Fail closed (minimal r3 M3): missing or inconsistent heldAgents is NEVER treated as empty.
@@ -2493,6 +2568,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const log = (line) => { console.log(line); if (opts.log) { try { appendFileSync(opts.log, line + '\n'); } catch { /* console only */ } } };
   // forge-host R: only this entry wires the real systemctl (tests and importers never reach it); never on win32.
   const r = await restartRuntime(opts, IS_WIN ? {} : { systemd: realSystemd(process.env) }, process.env, log);
-  if (r.dryRun) console.log(JSON.stringify(r.plan, null, 2));
+  if (r.dryRun && r.plan) console.log(JSON.stringify(r.plan, null, 2));
   process.exit(r.ok ? 0 : r.alreadyRunning ? 3 : r.deferred ? 4 : 1);
 }

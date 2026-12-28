@@ -4688,7 +4688,11 @@ function ownerHubLane(teams) {
 export async function commandRestartRequest(flags, { identity = null, teams = TEAM_DEFS, env = process.env, hasOwnerProof, verify, now = Date.now, alive, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), ackMs = 15_000 } = {}) {
   const sub = String(flags._[0] ?? "");
   const vsHome = env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
-  const rr = await import("../server/restart-request.mjs");
+  // idea-3893: a broken restart-coord.mjs refuses with the repair steps (as vs restart does), not a raw SyntaxError.
+  // A missing named export fails restart-request.mjs but not a namespace import of restart-coord.mjs; its message names the file.
+  const rr = await import("../server/restart-request.mjs").catch((e) => (/restart-coord\.mjs/.test(String(e?.message ?? "")) ? Promise.reject(e) : import("../server/restart-coord.mjs")).then(() => { throw e; },
+    async (ce) => { process.stderr.write(`${(await import("../scripts/restart-runtime.mjs")).coordLoadRefusal(ce)}\n`); return null; }));
+  if (!rr) return 1;
   if (sub === "status") {
     if (flags._.length > 1) throw new Error("usage: vs restart status [--json]");
     const cur = rr.readRestartRequest(vsHome);
@@ -4757,6 +4761,17 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   }
   if (flags._.length !== 2) throw new Error('usage: vs restart request <tip> [--deadline <min>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full]');
   if (flags.reason !== undefined && !String(flags.reason).trim()) throw new Error("vs restart request: --reason needs text");
+  // idea-3893 (Solid971 M1): restart-request.mjs loading is not enough (it does not import drainGuard). Check the exports the
+  // fired restart needs (checkCoord: detectRunnerState + drainGuard, callable) before any request is saved. drainGuard stays
+  // required here even though a --server-only run skips it (Solid973 M1): the request loop picks server-only or full at fire
+  // time, so a request saved now may still become a full restart that drains.
+  {
+    const rt = await import("../scripts/restart-runtime.mjs");
+    try { await rt.checkCoord({ coord: () => import("../server/restart-coord.mjs") }); } catch (e) {
+      process.stderr.write(`${rt.coordLoadRefusal(e)}\n`);
+      return 1;
+    }
+  }
   const where = caller?.owner === false && caller.team ? { team: caller.team, lane: caller.lane } : ownerHubLane(teams);
   const deadlineMin = flags.deadline === undefined ? rr.DEFAULT_DEADLINE_MIN : /^\d+$/.test(String(flags.deadline)) ? Number(flags.deadline) : NaN;
   if (flags.window && env.VS_RESTART_WINDOWS && !rr.parseRestartWindows(env.VS_RESTART_WINDOWS)) process.stderr.write(`vs restart request: warning: VS_RESTART_WINDOWS=${JSON.stringify(String(env.VS_RESTART_WINDOWS).slice(0, 80))} is not a comma list of HH:MM UTC times; using the default windows ${rr.DEFAULT_WINDOWS_UTC.join(", ")}Z\n`);
