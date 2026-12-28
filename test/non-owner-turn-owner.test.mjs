@@ -607,7 +607,7 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     });
     try {
       await tw.evaluate({
-        id: buddyId,
+        wakeVersion: 1, wakeOrigins: [], id: buddyId,
         provider: "claude",
         status: "idle",
         cwd,

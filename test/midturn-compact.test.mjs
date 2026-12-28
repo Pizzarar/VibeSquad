@@ -230,7 +230,7 @@ test("EFI reproduction: Claude lead gets --autocompact, parses real recorded fra
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-efi-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-efi-lead",
     provider: "claude",
     model: "claude-opus-5-6",
     title: "★ EFI1",
@@ -336,7 +336,7 @@ test("mid-turn auto-compaction failure treats any non-'success' compact_result a
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-fail-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-fail-lead",
     provider: "claude",
     title: "★ EFI2",
     cwd: root,
@@ -362,7 +362,7 @@ test("hung compaction past 300k is bounded by hardCapCompactWaitMs and falls thr
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 120 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-hung-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-hung-lead",
     provider: "claude",
     title: "★ EFI3",
     cwd: "/x",
@@ -388,7 +388,7 @@ test("still-over mid-turn compaction past 300k logs still-over and hands off", a
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-over-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-over-lead",
     provider: "claude",
     title: "★ EFI4",
     cwd: "/x",
@@ -416,7 +416,7 @@ test("provider that cannot compact (codex) still hands off immediately at 300k",
   const { r, w } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-codex-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-codex-lead",
     provider: "codex",
     model: "gpt-6.2-sol",
     title: "★ EFI5",
@@ -436,7 +436,7 @@ test("errored lead at 300k does not wait on compaction and hands off immediately
   const { r, w } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-err-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-err-lead",
     provider: "claude",
     title: "★ EFI6",
     cwd: "/x",
@@ -457,7 +457,7 @@ test("hysteresis holds after mid-turn auto-compact landing inside the hysteresis
   const { r, w } = setupWatcher();
   t.after(() => w.stop());
   const lead = {
-    id: "rn-hyst-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-hyst-lead",
     provider: "claude",
     title: "★ EFI7",
     cwd: "/x",
@@ -481,7 +481,7 @@ test("M2: missing post_tokens records outcome=unknown (not ok) and preserves sof
   const { r, w, readLog } = setupWatcher();
   t.after(() => w.stop());
   const lead = {
-    id: "rn-nopost-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-nopost-lead",
     provider: "claude",
     title: "★ EFI8",
     cwd: "/x",
@@ -505,7 +505,7 @@ test("M2: missing post_tokens records outcome=unknown (not ok) and preserves sof
 
   // Buddy missing post_tokens also records outcome=unknown and preserves vs.token-warned
   const buddy = {
-    id: "rn-nopost-buddy",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-nopost-buddy",
     provider: "claude",
     title: "Buddy",
     cwd: "/x",
@@ -524,7 +524,7 @@ test("L2: replayed manual /compact event after reconnect + timeout is not double
   const { r, w, readLog } = setupWatcher();
   t.after(() => w.stop());
   const lead = {
-    id: "rn-replay-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-replay-lead",
     provider: "claude",
     title: "★ EFI9",
     cwd: "/x",
@@ -553,7 +553,7 @@ test("removing a lead clears hardCapWaitSince and recordedAutoCompactSeq", async
   const { r, w } = setupWatcher({ hardCapCompactWaitMs: 500 });
   t.after(() => w.stop());
   const lead = {
-    id: "rn-rm-lead",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-rm-lead",
     provider: "claude",
     title: "★ EFI10",
     cwd: "/x",

@@ -86,9 +86,9 @@ function makeEnv(teamsExtra = {}) {
   return { rootDir, home };
 }
 
-const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", createdAt: "2026-11-11T00:00:00Z", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
-const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
-const worker = (id, labels = {}, extra = {}) => ({ id, title: `W-${id}`, status: "running", labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead", ...labels }, ...extra });
+const lead = (id) => ({ wakeVersion: 1, wakeOrigins: [], id, title: "★ L1", status: "idle", cwd: "/x", createdAt: "2026-11-11T00:00:00Z", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
+const buddy = (id) => ({ wakeVersion: 1, wakeOrigins: [], id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
+const worker = (id, labels = {}, extra = {}) => ({ wakeVersion: 1, wakeOrigins: [], id, title: `W-${id}`, status: "running", labels: { role: "worker", team: "t", lane: "l", "vs.parent": "rn-lead", ...labels }, ...extra });
 const idleOver = (id, tokens, extra = {}) => worker(id, {}, { status: "idle", lastUsage: { contextWindowUsedTokens: tokens }, ...extra });
 const metrics = (home) => {
   const f = join(home, "teams", "t", "log.jsonl");

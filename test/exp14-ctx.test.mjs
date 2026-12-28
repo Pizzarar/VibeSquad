@@ -20,7 +20,7 @@ const mk = (p) => { const d = mkdtempSync(join(tmpdir(), p)); tmpDirs.push(d); r
 test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
 
 const BASE = { wipTokens: WORKER_WIP_DEFAULT, softTokens: WORKER_SOFT_DEFAULT, hardTokens: WORKER_HARD_DEFAULT };
-const w = (id, labels = {}, extra = {}) => ({ id, title: `W-${id}`, status: "running", model: "claude-sonnet-5-5", labels: { role: "worker", team: "mx", lane: "feat", ...labels }, ...extra });
+const w = (id, labels = {}, extra = {}) => ({ wakeVersion: 1, wakeOrigins: [], id, title: `W-${id}`, status: "running", model: "claude-sonnet-5-5", labels: { role: "worker", team: "mx", lane: "feat", ...labels }, ...extra });
 
 // ---- pure helpers -----------------------------------------------------------------------------------------------------
 

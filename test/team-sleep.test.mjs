@@ -297,7 +297,7 @@ test("token watch: an asleep Squad's lead gets no nudge or handoff", async () =>
   };
   let asleep = true;
   const w = startTokenWatcher({ runner, coordinator: { evaluateLead: async () => { sent.push({ id: "coord" }); } }, isAsleep: () => asleep });
-  const lead = { id: "rn-lead", status: "idle", labels: { role: "lead", team: "t", lane: "l" }, lastUsage: { contextWindowUsedTokens: 999_999 } };
+  const lead = { wakeVersion: 1, wakeOrigins: [], id: "rn-lead", status: "idle", labels: { role: "lead", team: "t", lane: "l" }, lastUsage: { contextWindowUsedTokens: 999_999 } };
   assert.deepEqual(await w.evaluate(lead), { role: "skip", asleep: true });
   assert.equal(sent.length + created.length, 0);
   asleep = false;
