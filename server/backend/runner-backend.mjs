@@ -89,7 +89,6 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("runner request timed out")), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
 };
 
-const holderSnapshot = Symbol("holderSnapshot");
 function successorLabel(id, labels) {
   const next = String(labels?.respawnedAs ?? "").trim();
   return next === id ? "" : next;
@@ -2298,7 +2297,7 @@ export class RunnerBackend {
           throw err;
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
-        await this.unarchiveAgent(id, { caller: null, [holderSnapshot]: { fresh, all } });
+        await this.unarchiveAgent(id, { caller: null });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
       });
@@ -2488,7 +2487,6 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
   async unarchiveAgent(id, opts = {}) {
-    let snapshot = opts.caller === null ? opts[holderSnapshot] : null;
     await retryWorktreeCleanup(async () => {
       if (opts.force !== true) {
         // Match runner scoped() before exposing successor information. Verify first so
@@ -2497,17 +2495,14 @@ export class RunnerBackend {
         const verified = caller != null
           ? await this.rc.request("GET", "/verify-agent", undefined, { caller })
           : null;
-        // Reuse the locked holder election only on this attempt. A busy retry must read again.
-        const known = snapshot;
-        snapshot = null;
-        const target = known ? null : await this.rc.request("GET", `/agents/${encodeURIComponent(id)}`);
+        const target = await this.rc.request("GET", `/agents/${encodeURIComponent(id)}`);
         if (caller != null && !agentMay(verified, "unarchive", target)) {
           throw new RunnerHttpError(403, `${verified?.id} may not unarchive ${id}`);
         }
-        const supersededBy = successorLabel(id, known ? known.fresh.labels : target.meta?.labels);
+        const supersededBy = successorLabel(id, target.meta?.labels);
         if (supersededBy) throw workerSuperseded(id, supersededBy);
         // A successor may already exist before the old agent's respawnedAs label is stamped.
-        const all = known?.all ?? await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
+        const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
           throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
         });
         const successor = all.find((x) => x?.id && x.id !== id && x.labels?.respawnOf === id);

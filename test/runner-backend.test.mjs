@@ -818,13 +818,4 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.equal(isAutoArchivedWorker(self), true);
   assert.equal((await backend.sendAgentPrompt(self.id, 'self reference')).ok, true);
   assert.equal(self.archivedAt, null);
-
-  const holder = { ...self, id: 'rn-holder', archivedAt: '2026-12-26T00:00:00Z',
-    labels: { role: 'lead', team: 'example', lane: 'example', 'vs.auto-archived': '1' } };
-  agents.set(holder.id, holder);
-  const list = backend.listAgents.bind(backend);
-  let scans = 0;
-  backend.listAgents = (...args) => { if (holder.archivedAt) scans++; return list(...args); };
-  assert.equal((await backend.sendAgentPrompt(holder.id, 'wake holder')).ok, true);
-  assert.equal(scans, 1, 'holder election and successor check share a roster');
 });
