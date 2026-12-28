@@ -29,6 +29,9 @@ process.env.VIBESQUAD_HOME = mkTmp();
 
 /** Fake RunnerBackend: stores agents, records writes, and replays events to listeners. Labels persist across watcher instances. */
 function makeRunner() {
+  // Only the fake transport adds the runner envelope. Keep the role fixtures
+  // unchanged and preserve explicit incomplete or restricted test snapshots.
+  const snapshot = a => ({ wakeVersion: 1, wakeOrigins: [], ...a });
   const agents = new Map();
   const sent = [];
   const created = [];
@@ -42,6 +45,8 @@ function makeRunner() {
       return () => listeners.delete(l);
     },
     emit(ev) {
+      if (ev.agent) ev = { ...ev, agent: snapshot(ev.agent) };
+      if (ev.agents) ev = { ...ev, agents: ev.agents.map(snapshot) };
       for (const l of listeners) l(ev);
     },
     async updateAgent(id, { name, labels }) {
@@ -70,6 +75,8 @@ function makeRunner() {
       return { id, labels: p.labels, status: "idle" };
     },
     async fetchAgent(id) {
+      const a = agents.get(id);
+      if (a && !Object.hasOwn(a, "wakeVersion")) return { agent: snapshot(a) };
       return { agent: agents.get(id) };
     },
     async deleteHeartbeat() {},
@@ -90,9 +97,9 @@ function makeRoot() {
   return dir;
 }
 
-const lead = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
-const buddy = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
-const worker = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
+const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
+const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
+const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
 test("idea-2880: a lead at the flag compacts first (one attempt, no nudge); a failed attempt falls through to one nudge (no owner needs-you, idea-2821), none again after restart", async () => {
   const rootDir = makeRoot();
@@ -550,6 +557,7 @@ test("G2 review M: the preamble subtraction never delays the 300k hard cap (raw 
   const rootDir = makeRoot();
   const r = makeRunner();
   const agent = { ...lead("rn-agy-hard"), provider: "antigravity-cli" };
+  Object.assign(agent, { wakeVersion: 1, wakeOrigins: [] });
   const tokens = LEAD_HARD_CAP_DEFAULT + 1; // raw over the cap, working tokens (265k) under it
   agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
   r.agents.set(agent.id, agent);
@@ -567,6 +575,7 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
       { homeDir: baseHome, rootDir, appendLog: () => {} });
     if (state === "corrupt") writeFileSync(join(baseHome, "studio-scheduler", "state.json"), "{");
     const runner = makeRunner(), agent = lead("rn-stale");
+    Object.assign(agent, { wakeVersion: 1, wakeOrigins: [] });
     agent.labels["vs.work-id"] = workId;
     runner.agents.set(agent.id, agent);
     const watcher = startTokenWatcher({ runner, rootDir, baseHome });
@@ -588,7 +597,7 @@ test("idea-2910 r2: removing a capped lead's successor re-evaluates the lead and
   const r = makeRunner();
   r.agents.set("rn-lead", { ...lead("rn-lead"), lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
     labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1", "handoff-capped": "1" } });
-  r.agents.set("rn-succ", { wakeVersion: 1, wakeOrigins: [], id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
+  r.agents.set("rn-succ", { id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
   const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => [] });
   t.after(() => w.stop());
   r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
@@ -613,7 +622,7 @@ function capClaude(t) {
 }
 const cappedLead = (id, extra = {}) => ({ ...lead(id), provider: "claude", lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
   labels: { ...lead(id).labels, "handoff-flagged": "1", "handoff-capped": "1", ...extra } });
-const runnerSucc = (from) => ({ wakeVersion: 1, wakeOrigins: [], id: "rn-succ", title: "★ L2", provider: "codex", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": from } });
+const runnerSucc = (from) => ({ id: "rn-succ", title: "★ L2", provider: "codex", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": from } });
 
 // M1: the successor is in the runner (not yet upserted into `live`); L2: a restart roster lists the capped lead before its
 // successor. Neither may un-stamp the lead or mint a second successor. The control (no successor anywhere) proves the harness does
@@ -742,6 +751,7 @@ test("r5 M5: turn-count rotation is removed — classic and one-chat leads at 80
   const root = makeRoot();
   const r = makeRunner();
   const lead1 = {
+    wakeVersion: 1, wakeOrigins: [],
     ...lead("rn-classic-lead"),
     status: "idle",
     turns: 120,
@@ -769,6 +779,7 @@ test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rota
   t.after(() => w.stop());
 
   const bud = {
+    wakeVersion: 1, wakeOrigins: [],
     ...buddy("rn-buddy-80"),
     status: "idle",
     turns: 120,
@@ -1100,7 +1111,7 @@ for (const [name, fields] of Object.entries({
   const w = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home"), restartBuddy });
   t.after(() => w.stop());
   for (const a of [lead("rn-capped"), buddy("rn-buddy")]) {
-    const agent = { ...a, ...fields, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } };
+    const agent = { wakeVersion: 1, wakeOrigins: [], ...a, ...fields, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } };
     runner.agents.set(a.id, agent);
     await w.evaluate(agent);
   }
@@ -1112,7 +1123,7 @@ test("r9 token watcher retains a restricted turn edge even with a clean next sna
   const coordinator = { evaluateLead: t.mock.fn(), recordAutoCompact: t.mock.fn() };
   const watcher = startTokenWatcher({ runner, coordinator, isAsleep: () => false });
   t.after(watcher.stop);
-  const agent = lead("rn-edge");
+  const agent = { ...lead("rn-edge"), wakeVersion: 1, wakeOrigins: [] };
   runner.emit({ kind: "turn_ended", agentId: agent.id, agent,
     wakeVersion: 1, wakeOrigins: [{ id: "rn-review", readOnlySpawn: true }] });
   await tick();
@@ -1122,13 +1133,14 @@ test("r9 token watcher retains a restricted turn edge even with a clean next sna
 });
 
 test("r9 token watcher refuses missing, mismatched and incomplete Buddy refreshes", async t => {
-  for (const fresh of [null, buddy("rn-other"), { ...buddy("rn-b"), wakeVersion: undefined }, { ...buddy("rn-b"), modeId: "plan" }]) {
+  const current = { ...buddy("rn-b"), wakeVersion: 1, wakeOrigins: [] };
+  for (const fresh of [null, { ...current, id: "rn-other" }, { ...current, wakeVersion: undefined }, { ...current, modeId: "plan" }]) {
     const runner = makeRunner();
     runner.fetchAgent = async () => ({ agent: fresh });
     const restartBuddy = t.mock.fn();
     const watcher = startTokenWatcher({ runner, restartBuddy, isAsleep: () => false });
     t.after(watcher.stop);
-    await watcher.evaluate({ ...buddy("rn-b"), provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } });
+    await watcher.evaluate({ ...current, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } });
     assert.equal(restartBuddy.mock.callCount(), 0);
   }
 });
