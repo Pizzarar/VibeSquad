@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, statSync, 
 import os from 'node:os';
 import path from 'node:path';
 import { Runner } from '../runner/runner.mjs';
+import { WORKTREE_CLEANUP_BUSY } from '../runner/lock.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { killTree } from '../runner/spawn.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
@@ -705,6 +706,64 @@ test('K0: a compacted log event writes a `compacted agent=… before=… after=�
   const log = readFileSync(path.join(home, 'teams', '_unassigned', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(log.filter((e) => e.type === 'metric' && e.text.startsWith('compacted ')).length, 1);
 });
+
+for (const scenario of ['restrict on GET', 'restrict on GET retry', 'revoke after busy POST', 'allowed POST retry']) {
+  test(`holder revive rechecks authority: ${scenario}`, async () => {
+    const caller = { id: 'rn-sender', token: TOKEN };
+    const labels = { role: 'lead', team: 'sq', lane: 'bug', 'vs.auto-archived': '1' };
+    const target = { id: 'rn-holder', status: 'closed', archivedAt: Date.now(), meta: { labels } };
+    const busy = () => Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+    let listed = false, restricted = false, revoked = false;
+    let reads = 0, posts = 0;
+    const client = {
+      async verifyAgent() {
+        return revoked ? null : { id: caller.id, team: 'sq', role: 'lead', permissionMode: restricted ? 'plan' : 'default' };
+      },
+      async request(method, url) {
+        if (method === 'GET' && url === '/agents/rn-holder') {
+          // The holder lock reads the roster before unarchive starts its own GETs.
+          if (listed) {
+            reads++;
+            if (scenario === 'restrict on GET retry' && reads === 1) throw busy();
+            if (scenario.startsWith('restrict')) restricted = true;
+          }
+          return target;
+        }
+        if (method === 'GET' && /^\/agents(?:\?|$)/.test(url)) {
+          listed = true;
+          return { agents: [target] };
+        }
+        if (method === 'POST' && url === '/agents/rn-holder/input') {
+          if (target.archivedAt) throw new Error('agent is not running');
+          return { ok: true };
+        }
+        if (method === 'POST' && url === '/agents/rn-holder/unarchive') {
+          posts++;
+          if (posts === 1 && scenario.includes('POST')) {
+            revoked = scenario === 'revoke after busy POST';
+            throw busy();
+          }
+          target.archivedAt = null;
+          return { ok: true };
+        }
+        if (method === 'PATCH' && url === '/agents/rn-holder') return { agent: target };
+        throw new Error(`unexpected ${method} ${url}`);
+      },
+    };
+    const backend = new RunnerBackend({ client, buildPrefix: async () => '' });
+    const send = () => backend.sendAgentPrompt(target.id, 'hello', { caller });
+    if (scenario === 'allowed POST retry') {
+      assert.deepEqual(await send(), { ok: true });
+      assert.equal(posts, 2);
+      assert.equal(target.archivedAt, null);
+    } else {
+      await assert.rejects(send, { status: 403 });
+      assert.equal(posts, revoked ? 1 : 0);
+      assert.equal(reads, scenario === 'restrict on GET' ? 1 : 2);
+      assert.ok(target.archivedAt);
+    }
+  });
+}
 
 test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarked archive closed, wakes auto-archived without successor', async () => {
   const agents = new Map([

@@ -2382,7 +2382,7 @@ export class RunnerBackend {
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
         await authorizeRevive(fresh);
-        await this.unarchiveAgent(id, { caller: null, ...wakeFields(opts) });
+        await this.unarchiveAgent(id, { caller: null, authorizeRevive, ...wakeFields(opts) });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
       });
