@@ -286,8 +286,8 @@ test("owner and server can start Review and its failover replacement", async () 
   assert.equal(created[1].labels.respawnOf, "rn-old");
 });
 
-test("Painter input can wake only the matching Director and never authorizes spawn", () => {
-  const { runner } = fixture("Art Painter", "worker", { job: "tiles" });
+for (const painter of ["Art Painter", "ART-painter"]) test(painter + " input can wake only the matching Director and never authorizes spawn", () => {
+  const { runner } = fixture(painter, "worker", { job: "tiles" });
   const caller = runner.verifyAgent(id, token);
   const target = { role: "worker", lane: "art", team: "sq", profile: "Art Director", labels: { job: "tiles" } };
   const wake = meta => agentMay(caller, "input", { id: "rn-other", status: "parked", meta });

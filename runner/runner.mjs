@@ -1,5 +1,4 @@
-import { ART_PAINTERS } from "../server/art-duet.mjs";
-import { profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
+import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -1471,7 +1470,7 @@ export class Runner {
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
     return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule,
-      ...(ART_PAINTERS.has(profile) ? { duetJob: labels.job } : {}),
+      ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
       ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
       ...(role !== "lead" && providerReadOnly ? { readOnlyWorker: true } : {}),
       ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}) };

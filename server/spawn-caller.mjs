@@ -8,6 +8,8 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 
 /** Compare profile names without case, spaces or punctuation. */
 export const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const directors = new Map([...ART_PAINTERS].map(painter => [profileKey(painter), profileKey(ART_DUET[painter])]));
+export const painterDirectorKey = profile => directors.get(profileKey(profile));
 const legacy = new Map(Object.entries(LEGACY_PROFILE_ROLES).map(([name, role]) => [profileKey(name), role]));
 for (const [alias, name] of Object.entries(LEGACY_PROFILE_ALIASES)) {
   if (legacy.has(profileKey(name))) legacy.set(profileKey(alias), legacy.get(profileKey(name)));
@@ -82,12 +84,13 @@ export function verifiedReadOnlySpawnCaller(caller, inputTarget = null) {
     if (profile.roleKey != null) roles.push(profile.roleKey);
   }
   const builtin = legacy.get(name) ?? name;
-  if (!roles.length || ART_PAINTERS.has(caller.profile)) roles.push(builtin);
+  const director = painterDirectorKey(caller.profile);
+  if (!roles.length || director) roles.push(builtin);
   // The Painter's existing gallery send wakes its paired Director (idea-783).
   // This grants no spawn, direct resume/unarchive, or other input wake.
-  if (ART_PAINTERS.has(caller.profile)) {
+  if (director) {
     const job = normalizeDuetJob(caller.duetJob);
-    return !(inputTarget?.role === "worker" && inputTarget.profile === ART_DUET[caller.profile]
+    return !(inputTarget?.role === "worker" && profileKey(inputTarget.profile) === director
       && caller.team && caller.team === inputTarget.team && caller.lane && caller.lane === inputTarget.lane
       && job && job === normalizeDuetJob(inputTarget.job)
       && roles.every(role => profileKey(role) === "artpainter"));
