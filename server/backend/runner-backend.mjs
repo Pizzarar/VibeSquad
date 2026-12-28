@@ -501,7 +501,7 @@ export const ROSTER_FOLD = {
     if (foldVersion) return foldVersion;
     let tools = "";
     try { tools = fs.readFileSync(path.join(REPO_ROOT, "runner", "open-tools.mjs"), "utf8"); } catch { tools = String(Math.random()); } // unreadable: never trust an old index
-    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
+    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent, foldWake, mergeWakeFields, wakeRecord].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
     return foldVersion;
   },
 };

@@ -777,3 +777,20 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.equal(res.ok, true);
   assert.deepEqual(unarchived, ['rn-fallback']);
 });
+
+test('roster cache version changes with each wake fold dependency', async () => {
+  const wake = await import('../runner/wake-record.mjs');
+  const { ROSTER_FOLD } = await import('../server/backend/runner-backend.mjs');
+  const baseline = ROSTER_FOLD.version;
+  for (const name of ['foldWake', 'mergeWakeFields', 'wakeRecord']) {
+    const fresh = await import('../server/backend/runner-backend.mjs?version-test=' + name);
+    // Simulate a change in the function source seen by the lazy version hash.
+    const fn = wake[name];
+    fn.toString = () => Function.prototype.toString.call(fn) + '\n';
+    try {
+      assert.notEqual(fresh.ROSTER_FOLD.version, baseline, name);
+    } finally {
+      delete fn.toString;
+    }
+  }
+});
