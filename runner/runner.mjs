@@ -1,3 +1,4 @@
+import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -210,8 +211,6 @@ const DIGEST_PROFILE = 'Pre-check - Flash'; // server/hooks/agent-duties.ts DIGE
 const DIGEST_SPAWN_LABELS = ['digestFor', 'digestTurn'];
 // @Dra M3b fix2 M1: mock seat markers, set only by the VS server's seat spawn (spawnMetaForAgent refuses them).
 const SEAT_SPAWN_LABELS = [TEXT_ONLY_LABEL, SEAT_LABEL];
-/** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
-const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Legacy aliases resolved before the check (server/profile-aliases.mjs, the one alias table), so "Fast" is the digest profile
 // and "Buddy" / "RiffBot" / "Brainstorm - Opus" are Brainstorm profiles in any case or spacing.
 const ALIAS_BY_KEY = new Map(Object.entries(LEGACY_PROFILE_ALIASES).map(([alias, target]) => [profileKey(alias), target]));
@@ -238,7 +237,8 @@ export function adminOnlyProfile(name) {
 }
 // Meta an agent caller may never set, on `meta.*` or `meta.labels.*` (every key server/identity.mjs, lead-handoff.mjs and
 // agent-duties.ts read for privilege: role, lane, team, ord, parent, digest, orphan, retirement markers).
-export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'ord', 'profile'];
+const MODE_KEYS = ['permissionMode', 'acpMode', 'modeId', 'readOnlyWorker', 'readOnlySpawn'];
+export const PROTECTED_META_KEYS = [...MODE_KEYS, 'model', 'role', 'lane', 'team', 'squad', 'ord', 'profile'];
 // idea-629: `schedule` / `scheduleName` mark a schedule-spawned agent (server/schedules.mjs execute); only the VS server sets them.
 // idea-1046: digestTurn (agent-duties.ts DIGEST_TURN_LABEL) is a digest marker like digestFor, so a meta patch may not set it either.
 // idea-1205: vs.route (the spawn hook's route, server/hooks/agent-duties.ts ROUTE_LABEL) is read by server/verdict.mjs
@@ -263,7 +263,7 @@ const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // The owner's Needs-you hides a worker error that carries it, so no caller may spawn with it or patch it on (forged owner-hide).
 export const ERR_RELAYED_LABEL = 'vs.err-relayed';
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
+export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -385,6 +385,19 @@ export function identityOf(meta = {}) {
   return { role, lane: pick('lane'), team: pick('team'), profile: pick('profile'), labels };
 }
 
+// Share wake authorization evidence with the hook's tokenless turn_started snapshot.
+// The runner additionally checks immutable creation metadata at delivery.
+export function callerSpawnFields(meta, provider, createdMeta = null) {
+  const { role, profile, labels } = identityOf(meta);
+  return {
+    profile,
+    ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
+    ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
+    ...(role !== "lead" && PROVIDERS[adapterProvider(provider)]?.readOnlyWorker ? { readOnlyWorker: true } : {}),
+    ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
+  };
+}
+
 /**
  * idea-629: the schedule id of a schedule-spawned agent, or null. Trusted because `schedule` is a protected label: an agent
  * spawn has it stripped (STRIPPED_SPAWN_LABELS) and an agent meta patch setting it is a 403 (protectedMetaIn), so only the
@@ -414,7 +427,11 @@ export function protectedMetaIn(patch = {}) {
  */
 export function agentMay(caller, action, target) {
   if (!caller || !target?.meta) return false;
+  // Sending to a lost or parked session implicitly resumes it.
+  const wakes = action === 'input' && (target.archivedAt || target.exit || ['parked', 'lost', 'exited', 'closed'].includes(target.status));
   const t = identityOf(target.meta);
+  if (wakes && verifiedReadOnlySpawnCaller(caller, { ...t, job: t.labels.job })) return false;
+  if ((action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const sameSquad = !!caller.team && t.team === caller.team;
   const self = target.id === caller.id;
   const child = String(t.labels['vs.parent'] ?? '') === caller.id;
@@ -471,6 +488,7 @@ export function crossSquadInput(caller, target) {
  */
 export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => false } = {}) {
   const forbid = (m) => { const e = new Error(m); e.status = 403; return e; };
+  if (verifiedReadOnlySpawnCaller(caller)) throw forbid(READ_ONLY_SPAWN_ERROR);
   const want = identityOf(meta);
   const labels = { ...(meta.labels ?? {}) };
   for (const k of Object.keys(labels)) if (STRIPPED_SPAWN_LABELS.has(k) || isHandoffKey(k) || isRestartKey(k)) delete labels[k];
@@ -1455,6 +1473,7 @@ export class Runner {
     try { s = this.status(id); } catch { return null; }
     if (!s || s.status === 'exited' || s.exit || s.archivedAt) return null;
     const meta = s.meta ?? {};
+    const createdMeta = this.folds?.get(id)?.created?.meta; // status() populated the fold.
     if (isRetiredMeta(meta)) return null;
     const { role, lane, team, profile, labels } = identityOf(meta);
     const orphan = String(labels.orphan ?? '').trim().toLowerCase();
@@ -1463,7 +1482,8 @@ export class Runner {
     const digest = isDigestProfileLabel(profile) && !!digestFor;
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
-    return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule };
+    return { id, role, lane, team, digest, digestFor, status: s.status, overlord, schedule,
+      ...callerSpawnFields(meta, s.provider, createdMeta) };
   }
 
   // A lead that still counts for the lane: created, not exited, not archived, not retired, role lead, same team + lane.
@@ -3285,6 +3305,16 @@ export class Runner {
       }
     }
     const { clientMsgId } = opts;
+    // Scope follows the final destination, including guarded sends on behalf of an agent.
+    if (opts.verifiedCaller) {
+      const target = this.status(targetId);
+      if (!agentMay(opts.verifiedCaller, "input", target)) {
+        throw Object.assign(new Error(`${opts.verifiedCaller.id} may not input ${targetId}`), { status: 403 });
+      }
+      if (opts.activeTurnBehavior === "interrupt" && !agentMay(opts.verifiedCaller, "cancel", target)) {
+        opts = { ...opts, activeTurnBehavior: "steer" };
+      }
+    }
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
 

@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
@@ -711,6 +712,14 @@ function bindAgentTeam(caller, bodyTeam, what) {
   if (want && !sameId(want, own)) throw forbidden(`${what}: ${caller.id} is in Squad "${own}", not "${want}"; an agent writes only its own Squad's ${what}`);
   return own;
 }
+// A worker report may wake the destination lead. Only coordinators and owners choose that lane.
+function logLane(caller, requested) {
+  if (!caller || caller.role === "lead" || caller.role === "brainstorm") return requested;
+  const lane = String(caller.lane ?? "").trim();
+  if (!lane || !TEAM_ID.test(lane)) throw forbidden("worker log requires a verified lane");
+  return lane;
+}
+
 
 /** X1c: an agent's `callerId` must be the verified id (missing → filled in); never another agent's. */
 function bindCallerId(caller, body, what) {
@@ -1091,7 +1100,7 @@ async function handleLog(req, res, opts = {}) {
       const rec = await digestLogRecord(caller, who.type, t, opts.backend); // idea-883: text + server-attested reviewer verdict
       const { entry } = appendVsLogEntry({
         teamId: String(team),
-        laneId: String(lane || team),
+        laneId: logLane(caller, String(lane || team)),
         agent: who.agent,
         type: who.type,
         text: rec.text,
@@ -1887,7 +1896,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      let laneId = body.laneId || body.lane || teamId;
+      const laneId = logLane(caller, body.laneId || body.lane || teamId);
       if (body.reviewOverrideAsk === true) {
         return sendJson(res, 400, { ok: false, error: "Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk." });
       }
@@ -4903,6 +4912,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
       if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
+      // These handlers can create a successor as the server. Check the original caller first.
+      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart"].includes(path)
+        && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.

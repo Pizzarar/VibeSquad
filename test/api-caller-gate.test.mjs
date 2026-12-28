@@ -23,6 +23,7 @@ const HOME = tmp("vs-gate-home-");
 const ROOT = tmp("vs-gate-root-");
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_PROFILES_PATH = path.join(HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: [{ name: "Implement", roleKey: "implement" }] }));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VS_AGENT_ID;
 delete process.env.PASEO_AGENT_ID;
@@ -83,7 +84,7 @@ const ids = {
   uiLead: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   othLead: mk({ team: "oth", lane: "oth-main", role: "lead", labels: {} }),
 };
-ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
 ids.digest = mk({ team: "sq", lane: "art", role: "worker", profile: "Pre-check - Flash", labels: { digestFor: ids.worker } });
 const runnerSrv = createRunnerServer(runner, { token: ADMIN, hash: "h" });
 // Same process as the spawned stand-in `vs` and sync fs: a loop stall past node's 5s keep-alive makes the server reap a socket the client pool
@@ -584,4 +585,33 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
   assert.equal(patch.status, 403, JSON.stringify(patch.body));
   assert.equal(runner.status(ids.worker).meta.labels.schedule, undefined);
   assert.equal(["n629-plain", "n629-dig", "n629-forged", "n629-dec", "n629-you"].some((t) => logLines("sq", "art").some((l) => l.text === t)), false, "no refused entry was written");
+});
+
+test("runner proxy preserves owner plan mode on agent meta writes", async () => {
+  const id = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.uiLead } });
+  const path = "/__vibesquad/runner/agents/" + id;
+  assert.equal((await call("header", "POST", path + "/config", { modeId: "plan" })).status, 200);
+  for (const actor of [ids.lead, ids.overlord, ids.uiLead]) {
+    for (const patch of [{ permissionMode: "auto" }, { labels: { readOnlyWorker: false } }]) {
+      const result = await call(actor, "POST", path + "/meta", patch);
+      assert.equal(result.status, 403, result.text);
+      assert.equal(runner.agentCallerRecord(id).readOnlySpawn, true);
+    }
+  }
+});
+
+test("both log endpoints bind workers to their verified lane and preserve coordinator routing", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const unassigned = mk({ team: "sq", role: "worker", profile: "Review" });
+  for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
+    const post = (actor, fields) => call(actor, "POST", route, logBody({ lane: "ui", ...fields }));
+    const cases = [[review, "metric", "art"], [ids.worker, "metric", "art"], [ids.lead, "metric", "ui"], ["header", "metric", "ui"]];
+    if (route.endsWith("vs-log")) cases.push([review, "blocker", "art"], [review, "done", "art"], [ids.digest, "done", "art"]);
+    for (const [actor, type, lane] of cases) {
+      const result = await post(actor, { type, laneId: "ui" });
+      assert.equal(result.status, 200, result.text);
+      assert.equal((result.body.entry ?? result.body).lane, lane, route + " " + type);
+    }
+    assert.equal((await post(unassigned, {})).status, 403);
+  }
 });

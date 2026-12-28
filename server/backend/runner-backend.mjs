@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
 // runner's event log) back into the agent shapes callers read.
@@ -2263,6 +2264,20 @@ export class RunnerBackend {
       if (r === "brainstorm" || r === "buddy") return "brainstorm";
       return "";
     };
+    // Recheck the effective runner identity both on entry and after any lock/list
+    // waits, immediately before using admin credentials on the caller's behalf.
+    const authorizeRevive = async (target, redirect = false) => {
+      const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
+      if (caller == null && !opts.redirectGuard) return;
+      let verified;
+      try { if (caller) verified = await this.verifyAgent(caller); } catch { /* refuse below */ }
+      if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified, target?.labels)) {
+        throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      }
+      if (redirect && !agentMay(verified, "input", { ...target, meta: { labels: target.labels } })) {
+        throw new RunnerHttpError(403, `${verified.id} may not redirect input from ${id}`);
+      }
+    };
     const reviveHolderGuard = async (target, holderRole) => {
       const teams = loadTeamsRegistry();
       const laneOf = (agent) => {
@@ -2294,6 +2309,7 @@ export class RunnerBackend {
         if (liveWinner) {
           const err = new Error(`cannot revive ${id}: ${liveWinner.id} is already the live ${label} for ${mine.team}/${mine.lane}`);
           err.code = alreadyLiveCode;
+          await authorizeRevive(liveWinner, true);
           err.winnerId = liveWinner.id;
           throw err;
         }
@@ -2304,28 +2320,27 @@ export class RunnerBackend {
         if (autoWinner && autoWinner.id !== id) {
           const err = new Error(`cannot revive ${id}: ${autoWinner.id} is the winning ${label} for ${mine.team}/${mine.lane}`);
           err.code = loserCode;
+          await authorizeRevive(autoWinner, true);
           err.winnerId = autoWinner.id;
           throw err;
         }
         if (/^\s*\(old\)/i.test(String(fresh.title ?? ""))) return false;
+        await authorizeRevive(fresh);
         await this.unarchiveAgent(id, { caller: null });
         await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
         return true;
       });
     };
-    const revive = async () => {
-      const a = (await this.fetchAgent(id)).agent;
-      // A manually closed worker can still point to a replacement, but never wake it in place.
-      // Auto-archived workers get the same check on fresh state inside unarchiveAgent.
+    const revive = async (a) => {
+      // A manually closed worker can point to a replacement, but never wake it in place.
       if (!hasAutoArchiveMarker(a)) {
-        if (successorLabel(id, a?.labels)) await this.assertWorkerNotSuperseded(a);
+        if (successorLabel(id, a?.labels)) await this.assertWorkerNotSuperseded(a, authorizeRevive);
         return false;
       }
       const holderRole = holderRoleOf(a);
-      if (holderRole) {
-        return await reviveHolderGuard(a, holderRole);
-      }
-      await this.unarchiveAgent(id, { caller: null });
+      if (holderRole) return await reviveHolderGuard(a, holderRole);
+      await authorizeRevive(a);
+      await this.unarchiveAgent(id, { caller: null, authorizeRevive });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
@@ -2337,7 +2352,9 @@ export class RunnerBackend {
       if (!/not running/.test(String(err?.message ?? err))) throw err;
       let revived;
       try {
-        revived = await revive();
+        const target = (await this.fetchAgent(id)).agent;
+        await authorizeRevive(target);
+        revived = await revive(target);
       } catch (revErr) {
         const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
         if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
@@ -2499,7 +2516,7 @@ export class RunnerBackend {
     return this.archiveAgent(id, opts);
   }
 
-  async assertWorkerNotSuperseded(target) {
+  async assertWorkerNotSuperseded(target, authorizeRevive) {
     if (!scopedWorker(target)) return;
     const { id, labels } = target;
     const next = successorLabel(id, labels);
@@ -2513,6 +2530,8 @@ export class RunnerBackend {
     // The replacement can appear before the predecessor's backlink is stamped.
     const successor = (next && all.find(x => x?.id === next && eligible(x))) ||
       all.find(x => eligible(x) && String(x.labels?.respawnOf ?? "").trim() === id);
+    // Recheck after the roster read, against the actual destination before disclosing a redirect.
+    if (authorizeRevive) await authorizeRevive(successor ?? target, Boolean(successor));
     if (successor) throw workerSuperseded(id, successor.id);
   }
 
@@ -2530,7 +2549,7 @@ export class RunnerBackend {
         if (caller != null && !agentMay(verified, "unarchive", target)) {
           throw new RunnerHttpError(403, `${verified?.id} may not unarchive ${id}`);
         }
-        await this.assertWorkerNotSuperseded(toAgent(target));
+        await this.assertWorkerNotSuperseded(toAgent(target), opts.authorizeRevive);
       }
       return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
     });

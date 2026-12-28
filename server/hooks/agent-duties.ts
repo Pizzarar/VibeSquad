@@ -1,6 +1,6 @@
 import { formatSkillIndex, listSkills } from "../vs-skills.mjs";
 import { createOpenAskIndex } from "../decisions.mjs";
-import { agentMay, identityOf } from "../../runner/runner.mjs";
+import { agentMay, callerSpawnFields, identityOf } from "../../runner/runner.mjs";
 import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
@@ -4022,6 +4022,7 @@ const DEFAULT_DEPS: Deps = {
 // ---------------------------------------------------------------------------
 
 interface AgentSnap {
+  modeId?: string;
   id: string;
   title: string | null;
   status?: string;
@@ -6361,7 +6362,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           if (!roleRoute && legacyReviewMid) routeTier = "mid";
           if (!routeTier) routeTier = routeTierOf(requestedProfileName || matchedProfile?.name || "", stakesRaw);
-          if (!routeRole) routeRole = routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
+          if (!routeRole) routeRole = matchedProfile?.roleKey || routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
           stampTier = routeTier;
           if (requestedProfileName && routeTier) {
             const at = Date.now();
@@ -9267,7 +9268,7 @@ ${detail}` : text, refs: [d.setId] };
       };
       const callerFromSnap = (a: AgentSnap | null) => {
         if (!a || a.status === "exited" || (a as any).exit || a.archivedAt) return null;
-        const meta = targetMetaOf(a).meta;
+        const meta = { ...targetMetaOf(a).meta, profile: a.labels?.profile || a.profile, modeId: a.modeId };
         if ([meta?.role, meta?.labels?.role].some((r) => isRetiredRole(r))) return null;
         const { role: cRole, lane: cLane, team: cTeam, labels } = identityOf(meta);
         const orphan = String(labels.orphan ?? "").trim().toLowerCase();
@@ -9276,7 +9277,8 @@ ${detail}` : text, refs: [d.setId] };
         const teamDef = teams.find((t) => String(t.id ?? "").toLowerCase() === String(cTeam ?? "").toLowerCase());
         const hubLane = teamDef ? ((teamDef.lanes ?? []).find((l: any) => l?.hub === true)?.id ?? teamDef.id) : cTeam;
         const overlord = cRole === "lead" && !!cLane && !!cTeam && String(hubLane).toLowerCase() === cLane.toLowerCase();
-        return { id: a.id, role: cRole, lane: cLane, team: cTeam, status: a.status, overlord };
+        return { id: a.id, role: cRole, lane: cLane, team: cTeam, status: a.status, overlord,
+          ...callerSpawnFields(meta, a.provider) };
       };
       const verifiedInput = input?.verifiedCaller ?? null;
       const callerInput = input?.caller ?? null;

@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 // /__vibesquad/runner/* : the UI's window onto the agent runner (the browser reaches agents only through these routes).
 // Writes are gated by the caller (vibesquad-api.mjs: owner, or an allow-listed verified agent forwarded to the runner's scope rules).
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
@@ -13,7 +14,7 @@ import { ownerReviewWaiver } from "./review-waiver.mjs";
 import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
 import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommitmentChange } from "./commitments.mjs";
 import { recordReplySourceMsgId } from "./owner-replies.mjs";
-import { isClientMsgId } from "../runner/runner.mjs";
+import { isClientMsgId, protectedMetaIn } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { annotateOwnerChatForOpenDecisions } from "./decisions.mjs";
@@ -250,6 +251,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       return sendJson(res, 200, await host.sweepDoneWorkersReport({ apply: body?.apply === true }));
     }
     if (parts[0] === "spawn" && req.method === "POST") {
+      if (agent && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
       // idea-1214: every agent spawn lands here (RunnerBackend.createAgent in an agent process delegates to this route). The
       // backend runs before("agent.create") in this server, then calls the runner with the bearer + the verified agent's
       // headers, the only agent POST /agents the runner accepts. A body `caller` is never read; only the known keys pass.
@@ -290,6 +292,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       }
       if (req.method === "GET" && !action) return sendJson(res, 200, await backend.fetchAgent(id));
       if (req.method === "POST") {
+        if (agent && (action === "resume" || action === "unarchive") && verifiedReadOnlySpawnCaller(caller)) {
+          return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
+        }
         const body = await readBody(req);
         if (action === "input") {
           // steerOnly (idea-169/214): join the agent's open turn or drop; never starts, resumes or revives a turn. The runner's
@@ -440,7 +445,12 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const resumeAs = agent ? { caller: { ...as.caller, viaServer: true } } : as;
           return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, resumeAs) });
         }
-        else if (action === "meta") await backend.updateAgent(id, body, as);
+        else if (action === "meta") {
+          // Check before updateAgent projects the body onto name and labels.
+          const hit = agent && protectedMetaIn(body);
+          if (hit) return sendJson(res, 403, { error: `an agent may not set ${hit.join(", ")} (admin only)` });
+          await backend.updateAgent(id, body, as);
+        }
         else if (action === "config") {
           if (agent) return sendJson(res, 403, { error: "config is owner-only" }); // not on AGENT_WRITE_ALLOWLIST; belt and braces
           if (body?.model) await checkPoolBudget(budgetPool(null, body.model), undefined, body.model);

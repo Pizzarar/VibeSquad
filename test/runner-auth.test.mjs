@@ -65,7 +65,7 @@ async function squad({ parkGraceMs = 60_000, teamLog } = {}) {
     lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
     other: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   };
-  ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+  ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
   ids.worker2 = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.other } }); // spawned by another lead
   ids.uiWorker = mk({ team: "sq", lane: "ui", role: "worker", labels: { "vs.parent": ids.other } });
   ids.foreign = mk({ team: "other-squad", lane: "other-squad", role: "lead", labels: {} });
@@ -181,7 +181,7 @@ test("X1a: GET /verify-agent: a parked agent (> park grace idle) verifies with i
     assert.equal(runner.live.has(ids.worker), false, "parked: no longer live");
     const r = await s.call(s.as(ids.worker), "GET", "/verify-agent");
     assert.equal(r.status, 200, r.text);
-    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: null, digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
+    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: "Implement", digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
     const o = await s.call(s.as(ids.overlord), "GET", "/verify-agent");
     assert.equal(o.body.overlord, true, "a lead on the hub lane (lane id = team id) is the Overlord");
     assert.equal((await s.call(s.as(ids.lead), "GET", "/verify-agent")).body.overlord, false);
@@ -554,7 +554,7 @@ test("X1a: redactSecrets / LogStore.secrets: replaces every occurrence in nested
 
 test("X1a: agentMay / spawnMetaForAgent are pure rule tables", () => {
   const lead = { id: "rn-lead", role: "lead", lane: "art", team: "sq", overlord: false };
-  const worker = { id: "rn-w", role: "worker", lane: "art", team: "sq", overlord: false };
+  const worker = { id: "rn-w", role: "worker", profile: "Implement", lane: "art", team: "sq", overlord: false };
   const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
   const t = (id, meta) => ({ id, meta });
   const laneWorker = t("rn-x", { team: "sq", lane: "art", role: "worker", labels: {} });
@@ -1503,7 +1503,7 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
   const overlord = spawnMeta({ id: "rn-ov", role: "lead", overlord: true, team: "sq", lane: "vibesquad" }, { role: "lead", lane: "art", labels: { ...routing } });
   for (const k of ["vs.route-override", "vs.profile-auto", "vs.failover-from"]) assert.equal(overlord.labels[k], routing[k], k);
   assert.equal(overlord.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for Overlord");
-  const worker = spawnMeta({ id: "rn-w", role: "worker", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
+  const worker = spawnMeta({ id: "rn-w", role: "worker", profile: "Implement", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
   assert.equal(worker.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for worker");
   for (const k of Object.keys(routing)) assert.ok(protectedIn({ labels: { [k]: "x" } }), k);
   const s = await squad();
@@ -1537,7 +1537,11 @@ test("3795: unarchive HTTP scope hides succession and revoked callers cannot pro
       return res.status;
     };
     runner.archive(ids.worker);
-    const peer = { id: ids.uiWorker, token: runner.tokensById.get(ids.uiWorker) };
+    // A recognized worker reaches the scope check instead of the unknown-profile refusal.
+    const peerId = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+      team: "sq", lane: "ui", role: "worker", profile: "Implement",
+    } });
+    const peer = { id: peerId, token: runner.tokensById.get(peerId) };
     assert.equal(await post(ids.worker, peer), 403);
     await backend.updateAgent(ids.worker, { labels: { respawnedAs: ids.worker2 } });
     assert.equal(await post(ids.worker, peer), 403);
@@ -1552,4 +1556,97 @@ test("3795: unarchive HTTP scope hides succession and revoked callers cannot pro
     await close(vs.srv);
     await s.stop();
   }
+});
+
+test("retired lead redirects check the final wake for agent and guarded input", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { runner, ids } = s;
+  const reviewer = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "art", role: "worker", profile: "Review" } });
+  const old = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "former-lead", labels: { "handoff-successor": ids.lead },
+  } });
+  const status = runner.status.bind(runner);
+  const delivered = [];
+  runner._sendInput = id => { delivered.push(id); return {}; };
+  for (const state of ["parked", "lost"]) {
+    runner.status = id => id === ids.lead ? { ...status(id), status: state } : status(id);
+    for (const senderId of [reviewer, ids.worker, ids.other]) {
+      const expected = senderId === reviewer ? 403 : 202;
+      const route = "/agents/" + old + "/input";
+      assert.equal((await s.call(s.as(senderId), "POST", route, { text: "hi" })).status, expected);
+      const redirectGuard = { senderId, expectedTeam: "sq" };
+      assert.equal((await s.call("admin", "POST", route, { text: "hi", senderId, redirectGuard })).status, expected);
+    }
+  }
+  assert.deepEqual(delivered, Array(8).fill(ids.lead));
+});
+
+test("only admin can change mode and creation restrictions survive a config update", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", permissionMode: "plan",
+  } });
+  const config = who => s.call(who, "POST", "/agents/" + id + "/config", { modeId: "auto" });
+  assert.equal((await config(s.as(id))).status, 403);
+  assert.equal((await config(s.as(s.ids.lead))).status, 403);
+  assert.equal((await config("admin")).status, 202);
+  assert.equal(s.runner.status(id).meta.permissionMode, "auto");
+  assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+});
+
+test("owner plan mode survives direct and forwarded agent meta writes", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { lead, overlord, other: parent } = s.ids;
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": parent },
+  } });
+  const path = "/agents/" + id;
+  assert.equal((await s.call("admin", "POST", path + "/config", { modeId: "plan" })).status, 202);
+  for (const actor of [lead, overlord, parent]) {
+    for (const auth of [s.as(actor), s.via(actor)]) {
+      assert.equal((await s.call(auth, "POST", path + "/meta", { title: "ok" })).status, 202);
+      for (const key of ["permissionMode", "acpMode", "modeId", "readOnlyWorker", "readOnlySpawn"]) {
+        const field = { [key]: key.startsWith("readOnly") ? false : "auto" };
+        for (const patch of [field, { labels: field }]) {
+          assert.equal((await s.call(auth, "POST", path + "/meta", patch)).status, 403, JSON.stringify(patch));
+          assert.equal(s.runner.status(id).meta.permissionMode, "plan");
+          assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+        }
+      }
+    }
+  }
+});
+
+test("3795 + 4230: superseded worker redirects respect caller wake permissions", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { runner, ids } = s;
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ hooks: false, client: new RunnerClient({ home, env: {} }) });
+  const reviewer = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Review",
+  } });
+  const as = id => ({ caller: { id, token: runner.tokensById.get(id) }, senderId: id });
+  await backend.updateAgent(ids.worker, { labels: { "vs.auto-archived": "1", respawnedAs: ids.worker2 } });
+  await backend.archiveAgent(ids.worker);
+  const inputs = () => runner.timeline(ids.worker2).filter(e => e.type === "input");
+
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "report", as(reviewer)),
+    e => e.status === 403 && !e.successorId && !e.message.includes(ids.worker2));
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "follow up", as(ids.lead)),
+    { code: "WORKER_SUPERSEDED", successorId: ids.worker2 });
+  assert.equal(inputs().length, 0);
+  for (const opts of [{ owner: true }, { serverPing: true }]) {
+    const result = await backend.sendAgentPrompt(ids.worker, "HOLD: follow up", opts);
+    assert.equal(result.redirectedTo, ids.worker2);
+  }
+  assert.ok(runner.status(ids.worker).archivedAt);
+  await until(() => runner.status(ids.worker2).status === "running");
+  await backend.sendAgentPrompt(ids.worker2, "report", as(reviewer));
+  assert.equal(inputs().length, 3);
+  assert.equal(inputs().at(-1).senderId, reviewer);
 });

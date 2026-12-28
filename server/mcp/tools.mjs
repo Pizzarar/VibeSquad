@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../provider-failover.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
 // Every tool takes plain args and a context, and returns a plain object. Every agent is a runner agent (rn- id); the
@@ -625,7 +626,7 @@ async function requestedSpawnRole(name, profiles) {
 }
 
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
-  await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const prompt = need(args, "prompt", "initialPrompt");
   const profileName = clean(pick(args, "profile", "profileId") ?? args.labels?.profile);
   const given = { provider: clean(args.provider), model: clean(args.model), modeId: clean(pick(args, "modeId", "mode")) };
@@ -1197,7 +1198,7 @@ async function isCrossLaneRequest(ctx, askedId, askedLane, callerId) {
  * nobody else. Idempotent: a second call returns the existing successor.
  */
 async function handoffLead(ctx, args = {}) {
-  await verifyCaller(ctx); // X1b: callerRole/lane/team below come from the runner's record (403 propagates)
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const callerId = clean(ctx.identity.agentId);
   const askedId = clean(pick(args, "id", "agentId"));
@@ -1463,7 +1464,7 @@ const httpRefusal = (e) => {
  * (idea-1592): the Squad's live hub Buddy (RiffBot) may START the first Buddy of a Buddy-less lane in its own Squad, never restart one.
  */
 async function restartBuddy(ctx, args = {}) {
-  await verifyCaller(ctx); // X1b: a wrong/missing token is a 403 here; the owner path below needs owner proof
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerId = clean(ctx.identity.agentId);
   const askedLane = clean(pick(args, "lane", "laneId"));
   const teams = ctx.teams ?? loadTeamsRegistry();
