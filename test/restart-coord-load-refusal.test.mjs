@@ -11,7 +11,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import * as coordMod from "../server/restart-coord.mjs";
-import { coordLoadRefusal, parseArgs, restartRuntime } from "../scripts/restart-runtime.mjs";
+import { coordLoadRefusal, needsDrainGuard, parseArgs, restartRuntime } from "../scripts/restart-runtime.mjs";
 import { confirmRestartStarted } from "../cli/vs.mjs";
 import { createRestartRequest, createRestartRequestLoop, readRestartRequest, REQUEST_FILE, restartRefusalLine, runVsAsync, stepRequest } from "../server/restart-request.mjs";
 
@@ -250,6 +250,38 @@ test("idea-3893: a loaded restart-coord without drainGuard refuses instead of sk
     const r = await w.run({}, [], { coord: partial, coordFallback: partial });
     assert.equal(r.ok, false);
     assert.match(r.errors[0], /restart-coord failed to load \(no drainGuard export\)/);
+  } finally { await w.cleanup(); }
+});
+
+test("idea-3893 (Solid973 M1): --server-only does not need drainGuard (dry-run and normal); a full restart still refuses without it", async () => {
+  assert.equal(needsDrainGuard({}), true);
+  assert.equal(needsDrainGuard({ serverOnly: true }), false);
+  assert.equal(needsDrainGuard({ killBackground: true }), false);
+  assert.equal(needsDrainGuard(parseArgs(["--server-only"])), false);
+  assert.equal(needsDrainGuard(parseArgs([])), true);
+  const w = await deadWorld();
+  try {
+    const { drainGuard: _omit, ...rest } = coordMod;
+    const noGuard = async () => rest;
+    for (const extra of [{ serverOnly: true, dryRun: true }, { serverOnly: true }]) {
+      const logs = [];
+      const r = await w.run(extra, logs, { coord: noGuard, coordFallback: noGuard });
+      const all = r.errors.join("\n");
+      assert.ok(!/no drainGuard export/.test(all), `${JSON.stringify(extra)}: ${all}`);
+      assert.ok(!r.steps.some((s) => s.step === "refused: restart-coord failed to load"), JSON.stringify(r.steps.map((s) => s.step)));
+      assert.ok(!guardLines(logs).some((g) => g.reason === "coord-load-failed"), JSON.stringify(guardLines(logs)));
+      if (extra.dryRun) { assert.equal(r.ok, true, all); assert.ok(r.plan); }
+    }
+    for (const extra of [{ dryRun: true }, {}]) {
+      const logs = [];
+      const r = await w.run(extra, logs, { coord: noGuard, coordFallback: noGuard });
+      assert.equal(r.ok, false);
+      assert.match(r.errors[0], /restart-coord failed to load \(no drainGuard export\)/);
+      if (!extra.dryRun) {
+        assert.equal(guardLines(logs)[0].reason, "coord-load-failed");
+        assert.ok(!r.steps.some((s) => s.step === "marker touched"));
+      }
+    }
   } finally { await w.cleanup(); }
 });
 

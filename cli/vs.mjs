@@ -4758,7 +4758,9 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   if (flags._.length !== 2) throw new Error('usage: vs restart request <tip> [--deadline <min>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full]');
   if (flags.reason !== undefined && !String(flags.reason).trim()) throw new Error("vs restart request: --reason needs text");
   // idea-3893 (Solid971 M1): restart-request.mjs loading is not enough (it does not import drainGuard). Check the exports the
-  // fired restart needs (checkCoord: detectRunnerState + drainGuard, callable) before any request is saved.
+  // fired restart needs (checkCoord: detectRunnerState + drainGuard, callable) before any request is saved. drainGuard stays
+  // required here even though a --server-only run skips it (Solid973 M1): the request loop picks server-only or full at fire
+  // time, so a request saved now may still become a full restart that drains.
   {
     const rt = await import("../scripts/restart-runtime.mjs");
     try { await rt.checkCoord({ coord: () => import("../server/restart-coord.mjs") }); } catch (e) {
@@ -4766,7 +4768,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
       return 1;
     }
   }
-  const where =caller?.owner === false && caller.team ? { team: caller.team, lane: caller.lane } : ownerHubLane(teams);
+  const where = caller?.owner === false && caller.team ? { team: caller.team, lane: caller.lane } : ownerHubLane(teams);
   const deadlineMin = flags.deadline === undefined ? rr.DEFAULT_DEADLINE_MIN : /^\d+$/.test(String(flags.deadline)) ? Number(flags.deadline) : NaN;
   if (flags.window && env.VS_RESTART_WINDOWS && !rr.parseRestartWindows(env.VS_RESTART_WINDOWS)) process.stderr.write(`vs restart request: warning: VS_RESTART_WINDOWS=${JSON.stringify(String(env.VS_RESTART_WINDOWS).slice(0, 80))} is not a comma list of HH:MM UTC times; using the default windows ${rr.DEFAULT_WINDOWS_UTC.join(", ")}Z\n`);
   const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), urgent: Boolean(flags.urgent), forceFull: Boolean(flags.forceFull), reason: flags.reason ?? "", env, now: now() });

@@ -803,8 +803,17 @@ export async function resolveCoord(d, names) {
 }
 
 /**
+ * idea-3893 (Solid973 M1): only a full restart without --kill-background runs drainGuard. --server-only never drains and
+ * never falls back to a full restart (it refuses instead), so it needs only detectRunnerState; the full branch still
+ * resolves drainGuard itself before draining and refuses when it is missing.
+ */
+export function needsDrainGuard(opts) {
+  return !opts?.killBackground && !opts?.serverOnly;
+}
+
+/**
  * idea-3893: load restart-coord (via resolveCoord) and check the exports this run needs, before detection, so a syntax
- * error or a missing export (detectRunnerState always; drainGuard unless --kill-background) goes through the coord-load
+ * error or a missing export (detectRunnerState always; drainGuard for a full restart without --kill-background, see needsDrainGuard) goes through the coord-load
  * refusal in both --dry-run and normal mode. Throws the load error, or `no <name> export`; returns nothing.
  */
 export async function checkCoord(d, { needDrainGuard = true } = {}) {
@@ -1213,7 +1222,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
 
   if (opts.dryRun) {
     // idea-3893: a restart-coord that does not load (or lacks an export) refuses here, as the normal run does.
-    try { await checkCoord(d, { needDrainGuard: !opts.killBackground }); } catch (e) {
+    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) {
       const msg = coordLoadRefusal(e);
       step('refused: restart-coord failed to load', { error: String(e?.message ?? e) });
       result.errors.push(msg);
@@ -1417,7 +1426,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     progress('starting');
     // idea-3893: detection and the drain guard need restart-coord; one that does not load (or lacks detectRunnerState /
     // drainGuard) refuses here, before anything is touched, so detection never fails with "detectFn is not a function".
-    try { await checkCoord(d, { needDrainGuard: !opts.killBackground }); } catch (e) { refuseCoord(e); }
+    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) { refuseCoord(e); }
     // Detection happens under the lock: a concurrent run can no longer change what we read.
     det = await detect(opts, d, env);
     result.oldHash = det.runner.health?.hash ?? null;
