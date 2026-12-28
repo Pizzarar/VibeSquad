@@ -1,6 +1,7 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { restrictedSpawnMeta } from "./spawn-caller.mjs";
-import { mayWake, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
+import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
 // Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). Drives lead compact-first at 150k/250k
 // with 250k/300k successor handoff, and Buddy compact-first at 150k with automatic restart at 250k (no lead wrap-up nudge
 // or Buddy 80k warning), from the runner's usage-bearing "agent" upserts. Idempotent through labels across restarts/replays.
@@ -114,6 +115,24 @@ export function startTokenWatcher({
   const runCompact = (agent, opts) => compact.run(agent, opts);
   const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
+  // A handoff can message a successor or a worker. Recheck the initiating
+  // Lead across coordinator awaits, independently of the destination.
+  const leadSource = new AsyncLocalStorage();
+  async function automationSnapshot(id, fallback) {
+    const fresh = await readFreshAgent(id) ?? (id.startsWith("rn-") ? null : fallback);
+    const cached = live.get(id);
+    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || fresh.status === "closed" ||
+        (cached && !canAutomate(id, cached))) return null;
+    return fresh;
+  }
+
+  async function leadAction(run) {
+    const source = leadSource.getStore();
+    const fresh = source && await automationSnapshot(source.id, source);
+    if (!fresh) throw new Error("Lead automation source no longer authorized");
+    return withWakeOrigins(snapshotWake(source.id, fresh), run);
+  }
+
   const coord =
     coordinator ??
     createLeadHandoffCoordinator({
@@ -124,16 +143,16 @@ export function startTokenWatcher({
       setLabels: (id, labels, name) => runner.updateAgent(id, { ...(name ? { name } : {}), labels }),
       // idea-2821 labels-if (token-flag clears + key-only lead stamp writes), only when this runner client has it (as runner-hooks).
       ...(typeof runner.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => runner.updateLabelsIf(id, op) } : {}),
-      sendMessage: (id, text, opts) => runner.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
+      sendMessage: (id, text, opts) => leadAction(() => runner.sendAgentPrompt(id, text, { ...opts, serverPing: true })),
       createAgent: (p) =>
-        runner.createAgent({
+        leadAction(() => runner.createAgent({
           config: p.config,
           initialPrompt: p.initialPrompt || p.prompt,
           labels: p.labels,
           ...(p.serverPing === true ? { serverPing: true } : {}),
           ...(p.env ? { env: p.env } : {}),
-        }),
-      compactStep: runCompact,
+        })),
+      compactStep: (agent, opts) => leadAction(() => runCompact(agent, opts)),
       compactCrossing,
       ...(hardCapCompactWaitMs !== undefined ? { hardCapCompactWaitMs } : {}),
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
@@ -336,7 +355,11 @@ export function startTokenWatcher({
     // The worker guard records metrics only, including for Review workers.
     if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) return { role: "skip" };
     if (role === "lead") {
-      const result = await coord.evaluateLead(agent);
+      // Includes hard-cap and claim timers, and orphaned predecessor retries.
+      const fresh = await automationSnapshot(agent.id, agent);
+      if (!fresh) return { role: "skip" };
+      const result = await leadSource.run(agent, () =>
+        withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent)));
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
@@ -409,10 +432,9 @@ export function startTokenWatcher({
   }
   const recordedBuddyAutoCompactSeq = new Map();
   async function onAutoCompactEvent(id, ev, { failed = false } = {}) {
-    const seen = live.get(id);
-    const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
-    if (!fresh || fresh.archivedAt || fresh.status === "closed") return;
-    return withExactWakeOrigins(mergeWakeFields(snapshotWake(id, fresh), ev), () =>
+    const fresh = await withoutWakeOrigins(() => automationSnapshot(id, live.get(id)));
+    if (!fresh) return;
+    return withExactWakeOrigins(mergeWakeFields(snapshotWake(id, fresh), live.get(id), ev), () =>
       canAutomate(id, fresh) && recordCompact(id, ev, failed, fresh));
   }
 
@@ -557,6 +579,10 @@ export function startTokenWatcher({
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
       if (gone && mayWake(ev)) reviveCappedPredecessor(gone, true);
+    }
+    if (ev.kind === "timeline" && ["input", "compacting", "compacted"].includes(ev.type)) {
+      const row = live.get(ev.agentId);
+      if (row) live.set(ev.agentId, { ...row, ...mergeWakeFields(row, ev) });
     }
     if (ev.kind === "timeline" && ev.type === "compacting" && ev.agentId) {
       if (ev.active === true) {

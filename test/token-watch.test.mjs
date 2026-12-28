@@ -157,6 +157,7 @@ test("lead: hard cap runs one successor handoff, none again after restart", asyn
   const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 2);
+  await new Promise(setImmediate); // allow the fresh Lead read
   assert.equal(evaluate.mock.callCount(), 1);
   await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
@@ -166,6 +167,7 @@ test("lead: hard cap runs one successor handoff, none again after restart", asyn
   w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
   const evaluateAfterRestart = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 3);
+  await new Promise(setImmediate); // allow the fresh Lead read
   await evaluateAfterRestart.mock.calls[0].result;
   assert.equal(r.created.length, 1);
 });
@@ -181,6 +183,7 @@ test("idea-214: the hard-cap handoff re-points a busy worker with a steer-only n
   r.emit({ kind: "agent", agent: { ...w1, labels: { ...w1.labels } } }); // the watcher's live roster sees the busy worker
   const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
+  await new Promise(setImmediate); // allow the fresh Lead read
   await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
   const notice = r.sent.filter((s) => s.id === "rn-w1");
@@ -644,6 +647,7 @@ for (const [what, setupCase, expectCreated] of [
     const evaluate = t.mock.method(w.coordinator, "evaluateLead");
     if (setupCase === "roster") r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
     else r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+    await new Promise(setImmediate); // allow the fresh Lead read
     for (const c of evaluate.mock.calls) await c.result;
     await tick();
     assert.equal(r.created.length, expectCreated);
@@ -1143,4 +1147,51 @@ test("r9 token watcher refuses missing, mismatched and incomplete Buddy refreshe
     await watcher.evaluate({ ...current, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } });
     assert.equal(restartBuddy.mock.callCount(), 0);
   }
+});
+
+const reviewSteer = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
+
+for (const edge of ["hard cap", "failed compact", "claim"]) {
+  test(`r10 running ACP Lead rechecks Review steer on ${edge}`, async t => {
+    const runner = makeRunner(), rootDir = makeRoot();
+    const id = "rn-running";
+    const row = { ...lead(id), status: "running", provider: "codex", modeId: "auto",
+      lastUsage: { contextWindowUsedTokens: 310000 } };
+    runner.agents.set(id, row);
+    const claim = edge === "claim";
+    const watcher = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home"),
+      hardCapCompactWaitMs: 100, ...(claim ? { coordinator: {
+        evaluateLead: async () => ({ claimPending: true, recheckInMs: 1 }),
+      } } : {}) });
+    t.after(watcher.stop);
+    const evaluate = t.mock.method(watcher.coordinator, "evaluateLead");
+    const compact = { kind: "timeline", type: "compacting", agentId: id };
+    if (!claim) runner.emit({ ...compact, active: true });
+    runner.emit({ kind: "agent", agent: row });
+    await tick();
+    assert.equal((await evaluate.mock.calls[0].result)[claim ? "claimPending" : "hardCapWaiting"], true);
+    // ACP input changes the runner snapshot without another running upsert.
+    runner.agents.set(id, { ...row, ...reviewSteer });
+    if (edge === "failed compact") runner.emit({ ...compact, active: false, result: "failed" });
+    await new Promise(resolve => setTimeout(resolve, claim ? 1150 : 250));
+    assert.equal(runner.created.length, 0);
+    assert.equal(evaluate.mock.callCount(), 1);
+  });
+}
+
+test("r10 Lead handoff rechecks the source after claiming the hard cap", async t => {
+  const runner = makeRunner(), rootDir = makeRoot();
+  const row = { ...lead("rn-race"), wakeVersion: 1, wakeOrigins: [], lastUsage: { contextWindowUsedTokens: 310000 } };
+  runner.agents.set(row.id, row);
+  const update = runner.updateLabelsIf;
+  runner.updateLabelsIf = async (...args) => {
+    const result = await update(...args);
+    runner.agents.set(row.id, { ...row, ...reviewSteer });
+    return result;
+  };
+  const watcher = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home") });
+  t.after(watcher.stop);
+  await assert.rejects(watcher.evaluate(row), /Lead automation source no longer authorized/);
+  assert.deepEqual(runner.agents.get(row.id).wakeOrigins, reviewSteer.wakeOrigins);
+  assert.equal(runner.created.length, 0);
 });
