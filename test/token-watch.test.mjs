@@ -90,9 +90,9 @@ function makeRoot() {
   return dir;
 }
 
-const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
-const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
-const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
+const lead = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
+const buddy = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
+const worker = (id) => ({ id, wakeVersion: 1, wakeOrigins: [], title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
 test("idea-2880: a lead at the flag compacts first (one attempt, no nudge); a failed attempt falls through to one nudge (no owner needs-you, idea-2821), none again after restart", async () => {
   const rootDir = makeRoot();
@@ -588,7 +588,7 @@ test("idea-2910 r2: removing a capped lead's successor re-evaluates the lead and
   const r = makeRunner();
   r.agents.set("rn-lead", { ...lead("rn-lead"), lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
     labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1", "handoff-capped": "1" } });
-  r.agents.set("rn-succ", { id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
+  r.agents.set("rn-succ", { wakeVersion: 1, wakeOrigins: [], id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
   const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => [] });
   t.after(() => w.stop());
   r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
@@ -613,7 +613,7 @@ function capClaude(t) {
 }
 const cappedLead = (id, extra = {}) => ({ ...lead(id), provider: "claude", lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
   labels: { ...lead(id).labels, "handoff-flagged": "1", "handoff-capped": "1", ...extra } });
-const runnerSucc = (from) => ({ id: "rn-succ", title: "★ L2", provider: "codex", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": from } });
+const runnerSucc = (from) => ({ wakeVersion: 1, wakeOrigins: [], id: "rn-succ", title: "★ L2", provider: "codex", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": from } });
 
 // M1: the successor is in the runner (not yet upserted into `live`); L2: a restart roster lists the capped lead before its
 // successor. Neither may un-stamp the lead or mint a second successor. The control (no successor anywhere) proves the harness does
@@ -687,6 +687,7 @@ test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps
 
   // 1) Idle Claude lead in one-chat lane crossing 150k: must compact, not skip as asleep.
   const mod33 = {
+    wakeVersion: 1, wakeOrigins: [],
     id: "rn-mod33",
     title: "★ Mod33",
     provider: "claude",
@@ -1087,4 +1088,21 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
     await new Promise((res) => setTimeout(res, 120));
     assert.equal(calls.length, 1, "must not retry when another live Buddy already owns the lane");
   }
+});
+
+for (const [name, fields] of Object.entries({
+  plan: { permissionMode: "plan" },
+  steered: { wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] },
+  incomplete: { wakeVersion: undefined },
+})) test(`r9 token watcher refuses ${name} Lead and Buddy automation`, async t => {
+  const runner = makeRunner(), rootDir = makeRoot();
+  const restartBuddy = t.mock.fn(async () => ({ ok: true }));
+  const w = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home"), restartBuddy });
+  t.after(() => w.stop());
+  for (const a of [lead("rn-capped"), buddy("rn-buddy")]) {
+    const agent = { ...a, ...fields, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } };
+    runner.agents.set(a.id, agent);
+    await w.evaluate(agent);
+  }
+  assert.deepEqual([runner.created.length, restartBuddy.mock.callCount(), runner.sent.length], [0, 0, 0]);
 });
