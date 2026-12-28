@@ -1672,3 +1672,26 @@ test("restart while a restricted slash is queued keeps it separate from the cont
     assert.equal(mayWake(cold.status(id)), false);
   } finally { cold?.shutdown(); await s.stop(); }
 });
+
+test("versioned turns and snapshots keep explicit authority and reject an incomplete fold", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { loadFold, saveFold } = await import("../runner/fold-index.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const id = s.ids.worker;
+    s.runner.send(id, "trusted");
+    const t = {};
+    const turns = s.runner.timeline(id).map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.equal(turns.length, 2);
+    for (const row of [...turns, toAgent(s.runner.status(id))]) {
+      assert.deepEqual(row.wakeOrigins, []);
+      assert.equal(mayWake(row), true);
+      delete row.wakeOrigins;
+      assert.equal(mayWake(row), false);
+    }
+    const saved = JSON.parse(JSON.stringify(saveFold(s.runner._fold(id))));
+    delete saved.wake;
+    assert.throws(() => loadFold(saved), /wake/);
+  } finally { await s.stop(); }
+});
