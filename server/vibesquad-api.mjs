@@ -456,16 +456,19 @@ const EVIDENCE_PATH = "/__vibesquad/evidence";
 const JUDGMENTS_PATH = "/__vibesquad/judgments";
 const VERSIONS_PATH = "/__vibesquad/versions";
 const VERSION_REF_PATH = /^\/__vibesquad\/versions\/([^/]+)\/(protect|unprotect)$/;
+const PROVIDER_SWITCH_PATHS = [
+  "/__vibesquad/providers/disabled",
+  "/__vibesquad/providers/modes",
+  "/__vibesquad/providers/chain",
+  "/__vibesquad/providers/budget",
+];
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   EVIDENCE_PATH, // shared evidence only, checked after reading the body
   EVIDENCE_PATH + "/prune", // preview only
   VERSIONS_PATH,
   VERSIONS_PATH + "/prune", // preview only, checked after reading the body
   VERSION_REF_PATH,
-  "/__vibesquad/providers/disabled",
-  "/__vibesquad/providers/modes",
-  "/__vibesquad/providers/chain",
-  "/__vibesquad/providers/budget",
+  ...PROVIDER_SWITCH_PATHS,
   "/__vibesquad/log",
   "/__vibesquad/vs-log",
   "/__vibesquad/inbox",
@@ -3554,6 +3557,7 @@ async function handlePushNativeEndpoint(req, res) {
 
 function providerSwitchActor(caller, rootDir) {
   if (caller.kind === "owner") return { who: "owner" };
+  if (verifiedReadOnlySpawnCaller(caller)) return null;
   const teams = loadTeamsRegistry(rootDir);
   const seat = caller.kind === "agent" && hubLeadSeat(caller, teams);
   const hub = ownerHubLaneOf(teams);
@@ -4923,7 +4927,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
       // Successor creation and durable work consumed by the idle kicker require wake authority.
-      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart",
+      if ([...PROVIDER_SWITCH_PATHS, "/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart",
         "/__vibesquad/inbox", "/__vibesquad/inbox/triage", "/__vibesquad/inbox/move", "/__vibesquad/brainstorm-summary",
         "/__vibesquad/proposals", "/api/commitments", "/api/commitments/try"].includes(path)
         && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });

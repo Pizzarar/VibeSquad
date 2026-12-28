@@ -404,3 +404,12 @@ test("a queued turn retains its origin when the consumption marker was missed", 
   assert.equal(mayWake(reduceTurn(t, { type: "status", status: "running" })), false);
   assert.equal(mayWake(reduceTurn(t, { type: "status", status: "idle" })), false);
 });
+
+for (const route of ["disabled", "modes", "chain", "budget"]) {
+  test(`r9 restricted Overlord cannot write providers/${route} before body parsing`, async () => {
+    const { post } = fixture("Overlord", "lead", { modeId: "plan" });
+    const response = await post("providers/" + route, undefined, undefined, "{");
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).error, READ_ONLY_SPAWN_ERROR);
+  });
+}
