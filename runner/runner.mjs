@@ -3456,6 +3456,7 @@ export class Runner {
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
     const groups = turnGroups([...lead, text]);
+    const hasNotice = !!(spec?.retryText || spec?.drainNotice || bgStopNotice);
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
@@ -3470,6 +3471,9 @@ export class Runner {
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
         ...this._turnJob(id, g, ownTurn),
+        // A leading notice runs because of this send, even when a slash keeps its input owed.
+        ...(i < mineAt && hasNotice && (i === 0 || !g.inputs?.length)
+          ? { noticeOrigin: wakeRecord(provenance), ...wakeRecord(...(g.inputs ?? []), provenance) } : {}),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
       };
@@ -3529,6 +3533,7 @@ export class Runner {
   // Starts (or resumes) the job's agent and delivers its text, marking an owner job that begins a fresh turn over the
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
+    if (job.noticeOrigin?.wakeOrigins.length) this.store.append(job.id, 'resume-origin', job.noticeOrigin);
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)

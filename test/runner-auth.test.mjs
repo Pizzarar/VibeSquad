@@ -1836,3 +1836,22 @@ for (const mode of ["plan", "origin"]) test(`E2 retired lead cannot relay to par
   runner._wakeAfterBackground(id, entry);
   assert.equal(runner.status(ids.lead).status, "parked");
 });
+
+test("r8 notice before slash merges caller with previous turn", async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = ids.worker;
+  const lead = { id: ids.lead, role: "lead", profile: "Lead", readOnlySpawn: false };
+  runner.send(id, "first", { wakeVersion: 1, wakeOrigins: [lead] });
+  await until(() => runner.status(id).status === "idle");
+  runner.live.get(id).bgStopNotice = "HOLD:background stopped";
+  runner.send(id, "/status", reviewWake);
+  await until(() => runner.status(id).status === "running");
+  assert.deepEqual(runner.status(id).wakeOrigins, [lead, ...reviewWake.wakeOrigins]);
+});
+
+test("r8 unstamped inputs-consumed inherits the current turn", async () => {
+  const { stampWakeEvent } = await import("../runner/wake-record.mjs");
+  const row = stampWakeEvent("worker", { type: "inputs-consumed" }, () => ({ wake: reviewWake }));
+  assert.deepEqual(row.wakeOrigins, reviewWake.wakeOrigins);
+});

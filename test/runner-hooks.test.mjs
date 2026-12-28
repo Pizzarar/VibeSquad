@@ -211,11 +211,14 @@ test('log.jsonl watcher: a team-log [done] entry wakes the rn- lead through the 
     await b.lifecycle.stop?.();
     await stopRunnerLifecycle();
     const host = await b.backend.attachHooks({ startWatcher: false, deps: { debounceMs: 20, leadWakeCooldownMs: 0 } });
+    const workerId = b.runner.create({ provider: 'claude', cwd: CWD, meta: { team: 'vibesquad', lane: 'bug-chaser', role: 'worker' } });
+    b.runner.send(workerId, 'shipped it');
+    await until(() => b.runner.status(workerId).status === 'idle', 6000, 'worker idle');
     host.scanLogs(true); // baseline: skip history
     mkdirSync(path.join(VS_HOME, 'teams', 'vibesquad'), { recursive: true });
     appendFileSync(
       path.join(VS_HOME, 'teams', 'vibesquad', 'log.jsonl'),
-      JSON.stringify({ ts: new Date().toISOString(), agent: 'rn-someworker', lane: 'bug-chaser', type: 'done', text: 'PASS: shipped it', refs: [] }) + '\n',
+      JSON.stringify({ ts: new Date().toISOString(), agent: workerId, lane: 'bug-chaser', type: 'done', text: 'PASS: shipped it', refs: [] }) + '\n',
     );
     host.scanLogs(false);
     const wake = await until(async () => (await b.backend.fetchAgentTimeline(lead.id)).entries

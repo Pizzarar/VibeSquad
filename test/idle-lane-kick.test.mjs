@@ -251,6 +251,7 @@ test("laneOpenWork: a new parked card counts; explicitly parked (parkedAt) and a
 
 for (const [name, cards, expectKick, expectText] of [
   ["a new parked card nudges", [{ id: "n1", title: "new", teamId: "vs", laneId: "bug", status: "parked" }], true, /n1 new.*untriaged.*vs inbox triage --park n1/],
+  ["r8 unstamped review card with missing source stays quiet", [{ id: "r8", title: "review", reviewMediums: { reviewerId: "rn-gone" }, teamId: "vs", laneId: "bug", status: "accepted" }], false, null],
   ["an explicitly parked card (parkedAt) does not", [{ id: "p1", title: "parked", teamId: "vs", laneId: "bug", status: "parked", parkedAt: "2026-11-21T08:00:00.000Z" }], false, null],
   ["an archived card does not", [{ id: "a1", title: "archived", teamId: "vs", laneId: "bug", status: "archived" }], false, null],
   ["an accepted card nudges", [{ id: "c1", title: "accepted", teamId: "vs", laneId: "bug", status: "accepted" }], true, /c1 accepted/],
