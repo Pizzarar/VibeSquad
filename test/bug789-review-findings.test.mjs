@@ -109,7 +109,7 @@ function makeFakeBackend({ reviewerId, reviewerText, reviewerLabels = {}, leadId
     createdAt: new Date(Date.now() - 60_000).toISOString(),
   });
   addAgent({
-    id: reviewerId,
+    id: reviewerId, wakeVersion: 1, wakeOrigins: [],
     title: "Bug789 · review changes",
     status: "idle",
     cwd: CWD,
@@ -1009,7 +1009,7 @@ test("Bug815 L3: wake cut applies to reviewer done entries without a recorded ve
   const implId = "rn-impl-l3-keep";
   const f2 = makeFakeBackend({ reviewerId: "rn-rev-l3-unused", reviewerText: "ok" });
   f2.agents.set(implId, {
-    id: implId,
+    id: implId, wakeVersion: 1, wakeOrigins: [],
     title: "Implement feature",
     status: "idle",
     cwd: CWD,
@@ -1114,3 +1114,58 @@ test("idea-3643: the recovery sweep fails closed on a blank final message (no PA
   await sweep(mk(okId, "PASS: the real final"));
   assert.deepEqual(readTeamLog().filter((e) => e.type === "done" && e.agent === okId).map((e) => e.text), ["PASS: the real final"]);
 });
+
+for (const path of ["done sweep", "digest sweep", "ad hoc", "mixed", "missing", "incomplete", "background"]) {
+  test("r8 parked Lead recovery: " + path, async () => {
+    clearTeamLog();
+    const now = Date.now();
+    const id = "rn-r8-" + path.replaceAll(" ", "-");
+    const tip = "1234567890".repeat(4);
+    const f = makeFakeBackend({ reviewerId: id, reviewerText: `PASS 0/1/0 ${tip}\nM1 server/a.mjs:1 missed`,
+      reviewerLabels: { "vs.review-branch": id, "vs.review-tip": tip } });
+    const lead = f.agents.get("lead-1");
+    Object.assign(lead, { status: "closed", resumable: true });
+    const worker = f.agents.get(id);
+    worker.lastProgressAt = worker.createdAt;
+    const background = path === "background";
+    if (path !== "incomplete") Object.assign(worker, { wakeVersion: 1, wakeOrigins: [background
+      ? { id: lead.id, role: "lead", profile: "Lead", readOnlySpawn: false }
+      : { id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] });
+    if (path === "incomplete") delete worker.wakeOrigins;
+    if (path === "missing") f.agents.delete(id);
+    if (path === "digest sweep") f.agents.set("rn-digest", { ...worker, id: "rn-digest",
+      labels: { ...worker.labels, digestFor: id }, createdAt: new Date(now - 1200000).toISOString() });
+    const host = await createRunnerHookHost(f.backend, { startWatcher: false,
+      deps: { debounceMs: 15, leadWakeCooldownMs: 0 }, log: () => {} });
+    try {
+      host.scanLogs(true);
+      const log = { lane: "bug-chaser", type: "done", text: "PASS restricted report", agent: id, refs: [id] };
+      if (path === "mixed") appendLog("vibesquad", { ...log, type: "blocker", agent: "plugin", refs: [], text: "authorized notice" });
+      if (background) {
+        worker.bgHeld = true;
+        await host.dispose.sweepDoneWorkers(now);
+        assert.equal(f.sends.length, 0);
+        worker.bgHeld = false;
+      }
+      if (path === "done sweep" || background) await host.dispose.sweepDoneWorkers(now);
+      else if (path === "digest sweep") await host.dispose.sweepStaleDigests(now);
+      else appendLog("vibesquad", log);
+      if (path !== "done sweep" && !background) host.scanLogs(false);
+      const done = readTeamLog().find(e => e.agent === id && e.type === "done");
+      assert.ok(done);
+      if (background || path === "mixed") await waitFor(() => f.sends.length);
+      else await new Promise(resolve => setTimeout(resolve, path === "ad hoc" ? 3200 : 200));
+      assert.equal(f.sends.length, Number(background || path === "mixed"));
+      if (path === "mixed") {
+        assert.match(f.sends[0].text, /authorized notice/);
+        assert.doesNotMatch(f.sends[0].text, /restricted report/);
+      }
+      if (!background) assert.equal(worker.archivedAt, null);
+      if (path.endsWith("sweep") || background) assert.deepEqual(done.wakeOrigins, worker.wakeOrigins);
+      if (path === "done sweep") {
+        const card = readInboxCards(VS_HOME).find(c => c.reviewMediums?.reviewerId === id);
+        assert.deepEqual(card?.wakeOrigins, worker.wakeOrigins);
+      }
+    } finally { host.dispose(); }
+  });
+}

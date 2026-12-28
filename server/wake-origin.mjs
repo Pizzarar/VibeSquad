@@ -42,3 +42,29 @@ export function mayWake(...sources) {
 export function requireWake(...sources) {
   if (!mayWake(...sources)) throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
 }
+
+// Runner IDs have a reserved namespace (Runner.create). Other log authors
+// include owner display names, plugin, watch, model-drift and vibesquad-server.
+// Their refs may still point at runner work. Never infer an empty stamp from
+// a missing runner snapshot, including after a restart or roster eviction.
+export function snapshotWake(id, snapshot) {
+  if (id?.startsWith("rn-") && (snapshot?.id !== id || snapshot.wakeVersion !== 1 ||
+      !Array.isArray(snapshot.wakeOrigins))) return { wakeOrigins: [null] };
+  return snapshot;
+}
+
+export async function resolveWakeSources(entry, lookup) {
+  if (!mayWake(entry) || (entry?.refs != null && !Array.isArray(entry.refs))) return null;
+  const ids = new Set([entry?.agent, entry?.reviewMediums?.reviewerId, entry?.claudeCross?.reviewerId,
+    entry?.crossLine?.reviewerId, ...(entry?.refs ?? [])]
+    .filter(id => typeof id === "string").map(id => id.trim()).filter(id => id.startsWith("rn-")));
+  const sources = [entry];
+  for (const id of ids) {
+    try {
+      const source = snapshotWake(id, await lookup(id));
+      if (!mayWake(source)) return null;
+      sources.push(source);
+    } catch { return null; }
+  }
+  return wakeFields(...sources);
+}

@@ -1,4 +1,4 @@
-import { wakeFields, withWakeOrigins } from "./wake-origin.mjs";
+import { requireWake, resolveWakeSources, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { existsSync, mkdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -1298,7 +1298,9 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
       }
       deliveredTo = target.id;
       deliveredTitle = target.title || "";
-      const sent = await withWakeOrigins(card, () => backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true }));
+      const origin = await resolveWakeSources(card, async id => (await backend.fetchAgent(id))?.agent);
+      requireWake(origin ?? { wakeOrigins: [null] });
+      const sent = await withWakeOrigins(origin, () => backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true }));
       if (sent?.redirectedTo && sent.redirectedTo !== target.id) {
         deliveredTo = sent.redirectedTo;
         const winner = allAgents.map((item) => item?.agent ?? item).find((a) => a?.id === deliveredTo);

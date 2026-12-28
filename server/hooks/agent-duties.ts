@@ -183,7 +183,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "../wake-origin.mjs";
+import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, snapshotWake } from "../wake-origin.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -8299,6 +8299,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const isOwnerWake = (e: LogEntry): boolean => e.type === "you" || e.type === LEGACY_USER_TYPE;
 
     /** Queue a wakeup for the current lead in (team, lane) after the debounce window. */
+    async function authorizeEntry(paseo: Paseo, entry: LogEntry) {
+      const origin = await resolveWakeSources(entry, (id: string) => snap(paseo, id));
+      if (!origin) return false;
+      Object.assign(entry, origin);
+      return true;
+    }
+
     function queueWake(team: string, entry: LogEntry) {
       if (!mayWake(entry)) return;
       Object.assign(entry, wakeFields(entry));
@@ -8306,7 +8313,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (wakeTimer) return;
       wakeTimer = later(() => {
         wakeTimer = null;
-        void dispatchWakes();
+        void withoutWakeOrigins(dispatchWakes);
       }, deps.debounceMs);
     }
 
@@ -8518,7 +8525,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       archivingWorkers.add(agentId);
       try {
         const s = await snap(paseo, agentId);
-        if (!s || s.archivedAt) {
+        if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
           doneReported.delete(agentId);
           return;
         }
@@ -8543,7 +8550,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (await checkWorkerDirty(s.cwd, opts.batch)) return;
         // Re-read right before archiving (awaits above can outlast a fast follow-up send).
         const fresh = await snap(paseo, agentId);
-        if (!fresh || fresh.archivedAt) {
+        if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
           doneReported.delete(agentId);
           return;
         }
@@ -8725,14 +8732,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return false;
     }
 
-    function noteEntry(team: string, entry: LogEntry) {
-      if (!mayWake(entry)) return;
+    async function noteEntry(team: string, entry: LogEntry) {
+      if (!WAKE_TYPES.has(entry.type) || !paseoApi || !await authorizeEntry(paseoApi, entry)) return;
       // idea-3141: recovered old/already-delivered [done] lines are logged durably without waking anyone or triggering 3s auto-close.
       if (entry.type === "done" && entry.silent === true) return;
       if (entry.type === "done") noteWorkerDone(entry);
       const taken = watch?.onLogEntry(team, entry) ?? [];
       if (taken.length) watchTaken.set(entry, taken);
-      if (!WAKE_TYPES.has(entry.type)) return;
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
       if (entry.type === "done" && duplicateDoneRelay(entry)) return;
       // B11a: an asleep Squad's lead is not woken by agent log lines; the owner's own `you` lines still wake it.
@@ -9512,7 +9518,7 @@ ${detail}` : text, refs: [d.setId] };
       const batch = wakeQueue.splice(0);
       const byKey = new Map<string, { team: string; lane: string; entries: LogEntry[] }>();
       for (const { team, entry } of batch) {
-        if (!mayWake(entry)) continue;
+        if (!await authorizeEntry(paseo, entry)) continue;
         const k = `${team}/${entry.lane}`;
         const slot = byKey.get(k) ?? { team, lane: entry.lane, entries: [] };
         slot.entries.push(entry);
@@ -9887,10 +9893,17 @@ ${detail}` : text, refs: [d.setId] };
           scheduleWakeRecheck(paseo, leadId, cooldownMs - elapsed);
           return;
         }
-        const queue = pendingWake.get(leadId)?.filter(entry => mayWake(entry));
+        // Detach before awaiting lookups so a concurrent arrival stays pending.
+        const batch = pendingWake.get(leadId) ?? [];
         pendingWake.delete(leadId);
-        if (!queue?.length) return;
+        const queue: LogEntry[] = [];
+        for (const entry of batch) if (await authorizeEntry(paseo, entry)) queue.push(entry);
         tookQueue = true;
+        if (!queue.length) {
+          // All entries were refused. A separate arrival during validation still needs its own flush.
+          sendSucceeded = true;
+          return;
+        }
         // If an earlier ambiguous send could not verify the lead's timeline ("unknown"), check now before resending so
         // reports that were actually accepted are not duplicated.
         const prevAmbiguous = lastAmbiguousWake.get(leadId);
@@ -10118,7 +10131,7 @@ ${detail}` : text, refs: [d.setId] };
           for (const line of text.slice(0, complete).split(/\r?\n/)) {
             if (!line.trim()) continue;
             try {
-              noteEntry(team, JSON.parse(line) as LogEntry);
+              void noteEntry(team, JSON.parse(line) as LogEntry).catch(err => log(`log wake failed: ${err}`));
             } catch {
               // skip malformed
             }
@@ -10699,64 +10712,36 @@ ${detail}` : text, refs: [d.setId] };
                     keep("not-idle");
                     continue;
                   }
-                  const entry: LogEntry = {
-                    ts,
-                    agent: a.id,
-                    lane: where.lane,
-                    type: "done",
-                    text: inspected.digest,
-                    refs: [a.id],
-                    ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
-                    ...completedField,
-                  };
-                  appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
-                  if (inspected.verdict) {
-                    await queueReviewMediumsCard({
-                      teamId,
-                      lane: where.lane,
-                      workerId: a.id,
-                      workerLabels: a.labels,
-                      verdict: inspected.verdict,
-                      workerText: inspected.raw,
-                      workerCwd: a.cwd,
-                    });
-                  }
-                  logIndex.get(where.team)?.set(a.id, entry);
-                  if (!deps.startWatcher) queueWake(teamId, entry);
-                  keep("in-grace"); // flushWake delivers first and archives only on send success (never FAIL)
-                  continue;
-                }
-                if (workerDigestOrWakePending(a.id)) {
+                } else if (workerDigestOrWakePending(a.id)) {
                   keep("not-idle");
                   continue;
                 }
-                // Old (> 4 h) or already-delivered report: log silently once (never flood leads or wake retired ones).
-                // L1 (intentional): old FAILs are also silent on burst recovery so stale backlogs do not flood leads;
-                // they remain recorded in log.jsonl and are kept unarchived in `kept.fail` below.
-                const entry: LogEntry = {
-                  ts,
-                  agent: a.id,
-                  lane: where.lane,
-                  type: "done",
-                  text: inspected.digest,
-                  refs: [a.id],
-                  ...(inspected.verdict ? { verdict: inspected.verdict } : {}),
-                  ...completedField,
-                  silent: true,
-                };
-                appendLog(teamId, entry, isReviewerAgent(a) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
-                if (inspected.verdict) {
-                  await queueReviewMediumsCard({
-                    teamId,
-                    lane: where.lane,
-                    workerId: a.id,
-                    workerLabels: a.labels,
-                    verdict: inspected.verdict,
-                    workerText: inspected.raw,
-                    workerCwd: a.cwd,
-                  });
-                }
+                // Recover both recent and silent reports under the completed turn's authority.
+                const silent = alreadyDelivered || isOldReport;
+                const worker = a;
+                const completed = inspected;
+                const entry = await withExactWakeOrigins(snapshotWake(worker.id, worker), async () => {
+                  const entry: LogEntry = {
+                    ts, agent: worker.id, lane: where.lane, type: "done", text: completed.digest,
+                    refs: [worker.id], ...wakeFields(), ...completedField,
+                    ...(completed.verdict ? { verdict: completed.verdict } : {}),
+                    ...(silent ? { silent: true } : {}),
+                  };
+                  appendLog(teamId, entry, isReviewerAgent(worker) ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+                  if (completed.verdict) {
+                    await queueReviewMediumsCard({
+                      teamId, lane: where.lane, workerId: worker.id, workerLabels: worker.labels,
+                      verdict: completed.verdict, workerText: completed.raw, workerCwd: worker.cwd,
+                    });
+                  }
+                  if (!silent && !deps.startWatcher) queueWake(teamId, entry);
+                  return entry;
+                });
                 logIndex.get(where.team)?.set(a.id, entry);
+                if (!silent) {
+                  keep("in-grace"); // archive only after successful delivery
+                  continue;
+                }
                 done = entry;
                 at = completedAt;
               }
@@ -10810,6 +10795,10 @@ ${detail}` : text, refs: [d.setId] };
                 }
               }
               keep("no-done-report");
+              continue;
+            }
+            if (!await authorizeEntry(paseo, done)) {
+              keep("unverified-snapshot");
               continue;
             }
             if (!Number.isFinite(at) || now - at < grace) {
@@ -10879,7 +10868,7 @@ ${detail}` : text, refs: [d.setId] };
               // Re-read right before archiving: a fix round, turn, or permission may have started since the list.
               const fresh = await snap(paseo, c.a.id);
               if (lifetime.signal.aborted) break;
-              if (!stillEligible(fresh, c.a, c.kind, null)) {
+              if (!stillEligible(fresh, c.a, c.kind, null) || (c.kind === "worker" && !mayWake(snapshotWake(c.a.id, fresh)))) {
                 report.kept["unverified-snapshot"].push(c.item);
                 continue;
               }
@@ -11068,7 +11057,8 @@ ${detail}` : text, refs: [d.setId] };
           if (!text) continue;
           // idea-524: the lane's live lead already received this exact final: a late orphaned UNVERIFIED is a duplicate, skip it.
           if (await laneLeadHasFinal(paseo, teamIdOf(where.team, currentTeams()), where.lane, workerId, last, now)) continue;
-          appendLog(teamIdOf(where.team, currentTeams()), { agent: workerId, lane: where.lane, type: "done", text, refs: [workerId] });
+          withExactWakeOrigins(snapshotWake(workerId, worker), () =>
+            appendLog(teamIdOf(where.team, currentTeams()), { agent: workerId, lane: where.lane, type: "done", text, refs: [workerId] }));
         }
       } catch (err) {
         log(`digest sweep failed: ${err}`);

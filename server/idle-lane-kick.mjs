@@ -1,4 +1,4 @@
-import { mayWake, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
+import { mayWake, resolveWakeSources, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { briefOriginPath } from "./brief-origin.mjs";
 // K1 (PLAN_INBOX_TOP3_1121, idea-416): idle-lane kick. A lane whose live lead (or its Buddy, when the lane has no lead) has sat idle past
 // idleMs with NO running workers, NO armed watch, NO open needs-you / permission prompt, but OPEN work, gets ONE steer naming the top item.
@@ -835,6 +835,11 @@ export function createIdleLaneKick({
           break;
         }
         if (!mayWake(candidate, card)) continue;
+        if (card) {
+          const origin = await resolveWakeSources(card, freshAgent);
+          if (!origin) continue;
+          Object.assign(card, origin);
+        }
         const gate = checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
           workId: candidate.workId, promiseRef: candidate.promiseRef, kind: candidate.kind,
           kickItem: card ?? candidate.unit ?? candidate, rootDir, homeDir: baseHome, state: readTickState() });

@@ -445,3 +445,18 @@ test("idea-3680 races: concurrent cards wake one winning lead, restart mid-wake 
   const liveUiLeads = (await restartedBackend.listAgents()).filter((a) => !a.archivedAt && a.labels?.lane === "ui-bois" && a.labels?.role === "lead");
   assert.deepEqual(liveUiLeads.map((a) => a.id), [uiLead.id], "still one live lead in ui-bois after restart + retry");
 });
+
+test("r8 unstamped cross-line card checks the reviewer snapshot before delivery", async t => {
+  const id = "rn-r8-review";
+  const baseHome = seed(t, [{ id: "c1", laneId: "bug-chaser", crossLine: { reviewerId: id } }]);
+  const agentClient = fakeClient([agent("lead", "lead", "bug-chaser")]);
+  const snapshot = { id, wakeVersion: 1, wakeOrigins: [{ id: "rn-source", role: "worker", profile: "Review", readOnlySpawn: true }] };
+  agentClient.fetchAgent = async () => ({ agent: snapshot });
+  const send = () => sendInboxCard({ cardId: "c1", baseHome, agentClient }, repoRoot);
+  await assert.rejects(send, { status: 403 });
+  assert.equal(agentClient.calls.sent.length, 0);
+  assert.ok(!readInboxCards(baseHome)[0].deliveredAt);
+  snapshot.wakeOrigins = [];
+  await send();
+  assert.equal(agentClient.calls.sent.length, 1);
+});
