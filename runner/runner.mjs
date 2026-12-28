@@ -434,6 +434,8 @@ export function agentMay(caller, action, target) {
   if ((action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const sameSquad = !!caller.team && t.team === caller.team;
   const self = target.id === caller.id;
+  // Stopping another session can trip its owner’s watch even without direct input.
+  if (!self && ["archive", "cancel", "stop-background"].includes(action) && verifiedReadOnlySpawnCaller(caller)) return false;
   const child = String(t.labels['vs.parent'] ?? '') === caller.id;
   const laneWorker = sameSquad && t.role === 'worker' && !!caller.lane && t.lane === caller.lane;
   const squadWorker = sameSquad && t.role === 'worker';
@@ -1513,6 +1515,7 @@ export class Runner {
    * { allowed: true } when all preconditions hold, or { allowed: false, reason } when blocked.
    */
   canArchiveDirectPredecessor(caller, targetId) {
+    if (verifiedReadOnlySpawnCaller(caller)) return null;
     if (!caller || caller.role !== 'lead' || !caller.team || !caller.lane) return null;
     if (!targetId || targetId === caller.id) return null;
     let callerSt = null;

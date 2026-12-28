@@ -637,3 +637,32 @@ test("only unrestricted coordinators may route wake logs across lanes", async ()
     }
   }
 });
+
+test("restricted callers cannot create idle-kick work through cards or briefs", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const lead = mk({ team: "sq", lane: "art", role: "lead", labels: { modeId: "plan" } });
+  const buddy = mk({ team: "sq", lane: "art", role: "brainstorm", labels: { modeId: "ask" } });
+  const hub = mk({ team: "sq", lane: "sq", role: "lead", labels: { modeId: "read-only" } });
+  const work = { teamId: "sq", laneId: "ui", content: "## In flight\n- Z1 open: test" };
+  const results = [];
+  for (const [actor, route, body, method] of [
+    [review, "inbox", { ...work, ideas: ["new work"] }],
+    [lead, "inbox/triage", { action: "update", cardId: "idea-1", patch: { status: "accepted", laneId: "ui" } }],
+    [lead, "inbox/move", work],
+    [hub, "brainstorm-summary", work],
+    [buddy, "brainstorm-summary", { ...work, laneId: "art" }, "PUT"],
+  ]) results.push((await call(actor, method ?? "POST", "/__vibesquad/" + route, body)).status);
+  assert.deepEqual(results, [403, 403, 403, 403, 403]);
+});
+
+test("restricted leads cannot trip another worker's watch by cancel or archive", async () => {
+  const results = [];
+  for (const lane of ["art", "sq"]) {
+    const actor = mk({ team: "sq", lane, role: "lead", labels: { modeId: "plan" } });
+    const target = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement" });
+    for (const action of ["cancel", "archive"]) {
+      results.push((await call(actor, "POST", "/__vibesquad/runner/agents/" + target + "/" + action, {})).status);
+    }
+  }
+  assert.deepEqual(results, [403, 403, 403, 403]);
+});
