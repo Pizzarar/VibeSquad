@@ -2484,8 +2484,17 @@ export class RunnerBackend {
   async unarchiveAgent(id, opts = {}) {
     await retryWorktreeCleanup(async () => {
       if (opts.force !== true) {
-        const { agent } = await this.fetchAgent(id);
-        const supersededBy = String(agent?.labels?.respawnedAs ?? "").trim();
+        // Match runner scoped() before exposing successor information. Verify first so
+        // even a missing target cannot be distinguished with a revoked token.
+        const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
+        const verified = caller != null
+          ? await this.rc.request("GET", "/verify-agent", undefined, { caller })
+          : null;
+        const target = await this.rc.request("GET", `/agents/${encodeURIComponent(id)}`);
+        if (caller != null && !agentMay(verified, "unarchive", target)) {
+          throw new RunnerHttpError(403, `${verified?.id} may not unarchive ${id}`);
+        }
+        const supersededBy = String(target.meta?.labels?.respawnedAs ?? "").trim();
         if (supersededBy) throw workerSuperseded(id, supersededBy);
         // A successor may already exist before the old agent's respawnedAs label is stamped.
         const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
