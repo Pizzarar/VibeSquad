@@ -1,3 +1,4 @@
+import { readOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -471,6 +472,7 @@ export function crossSquadInput(caller, target) {
  */
 export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => false } = {}) {
   const forbid = (m) => { const e = new Error(m); e.status = 403; return e; };
+  if (readOnlySpawnCaller(caller)) throw forbid(READ_ONLY_SPAWN_ERROR);
   const want = identityOf(meta);
   const labels = { ...(meta.labels ?? {}) };
   for (const k of Object.keys(labels)) if (STRIPPED_SPAWN_LABELS.has(k) || isHandoffKey(k) || isRestartKey(k)) delete labels[k];
@@ -1463,7 +1465,8 @@ export class Runner {
     const digest = isDigestProfileLabel(profile) && !!digestFor;
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
-    return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule };
+    return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule,
+      ...(readOnlySpawnCaller(meta) ? { readOnlySpawn: true } : {}) };
   }
 
   // A lead that still counts for the lane: created, not exited, not archived, not retired, role lead, same team + lane.
