@@ -27,6 +27,7 @@ const HOME = tmp("vs-move-home-");
 const ROOT = tmp("vs-move-root-");
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_PROFILES_PATH = path.join(HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: [] }));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VS_AGENT_ID;
 delete process.env.PASEO_AGENT_ID;
@@ -84,7 +85,7 @@ const ids = {
   formerRoleOverlord: mk({ team: "sq", lane: "sq", role: "former-lead", title: "Former Overlord", labels: {} }),
   laneLead: mk({ team: "sq", lane: "art", role: "lead", title: "Art Lead", labels: {} }),
   buddy: mk({ team: "sq", lane: "art", role: "brainstorm", title: "Art Buddy", labels: {} }),
-  worker: mk({ team: "sq", lane: "art", role: "worker", title: "Art Worker", labels: {} }),
+  worker: mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", title: "Art Worker", labels: {} }),
   thirdOverlord: mk({ team: "third", lane: "third", role: "lead", title: "Third Overlord", labels: {} }),
   linkedAgent: mk({ team: "sq", lane: "art", role: "brainstorm", title: "Topic Buddy", labels: { "vs.inbox-card-id": "idea-linked-label" } }),
   topicAgent: mk({ team: "sq", lane: "art", role: "worker", title: "Topic Worker", labels: {} }),

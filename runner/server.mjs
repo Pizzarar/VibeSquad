@@ -22,6 +22,7 @@ import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
+import { agentWakeFields } from "../server/wake-origin.mjs";
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
@@ -176,7 +177,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
   const resolveCaller = (req) => {
     const h = (k) => { const v = req.headers[k]; return Array.isArray(v) ? v[0] : v; };
     const agentId = String(h('x-vs-agent-id') ?? '').trim();
-    if (agentId) {
+    if (agentId || h('x-vs-agent-token') != null) {
       const v = runner.verifyAgent(agentId, String(h('x-vs-agent-token') ?? ''));
       return v ? { kind: 'agent', ...v } : { deny: 403, error: 'agent token invalid (x-vs-agent-id does not match x-vs-agent-token, or the agent is gone/retired)' };
     }
@@ -462,7 +463,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (xsquad) {
           // Audit: every cross-Squad input lands in the sender's team log. Never fails the delivered send.
           const to = auditTarget.meta?.team ?? auditTarget.meta?.labels?.team;
-          try { teamLog({ team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
+          try { teamLog({ ...agentWakeFields(auditCaller), team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
         }
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }
@@ -494,7 +495,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       if (parts[2] === 'cancel' && req.method === 'POST') {
         if (!scoped(res, caller, 'cancel', id)) return;
-        runner.cancel(id);
+        runner.cancel(id, "cancel", isAgent ? agentWakeFields(caller) : {});
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'meta' && req.method === 'POST') {
@@ -545,7 +546,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (b?.ifTurns !== undefined) opts.ifTurns = b.ifTurns;
         if (b?.ifLastSeq !== undefined) opts.ifLastSeq = b.ifLastSeq;
         if (b?.autoArchived !== undefined) opts.autoArchived = b.autoArchived;
-        const r = runner.archive(id, opts);
+        const r = runner.archive(id, opts, isAgent ? agentWakeFields(caller) : {});
         return json(res, 202, { ok: true, ...(r?.applied !== undefined ? { applied: r.applied } : {}) });
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {
@@ -605,10 +606,10 @@ export function hubLaneReader(vsHome, env = process.env) {
 // code: one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
-  return ({ team, lane, agent, type = 'metric', text, refs = [] }) => {
+  return ({ team, lane, agent, type = 'metric', text, refs = [], wakeOrigins }) => {
     const t = seg(team);
     const l = seg(lane || team);
-    const line = JSON.stringify({ ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
+    const line = JSON.stringify({ wakeOrigins, ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
     mkdirSync(path.join(vsHome, 'logs'), { recursive: true });
     appendFileSync(path.join(vsHome, 'logs', `${t}--${l}.jsonl`), line, 'utf8');
     mkdirSync(path.join(vsHome, 'teams', t), { recursive: true });

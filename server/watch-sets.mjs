@@ -1,3 +1,4 @@
+import { mayWake, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 // Watch sets (docs/PLAN_COMPLETION_DIGEST_RELAY.md, block W1): a lead registers what it waits on (agents, its suite run, a
 // restart) and ends its turn. This deterministic watcher (0 tokens) pings the owner ONCE when the whole set is finished, plus
 // once per item that stalls (the set stays armed for the rest). A lead stops polling with `vs wait` loops and heartbeats.
@@ -333,7 +334,7 @@ function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, e
     const bind = it.kind === "restart" && !it.ref && openRequest ? { request: openRequest.id, ...(openRequest.at ? { requestAt: openRequest.at } : {}) } : {};
     norm.push({ ...it, ...bind, state: "waiting", phase: "pending", since: at, phaseSince: at });
   }
-  return { id: `w-${randomBytes(4).toString("hex")}`, owner: who, team: String(team ?? "").trim(), lane: String(lane ?? "").trim(), createdAt: at, stallMin: sm, ...(em !== undefined ? { escalateMin: em } : {}), items: norm, pings: [] };
+  return { ...wakeFields(), id: `w-${randomBytes(4).toString("hex")}`, owner: who, team: String(team ?? "").trim(), lane: String(lane ?? "").trim(), createdAt: at, stallMin: sm, ...(em !== undefined ? { escalateMin: em } : {}), items: norm, pings: [] };
 }
 
 const pushSet = (set) => (doc) => {
@@ -1046,6 +1047,10 @@ export function stepSet(set, ctx) {
     if (item.kind === "agent" && item.reason === "idle-no-report" && item.stallFiredAt && !ctx.agents.get(item.ref) && ctx.now - (ctx.startedAt ?? 0) < Number(set.stallMin) * 60_000) continue;
     noteNudgeTurn(item, ctx.agents.get(item.ref));
     const c = classifyItem(item, set, ctx);
+    if (item.kind === "agent" && c.state !== "waiting") {
+      const reports = (ctx.reports.get(item.ref) ?? []).filter(r => timeOf(r.ts) >= timeOf(set.createdAt));
+      Object.assign(item, wakeFields(ctx.agents.get(item.ref), ...reports));
+    }
     if (c.phase !== item.phase) {
       item.phase = c.phase;
       item.phaseSince = c.phaseSince ?? at;
@@ -1322,6 +1327,7 @@ export function createWatchEngine({
       }
       if (ev.kind === "remove") {
         const o = obsFor(String(ev.agentId));
+        Object.assign(o, wakeFields(ev));
         o.archived = true;
         o.finalChecked = 0; // an earlier idle tick's SNAP_REFRESH_MS throttle must not hide the final report now
         o.lastEventAt = t;
@@ -1337,6 +1343,8 @@ export function createWatchEngine({
       if (ev.kind === "permission" && ev.agentId && (!ev.agent || (ev.agent.pendingPermissions?.length ?? 0) > 0)) obsFor(String(ev.agentId)).attention = true;
       if (ev.kind === "turn_started" && ev.agentId) {
         const o = obsFor(String(ev.agentId));
+        delete o.wakeOrigins;
+        Object.assign(o, wakeFields(ev));
         o.turnStartedAt = t;
         o.activeAt = t;
         o.attention = false;
@@ -1348,6 +1356,7 @@ export function createWatchEngine({
         o.attention = false;
         o.activeAt = t;
         o.finalChecked = 0; // re-read the final message on the next tick
+        Object.assign(o, wakeFields(ev));
         // idea-3380: remember a cancelled / failed end so a report-less item stalls as an early exit, not NO VERDICT.
         const kind = ev.outcome?.kind;
         if (kind === "cancelled" || kind === "failed") {
@@ -1361,6 +1370,7 @@ export function createWatchEngine({
   }
 
   function recordReport(entry) {
+    if (!mayWake(entry)) return;
     const k = `${entry.ts}|${entry.agent}|${entry.type}|${entry.text}`;
     if (reportKeys.has(k)) return;
     const watched = agentRefsOf(openSets());
@@ -1394,7 +1404,7 @@ export function createWatchEngine({
    */
   function onLogEntry(_team, entry) {
     try {
-      if (!entry || (entry.type !== "done" && entry.type !== "blocker")) return [];
+      if (!mayWake(entry) || !entry || (entry.type !== "done" && entry.type !== "blocker")) return [];
       const ts = timeOf(entry.ts);
       const ids = refsOf(entry);
       const taken = [];
@@ -1647,6 +1657,7 @@ export function createWatchEngine({
     if (!nudge) return;
     const due = openSets().flatMap((s) => s.items.filter((i) => i.nudgeDueAt && !i.nudgeSentAt).map((i) => ({ set: s, item: i })));
     for (const { set, item } of due) {
+      if (!mayWake(set, item)) continue;
       if (isAsleep(set.team, set.lane)) continue; // B11a: unclaimed, so the nudge still goes after a wake
       let obs = agents.get(item.ref);
       if (!obs?.labels && getAgent) {
@@ -1691,7 +1702,7 @@ export function createWatchEngine({
       reload();
       if (!claimed) continue;
       try {
-        await nudge(item.ref, IDLE_NUDGE_TEXT);
+        await withWakeOrigins(wakeFields(set, item), () => nudge(item.ref, IDLE_NUDGE_TEXT));
       } catch (e) {
         log(`watch ${set.id} nudge to ${item.ref} failed: ${e?.message ?? e}`);
       }
@@ -1720,7 +1731,9 @@ export function createWatchEngine({
         if (isAsleep(liveSet.team, liveSet.lane)) break;
         const merge = spawnDigest && livePing.text.length > DIGEST_MERGE_MAX;
         lastOffer.set(key, t);
-        const d = { key, setId: liveSet.id, pingKey: livePing.key, text: livePing.text, ...(livePing.detail ? { detail: livePing.detail } : {}), ...(livePing.finalRefs ? { finalRefs: livePing.finalRefs } : {}), owner: liveSet.owner, team: liveSet.team, lane: liveSet.lane, ...(livePing.target ? { target: livePing.target } : {}), set: structuredClone(liveSet) };
+        const origin = wakeFields(liveSet, livePing, ...liveSet.items);
+        if (!mayWake(origin)) continue;
+        const d = { ...origin, key, setId: liveSet.id, pingKey: livePing.key, text: livePing.text, ...(livePing.detail ? { detail: livePing.detail } : {}), ...(livePing.finalRefs ? { finalRefs: livePing.finalRefs } : {}), owner: liveSet.owner, team: liveSet.team, lane: liveSet.lane, ...(livePing.target ? { target: livePing.target } : {}), set: structuredClone(liveSet) };
         if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping
           // guarantee holds: attemptedAt is persisted BEFORE the spawn, so the ping is never offered (spawned) twice. At most
@@ -1737,7 +1750,7 @@ export function createWatchEngine({
             if (claimed) {
               let merged = false;
               try {
-                merged = Boolean(await spawnDigest(d));
+                merged = Boolean(await withWakeOrigins(d, () => spawnDigest(d)));
               } catch (e) {
                 log(`watch ${liveSet.id} digest merge spawn failed: ${e?.message ?? e}`);
               }

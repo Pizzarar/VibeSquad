@@ -183,6 +183,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { mayWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -2199,6 +2200,7 @@ export function appendLog(
     ts: new Date().toISOString(),
     refs: [],
     ...entry,
+    ...wakeFields(entry),
     text: entry.text.slice(0, maxText),
   };
   fs.appendFileSync(file, JSON.stringify(full) + "\n", "utf8");
@@ -8299,6 +8301,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     /** Queue a wakeup for the current lead in (team, lane) after the debounce window. */
     function queueWake(team: string, entry: LogEntry) {
+      if (!mayWake(entry)) return;
+      Object.assign(entry, wakeFields(entry));
       wakeQueue.push({ team, entry });
       if (wakeTimer) return;
       wakeTimer = later(() => {
@@ -8723,6 +8727,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     function noteEntry(team: string, entry: LogEntry) {
+      if (!mayWake(entry)) return;
       // idea-3141: recovered old/already-delivered [done] lines are logged durably without waking anyone or triggering 3s auto-close.
       if (entry.type === "done" && entry.silent === true) return;
       if (entry.type === "done") noteWorkerDone(entry);
@@ -8877,6 +8882,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     /** The engine's deliver hook. Re-offered every retryMs until attempted: a queued ping gets a flush nudge, a dropped one is re-queued. */
     async function deliverWatchPing(d: WatchDelivery) {
+      if (!mayWake(d, d.set, ...d.set.items)) return;
       const paseo = paseoApi;
       if (!paseo) return;
       if (watchDelivered.has(d.key)) return;
@@ -8922,6 +8928,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const entry: LogEntry = { ts: new Date().toISOString(), agent: "watch", lane: d.lane, type: "watch", text: detail ? `${text}
 
 ${detail}` : text, refs: [d.setId] };
+      Object.assign(entry, wakeFields(d, d.set, ...d.set.items));
       watchKeyOf.set(entry, d.key);
       watchSourceOf.set(entry, { team: d.team, lane: d.lane });
       if (keep.length) watchEntryFinals.set(entry, keep); // marked forward after the send (flushWake)
@@ -9506,6 +9513,7 @@ ${detail}` : text, refs: [d.setId] };
       const batch = wakeQueue.splice(0);
       const byKey = new Map<string, { team: string; lane: string; entries: LogEntry[] }>();
       for (const { team, entry } of batch) {
+        if (!mayWake(entry)) continue;
         const k = `${team}/${entry.lane}`;
         const slot = byKey.get(k) ?? { team, lane: entry.lane, entries: [] };
         slot.entries.push(entry);
@@ -9743,6 +9751,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     async function flushWake(paseo: Paseo, leadId: string, recheck = false) {
+      if (!mayWake()) return;
       if (flushingLeads.has(leadId)) return;
       if (!pendingWake.get(leadId)?.length) return;
       flushingLeads.add(leadId);
@@ -9875,9 +9884,9 @@ ${detail}` : text, refs: [d.setId] };
           scheduleWakeRecheck(paseo, leadId, cooldownMs - elapsed);
           return;
         }
-        const queue = pendingWake.get(leadId);
-        if (!queue?.length) return;
+        const queue = pendingWake.get(leadId)?.filter(entry => mayWake(entry));
         pendingWake.delete(leadId);
+        if (!queue?.length) return;
         tookQueue = true;
         // If an earlier ambiguous send could not verify the lead's timeline ("unknown"), check now before resending so
         // reports that were actually accepted are not duplicated.
@@ -9992,7 +10001,7 @@ ${detail}` : text, refs: [d.setId] };
         for (const k of watchKeys) watchSending.add(k);
         try {
           if (watchKeys.length) await watch?.markAttempted(watchKeys, leadId); // persisted before the send: never sent twice
-          const sendRes = await paseo.agents.ref(leadId).send(text, { serverPing: true, clientMsgId });
+          const sendRes = await withWakeOrigins(wakeFields(...queue), () => paseo.agents.ref(leadId).send(text, { serverPing: true, clientMsgId }));
           const refusedReason = wakeSendRefusedResult(sendRes);
           if (refusedReason) {
             throw Object.assign(new Error(refusedReason), { status: 400, wakeRefused: true });

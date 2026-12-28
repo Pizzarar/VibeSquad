@@ -35,7 +35,7 @@ const { RunnerClient, agentCallerFromEnv, authHeadersFor } = await import("../se
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
 const { localTokenHeaders } = await import("../server/local-token.mjs");
 const { getLocalToken, callerFromRequest } = await import("../server/auth.mjs");
-const { writeInboxCards } = await import("../server/inbox.mjs");
+const { writeInboxCards, readInboxCards } = await import("../server/inbox.mjs");
 const { authorizeBuddyRestartRequest } = await import("../server/brainstorm.mjs");
 const { createVibesquadMiddleware, AGENT_WRITE_ALLOWLIST } = await import("../server/vibesquad-api.mjs");
 
@@ -179,6 +179,8 @@ test("X1c: default-deny: agent headers → POST /restart-runner 403, POST /termi
 });
 
 test("X1c: a wrong or missing agent token is 403 on every route, with or without the owner header; the runner's /verify-agent is the only source", async () => {
+  const partial = { "x-vs-agent-token": runner.tokensById.get(ids.lead) };
+  assert.equal((await call("header", "POST", "/__vibesquad/vs-log", logBody({ type: "decision" }), partial)).status, 403);
   const wrong = { headers: { ...agentHeaders(ids.lead, "nope"), "x-vibesquad-token": OWNER_TOKEN } };
   assert.equal((await call(wrong, "GET", "/__vibesquad/runner/agents")).status, 403);
   assert.equal((await call(wrong, "POST", "/__vibesquad/vs-log", logBody())).status, 403);
@@ -279,12 +281,16 @@ test("X1c: /inbox/triage: worker delete 403; Squad lead archive 200; other-Squad
   const ok = await call(ids.lead, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-1" });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.equal(ok.body.card.status, "archived");
+  const cards = readInboxCards();
+  assert.equal(cards.find(c => c.id === "idea-1").wakeOrigins[0].id, ids.lead);
+  assert.equal(cards.find(c => c.id === "idea-2").wakeOrigins, undefined);
   assert.equal((await call(ids.buddy, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-2" })).status, 200);
   assert.equal((await call(ids.othLead, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-9" })).status, 200, "own Squad");
   seedCards();
   assert.equal((await call(ids.overlord, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-1" })).status, 200, "the Overlord is a lead of the Squad");
   const add = await call(ids.worker, "POST", "/__vibesquad/inbox", { text: "a worker idea", laneId: "art", teamId: "sq" });
   assert.equal(add.status, 200, JSON.stringify(add.body));
+  assert.ok(readInboxCards().some(c => c.wakeOrigins?.[0].id === ids.worker));
   // Owner: as today, including delete.
   assert.equal((await call("header", "POST", "/__vibesquad/inbox/triage", { action: "delete", cardId: "idea-2" })).status, 200);
 });
@@ -351,6 +357,9 @@ test("X1c: /brainstorm-summary: worker 403; that lane's Buddy 200; its lead 200;
   const b = await post(ids.buddy);
   assert.equal(b.status, 200, JSON.stringify(b.body));
   assert.equal(b.body.laneId, "art");
+  const { briefOriginPath } = await import("../server/brief-origin.mjs");
+  const stamp = briefOriginPath(path.join(ROOT, b.body.path), "brief", HOME);
+  assert.equal(JSON.parse(readFileSync(stamp, "utf8")).wakeOrigins[0].id, ids.buddy);
   assert.equal((await post(ids.lead)).status, 200);
   assert.equal((await post(ids.overlord)).status, 200);
   assert.equal((await post(ids.overlord, { lane: "oth-main", teamId: "oth" })).status, 403, "the Overlord stays inside its Squad");
@@ -661,6 +670,36 @@ test("only unrestricted coordinators may route wake logs across lanes", async ()
       const r = await post(actor, "decision", "ui");
       assert.equal(r.status, 200, r.text);
       assert.equal((r.body.entry ?? r.body).lane, "ui");
+      assert.equal((r.body.entry ?? r.body).wakeOrigins[0].id, actor);
     }
   }
+});
+
+test("restricted callers cannot create idle-kick work through cards or briefs", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const lead = mk({ team: "sq", lane: "art", role: "lead", labels: { modeId: "plan" } });
+  const buddy = mk({ team: "sq", lane: "art", role: "brainstorm", labels: { modeId: "ask" } });
+  const hub = mk({ team: "sq", lane: "sq", role: "lead", labels: { modeId: "read-only" } });
+  const work = { teamId: "sq", laneId: "ui", content: "## In flight\n- Z1 open: test" };
+  const results = [];
+  for (const [actor, route, body, method] of [
+    [review, "inbox", { ...work, ideas: ["new work"] }],
+    [lead, "inbox/triage", { action: "update", cardId: "idea-1", patch: { status: "accepted", laneId: "ui" } }],
+    [lead, "inbox/move", work],
+    [hub, "brainstorm-summary", work],
+    [buddy, "brainstorm-summary", { ...work, laneId: "art" }, "PUT"],
+  ]) results.push((await call(actor, method ?? "POST", "/__vibesquad/" + route, body)).status);
+  assert.deepEqual(results, [403, 403, 403, 403, 403]);
+});
+
+test("restricted leads cannot trip another worker's watch by cancel or archive", async () => {
+  const results = [];
+  for (const lane of ["art", "sq"]) {
+    const actor = mk({ team: "sq", lane, role: "lead", labels: { modeId: "plan" } });
+    const target = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement" });
+    for (const action of ["cancel", "archive"]) {
+      results.push((await call(actor, "POST", "/__vibesquad/runner/agents/" + target + "/" + action, {})).status);
+    }
+  }
+  assert.deepEqual(results, [403, 403, 403, 403]);
 });

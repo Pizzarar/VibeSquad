@@ -1,3 +1,5 @@
+import { requireWake, wakeFields } from "./wake-origin.mjs";
+import { briefOriginPath } from "./brief-origin.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -144,6 +146,13 @@ export function writeBrainstormSummary(laneRaw, content, rootDir = REPO_ROOT, { 
   const dir = join(root, "docs", "brainstorm");
   mkdirSync(dir, { recursive: true });
   const fullPath = join(dir, `${safeLane}.md`);
+  requireWake();
+  const origin = wakeFields();
+  if (origin.wakeOrigins) {
+    const stamp = briefOriginPath(fullPath, text);
+    mkdirSync(dirname(stamp), { recursive: true });
+    writeFileAtomic(stamp, JSON.stringify(origin));
+  }
   writeBriefFile(fullPath, safeLane, text);
   const fallback = resolve(root) === resolve(rootDir) && isInstalledRuntime(rootDir);
   if (fallback) {
@@ -243,6 +252,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
 
   const entry = {
     ts: new Date().toISOString(),
+    ...wakeFields(),
     agent: String(agent || "you"),
     lane: safeLane,
     team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`

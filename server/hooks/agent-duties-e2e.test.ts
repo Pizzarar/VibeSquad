@@ -3375,6 +3375,8 @@ test(
       assert.equal(r2?.redirected, true);
       assert.equal(r2?.targetAgentId, "live-lead");
       // Two auto-archived role=lead agents in dup -> send to loser redirects to winner.
+      await assert.rejects(h.beforeSend({ agentId: "dup-old", senderAgentId: "worker", prompt: "question" }), { status: 403 });
+      agents.get("worker").labels.profile = "Implement";
       const r3 = await h.beforeSend({ agentId: "dup-old", senderAgentId: "worker", prompt: "question" });
       assert.equal(r3?.redirected, true);
       assert.equal(r3?.targetAgentId, "dup-win");
@@ -5325,6 +5327,11 @@ test(
     });
     try {
       await h.onTurnEnded(agents.get("lead-1"));
+      // A persisted agent origin still applies after watcher reload and debounce.
+      writeFileSync(logFile, JSON.stringify({
+        ts: finishedAt, agent: "w-silent", lane: "vibesquad", type: "done", text: "blocked",
+        refs: ["w-silent"], wakeOrigins: [{ id: "review", role: "worker", profile: "Review" }],
+      }) + "\n", { flag: "a" });
       // 1. Append a silent [done] entry while startWatcher is live: must neither wake lead nor trigger auto-close.
       writeFileSync(
         logFile,

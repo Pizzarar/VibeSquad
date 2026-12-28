@@ -5283,3 +5283,32 @@ test("solid810 L1: an agent-scoped watch does not read the nested lastFull of a 
   const r = classifyItem(item, set, { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false, suite: { result: outer, lock: null } });
   assert.notEqual(r.state, "done");
 });
+
+test("watch delivery checks the original registration, archive, cancel and report across ticks", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const origin = agentWakeFields({ id: "restricted", role: "lead", modeId: "plan" });
+  for (const source of ["registration", "archive", "cancel", "report", "input", "internal"]) {
+    const sb = sandbox();
+    try {
+      withWakeOrigins(source === "registration" ? origin : {}, () =>
+        addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "w-1" }] }, { home: sb.home, now: T0 }));
+      const { engine, delivered } = engineFor(sb);
+      engine.onRunnerEvent(agentEv("w-1", "idle"));
+      if (source === "cancel") {
+        const turn = { status: "running" };
+        reduceTurn(turn, { type: "cancel", ...origin });
+        engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "status", status: "idle", seq: 3 }) });
+      } else if (source === "input") {
+        const turn = { status: "idle" };
+        reduceTurn(turn, { type: "input", ...origin });
+        engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "status", status: "running" }) });
+        engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "exit", code: 1, seq: 4 }) });
+      } else if (source === "report") {
+        engine.onLogEntry("vs", { ...doneEntry("w-1", T0 + 1), ...origin });
+      } else engine.onRunnerEvent({ kind: "remove", agentId: "w-1", ...(source === "archive" ? origin : {}) });
+      await engine.tick();
+      assert.equal(delivered.length, source === "internal" ? 1 : 0, source);
+    } finally { sb.cleanup(); }
+  }
+});

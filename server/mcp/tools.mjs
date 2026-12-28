@@ -1,3 +1,4 @@
+import { agentWakeFields, withWakeOrigins } from "../wake-origin.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../provider-failover.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
@@ -1840,6 +1841,7 @@ export async function callTool(ctx, name, args = {}) {
       await ctx.writeLog({ type: "metric", text: `mcp-alias: tool=${name} caller=${agentId || "unknown"} lane=${lane || "unknown"}` });
     } catch { /* metrics are best effort */ }
   }
-  const result = await def.run(ctx, args ?? {});
+  const run = () => def.run(ctx, args ?? {});
+  const result = agentCallerOf(ctx) ? await withWakeOrigins(agentWakeFields(await verifyCaller(ctx)), run) : await run();
   return ALIASES[name] ? aliasResult(name, result) : result;
 }

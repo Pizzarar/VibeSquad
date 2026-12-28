@@ -346,3 +346,43 @@ test("worker admission checks every supplied route carrier", () => {
   }
   assert.equal(verifiedReadOnlySpawnCaller({ ...worker, labels: { "vs.route": "role=planner" } }), false);
 });
+
+import { agentWakeFields, withWakeOrigins, wakeFields } from "../server/wake-origin.mjs";
+
+test("admin send, spawn, unarchive and resume check agent authority after async and durable boundaries", async () => {
+  const requests = [];
+  const backend = new RunnerBackend({ client: { request: async (_, path) => { requests.push(path); return {}; } } });
+  for (const actor of [null, { id }, { id, role: "worker", profile: "Review" }, { id, role: "lead", modeId: "ask" }]) {
+    const origin = agentWakeFields(actor);
+    const stored = await withWakeOrigins(origin, async () => {
+      await Promise.resolve();
+      for (const op of [() => backend.createAgent(), () => backend.sendAgentPrompt(id, "wake"),
+        () => backend.unarchiveAgent(id), () => backend.refreshAgent(id)]) await assert.rejects(op, { status: 403 });
+      return JSON.parse(JSON.stringify(wakeFields()));
+    });
+    await assert.rejects(backend.sendAgentPrompt(id, "wake", { serverPing: true, ...stored }), { status: 403 });
+  }
+  assert.deepEqual(requests, []);
+  for (const actor of [{ id, role: "lead" }, { id, role: "brainstorm" }, { id, role: "lead", overlord: true }, null]) {
+    await withWakeOrigins(actor ? agentWakeFields(actor) : {}, () => backend.sendAgentPrompt(id, "wake", { serverPing: true }));
+  }
+  await backend.sendAgentPrompt(id, "owner", { owner: true });
+  assert.equal(requests.length, 5);
+});
+
+test("stored origins guard trusted respawn, forced unarchive and admin sends inside redirect hooks", async () => {
+  const denied = agentWakeFields({ id, role: "worker", profile: "Review" });
+  const requests = [];
+  const backend = new RunnerBackend({ client: { request: async (_, path) => { requests.push(path); return {}; } } });
+  backend.hookHost = async () => ({
+    async before() {
+      await backend.sendAgentPrompt("rn-next", "redirect", { caller: null });
+      return { redirected: true, targetAgentId: "rn-next" };
+    },
+  });
+  backend.selfAgentCaller = () => ({ id, token });
+  await assert.rejects(backend.sendAgentPrompt("rn-old", "wake", { senderId: id, ...denied }), { status: 403 });
+  await assert.rejects(backend.createAgent({ trustedRespawnOf: "rn-old", ...denied }), { status: 403 });
+  await assert.rejects(backend.unarchiveAgent("rn-old", { force: true, ...denied }), { status: 403 });
+  assert.deepEqual(requests, []);
+});

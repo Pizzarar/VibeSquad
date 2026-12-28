@@ -779,6 +779,24 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-100' && /rn-succ-100/.test(err.message),
   );
+  const origin = { id: 'rn-sender', role: 'lead' };
+  const list = backend.listAgents.bind(backend);
+  backend.listAgents = async opts => {
+    const roster = await list(opts);
+    origin.readOnlySpawn = true;
+    return roster;
+  };
+  try {
+    for (const target of ['rn-sup-2', 'rn-sup-race', 'rn-fallback']) {
+      origin.readOnlySpawn = false;
+      await assert.rejects(backend.sendAgentPrompt(target, 'hello', { wakeOrigins: [origin] }),
+        err => err.status === 403 && !err.successorId && !err.message.includes('rn-succ'));
+      assert.equal(origin.readOnlySpawn, true, 'rechecked origin after the successor scan');
+    }
+    assert.deepEqual(unarchived, []);
+  } finally {
+    backend.listAgents = list;
+  }
   restrictAfterScan = true;
   await assert.rejects(
     () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),

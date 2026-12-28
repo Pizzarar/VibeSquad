@@ -1,3 +1,4 @@
+import { agentWakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -716,7 +717,7 @@ function bindAgentTeam(caller, bodyTeam, what) {
 function logLane(caller, requested, type) {
   if (!caller) return requested;
   if (verifiedReadOnlySpawnCaller(caller)) {
-    // Only verified digest completions may wake a lead. Their refs and lane are server-bound.
+    // A verified digest may record completion. Its restricted stamp prevents an admin wake.
     if (type !== "metric" && type !== "handoff" && !(caller.digest && caller.digestFor && type === "done")) {
       throw forbidden(READ_ONLY_SPAWN_ERROR);
     }
@@ -4878,9 +4879,12 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return sendJson(res, 401, { error: "unpaired device" });
     }
     // Agent headers need the runner (one GET /verify-agent per request); everything else resolves synchronously as before.
+    if (isApi && req.headers?.["x-vs-agent-token"] != null && !hasAgentHeaders(req)) {
+      return sendJson(res, 403, { error: "agent token requires an agent id" });
+    }
     if (isApi && hasAgentHeaders(req)) {
       return callerFromRequest(req, { verifyAgent }).then(
-        (caller) => gated(req, res, next, path, isApi, caller),
+        (caller) => withWakeOrigins(agentWakeFields(caller), () => gated(req, res, next, path, isApi, caller)),
         (e) => sendServerError(res, e, "agent caller check"), // idea-249
       );
     }
@@ -4918,8 +4922,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && path === "/api/commitments") return handleCommitments(req, res, caller, rootDir, opts);
       if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
-      // These handlers can create a successor as the server. Check the original caller first.
-      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart"].includes(path)
+      // Successor creation and durable work consumed by the idle kicker require wake authority.
+      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart",
+        "/__vibesquad/inbox", "/__vibesquad/inbox/triage", "/__vibesquad/inbox/move", "/__vibesquad/brainstorm-summary"].includes(path)
         && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
